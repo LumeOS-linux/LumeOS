@@ -28,13 +28,15 @@ use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Subscription};
 use cosmic::widget::{self, container, mouse_area};
+use lume_ui::shell::button::{Kind as Means, Size as Tall, button};
 use lume_ui::shell::edge_fade::edge_fade_strength;
 use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
 use lume_ui::shell::row::hover_gate;
+use lume_ui::text::Style;
 use lume_ui::virtual_list;
 
-use self::picker::{Slide, danger, kind_fg, label, line_px, search_style};
-use super::kit;
+use self::picker::{Skin, Slide, danger, kind_fg, label, line_px, search_style};
+use super::kit::{self, nevoa};
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::Look;
 
@@ -767,7 +769,7 @@ impl Clipboard {
     // ===== view =====
 
     fn header<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let search_px = lume_ui::text::px(19.0);
+        let search_px = if nevoa() { Style::Title2.size() } else { lume_ui::text::px(19.0) };
         let input = widget::text_input::inline_input("Search Clipboard", &self.query)
             .id(self.search_id.clone())
             .on_input(Msg::Query)
@@ -805,14 +807,12 @@ impl Clipboard {
                 .map(|it| self.row(look, i, it))
                 .unwrap_or_else(|| widget::Space::new().height(ROW_H).into())
         });
-        // The selection plate slides under the rows (Spotlight veil + the CC
-        // tiles' edge).
-        let veil = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
-        let edge = look.card.edge;
+        // The selection plate slides under the rows.
+        let skin = Skin::of(look);
         let plate = container(widget::Space::new().width(Length::Fill).height(ROW_H - 2.0)).class(
             cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(veil)),
-                border: Border { radius: 11.0.into(), width: 1.0, color: edge },
+                background: Some(Background::Color(skin.selection)),
+                border: Border { radius: skin.row.into(), width: 1.0, color: skin.selection_edge },
                 ..Default::default()
             })),
         );
@@ -830,6 +830,7 @@ impl Clipboard {
     fn row<'a>(&'a self, look: &Look, i: usize, it: &'a Item) -> Element<'a, Msg> {
         let info = &it.info;
         let selected = i == self.selected;
+        let skin = Skin::of(look);
 
         // The type tile: the CC card, an accent glyph, or the 52×52 RGBA thumbnail.
         let tile_inner: Element<'a, Msg> = match self.thumb_handle(it) {
@@ -837,16 +838,14 @@ impl Clipboard {
                 .width(26)
                 .height(26)
                 .content_fit(ContentFit::Cover)
-                .border_radius([7.0; 4])
+                .border_radius([skin.tile_radius; 4])
                 .into(),
             None => container(kit::icon(info.icon, 15.0, look.accent)).center(26).into(),
         };
-        let plate = look.plate;
-        let edge = look.card.edge;
         let tile = container(tile_inner).width(26).height(26).class(cosmic::style::Container::Custom(Box::new(move |_| {
             container::Style {
-                background: Some(Background::Color(plate)),
-                border: Border { radius: 7.0.into(), width: 1.0, color: edge },
+                background: Some(Background::Color(skin.tile)),
+                border: Border { radius: skin.tile_radius.into(), width: 1.0, color: skin.tile_edge },
                 ..Default::default()
             }
         })));
@@ -861,13 +860,14 @@ impl Clipboard {
 
         // Delete: on the selected row or under the cursor.
         let del_hot = self.hover_del == Some(i);
-        let del_bg = if del_hot { look.hover } else { Color::TRANSPARENT };
+        let (del_ink, del_veil) = if nevoa() { (look.fg, skin.selection) } else { (look.fg_subtle, look.hover) };
+        let del_bg = if del_hot { del_veil } else { Color::TRANSPARENT };
         let del: Element<'a, Msg> = if selected || del_hot {
             mouse_area(
-                container(kit::icon("xmark", 13.0, look.fg_subtle)).center(26).class(cosmic::style::Container::Custom(Box::new(
+                container(kit::icon("xmark", 13.0, del_ink)).center(26).class(cosmic::style::Container::Custom(Box::new(
                     move |_| container::Style {
                         background: Some(Background::Color(del_bg)),
-                        border: Border { radius: 13.0.into(), ..Default::default() },
+                        border: Border { radius: skin.button.into(), ..Default::default() },
                         ..Default::default()
                     },
                 ))),
@@ -893,7 +893,7 @@ impl Clipboard {
     fn detail<'a>(&'a self, look: &Look, current: Option<&'a Item>) -> Element<'a, Msg> {
         let Some(it) = current else { return widget::Space::new().into() };
         let info = &it.info;
-        let dark = look.dark;
+        let skin = Skin::of(look);
         let preview: Element<'a, Msg> = if it.binary {
             // Fitted, never enlarged; the size is known from the preview, so
             // the frame is right before the pixels land.
@@ -905,21 +905,19 @@ impl Clipboard {
             } else {
                 (120.0, 90.0)
             };
-            let mat = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.05) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
-            let line = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
             let inner: Element<'a, Msg> = match self.preview_handle(it) {
                 Some(handle) => widget::image(handle.clone())
                     .width(w)
                     .height(h)
                     .content_fit(if info.w > 0 { ContentFit::Fill } else { ContentFit::Contain })
-                    .border_radius([10.0; 4])
+                    .border_radius([skin.picture; 4])
                     .into(),
                 None => container(kit::icon("image", 28.0, look.fg_subtle)).center(Length::Fill).into(),
             };
             let framed = container(inner).width(w).height(h).class(cosmic::style::Container::Custom(Box::new(move |_| {
                 container::Style {
-                    background: Some(Background::Color(mat)),
-                    border: Border { radius: 10.0.into(), width: 1.0, color: line },
+                    background: Some(Background::Color(skin.mat)),
+                    border: Border { radius: skin.picture.into(), width: 1.0, color: skin.mat_edge },
                     ..Default::default()
                 }
             })));
@@ -999,25 +997,13 @@ impl Clipboard {
         if !self.items.is_empty() {
             let n = self.items.len();
             let noun = if n == 1 { "item" } else { "items" };
-            row.push(label(format!("{n} {noun}  ·  ↵ copies  ·  ⇧⌦ removes"), 11.0, kind_fg(look)).into());
+            row.push(label(format!("{n} {noun}  ·  Enter copies  ·  Shift+Delete removes"), 11.0, if nevoa() { look.fg_subtle } else { kind_fg(look) }).into());
             row.push(widget::Space::new().width(Length::Fill).into());
-            let bg = if self.hover_clear { look.hover } else { Color::TRANSPARENT };
-            let clear = container(label("Clear All", 11.0, danger(look)))
-                .padding(Padding { left: 10.0, right: 10.0, ..Padding::ZERO })
-                .height(22)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(Background::Color(bg)),
-                    border: Border { radius: 7.0.into(), ..Default::default() },
-                    ..Default::default()
-                })));
-            row.push(
-                mouse_area(clear)
-                    .on_press(Msg::Wipe)
-                    .on_enter(Msg::HoverClear(true))
-                    .on_exit(Msg::HoverClear(false))
-                    .into(),
-            );
+            if nevoa() {
+                row.push(button("Clear All", *look).kind(Means::Danger).size(Tall::Tiny).on_press(Msg::Wipe).view());
+            } else {
+                row.push(self.todays_clear(look));
+            }
         }
         widget::column::with_children(vec![
             hairline(look, 14.0),
@@ -1028,6 +1014,25 @@ impl Clipboard {
                 .into(),
         ])
         .into()
+    }
+
+    /// Today's "Clear All": its name in red, a veil under the pointer.
+    fn todays_clear<'a>(&self, look: &Look) -> Element<'a, Msg> {
+        let bg = if self.hover_clear { look.hover } else { Color::TRANSPARENT };
+        let clear = container(label("Clear All", 11.0, danger(look)))
+            .padding(Padding { left: 10.0, right: 10.0, ..Padding::ZERO })
+            .height(22)
+            .align_y(Alignment::Center)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border { radius: 7.0.into(), ..Default::default() },
+                ..Default::default()
+            })));
+        mouse_area(clear)
+            .on_press(Msg::Wipe)
+            .on_enter(Msg::HoverClear(true))
+            .on_exit(Msg::HoverClear(false))
+            .into()
     }
 }
 
@@ -1298,7 +1303,7 @@ fn delete_task(raw: String) -> Task<Msg> {
 }
 
 fn hairline<'a>(look: &Look, inset: f32) -> Element<'a, Msg> {
-    let c = look.card.divider;
+    let c = Skin::of(look).line;
     container(
         container(widget::Space::new().width(Length::Fill).height(1)).class(cosmic::style::Container::Custom(Box::new(move |_| {
             container::Style { background: Some(Background::Color(c)), ..Default::default() }
@@ -1309,7 +1314,7 @@ fn hairline<'a>(look: &Look, inset: f32) -> Element<'a, Msg> {
 }
 
 fn vrule<'a>(look: &Look) -> Element<'a, Msg> {
-    let c = look.card.divider;
+    let c = Skin::of(look).line;
     container(widget::Space::new().width(1).height(BODY_H - 1.0))
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(Background::Color(c)),

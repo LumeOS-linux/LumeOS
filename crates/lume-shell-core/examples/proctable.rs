@@ -28,6 +28,7 @@ fn main() {
         gpu: on(&["memory", "energy", "gpu"]),
         disk: on(&["disk"]),
         network: on(&["network"]),
+        fans: on(&["energy"]),
     };
     let mut s = Sampler::new();
     s.sample(look);

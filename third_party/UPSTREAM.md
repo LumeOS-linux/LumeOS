@@ -37,8 +37,9 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 - **Tabular figures:** a font whose family name ends with ` +tnum` (`iced_graphics::text::TABULAR`) is shaped with OpenType `tnum`; asked for through `lume_ui::text::tabular`.
 - **Wayland clipboard persistence:** Re-homed Wayland clipboard offers on window close in `iced/winit` so copied contents persist after closing an app.
 - **Widgets & polish:** Added `Motion` animation widget, thin overlay scrollbars (`Minimal` style), bounded dropdown popovers with pointer beak and consumer ink color, accurate `mouse_area` `on_exit` semantics (`CursorLeft` only), logical-size layer surfaces, and `visible_bounds` traversal fix.
-- **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size is measured again.
+- **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size is measured again. Opt-in `on_copy`: what is copied or cut goes to the application instead of the clipboard, and nothing is dragged out. The context menu no longer copies or cuts a hidden text (`password()`), as the keyboard never did, and its Paste goes to `on_paste` where there is one.
 - **`iced/winit`:** a `window::resize` that winit applies at once (Wayland, a floating window) reaches the app as a resize event.
+- **F11 of the app's own:** `Core::set_f11_maximizes(false)` for an app that uses the key itself (full screen in the Viewer and the Player), so that one press does not maximize the window as well.
 
 ### 2. `third_party/cosmic-text`
 - **Disk font & weight cache:** Serializes discovered system font faces and variable `wght` axes to disk between runs and reads each face's weight axis once instead of once per `(family, weight)` query.

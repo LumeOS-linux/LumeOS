@@ -190,6 +190,8 @@ impl Bench {
             demo_scroll: None,
             account: ("Gabriel".into(), "G".into()),
             lights: lume_ui::lights::State::default(),
+            maximized: false,
+            title: private_title::Title::default(),
         };
         let _ = app.pages.show(section, &app.ctx);
 
@@ -732,6 +734,13 @@ fn libcosmic_button_layers_for_borderless_bordered_and_full_image() {
     assert_eq!(l5[1].quads, 1);
 }
 
+/// The focus's stops before the sidebar's search: the bar of the new look has
+/// the window's menu and its three buttons. To be none: they are to leave
+/// Tab in every program (`shell::window`).
+fn stops_of_the_frame() -> usize {
+    if widgets::nevoa() { 4 } else { 0 }
+}
+
 #[test]
 fn tab_and_enter_activates_button_in_settings() {
     let mut b = Bench::new(Section::Shortcuts);
@@ -748,9 +757,9 @@ fn tab_and_enter_activates_button_in_settings() {
     //   5..10. category pills (`All`, `Windows`, ...)
     // Tab 3 times to land directly on `+ New Shortcut` (without hitting Enter
     // on the sidebar search field, which triggers `Message::SearchSubmit`).
-    b.focus_next();
-    b.focus_next();
-    b.focus_next();
+    for _ in 0..stops_of_the_frame() + 3 {
+        b.focus_next();
+    }
     let enter = || {
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(Named::Enter),
@@ -991,9 +1000,9 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
 
     // 2. Tab + Enter reaches and activates the first virtualized application row.
     // Focus order: 1. sidebar search, 2. page search, 3. first app button.
-    b.focus_next();
-    b.focus_next();
-    b.focus_next();
+    for _ in 0..stops_of_the_frame() + 3 {
+        b.focus_next();
+    }
     let enter = Event::Keyboard(keyboard::Event::KeyPressed {
         key: Key::Named(Named::Enter),
         modified_key: Key::Named(Named::Enter),
@@ -1102,7 +1111,7 @@ fn shortcuts_virtual_list_scroll_search_tab_enter_and_return() {
     };
     // Skip sidebar search (1), page search (2), + New Shortcut (3), Reset All (4),
     // and the 6 category pills (5..10) -> focus 11 lands on the first shortcut row pill!
-    for _ in 0..11 {
+    for _ in 0..stops_of_the_frame() + 11 {
         b.focus_next();
     }
     let (msgs, _) = b.send(enter());
@@ -1489,4 +1498,186 @@ fn displays_f66_snapshot() {
         }
     }
     crate::lang::FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The title the window has or is about to have, whether its secret is drawn, and the picture.
+fn seen(b: &mut Bench) -> (String, bool, Vec<u8>) {
+    let id = b.app.win.expect("a window");
+    let drawn = b.app.pages.wifi().is_some_and(|p| p.draws_secret())
+        || b.app.pages.devices().is_some_and(|p| p.draws_secret());
+    (cosmic::ApplicationExt::title(&b.app, id).to_string(), drawn, b.screenshot())
+}
+
+/// A secret comes on the screen after the private title and leaves before it, however it leaves.
+#[test]
+fn a_secret_is_only_drawn_under_the_private_title() {
+    use pages::{devices, wifi};
+    use private_title::{PLAIN, PRIVATE};
+    let mut b = Bench::new(Section::Wifi);
+    let id = b.app.win.expect("a window");
+    let tell = |b: &mut Bench, m: Message| {
+        let _ = b.app.update(m);
+    };
+    let w = |m| Message::Page(PageMsg::Wifi(m));
+    let d = |m| Message::Page(PageMsg::Devices(m));
+    tell(&mut b, Message::Titled(id));
+
+    let password = |b: &mut Bench| {
+        tell(b, w(wifi::Msg::ShowPassword("Home".into())));
+        tell(b, w(wifi::Msg::PasswordLoaded("Home".into(), Some("hunter2-f98".into()))));
+        std::thread::sleep(Duration::from_millis(260));
+    };
+    // The network asks for its password, and one is typed.
+    let typed = |b: &mut Bench| {
+        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ok: false }));
+        tell(b, w(wifi::Msg::PasswordInput("hunter2-f98".into())));
+        std::thread::sleep(Duration::from_millis(260));
+    };
+    // (its name, the page, what shows it, what takes it away)
+    type Way = (&'static str, Section, Vec<Message>, Message);
+    let ways: Vec<Way> = vec![
+        ("the button", Section::Wifi, vec![w(wifi::Msg::ToggleRevealPassword)], w(wifi::Msg::ToggleRevealPassword)),
+        ("another page", Section::Wifi, vec![w(wifi::Msg::ToggleRevealPassword)], Message::Select(Section::About)),
+        ("a typed one", Section::Wifi, vec![w(wifi::Msg::ToggleConnectReveal)], w(wifi::Msg::ToggleConnectReveal)),
+        ("the pairing", Section::Devices, vec![d(devices::Msg::OpenPairModal)], Message::Select(Section::About)),
+    ];
+    for (name, section, show, away) in ways {
+        tell(&mut b, Message::Select(section));
+        if name == "a typed one" {
+            typed(&mut b);
+        } else if section == Section::Wifi {
+            password(&mut b);
+        }
+        let (_, drawn, _) = seen(&mut b);
+        assert!(!drawn, "{name}");
+        for m in show {
+            tell(&mut b, m);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // The title goes; the secret waits for it, and for a frame.
+        let (title, drawn, hidden) = seen(&mut b);
+        assert_eq!((title.as_str(), drawn), (PRIVATE, false), "{name}");
+        tell(&mut b, Message::Titled(id));
+        let (title, drawn, still) = seen(&mut b);
+        assert_eq!((title.as_str(), drawn), (PRIVATE, false), "{name}");
+        assert!(hidden == still, "{name}: something of it is drawn before its time");
+        tell(&mut b, Message::Drawn(id));
+        let (title, drawn, shown) = seen(&mut b);
+        assert_eq!((title.as_str(), drawn), (PRIVATE, true), "{name}");
+        assert!(shown != hidden, "{name}: the picture does not change with it");
+
+        // It goes at once; the title two frames later.
+        tell(&mut b, away);
+        for frame in 0..2 {
+            let (title, drawn, picture) = seen(&mut b);
+            assert_eq!((title.as_str(), drawn), (PRIVATE, false), "{name}, frame {frame}");
+            assert!(picture != shown, "{name}");
+            // Of another window (a menu's): it says nothing of this one.
+            tell(&mut b, Message::Drawn(window::Id::unique()));
+            tell(&mut b, Message::Drawn(id));
+        }
+        assert_eq!(seen(&mut b).0, PLAIN, "{name}");
+        tell(&mut b, Message::Titled(id));
+        tell(&mut b, Message::Select(Section::Wifi));
+        tell(&mut b, w(wifi::Msg::CloseDetails));
+    }
+
+    // The window closed with a password shown, and opened again.
+    tell(&mut b, Message::Select(Section::Wifi));
+    password(&mut b);
+    for m in [w(wifi::Msg::ToggleRevealPassword), Message::Titled(id), Message::Drawn(id)] {
+        tell(&mut b, m);
+    }
+    assert!(seen(&mut b).1);
+    tell(&mut b, Message::CloseRequested(id));
+    assert!(b.app.win.is_none() && !b.app.pages.wifi().unwrap().draws_secret());
+    let _ = b.app.show(None);
+    let (title, drawn, _) = seen(&mut b);
+    assert_eq!((title.as_str(), drawn), (PLAIN, false));
+    password(&mut b);
+    tell(&mut b, w(wifi::Msg::ToggleRevealPassword));
+    // Its first title has not come yet: nothing is shown until both have.
+    assert!(!seen(&mut b).1);
+    let id = b.app.win.unwrap();
+    for (event, drawn) in [(Message::Titled(id), false), (Message::Titled(id), false), (Message::Drawn(id), true)] {
+        tell(&mut b, event);
+        assert_eq!(seen(&mut b).1, drawn);
+    }
+    assert_eq!(seen(&mut b).0, PRIVATE);
+}
+
+/// A list opens as its field is pressed, and near the screen's end it may do so
+/// under the pointer: neither that click's release nor the second click of a
+/// double one is a choice.
+#[test]
+fn the_click_that_opens_a_list_picks_nothing_from_it() {
+    let button = |event: fn(mouse::Button) -> mouse::Event| Event::Mouse(event(mouse::Button::Left));
+    let mut b = Bench::new(Section::Multitasking);
+    let id = b.app.win.expect("window id");
+    let labels: Vec<String> = ["Left", "Center", "Right"].map(String::from).into();
+    let req = select::OpenRequest { select_id: u64::MAX, trigger: Rectangle::default(), labels, selected: Some(1) };
+    let size = select::popup_settings(id, id, &req).positioner.size.expect("the popup's size");
+    b.size = Size::new(size.0 as f32, size.1 as f32);
+    b.app.select_popup = Some(select::PopupState::new(id, req));
+    let [row, edge] = select::PopupState::first_row_and_edge();
+    b.cursor = mouse::Cursor::Available(row);
+    let chosen = |messages: &[Message]| messages.iter().any(|m| matches!(m, Message::SelectClick(0)));
+
+    let (messages, _) = b.send(button(mouse::Event::ButtonReleased));
+    assert!(!chosen(&messages), "the release of the press that opened it: {messages:?}");
+
+    b.send(button(mouse::Event::ButtonPressed));
+    let (messages, _) = b.send(button(mouse::Event::ButtonReleased));
+    if widgets::nevoa() {
+        assert!(chosen(&messages), "a click on a row: {messages:?}");
+        assert!(b.app.select_popup.is_some(), "too soon to be a choice");
+        b.cursor = mouse::Cursor::Available(edge);
+        let (messages, _) = b.send(button(mouse::Event::ButtonPressed));
+        assert!(!messages.iter().any(|m| matches!(m, Message::SelectClose)), "the menu's edge is the menu's: {messages:?}");
+        b.cursor = mouse::Cursor::Available(Point::new(2.0, 2.0));
+        let (messages, _) = b.send(button(mouse::Event::ButtonPressed));
+        assert!(messages.iter().any(|m| matches!(m, Message::SelectClose)), "a click on the shadow closes it: {messages:?}");
+    }
+}
+
+/// The value in use is in sight in the first frame of a long list: it is told
+/// to go there as it is about to be drawn, once.
+#[test]
+fn a_list_goes_to_its_chosen_row_before_it_is_drawn() {
+    let mut b = Bench::new(Section::DateTime);
+    let popup = b.app.win.expect("window id");
+    let labels: Vec<String> = (0..60).map(|i| format!("Zone {i}")).collect();
+    let req = select::OpenRequest { select_id: u64::MAX, trigger: Rectangle::default(), labels, selected: Some(40) };
+    let size = select::popup_settings(popup, popup, &req).positioner.size.expect("the popup's size");
+    b.size = Size::new(size.0 as f32, size.1 as f32);
+    let state = select::PopupState::new(popup, req);
+    assert!(state.scroll_offset_for(40) > 0.0, "the 40th is past the first ones");
+    b.app.select_popup = Some(state);
+    let shown = |messages: &[Message]| messages.iter().filter(|m| matches!(m, Message::SelectShown(id) if *id == popup)).count();
+    let (messages, _) = b.frame(16);
+    assert_eq!(shown(&messages), 1, "the first frame: {messages:?}");
+    let (messages, _) = b.frame(16);
+    assert_eq!(shown(&messages), 0, "the second: {messages:?}");
+    assert_eq!(b.app.update(Message::SelectShown(window::Id::unique())).units(), 0, "another window");
+    assert_eq!(b.app.update(Message::SelectShown(popup)).units(), 1, "the list's");
+}
+
+/// A name too long for its row gives way to the marks after it, which stay
+/// whole; one that fits has them right after it.
+#[test]
+fn a_long_name_leaves_its_marks_whole() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let lay = |head: f32| {
+        let head = cosmic::widget::Space::new().width(head).height(16);
+        let tail = cosmic::widget::Space::new().width(12).height(12);
+        let mut row: cosmic::Element<'_, ()> = crate::widgets::head_and_tail(head, tail, 6.0);
+        let mut tree = Tree::new(&row);
+        row.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(200.0, 40.0)))
+    };
+    let (short, long) = (lay(50.0), lay(500.0));
+    assert_eq!(short.children()[1].bounds(), Rectangle { x: 56.0, y: 2.0, width: 12.0, height: 12.0 });
+    assert_eq!(long.children()[0].bounds().width, 182.0);
+    assert_eq!(long.children()[1].bounds(), Rectangle { x: 188.0, y: 2.0, width: 12.0, height: 12.0 });
 }

@@ -208,6 +208,17 @@ pub enum Msg {
     SetRingDurationMs(f32),
 }
 
+/// What a style is called: in the new look, by what it is.
+fn style_name(style: SwitcherStyle) -> &'static str {
+    let new = match style {
+        SwitcherStyle::TahoeCards => "Cards",
+        SwitcherStyle::MacosIcons => "Icons",
+        SwitcherStyle::SpotlightList => "List",
+        SwitcherStyle::CoverStrip => "Strip",
+    };
+    crate::widgets::said(style.label(), new)
+}
+
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let cfg = SwitcherConfig::from_store(&ctx.store);
@@ -724,7 +735,7 @@ impl Page {
                 let inner = widget::column::with_children(vec![
                     mini,
                     text::<Msg>(
-                        style.label(),
+                        style_name(style),
                         12.0,
                         look.fg,
                         if active { Weight::Semibold } else { Weight::Medium },
@@ -794,7 +805,13 @@ impl Page {
                     ),
                     switch_row(
                         "Group windows by application",
-                        Some("Show one tile per app with window count badge (macOS Cmd+Tab behavior)".into()),
+                        Some(
+                            crate::widgets::said(
+                                "Show one tile per app with window count badge (macOS Cmd+Tab behavior)",
+                                "Show one tile per app with window count badge",
+                            )
+                            .into(),
+                        ),
                         profile.group_by_app,
                         Msg::SetGroupByApp,
                         look,

@@ -155,7 +155,7 @@ impl Preview {
         if !duration.is_finite() || duration <= 0.0 || !slider_width.is_finite() || slider_width <= 0.0 {
             return None;
         }
-        let secs = slider_secs(x, slider_width, duration);
+        let secs = slider_secs(x, slider_width, handle_width(), duration);
         let bucket = secs.round().max(0.0) as u64;
         self.hover = Some(Hover { secs, bucket, pointer_x, moved_at: Instant::now() });
 
@@ -301,13 +301,18 @@ impl Preview {
     }
 }
 
+/// How wide the seek bar's knob is, in the look in use.
+fn handle_width() -> f32 {
+    if crate::nevoa::on() { lume_ui::tokens::now().slider.tahoe_knob.0 } else { SLIDER_HANDLE_WIDTH }
+}
+
 /// Converts a slider-relative `x` to seconds, matching `iced_widget::Slider`'s
 /// handle-inset rail geometry.
-pub fn slider_secs(x: f32, width: f32, duration: f64) -> f64 {
+pub fn slider_secs(x: f32, width: f32, handle: f32, duration: f64) -> f64 {
     if !duration.is_finite() || duration <= 0.0 || !width.is_finite() || width <= 0.0 {
         return 0.0;
     }
-    let handle = SLIDER_HANDLE_WIDTH.min(width);
+    let handle = handle.min(width);
     let track = width - handle;
     let frac = if track > 0.0 {
         f64::from((x - handle / 2.0) / track).clamp(0.0, 1.0)
@@ -607,11 +612,24 @@ mod tests {
     #[test]
     fn slider_secs_matches_inset_rail() {
         let w = 226.0; // track = 200 px, inset = 13 px on each side
-        assert_eq!(slider_secs(0.0, w, 100.0), 0.0);
-        assert_eq!(slider_secs(13.0, w, 100.0), 0.0);
-        assert!((slider_secs(113.0, w, 100.0) - 50.0).abs() < 1e-6);
-        assert_eq!(slider_secs(213.0, w, 100.0), 100.0);
-        assert_eq!(slider_secs(226.0, w, 100.0), 100.0);
+        assert_eq!(slider_secs(0.0, w, SLIDER_HANDLE_WIDTH, 100.0), 0.0);
+        assert_eq!(slider_secs(13.0, w, SLIDER_HANDLE_WIDTH, 100.0), 0.0);
+        assert!((slider_secs(113.0, w, SLIDER_HANDLE_WIDTH, 100.0) - 50.0).abs() < 1e-6);
+        assert_eq!(slider_secs(213.0, w, SLIDER_HANDLE_WIDTH, 100.0), 100.0);
+        assert_eq!(slider_secs(226.0, w, SLIDER_HANDLE_WIDTH, 100.0), 100.0);
+    }
+
+    /// The preview says the time the seek bar goes to when pressed there, in
+    /// the look in use and in the new one.
+    #[test]
+    fn slider_secs_follows_the_knob_of_the_look() {
+        let new = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.slider.tahoe_knob.0;
+        assert!(new > 0.0 && new != SLIDER_HANDLE_WIDTH);
+        assert_eq!(handle_width(), if crate::nevoa::on() { new } else { SLIDER_HANDLE_WIDTH });
+        let w = 200.0 + new;
+        assert_eq!(slider_secs(new / 2.0, w, new, 100.0), 0.0);
+        assert!((slider_secs(new / 2.0 + 100.0, w, new, 100.0) - 50.0).abs() < 1e-6);
+        assert_eq!(slider_secs(w - new / 2.0, w, new, 100.0), 100.0);
     }
 
     #[test]

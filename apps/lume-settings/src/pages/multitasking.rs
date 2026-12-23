@@ -28,6 +28,7 @@ use serde_json::json;
 use super::Ctx;
 use crate::widgets::{card, fill, group, page, row, segmented_control, stepper, switch, switch_row, text};
 use lume_settings_core::multitasking::{self as mt, MultitaskingState};
+use lume_settings_core::store::Store;
 use lume_settings_core::workspaces::{self as ws, WorkspaceConfig, WorkspaceLayout};
 use lume_shell_core::hypr;
 
@@ -231,12 +232,44 @@ fn apply_hypr(request: String, label: &'static str) -> Task<Msg> {
     })
 }
 
+/// What the bar is drawn as: the user's pick, else the very tokens the bar
+/// takes for it (`topbar::TopbarConfig` of lume-bar).
+#[derive(Debug, PartialEq)]
+struct BarPick<'a> {
+    style: &'a str,
+    veil: bool,
+    veil_opacity: f32,
+}
+
+impl<'a> BarPick<'a> {
+    fn of(store: &'a Store) -> BarPick<'a> {
+        let t = &lume_ui::tokens::now().bar;
+        BarPick {
+            style: store.str("topbar_style", if t.transparent > 0.0 { "transparent" } else { "glass" }),
+            veil: store.bool("topbar_tahoe_scrim", t.veil > 0.0),
+            veil_opacity: store.f64("topbar_tahoe_scrim_opacity", f64::from(t.veil_opacity)).clamp(0.04, 0.75) as f32,
+        }
+    }
+}
+
+/// The veil's subtitle: the new bar keeps one where its words need it.
+fn veil_says() -> &'static str {
+    if lume_ui::tokens::now().nevoa() {
+        "Shade behind the bar. If off, some shade still appears where the wallpaper would make text hard to read."
+    } else {
+        "Subtle readability fade behind transparent topbar items"
+    }
+}
+
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             state: MultitaskingState::default(),
             force_split_labels: mt::FORCE_SPLIT_LABELS.iter().map(|s| (*s).to_string()).collect(),
-            topbar_style_labels: TOPBAR_STYLE_LABELS.iter().map(|s| (*s).to_string()).collect(),
+            topbar_style_labels: TOPBAR_STYLE_LABELS
+                .iter()
+                .map(|s| (if *s == "Transparent (Tahoe)" { crate::widgets::said(s, "Transparent") } else { *s }).to_string())
+                .collect(),
             tahoe_ink_labels: TAHOE_INK_KEYS
                 .iter()
                 .enumerate()
@@ -452,7 +485,8 @@ impl Page {
         let store = &ctx.store;
 
         // ---- TOPBAR & DYNAMIC ISLAND (live settings read by lume-bar via inotify)
-        let cur_bar_style = store.str("topbar_style", "glass");
+        let bar = BarPick::of(store);
+        let cur_bar_style = bar.style;
         let bar_style_idx = TOPBAR_STYLE_KEYS
             .iter()
             .position(|&k| k.eq_ignore_ascii_case(cur_bar_style))
@@ -462,10 +496,8 @@ impl Page {
             .iter()
             .position(|&k| k.eq_ignore_ascii_case(cur_tahoe_ink))
             .unwrap_or(0);
-        let tahoe_scrim = store.bool("topbar_tahoe_scrim", false);
-        let tahoe_scrim_opacity = self
-            .topbar_scrim_opacity
-            .unwrap_or(store.f64("topbar_tahoe_scrim_opacity", 0.22).clamp(0.04, 0.75) as f32);
+        let tahoe_scrim = bar.veil;
+        let tahoe_scrim_opacity = self.topbar_scrim_opacity.unwrap_or(bar.veil_opacity);
         let topbar_border = store.bool("topbar_border", true);
         let topbar_radius = self.topbar_radius.unwrap_or(store.f64("topbar_radius", 11.0).clamp(6.0, 16.0) as f32);
         let topbar_margin = self.topbar_margin.unwrap_or(store.f64("topbar_margin", 6.0).clamp(0.0, 16.0) as f32);
@@ -476,7 +508,13 @@ impl Page {
         let mut topbar_rows: Vec<Element<'a, Msg>> = vec![
             row(
                 "Topbar style",
-                Some("Choose Tahoe bar-less, frosted glass, separated islands, floating or solid".into()),
+                Some(
+                    crate::widgets::said(
+                        "Choose Tahoe bar-less, frosted glass, separated islands, floating or solid",
+                        "Choose bar-less, frosted glass, separated islands, floating or solid",
+                    )
+                    .into(),
+                ),
                 bar_select,
                 look,
             ),
@@ -491,14 +529,14 @@ impl Page {
             let ink_select =
                 crate::widgets::select(&self.tahoe_ink_labels, Some(tahoe_ink_idx), Msg::TahoeInk, look);
             topbar_rows.push(row(
-                "Tahoe text & icon ink",
+                crate::widgets::said("Tahoe text & icon ink", "Text & icon ink"),
                 Some("Auto adapts to the top band of your current wallpaper".into()),
                 ink_select,
                 look,
             ));
             topbar_rows.push(switch_row(
                 "Top gradient scrim",
-                Some("Subtle readability fade behind transparent topbar items".into()),
+                Some(veil_says().into()),
                 tahoe_scrim,
                 |on| Msg::TopbarBool("topbar_tahoe_scrim", on),
                 look,
@@ -723,16 +761,16 @@ impl Page {
         let scratchpad_card = card(vec![row("Special workspace opacity", None, dim_stepper, look)], look);
 
         let mut blocks = vec![
-            crate::widgets::group_flush("TOPBAR", topbar_card, look),
-            group("TOPBAR MODULES", topbar_modules_card, look),
-            group("WORKSPACES", workspaces_card, look),
+            crate::widgets::group_flush("Topbar", topbar_card, look),
+            group("Topbar Modules", topbar_modules_card, look),
+            group("Workspaces", workspaces_card, look),
         ];
         if !hypr::is_lume_comp() {
-            blocks.push(group("LAYOUT", layout_card, look));
+            blocks.push(group("Layout", layout_card, look));
         }
-        blocks.push(group("ALWAYS ON EVERY WORKSPACE", pin_card, look));
+        blocks.push(group("Always on Every Workspace", pin_card, look));
         if !hypr::is_lume_comp() {
-            blocks.push(group("SCRATCHPAD", scratchpad_card, look));
+            blocks.push(group("Scratchpad", scratchpad_card, look));
         }
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
         page(blocks)
@@ -746,7 +784,6 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lume_settings_core::store::Store;
 
     #[test]
     fn topbar_bool_keeps_store_and_skips_mirror_when_write_fails() {
@@ -768,5 +805,49 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ broken");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page over `json`, in a file of its own.
+    fn over(name: &str, json: &str) -> (std::path::PathBuf, Ctx) {
+        let file = std::env::temp_dir().join(format!("lume-settings-bar-{name}-{}.json", std::process::id()));
+        std::fs::write(&file, json).unwrap();
+        let look = crate::look::Look::new(true, cosmic::iced::Color::WHITE);
+        let ctx = Ctx { store: Store::open(&file), look, goto: None, page_scroll: super::super::PageScroll::default() };
+        (file, ctx)
+    }
+
+    #[test]
+    fn what_was_never_picked_is_what_the_bar_does() {
+        let (file, ctx) = over("none", "{}");
+        let as_built = if lume_ui::tokens::now().nevoa() {
+            BarPick { style: "transparent", veil: true, veil_opacity: 0.25 }
+        } else {
+            BarPick { style: "glass", veil: false, veil_opacity: 0.22 }
+        };
+        assert_eq!(BarPick::of(&ctx.store), as_built);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn what_was_picked_stays_whatever_the_look() {
+        for (style, veil, opacity) in [("glass", false, 0.5), ("transparent", true, 0.04), ("solid", true, 0.75)] {
+            let json = format!(r#"{{"topbar_style":"{style}","topbar_tahoe_scrim":{veil},"topbar_tahoe_scrim_opacity":{opacity}}}"#);
+            let (file, ctx) = over("picked", &json);
+            assert_eq!(BarPick::of(&ctx.store), BarPick { style, veil, veil_opacity: opacity });
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn opening_the_page_writes_nothing_and_a_pick_does() {
+        let (file, mut ctx) = over("open", "{}");
+        let (mut page, _) = Page::new(&ctx);
+        let _ = page.shown(&ctx);
+        drop(page.view(&ctx));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        assert_eq!(ctx.store.get("topbar_style"), None);
+        let _ = page.update(Msg::TopbarStyle(1), &mut ctx);
+        assert_eq!(Store::open(&file).str("topbar_style", ""), TOPBAR_STYLE_KEYS[1]);
+        std::fs::remove_file(file).unwrap();
     }
 }

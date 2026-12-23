@@ -39,6 +39,60 @@ impl Set {
     }
 }
 
+/// Whether the compositor's glass is of the values built in here, by the hash
+/// it tells (`popup_glass` in its answer to `popup_tones`): with others, the
+/// sheet a program draws and the glass under it would not agree. The one
+/// place that is settled. None: it tells none, as those of before the hash,
+/// which were all built with today's.
+pub fn glass_agrees(theirs: Option<&str>) -> bool {
+    agrees(theirs, values::popup_glass::STAMP, values::VISUAL == "hoje")
+}
+
+/// [`glass_agrees`], from the compositor running, which is remembered: only
+/// for the answer of the one this program is drawn by.
+pub fn glass_heard(theirs: Option<&str>) -> bool {
+    let agrees = glass_agrees(theirs);
+    FOREIGN.store(theirs.is_some() && !agrees, std::sync::atomic::Ordering::Relaxed);
+    agrees
+}
+
+/// Whether the compositor running told that its glass is of other values.
+pub fn glass_foreign() -> bool {
+    FOREIGN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static FOREIGN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn agrees(theirs: Option<&str>, stamp: &str, silent: bool) -> bool {
+    theirs.map_or(silent, |theirs| theirs == stamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_glass_of_other_values_is_remembered() {
+        assert!(!glass_heard(Some("0123456789abcdef")) && glass_foreign());
+        assert_eq!(glass_heard(None), glass_agrees(None));
+        assert!(!glass_foreign(), "it told none");
+        glass_heard(Some("0123456789abcdef"));
+        assert!(glass_heard(Some(values::popup_glass::STAMP)) && !glass_foreign());
+    }
+
+    #[test]
+    fn the_glass_is_used_only_with_the_same_values() {
+        for silent in [true, false] {
+            assert!(agrees(Some("00c0ffee00c0ffee"), "00c0ffee00c0ffee", silent));
+            assert!(!agrees(Some("0123456789abcdef"), "00c0ffee00c0ffee", silent));
+            assert!(!agrees(Some(""), "00c0ffee00c0ffee", silent));
+        }
+        assert!(agrees(None, "00c0ffee00c0ffee", true), "from before the hash, with today's values");
+        assert!(!agrees(None, "00c0ffee00c0ffee", false), "and with the new ones");
+        assert!(glass_agrees(Some(values::popup_glass::STAMP)));
+    }
+}
+
 /// The set in use when it is not the one built in.
 static NOW: AtomicPtr<Set> = AtomicPtr::new(std::ptr::null_mut());
 

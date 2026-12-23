@@ -101,7 +101,9 @@ mod tests {
         assert_eq!(read(r#"{"popup_transparency":"x"}"#), (None, BLUR_STRENGTH_DEFAULT));
         // The owner's defaults (22/12), as lume-comp has them: `Tint::BASE` and the popups' line
         // of `OWN_STRENGTH` (its test `the_popup_defaults_are_the_clients`).
-        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (0.55, 6));
+        // The new look's sheet is more opaque, by its tokens.
+        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.55 } else { 0.86 };
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, 6));
     }
 
     /// The Spotlight's blur is its own key, 8 unless it says otherwise, in

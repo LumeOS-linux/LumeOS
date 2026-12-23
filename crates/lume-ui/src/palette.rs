@@ -37,7 +37,9 @@ const fn plain(p: Paint) -> Color {
 }
 
 /// The frame of the shell's cards (`frame.rs`): the line, and the rim
-/// inside it, both opaque whatever the panel's opacity.
+/// inside it, both opaque whatever the panel's opacity. A sheet of `nevoa`
+/// has a line and no rim ([`FrameColors::rimless`]): `inner` is clear, and
+/// `outer` is laid over the panel, as see-through as it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameColors {
     pub outer: Color,
@@ -49,6 +51,15 @@ impl FrameColors {
     /// some of the way to white (`[palette.frame]`).
     pub fn new(dark: bool, panel: Color) -> Self {
         Self::of(tokens::now(), dark, panel)
+    }
+
+    /// A line alone, `line` over the panel.
+    pub fn line(line: Color) -> Self {
+        Self { outer: line, inner: Color::TRANSPARENT }
+    }
+
+    pub fn rimless(&self) -> bool {
+        self.inner.a <= 0.0
     }
 
     fn of(set: &Set, dark: bool, panel: Color) -> Self {
@@ -134,8 +145,14 @@ pub struct Palette {
     pub picture: PictureColors,
     /// Of a dark wallpaper and of a light one, whatever the theme is.
     pub bar: Pair<BarColors>,
+    /// The wallpaper of a login without one, top to bottom.
+    pub wall: [Color; 3],
     /// What it writes on, which `sheet` and `card` set.
     pub place: Place,
+    /// Its values are the set `nevoa`'s.
+    pub nevoa: bool,
+    /// The accent is one the user picked, not the set's.
+    pub picked: bool,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
@@ -169,6 +186,18 @@ pub fn popup_alpha(shell_opacity: f32, blur_enabled: bool) -> f32 {
     }
 }
 
+/// Whether the cards of popups are opaque until the material is on them: in
+/// `nevoa`, whose sheet is glass of its own values or solid; and in `hoje`
+/// under a compositor whose glass is of others.
+fn solid_cards(set: &Set) -> bool {
+    set.nevoa() || lume_tokens::glass_foreign()
+}
+
+/// [`popup_alpha`] of a card without the material, with the tokens of `set`.
+pub fn card_alpha(set: &Set, shell_opacity: f32, blur_enabled: bool) -> f32 {
+    popup_alpha(shell_opacity, blur_enabled && !solid_cards(set))
+}
+
 impl PopupSurface {
     pub fn new(dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
         Self::of(tokens::now(), dark, shell_opacity, blur_enabled)
@@ -176,6 +205,7 @@ impl PopupSurface {
 
     /// Of the tokens of `set`.
     pub fn of(set: &Set, dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
+        let blur_enabled = blur_enabled && !solid_cards(set);
         let a = popup_alpha(shell_opacity, blur_enabled);
         let of = |p: Pair<Paint>, blurred| match p.get(dark) {
             Paint::Color { blurred: c, .. } if blurred => color(c),
@@ -264,6 +294,9 @@ pub enum Place {
     Sheet,
     /// A card on that sheet.
     Card,
+    /// A window's own glass, its bar's and its side's: the compositor holds
+    /// nothing there, whatever is behind ([`crate::sidebar::on_glass`]).
+    Window,
 }
 
 /// A sheet and the card on it (`shell::sheet`).
@@ -290,6 +323,12 @@ pub struct MarkColors {
     pub recording: Color,
     pub focus: Color,
     pub music: Color,
+    /// White is written on these: Night Light on, Do Not Disturb on, the day
+    /// it is, a capture's plate.
+    pub warm: Color,
+    pub dnd: Color,
+    pub today: Color,
+    pub capture: Color,
 }
 
 /// On a picture, whatever it is.
@@ -398,7 +437,7 @@ impl Palette {
         let shell = shell_opacity.clamp(0.0, 1.0);
         let surface = if blur_enabled { 1.0 - (1.0 - shell) * (1.0 - shell) } else { 1.0 };
         // Unified popup/card alpha across lume-bar, lume-launcher-ui and lume-settings.
-        let glass = popup_alpha(shell, blur_enabled);
+        let glass = card_alpha(set, shell, blur_enabled);
         let panel_a = if blur_enabled { shell.clamp(0.50, 1.0) } else { 1.0 };
         let plate_a = if blur_enabled { shell } else { 1.0 };
         let with = |c: Color, a: f32| Color { a, ..c };
@@ -550,6 +589,10 @@ impl Palette {
                 recording: paint(values.mark.recording),
                 focus: paint(values.mark.focus),
                 music: paint(values.mark.music),
+                warm: paint(values.mark.warm),
+                dnd: paint(values.mark.dnd),
+                today: paint(values.mark.today),
+                capture: paint(values.mark.capture),
             },
             picture: PictureColors {
                 plate: paint(values.picture.plate),
@@ -557,7 +600,10 @@ impl Palette {
                 ink: paint(values.picture.ink),
             },
             bar: Pair { dark: bar(true), light: bar(false) },
+            wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
             place: Place::Solid,
+            nevoa: set.nevoa(),
+            picked: !own,
             glass: None,
             tokens: 0,
         }
@@ -621,6 +667,12 @@ pub fn popup_shadow_ceiling(opacity: f32) -> f32 {
 /// `WITHOUT`), so that the bar draws the card lume-comp expects. The top bar
 /// itself (`lume_bar`) is one too, as lume-comp has it since 21/12.
 pub fn is_popup_namespace(namespace: &str) -> bool {
+    is_popup_of(namespace, tokens::now().nevoa())
+}
+
+fn is_popup_of(namespace: &str, nevoa: bool) -> bool {
+    /// Opaque in `hoje`.
+    const NEVOA: &[&str] = &["lume_display_identify", "lume_fps_hud"];
     const POPUPS: &[&str] = &[
         "lume_bar",
         "lume_control_centre",
@@ -658,7 +710,7 @@ pub fn is_popup_namespace(namespace: &str) -> bool {
         && !namespace.ends_with("_scrim")
         && !namespace.ends_with("_warm")
         && !WITHOUT.contains(&namespace)
-        && (POPUPS.contains(&namespace) || ENDINGS.iter().any(|end| namespace.ends_with(end)))
+        && (POPUPS.contains(&namespace) || (nevoa && NEVOA.contains(&namespace)) || ENDINGS.iter().any(|end| namespace.ends_with(end)))
 }
 
 /// The desktop's widgets (lume-desktop): a lens of lume-comp (F65) that it
@@ -675,6 +727,15 @@ pub fn is_tinted_namespace(namespace: &str) -> bool {
     namespace == WIDGET_NAMESPACE
         || is_popup_namespace(namespace)
         || namespace.strip_suffix("/part").is_some_and(|of| of.starts_with("lume_") && !of.contains('/'))
+}
+
+/// Whether the layer of `namespace` has no glass under it while its popups'
+/// material is off and their cards are solid ([`crate::tone::popups_solid`]).
+/// Those of the material alone: one with a glass and a tint of its own (the
+/// Dock, the island, Launchpad's veil) keeps it, and so does the top bar,
+/// which is not a card and stays clear.
+pub fn is_solid_namespace(namespace: &str) -> bool {
+    is_tinted_namespace(namespace) && namespace != "lume_bar"
 }
 
 /// `a` to `b` by `t`, every channel (straight alpha).
@@ -1173,6 +1234,96 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
     Color { r, g, b, a: accent.a }
 }
 
+/// The least contrast (WCAG) of words.
+pub const READS: f64 = 4.5;
+/// And of a mark, or an icon.
+pub const SEEN: f64 = 3.0;
+/// The least there is left of a plate on a window's glass.
+const FAINTEST: f32 = 1.0 / 3.0;
+
+/// `ink` with a contrast of `least` on all of `under`: itself if it has it,
+/// else its hue at the nearest lightness that does; `or`, where none does.
+///
+/// Over `glass`, `under` is only the worst of what there may be, and `or` the
+/// whole ink: what reads there from its side of it reads on all the rest, and
+/// from the other side it would be lost on some of it. On a popup that worst
+/// is what lume-comp holds the glass to ([`Palette::worst_sheet`]), not white
+/// or black themselves: at 70 % and less, were its `ceiling` and `floor` let
+/// go, some of what is found here would not reach `least`.
+fn readable(ink: Color, under: &[Color], least: f64, or: Color, glass: bool) -> Color {
+    let light = |c: Color| contrast(c, as_light(0.0));
+    let sided = |c: Color, u: Color| !glass || (light(c) > light(u)) == (light(or) > light(u));
+    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= least && sided(c, *u));
+    if reads(ink) {
+        return ink;
+    }
+    let [l, a, b] = oklab(ink);
+    let chroma = a.hypot(b);
+    let (chroma, hue) = if chroma < 1e-6 { (0.0, 0.0) } else { (chroma, b.atan2(a)) };
+    // As it is drawn, in 8 bits.
+    let at = |l: f64| {
+        let [r, g, b] = in_gamut(l, chroma, hue).map(|x| ((encode(x) * 255.0).round() / 255.0) as f32);
+        Color { r, g, b, a: ink.a }
+    };
+    let toward = |end: f64| {
+        reads(at(end)).then(|| {
+            let (mut near, mut far) = (l, end);
+            for _ in 0..12 {
+                let mid = (near + far) / 2.0;
+                if reads(at(mid)) { far = mid } else { near = mid }
+            }
+            far
+        })
+    };
+    match (toward(1.0), toward(0.0)) {
+        (Some(up), Some(down)) => at(if up - l <= l - down { up } else { down }),
+        (Some(only), None) | (None, Some(only)) => at(only),
+        (None, None) => or,
+    }
+}
+
+/// As light as `v`, 0 to 1.
+fn as_light(v: f32) -> Color {
+    Color::from_rgb(v, v, v)
+}
+
+/// `ink` with a contrast of `least` on all of `under`: itself if it has it,
+/// else as little of the way to `whole` as it takes, or `whole`.
+///
+/// For an ink on glass of a program's own, `under` is that glass over both
+/// ends of what there may be behind it, black and white. An ink between the
+/// two could read on both and not on what is between them: it has to start on
+/// the side `whole` is on. Where a [`Palette`] writes, it does this by itself
+/// ([`Palette::on_row`], [`Palette::subtle_on`]).
+pub fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
+    // As it is drawn, in 8 bits.
+    let at = |t: f32| {
+        let c = mix(ink, whole, t);
+        let bits = |v: f32| (v * 255.0).round() / 255.0;
+        Color { r: bits(c.r), g: bits(c.g), b: bits(c.b), a: c.a }
+    };
+    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= least);
+    if reads(ink) {
+        return ink;
+    }
+    if !reads(at(1.0)) {
+        return whole;
+    }
+    let (mut near, mut far) = (0.0, 1.0);
+    for _ in 0..8 {
+        let mid = (near + far) / 2.0;
+        if reads(at(mid)) { far = mid } else { near = mid }
+    }
+    at(far)
+}
+
+/// [`toward`] on `glass`, the colour and the opacity a program draws over what
+/// it does not know: `ink` as it reads (`least`) with black behind it and with
+/// white. `whole` is the ink of that glass's tone, and `ink` is of the same.
+pub fn on_any_ground(ink: Color, whole: Color, glass: Color, least: f64) -> Color {
+    toward(ink, whole, &[0.0, 1.0].map(|behind| over(as_light(behind), glass, glass.a)), least)
+}
+
 /// The colour of OKLCH lightness `l` and hue `hue`, with `chroma` or as much
 /// of it as sRGB has at that lightness, in linear sRGB.
 fn in_gamut(l: f64, chroma: f64, hue: f64) -> [f64; 3] {
@@ -1241,8 +1392,12 @@ impl Palette {
     #[must_use]
     pub fn on_sheet(mut self) -> Palette {
         // Only the glass changes what reads; in `hoje`, nothing does.
-        if self.glass.is_some() && tokens::now().nevoa() {
+        if self.glass.is_some() && self.nevoa {
             self.place = Place::Sheet;
+            if !self.dark {
+                // The faintest ink does not read on the light glass.
+                self.control.ink_3 = self.fg_subtle;
+            }
         }
         self
     }
@@ -1256,15 +1411,167 @@ impl Palette {
         self
     }
 
-    /// The ink of what is written in `color` on its own soft plate, or on a
-    /// field: over glass, not every one of them reads.
-    pub(crate) fn on_soft(&self, color: Color) -> Color {
+    /// The palette to write with on a window's glass, where `tint` is all there
+    /// is over what is behind it. How clear that is was chosen by the user: here
+    /// the inks go as near the whole one as it takes to read on the worst there
+    /// can be, and a plate under them is weakened where even the whole ink would
+    /// not. Itself where nothing shows through, and in `hoje`.
+    #[must_use]
+    pub(crate) fn on_window(mut self, tint: Color) -> Palette {
+        if !self.nevoa || tint.a >= 1.0 || self.place == Place::Window {
+            return self;
+        }
+        self.place = Place::Window;
+        self.card.bg = tint;
+        let was = self;
+        let c = &mut self.control;
+        for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.chosen] {
+            *plate = was.weakened(*plate, READS);
+        }
+        // Only a glyph is on this one.
+        self.window.pressed = was.weakened(self.window.pressed, SEEN);
+        let plain = |ink: Color| was.on_plates(ink, &[Color::TRANSPARENT], READS, false);
+        self.fg_subtle = plain(self.fg_subtle);
+        self.control.ink_3 = plain(self.control.ink_3);
+        (self.danger, self.success, self.warn) = (plain(self.danger), plain(self.success), plain(self.warn));
+        self
+    }
+
+    /// `plate`, as strong as the whole ink still reads on it (`least`), and
+    /// never under [`FAINTEST`] of itself: it has to be seen too.
+    fn weakened(&self, plate: Color, least: f64) -> Color {
+        let at = |share: f32| Color { a: plate.a * share, ..plate };
+        let reads = |c: Color| self.under(&[c], false).iter().all(|u| contrast(self.fg, *u) >= least);
+        if reads(plate) {
+            return plate;
+        }
+        let (mut near, mut far) = (FAINTEST, 1.0);
+        if reads(at(near)) {
+            for _ in 0..8 {
+                let mid = (near + far) / 2.0;
+                if reads(at(mid)) { near = mid } else { far = mid }
+            }
+        }
+        at(near)
+    }
+
+    /// The ink of what is written in `color` on `plate`, soft: over glass, not
+    /// every one of them reads. Where it is kept, it goes as little towards the
+    /// whole ink as it takes to be read under the pointer too; an accent the
+    /// user picked, lighter or darker on a page and towards that ink on glass.
+    pub fn on_soft(&self, color: Color, plate: Color) -> Color {
+        self.on_soft_plate(color, plate, true)
+    }
+
+    /// [`Palette::on_soft`], on a plate that has no veil under the pointer: a
+    /// label's, a menu's line that closes.
+    pub(crate) fn on_still(&self, color: Color, plate: Color) -> Color {
+        self.on_soft_plate(color, plate, false)
+    }
+
+    /// The secondary ink on `plate`, which over glass takes from what it reads.
+    pub fn subtle_on(&self, plate: Color) -> Color {
+        self.on_plates(self.fg_subtle, &[plate], READS, false)
+    }
+
+    /// `color`, written or drawn straight where this palette writes, on a row
+    /// that takes the veil under the pointer: at `least` ([`READS`] for words,
+    /// [`SEEN`] for a mark) in both, as near to itself as that lets it be.
+    /// Itself on a page, but for an accent the user picked, and always in `hoje`.
+    /// Not while the row is pressed, whose veil is a little stronger.
+    pub fn on_row(&self, color: Color, least: f64) -> Color {
+        self.on_plates(color, &[Color::TRANSPARENT], least, true)
+    }
+
+    /// The check of what is chosen, in a menu or in a list: the accent, at
+    /// [`SEEN`] at rest and on what is under the pointer, in one colour.
+    pub fn mark(&self) -> Color {
+        let c = &self.control;
+        match self.place {
+            // A page's, and `hoje`'s.
+            Place::Solid => self.accent_text(),
+            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base], SEEN, false),
+            Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill], SEEN, false),
+        }
+    }
+
+    fn on_soft_plate(&self, color: Color, plate: Color, pointed: bool) -> Color {
         let reads = match self.place {
-            Place::Solid => true,
+            Place::Solid | Place::Window => true,
             Place::Sheet => self.dark && color != self.accent,
             Place::Card => !self.dark,
         };
-        if reads { color } else { self.fg }
+        if reads {
+            return self.on_plates(color, &[plate], READS, pointed);
+        }
+        if !(self.nevoa && self.picked && color == self.accent) || self.turning() {
+            return self.fg;
+        }
+        // On the plate of an accent nearly as light as the whole ink (or as
+        // dark, on the light one), a little more than that.
+        toward(self.fg, as_light(self.far()), &self.under(&[plate], true), READS)
+    }
+
+    /// The same of an icon. On a page it is the word's, as one; over glass,
+    /// where the word may not be in `color`, it still is, at 3:1.
+    pub fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
+        if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN, true) }
+    }
+
+    /// `color` as it reads (`least`) on every one of `plates`, at rest and, if
+    /// it is `pointed` at, under the pointer, where this palette writes.
+    pub(crate) fn on_plates(&self, color: Color, plates: &[Color], least: f64, pointed: bool) -> Color {
+        let picked = self.picked && color == self.accent;
+        // Today's are as they are, and so are the drawing's on a page. A sheet
+        // that is turning is read when it gets there.
+        if !self.nevoa || (!picked && (self.place == Place::Solid || self.turning())) {
+            return color;
+        }
+        let under = self.under(plates, pointed || (picked && least >= READS));
+        if picked { readable(color, &under, least, self.fg, self.place != Place::Solid) } else { toward(color, self.fg, &under, least) }
+    }
+
+    /// Between the two tones of the glass.
+    fn turning(&self) -> bool {
+        self.glass.is_some_and(|g| g.tone > 0.0 && g.tone < 1.0)
+    }
+
+    /// What is seen under an ink on each of `plates`, where this palette
+    /// writes, at rest and, if it is `pointed` at, under the pointer.
+    pub(crate) fn under(&self, plates: &[Color], pointed: bool) -> Vec<Color> {
+        let page = self.sheet.solid;
+        let grounds = match self.place {
+            // The page, and a card on it.
+            Place::Solid => vec![page, over(page, self.sheet.card_solid, self.sheet.card_solid.a)],
+            Place::Sheet => vec![self.worst_sheet()],
+            Place::Window => vec![over(as_light(self.far()), self.card.bg, self.card.bg.a)],
+            Place::Card => vec![over(self.worst_sheet(), self.sheet.card, self.sheet.card.a)],
+        };
+        let on = |ground: Color| {
+            plates.iter().flat_map(move |plate| {
+                let rest = over(ground, *plate, plate.a);
+                let veiled = over(rest, self.control.fill, self.control.fill.a);
+                [rest, if pointed { veiled } else { rest }]
+            })
+        };
+        grounds.into_iter().flat_map(on).collect()
+    }
+
+    /// The end of light this theme's ink is on: 1 in the dark, 0 in the light.
+    fn far(&self) -> f32 {
+        f32::from(u8::from(self.dark))
+    }
+
+    /// The sheet over what it reads worst on: white under a dark one, black
+    /// under a light one. Clearer than the drawing's, no worse than lume-comp
+    /// lets the two together be ([popup_glass] `ceiling` and `floor`).
+    fn worst_sheet(&self) -> Color {
+        use lume_tokens::values::popup_glass::{CEILING, FLOOR};
+        let bg = self.card.bg;
+        let sheet = over(as_light(self.far()), bg, bg.a);
+        let held = as_light(encode(f64::from(if self.dark { CEILING } else { FLOOR })) as f32);
+        let past = if self.dark { sheet.r > held.r } else { sheet.r < held.r };
+        if past { held } else { sheet }
     }
 
     /// `ink`, written or drawn on a plate that is off, where plate and ink
@@ -1274,11 +1581,29 @@ impl Palette {
         over(Color { a: 1.0, ..self.card.bg }, ink, ink.a * share)
     }
 
+    /// The accent of an edge: of what has the focus, or takes what is dropped.
+    /// On a window's glass it is seen as a mark is ([`Palette::mark`]).
+    pub(crate) fn edge_accent(&self) -> Color {
+        if self.place == Place::Window { self.mark() } else { self.accent }
+    }
+
     /// The accent as the colour of text: on the popups' material
     /// ([`PopupGlass::accent_text`]) its variant for the glass's tone, else
     /// the accent itself.
     pub fn accent_text(&self) -> Color {
-        self.glass.map_or(self.accent, |g| g.accent_text(self.accent))
+        if self.place == Place::Card && self.dark {
+            return self.fg;
+        }
+        match self.glass {
+            Some(g) if self.nevoa => self.on_plates(g.accent_text(self.accent), &[Color::TRANSPARENT], READS, false),
+            Some(g) => g.accent_text(self.accent),
+            // On a page, and on a raised control: a menu's line that is lit.
+            None if self.nevoa => {
+                let c = &self.control;
+                self.on_plates(self.accent, &[Color::TRANSPARENT, c.top, c.base], READS, true)
+            }
+            None => self.accent,
+        }
     }
 
     /// This palette with the popups' material on at `opacity` (None: off).
@@ -1297,7 +1622,15 @@ impl Palette {
     /// its card, text, plates, discs and tracks of the material. This very
     /// palette while the material is off.
     pub fn popup_look(&self, tone: f32) -> Palette {
+        self.popup_look_of(tokens::now(), tone)
+    }
+
+    /// The same, with the tokens of `set`, those of this palette.
+    pub fn popup_look_of(&self, set: &Set, tone: f32) -> Palette {
         let Some(opacity) = self.popup_opacity else { return *self };
+        if self.nevoa {
+            return self.sheet_look(set, opacity, tone);
+        }
         let g = PopupGlass::new(opacity, tone);
         let mut p = *self;
         p.dark = g.tone >= 0.5;
@@ -1353,11 +1686,137 @@ impl Palette {
         p.link = mix(Color::from_rgb8(0x1A, 0x6F, 0xD8), Color::from_rgb8(0x6E, 0xB2, 0xE8), g.tone);
         p
     }
+
+    /// In `nevoa` a popup is drawn as anything else is, in the theme of its
+    /// tone: only the sheet is the glass's. While it turns, the sheet and
+    /// the inks go from one theme to the other and the rest changes half way.
+    fn sheet_look(&self, set: &Set, opacity: f32, tone: f32) -> Palette {
+        let factory = |dark: bool| plain(set.palette.accent.get(dark));
+        // An accent the user picked is the same on both themes.
+        let accent = |dark: bool| if self.accent == factory(self.dark) { factory(dark) } else { self.accent };
+        let of = |dark: bool| Palette::of(set, dark, accent(dark), self.shell, true);
+        let (light, dark) = (of(false), of(true));
+        let mut g = PopupGlass::new(opacity, tone);
+        let gray = |v: f32| Color { r: v / 255.0, g: v / 255.0, b: v / 255.0, a: g.opacity };
+        let sheet = set.popup_glass.gray;
+        let bg = mix(gray(sheet.light), gray(sheet.dark), g.tone);
+        let fg = mix(light.fg, dark.fg, g.tone);
+        let fg_subtle = mix(light.fg_subtle, dark.fg_subtle, g.tone);
+        (g.card, g.fg, g.fg_subtle, g.fg_on_bubble) = (bg, fg, fg_subtle, fg_subtle);
+        let p = if g.tone >= 0.5 { dark } else { light };
+        let card = CardColors {
+            bg,
+            frame: FrameColors::line(p.sheet.line),
+            shadow: p.sheet.shadow,
+            ..p.card
+        };
+        Palette { card, fg, fg_subtle, glass: Some(g), popup_opacity: self.popup_opacity, tokens: self.tokens, ..p }
+    }
 }
 
 #[cfg(test)]
 mod popup_material {
     use super::*;
+
+    /// With today's values, whichever were built in: `nevoa` draws a popup
+    /// another way.
+    fn today(dark: bool, accent: Color, shell: f32, blur: bool) -> Palette {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"hoje\"\n").unwrap().set;
+        Palette::of(&set, dark, accent, shell, blur)
+    }
+
+    /// As little of the way as it takes: a step less does not read, what reads
+    /// is itself, and where nothing does it is the whole ink.
+    #[test]
+    fn an_ink_goes_no_farther_to_the_whole_one_than_it_takes_to_read() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, plain(set.palette.accent.get(dark)), 1.0, false);
+            let gray = as_light(set.popup_glass.gray.get(dark) / 255.0);
+            let under = [0.0, 1.0].map(|v| over(as_light(v), gray, 0.74));
+            let least = |c: Color| under.iter().map(|u| contrast(c, *u)).fold(f64::MAX, f64::min);
+            let ink = toward(p.success, p.fg, &under, READS);
+            assert!(least(p.success) < READS, "dark {dark}: there is something to do");
+            assert!((READS..READS + 0.15).contains(&least(ink)), "dark {dark}: {ink:?} is {:.2}", least(ink));
+            assert_eq!(toward(ink, p.fg, &under, READS), ink);
+            assert_eq!(toward(p.success, p.fg, &under, 21.0), p.fg);
+            assert_eq!(on_any_ground(p.success, p.fg, Color { a: 0.74, ..gray }, READS), ink, "the same, of the glass");
+        }
+    }
+
+    /// The sheet is the token's gray, as opaque as Settings says, and the
+    /// rest is the theme's of its tone; half way it is between the two.
+    #[test]
+    fn in_nevoa_a_popup_is_the_theme_of_its_tone_on_a_sheet() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let of = |dark: bool, accent: Color| Palette::of(&set, dark, accent, 0.9, true);
+        let own = |dark: bool| plain(set.palette.accent.get(dark));
+        for shell_dark in [true, false] {
+            let p = of(shell_dark, own(shell_dark)).with_popup_material(Some(0.7));
+            for (tone, dark, gray) in [(0.0, false, 244), (1.0, true, 31)] {
+                let look = p.popup_look_of(&set, tone);
+                let theme = of(dark, own(dark));
+                assert_eq!(look.card.bg.into_rgba8()[..3], [gray; 3]);
+                assert_eq!((look.card.bg.a, look.dark), (0.7, dark));
+                assert_eq!((look.fg, look.fg_subtle, look.accent, look.control), (theme.fg, theme.fg_subtle, own(dark), theme.control));
+                // The line is laid on the sheet. No rim: one over the sheet
+                // would be more opaque than it.
+                assert_eq!(look.card.frame, FrameColors::line(theme.sheet.line));
+            }
+            let half = p.popup_look_of(&set, 0.5);
+            assert!(half.card.bg.r > 0.2 && half.card.bg.r < 0.9);
+            // One the user picked is the same on both tones.
+            let blue = Color::from_rgb8(0x33, 0x74, 0xEE);
+            let p = of(shell_dark, blue).with_popup_material(Some(0.7));
+            assert_eq!([0.0, 1.0].map(|t| p.popup_look_of(&set, t).accent), [blue; 2]);
+        }
+    }
+
+    /// An accent the user picked, on glass of any opacity: it reads on the
+    /// worst there may be behind it and on the other end as well, or it is the
+    /// whole ink. (At the nearest lightness it was a dark blue at 65 % and less
+    /// in the dark, lost over anything dark.)
+    #[test]
+    fn in_nevoa_a_picked_accent_goes_to_the_whole_ink_on_glass() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for accent in [0x006ECE, 0xFFD60A, 0x222222_u32] {
+            let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+            for (dark, opacity) in [true, false].into_iter().flat_map(|d| [0.92, 0.86, 0.7, 0.65, 0.6, 0.5, 0.3_f32].map(|o| (d, o))) {
+                let base = Palette::of(&set, dark, accent, 1.0, true);
+                let sheet = base.with_popup_material(Some(opacity)).popup_look_of(&set, base.popup_tone()).on_sheet();
+                let gray = set.popup_glass.gray.get(dark) / 255.0;
+                let window = base.on_window(Color { r: gray, g: gray, b: gray, a: opacity });
+                for p in [sheet, sheet.on_card(), window] {
+                    let c = &p.control;
+                    let glass = over(as_light(1.0 - p.far()), p.card.bg, p.card.bg.a);
+                    let best = if p.place == Place::Card { over(glass, p.sheet.card, p.sheet.card.a) } else { glass };
+                    for (what, ink, plate, least) in [
+                        ("mark", p.mark(), Color::TRANSPARENT, SEEN),
+                        ("on_row, a mark", p.on_row(accent, SEEN), Color::TRANSPARENT, SEEN),
+                        ("on_row, words", p.on_row(accent, READS), Color::TRANSPARENT, READS),
+                        ("on_soft", p.on_soft(accent, c.chosen), c.chosen, READS),
+                    ] {
+                        let at = format!("{accent:?} dark {dark} {opacity} {:?} {what}: {ink:?}", p.place);
+                        let worst = p.under(&[plate], what != "mark").into_iter().map(|u| contrast(ink, u)).fold(f64::MAX, f64::min);
+                        assert!(worst >= least || ink == p.fg, "{at} is {worst:.2} over the worst");
+                        let seen = contrast(ink, over(best, plate, plate.a));
+                        assert!(seen >= least, "{at} is {seen:.2} over the other end");
+                        let light = |c: Color| contrast(c, as_light(0.0));
+                        let sided = p.under(&[plate], what != "mark").into_iter().all(|u| (light(ink) > light(u)) == dark);
+                        assert!(sided, "{at} is on the whole ink's side");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_popups_are_of_glass_only_in_nevoa() {
+        for namespace in ["lume_display_identify", "lume_fps_hud"] {
+            assert!(is_popup_of(namespace, true) && !is_popup_of(namespace, false), "{namespace}");
+        }
+        assert!(is_popup_of("lume_control_centre", false) && is_popup_of("lume_control_centre", true));
+    }
 
     fn accent() -> Color {
         Color::from_rgb8(0x3E, 0x86, 0xBE)
@@ -1380,7 +1839,7 @@ mod popup_material {
     #[test]
     fn without_the_material_a_popup_looks_as_before() {
         for dark in [false, true] {
-            let p = Palette::new_with_blur(dark, accent(), 1.0, true);
+            let p = today(dark, accent(), 1.0, true);
             assert_eq!(p.popup_opacity, None);
             assert_eq!(p.popup_look(0.0), p);
             assert_eq!(p.popup_look(1.0), p);
@@ -1416,7 +1875,7 @@ mod popup_material {
 
     #[test]
     fn the_light_tone_is_black_on_a_246_card() {
-        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        let p = today(false, accent(), 1.0, true).with_popup_material(Some(0.335));
         let look = p.popup_look(0.0);
         let g = look.glass.expect("the material");
         assert!(!look.dark);
@@ -1455,7 +1914,7 @@ mod popup_material {
 
     #[test]
     fn the_dark_tone_is_white_on_a_34_card() {
-        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        let p = today(false, accent(), 1.0, true).with_popup_material(Some(0.335));
         let look = p.popup_look(1.0);
         let g = look.glass.expect("the material");
         assert!(look.dark);
@@ -1554,10 +2013,10 @@ mod popup_material {
         }
         // Its alpha kept; the material's at its tone, the palette's on it.
         assert_eq!(accent_text(Color { a: 0.5, ..accent() }, true).a, 0.5);
-        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        let p = today(false, accent(), 1.0, true).with_popup_material(Some(0.335));
         assert_eq!(p.popup_look(1.0).accent_text(), dark);
         assert_eq!(p.popup_look(0.0).accent_text(), accent_text(accent(), false));
-        assert_eq!(Palette::new_with_blur(false, accent(), 1.0, true).accent_text(), accent(), "off the material");
+        assert_eq!(today(false, accent(), 1.0, true).accent_text(), accent(), "off the material");
     }
 
     /// The widget's lens unless a topbar popup opts in: then its plates' lens
@@ -1614,9 +2073,45 @@ mod popup_material {
         assert!((half.bubble.fill[0].a - (l.bubble.fill[0].a + d.bubble.fill[0].a) / 2.0).abs() < 1e-6);
     }
 
+    /// The answers of a lume-comp of other values, of an older one, of one
+    /// that refuses and of none leave a popup without the material: solid in
+    /// `nevoa`, whatever Shell transparency and Blur say.
+    #[test]
+    fn without_the_material_a_popup_of_nevoa_is_solid() {
+        let nevoa = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            for shell in [0.5, 0.86, 0.92, 1.0] {
+                let p = Palette::of(&nevoa, dark, accent(), shell, true);
+                assert_eq!(p.card.bg.a, 1.0, "{shell}");
+                assert_eq!(p.popup_look_of(&nevoa, p.popup_tone()).card.bg.a, 1.0, "{shell}");
+                let s = PopupSurface::of(&nevoa, dark, shell, true);
+                assert_eq!(s.under_material(None).bg.a, 1.0, "{shell}");
+                // With it, its glass.
+                let look = p.with_popup_material(Some(0.7)).popup_look_of(&nevoa, p.popup_tone());
+                assert!((look.card.bg.a - 0.7).abs() < 1e-6 && look.glass.is_some());
+                assert!((s.under_material(Some(0.7)).bg.a - 0.7).abs() < 1e-6);
+                // What is not a card stays with the shell: the top bar.
+                assert_eq!(p.panel.a, shell, "{shell}");
+                // Today's, as it was.
+                let p = today(dark, accent(), shell, true);
+                assert_eq!(p.card.bg.a, popup_alpha(shell, true), "{shell}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_is_of_the_material_loses_its_glass() {
+        for ns in ["lume_control_centre", "lume_dock/part", "lume_launchpad/part", WIDGET_NAMESPACE] {
+            assert!(is_solid_namespace(ns), "{ns}");
+        }
+        for ns in ["lume_launchpad", "lume_dock", "lume_island", "lume_desktop", "lume_bar", "lume_popup_scrim"] {
+            assert!(!is_solid_namespace(ns), "{ns}");
+        }
+    }
+
     #[test]
     fn a_popup_turns_through_the_tones() {
-        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        let p = today(false, accent(), 1.0, true).with_popup_material(Some(0.335));
         let half = p.popup_look(0.5).glass.unwrap();
         let (l, d) = (PopupGlass::new(0.335, 0.0), PopupGlass::new(0.335, 1.0));
         assert!((half.card.r - (l.card.r + d.card.r) / 2.0).abs() < 1e-6);

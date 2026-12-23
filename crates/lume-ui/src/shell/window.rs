@@ -22,15 +22,15 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point,
 use cosmic::widget;
 
 use crate::lights::{self, Light};
-use crate::palette::Palette;
+use crate::palette::{Palette, atop};
 use crate::shell::button;
 use crate::text::{self, Style};
-use crate::{tokens, unified};
+use crate::{sidebar, tokens, unified};
 
 macro_rules! glyph {
     ($path:literal) => {
         concat!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="#2e3436" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d=""##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d=""##,
             $path,
             r#""/></svg>"#
         )
@@ -155,12 +155,14 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             let menu = lights::window_menu_button(p.dark, menu);
             return crate::header_bar_framed(lights, controls(self.start), center, controls(self.end), menu, drag, zoom);
         }
+        let tone = sidebar::sheet(&p, self.state.active);
+        let p = sidebar::over_glass(&p, tone);
         let ink = if self.state.active { p.fg } else { p.fg_subtle };
         let mut items = vec![disc_button(MENU, ink, Veils::of(&p, None), &p, menu)];
         items.extend(self.start);
         let middle: Element<'a, M> = match (self.tabs, self.title) {
             (Some(tabs), _) => tabs,
-            (None, Some(title)) => text::styled(title, Style::Body, true)
+            (None, Some(title)) => text::styled(title, Style::Title3, true)
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(ink))
@@ -183,7 +185,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         let row = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
         let bar = widget::container(row).padding([0.0, t.pad_x]).width(Length::Fill).height(t.bar_h).class(
             cosmic::style::Container::Custom(Box::new(move |_| widget::container::Style {
-                background: Some(Background::Color(p.window.page)),
+                background: Some(Background::Color(tone)),
                 text_color: Some(ink),
                 icon_color: Some(ink),
                 ..Default::default()
@@ -223,6 +225,13 @@ impl Veils {
             Veils { hover: p.control.fill_2, pressed: w.pressed, ink: None }
         }
     }
+
+    /// Of a control whose menu is open: its glyph, its disc at rest, and the
+    /// rest; as a button that is chosen.
+    fn open(p: &Palette) -> (Color, Option<Color>, Veils) {
+        let look = button::Look::new(button::Kind::Chosen, p);
+        (look.icon, Some(look.rest[0]), Veils { hover: look.hover[0], pressed: look.pressed[0], ink: None })
+    }
 }
 
 /// A control of the app's own in the bar, as the window's buttons are:
@@ -232,13 +241,10 @@ pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, open: bool, 
     if !set.nevoa() {
         return crate::header_button(glyph, open, on_press);
     }
+    let palette = sidebar::on_glass(&palette);
     let icon = widget::icon::icon(glyph).size(set.window.glyph.round() as u16);
-    let mut veils = Veils::of(&palette, None);
-    let rest = open.then_some(veils.hover);
-    if open {
-        veils.hover = veils.pressed;
-    }
-    disc(icon.into(), palette.fg, rest, veils, &palette, on_press)
+    let (ink, rest, veils) = if open { Veils::open(&palette) } else { (palette.fg, None, Veils::of(&palette, None)) };
+    disc(icon.into(), ink, rest, veils, &palette, on_press)
 }
 
 fn disc_button<'a, M: Clone + 'static>(glyph: &'static [u8], ink: Color, veils: Veils, p: &Palette, on_press: M) -> Element<'a, M> {
@@ -291,7 +297,8 @@ pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Pal
     if !set.nevoa() {
         return content.into();
     }
-    let (page, line) = (p.window.page, p.control.line);
+    // Laid on the page: on its own it would show what is behind the window.
+    let (page, line) = (p.window.page, atop(p.control.line, p.window.page));
     let radius = if beside { set.window.page_radius } else { 0.0 };
     let filled = |color: Color, radius: f32| {
         cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| widget::container::Style {
@@ -302,12 +309,16 @@ pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Pal
     };
     let inside = widget::container(content).width(Length::Fill).height(Length::Fill).clip(true).class(filled(page, (radius - 1.0).max(0.0)));
     // The line is the plate under the page, seen above it and at its left.
-    widget::container(inside)
+    let paged = widget::container(inside)
         .padding(Padding { top: 1.0, left: if beside { 1.0 } else { 0.0 }, ..Padding::ZERO })
         .width(Length::Fill)
         .height(Length::Fill)
-        .class(filled(line, radius))
-        .into()
+        .class(filled(line, radius));
+    if !beside {
+        return paged.into();
+    }
+    // What the bar and the sidebar are on goes on round its corner.
+    widget::container(paged).width(Length::Fill).height(Length::Fill).class(filled(sidebar::sheet_declared(p), 0.0)).into()
 }
 
 /// `content` in the middle of a square of `size`, pressed from anywhere in it.
@@ -455,6 +466,16 @@ mod tests {
                         let (ink, under) = (v.ink.unwrap_or(ink), over(bar, veil, veil.a));
                         assert!(contrast(ink, under) >= 3.0, "dark {dark} {light:?}: {:.2}", contrast(ink, under));
                     }
+                }
+            }
+            // One whose menu is open: in the accent of the drawing, and in
+            // any the user picked, at 4.5:1.
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xD6, 0x0A), Color::from_rgb8(0x22, 0x22, 0x22)] {
+                let p = Palette::of(&set, dark, accent, 1.0, false);
+                let (ink, rest, v) = Veils::open(&p);
+                for plate in [rest.unwrap(), v.hover, v.pressed] {
+                    let under = over(bar, plate, plate.a);
+                    assert!(contrast(ink, under) >= 4.5, "dark {dark} {accent:?}: {:.2}", contrast(ink, under));
                 }
             }
             let (close, rest) = (Veils::of(&p, Some(Light::Close)), Veils::of(&p, None));

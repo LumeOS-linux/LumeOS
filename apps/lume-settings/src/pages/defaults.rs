@@ -146,7 +146,7 @@ impl Page {
                 .into()
             })
             .collect();
-        page(vec![crate::widgets::group_flush("DEFAULT APPLICATIONS", crate::widgets::card_ruled(rows, 14.0, 10.0, look), look), widget::Space::new().height(8).into()])
+        page(vec![crate::widgets::group_flush("Default Applications", crate::widgets::card_ruled(rows, 14.0, 10.0, look), look), widget::Space::new().height(8).into()])
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {

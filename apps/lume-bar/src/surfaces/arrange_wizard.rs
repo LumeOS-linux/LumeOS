@@ -30,7 +30,18 @@ use lume_shell_core::monitor_solver::MonitorBox;
 use lume_shell_core::monitors::{self, Monitor, Spec};
 use lume_shell_core::{display_profiles, lidswitch, monitor_heuristics, monitor_solver};
 
+use lume_ui::relief::relief;
+use lume_ui::shell::button::{self, button};
+use lume_ui::shell::sheet::{card, sheet};
+use lume_ui::text::{self as style, Style};
+use lume_ui::tokens;
+
+use super::display_identify::{marked, numeral};
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
+use crate::Look;
+
+/// Saving comes after applying: where that fails, the displays did move.
+const NOT_APPLIED: &str = "Couldn’t apply or save this arrangement. Try again.";
 
 /// Physical direction of a secondary display relative to the anchor display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +60,12 @@ impl Direction {
             Self::Up => "Above",
             Self::Down => "Below",
         }
+    }
+
+    /// Where it puts display `number`, in words: "Left of Display 1", "Below Display 1".
+    fn beside(self, number: usize) -> String {
+        let of = if matches!(self, Self::Left | Self::Right) { " of" } else { "" };
+        format!("{}{of} Display {number}", self.label())
     }
 
     fn arrow(self) -> &'static str {
@@ -85,7 +102,8 @@ struct WizardSession {
     /// Direction chosen for each placed item in `queue[0..choices.len()]`.
     choices: Vec<Direction>,
     applying: bool,
-    error: Option<String>,
+    /// It was not applied, or not saved. Why is in the log.
+    failed: bool,
 }
 
 impl WizardSession {
@@ -122,7 +140,7 @@ impl WizardSession {
             queue,
             choices: Vec::new(),
             applying: false,
-            error: None,
+            failed: false,
         })
     }
 
@@ -209,6 +227,17 @@ impl WizardSession {
             out[gi].y = y;
         }
         out
+    }
+}
+
+impl WizardSession {
+    /// What a display that is not the first says of itself.
+    fn beacon_says(&self, local: usize) -> String {
+        if self.current_target_local() == Some(local) {
+            return "THIS DISPLAY — pick its position on Display 1".to_string();
+        }
+        let placed = self.queue.iter().position(|&li| li == local).and_then(|qi| self.choices.get(qi));
+        placed.map_or_else(|| "Waiting for next step…".to_string(), |d| format!("Placed {} {}", d.arrow(), d.beside(1)))
     }
 }
 
@@ -346,6 +375,174 @@ fn dir_button<'a>(dir: Direction, accent: Color) -> Element<'a, Msg> {
     .into()
 }
 
+/// `s` in `style`, in `ink` and in the middle of its lines.
+fn said<'a>(s: impl Into<String>, of: Style, emphasized: bool, ink: Color) -> Element<'a, Msg> {
+    style::styled(s.into(), of, emphasized).align_x(Alignment::Center).class(cosmic::style::Text::Color(ink)).into()
+}
+
+fn row_of<'a>(children: Vec<Element<'a, Msg>>, gap: f32) -> Element<'a, Msg> {
+    widget::row::with_children(children).spacing(gap).align_y(Alignment::Center).into()
+}
+
+/// What this display shows in the new look: the first one asks, the others
+/// say which they are.
+fn nevoa<'a>(s: &'a WizardSession, local: usize, look: Look) -> Element<'a, Msg> {
+    let lit = s.current_target_local() == Some(local);
+    let page = if local == s.anchor_local {
+        let content = |p: Look| {
+            let rows = match s.current_target_local() {
+                Some(target) => question(s, target, p),
+                None => review(s, p),
+            };
+            widget::column::with_children(rows).spacing(8).width(Length::Fill).align_x(Alignment::Center)
+        };
+        sheet(look, content).padding([26.0, 28.0]).width(480.0).view()
+    } else {
+        beacon(s, local, lit, look)
+    };
+    let (dim, accent) = (look.sheet.scrim_capture, look.accent);
+    container(page)
+        .center(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(dim)),
+            border: Border { width: if lit { 6.0 } else { 0.0 }, color: accent, ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// Where the display being placed is.
+fn question<'a>(s: &'a WizardSession, target: usize, p: Look) -> Vec<Element<'a, Msg>> {
+    let (m, number) = (s.monitor_at(target), s.display_num(target));
+    let here = widget::column::with_children(vec![
+        said("Display 1", Style::Headline, true, p.fg),
+        style::mono(s.anchor_name(), Style::Footnote).class(cosmic::style::Text::Color(p.fg_subtle)).into(),
+    ]);
+    let here = marked(
+        here.spacing(2).align_x(Alignment::Center).into(),
+        Size::new(126.0, 64.0),
+        tokens::now().sheet.card_radius,
+        Some(2.0),
+        &p,
+    );
+    let compass = widget::column::with_children(vec![
+        direction(Direction::Up, p),
+        row_of(vec![direction(Direction::Left, p), here, direction(Direction::Right, p)], 12.0),
+        direction(Direction::Down, p),
+    ]);
+    let compass = container(compass.spacing(12).align_x(Alignment::Center)).padding(Padding { top: 8.0, bottom: 6.0, ..Padding::ZERO });
+    let mut actions = vec![action("Cancel (Esc)", button::Kind::Neutral, Some(Msg::Cancel), p)];
+    if !s.choices.is_empty() {
+        actions.push(action("Back", button::Kind::Neutral, Some(Msg::StepBack), p));
+    }
+    let look_for = format!("Look for the glowing #{number} beacon ({} · {}) relative to this screen.", m.label, m.name);
+    vec![
+        said(format!("Step {} of {}", s.choices.len() + 1, s.queue.len()), Style::Subheadline, true, p.accent),
+        said(format!("Where is Display {number} located?"), Style::Title2, true, p.fg),
+        said(look_for, Style::Body, false, p.fg_subtle),
+        compass.into(),
+        said("Click a direction or press Left / Right / Up / Down", Style::Subheadline, false, p.fg_subtle),
+        actions_row(actions),
+    ]
+}
+
+/// Where every display goes, before it is applied.
+fn review<'a>(s: &'a WizardSession, p: Look) -> Vec<Element<'a, Msg>> {
+    let solved = s.compute_solved_monitors();
+    let summary = card(p, |p| {
+        let rows = s.active_indices.iter().map(|&gi| {
+            let m = &solved[gi];
+            let (w, h) = m.logical_size();
+            let name = style::text(format!("{} ({})", m.label, m.name), Style::Row).width(Length::Fill);
+            let place = style::mono(format!("{}, {} · {w}×{h}", m.x, m.y), Style::Callout).wrapping(Wrapping::None);
+            row_of(vec![name.into(), place.class(cosmic::style::Text::Color(p.fg_subtle)).into()], 16.0)
+        });
+        widget::column::with_children(rows.collect::<Vec<_>>()).spacing(6)
+    });
+    let mut col = vec![
+        said("Ready to Apply", Style::Subheadline, true, p.accent),
+        said("Zero-Gap Display Arrangement", Style::Title2, true, p.fg),
+        said("Aligned with zero gaps, zero overlaps, and saved to your EDID profile.", Style::Body, false, p.fg_subtle),
+        summary.padding([12.0, 16.0]).width(Length::Fill).view(),
+    ];
+    if s.failed {
+        col.push(said(NOT_APPLIED, Style::Callout, false, p.danger));
+    }
+    let free = |message| (!s.applying).then_some(message);
+    col.push(actions_row(vec![
+        action("Cancel", button::Kind::Neutral, free(Msg::Cancel), p),
+        action("Back", button::Kind::Neutral, free(Msg::StepBack), p),
+        action(if s.applying { "Applying…" } else { "Apply & Save (Enter)" }, button::Kind::Primary, free(Msg::Apply), p),
+    ]));
+    col
+}
+
+/// What a display that is not the first shows, its number first.
+fn beacon<'a>(s: &'a WizardSession, local: usize, lit: bool, look: Look) -> Element<'a, Msg> {
+    let m = s.monitor_at(local);
+    let radius = tokens::now().sheet.radius;
+    let content = |p: Look| {
+        let number = marked(numeral(s.display_num(local), p.fg), Size::new(136.0, 136.0), radius, lit.then_some(3.0), &p);
+        widget::column::with_children(vec![
+            number,
+            said(format!("{} · {}", m.label, m.name), Style::Title2, true, p.fg),
+            said(s.beacon_says(local), Style::Body, lit, if lit { p.accent } else { p.fg_subtle }),
+        ])
+        .spacing(12)
+        .align_x(Alignment::Center)
+    };
+    let page = sheet(look, content).padding(32).view();
+    if !lit {
+        return page;
+    }
+    let accent = look.accent;
+    let line = container(widget::Space::new().width(Length::Fill).height(Length::Fill)).class(cosmic::style::Container::Custom(
+        Box::new(move |_| container::Style {
+            border: Border { radius: radius.into(), width: 3.0, color: accent },
+            ..Default::default()
+        }),
+    ));
+    cosmic::iced::widget::Stack::with_children(vec![page, line.into()]).into()
+}
+
+fn action<'a>(name: &'static str, kind: button::Kind, message: Option<Msg>, p: Look) -> Element<'a, Msg> {
+    button(name, p).kind(kind).size(button::Size::Large).on_press_maybe(message).view()
+}
+
+fn actions_row<'a>(actions: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+    container(row_of(actions, 10.0)).padding(Padding { top: 4.0, ..Padding::ZERO }).into()
+}
+
+/// The button of a direction, a control as tall as the display it is around.
+fn direction<'a>(dir: Direction, p: Look) -> Element<'a, Msg> {
+    let (set, c) = (tokens::now(), p.control);
+    let radius = set.sheet.card_radius;
+    let content = widget::column::with_children(vec![
+        said(dir.arrow(), Style::Title2, true, p.fg),
+        said(dir.label(), Style::Callout, false, p.fg),
+    ]);
+    let plate = move |fill: Option<Color>, focused: bool| {
+        let mut s = widget::button::Style::new();
+        s.background = fill.map(Background::Color);
+        s.border_radius = radius.into();
+        if focused {
+            s.border_width = 2.0;
+            s.border_color = p.accent;
+        }
+        s
+    };
+    let press = widget::button::custom(container(content.spacing(2).align_x(Alignment::Center)).center_x(104.0).center_y(64.0))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |focused, _| plate(None, focused)),
+            disabled: Box::new(move |_| plate(None, false)),
+            hovered: Box::new(move |focused, _| plate(Some(c.hover), focused)),
+            pressed: Box::new(move |focused, _| plate(Some(c.pressed), focused)),
+        })
+        .on_press(Msg::PickDirection(dir));
+    relief(press, button::raised(set, &p, [c.top, c.base]), radius).into()
+}
+
 impl Overlay for ArrangeWizard {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_arrange_wizard";
@@ -440,7 +637,7 @@ impl Overlay for ArrangeWizard {
                     && !s.is_review()
                 {
                     s.choices.push(dir);
-                    s.error = None;
+                    s.failed = false;
                 }
                 Task::none()
             }
@@ -449,7 +646,7 @@ impl Overlay for ArrangeWizard {
                     && !s.applying
                 {
                     s.choices.pop();
-                    s.error = None;
+                    s.failed = false;
                 }
                 Task::none()
             }
@@ -467,7 +664,7 @@ impl Overlay for ArrangeWizard {
                     return Task::none();
                 }
                 s.applying = true;
-                s.error = None;
+                s.failed = false;
                 let serial = s.serial;
                 let solved = s.compute_solved_monitors();
                 let specs: Vec<Spec> = solved.iter().map(Monitor::to_spec).collect();
@@ -495,9 +692,10 @@ impl Overlay for ArrangeWizard {
                         self.session = None;
                     }
                     Err(e) => {
+                        log::warn!("arrange_wizard: {e}");
                         if let Some(s) = self.session.as_mut() {
                             s.applying = false;
-                            s.error = Some(e);
+                            s.failed = true;
                         }
                     }
                 }
@@ -514,6 +712,9 @@ impl Overlay for ArrangeWizard {
             return widget::Space::new().into();
         };
 
+        if kit::nevoa() {
+            return nevoa(s, local_idx, shared.look);
+        }
         let look = kit::obsidian_popup_look(&shared.look, 1.0);
         let accent = shared.look.accent;
         let scrim = Color::from_rgba(0.02, 0.025, 0.04, 0.72);
@@ -660,9 +861,9 @@ impl Overlay for ArrangeWizard {
                         .into(),
                     summary_box.into(),
                 ];
-                if let Some(err) = &s.error {
+                if s.failed {
                     col.push(
-                        text(err.clone())
+                        text(NOT_APPLIED)
                             .size(12.0)
                             .class(cosmic::style::Text::Color(look.danger))
                             .into(),
@@ -715,19 +916,7 @@ impl Overlay for ArrangeWizard {
         let m = s.monitor_at(local_idx);
         let num = s.display_num(local_idx);
         let is_active_target = s.current_target_local() == Some(local_idx);
-        let placed_dir = s
-            .queue
-            .iter()
-            .position(|&li| li == local_idx)
-            .and_then(|qi| s.choices.get(qi).copied());
-
-        let subtitle = if is_active_target {
-            "THIS DISPLAY — pick its position on Display 1".to_string()
-        } else if let Some(d) = placed_dir {
-            format!("Placed {} {} of Display 1", d.arrow(), d.label())
-        } else {
-            "Waiting for next step…".to_string()
-        };
+        let subtitle = s.beacon_says(local_idx);
 
         let ring_bg = if is_active_target {
             Color { a: 0.34, ..accent }
@@ -816,6 +1005,24 @@ mod tests {
             modes: vec![format!("{w}x{h}@60.00Hz")],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_placed_display_says_where_it_is() {
+        let said = [Direction::Left, Direction::Right, Direction::Up, Direction::Down].map(|d| d.beside(1));
+        assert_eq!(said, ["Left of Display 1", "Right of Display 1", "Above Display 1", "Below Display 1"]);
+    }
+
+    #[test]
+    fn a_beacon_says_whether_it_is_the_one_placed_or_waiting() {
+        let mons = vec![mk_mon("HDMI-A-1", 3840, 2160, 1.5), mk_mon("DP-1", 2560, 1440, 1.0), mk_mon("DP-2", 2560, 1440, 1.0)];
+        let mut s = WizardSession::from_monitors(1, mons).expect("3 monitors");
+        let (first, second) = (s.queue[0], s.queue[1]);
+        assert_eq!(s.beacon_says(first), "THIS DISPLAY — pick its position on Display 1");
+        assert_eq!(s.beacon_says(second), "Waiting for next step…");
+        s.choices.push(Direction::Down);
+        assert_eq!(s.beacon_says(first), "Placed ↓ Below Display 1");
+        assert_eq!(s.beacon_says(second), "THIS DISPLAY — pick its position on Display 1");
     }
 
     #[test]

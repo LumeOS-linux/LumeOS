@@ -18,6 +18,7 @@
 mod dbus;
 mod media;
 mod music;
+mod nevoa;
 mod preview;
 mod queue;
 mod view;
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use cosmic::iced::mouse::{Event as MouseEvent, ScrollDelta};
-use cosmic::iced::{Event, Limits, Subscription, event, window};
+use cosmic::iced::{self, Event, Limits, Subscription, event, window};
 use cosmic::{Application, ApplicationExt, Element, executor};
 use cosmic_player::iced_video_player::gst;
 
@@ -36,6 +37,9 @@ use crate::queue::{Queue, Repeat};
 
 /// The controls hide after this long without the pointer moving.
 const CONTROLS_TIMEOUT: Duration = Duration::from_secs(2);
+/// What is said of a file that does not open or stops playing. GStreamer's
+/// own words are for the log.
+const CANNOT_PLAY: &str = "This file cannot be played";
 /// Two clicks this close on the video make a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Volume ceiling, linear (2.0 = 200 %, Celluloid's volume-max=200).
@@ -57,6 +61,9 @@ fn main() -> cosmic::iced::Result {
     }
     let settings = Settings::default().size_limits(Limits::NONE.min_width(360.0).min_height(240.0));
     let settings = lume_ui::settings(settings);
+    if nevoa::on() {
+        lume_ui::sidebar::init(App::APP_ID);
+    }
     cosmic::app::run::<App>(settings, Flags { urls })
 }
 
@@ -123,6 +130,7 @@ pub enum Message {
     Fullscreen(bool),
     ToggleFullscreen,
     Menu(Option<Menu>),
+    PointerEntered,
     PointerMoved(f32),
     HideControls,
     ControlsHover(bool),
@@ -195,7 +203,9 @@ impl App {
     }
 
     fn paused(&self) -> bool {
-        self.media.as_ref().is_none_or(|m| m.video.paused() || m.video.eos())
+        // Not `eos()` too: played again from the end, it is over until a
+        // frame comes. The end itself pauses it.
+        self.media.as_ref().is_none_or(Media::paused)
     }
 
     fn has_video(&self) -> bool {
@@ -225,7 +235,7 @@ impl App {
                 self.media = Some(media);
             }
             Err(task) => {
-                self.error = Some("This file cannot be played".into());
+                self.error = Some(CANNOT_PLAY.into());
                 tasks.push(task);
             }
         }
@@ -285,9 +295,18 @@ impl App {
             if !paused && media.video.eos() {
                 media.seek(0.0, false);
             }
-            media.video.set_paused(paused);
+            media.set_paused(paused);
         }
         self.publish();
+    }
+
+    /// The file gave an error: it stays, paused, under what is said of it.
+    fn failed(&mut self) -> Task<Message> {
+        if let Some(media) = &mut self.media {
+            media.fail();
+        }
+        self.publish();
+        self.show_controls()
     }
 
     fn seek_to(&mut self, secs: f64, exact: bool) {
@@ -422,6 +441,8 @@ impl Application for App {
         // The header is ours (view), with the window's frame in it: the
         // compositor leaves `org.lumeos.*` windows to the app.
         core.window.show_headerbar = false;
+        // F11 is full screen here.
+        core.set_f11_maximizes(false);
         let mut app = App {
             core,
             media: None,
@@ -468,29 +489,23 @@ impl Application for App {
         Task::batch([task, self.arm_tick()])
     }
 
+    fn style(&self) -> Option<iced::theme::Style> {
+        // In the new look the bar, which may be clear, and the page paint all
+        // of the window.
+        nevoa::on().then_some(iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
+    }
+
     fn view(&self) -> Element<'_, Message> {
         view::view(self)
     }
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            event::listen_with(|event, status, _| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { modifiers, key, .. })
-                    if status == event::Status::Ignored =>
-                {
-                    Some(Message::Key(modifiers, key))
-                }
-                Event::Mouse(MouseEvent::CursorMoved { position }) => Some(Message::PointerMoved(position.x)),
-                Event::Mouse(MouseEvent::CursorLeft) => Some(Message::PreviewExit),
-                // Files dropped on the window become the queue.
-                Event::Window(window::Event::FileDropped(paths)) => {
-                    Some(Message::Open(paths.into_iter().filter_map(|p| url::Url::from_file_path(p).ok()).collect()))
-                }
-                Event::Mouse(MouseEvent::WheelScrolled { delta }) if status == event::Status::Ignored => {
-                    Some(Message::Scrolled(delta))
-                }
-                _ => None,
-            }),
+            event::listen_with(|event, status, _| heard(event, status)),
             dbus::subscription().map(Message::Dbus),
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
@@ -564,6 +579,9 @@ impl App {
                     return self.load();
                 } else {
                     // The last frame stays, paused (Celluloid).
+                    if let Some(media) = &mut self.media {
+                        media.set_paused(true);
+                    }
                     self.publish();
                     return self.show_controls();
                 }
@@ -571,11 +589,12 @@ impl App {
             Message::MissingPlugin(msg) => {
                 log::warn!("missing plugin: {msg:?}");
                 self.error = Some("A codec this file needs is not installed".into());
-                self.set_paused(true);
+                return self.failed();
             }
             Message::PlaybackError(err) => {
                 log::warn!("playback error: {err}");
-                self.error = Some(err);
+                self.error = Some(CANNOT_PLAY.into());
+                return self.failed();
             }
             Message::Tags(tags) => {
                 if self.meta.merge(&tags) {
@@ -602,8 +621,8 @@ impl App {
                 self.preview.exit();
                 if let Some(media) = &mut self.media {
                     if !self.dragging {
-                        self.paused_on_scrub = media.video.paused();
-                        media.video.set_paused(true);
+                        self.paused_on_scrub = media.paused();
+                        media.set_paused(true);
                     }
                     self.dragging = true;
                     self.position = secs;
@@ -691,8 +710,9 @@ impl App {
                 if self.menu.is_some() {
                     self.preview.exit();
                 }
-                return self.show_controls();
+                return Task::batch([self.show_controls(), nevoa::show_chosen(self)]);
             }
+            Message::PointerEntered => return self.show_controls(),
             Message::PointerMoved(x) => {
                 self.cursor_x = x;
                 self.preview.set_pointer_x(x);
@@ -744,7 +764,14 @@ impl App {
                     self.preview.exit();
                 }
             }
-            Message::ControlsHover(on) => self.controls_hovered = on,
+            Message::ControlsHover(on) => {
+                self.controls_hovered = on;
+                // Out of them, and it may be out of the window with no move
+                // told: the time they have starts now.
+                if !on {
+                    return self.show_controls();
+                }
+            }
             Message::VideoClick => {
                 if self.menu.take().is_some() {
                     return Task::none();
@@ -768,7 +795,10 @@ impl App {
                 }
             }
             Message::Dbus(event) => return self.on_dbus(event),
-            Message::Look(look) => self.look = look,
+            Message::Look(look) => {
+                self.look = look;
+                lume_ui::sidebar::reload();
+            }
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
                 Some(lume_ui::lights::Light::Close) => return self.handle(Message::Close),
@@ -788,6 +818,7 @@ impl App {
             Message::WindowMode(mode) => {
                 if mode.fullscreen != self.fullscreen {
                     self.fullscreen = mode.fullscreen;
+                    lume_ui::sidebar::set_fullscreen(mode.fullscreen);
                     self.publish();
                     return self.show_controls();
                 }
@@ -803,6 +834,29 @@ impl App {
         Task::none()
     }
 
+}
+
+/// What an event of the window is to the player.
+fn heard(event: Event, status: event::Status) -> Option<Message> {
+    match event {
+        Event::Keyboard(KeyEvent::KeyPressed { modifiers, key, .. })
+            if status == event::Status::Ignored =>
+        {
+            Some(Message::Key(modifiers, key))
+        }
+        Event::Mouse(MouseEvent::CursorMoved { position }) => Some(Message::PointerMoved(position.x)),
+        // Come in and still: no move is told, and the controls are wanted.
+        Event::Mouse(MouseEvent::CursorEntered) => Some(Message::PointerEntered),
+        Event::Mouse(MouseEvent::CursorLeft) => Some(Message::PreviewExit),
+        // Files dropped on the window become the queue.
+        Event::Window(window::Event::FileDropped(paths)) => {
+            Some(Message::Open(paths.into_iter().filter_map(|p| url::Url::from_file_path(p).ok()).collect()))
+        }
+        Event::Mouse(MouseEvent::WheelScrolled { delta }) if status == event::Status::Ignored => {
+            Some(Message::Scrolled(delta))
+        }
+        _ => None,
+    }
 }
 
 fn hide_after(delay: Duration) -> Task<Message> {
@@ -849,5 +903,34 @@ impl App {
             Some(id) => window::minimize(id, false).chain(window::gain_focus(id)),
             None => Task::none(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_playback_error_is_said_in_words() {
+        let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
+        let _ = app.update(Message::PlaybackError("gst-stream-error-quark: Internal data stream error. (1)".into()));
+        assert_eq!(app.error.as_deref(), Some(CANNOT_PLAY));
+    }
+
+    /// The pointer may come over the window in one step, and be still: the
+    /// first press is on a control that is seen.
+    #[test]
+    fn a_pointer_that_comes_in_shows_the_controls() {
+        let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
+        app.controls = false;
+        let message = heard(Event::Mouse(MouseEvent::CursorEntered), event::Status::Ignored).expect("it is heard");
+        let _ = app.update(message);
+        assert!(app.controls);
+        // Over them the time to hide passed and nobody waits for it: it
+        // starts again as the pointer leaves them.
+        let _ = app.update(Message::ControlsHover(true));
+        app.hide_armed = false;
+        let _ = app.update(Message::ControlsHover(false));
+        assert!(app.hide_armed);
     }
 }

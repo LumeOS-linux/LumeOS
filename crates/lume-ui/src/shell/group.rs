@@ -10,7 +10,7 @@ use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
 use crate::relief::{Relief, relief};
-use crate::shell::sheet;
+use crate::shell::{button, sheet};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -83,8 +83,8 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
         let set = tokens::now();
         let t = &set.group;
         let shown = |c: Color| if self.enabled { c } else { Color { a: c.a * set.control.dimmed, ..c } };
-        let mut words = widget::column::with_capacity(2).width(Length::Fill);
-        words = words.push(text::body(self.title).class(cosmic::style::Text::Color(shown(p.fg))));
+        let mut words = widget::column::with_capacity(2).spacing(t.detail_gap).width(Length::Fill);
+        words = words.push(text::text(self.title, Style::Body).font(Style::Row.font()).class(cosmic::style::Text::Color(shown(p.fg))));
         if let Some(detail) = self.detail {
             words = words.push(text::subheadline(detail).class(cosmic::style::Text::Color(shown(p.fg_subtle))));
         }
@@ -95,20 +95,24 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
         let content = container(row).padding(t.row_pad).width(Length::Fill);
         let Some(message) = self.on_press.filter(|_| self.enabled) else { return content.into() };
         let (hover, pressed) = (p.control.fill, p.control.fill_2);
-        let style = move |veil: Option<Color>| {
+        let p = *p;
+        let style = move |veil: Option<Color>, focused: bool| {
             let mut s = widget::button::Style::new();
             s.background = veil.map(Background::Color);
             s.border_radius = corners;
+            if focused {
+                button::ring(&mut s, set, &p);
+            }
             s
         };
         widget::button::custom(content)
             .padding(0)
             .width(Length::Fill)
             .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| style(None)),
-                disabled: Box::new(move |_| style(None)),
-                hovered: Box::new(move |_, _| style(Some(hover))),
-                pressed: Box::new(move |_, _| style(Some(pressed))),
+                active: Box::new(move |focused, _| style(None, focused)),
+                disabled: Box::new(move |_| style(None, false)),
+                hovered: Box::new(move |focused, _| style(Some(hover), focused)),
+                pressed: Box::new(move |focused, _| style(Some(pressed), focused)),
             })
             .on_press(message)
             .into()

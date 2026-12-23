@@ -15,9 +15,9 @@ use lume_wm::{DiveInputOp, DiveReason, InputRefused};
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::actions::{refresh_scene, scene_for_lookup};
+use crate::actions::{POINTER_ELSEWHERE, POINTER_LEFT, refresh_scene, scene_for_lookup};
 use crate::brake::{Action, Brake};
-use crate::daemon::{FRONT_CHANGED, Pinned, OLD_SESSION, SharedState, delivered, settle_lease, take_lease, task_gen};
+use crate::daemon::{FRONT_CHANGED, HAND_IN_BETWEEN, Pinned, OLD_SESSION, SharedState, delivered, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::{times, trace};
@@ -130,9 +130,20 @@ enum Stop {
     Takeover,
     /// The compositor turned it down for another reason, or did not answer.
     Refused,
+    /// The app did not say that it took the last of it.
+    Unconfirmed,
     TooLong,
     /// Another window came in front, or this one went somewhere else.
     Left,
+    /// lume-comp found the pointer over something else, and says how much went out before that.
+    Astray,
+}
+
+impl Stop {
+    /// Whether it ended before it got where it was to go.
+    fn breaks_off(self) -> bool {
+        matches!(self, Self::Halted | Self::Takeover | Self::Refused | Self::Unconfirmed | Self::Left | Self::Astray)
+    }
 }
 
 /// Scrolls at `point` and says in one line what really happened.
@@ -143,6 +154,8 @@ pub async fn scroll(
     reach: Reach,
     pace: Pace,
 ) -> Result<String, String> {
+    // From before the door is asked for the first time, for that already counts as something the Dive does.
+    let before = shared.lock().await.last_act();
     // The step before may have opened another window. An off Dive does not even ask.
     let ops = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
     let aim = Brake::admit(shared, &Action::Input { ops: &ops, only }).await?.ops;
@@ -197,8 +210,11 @@ pub async fn scroll(
     // The task was stopped, or the compositor took the controls back.
     let refused = |err: &std::io::Error| match InputRefused::reason_of(err) {
         _ if halt.load(Ordering::Acquire) != halted_before => Stop::Halted,
+        Some(DiveReason::PointerElsewhere) if InputRefused::of(err).is_some_and(|r| r.counted) => Stop::Astray,
         Some(DiveReason::TargetGone | DiveReason::FocusElsewhere | DiveReason::PointerElsewhere) => Stop::Left,
         Some(DiveReason::PointerGrabbed) => Stop::Takeover,
+        Some(DiveReason::NotConfirmed) if InputRefused::of(err).is_some_and(|r| r.error == HAND_IN_BETWEEN) => Stop::Takeover,
+        Some(DiveReason::NotConfirmed) => Stop::Unconfirmed,
         _ => Stop::Refused,
     };
     // From here on something may have moved.
@@ -261,8 +277,13 @@ pub async fn scroll(
         let stop = stop.unwrap_or(Stop::Arrived);
         // The controls go back at once, before anybody looks at how far it went.
         settle_lease(shared, lease, &answer).await;
+        if stop == Stop::Astray && !acted {
+            // The pointer may have moved, and nothing was scrolled: it is no act of the Dive.
+            on_its_way.fetch_sub(1, Ordering::AcqRel);
+            shared.lock().await.did_not_act(before);
+        }
         view.finished.store(true, Ordering::Release);
-        (stop, ticks, sent)
+        (stop, ticks, sent, acted)
     };
     let watch = follow(shared, marks, point, horizontal, &view);
     let guard = async {
@@ -276,7 +297,7 @@ pub async fn scroll(
     };
     tokio::pin!(drive, watch, guard);
     let mut seen = None;
-    let (stop, ticks, sent) = loop {
+    let (stop, ticks, sent, acted) = loop {
         tokio::select! {
             biased;
             end = &mut drive => break end,
@@ -287,7 +308,7 @@ pub async fn scroll(
     let moved = match seen {
         Some(moved) => moved,
         // Taken back by the user: nothing more is looked at.
-        None if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Refused | Stop::Left) => None,
+        None if stop.breaks_off() => None,
         None => watch.await,
     };
 
@@ -303,8 +324,11 @@ pub async fn scroll(
             "ms": started.elapsed().as_millis() as u64,
         }),
     );
+    if stop == Stop::Astray {
+        return Err(if acted { POINTER_LEFT } else { POINTER_ELSEWHERE }.into());
+    }
     let line = describe(stop, distance, moved, direction);
-    if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Refused | Stop::Left) { Err(line) } else { Ok(line) }
+    if stop.breaks_off() { Err(line) } else { Ok(line) }
 }
 
 /// What the one that scrolls and the one that watches tell each other.
@@ -374,6 +398,9 @@ async fn follow(
     }
 }
 
+/// How a scroll ends that the app did not confirm.
+pub const APP_DID_NOT_CONFIRM: &str = "the app did not confirm the last part in time, so look at the screen before you scroll again";
+
 /// What to tell the model. It only knows what is written here, so it must not be optimistic.
 fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, f64)) -> String {
     let way = match (dx.abs() > dy.abs(), dx > 0.0, dy > 0.0) {
@@ -398,7 +425,8 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
             "scrolled {way} some way, then stopped: the session did not take the rest. \
              Look at the screen before you scroll again"
         ),
-        Stop::Left => format!("scrolled {way} some way, then stopped: the window in front changed, or could not be read"),
+        Stop::Unconfirmed => format!("scrolled {way} some way, then stopped: {APP_DID_NOT_CONFIRM}"),
+        Stop::Left | Stop::Astray => format!("scrolled {way} some way, then stopped: the window in front changed, or could not be read"),
         _ if moved.is_some_and(|px| px < 1.0) => {
             format!("nothing moved: it is already at the {edge}, or this spot does not scroll")
         }

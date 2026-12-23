@@ -21,7 +21,7 @@ use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::Element;
 use lume_settings_core::store;
 use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
-use lume_ui::anim;
+use lume_ui::{anim, tokens};
 
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
 
@@ -406,10 +406,21 @@ pub struct TopbarConfig {
     pub notification_width: f32,
 }
 
+/// The bar's style until Settings says, which is to read the same.
+fn style() -> TopbarStyle {
+    if tokens::now().bar.transparent > 0.0 { TopbarStyle::Transparent } else { TopbarStyle::Glass }
+}
+
+/// Whether the veil over the wallpaper is on until Settings says, which is to
+/// read the same.
+fn veil_on() -> bool {
+    tokens::now().bar.veil > 0.0
+}
+
 impl Default for TopbarConfig {
     fn default() -> Self {
         Self {
-            topbar_style: TopbarStyle::Glass,
+            topbar_style: style(),
             island_enabled: true,
             island_skin: IslandSkin::Obsidian,
             island_style: IslandStyle::Floating,
@@ -420,8 +431,8 @@ impl Default for TopbarConfig {
             island_orbs: OrbLayout::default(),
             island_modules: IslandModules::default(),
             topbar_tahoe_ink: TahoeInk::Auto,
-            topbar_tahoe_scrim: false,
-            topbar_tahoe_scrim_opacity: 0.22,
+            topbar_tahoe_scrim: veil_on(),
+            topbar_tahoe_scrim_opacity: tokens::now().bar.veil_opacity,
             topbar_border: true,
             topbar_radius: 11.0,
             topbar_margin: 6.0,
@@ -475,8 +486,7 @@ impl TopbarConfig {
             topbar_style: v
                 .get("topbar_style")
                 .and_then(|x| x.as_str())
-                .map(TopbarStyle::parse)
-                .unwrap_or_default(),
+                .map_or_else(style, TopbarStyle::parse),
             island_enabled: flag("island_enabled", true),
             // Locked to 100% opaque Obsidian design for maximum fluidity & zero blur overhead.
             island_skin: IslandSkin::Obsidian,
@@ -496,8 +506,8 @@ impl TopbarConfig {
                 .and_then(|x| x.as_str())
                 .map(TahoeInk::parse)
                 .unwrap_or_default(),
-            topbar_tahoe_scrim: flag("topbar_tahoe_scrim", false),
-            topbar_tahoe_scrim_opacity: num("topbar_tahoe_scrim_opacity", 0.22, 0.04, 0.75),
+            topbar_tahoe_scrim: flag("topbar_tahoe_scrim", veil_on()),
+            topbar_tahoe_scrim_opacity: num("topbar_tahoe_scrim_opacity", tokens::now().bar.veil_opacity, 0.04, 0.75),
             topbar_border: flag("topbar_border", true),
             topbar_radius: num("topbar_radius", 11.0, 6.0, 16.0),
             topbar_margin: num("topbar_margin", 6.0, 0.0, 16.0),
@@ -545,11 +555,20 @@ pub struct Ctx<'a> {
     /// An applet's card is open: resting on another applet's pill opens its
     /// card (`hover_switch` in `[applets]`).
     pub applet_open: bool,
+    /// The surfaces open now: the item that opened one stays lit.
+    pub open: Vec<&'static str>,
     /// The island's shape while it is open, for the orbs beside its pill: they
     /// leave and come back with it.
     pub island_morph: Option<&'a Cell<surfaces::island::Morph>>,
     /// Effective look for bare items sitting on the topbar (may have adaptive Tahoe ink).
     pub look: Look,
+    /// The ink of a sign on the bar that is off.
+    pub off: Color,
+    /// The accent, as a sign on the bar is seen in it.
+    pub mark: Color,
+    /// How faint a text on the bar can be (`kit::no_fainter`); 0 but over the
+    /// wallpaper, in the new look.
+    pub least: f32,
     /// Base system palette for self-backed Tactile Card surfaces (Dynamic Island pill, floating islands).
     pub base_look: Look,
     pub config: TopbarConfig,
@@ -935,7 +954,8 @@ impl Topbar {
     pub fn rebuild_glyphs(&mut self, s: &Ctx<'_>) {
         let level = if s.sv.audio.muted { 0.0 } else { s.sv.audio.volume.clamp(0.0, 1.0) };
         self.speaker = glyphs::speaker(level, s.look.fg);
-        self.battery = glyphs::battery(s.sv.power.level, s.sv.power.charging, s.sv.power.plugged, s.look.fg, pill_knockout(&s.look));
+        let low = surfaces::kit::nevoa().then_some(s.look.danger);
+        self.battery = glyphs::battery_in(s.sv.power.level, s.sv.power.charging, s.sv.power.plugged, s.look.fg, low);
         self.cc = glyphs::control_center(14.0, s.look.fg);
     }
 
@@ -1054,9 +1074,23 @@ impl Topbar {
 
         let pill_look = s.base_look;
         let hovered = self.hover == Some(Seg::Island);
-        let dark = obsidian || pill_look.dark;
+        let dark = pill_look.dark || (obsidian && !surfaces::kit::nevoa());
 
-        let (bg, edge, shadow_color, fg, fg_muted, eq_color) = if obsidian {
+        let pill_t = &tokens::now().bar;
+        let new_look = surfaces::kit::nevoa();
+        let (bg, edge, shadow_color, fg, fg_muted) = if new_look {
+            // Without the glass, the sheet nothing shows through; with it, the
+            // glass's own colours take its place below.
+            let solid = pill_look.sheet.solid;
+            let bg = if hovered { lume_ui::palette::atop(pill_look.control.fill, solid) } else { solid };
+            (
+                bg,
+                lume_ui::palette::atop(pill_look.sheet.line, bg),
+                pill_look.bar.get(pill_look.dark).art_shadow,
+                pill_look.fg,
+                pill_look.fg_subtle,
+            )
+        } else if obsidian {
             let bg = if hovered {
                 Color::from_rgb(0.048, 0.055, 0.076)
             } else {
@@ -1073,7 +1107,6 @@ impl Topbar {
                 Color::from_rgba(0.0, 0.0, 0.0, 0.22),
                 Color::WHITE,
                 Color::from_rgba(1.0, 1.0, 1.0, 0.62),
-                Color::from_rgb8(0xFF, 0x6B, 0x63),
             )
         } else if pill_look.dark {
             let bg = if hovered {
@@ -1092,7 +1125,6 @@ impl Topbar {
                 Color::from_rgba(0.0, 0.0, 0.0, 0.18),
                 Color::from_rgb8(0xF5, 0xF7, 0xFC),
                 Color::from_rgba(0.922, 0.941, 0.980, 0.66),
-                Color::from_rgb8(0xFF, 0x6B, 0x63),
             )
         } else {
             let bg = if hovered {
@@ -1111,7 +1143,6 @@ impl Topbar {
                 Color::from_rgba(0.039, 0.078, 0.165, 0.12),
                 Color::from_rgb8(0x12, 0x15, 0x1C),
                 Color::from_rgba(0.071, 0.082, 0.110, 0.62),
-                pill_look.accent,
             )
         };
 
@@ -1123,16 +1154,16 @@ impl Topbar {
             surfaces::island::glass::BAR_LENS,
             pill_look.dark,
         );
-        let (bg, edge, fg, fg_muted, eq_color) = match glass {
+        let (bg, edge, fg, fg_muted) = match glass {
             Some(g) => (
                 g.card(if hovered { 0.06 } else { 0.0 }),
                 g.rim(),
                 g.fg(),
                 g.fg_muted(),
-                surfaces::island::media_ink(&pill_look, s.config.island_skin, Some(g)),
             ),
-            None => (bg, edge, fg, fg_muted, eq_color),
+            None => (bg, edge, fg, fg_muted),
         };
+        let eq_color = surfaces::island::media_ink(&pill_look, s.config.island_skin, glass);
         let dark = glass.map_or(dark, |g| g.dark());
 
         let accent = pill_look.accent;
@@ -1140,7 +1171,17 @@ impl Topbar {
         let ink = glass.map_or(accent, |g| g.accent_text(accent));
         let good = Color::from_rgb8(0x30, 0xD1, 0x58);
         let amber = Color::from_rgb8(0xF5, 0x9E, 0x0B);
-        let red = if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
+        // The green is written with: on the glass, as far as it reads there.
+        let (good, amber) = if new_look {
+            (glass.map_or(pill_look.success, |g| g.success()), pill_look.mark.focus)
+        } else {
+            (good, amber)
+        };
+        // A dot and what is said beside it.
+        let (dot, dot_gap) = if new_look { (6.0, 8.0) } else { (7.0, 6.0) };
+        let red = if new_look {
+            pill_look.mark.recording
+        } else if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
 
         let now_unix = chrono::Utc::now().timestamp();
         let rec_since = s.sv.sys.screenrec.or(s.sv.sys.voice);
@@ -1197,7 +1238,7 @@ impl Topbar {
             let dot_color = Color { a: alpha, ..red };
             let label_txt = if is_screen { "REC" } else { "Whisper" };
             let el = row![
-                make_dot(7.0, dot_color),
+                make_dot(dot, dot_color),
                 ui_text::emphasized(label_txt, TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1205,19 +1246,20 @@ impl Topbar {
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into();
             let right_action = if is_screen { Msg::Press(Seg::ScreenRec) } else { Msg::Press(Seg::Voice) };
             (Primary::Rec, el, Msg::OpenIslandTab("live"), right_action)
         } else if s.sv.sys.transcribing {
+            let lead: Element<'a, Msg> = if new_look { right::sym("mic_fill", 11.0, fg) } else { make_dot(dot, ink) };
             let el = row![
-                make_dot(7.0, ink),
-                ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
+                lead,
+                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into();
             (Primary::Rec, el, Msg::OpenIslandTab("live"), Msg::VoiceCancel)
@@ -1251,9 +1293,9 @@ impl Topbar {
             (Primary::Activity, el, Msg::OpenIslandTab("live"), Msg::Noop)
         } else if scrolled_view == Some("shelf") {
             let n = s.island.shelf_count;
-            let cnt = if n == 1 { "1 arquivo".to_string() } else { format!("{n} arquivos") };
+            let cnt = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
             let el = row![
-                right::sym("folder_open", 12.0, Color::from_rgb8(0x60, 0xA5, 0xFA)),
+                right::sym("folder_open", 12.0, shelf_ink(new_look, fg)),
                 ui_text::emphasized("Shelf", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1261,14 +1303,14 @@ impl Topbar {
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into();
             (Primary::Shelf, el, Msg::OpenIslandTab("shelf"), Msg::Noop)
         } else if scrolled_view == Some("focus") {
             let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
             let el = row![
-                make_dot(7.0, amber),
+                make_dot(dot, amber),
                 ui_text::emphasized("Focus", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1276,7 +1318,7 @@ impl Topbar {
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into();
             (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::Noop)
@@ -1286,11 +1328,11 @@ impl Topbar {
                 ui_text::emphasized("Mirror", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline("Câmera")
+                ui_text::subheadline("Camera")
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into();
             (Primary::Mirror, el, Msg::OpenIslandTab("mirror"), Msg::Noop)
@@ -1301,7 +1343,8 @@ impl Topbar {
             let eq = equalizer_bars(p.playing, self.animations, eq_color, 11.0);
             let art_side = if is_compact { 16.0 } else { 19.0 };
             let art_note = if is_compact { 9.0 } else { 10.0 };
-            let art_bg = Color::from_rgb8(0x93, 0x25, 0x1D);
+            let art_bg = pill_look.mark.music;
+            let art_radius = pill_t.art_radius;
             let art = container(right::sym("music_note", art_note, Color::WHITE))
                 .width(art_side)
                 .height(art_side)
@@ -1309,7 +1352,7 @@ impl Topbar {
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(art_bg.into()),
-                    border: Border { radius: 5.5.into(), ..Default::default() },
+                    border: Border { radius: art_radius.into(), ..Default::default() },
                     ..Default::default()
                 })));
             let mut label_parts: Vec<Element<'a, Msg>> = vec![
@@ -1342,14 +1385,14 @@ impl Topbar {
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into();
             (Primary::Media, el, Msg::OpenIslandTab("live"), Msg::Noop)
         } else if pomo_on {
             let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
             let el = row![
-                make_dot(7.0, amber),
+                make_dot(dot, amber),
                 ui_text::emphasized("Focus", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1357,7 +1400,7 @@ impl Topbar {
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into();
             (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::OpenIslandTab("focus"))
@@ -1408,10 +1451,10 @@ impl Topbar {
         } else {
             edge
         };
-        let capsule_shadow = Shadow {
-            color: shadow_color,
-            offset: Vector::new(0.0, 0.5),
-            blur_radius: 3.5,
+        let pill_shadow = if new_look {
+            Shadow { color: shadow_color, offset: Vector::new(0.0, pill_t.art_shadow_y), blur_radius: pill_t.art_shadow_blur }
+        } else {
+            Shadow { color: shadow_color, offset: Vector::new(0.0, 0.5), blur_radius: 3.5 }
         };
         // A glass pill's rim is a physical pixel (`PillCoat::hairline`), the
         // notch's too.
@@ -1433,16 +1476,18 @@ impl Topbar {
         };
 
         let capsule: Element<'a, Msg> = if is_idle {
+            let handle = surfaces::island::glass::Handle::of(glass, dark);
             crate::idle_pill::IdlePill {
                 id: Seg::Island.id(),
                 label: ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)))
+                    .class(cosmic::style::Text::Color(handle.ink))
                     .into(),
                 awake: hovered && !s.island_open,
                 animated: self.animations,
                 notch: is_notch,
                 swell: absorb_swell,
+                handle,
             }
             .into()
         } else {
@@ -1461,7 +1506,7 @@ impl Topbar {
                         width: border_w,
                         color: if is_notch && glass.is_none() { Color::TRANSPARENT } else { pill_edge },
                     },
-                    shadow: capsule_shadow,
+                    shadow: pill_shadow,
                     hairline: glass.is_some(),
                 },
                 lens: glass.is_some() && !s.island_open,
@@ -1575,7 +1620,7 @@ impl Topbar {
                 }
                 OrbKind::Shelf => {
                     row![
-                        right::sym("folder_open", 11.0, Color::from_rgb8(0x60, 0xA5, 0xFA)),
+                        right::sym("folder_open", 11.0, shelf_ink(new_look, fg)),
                         ui_text::emphasized(s.island.shelf_count.to_string(), TextStyle::Footnote)
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
                             .class(cosmic::style::Text::Color(fg)),
@@ -1602,11 +1647,6 @@ impl Topbar {
                 OrbKind::Media => 0.0,
                 _ => 8.0,
             };
-            let orb_shadow = Shadow {
-                color: shadow_color,
-                offset: Vector::new(0.0, 0.5),
-                blur_radius: 3.5,
-            };
             let mut laid = container(content)
                 .height(orb_h)
                 .padding(Padding { top: 0.0, bottom: 0.0, left: pad_h, right: pad_h })
@@ -1620,12 +1660,22 @@ impl Topbar {
                 // the pill's rim of one physical pixel: the bar's popups' light
                 // (`Edge::Soft`), which lume-comp draws on the island too, so
                 // that the island and its orbs have the same edge.
+                // The new look has no light along an edge: the line alone.
+                Some(g) if new_look => lume_ui::frame::framed(
+                    laid,
+                    bg,
+                    orb_h / 2.0,
+                    // Laid on the orb by the frame: not the edge, that is so already.
+                    lume_ui::palette::FrameColors::line(if is_dragged { orb_edge } else { g.line() }),
+                    pill_shadow,
+                )
+                .into(),
                 Some(g) => lume_ui::frame::framed(
                     laid,
                     bg,
                     orb_h / 2.0,
                     lume_ui::palette::FrameColors { outer: orb_edge, inner: Color::TRANSPARENT },
-                    orb_shadow,
+                    pill_shadow,
                 )
                 .lens(g.tone)
                 .edge(lume_ui::relief::Edge::Soft)
@@ -1634,7 +1684,7 @@ impl Topbar {
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                         background: Some(bg.into()),
                         border: Border { radius: (orb_h / 2.0).into(), width: 0.5, color: orb_edge },
-                        shadow: orb_shadow,
+                        shadow: pill_shadow,
                         ..Default::default()
                     })))
                     .into(),
@@ -1676,6 +1726,7 @@ impl Topbar {
     /// Tray/Load/Connections + Status/Search/CC + Clock/Notifications right.
     pub fn view<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         self.sync_presence(s);
+        let m = Measures::now();
         let now = Instant::now();
         let switching = {
             let mut sw = self.ws_switch.borrow_mut();
@@ -1690,7 +1741,7 @@ impl Topbar {
             || self.island_absorb_at.is_some();
         let radius = s.config.topbar_radius;
         let dark = s.base_look.dark;
-        let opaque_mode = s.base_look.card.bg.a >= 0.995;
+        let opaque_mode = s.base_look.panel.a >= 0.995;
         let alpha = if opaque_mode { 1.0 } else { s.base_look.shell.clamp(0.76, 0.94) };
         let pill_bg = if dark {
             Color::from_rgba(0.086, 0.094, 0.125, alpha)
@@ -1738,7 +1789,7 @@ impl Topbar {
                 right_islands.push(wrap(
                     row![
                         self.status_pill(s),
-                        widget::Space::new().width(2),
+                        widget::Space::new().width(m.group_gap),
                         self.calendar_pill(s),
                     ]
                     .spacing(0)
@@ -1753,7 +1804,7 @@ impl Topbar {
                 let left_el: Element<'a, Msg> = self.workspaces(s);
                 let mut pills = self.right_pills(s);
                 pills.push(self.status_pill(s));
-                pills.push(widget::Space::new().width(2).into());
+                pills.push(widget::Space::new().width(m.group_gap).into());
                 pills.push(self.calendar_pill(s));
                 let right_el: Element<'a, Msg> = row(pills).spacing(0).align_y(Alignment::Center).into();
                 (wrap(left_el), wrap(right_el))
@@ -1762,7 +1813,7 @@ impl Topbar {
             let left_el: Element<'a, Msg> = self.workspaces(s);
             let mut pills = self.right_pills(s);
             pills.push(self.status_pill(s));
-            pills.push(widget::Space::new().width(2).into());
+            pills.push(widget::Space::new().width(m.group_gap).into());
             pills.push(self.calendar_pill(s));
             let right_el: Element<'a, Msg> = row(pills).spacing(0).align_y(Alignment::Center).into();
             (left_el, right_el)
@@ -2672,15 +2723,74 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for BarHit<'_, M> {
     }
 }
 
-/// The hover veil of a bare bar item: 7 px corners, right on the bar
-/// (docs/topbar-tahoe.html `.bi`).
+/// The bar's distances in each look (px): the one place that asks which.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Measures {
+    /// From the screen's side to the first item.
+    pub side: f32,
+    /// Between two items, and between two groups of them.
+    pub gap: f32,
+    pub group_gap: f32,
+    /// An item's own side room, and a connection's.
+    pub item_pad: f32,
+    pub link_pad: f32,
+    /// Between the usage symbol and its number.
+    pub load_gap: f32,
+    /// Around the line that parts the app from the desks, and at the desks' ends.
+    pub rule_gap: f32,
+    pub strip_pad: f32,
+    /// Between a desk's number and its icons, and between two of them.
+    pub ws_gap: f32,
+}
+
+impl Measures {
+    pub fn now() -> Measures {
+        if surfaces::kit::nevoa() {
+            Measures {
+                side: 8.0,
+                gap: 0.0,
+                group_gap: 0.0,
+                item_pad: 6.5,
+                link_pad: 6.5,
+                load_gap: 5.0,
+                rule_gap: 5.0,
+                strip_pad: 0.0,
+                ws_gap: 6.0,
+            }
+        } else {
+            Measures {
+                side: 10.0,
+                gap: 1.0,
+                group_gap: 2.0,
+                item_pad: 6.5,
+                link_pad: 8.0,
+                load_gap: 4.0,
+                rule_gap: 6.0,
+                strip_pad: 2.0,
+                ws_gap: 4.0,
+            }
+        }
+    }
+}
+
+/// The shelf's folder, on its orb and in the island's pill. In the new look it
+/// is of the words' own ink: today's light blue is 1.7:1 on a light pill.
+fn shelf_ink(new_look: bool, fg: Color) -> Color {
+    if new_look { fg } else { Color::from_rgb8(0x60, 0xA5, 0xFA) }
+}
+
+/// The hover veil of a bare bar item, right on the bar.
 pub(crate) fn item_veil<'a>(look: &Look, item: impl Into<Element<'a, Msg>>) -> crate::hover::Veil<'a, Msg> {
-    let tint = if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-    };
-    crate::hover::veil(item, tint, 7.0)
+    crate::hover::veil(item, look.bar.get(look.dark).hover, tokens::now().bar.item_radius)
+}
+
+/// `item` lit for as long as what it opened is there (the new look's; today's
+/// token for it is clear), and by that plate alone, also under the pointer.
+pub(crate) fn lit<'a>(s: &Ctx<'_>, seg: Seg, item: crate::hover::Veil<'a, Msg>) -> Element<'a, Msg> {
+    let on = seg.surface().is_some_and(|name| s.open.contains(&name));
+    let plate = s.look.bar.get(s.look.dark).on;
+    let plate = if on { plate } else { Color { a: 0.0, ..plate } };
+    container(item.unless(plate.a > 0.0)).class(crate::fill(plate, tokens::now().bar.item_radius)).into()
 }
 
 /// Whatever popover is open closes (main owns them).
@@ -2843,6 +2953,24 @@ struct EqState {
     next_redraw: Option<Instant>,
 }
 
+/// How many bars the equalizer has, how wide and how far apart.
+struct EqBars {
+    count: usize,
+    width: f32,
+    gap: f32,
+}
+
+impl EqBars {
+    fn width(&self) -> f32 {
+        let n = self.count as f32;
+        n * self.width + (n - 1.0) * self.gap
+    }
+}
+
+fn eq_bars() -> EqBars {
+    if surfaces::kit::nevoa() { EqBars { count: 3, width: 2.5, gap: 2.0 } } else { EqBars { count: 4, width: 2.0, gap: 1.6 } }
+}
+
 struct Equalizer {
     epoch: Instant,
     playing: bool,
@@ -2861,8 +2989,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
     }
 
     fn size(&self) -> Size<Length> {
-        // 4 bars × 2.0px + 3 gaps × 1.6px = 12.8px wide
-        Size::new(Length::Fixed(12.8), Length::Fixed(self.max_h))
+        Size::new(Length::Fixed(eq_bars().width()), Length::Fixed(self.max_h))
     }
 
     fn layout(
@@ -2871,7 +2998,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
         _renderer: &cosmic::Renderer,
         _limits: &cosmic::iced::core::layout::Limits,
     ) -> cosmic::iced::core::layout::Node {
-        cosmic::iced::core::layout::Node::new(Size::new(12.8, self.max_h))
+        cosmic::iced::core::layout::Node::new(Size::new(eq_bars().width(), self.max_h))
     }
 
     fn update(
@@ -2939,16 +3066,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
         } else {
             [3.0 * scale, 4.6 * scale, 3.6 * scale, 2.8 * scale]
         };
-        let bar_w = 2.0_f32;
-        let gap = 1.6_f32;
-        for (i, h) in heights.into_iter().enumerate() {
+        let EqBars { count, width: bar_w, gap } = eq_bars();
+        for (i, h) in heights.into_iter().take(count).enumerate() {
             let bh = h.clamp(2.4, self.max_h);
             let x = b.x + i as f32 * (bar_w + gap);
             let y = b.y + (b.height - bh) * 0.5;
             renderer.fill_quad(
                 cosmic::iced::core::renderer::Quad {
                     bounds: Rectangle::new(Point::new(x, y), Size::new(bar_w, bh)),
-                    border: Border { radius: 1.0.into(), ..Default::default() },
+                    border: Border { radius: (bar_w / 2.0).into(), ..Default::default() },
                     ..Default::default()
                 },
                 cosmic::iced::Background::Color(bar_color),
@@ -3682,6 +3808,31 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reveal<'_, M> {
 mod tests {
     use super::*;
 
+    /// The island's pill is a sheet of its own, in the theme's ink: the plates
+    /// and the inks of what is right on the bar (`Ctx::look`) are not its.
+    #[test]
+    fn the_island_s_pill_takes_nothing_of_the_bar_s_look() {
+        let code = include_str!("topbar.rs");
+        let pill = code.split("\n    fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
+        assert!(pill.contains("let pill_look = s.base_look;"));
+        for of_the_bar in ["s.look", "s.off", "s.mark", "s.least"] {
+            assert!(!pill.contains(of_the_bar), "{of_the_bar}");
+        }
+    }
+
+    /// The shelf's folder reads like the count beside it in the new look, on
+    /// a light pill and on a dark one; today's blue is as it was.
+    #[test]
+    fn the_shelf_s_folder_is_of_the_words_ink_in_the_new_look() {
+        let blue = Color::from_rgb8(0x60, 0xA5, 0xFA);
+        for fg in [Color::BLACK, Color::WHITE] {
+            assert_eq!((shelf_ink(true, fg), shelf_ink(false, fg)), (fg, blue));
+        }
+        // Both places ask for it: the blue is written once, in `shelf_ink`.
+        let code = include_str!("topbar.rs").split("\nmod tests {").next().unwrap();
+        assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (1, 2));
+    }
+
     /// One build of the pill: what plays, whether anything else is to show,
     /// and what the bar then shows (the order of `dynamic_island`: a
     /// recording, an activity or a scrolled view before media, a focus timer
@@ -3693,6 +3844,39 @@ mod tests {
         let shows = if before { "other" } else if media { "media" } else if focus { "focus" } else { "idle" };
         shift.shown(shows == "idle", shows == "media", playing.is_some(), Instant::now());
         (shows, shows == "media" && playing.is_none())
+    }
+
+    /// Today's bar keeps every distance and colour it had when they were
+    /// written here; the new look's are the approved drawing's.
+    #[test]
+    fn the_bar_has_the_measures_of_its_look() {
+        let (m, t) = (Measures::now(), &tokens::now().bar);
+        let bar = Look::new(false, Color::BLACK, 1.0).bar;
+        let rgba = |of: fn(lume_ui::palette::BarColors) -> Color| [color_rgba8(of(bar.dark)), color_rgba8(of(bar.light))];
+        // The same in both: the ink on the wallpaper, its veil, the desk in use.
+        assert_eq!(rgba(|c| c.ink), [[245, 247, 252, 255], [18, 21, 28, 255]]);
+        assert_eq!(rgba(|c| c.veil), [[0, 0, 0, 255], [255, 255, 255, 255]]);
+        assert_eq!(rgba(|c| c.ws_on), [[255, 255, 255, 41], [255, 255, 255, 112]]);
+        assert_eq!((t.ws_radius, t.badge_radius, t.text), (6.0, 6.0, crate::FONT_PX));
+        assert_eq!((t.text_strong, t.text_small, t.text_badge), (13.0, 11.5, 10.0));
+        if surfaces::kit::nevoa() {
+            assert_eq!((m.side, m.gap, m.group_gap, m.item_pad), (8.0, 0.0, 0.0, 6.5));
+            assert_eq!((t.item_radius, t.ws_idle, t.ws_empty), (8.0, 0.84, 0.46));
+            assert_eq!(rgba(|c| c.hover), [[245, 247, 252, 31], [18, 21, 28, 31]], "12 % of the ink");
+            assert_eq!(rgba(|c| c.on), [[245, 247, 252, 46], [18, 21, 28, 46]], "18 % of it");
+            assert_eq!(t.wall_dark_to, 0.31);
+            assert_eq!(eq_bars().width(), 11.5);
+        } else {
+            assert_eq!((m.side, m.gap, m.group_gap, m.item_pad, m.link_pad), (10.0, 1.0, 2.0, 6.5, 8.0));
+            assert_eq!((m.load_gap, m.rule_gap, m.strip_pad, m.ws_gap), (4.0, 6.0, 2.0, 4.0));
+            assert_eq!((t.item_radius, t.ws_idle, t.ws_empty), (7.0, 0.78, 0.46));
+            assert_eq!(rgba(|c| c.hover), [[255, 255, 255, 36], [15, 23, 42, 20]]);
+            assert!(rgba(|c| c.on).iter().all(|c| c[3] == 0), "nothing stays lit");
+            assert_eq!(rgba(|c| c.ink_2), [[245, 247, 252, 189], [18, 21, 28, 173]]);
+            assert_eq!(rgba(|c| c.rule), [[255, 255, 255, 41], [15, 23, 42, 41]]);
+            assert_eq!(t.wall_dark_to, 0.46);
+            assert!((eq_bars().width() - 12.8).abs() < 1e-4);
+        }
     }
 
     #[test]

@@ -35,15 +35,24 @@ use lume_settings_core::store::Store;
 /// mirrored via a zero-message `Cell` so virtualized pages can sync their
 /// active row window on frame 0 when returning to the page.
 #[derive(Debug, Clone, Default)]
-pub struct PageScroll(Rc<Cell<(f32, f32)>>);
+pub struct PageScroll(Rc<Cell<(f32, f32)>>, Rc<Cell<f32>>);
 
 impl PageScroll {
     pub fn get(&self) -> (f32, f32) {
         self.0.get()
     }
 
-    pub fn set(&self, offset: f32, viewport_h: f32) {
+    /// With where the page begins in the window, not scrolled: under the bar
+    /// in the new look, at the window's top today.
+    pub fn set(&self, offset: f32, viewport_h: f32, page_top: f32) {
         self.0.set((offset, viewport_h));
+        self.1.set(page_top);
+    }
+
+    /// How much of what begins at `top` in the window, not scrolled, went past
+    /// the page's top.
+    pub fn past(&self, top: f32) -> f32 {
+        (self.0.get().0 + self.1.get() - top).max(0.0)
     }
 
     pub fn reset(&self) {
@@ -141,6 +150,24 @@ macro_rules! pages {
                 }
             }
 
+            /// Whether `section` has a secret to show: `private_title` decides when.
+            pub fn wants_secret(&self, section: Section) -> bool {
+                match section {
+                    Section::Wifi => self.wifi.as_ref().is_some_and(|p| p.wants_secret()),
+                    Section::Devices => self.devices.as_ref().is_some_and(|p| p.wants_secret()),
+                    _ => false,
+                }
+            }
+
+            pub fn allow_secret(&mut self, allowed: bool) {
+                if let Some(p) = &mut self.wifi {
+                    p.secret_allowed = allowed;
+                }
+                if let Some(p) = &mut self.devices {
+                    p.secret_allowed = allowed;
+                }
+            }
+
             pub fn modal<'a>(&'a self, section: Section, ctx: &'a Ctx) -> Option<Element<'a, PageMsg>> {
                 match section {
                     Section::Wifi => self
@@ -230,6 +257,16 @@ macro_rules! pages {
                         None => Subscription::none(),
                     },)*
                 }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn wifi(&self) -> Option<&wifi::Page> {
+                self.wifi.as_ref()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn devices(&self) -> Option<&devices::Page> {
+                self.devices.as_ref()
             }
 
             #[cfg(test)]

@@ -29,6 +29,10 @@ pub struct Media {
     pub current_audio: i32,
     /// `None`: subtitles off.
     pub current_text: Option<i32>,
+    /// What was asked for, not what the pipeline is in: it takes a while to
+    /// get there, longer after a seek, and says the old state until then.
+    paused: bool,
+    failed: bool,
 }
 
 impl Media {
@@ -45,6 +49,8 @@ impl Media {
             text: Vec::new(),
             current_audio: 0,
             current_text: None,
+            paused: false,
+            failed: false,
         };
         media.read_tracks();
         media.set_volume(volume);
@@ -118,27 +124,52 @@ impl Media {
         }
     }
 
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        // One that failed may refuse, and `Video::set_paused` panics then:
+        // the pipeline is asked first.
+        if self.failed && !self.set_state(paused) {
+            self.paused = true;
+            return;
+        }
+        self.paused = paused;
+        self.video.set_paused(paused);
+    }
+
+    /// Whether the pipeline takes it.
+    fn set_state(&self, paused: bool) -> bool {
+        let state = if paused { gst::State::Paused } else { gst::State::Playing };
+        self.video.pipeline().set_state(state).inspect_err(|err| log::warn!("the file does not change to {state:?}: {err}")).is_ok()
+    }
+
+    /// It gave an error: it is not playing.
+    pub fn fail(&mut self) {
+        self.failed = true;
+        self.set_paused(true);
+    }
+
+    // Playbin changes the track a while after it is told to, and until then
+    // gives the one before: what is chosen is what was asked for.
     pub fn set_audio(&mut self, id: i32) {
-        let pipeline = self.video.pipeline();
-        pipeline.set_property("current-audio", id);
-        self.current_audio = pipeline.property("current-audio");
+        self.video.pipeline().set_property("current-audio", id);
+        self.current_audio = id;
     }
 
     pub fn set_text(&mut self, id: Option<i32>) {
         if let Some(id) = id {
-            let pipeline = self.video.pipeline();
-            pipeline.set_property("current-text", id);
-            self.current_text = Some(pipeline.property("current-text"));
-        } else {
-            self.current_text = None;
+            self.video.pipeline().set_property("current-text", id);
         }
+        self.current_text = id;
         self.update_flags();
     }
 
     /// One frame forward (paused), as mpv's `.`.
     pub fn step_forward(&mut self) {
         if self.has_video() {
-            self.video.set_paused(true);
+            self.set_paused(true);
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
         }
     }
@@ -146,7 +177,7 @@ impl Media {
     /// One frame back (paused), as mpv's `,`: an exact seek a frame earlier.
     pub fn step_back(&mut self) {
         if self.has_video() {
-            self.video.set_paused(true);
+            self.set_paused(true);
             let fps = self.video.framerate();
             let frame = if fps.is_finite() && fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 };
             let to = (self.position() - frame - 0.001).max(0.0);
@@ -179,7 +210,7 @@ impl Drop for Media {
     fn drop(&mut self) {
         // Upstream pauses before dropping: the pipeline's teardown is quicker
         // from PAUSED.
-        self.video.set_paused(true);
+        self.set_state(true);
     }
 }
 

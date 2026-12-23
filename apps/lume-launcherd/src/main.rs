@@ -200,7 +200,12 @@ impl State {
 
     fn query(self: &Arc<Self>, mode: &str, q: &str) -> Value {
         match mode {
-            "running" => json!({ "rows": windows::results(q), "parent": null }),
+            "running" => {
+                // Asked first: the apps are not held while the compositor answers.
+                let open = windows::clients().unwrap_or_default();
+                let apps = self.apps.lock().unwrap();
+                json!({ "rows": windows::results(open, q, |class| apps.of_class(class)), "parent": null })
+            }
             "files" => {
                 if self.files.read().unwrap().index_changed() && self.reload_files_if_changed() {
                     self.refresh_recents(true);

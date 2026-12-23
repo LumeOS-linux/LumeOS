@@ -168,6 +168,32 @@ pub fn notice<'a, M: Clone + 'static>(
     if let Some(p) = &look.nevoa {
         return crate::nevoa::notice(what.into(), buttons, p);
     }
+    notice_with(what, buttons, Vec::new(), look)
+}
+
+/// The same, asking before something is lost: `stay`, which has the keyboard
+/// from the start, `elsewhere` if there is something to save, and the button
+/// that loses it, red and the last one.
+pub fn asks_to_lose<'a, M: Clone + 'static>(
+    what: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    stay: Option<(widget::Id, M)>,
+    elsewhere: Option<M>,
+    (label, loses): (&'a str, M),
+    look: &Look,
+) -> Element<'a, M> {
+    let mut buttons: Vec<Element<'a, M>> = Vec::with_capacity(3);
+    buttons.extend(stay.map(|(id, m)| widget::button::standard("Cancel").id(id).on_press(m).into()));
+    buttons.extend(elsewhere.map(|m| widget::button::standard("Save As…").on_press(m).into()));
+    buttons.push(widget::button::destructive(label).on_press(loses).into());
+    notice_with(what, Vec::new(), buttons, look)
+}
+
+fn notice_with<'a, M: Clone + 'a>(
+    what: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    buttons: Vec<(&'a str, M)>,
+    others: Vec<Element<'a, M>>,
+    look: &Look,
+) -> Element<'a, M> {
     let cap = capsule_look(look);
     let glyph = symbol(sym::EXCLAMATIONMARK_TRIANGLE, ICON, Weight::Medium).class(cosmic::style::Text::Color(look.subtle));
     let what = text::body(what).class(cosmic::style::Text::Color(look.fg)).width(Length::Fill);
@@ -176,6 +202,7 @@ pub fn notice<'a, M: Clone + 'static>(
         let label = widget::container(text::body(label).wrapping(Wrapping::None)).padding([0.0, 10.0]);
         row = row.push(glass::capsule(glass::button(label, Some(press), cap), cap));
     }
+    let row = others.into_iter().fold(row, |row, button| row.push(button));
     let plate = sunken(widget::container(row).padding([6.0, 8.0, 6.0, 14.0]), look, 14.0);
     widget::container(plate).padding([0.0, SIDE, 6.0, SIDE]).into()
 }

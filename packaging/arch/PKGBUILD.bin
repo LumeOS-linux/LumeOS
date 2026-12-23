@@ -17,7 +17,7 @@ depends=(
   'bluez-utils'
   'pipewire'
   'wireplumber'
-  'wl-clipboard'
+  'wl-clipboard>=1:2.3.0'
   'cliphist'
   'grim'
   'slurp'
@@ -100,6 +100,10 @@ package() {
       install -Dm755 "$bin" "$pkgdir/usr/bin/$bin"
     fi
   done
+  if [[ -f "$pkgdir/usr/bin/lume-polkit-agent" ]] && grep -q LUME_DEMO_ICON "$pkgdir/usr/bin/lume-polkit-agent"; then
+    echo "lume-polkit-agent was built with its demo: it asks for a password nobody checks" >&2
+    return 1
+  fi
 
   # PAM service of the screen locker (when the release tarball has it)
   for f in share/pam/lume-lock packaging/pam/lume-lock; do

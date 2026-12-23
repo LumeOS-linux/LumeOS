@@ -18,7 +18,7 @@ use crate::Message;
 #[derive(Debug, Clone)]
 pub struct BackendTx(pub UnboundedSender<String>);
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Response {
     #[serde(default)]
     pub id: u64,
@@ -45,6 +45,8 @@ pub struct Row {
     #[serde(rename = "isDir")]
     pub is_dir: Option<bool>,
     pub address: Option<String>,
+    /// A window's class: whose it is.
+    pub cls: Option<String>,
 }
 
 fn runtime_dir() -> String {

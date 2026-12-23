@@ -12,15 +12,24 @@
 //! with a compositor that has no glass for windows
 //! ([`crate::tone::window_glass_confirmed`]).
 //!
+//! In `nevoa` the bar along the top (`shell::window`) is of the same glass, one
+//! sheet with the sidebar: [`declare`] has both, [`declare_bar`] the bar of a
+//! window without one, and [`sheet`] is what either is drawn on, once. Where
+//! nothing is chosen it is as clear as the popups are.
+//!
 //! One sidebar per process. The app's `view` draws it ([`plate`]) and declares
 //! it ([`declare`]) from the same state, so the compositor has the blur and the
 //! opaque part in the very commit of the frame that draws them.
 
+use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
 
 use cosmic::iced::platform_specific::shell::commands::glass::{Glass, set_glass};
 use cosmic::iced::{Color, Event, Rectangle, event, window};
 use serde_json::Value;
+
+use crate::palette::Palette;
+use crate::tokens;
 
 /// How opaque the sidebar is, focused and not.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,6 +43,12 @@ impl Opacity {
 
     /// What settings.json (`get`, by key) says for `app_id`.
     pub fn from_settings<'a>(get: impl Fn(&str) -> Option<&'a Value>, app_id: &str) -> Self {
+        let set = tokens::now();
+        Self::chosen(get, app_id, if set.nevoa() { set.popup_glass.opacity } else { 1.0 })
+    }
+
+    /// `factory`: how opaque it is until the user says.
+    fn chosen<'a>(get: impl Fn(&str) -> Option<&'a Value>, app_id: &str, factory: f32) -> Self {
         // On unless it says otherwise, as for lume-comp.
         if get("blur_enabled").and_then(Value::as_bool) == Some(false) {
             return Self::SOLID;
@@ -47,7 +62,8 @@ impl Opacity {
             Some(e) => (Some(e), "active", "inactive"),
             None => (get("hypr_decorations"), "activeOpacity", "inactiveOpacity"),
         };
-        let part = |key: &str| read(of.and_then(|o| o.get(key))).unwrap_or(1.0);
+        // 100 % is a choice too: only what is not said is the factory's.
+        let part = |key: &str| read(of.and_then(|o| o.get(key))).unwrap_or(factory);
         Self { active: part(active), inactive: part(inactive) }
     }
 
@@ -63,9 +79,11 @@ struct Sidebar {
     app_id: Option<&'static str>,
     opacity: Opacity,
     fullscreen: bool,
+    /// The bar is in what was declared, for a window focused or not.
+    bar: Option<bool>,
 }
 
-static SIDEBAR: Mutex<Sidebar> = Mutex::new(Sidebar { app_id: None, opacity: Opacity::SOLID, fullscreen: false });
+static SIDEBAR: Mutex<Sidebar> = Mutex::new(Sidebar { app_id: None, opacity: Opacity::SOLID, fullscreen: false, bar: None });
 
 fn sidebar() -> std::sync::MutexGuard<'static, Sidebar> {
     SIDEBAR.lock().unwrap_or_else(PoisonError::into_inner)
@@ -140,10 +158,84 @@ pub fn alpha(focused: bool) -> f32 {
 /// Farther than any window reaches, and far from overflowing.
 const FAR: f32 = 32767.0;
 
-/// Tells the compositor of the sidebar, `width` wide, with the next frame.
-/// From the `view` that draws it.
+/// Tells the compositor of the sidebar, `width` wide, with the next frame; in
+/// `nevoa`, of the bar over it and the page too. From the `view` that draws
+/// it, before the bar is made.
 pub fn declare(id: window::Id, width: f32, focused: bool) {
+    let t = &tokens::now();
+    if t.nevoa() {
+        sidebar().bar = Some(focused);
+        return set_glass(id, (alpha(focused) < 1.0).then(|| regions_with_bar(width, t.window.bar_h, t.window.page_radius)));
+    }
     set_glass(id, (alpha(focused) < 1.0).then(|| regions(width)));
+}
+
+/// The same of a window with a bar (`shell::window`) and no sidebar. In
+/// `hoje` its bar is solid and nothing is asked for.
+pub fn declare_bar(id: window::Id, focused: bool) {
+    let t = tokens::now();
+    if t.nevoa() {
+        sidebar().bar = Some(focused);
+        set_glass(id, (alpha(focused) < 1.0).then(|| regions_top(t.window.bar_h)));
+    }
+}
+
+/// In `nevoa`, what the bar and the sidebar are drawn on: the sheet's gray, as
+/// clear as they are now; solid where the glass is not, or was not declared.
+/// One layer of it under each: two would be darker.
+pub fn sheet(palette: &Palette, focused: bool) -> Color {
+    let opacity = if sidebar().bar.is_some() { alpha(focused) } else { 1.0 };
+    if opacity >= 1.0 {
+        return palette.sheet.solid;
+    }
+    let gray = tokens::now().popup_glass.gray.get(palette.dark) / 255.0;
+    Color { r: gray, g: gray, b: gray, a: opacity }
+}
+
+/// [`sheet`] of the window as it was last declared.
+pub(crate) fn sheet_declared(palette: &Palette) -> Color {
+    let focused = sidebar().bar.unwrap_or(true);
+    sheet(palette, focused)
+}
+
+/// The palette to write with on the window's bar and side, as clear as they
+/// are now. What `shell::side`, `shell::window` and `shell::tabs` draw takes it
+/// by itself; an app's own words there, and a `shell::field`, are given it.
+/// `palette` itself where they are solid, and in `hoje`.
+pub fn on_glass(palette: &Palette) -> Palette {
+    over_glass(palette, sheet_declared(palette))
+}
+
+/// [`on_glass`], where the glass is `tint`.
+pub(crate) fn over_glass(palette: &Palette, tint: Color) -> Palette {
+    // Every row of a side asks for the same one.
+    thread_local!(static LAST: Cell<Option<(Palette, Color, Palette)>> = const { Cell::new(None) });
+    if !palette.nevoa || tint.a >= 1.0 {
+        return *palette;
+    }
+    if let Some((.., made)) = LAST.get().filter(|(of, on, _)| of == palette && *on == tint) {
+        return made;
+    }
+    let made = palette.on_window(tint);
+    LAST.set(Some((*palette, tint, made)));
+    made
+}
+
+/// The bar, `bar` high, and the sidebar in one piece; and the page, but for
+/// its corner by them, `corner` round, through which they are seen.
+fn regions_with_bar(width: f32, bar: f32, corner: f32) -> Glass {
+    let (width, bar, corner) = (width.ceil(), bar.ceil(), corner.ceil());
+    Glass {
+        blur: vec![
+            Rectangle { x: 0.0, y: 0.0, width: FAR, height: bar },
+            Rectangle { x: 0.0, y: bar, width, height: FAR },
+            Rectangle { x: width, y: bar, width: corner, height: corner },
+        ],
+        opaque: vec![
+            Rectangle { x: width + corner, y: bar, width: FAR, height: corner },
+            Rectangle { x: width, y: bar + corner, width: FAR, height: FAR },
+        ],
+    }
 }
 
 /// The same of a toolbar, `height` high along the window's top.
@@ -190,7 +282,7 @@ mod tests {
     const FILES: &str = "org.lumeos.Files";
 
     fn of(settings: Value) -> Opacity {
-        Opacity::from_settings(|key| settings.get(key), FILES)
+        Opacity::chosen(|key| settings.get(key), FILES, 1.0)
     }
 
     #[test]
@@ -219,6 +311,102 @@ mod tests {
         assert_eq!(of(json!({"blur_enabled": false, "opacity_exceptions": list})), Opacity::SOLID);
         assert_eq!(of(json!({"blur_enabled": true})), Opacity::SOLID);
         assert_eq!(of(json!({"blur_enabled": true, "opacity_exceptions": [{"class": FILES}]})), Opacity::SOLID);
+    }
+
+    #[test]
+    fn in_nevoa_it_is_the_sheet_s_until_the_user_says() {
+        let of = |settings: Value| Opacity::chosen(|key| settings.get(key), FILES, 0.86);
+        let sheet = Opacity { active: 0.86, inactive: 0.86 };
+        let every = json!({"activeOpacity": 1, "inactiveOpacity": 1});
+        assert_eq!(of(json!({})), sheet);
+        assert_eq!(of(json!({"hypr_decorations": {"rounding": 17}})), sheet);
+        assert_eq!(of(json!({"hypr_decorations": every})), Opacity::SOLID, "100 % is what it says");
+        assert_eq!(of(json!({"hypr_decorations": {"activeOpacity": 0.9}})), Opacity { active: 0.9, inactive: 0.86 });
+        let solid = json!([{"class": FILES, "active": 1, "inactive": 1}]);
+        assert_eq!(of(json!({"hypr_decorations": every, "opacity_exceptions": solid})), Opacity::SOLID);
+        assert_eq!(of(json!({"blur_enabled": false})), Opacity::SOLID);
+    }
+
+    /// Every point of the window is of the glass or opaque, never both.
+    #[test]
+    fn the_bar_and_the_sidebar_are_one_glass() {
+        let Glass { blur, opaque } = regions_with_bar(247.6, 40.0, 16.0);
+        let within = |of: &[Rectangle], x: f32, y: f32| {
+            of.iter().filter(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).count()
+        };
+        for x in [0.0, 100.0, 247.0, 248.0, 263.0, 264.0, 900.0] {
+            for y in [0.0, 39.0, 40.0, 55.0, 56.0, 700.0] {
+                let glass = y < 40.0 || x < 248.0 || (x < 264.0 && y < 56.0);
+                assert_eq!((within(&blur, x, y), within(&opaque, x, y)), if glass { (1, 0) } else { (0, 1) }, "{x}, {y}");
+            }
+        }
+    }
+
+    /// In the four opacities it was asked for, on the worst there is behind it:
+    /// white under a dark window, black under a light one.
+    #[test]
+    fn what_is_written_on_the_window_s_glass_reads() {
+        use crate::palette::{READS, SEEN, contrast, over};
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let own = |dark: bool| tokens::color(lume_tokens::Color::parse(if dark { "#ABB1FF" } else { "#4149BE" }).unwrap());
+        let blue = tokens::color(lume_tokens::Color::parse("#006ECE").unwrap());
+        for dark in [true, false] {
+            for (accent, percent) in [own(dark), blue].into_iter().flat_map(|a| [100.0_f32, 86.0, 70.0, 50.0].map(|o| (a, o))) {
+                let was = Palette::of(&set, dark, accent, 1.0, true);
+                let gray = set.popup_glass.gray.get(dark) / 255.0;
+                let tint = Color { r: gray, g: gray, b: gray, a: percent / 100.0 };
+                let p = over_glass(&was, tint);
+                if percent >= 100.0 {
+                    assert_eq!(p, was, "as it was approved");
+                    continue;
+                }
+                assert_eq!(over_glass(&p, tint), p, "twice is once");
+                assert_eq!((p.fg, p.accent), (was.fg, was.accent));
+                let behind = f32::from(u8::from(dark));
+                let ground = over(Color { r: behind, g: behind, b: behind, a: 1.0 }, tint, tint.a);
+                let on = |plate: Color| over(ground, plate, plate.a);
+                let at = |name: &str, ink: Color, under: Color, least: f64| {
+                    let (has, whole) = (contrast(ink, under), contrast(p.fg, under));
+                    println!("dark {dark} {percent} % {name}: {has:.2} (whole {whole:.2})");
+                    // Where the whole ink does not reach, it is the whole ink.
+                    assert!(has >= least || (percent <= 50.0 && ink == p.fg), "dark {dark} {percent} % {name}: {has:.2}");
+                };
+                let c = &p.control;
+                at("title", p.fg_subtle, ground, READS);
+                at("third ink", c.ink_3, ground, READS);
+                at("row", p.fg, ground, READS);
+                for (name, plate) in [("chosen", c.top), ("chosen, base", c.base), ("chosen, pointed", c.hover), ("chosen, pressed", c.pressed), ("pointed", c.fill), ("pressed", c.fill_2), ("dropped on", c.chosen)] {
+                    at(name, p.fg, on(plate), READS);
+                }
+                at("placeholder", p.subtle_on(c.fill), on(c.fill), READS);
+                // A row's detail, on the plate of the one chosen.
+                for (name, plate) in [("detail of the chosen", c.top), ("the same, base", c.base)] {
+                    at(name, p.subtle_on(plate), on(plate), READS);
+                }
+                at("bar's glyph, pressed", p.fg, on(p.window.pressed), SEEN);
+                for (name, ink) in [("danger", p.danger), ("success", p.success), ("warn", p.warn)] {
+                    at(name, ink, ground, READS);
+                }
+                for (name, under) in [("ring", ground), ("ring of the chosen", on(c.top)), ("field's edge", on(c.fill))] {
+                    at(name, p.edge_accent(), under, SEEN);
+                }
+                // Weaker, and still there.
+                for (now, then) in [(c.top, was.control.top), (c.fill, was.control.fill), (c.chosen, was.control.chosen)] {
+                    assert!(now.a <= then.a && now.a >= then.a * 0.33, "dark {dark} {percent} %");
+                }
+                // As the drawing is where that reads.
+                if percent == 86.0 {
+                    assert_eq!((c.top, c.base, c.fill), (was.control.top, was.control.base, was.control.fill), "dark {dark}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_hoje_the_glass_changes_no_ink() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"hoje\"\n").unwrap().set;
+        let p = Palette::of(&set, true, Color::BLACK, 1.0, true);
+        assert_eq!(over_glass(&p, Color { a: 0.5, ..p.sheet.solid }), p);
     }
 
     #[test]
@@ -265,8 +453,16 @@ mod tests {
         use cosmic::iced::platform_specific::shell::commands::glass::glass;
         let id = window::Id::unique();
         sidebar().opacity = Opacity { active: 0.7, inactive: 1.0 };
+        let p = Palette::new_with_blur(false, Color::BLACK, 1.0, true);
+        assert_eq!(sheet(&p, true), p.sheet.solid, "not declared");
         declare(id, 215.6, true);
-        assert_eq!(glass(id), Some(regions(215.6)));
+        if tokens::now().nevoa() {
+            assert_eq!(glass(id), Some(regions_with_bar(215.6, tokens::window::BAR_H, tokens::window::PAGE_RADIUS)));
+            assert_eq!((sheet(&p, true).a, sheet(&p, false)), (0.7, p.sheet.solid));
+            assert_eq!(sheet_declared(&p), sheet(&p, true));
+        } else {
+            assert_eq!(glass(id), Some(regions(215.6)));
+        }
         assert_eq!(plate(Color::WHITE, true).a, 0.7);
         // Solid without the focus, and in full screen: nothing is asked for.
         declare(id, 215.6, false);
@@ -278,5 +474,6 @@ mod tests {
         declare(id, 215.6, true);
         assert!(glass(id).is_some());
         sidebar().opacity = Opacity::SOLID;
+        sidebar().bar = None;
     }
 }

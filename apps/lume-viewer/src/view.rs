@@ -648,6 +648,9 @@ fn menu(app: &App, look: ViewerLook) -> Element<'_, Message> {
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    if crate::nevoa::on() {
+        return crate::nevoa::view(app);
+    }
     let look = ViewerLook::from_palette(&app.look, app.fullscreen);
     let mut body = widget::row::with_capacity(3).push(stage(app, look)).height(Length::Fill);
     let dims = app.viewport.image().map(|i| (i.width, i.height));

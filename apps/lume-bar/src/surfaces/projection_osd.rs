@@ -15,7 +15,7 @@ use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::mouse;
 use cosmic::iced::{Background, Border, Color, Length, Rectangle, Size, Subscription};
-use cosmic::widget::{self, container, text};
+use cosmic::widget::{self, container, svg, text};
 use lume_shell_core::monitors::{self, Monitor, Projection};
 use lume_shell_core::lidswitch;
 use lume_ui::palette;
@@ -193,7 +193,7 @@ impl Surface for ProjectionOsd {
             None => widget::Space::new().width(CARD_W).height(CARD_H).into(),
             Some(false) => container(
                 text("No external display connected")
-                    .size(lume_ui::text::px(13.0))
+                    .size(lume_ui::text::Style::Body.size())
                     .class(cosmic::style::Text::Color(shared.look.fg_subtle)),
             )
             .width(CARD_W)
@@ -209,7 +209,7 @@ impl Surface for ProjectionOsd {
                     .map(|(i, opt)| {
                         let is_sel = self.picker.selected == i;
                         let hovered = self.picker.hovered == Some(i);
-                        let ink = if is_sel { Color::WHITE } else { colors.fg };
+                        let ink = if is_sel { colors.on_sel } else { colors.fg };
                         let cut = if is_sel {
                             colors.sel_bg
                         } else if hovered {
@@ -220,7 +220,10 @@ impl Surface for ProjectionOsd {
                         Tile {
                             label: opt.label,
                             usable: true,
-                            graphic: ProjectionGlyph { mode: opt.mode, ink, cut }.into(),
+                            graphic: match colors.nevoa {
+                                Some(_) => pierced(opt.mode, ink),
+                                None => ProjectionGlyph { mode: opt.mode, ink, cut }.into(),
+                            },
                         }
                     })
                     .collect();
@@ -232,6 +235,46 @@ impl Surface for ProjectionOsd {
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         subscription(open, map_key)
     }
+}
+
+/// The same diagram as [`ProjectionGlyph`]'s with its marks as holes: the new
+/// look's plates let the glass through, so nothing is of their colour.
+fn drawing(mode: Projection) -> String {
+    let marks = match mode {
+        Projection::Duplicate => "<rect x='7' y='11' width='12' height='7' rx='1.5'/><rect x='37' y='5' width='15' height='9' rx='1.5'/>",
+        Projection::Extend => "<path d='M14 12h8.5v6H14zM32.5 12h13v6h-13z'/>",
+        Projection::Internal | Projection::External => "",
+    };
+    // A lit screen is filled; a dark one is its outline, fainter.
+    let lit = |on: bool| if on { "" } else { " opacity='.45'" };
+    let fill = |on: bool| if on { "black" } else { "none" };
+    let laptop = mode != Projection::External;
+    let screen = mode != Projection::Internal;
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='58' height='30' viewBox='0 0 58 30'>\
+         <mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='58' height='30'><path d='M0 0h58v30H0z' fill='white'/><g fill='black'>{marks}</g></mask>\
+         <g mask='url(#m)' stroke-width='1.5'>\
+         <g{}><rect x='2.75' y='7.75' width='20.5' height='13.5' rx='1.75' fill='{}' stroke='black'/><rect y='23' width='26' height='2.5' rx='1.25'/></g>\
+         <g{}><rect x='31.75' y='.75' width='25.5' height='17.5' rx='1.75' fill='{}' stroke='black'/><path d='M43 19h3v4h-3z'/><rect x='38.5' y='23' width='12' height='2' rx='1'/></g>\
+         </g></svg>",
+        lit(laptop),
+        fill(laptop),
+        lit(screen),
+        fill(screen),
+    )
+}
+
+/// [`drawing`] in `ink`, made once for each mode.
+fn pierced<'a, M: 'static>(mode: Projection, ink: Color) -> Element<'a, M> {
+    use std::sync::LazyLock;
+    static HANDLES: LazyLock<[svg::Handle; TILE_COUNT]> =
+        LazyLock::new(|| std::array::from_fn(|i| svg::Handle::from_memory(drawing(MODES[i].mode).into_bytes())));
+    let at = MODES.iter().position(|m| m.mode == mode).unwrap_or(FALLBACK_INDEX);
+    svg(HANDLES[at].clone())
+        .width(ProjectionGlyph::W)
+        .height(ProjectionGlyph::H)
+        .class(cosmic::style::Svg::Custom(std::rc::Rc::new(move |_| svg::Style { color: Some(ink) })))
+        .into()
 }
 
 /// The 58 × 30 laptop + external monitor diagram drawn directly in quads,
@@ -343,5 +386,23 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for ProjectionGlyph {
 impl<'a, M: 'a> From<ProjectionGlyph> for Element<'a, M> {
     fn from(glyph: ProjectionGlyph) -> Self {
         Element::new(glyph)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dark_screen_is_an_outline_and_the_marks_are_holes() {
+        for (mode, dark, marks) in
+            [(Projection::Internal, 1, 0), (Projection::Duplicate, 0, 2), (Projection::Extend, 0, 1), (Projection::External, 1, 0)]
+        {
+            let svg = drawing(mode);
+            assert_eq!(svg.matches("fill='none'").count(), dark, "{mode:?}");
+            assert_eq!(svg.matches("opacity='.45'").count(), dark, "{mode:?}");
+            let holes = svg.split_once("<g fill='black'>").unwrap().1.split_once("</g></mask>").unwrap().0;
+            assert_eq!(holes.matches('<').count(), marks, "{mode:?}");
+        }
     }
 }
