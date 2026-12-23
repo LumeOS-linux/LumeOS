@@ -840,7 +840,7 @@ struct WallpaperCacheEntry {
 
 /// What is known of a wallpaper's top band.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct WallTop {
+pub struct WallTop {
     /// How light it is (0 to 1).
     luminance: f64,
     /// Its parts hardest to read on.
