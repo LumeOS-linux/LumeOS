@@ -234,6 +234,13 @@ enum Mode {
 }
 
 impl Mode {
+    /// In the menu of the modes, and of Alt+1 to 3.
+    const ALL: [Mode; 3] = [Mode::Apps, Mode::Files, Mode::Running];
+
+    fn place(self) -> usize {
+        Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+
     fn wire(self) -> &'static str {
         match self {
             Mode::Apps => "apps",
@@ -1635,6 +1642,8 @@ enum Message {
     Key(keyboard::Key, keyboard::Modifiers, event::Status),
     SetMode(Mode),
     TogglePopover(Popover),
+    /// The pointer is over this one of what is open.
+    PopoverHover(usize),
     ClosePopover,
     RunAction(ActionKind),
     RevealRow(usize),
@@ -2000,13 +2009,18 @@ impl Application for Launcher {
                     self.popover = Popover::None;
                 } else {
                     self.popover = pop;
-                    self.pop_selected = 0;
+                    // The mode it is in is the one that is lit at first.
+                    self.pop_selected = if pop == Popover::Modes { self.mode.place() } else { 0 };
                 }
                 if self.window.is_some() {
                     widget::text_input::focus(INPUT_ID.clone())
                 } else {
                     Task::none()
                 }
+            }
+            Message::PopoverHover(i) => {
+                self.pop_selected = i;
+                Task::none()
             }
             Message::ClosePopover => {
                 self.popover = Popover::None;
@@ -2975,11 +2989,9 @@ impl Launcher {
     fn activate_popover_item(&mut self) -> Task<Message> {
         match self.popover {
             Popover::None => Task::none(),
-            Popover::Modes => match self.pop_selected {
-                0 => self.update(Message::SetMode(Mode::Apps)),
-                1 => self.update(Message::SetMode(Mode::Files)),
-                2 => self.update(Message::SetMode(Mode::Running)),
-                _ => self.update(Message::OpenIsland),
+            Popover::Modes => match Mode::ALL.get(self.pop_selected) {
+                Some(mode) => self.update(Message::SetMode(*mode)),
+                None => self.update(Message::OpenIsland),
             },
             Popover::Actions => {
                 let actions = self.context_actions();
@@ -3559,7 +3571,7 @@ impl Launcher {
 
     fn modes_popover(&self, look: Look) -> Element<'_, Message> {
         let item = |idx: usize, icon: svg::Handle, label: &'static str, key: Option<&'static str>, active_mode: bool, msg: Message| -> Element<'_, Message> {
-            let hl = self.pop_selected == idx || active_mode;
+            let hl = self.pop_selected == idx;
             let bg = if hl { Some(look.selection) } else { None };
             let fg = look.fg;
             let ic_color = if active_mode { look.accent } else { look.sub };
@@ -3589,6 +3601,7 @@ impl Launcher {
                     }))),
             )
             .interaction(mouse::Interaction::Pointer)
+            .on_enter(Message::PopoverHover(idx))
             .on_press(msg)
             .into()
         };
@@ -3646,6 +3659,7 @@ impl Launcher {
                 }))),
             )
             .interaction(mouse::Interaction::Pointer)
+            .on_enter(Message::PopoverHover(idx))
             .on_press(Message::RunAction(act.kind));
             rows_col = rows_col.push(btn);
         }
@@ -4413,6 +4427,18 @@ mod tests {
         // They were for a row that may no longer be the one that is chosen.
         let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, ..Response::default() })));
         assert_eq!(app.popover, Popover::None);
+    }
+
+    #[test]
+    fn one_mode_is_lit_the_one_it_is_in_until_another_is_pointed_at() {
+        for (i, mode) in Mode::ALL.into_iter().enumerate() {
+            let mut app = launcher_of(mode, Vec::new());
+            let _ = app.update(Message::TogglePopover(Popover::Modes));
+            assert_eq!(app.pop_selected, i);
+            let _ = app.update(Message::PopoverHover(2 - i));
+            press(&mut app, keyboard::key::Named::Enter, keyboard::Modifiers::empty());
+            assert_eq!(app.mode, Mode::ALL[2 - i]);
+        }
     }
 
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
