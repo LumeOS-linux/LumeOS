@@ -148,9 +148,9 @@ impl Colors {
             row_veil: c.fill,
             row_divider: c.line,
             inset_bg: c.fill,
-            tile_selected: c.chosen,
+            tile_selected: c.row_on,
             tile_hover: atop(c.fill, if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }),
-            tile_selected_hover: atop(c.fill, c.chosen),
+            tile_selected_hover: c.row_on_hover,
             track_core: c.fill_2,
         }
     }
@@ -181,7 +181,7 @@ impl Colors {
         if self.nevoa { tokens::now().control.radius } else { today }
     }
 
-    /// The plate of a card of `fill`, with a card's two shadows.
+    /// The plate of a card of `fill`, with a card's line and its two shadows.
     pub fn card_relief(&self, fill: Color) -> Relief {
         let (set, c) = (tokens::now(), &self.look.sheet);
         let under = |y: f32, blur: f32, color: Color| Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur };
@@ -190,6 +190,7 @@ impl Colors {
                 under(set.sheet.card_shadow_y, set.sheet.card_shadow_blur, c.card_shadow),
                 under(set.sheet.card_contact_y, set.sheet.card_contact_blur, c.card_contact),
             ],
+            wire: c.line,
             ..button::raised(set, &self.look, [fill; 2])
         }
     }

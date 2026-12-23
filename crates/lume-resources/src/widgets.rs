@@ -16,7 +16,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Event, Font, Length, Pa
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::procmon::{self, Group, Snapshot, Step, Window, app_id_of, display_name, windows_of};
 use lume_ui::palette;
-use lume_ui::relief::relief;
+use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::button::{self, Kind, button};
 use lume_ui::text::Style;
 use lume_ui::tokens;
@@ -199,9 +199,7 @@ fn metric_tile<'a>(
     let base_bg = if selected { colors.tile_selected } else { colors.card };
     let hover_bg = if selected { colors.tile_selected_hover } else { colors.tile_hover };
     let radius = colors.radius(TILE_RADIUS);
-    let ring = selected && colors.nevoa;
-    let edge = if ring { colors.accent } else { colors.cc_edge(base_bg) };
-    let hover_edge = if ring { colors.accent } else { colors.cc_edge(hover_bg) };
+    let (edge, hover_edge) = (colors.cc_edge(base_bg), colors.cc_edge(hover_bg));
 
     // With nothing read (no sensor), the new look has no line for it.
     let points = if colors.nevoa && value == NOT_READ { &[] } else { points };
@@ -294,9 +292,9 @@ fn metric_tile<'a>(
         })
         .on_press(Msg::SelectTab(target_tab));
     if colors.nevoa {
-        // The plate is the button's, which answers the pointer: only the shadows are the relief's.
-        let shadows = colors.card_relief(Color::TRANSPARENT);
-        return container(relief(tile, shadows, radius)).width(Length::FillPortion(1)).into();
+        // The plate is the button's, which answers the pointer: only its line is the relief's.
+        let line = colors.card_relief(Color::TRANSPARENT);
+        return container(relief(tile, line, radius)).width(Length::FillPortion(1)).into();
     }
     let shadow = soft_shadow(colors);
     container(tile)
@@ -1088,7 +1086,7 @@ pub fn chip<'a>(
 
     let chip = container(content).padding([0, 8]).height(CHIP_HEIGHT).align_y(Vertical::Center);
     if colors.nevoa {
-        return relief(chip, colors.card_relief(tint), CHIP_HEIGHT / 2.0).into();
+        return relief(chip, Relief { wire: Color::TRANSPARENT, ..colors.card_relief(tint) }, CHIP_HEIGHT / 2.0).into();
     }
     chip
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
