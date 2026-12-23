@@ -205,18 +205,28 @@ impl IslandGlass {
         tone.clamp(0.0, 1.0)
     }
 
-    /// The open island's sheet, in the set `nevoa`. It is to be more opaque
-    /// than the pill, 0.86; until lume-comp can be told so it is as clear as
-    /// the pill, and there the secondary ink does not read over what is dark:
-    /// all of it is written in the main one ([`Self::open_muted`]). Both go
-    /// back to the drawing here, at once.
+    /// The open island's sheet, in the set `nevoa`: as clear as the pill, as
+    /// lume-comp can be told of one opacity only.
     pub(crate) fn open_sheet(self) -> Self {
         self
     }
 
-    /// The secondary ink on [`Self::open_sheet`], and the faint one.
+    /// The secondary ink on [`Self::open_sheet`], and the faint one: as far on
+    /// the way to the main one as they take to read on the sheet and on a card
+    /// on it, with black behind and with white.
     pub(crate) fn open_muted(&self) -> (Color, Color) {
-        if self.secondary_reads() { (self.fg_muted(), self.fg_faint()) } else { (self.fg(), self.fg()) }
+        use lume_ui::palette::{atop, toward};
+        let on = |dark: bool, pick: fn(&crate::Look) -> Color| {
+            let (p, sheet) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
+            let under = [Color::BLACK, Color::WHITE].map(|behind| atop(sheet, behind));
+            toward(pick(&p), p.fg, &[under[0], under[1], atop(p.sheet.card, under[0]), atop(p.sheet.card, under[1])], READS)
+        };
+        let ink = |pick: fn(&crate::Look) -> Color| match self.tone {
+            t if t <= 0.0 => on(false, pick),
+            t if t >= 1.0 => on(true, pick),
+            t => mix(on(false, pick), on(true, pick), t),
+        };
+        (ink(|p| p.fg_subtle), ink(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle }))
     }
 
     pub(crate) fn secondary_reads(&self) -> bool {
@@ -507,6 +517,13 @@ mod tests {
                     let least = least[0].min(least[1]);
                     println!("ISLAND dark {dark} {opacity} {what} {ink:?} {least:.2}");
                     assert!(least >= READS, "dark {dark}, {opacity}: {what} {least}");
+                }
+                let card = side(dark).sheet.card;
+                for (what, ink) in [("secondary", glass.open_muted().0), ("faint", glass.open_muted().1)] {
+                    let grounds = [Color::BLACK, Color::WHITE].map(|behind| atop(glass.card(0.0), behind));
+                    let least = grounds.iter().flat_map(|g| [contrast(ink, *g), contrast(ink, atop(card, *g))]).fold(f64::MAX, f64::min);
+                    println!("ISLAND open dark {dark} {opacity} {what} {ink:?} {least:.2}");
+                    assert!(least >= READS, "open, dark {dark}, {opacity}: {what} {least}");
                 }
             }
         }
