@@ -345,9 +345,9 @@ pub fn code_font(weight: Weight) -> Font {
     Font { weight, ..cosmic::font::mono() }
 }
 
-/// A code or a password in [`code_font`], at `style`'s size.
-pub fn code<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, weight: Weight) -> Text<'a> {
-    build(s, style, code_font(weight))
+/// A code or a password in [`code_font`], in `style`, emphasized or not.
+pub fn code<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, emphasized: bool) -> Text<'a> {
+    build(s, style, code_font(if emphasized { style.emphasized_weight() } else { style.weight() }))
 }
 
 macro_rules! styles {

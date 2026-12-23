@@ -1520,7 +1520,7 @@ impl Page {
 impl Page {
     fn pair_sheet<'a>(&'a self, pin: String, code: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
         use lume_ui::shell::button::Kind;
-        let pin = lume_ui::text::code(pin, lume_ui::text::Style::Title1, Weight::Bold).class(cosmic::style::Text::Color(look.fg));
+        let pin = lume_ui::text::code(pin, lume_ui::text::Style::Title1, true).class(cosmic::style::Text::Color(look.fg));
         let shown = widget::column::with_children(vec![
             code,
             pin.into(),
