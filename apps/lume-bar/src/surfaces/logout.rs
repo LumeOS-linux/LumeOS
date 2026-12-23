@@ -7,6 +7,7 @@
 //! Confirmed, it asks the compositor to end the session ([`hypr::end_session`]), or logind for the
 //! others; a compositor that cannot (an older lume-comp) says why on the card, which stays open.
 
+use std::cmp::Reverse;
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
@@ -42,9 +43,9 @@ const LINES_MAX: usize = 5;
 const LINE_CHARS: usize = 34;
 /// How often it is read again while the card is open: a program may save meanwhile.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
-/// So often it asks again for a program that has something new to say, then it does as it is told:
-/// one whose reason changes by itself, or that falls and comes back, would keep the user here for
-/// ever. One that the card never named is always asked for.
+/// So often it asks again for a program that says another thing each time, then it does as it is
+/// told: one whose reason changes by itself would keep the user here for ever. One that the card
+/// didn't have as the button went down is always asked for.
 const AGAIN_MAX: usize = 2;
 /// Something more would be lost: a press so soon after was meant for what was there before.
 const READ_MIN: Duration = Duration::from_millis(500);
@@ -170,8 +171,9 @@ fn news(now: &[Unsaved], before: &[Unsaved]) -> Vec<String> {
     apps
 }
 
-fn times(apps: &[String], app: &str) -> usize {
-    apps.iter().filter(|a| *a == app).count()
+/// What this program has to say.
+fn of<'a>(all: &'a [Unsaved], app: &str) -> Vec<&'a str> {
+    all.iter().filter(|u| u.app == app).map(|u| u.what.as_str()).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -204,12 +206,11 @@ pub struct LogOut {
     open: bool,
     /// How it lies on its screen, as it opened.
     fit: Option<Fit>,
-    /// The programs it asked again for, each as often as it did, see [`AGAIN_MAX`].
+    /// The programs it asked again for and that said another thing at each look since, each as often
+    /// as it asked, see [`AGAIN_MAX`].
     again: Vec<String>,
-    /// The programs it named, each as often as it had at once.
-    named: Vec<String>,
-    /// How often in a row nothing was unsaved: a program may let go of its lock to take another.
-    saved: u8,
+    /// All that it asked again for, the last one last: they are named first.
+    asked_for: Vec<String>,
     /// Read already: it opens as it is.
     ready: bool,
     /// What the card said as the button went down, and when.
@@ -275,22 +276,14 @@ impl Surface for LogOut {
                 return after_exit(cx.shared.animations, power::act(PowerAction::PowerOff));
             }
             Msg::First(way, unsaved) => {
-                // Super+Shift+E with the card open, for Restart maybe: it says the new thing, as
-                // tall as it is.
-                let (open, fit) = (self.open, self.fit);
-                // What the button does may be another thing now.
-                let asked_at = open.then(Instant::now);
-                let lines = if open { self.lines } else { lines_for(unsaved.len()) };
-                *self = Self { way, lines, open, fit, asked_at, ready: !open, ..Self::default() };
-                self.show(unsaved, Instant::now());
-                if !open {
+                if self.first(way, unsaved, Instant::now()) {
                     cx.open();
                 }
             }
             Msg::Look => return cosmic::task::future(async { Msg::Now(look().await) }),
             Msg::Now(unsaved) => {
                 if let Some(unsaved) = unsaved {
-                    self.show(unsaved, Instant::now());
+                    self.looked(unsaved, Instant::now());
                 }
             }
             Msg::Cancel => cx.close(),
@@ -432,28 +425,37 @@ impl Surface for LogOut {
 impl LogOut {
     /// While it is open it stays as it opened, whatever is done to the text's size meanwhile.
     fn fit_on(&self, screen: &Screen) -> Fit {
-        self.fit.filter(|_| self.open).unwrap_or_else(|| Fit::new(self.lines, text::scale(), screen))
+        // What an earlier card had says nothing of one that opens before it is read.
+        let lines = if self.ready { self.lines } else { 0 };
+        self.fit.filter(|_| self.open).unwrap_or_else(|| Fit::new(lines, text::scale(), screen))
     }
 
-    fn show(&mut self, unsaved: Vec<Unsaved>, now: Instant) {
+    /// Asked to leave this way. Whether the card has to open.
+    fn first(&mut self, way: Way, unsaved: Vec<Unsaved>, now: Instant) -> bool {
+        // Super+Shift+E with the card open, for Restart maybe: it says the new thing, as tall as
+        // it is, and what the button does may be another thing now.
+        let (open, fit) = (self.open, self.fit);
+        let lines = if open { self.lines } else { lines_for(unsaved.len()) };
+        *self = Self { way, lines, open, fit, asked_at: open.then_some(now), ready: !open, ..Self::default() };
+        self.show(unsaved, now);
+        !open
+    }
+
+    /// Read again while it is open. A program that says the same twice is not one that would keep
+    /// the user here: it is asked for anew.
+    fn looked(&mut self, unsaved: Vec<Unsaved>, now: Instant) {
+        let before = &self.unsaved;
+        self.again.retain(|app| of(&unsaved, app) != of(before, app));
+        self.show(unsaved, now);
+    }
+
+    fn show(&mut self, mut unsaved: Vec<Unsaved>, now: Instant) {
         if !news(&unsaved, &self.unsaved).is_empty() {
             self.worse_at = Some(now);
         }
-        if unsaved.is_empty() {
-            self.saved = self.saved.saturating_add(1);
-            if self.saved >= 2 {
-                self.again.clear();
-            }
-        } else {
-            self.saved = 0;
-            self.was_unsaved = true;
-        }
-        let apps: Vec<String> = unsaved.iter().map(|u| u.app.clone()).collect();
-        for (i, app) in apps.iter().enumerate() {
-            if times(&apps[..=i], app) > times(&self.named, app) {
-                self.named.push(app.clone());
-            }
-        }
+        self.was_unsaved |= !unsaved.is_empty();
+        // The card names two at most.
+        unsaved.sort_by_key(|u| Reverse(self.asked_for.iter().rposition(|app| *app == u.app)));
         self.unsaved = unsaved;
     }
 
@@ -477,13 +479,16 @@ impl LogOut {
         if !self.asking {
             return false;
         }
-        let apps: Vec<String> = unsaved.iter().map(|u| u.app.clone()).collect();
         let mut new = news(&unsaved, &self.accepted);
-        new.retain(|app| times(&apps, app) > times(&self.named, app) || times(&self.again, app) < AGAIN_MAX);
-        self.show(unsaved, now);
+        new.retain(|app| {
+            let asked = self.again.iter().filter(|a| *a == app).count();
+            of(&unsaved, app).len() > of(&self.accepted, app).len() || asked < AGAIN_MAX
+        });
         let more = !new.is_empty();
+        self.asked_for.extend(new.iter().cloned());
+        self.again.append(&mut new);
+        self.show(unsaved, now);
         if more {
-            self.again.append(&mut new);
             // It asks anew, even if it said so a while ago: a quick second click is no answer.
             self.asked_at = Some(now);
         }
@@ -614,7 +619,8 @@ mod tests {
         let one = Fit::new(1, 1.0, &desk);
         assert_eq!((one.width, one.height), (card_w(), CARD_H - BUTTON_H + button_h()));
         assert_eq!(Fit::new(1, 0.8, &desk), one);
-        for scale in [1.0, 1.03, 1.2, 1.385, 2.0, 3.0] {
+        // Up to the largest that Settings has, 18 px; the buttons keep their height.
+        for scale in [1.0, 1.03, 1.2, 1.385] {
             let fit = Fit::new(LINES_MAX, scale, &desk);
             assert_eq!(fit.width, card_w() * scale);
             assert_eq!(fit.body_h, LINES_MAX as f32 * BODY_LINE * scale);
@@ -739,9 +745,9 @@ mod tests {
         }
         // Everything saved: counted from the start.
         assert_eq!(card.again.len(), 2);
-        card.show(vec![], at(600));
+        card.looked(vec![], at(600));
         assert_eq!(card.again.len(), 2, "a lock let go to take another");
-        card.show(vec![], at(1600));
+        card.looked(vec![], at(1600));
         assert!(card.again.is_empty());
         // Two of the same text are two.
         assert_eq!(news(&[notes(), notes()].concat(), &notes()), ["Text Editor"]);
@@ -754,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_program_that_was_named_is_not_asked_for_again() {
+    fn what_the_card_did_not_have_is_always_asked_for() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
         let clock = |n: u64| unsaved("Clock", &n.to_string());
@@ -763,21 +769,60 @@ mod tests {
             assert!(card.confirmed(at(s)));
             card.may_act(read, at(s))
         };
-        let mut card = LogOut::default();
-        assert!(!press(&mut card, 1, vec![clock(1)]));
-        assert!(!press(&mut card, 2, vec![clock(2)]));
-        // The third time obeys for the clock, not for what nobody saw.
+        let twice = || {
+            let mut card = LogOut::default();
+            assert!(!press(&mut card, 1, vec![clock(1)]));
+            assert!(!press(&mut card, 2, vec![clock(2)]));
+            card
+        };
+        // The third time obeys for the clock, not for another program or a second one of it.
+        assert!(press(&mut twice(), 3, vec![clock(3)]));
         let editor = unsaved("Text Editor", "“notes.txt” couldn’t be saved.");
-        assert!(!press(&mut card, 3, vec![clock(3), editor.clone()]));
-        assert!(!press(&mut card, 4, vec![clock(4), editor.clone(), editor.clone()]), "a second one of it");
-        assert!(press(&mut card, 5, vec![clock(5), editor.clone(), editor]));
+        assert!(!press(&mut twice(), 3, vec![clock(3), editor.clone()]));
+        assert!(!press(&mut twice(), 3, vec![clock(3), clock(4)]));
 
-        // One that falls and comes back is no new one.
+        // Everything saved, says the card, and then something is not.
+        let mut card = twice();
+        card.looked(vec![], at(3));
+        assert!(!press(&mut card, 3, vec![clock(3)]));
+
+        // It said the same for a while: another thing is worth two questions again.
+        let mut card = twice();
+        card.looked(vec![clock(2)], at(3));
+        assert!(!press(&mut card, 4, vec![clock(3)]));
+
+        // One that falls and comes back: shown as the button goes down, it is no news.
         let mut card = LogOut::default();
-        for (s, acts) in [(1, false), (3, false), (5, true)] {
-            card.show(vec![], at(s));
-            assert_eq!(press(&mut card, s, vec![clock(0)]), acts);
-        }
+        assert!(!press(&mut card, 1, vec![clock(0)]));
+        card.looked(vec![], at(2));
+        card.looked(vec![clock(0)], at(3));
+        assert!(press(&mut card, 4, vec![clock(0)]));
+
+        // The one it asks for is named, not one of «and 2 more apps», and stays so.
+        let mut card = LogOut { lines: LINES, ..LogOut::default() };
+        let all = |n| vec![unsaved("A", "a"), unsaved("B", "b"), clock(n)];
+        card.show(all(0), at(0));
+        assert!(!press(&mut card, 1, all(1)));
+        assert!(card.body(LINE_CHARS).starts_with("Clock: 1"), "{}", card.body(LINE_CHARS));
+        card.looked(all(1), at(2));
+        assert!(card.body(LINE_CHARS).starts_with("Clock: 1"));
+    }
+
+    #[test]
+    fn an_open_card_that_is_asked_for_again_starts_over() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let notes = vec![unsaved("Text Editor", "“notes.txt” couldn’t be saved.")];
+        let mut card = LogOut::default();
+        assert!(card.first(Way::Restart, notes, at(0)));
+        assert!(card.ready);
+        card.open = true;
+        card.ready = false;
+        // The button does another thing now.
+        assert!(!card.first(Way::LogOut, vec![], at(1000)));
+        assert!((card.way, card.open, card.ready) == (Way::LogOut, true, false));
+        assert!(!card.confirmed(at(1400)));
+        assert!(card.confirmed(at(1500)));
     }
 
     #[test]
