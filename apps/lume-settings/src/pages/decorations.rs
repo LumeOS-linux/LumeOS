@@ -51,7 +51,7 @@ const WINDOW_MODES: [&str; 2] = ["Floating (Desktop style)", "Tiled (Auto-split)
 
 /// A control lume-comp does nothing with: it is stored, and nobody reads it there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Unread {
+pub(crate) enum Unread {
     /// Everything of the tab Focus & Hover (`hypr_focus`).
     Focus,
     NumLock,
@@ -63,11 +63,11 @@ pub(super) enum Unread {
 /// The ones the new look leaves out on lume-comp. The day it reads one, that
 /// one comes off this list and its control is back; what is stored is never
 /// touched.
-const UNREAD: &[Unread] =
+pub(crate) const UNREAD: &[Unread] =
     &[Unread::Focus, Unread::NumLock, Unread::WorkspaceMotion, Unread::PopupMotion, Unread::GenieMesh];
 
 /// Whether a page shows `control`.
-pub(super) fn shown(control: Unread) -> bool {
+pub(crate) fn shown(control: Unread) -> bool {
     shows(control, widgets::nevoa(), hypr::is_lume_comp())
 }
 
