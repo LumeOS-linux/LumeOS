@@ -553,6 +553,9 @@ pub enum WmAction {
     /// (`lume_plume`, from the `plume` executable), for as long as the connection it was asked
     /// on stays open; never under the session lock.
     SetLayerCaptureHidden { namespace: String, hidden: bool },
+    /// Ends the session as Super+Shift+E does: `lume-comp` answers, then stops, and greetd
+    /// shows the login screen. The shell's Log Out, once the user confirmed it.
+    EndSession,
 }
 
 /// Part of a layer surface that has to stay on an output while `lume-comp` moves it.
