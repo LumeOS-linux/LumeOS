@@ -30,6 +30,7 @@ mod disk;
 mod close;
 mod doc;
 mod menu;
+mod nevoa;
 mod popup;
 mod portal;
 mod recent;
@@ -82,6 +83,7 @@ fn main() -> cosmic::iced::Result {
         .size(cosmic::iced::Size::new(900.0, 700.0))
         .exit_on_close(false);
     let settings = lume_ui::settings(settings);
+    lume_ui::sidebar::init(<App as Application>::APP_ID);
     let done = cosmic::app::run::<App>(settings, Flags { paths });
     // A thread that waits for a disk keeps the process, and with it the name:
     // the next one is to open a window of its own.
@@ -140,6 +142,8 @@ pub struct Flags {
 #[derive(Clone, Debug)]
 pub enum Message {
     Key(Modifiers, Key),
+    /// A key with Ctrl that a field, or the text, took for itself.
+    FieldKey(Modifiers, Key),
     /// Ctrl+Shift+T: the last closed file again.
     ReopenTab,
     /// The window took the keyboard for the first time: the text gets it.
@@ -184,9 +188,10 @@ pub enum Message {
     PopupDone(window::Id),
     /// A window's new width (the main one's places the ⋯ menu's popup).
     WindowWidth(window::Id, f32),
+    WindowMode(lume_ui::window_state::Mode),
     /// The popups' material (F70): its card at the theme's polarity and
     /// Popup transparency (`popup::material_of`), None while off.
-    Material(Option<popup::Material>),
+    Material(Option<popup::Material>, Box<lume_ui::palette::Palette>),
     ContextAction(context::Edit),
     Surface(cosmic::surface::Action<Message>),
     Quit,
@@ -250,6 +255,8 @@ pub struct App {
     /// lume-comp), at the theme's polarity, None otherwise. An open popup
     /// menu draws with it as it is now (`App::popup_view`).
     material: Option<lume_ui::palette::PopupGlass>,
+    /// The shell's palette, for the set `nevoa` (`nevoa.rs`).
+    palette: lume_ui::palette::Palette,
     /// Where the right button was last pressed on the text.
     context_at: Option<iced::Point>,
     /// The main window's width.
@@ -299,6 +306,21 @@ pub struct App {
 }
 
 impl App {
+    /// The window's colours, and which of the two looks its parts have.
+    fn look(&self) -> view::Look {
+        if lume_ui::tokens::now().nevoa() {
+            view::Look::of(&self.palette, self.active_window())
+        } else {
+            view::Look::current()
+        }
+    }
+
+    /// Whether the window looks like the one in use. Its own menu is a surface
+    /// that takes the keyboard from it, and is still of it.
+    fn active_window(&self) -> bool {
+        self.lights.active || (lume_ui::tokens::now().nevoa() && self.popup.is_some())
+    }
+
     fn doc(&self) -> &Doc {
         &self.docs[self.active]
     }
@@ -333,6 +355,7 @@ impl App {
         let mut doc = match Doc::open(&self.config, path) {
             Ok(doc) => doc,
             Err(e) => {
+                log::error!("failed to open {canonical:?}: {e}");
                 self.unread.push((canonical, e.kind()));
                 return Task::none();
             }
@@ -369,13 +392,18 @@ impl App {
     }
 
     fn after_switch(&mut self) -> Task<Message> {
+        Task::batch([self.shown(), widget::text_input::focus(self.text_box_id.clone())])
+    }
+
+    /// As [`Self::after_switch`], the keyboard left where it is.
+    fn shown(&mut self) -> Task<Message> {
         self.context_open = false;
         self.recent.close();
         self.doc().tab.editor.lock().unwrap().set_redraw(true);
         self.find.on_buffer_changed(&self.docs[self.active].tab, &self.config);
         let path = self.doc().path().map(PathBuf::from);
         let sidebar = self.sidebar.follow(path.as_deref());
-        Task::batch([self.update_title(), sidebar, widget::text_input::focus(self.text_box_id.clone())])
+        Task::batch([self.update_title(), sidebar])
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -662,7 +690,11 @@ impl App {
                     // A save later on is not to quit.
                     self.leaving = false;
                     let switch = match self.docs.iter().position(|doc| doc.dirty) {
-                        Some(index) if !self.doc().dirty => self.activate(index),
+                        // Not the text's keyboard: that is Cancel's, below.
+                        Some(index) if !self.doc().dirty => {
+                            self.active = index;
+                            Task::batch([self.shown(), self.save_session()])
+                        }
                         _ => Task::none(),
                     };
                     Task::batch([switch, widget::button::focus(self.stay_id.clone())])
@@ -847,9 +879,10 @@ fn why_not(e: &std::io::Error) -> String {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "there’s no space left on the disk".to_string(),
         ErrorKind::NotFound => "its folder isn’t there".to_string(),
         ErrorKind::IsADirectory => "a folder has that name".to_string(),
-        // Those of our own, and of who wrote it as root, say it themselves.
-        ErrorKind::Other => e.to_string().trim_end_matches('.').to_string(),
-        kind => kind.to_string(),
+        // Those of our own say it themselves.
+        ErrorKind::Other if e.get_ref().is_some() => e.to_string().trim_end_matches('.').to_string(),
+        // The system's own words are in the log.
+        _ => "something went wrong while writing it".to_string(),
     }
 }
 
@@ -864,7 +897,7 @@ fn unread_notice(files: &[(PathBuf, std::io::ErrorKind)]) -> String {
                 ErrorKind::InvalidData => format!("{name} can’t be opened: it isn’t UTF-8 text."),
                 ErrorKind::PermissionDenied => format!("{name} can’t be opened: you don’t have permission to read it."),
                 ErrorKind::IsADirectory => format!("{name} can’t be opened: it’s a folder."),
-                kind => format!("{name} can’t be opened: {kind}."),
+                _ => format!("{name} can’t be opened: something went wrong while reading it."),
             }
         }
         _ => {
@@ -906,6 +939,7 @@ impl Application for App {
             menu: false,
             popup: None,
             material: None,
+            palette: lume_ui::palette::Palette::current(),
             context_at: None,
             window_width: 0.0,
             tab_motion: lume_ui::TabMotion::with_timing(0, 1, lume_ui::anim::shell_animations(), TAB_SWITCH),
@@ -925,7 +959,8 @@ impl Application for App {
             unsaved: Vec::new(),
             leaving: false,
             unkept: None,
-            stay_id: widget::Id::unique(),
+            // Named: a unique one is taken over by whatever notice stood there.
+            stay_id: widget::Id::new("stay"),
             waited: false,
             moving: false,
             auto_scroll: None,
@@ -962,7 +997,7 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        self.close.view(&self.docs, Message::Close)
+        self.close.view(&self.docs, &self.look(), Message::Close)
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
@@ -1004,7 +1039,7 @@ impl Application for App {
 
     fn view(&self) -> Element<'_, Message> {
         let doc = self.doc();
-        let look = view::Look::current();
+        let look = self.look();
         let now = Instant::now();
         let tabs: Element<'_, Message> =
             if self.docs.len() > 1 { self.tabs(&look, now) } else { widget::Space::new().into() };
@@ -1087,9 +1122,10 @@ impl Application for App {
         };
         let has_selection = doc.tab.editor.lock().unwrap().selection() != Selection::None;
         // On the popups' material the right-click menu is the app's own
-        // popup (`popup.rs`), opened where the press was; off it, libcosmic's.
+        // popup (`popup.rs`), opened where the press was, and in the set
+        // `nevoa` always; else libcosmic's.
         let text = popup::right_press(text, Message::ContextAt);
-        let tree = self.material.is_none().then(|| context::tree(&self.edit_binds, has_selection));
+        let tree = (!self.own_context()).then(|| context::tree(&self.edit_binds, has_selection));
         let mut text = widget::context_menu(text, tree)
             .on_close(Message::ContextMenu(false))
             .on_surface_action(Message::Surface);
@@ -1099,28 +1135,34 @@ impl Application for App {
         // Each part always has its place in the column, empty or not, so the
         // text box keeps its own, and its state with it.
         let beside = self.sidebar.width(now);
-        let column = widget::column::with_children(vec![
-            self.toolbar(&look, beside),
+        let mut page = vec![
             tabs,
             self.find.view(&self.config, &look).map(Message::Find),
             banner,
             widget::container(text).width(Length::Fill).height(Length::Fill).into(),
             self.footer(&look),
-        ]);
-        let column = widget::container(column).width(Length::Fill).height(Length::Fill);
-        let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
-        let window =
-            widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
+        ];
+        let (window, lights) = if let Some(p) = &look.nevoa {
+            // The window's buttons are in the bar.
+            (self.nevoa_window(page, &look, p, now), widget::Space::new().into())
+        } else {
+            page.insert(0, self.toolbar(&look, beside));
+            let column = widget::container(widget::column::with_children(page)).width(Length::Fill).height(Length::Fill);
+            let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
+            let window =
+                widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
+            (window.into(), self.lights(&look))
+        };
         // Always a stack, a popover on top when open: the root never changes
         // kind, so the text box keeps its state (focus) when a popover goes.
         let overlay = if self.menu {
             self.menu_view()
         } else if self.recent.is_open() {
-            self.recent.view()
+            self.recent.view(&look)
         } else {
             widget::Space::new().into()
         };
-        iced::widget::Stack::with_children(vec![window.into(), self.lights(&look), overlay])
+        iced::widget::Stack::with_children(vec![window, lights, overlay])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -1134,11 +1176,25 @@ impl Application for App {
         }
     }
 
+    /// In the set `nevoa` the bar and the sidebar, which may be clear, and the
+    /// page paint all of the window.
+    fn style(&self) -> Option<iced::theme::Style> {
+        self.look().nevoa.map(|p| iced::theme::Style {
+            background_color: cosmic::iced::Color::TRANSPARENT,
+            text_color: p.fg,
+            icon_color: p.fg,
+        })
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             event::listen_with(|event, status, window_id| match event {
                 Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
                     Some(Message::Key(modifiers, key))
+                }
+                // The find bar's fields keep all that is typed in them.
+                Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
+                    Some(Message::FieldKey(modifiers, key))
                 }
                 Event::Window(window::Event::CloseRequested) => {
                     Some(Message::Close(close::Msg::WindowClose(window_id)))
@@ -1157,8 +1213,9 @@ impl Application for App {
                 _ => None,
             }),
             watch::subscription().map(Message::Watch),
-            lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette))),
+            lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette), Box::new(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
+            lume_ui::window_state::subscription().map(Message::WindowMode),
         ];
         if self.close.is_open() {
             subscriptions.push(close::escape_subscription().map(Message::Close));
@@ -1210,6 +1267,11 @@ impl Application for App {
 }
 
 impl App {
+    /// Whether the right-click menu is the app's own (`popup.rs`).
+    fn own_context(&self) -> bool {
+        self.material.is_some() || self.look().nevoa.is_some()
+    }
+
     /// The app's own update; `update` follows it with the tabs' motion.
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
@@ -1218,6 +1280,13 @@ impl App {
                 return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
             }
             Message::Key(mods, key) => return self.on_key(mods, key),
+            // From the find bar one goes to the next, to Replace, to a line.
+            Message::FieldKey(mods, Key::Character(c))
+                if self.find.is_open() && !mods.alt() && matches!(c.to_lowercase().as_str(), "f" | "g" | "h" | "i") =>
+            {
+                return self.on_key(mods, Key::Character(c));
+            }
+            Message::FieldKey(..) => {}
             Message::ReopenTab => {
                 while let Some(path) = self.closed.pop() {
                     if path.is_file() && !self.docs.iter().any(|d| d.path() == Some(path.as_path())) {
@@ -1301,6 +1370,7 @@ impl App {
                         Task::batch([self.after_switch(), self.save_session()])
                     }
                     Err(e) => {
+                        log::error!("failed to open {copy:?}: {e}");
                         self.unread = vec![(copy, e.kind())];
                         Task::none()
                     }
@@ -1456,14 +1526,16 @@ impl App {
             }
             Message::ContextMenu(open) => {
                 let at = self.context_at.take();
-                if !open {
+                // The right button elsewhere, with the menu open: it opens there.
+                let there = lume_ui::tokens::now().nevoa() && at.is_some();
+                if !open && !there {
                     // A press on the text closes a popup menu, as the scrim
                     // of the menu drawn in the window does.
                     self.context_open = false;
                     return self.popup_close();
                 }
                 // Marked open only where a menu does open (`popup::context_opens`).
-                match popup::context_opens(self.material.is_some(), at) {
+                match popup::context_opens(self.own_context(), at) {
                     popup::ContextOpens::Popup(at) => {
                         let has_selection = self.doc().tab.editor.lock().unwrap().selection() != Selection::None;
                         let open = self.popup_open(popup::Kind::Context { has_selection }, at);
@@ -1481,12 +1553,15 @@ impl App {
                 return Task::batch([close, self.update(edit.message())]);
             }
             Message::PopupDone(id) => self.popup_done(id),
+            Message::WindowMode(mode) => lume_ui::sidebar::set_fullscreen(mode.fullscreen),
             Message::WindowWidth(id, width) => {
                 if self.core.main_window_id() == Some(id) {
                     self.window_width = width;
                 }
             }
-            Message::Material(material) => {
+            Message::Material(material, palette) => {
+                self.palette = *palette;
+                lume_ui::sidebar::reload();
                 // An open popup menu draws with it from its next frame.
                 self.material = material.map(popup::Material::glass);
                 if material.is_none() {
@@ -1664,6 +1739,29 @@ mod tests {
         cosmic_edit::write::discard(&copy);
     }
 
+    /// The menu takes the keyboard from the window, whose bar stays as it was.
+    #[test]
+    fn the_window_is_the_one_in_use_while_its_menu_is_open() {
+        let nevoa = lume_ui::tokens::now().nevoa();
+        let mut app = app_with_typed(&["typed\n"]);
+        assert!(app.active_window());
+        app.popup = Some(popup::Popup { id: window::Id::unique(), kind: popup::Kind::Context { has_selection: false } });
+        app.lights.active = false;
+        assert_eq!(app.active_window(), nevoa);
+        app.popup = None;
+        assert!(!app.active_window());
+    }
+
+    /// Where to go to a line is not the search: its button is not lit.
+    #[test]
+    fn only_the_search_lights_its_button() {
+        let mut app = app_with_typed(&["typed\n"]);
+        let _ = app.update(Message::Find(find::Message::OpenGoToLine));
+        assert!(app.find.is_open() && !app.find.is_find_open());
+        let _ = app.update(Message::Find(find::Message::OpenReplace));
+        assert!(app.find.is_find_open());
+    }
+
     #[test]
     fn a_tab_is_not_saved_over_the_file_of_another() {
         cosmic_edit::init();
@@ -1806,6 +1904,71 @@ mod tests {
         assert!(app.unkept.is_none());
     }
 
+    /// The notice opens with the keyboard on Cancel: Enter, for who did not
+    /// read it, stays and loses nothing.
+    #[test]
+    fn enter_on_the_notice_of_what_would_be_lost_stays() {
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::core::{clipboard, mouse};
+        use cosmic::iced::futures::{StreamExt, executor::block_on};
+        use cosmic::iced::keyboard::{Event as Keys, Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::runtime::{Action, task};
+        use cosmic::iced::{Event, Size};
+
+        let size = Size::new(1000.0, 700.0);
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = block_on(new).expect("tiny-skia renderer");
+        let mut cache = Cache::default();
+        let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = tokio.enter();
+        // The one with something to lose in front, and behind another.
+        // And over the notice of a save that failed, which stood in its place.
+        for (texts, before) in [(&["typed\n"][..], false), (&["", "typed\n"][..], false), (&["typed\n"][..], true)] {
+            let mut app = app_with_typed(texts);
+            app.session.broken = Some(ErrorKind::StorageFull);
+            if before {
+                let id = app.docs[0].draft_id.clone();
+                let save = app.docs[0].begin_save(Some("/proc/nothing".into())).unwrap();
+                let _ = app.saved(&id, &save, Err(Arc::new(ErrorKind::StorageFull.into())));
+                assert!(matches!(app.banner(), Banner::Unsaved(_)));
+                cache = UserInterface::build(app.view(), size, cache, &mut renderer).into_cache();
+            }
+            let asked = app.update(Message::Quit);
+            assert!(matches!(app.banner(), Banner::Unkept(_, false)));
+            let mut messages = Vec::new();
+            let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+            if let Some(mut stream) = task::into_stream(asked) {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                while let std::task::Poll::Ready(Some(action)) = stream.poll_next_unpin(&mut cx) {
+                    if let Action::Widget(mut operation) = action {
+                        ui.operate(&renderer, operation.as_mut());
+                    }
+                }
+            }
+            let press = |key: Key, code, text: Option<&str>| {
+                Event::Keyboard(Keys::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: key::Physical::Code(code),
+                    location: Location::Standard,
+                    modifiers: Modifiers::empty(),
+                    text: text.map(Into::into),
+                    repeat: false,
+                })
+            };
+            // A letter first: it is not the text's any more.
+            let letter = press(Key::Character("x".into()), key::Code::KeyX, Some("x"));
+            let enter = press(Key::Named(key::Named::Enter), key::Code::Enter, None);
+            let _ = ui.update(&[letter, enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+            cache = ui.into_cache();
+            assert!(matches!(messages[..], [Message::Stay]), "{} tabs: {messages:?}", texts.len());
+            let _ = app.update(Message::Stay);
+            assert!(!app.session.quitting() && !matches!(app.banner(), Banner::Unkept(..)));
+            assert_eq!(app.doc().text(), "typed\n");
+        }
+    }
+
     #[test]
     fn it_never_says_that_what_is_not_kept_is() {
         let mut app = app_with_typed(&["typed\n"]);
@@ -1925,5 +2088,15 @@ mod tests {
         let unsaved = |kind| unsaved_notice(Path::new("/etc/hosts"), &std::io::Error::from(kind));
         assert_eq!(unsaved(ErrorKind::PermissionDenied), "“hosts” wasn’t saved: you don’t have permission to write it.");
         assert_eq!(unsaved(ErrorKind::StorageFull), "“hosts” wasn’t saved: there’s no space left on the disk.");
+        // Never the system's words, whatever it was.
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::TimedOut, ErrorKind::Other] {
+            assert_eq!(unsaved(kind), "“hosts” wasn’t saved: something went wrong while writing it.");
+            let unread = unread_notice(&[file("a.csv", kind)]);
+            assert_eq!(unread, "“a.csv” can’t be opened: something went wrong while reading it.");
+        }
+        let io = unsaved_notice(Path::new("/etc/hosts"), &std::io::Error::from_raw_os_error(5));
+        assert_eq!(io, "“hosts” wasn’t saved: something went wrong while writing it.");
+        let ours = unsaved_notice(Path::new("/etc/hosts"), &Refusal::Changed.into());
+        assert_eq!(ours, "“hosts” wasn’t saved: another program changed it meanwhile.");
     }
 }

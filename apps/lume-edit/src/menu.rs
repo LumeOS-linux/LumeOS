@@ -100,8 +100,12 @@ impl App {
     }
 
     pub(crate) fn menu_view(&self) -> Element<'_, Message> {
-        let (numbers, line) = self.shows();
         let p = self.menu_anim.map(|a| a.value()).unwrap_or(1.0);
+        if let Some(palette) = self.look().nevoa {
+            let card = lume_ui::appear(self.nevoa_menu(palette).view(), p, -6.0, 0.96);
+            return crate::nevoa::under_bar(card, Message::MenuClose, Message::Nop);
+        }
+        let (numbers, line) = self.shows();
         let zoom = widget::row::with_children(vec![
             lume_ui::circle_button(lume_ui::icons::remove(), Some(Message::ZoomOut)),
             widget::container(
@@ -129,7 +133,7 @@ impl App {
             lume_ui::separator(),
             item("New Tab", "Ctrl+T", Message::NewTab),
             item("Open…", "Ctrl+O", Message::OpenDialog),
-            item("Save As…", "Shift+Ctrl+S", Message::SaveAsDialog),
+            item("Save As…", "Ctrl+Shift+S", Message::SaveAsDialog),
             lume_ui::separator(),
             check("Wrap Text", self.config.word_wrap, Toggle::WordWrap),
             check("Show Line Numbers", numbers, Toggle::LineNumbers),
