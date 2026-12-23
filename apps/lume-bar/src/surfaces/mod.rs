@@ -3592,20 +3592,25 @@ mod popover_tests {
         reg.set_overlays_ready(false);
         for (verb, name) in [("leave", "log-out"), ("open", "logout"), ("toggle", "logout")] {
             let _ = reg.handle(Event::Ipc(verb.into(), name.into()), &shared, b.env());
-            assert!(!reg.is_open("logout"), "{verb} {name}: not before it was read");
+            // Not on its way either: a card opens only once it is placed.
+            assert_eq!(reg.placing, None, "{verb} {name}: not before it was read");
+            assert!(!reg.is_open("logout"));
         }
         let unsaved = |app: &str| lume_shell_core::unsaved::Unsaved { app: app.into(), what: "“a” couldn’t be saved.".into() };
         let read = ["A", "B", "C"].map(unsaved).to_vec();
         let first = logout::Msg::First(logout::Way::LogOut, read);
         let _ = reg.handle(Event::Msg(SurfaceMsg::logout(first)), &shared, b.env());
+        assert_eq!(reg.placing, Some("logout"), "read, it opens");
+        let at = reg.place_gen;
+        placed(&mut reg, &b, at, "logout");
         assert!(reg.is_open("logout"));
         let height = reg.logout.surface.max_height(&b.screen);
         assert!(height > logout::LogOut::default().max_height(&b.screen), "as tall as three programs need: {height}");
         let _ = reg.handle(Event::Ipc("toggle".into(), "logout".into()), &shared, b.env());
         assert!(!reg.is_open("logout"), "open, it closes");
-        // Any other surface opens at once, as ever.
+        // Any other surface goes straight to its place, as ever.
         let _ = reg.handle(Event::Ipc("open".into(), "battery".into()), &shared, b.env());
-        assert!(reg.is_open("battery"));
+        assert_eq!(reg.placing, Some("battery"));
     }
 
     /// The window switcher opened by the host (`lume-bar msg open switcher`)
