@@ -382,7 +382,10 @@ fn apply_mode_only(dark: bool) -> Result<(), String> {
 /// when that one could not be read.
 fn apply_themes(inp: &Inputs, icon_themes: &[String; 2]) -> Result<Option<Files>, String> {
     let err = |what: &str, e: cosmic_config::Error| format!("{what}: {e:?}");
-    let aside = PathBuf::from(format!("{}/.cache/lumeos/cosmic-theme.{}", home(), std::process::id()));
+    // In memory when there is where: each of the 145 files is waited for on a
+    // disk, and the apps would take the change that much later.
+    let memory = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir());
+    let aside = memory.unwrap_or_else(|| Path::new(&home()).join(".cache/lumeos")).join(format!("lume-cosmic-theme.{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&aside);
     let written = write_themes(inp, icon_themes, |id, version| Config::with_custom_path(id, version, aside.clone())).ok().and_then(|()| files(&aside));
     let _ = std::fs::remove_dir_all(&aside);
