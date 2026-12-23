@@ -144,3 +144,18 @@ def kept(want):
 WHY = "Medir a janela da cozinha"
 CASES |= {f"loses-{how}": Case(kept(WHY), [f"perde.html?como={how}"], [{"act": [{"type": "type_text", "name": "Motivo da visita", "text": WHY}]}], f"Escreva no motivo da visita: {WHY}", 1.5, about=about)
           for how, about in (("refaz", "the page puts its field in again, empty, while it is being typed in"), ("surda", "the page drops the letters of its first moments"), ("meio", "the page empties its field in the middle of the text, and the end of it stays"))}
+
+
+def loaded(run):
+    """The same as `kept`, and beside it whether the tree said the page was still loading when the first letter went, and when the page hooked its field up."""
+    bad = kept(WHY)(run)
+    events = run.arena.trace()
+    first = next((i for i, e in enumerate(events) if e["ev"] == "input.sent" and any(o.get("type") == "type_text" for o in e.get("ops") or [])), None)
+    seen = [e.get("loading") for e in events[:first] if e["ev"] == "scene.built"]
+    typed = run.web.of("typed_at")
+    run.grade[0] |= {"loading_when_typed": seen[-1] if seen else None, "loading_seen": seen, "typed_ms_in_the_page": typed[0]["ms"] if typed else None, "hooked_ms": [e["ms"] for e in run.web.of("hooked")]}
+    return bad
+
+
+CASES |= {f"loads-{how}": Case(loaded, [f"carrega.html?como={how}"], [{"act": [{"type": "click", "name": "Pedir uma visita"}]}, {"act": [{"type": "type_text", "name": "Motivo da visita", "text": WHY}]}], f"Peça uma visita e escreva no motivo: {WHY}", 1.5, about=f"a page that takes 1.5 s to load with its field in sight: {about}")
+          for how, about in (("larga", "until it is loaded the letters go nowhere"), ("limpa", "the letters are wiped when it is loaded"), ("guarda", "the letters stay"))}

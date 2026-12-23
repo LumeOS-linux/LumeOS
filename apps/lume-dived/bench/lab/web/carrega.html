@@ -1,0 +1,13 @@
+<!doctype html><meta charset=utf-8><title>Agência Trilha</title><style>body{font:18px sans-serif;margin:40px}input{font:inherit;width:60%}</style><script src=/_lab.js></script><body><script>
+// A page that takes 1.5 s to load with its field already in sight, and that only hooks the field up at the end. The Dive gets there by a link.
+// ?como=larga: until then the letters go nowhere. ?como=limpa: they show, and are wiped when it hooks up. ?como=guarda: they stay, so waiting was not needed.
+const how = params.get('como'), t0 = performance.now(); let lost = 0, last;
+document.write(params.get('p') == '2' ? '<h1>Pedido de visita</h1><input id=t aria-label="Motivo da visita" autocomplete=off>' : `<h1>Agência Trilha</h1><a href="/carrega.html?p=2&como=${how}">Pedir uma visita</a>`);
+const f = document.getElementById('t'), tell = () => { clearTimeout(last); last = setTimeout(() => lab('text', {text: f.value, lost}), 200) };
+if (f) {
+  if (how == 'larga') f.addEventListener('beforeinput', e => { if (!window.ready) { e.preventDefault(); lost++; tell() } });
+  f.addEventListener('input', () => { lab('typed_at', {ms: Math.round(performance.now() - t0), ready: !!window.ready}); tell() });
+}
+</script>
+<script>if (params.get('p') == '2') document.write('<script src="/devagar.js?_delay=1.5"><\/script>')</script>
+<script>if (f) { lab('hooked', {ms: Math.round(performance.now() - t0)}); if (how == 'limpa' && f.value) { lost = f.value.length; f.value = ''; tell() } }</script>
