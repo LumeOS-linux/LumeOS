@@ -173,28 +173,29 @@ except BlockingIOError: print("OUTRA RODADA VIVA nesta pasta"); sys.exit(3)
 LO, HI = map(int, sys.argv[sys.argv.index("--lote") + 1:][:2])
 print("COMMIT", pathlib.Path("COMMIT-ENTREGA").read_text().strip(), "em", socket.gethostname(), time.strftime("%d/%m %H:%M:%S"), flush=True)
 PERTO = ["another_comp", "hidden_menu", "at_the_start", "older_", "the_whole_request", "turning_", "first_click_on", "settings_", "what_acts_right", "esc_twice", "on_a_locked", "a_dive_turned", "a_shortcut_shows", "off_nothing", "::menus::", "esc_between", "accessibility", "at_the_start", "wherever_esc", "when_esc_comes"]
-DIVED, WM = ["-p", D, "--bin", "lume-dived", "--"], ["-p", W, "--lib", "--"]
+DIVED, WM = ["-p", D, "--bin", "lume-dived", "--", "--skip", "bancada_"], ["-p", W, "--lib", "--"]
 OUTRO = WM
 AMBIENTE = r"Os \{ code: (?!2,)|os error (?!2\b)\d|Text file busy|Address already in use|Too many open files"
 ruim = 0; antes = {f: open(f).read() for f in {f for f, *_ in E} | set(RAIZ)}
 try:
     for f, texto in planta().items(): open(f, "w").write(texto)
     # Sem defeito escolhido, o mesmo programa tem de passar inteiro.
-    for nome, args in (("PERTO", DIVED + PERTO), ("INTEIRO", DIVED), ("LUME-WM", WM)):
-        rc, out, s = test(args, 900)
-        print("SEM DEFEITO", nome, rc, f"{s:.0f}s", *re.findall(r"^test result.*$", out, re.M), flush=True)
-        if rc: print(*re.findall(r"^test \S+ \.\.\. FAILED|^thread .*panicked at.*\n.*\n.*", out, re.M), out[-1500:], sep="\n"); sys.exit(1)
     if "--causa" in sys.argv:
+        subprocess.run(["cargo", "test", "--no-run", *DIVED[:4]], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         env = dict(os.environ); env.pop("D10_MUT", None); ps = []
         for k in range(3):
             f = tempfile.TemporaryFile("w+", errors="replace")
-            ps.append((subprocess.Popen(["cargo", "test", "--no-fail-fast", *DIVED, "--nocapture"], stdout=f, stderr=subprocess.STDOUT, env=env, start_new_session=True), f))
+            ps.append((subprocess.Popen(["cargo", "test", "--no-fail-fast", *DIVED[:-2], "--nocapture"], stdout=f, stderr=subprocess.STDOUT, env=env, start_new_session=True), f))
         for p, f in ps:
             try: p.wait(600)
             except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL)
             out = os.pread(f.fileno(), 1 << 28, 0).decode(errors="replace")
             print("TRÊS JUNTAS", *re.findall(r"^test result.*$|^ANTIGO.*$", out, re.M), *sorted({q.split("::")[-1] for q, _ in panicos(out)}), sep="\n   ", flush=True)
         sys.exit()
+    for nome, args in (("PERTO", DIVED + PERTO), ("INTEIRO", DIVED), ("LUME-WM", WM)):
+        rc, out, s = test(args, 900)
+        print("SEM DEFEITO", nome, rc, f"{s:.0f}s", *re.findall(r"^test result.*$", out, re.M), flush=True)
+        if rc: print(*re.findall(r"^test \S+ \.\.\. FAILED|^thread .*panicked at.*\n.*\n.*", out, re.M), out[-1500:], sep="\n"); sys.exit(1)
     # Quem entra em pânico de propósito, sem defeito nenhum.
     sem = set()
     for args in (DIVED, OUTRO):

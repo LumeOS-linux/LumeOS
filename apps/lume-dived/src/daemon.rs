@@ -10031,12 +10031,15 @@ pub(crate) mod tests {
     }
 
     /// BANCADA: o teste como era, em laço, com a resposta contada.
-    #[tokio::test]
-    async fn bancada_como_era() {
+    #[test]
+    fn bancada_como_era() {
         let ate = Instant::now() + Duration::from_secs(90);
         let (mut ditas, mut saiu, mut k) = (std::collections::BTreeMap::<String, u32>::new(), 0, 0u32);
         while Instant::now() < ate {
             k += 1;
+            // each with a runtime of its own, or its sockets stay open and another test counts them
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let (said, sent) = rt.block_on(async {
             let (sock, seen) = fake_comp_showing(&format!("esc-era-{k}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
             let shared = acting(&sock);
             shared.lock().await.outside_may_act = true;
@@ -10051,10 +10054,12 @@ pub(crate) mod tests {
             shared.lock().await.shut_outside(false);
             drop(held);
             let said: Value = serde_json::from_str(&answer(&mut lines).await).unwrap();
-            saiu += inputs(&seen);
-            *ditas.entry(format!("ok={} {}", said["ok"], said["error"])).or_default() += 1;
             drop((lines, write));
             let _ = fs::remove_dir_all(sock.parent().unwrap());
+            (said, inputs(&seen))
+            });
+            saiu += sent;
+            *ditas.entry(format!("ok={} {}", said["ok"], said["error"])).or_default() += 1;
         }
         println!("ANTIGO {k} voltas, {saiu} entradas depois do Esc: {ditas:?}");
     }
