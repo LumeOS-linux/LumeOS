@@ -76,6 +76,14 @@ pub fn take_place(
     moved
 }
 
+/// How what is dragged is drawn: on a dark or a light terminal, or in the set
+/// `nevoa`.
+#[derive(Clone, Copy, Debug)]
+pub enum Look {
+    Of(bool),
+    Nevoa(lume_ui::palette::Palette),
+}
+
 /// Wraps a tab pill or sidebar row in a Wayland `DndSource` with a floating
 /// macOS-style translucent drag ghost pill.
 pub fn drag_source<'a>(
@@ -84,7 +92,7 @@ pub fn drag_source<'a>(
     entity: segmented_button::Entity,
     tab_idx: usize,
     title: String,
-    is_dark: bool,
+    look: Look,
 ) -> Element<'a, Message> {
     let source_id = widget::Id::from(format!("lume-term-tab-src-{pane:?}-{entity:?}"));
     let transfer = TabTransfer { tab_idx };
@@ -94,7 +102,10 @@ pub fn drag_source<'a>(
         .drag_threshold(8.0)
         .drag_content(move || transfer.clone())
         .drag_icon(move |offset| {
-            let pill = drag_ghost_pill(icon_title.clone(), is_dark);
+            let pill = match look {
+                Look::Of(dark) => drag_ghost_pill(icon_title.clone(), dark),
+                Look::Nevoa(palette) => crate::nevoa::ghost(icon_title.clone(), palette),
+            };
             (pill, cosmic::iced::advanced::widget::tree::State::None, -offset)
         })
         .on_start(Some(Message::TabDragStart(pane, entity)))
@@ -110,8 +121,8 @@ pub fn drop_zone<'a>(child: Element<'a, Message>, drag_id: u64, place: usize) ->
         .id(id)
         .drag_id(drag_id)
         .action(DndAction::Move)
-        .on_enter(|_, _, _| Message::TabDropHover(true))
-        .on_leave(|| Message::TabDropHover(false))
+        .on_enter(move |_, _, _| Message::TabDropHover(place, true))
+        .on_leave(move || Message::TabDropHover(place, false))
         .into()
 }
 
@@ -228,9 +239,11 @@ mod tests {
         let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
         let (_, pane) = pane_grid::State::new(());
         let entity = segmented_button::Model::<segmented_button::SingleSelect>::default().insert().id();
-        for title in ["Terminal", "", "gabriel@lumeos: a title that is much longer than the pill is wide"] {
+        let looks = [Look::Of(true), Look::Nevoa(lume_ui::palette::Palette::current())];
+        let titles = ["Terminal", "", "gabriel@lumeos: a title that is much longer than the pill is wide"];
+        for (title, look) in titles.iter().flat_map(|title| looks.map(|look| (*title, look))) {
             let tab = widget::Space::new().width(180.0).height(28.0).into();
-            let tab = drag_source(tab, pane, entity, 1, title.to_string(), true);
+            let tab = drag_source(tab, pane, entity, 1, title.to_string(), look);
             let size = Size::new(400.0, 100.0);
             let mut ui = UserInterface::build(tab, size, Cache::default(), &mut renderer);
             let mut board = Board::default();

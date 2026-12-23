@@ -4,6 +4,11 @@
 
 use cosmic::iced::Color;
 
+/// `0xRRGGBB` as a colour.
+pub fn rgb(c: u32) -> Color {
+    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     pub dark: bool,

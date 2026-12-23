@@ -35,6 +35,9 @@ const TILE_GAP: u16 = 8;
 /// Decoded RGBA dimensions (2x logical size for crisp HiDPI rendering).
 const THUMB_W: u32 = 320;
 const THUMB_H: u32 = 184;
+/// In the new look: three to a line, twice as fine as they are shown.
+const NEW_TILE: (f32, f32) = (201.0, 114.0);
+const NEW_THUMB: (u32, u32) = (402, 228);
 /// Theme.radiusRow / RADIUS_SELECTION.
 const RADIUS_ROW: f32 = 9.0;
 /// Bounds concurrent off-thread image decodes.
@@ -44,6 +47,8 @@ const DECODE_CONCURRENCY: usize = 4;
 const PREVIEW_W: f32 = 244.0;
 const PREVIEW_H: f32 = 152.0;
 const PREVIEW_EXPANDED_H: f32 = 310.0;
+/// How wide the screen in the new look's Desktop preview is.
+const PREVIEW_SCREEN: f32 = 1800.0;
 const PREVIEW_DECODE_W: u32 = 960;
 const PREVIEW_DECODE_H: u32 = 540;
 
@@ -335,7 +340,10 @@ fn decode_task(
             return Msg::ThumbLoaded(gen_id, path, None);
         }
         let p = path.clone();
-        let thumb = tokio::task::spawn_blocking(move || wallpapers::decode_thumbnail(&p, THUMB_W, THUMB_H))
+        let thumb = tokio::task::spawn_blocking(move || {
+            let (w, h) = if crate::widgets::nevoa() { NEW_THUMB } else { (THUMB_W, THUMB_H) };
+            wallpapers::decode_thumbnail(&p, w, h)
+        })
             .await
             .ok()
             .flatten();
@@ -378,13 +386,14 @@ impl Page {
         let folder = ctx.store.str("wallpaper_folder", "").to_string();
         let generation = Arc::new(AtomicU64::new(1));
         let page = Page {
-            folder_input: folder.clone(),
+            folder_input: shown_folder(&folder),
             folder: folder.clone(),
             status: WallpaperStatus::default(),
             wallpapers: Vec::new(),
             thumbs: HashMap::new(),
             preview: None,
-            preview_lock: true,
+            // The new look begins with the Desktop, as the drawing does.
+            preview_lock: !crate::widgets::nevoa(),
             preview_expanded: false,
             clock: ("09:41".into(), "Saturday, December 12".into()),
             user: {
@@ -408,7 +417,7 @@ impl Page {
         let stored = ctx.store.str("wallpaper_folder", "");
         if !stored.is_empty() && stored != self.folder {
             self.folder = stored.to_string();
-            self.folder_input = self.folder.clone();
+            self.folder_input = shown_folder(&self.folder);
             self.reset_gallery();
         }
         let mut tasks = vec![
@@ -431,7 +440,7 @@ impl Page {
     fn set_folder(&mut self, folder: String, ctx: &mut Ctx) -> Task<Msg> {
         ctx.set("wallpaper_folder", json!(folder));
         self.folder = folder.clone();
-        self.folder_input = folder.clone();
+        self.folder_input = shown_folder(&folder);
         let gen_id = self.reset_gallery();
         list_task(gen_id, folder)
     }
@@ -451,7 +460,7 @@ impl Page {
                     && let Some(f) = waypaper_folder
                 {
                     self.folder = f.clone();
-                    self.folder_input = f.clone();
+                    self.folder_input = shown_folder(&f);
                     let gen_id = self.generation.load(Ordering::Relaxed);
                     tasks.push(list_task(gen_id, f));
                 }
@@ -486,7 +495,7 @@ impl Page {
                 self.folder_input = s;
             }
             Msg::FolderSubmit => {
-                let f = self.folder_input.trim().to_string();
+                let f = whole_folder(self.folder_input.trim());
                 if !f.is_empty() {
                     return self.set_folder(f, ctx);
                 }
@@ -658,10 +667,11 @@ impl Page {
                 .enumerate()
                 .map(|(i, path)| widget::container(self.tile(i, path, look)).padding(Padding { right: TILE_GAP as f32, bottom: TILE_GAP as f32, ..Padding::ZERO }).into())
                 .collect();
-            // The cells carry their own 8 px; the flex row adds none.
+            // The cells carry their own 8 px; the flex row adds none. (Three of
+            // the new look's to a line: 627 of the page's 650, 14 in on the left.)
             widget::container(widget::flex_row(tiles).row_spacing(0).column_spacing(0)).center_x(Length::Fill).into()
         };
-        let gallery = widget::column::with_children(vec![group_title_owned(gallery_title, look), card_pad(gallery_body, 14.0, look)])
+        let gallery = widget::column::with_children(vec![group_title_owned(gallery_title, look), gallery_card(gallery_body, look)])
             .spacing(10)
             .width(Length::Fill)
             .into();
@@ -697,6 +707,9 @@ impl Page {
     }
 
     fn preview_canvas<'a>(&'a self, width: Length, height: f32, expanded: bool, look: &Look) -> Element<'a, Msg> {
+        if crate::widgets::nevoa() && !self.preview_lock {
+            return crate::mini::desktop(self.current_handle(), *look, crate::mini::Shows::Dock, PREVIEW_SCREEN, width, height);
+        }
         let track_bg = look.palette.card.track;
         let radius = 12.0;
         let bg: Element<'a, Msg> = match self.current_handle() {
@@ -840,7 +853,7 @@ impl Page {
             let dots: Vec<Element<'a, Msg>> = colors
                 .into_iter()
                 .map(|c| {
-                    let col = Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8);
+                    let col = crate::look::rgb(c);
                     widget::container(widget::Space::new())
                         .width(Length::Fixed(dot_sz))
                         .height(Length::Fixed(dot_sz))
@@ -911,7 +924,9 @@ impl Page {
         let seg_btn = |label: &'static str, sym_name: &'static str, active: bool, lock: bool| -> Element<'a, Msg> {
             let ink = if active { look.fg } else { look.fg_subtle };
             let mut parts: Vec<Element<'a, Msg>> = Vec::with_capacity(2);
-            if let Some(sym) = lume_ui::symbol::Symbol::named(sym_name) {
+            if crate::widgets::nevoa() && !lock {
+                parts.push(crate::icons::glyph("window", 12.0, ink));
+            } else if let Some(sym) = lume_ui::symbol::Symbol::named(sym_name) {
                 parts.push(
                     lume_ui::symbol::symbol(sym, 12.0, Weight::Medium)
                         .class(cosmic::style::Text::Color(ink))
@@ -919,7 +934,7 @@ impl Page {
                 );
             }
             parts.push(
-                text::<Msg>(label, 12.0, ink, if active { Weight::Semibold } else { Weight::Medium })
+                text::<Msg>(label, 12.0, ink, if active { Weight::Semibold } else if crate::widgets::nevoa() { Weight::Normal } else { Weight::Medium })
                     .wrapping(Wrapping::None)
                     .into(),
             );
@@ -957,6 +972,30 @@ impl Page {
                 s.icon_color = Some(ink);
                 s
             };
+            if crate::widgets::nevoa() {
+                let set = lume_ui::tokens::now();
+                let (plate, c) = (look.palette, look.palette.control);
+                let says = widget::container(widget::row::with_children(parts).spacing(6).align_y(Alignment::Center))
+                    .padding([0, 12])
+                    .center_y(26);
+                let says: Element<'a, Msg> = if active {
+                    let plate = lume_ui::shell::button::raised(set, &plate, [c.top, c.base]);
+                    lume_ui::relief::relief(says, plate, set.control.radius_small).into()
+                } else {
+                    says.into()
+                };
+                let bare = move || widget::button::Style { text_color: Some(ink), icon_color: Some(ink), ..widget::button::Style::new() };
+                return widget::button::custom(says)
+                    .padding(0)
+                    .on_press(Msg::PreviewMode(lock))
+                    .class(cosmic::style::Button::Custom {
+                        active: Box::new(move |_, _| bare()),
+                        disabled: Box::new(move |_| bare()),
+                        hovered: Box::new(move |_, _| bare()),
+                        pressed: Box::new(move |_, _| bare()),
+                    })
+                    .into();
+            }
             let btn = widget::button::custom(
                 widget::container(widget::row::with_children(parts).spacing(5).align_y(Alignment::Center))
                     .height(25)
@@ -991,6 +1030,11 @@ impl Page {
             Color::from_rgba(0.059, 0.090, 0.165, 0.055)
         };
         let track_edge = look.card_edge;
+        let (track_bg, track_radius, track_line, track_pad) = if crate::widgets::nevoa() {
+            (look.palette.control.fill_2, lume_ui::tokens::now().control.radius, 0.0, 2)
+        } else {
+            (track_bg, 11.0, 1.0, 3)
+        };
         let segmented = widget::container(
             widget::row::with_children(vec![
                 seg_btn("Desktop", "macwindow", !self.preview_lock, false),
@@ -999,11 +1043,11 @@ impl Page {
             .spacing(2)
             .align_y(Alignment::Center),
         )
-        .padding(3)
+        .padding(track_pad)
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(track_bg)),
-                border: Border { radius: 11.0.into(), width: 1.0, color: track_edge },
+                border: Border { radius: track_radius.into(), width: track_line, color: track_edge },
                 ..Default::default()
             }
         })));
@@ -1088,21 +1132,24 @@ impl Page {
         let path_str = path.to_string_lossy();
         let is_current = self.status.current == path_str;
 
-        let track_bg = look.palette.card.track;
+        let new = crate::widgets::nevoa();
+        let (tile_w, tile_h) = if new { NEW_TILE } else { (TILE_W, TILE_H) };
+        let radius = if new { lume_ui::tokens::now().control.radius } else { RADIUS_ROW };
+        let track_bg = if new { look.palette.control.fill_2 } else { look.palette.card.track };
         let base: Element<'a, Msg> = match self.thumbs.get(path).and_then(Option::as_ref) {
             Some(handle) => widget::image(handle.clone())
-                .width(Length::Fixed(TILE_W))
-                .height(Length::Fixed(TILE_H))
+                .width(Length::Fixed(tile_w))
+                .height(Length::Fixed(tile_h))
                 .content_fit(ContentFit::Cover)
-                .border_radius(RADIUS_ROW)
+                .border_radius(radius)
                 .into(),
             None => widget::container(widget::Space::new())
-                .width(Length::Fixed(TILE_W))
-                .height(Length::Fixed(TILE_H))
+                .width(Length::Fixed(tile_w))
+                .height(Length::Fixed(tile_h))
                 .class(cosmic::style::Container::Custom(Box::new(move |_| {
                     cosmic::iced::widget::container::Style {
                         background: Some(Background::Color(track_bg)),
-                        border: Border { radius: RADIUS_ROW.into(), ..Default::default() },
+                        border: Border { radius: radius.into(), ..Default::default() },
                         ..Default::default()
                     }
                 })))
@@ -1127,11 +1174,11 @@ impl Page {
             }
             top_row = top_row.push(widget::Space::new().width(Length::Fill));
             if is_current {
-                top_row = top_row.push(badge("checkmark_alt", look.accent, Color::WHITE));
+                top_row = top_row.push(badge("checkmark_alt", look.accent, if new { look.palette.control.on_accent } else { Color::WHITE }));
             }
             Some(
                 widget::container(top_row)
-                    .width(Length::Fixed(TILE_W))
+                    .width(Length::Fixed(tile_w))
                     .padding(6)
                     .into(),
             )
@@ -1144,10 +1191,11 @@ impl Page {
         let framed = crate::widgets::tile_overlay(
             base,
             badges,
-            RADIUS_ROW,
-            is_current.then_some((1.0, look.accent)),
+            radius,
+            (is_current && !new).then_some((1.0, look.accent)),
             (0.5, look.fg_subtle),
         );
+        let framed = if new { crate::widgets::chosen(framed, is_current, radius, look) } else { framed };
 
         widget::mouse_area(framed)
             .interaction(mouse::Interaction::Pointer)
@@ -1163,6 +1211,40 @@ impl Page {
 /// Standard LumeOS control buttons matching `Disconnect` / `Reset Quick Keys…` (`small_button`).
 fn change_button<'a>(on_press: Option<Msg>, look: &Look) -> Element<'a, Msg> {
     crate::widgets::small_button("Change…", on_press, look)
+}
+
+/// The gallery's card. The cells end in their own gap, which the new look's
+/// three to a line leave out of the card's margin.
+fn gallery_card<'a>(body: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
+    if !crate::widgets::nevoa() {
+        return card_pad(body, 14.0, look);
+    }
+    let pad = Padding { top: 14.0, right: 7.0, bottom: 6.0, left: 15.0 };
+    crate::widgets::card_flush(widget::container(body).padding(pad).width(Length::Fill), look)
+}
+
+/// A folder as it is shown: in the new look the user's own is «~».
+fn shown_folder(folder: &str) -> String {
+    if crate::widgets::nevoa() { tilde(folder, &wallpapers::home_dir()) } else { folder.to_string() }
+}
+
+fn tilde(folder: &str, home: &str) -> String {
+    match folder.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => folder.to_string(),
+    }
+}
+
+/// The folder that was typed, whole: that is what is saved.
+fn whole_folder(typed: &str) -> String {
+    if crate::widgets::nevoa() { untilde(typed, &wallpapers::home_dir()) } else { typed.to_string() }
+}
+
+fn untilde(typed: &str, home: &str) -> String {
+    match typed.strip_prefix('~') {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("{home}{rest}"),
+        _ => typed.to_string(),
+    }
 }
 
 fn action_pill<'a>(label: &'static str, on_press: Msg, look: &Look) -> Element<'a, Msg> {
@@ -1192,6 +1274,18 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    /// The folder is shown with «~» and saved whole; what is not the home's
+    /// stays as it is.
+    #[test]
+    fn a_folder_is_shown_short_and_saved_whole() {
+        for (whole, short) in [("/home/a/Pictures", "~/Pictures"), ("/home/a", "~"), ("/home/ab/x", "/home/ab/x"), ("/mnt/w", "/mnt/w")] {
+            assert_eq!(tilde(whole, "/home/a"), short);
+            assert_eq!(untilde(short, "/home/a"), whole);
+        }
+        assert_eq!((tilde("/x", ""), untilde("~/x", "")), ("/x".into(), "~/x".into()));
+        assert_eq!(untilde("~other/x", "/home/a"), "~other/x");
     }
 
     /// The field keeps its size in the preview: 272×40 of the real screen,

@@ -30,6 +30,8 @@ use cosmic::iced::widget::canvas::{
 use cosmic::iced::{Color, Pixels, Point, Rectangle, Size, Vector};
 use cosmic::widget::image;
 
+use lume_ui::text::Style;
+
 use crate::widgets;
 
 /// What the GPU image cache knows an image by.
@@ -226,11 +228,18 @@ fn unpremultiply(rgba: &mut [u8]) {
 pub struct Palette {
     pub dark: bool,
     pub accent: Color,
+    /// The ring around the chosen screen.
+    pub ring: Color,
+    /// The accent as an ink on the card: a dark one is lost on a dark card.
+    pub accent_ink: Color,
     pub fg: Color,
     pub fg_subtle: Color,
     pub card: Color,
     pub card_edge: Color,
     pub content: Color,
+    /// The new look's table: screens with no bezel on the card itself, and
+    /// what is written on them on its plates.
+    pub new: bool,
 }
 
 impl Palette {
@@ -238,12 +247,19 @@ impl Palette {
         Self {
             dark: look.dark,
             accent: look.accent,
+            ring: crate::widgets::chosen_ink(look),
+            accent_ink: look.palette.on_soft(look.accent, look.card_bg),
             fg: look.fg,
             fg_subtle: look.fg_subtle,
             card: look.card_bg,
             card_edge: look.card_edge,
             content: look.content_bg,
+            new: crate::widgets::nevoa(),
         }
+    }
+    /// What the screens are on.
+    pub fn table(&self) -> Color {
+        if self.new { self.card } else { self.content }
     }
     fn bezel(&self) -> Color {
         if self.dark {
@@ -391,6 +407,9 @@ pub fn label(
 
 /// The table under the screens: a dot every 16 px.
 pub fn dots(frame: &mut Frame<cosmic::Renderer>, area: Rectangle, pal: &Palette) {
+    if pal.new {
+        return;
+    }
     let dots = Path::new(|b| {
         let mut x = area.x + 12.0;
         while x < area.x + area.width {
@@ -592,6 +611,97 @@ fn menu_bar(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, corn
     }
 }
 
+/// Where a Dock is on a screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Foot,
+    Left,
+    Right,
+}
+
+/// The Dock at the foot of the main screen.
+fn small_dock(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, pal: &Palette) {
+    dock(frame, inner, Side::Foot, 0.0, pal);
+}
+
+/// A Dock on `side` of `inner`, `lift` away from where it is.
+fn dock(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, side: Side, lift: f32, pal: &Palette) {
+    let icon = (inner.width * 0.018).clamp(2.5, 7.0);
+    let (pitch, pad) = (icon * 1.3, icon * 0.45);
+    let (long, thick) = (pitch * 8.0 - (pitch - icon) + 2.0 * pad, icon + 2.0 * pad);
+    let gap = icon * 0.5 + lift;
+    let mid = inner.center();
+    let (x, y, w, h) = match side {
+        Side::Foot => (mid.x - long / 2.0, inner.y + inner.height - thick - gap, long, thick),
+        Side::Left => (inner.x + gap, mid.y - long / 2.0, thick, long),
+        Side::Right => (inner.x + inner.width - thick - gap, mid.y - long / 2.0, thick, long),
+    };
+    frame.fill(&rr(x, y, w, h, thick * 0.3), pal.card);
+    for (i, info) in crate::sections::ALL.iter().take(8).enumerate() {
+        let along = pitch * i as f32;
+        let (dx, dy) = if side == Side::Foot { (along, 0.0) } else { (0.0, along) };
+        frame.fill(&rr(x + pad + dx, y + pad + dy, icon, icon, icon * 0.27), info.color());
+    }
+}
+
+/// A screen of the Dock's page, in the new look: its wallpaper (`Under`), and
+/// over it the bar, the Dock if it has one there, and the corners, cut out of
+/// `ground`, what the screen is on. With `ring`, an edge in it.
+pub struct Plain {
+    pub ground: Color,
+    pub dock: Option<(Side, f32)>,
+    pub ring: Option<Color>,
+}
+
+pub fn plain_screen(frame: &mut Frame<cosmic::Renderer>, r: Rectangle, s: &Plain, pal: &Palette, wall: Option<&Wall>, pass: Pass) {
+    let corner = (r.height * 0.09).min(10.0);
+    if pass == Pass::Under {
+        match wall {
+            Some(wall) => wall_in(frame, wall, r, 1.0),
+            None => frame.fill(&Path::rectangle(r.position(), r.size()), pal.well()),
+        }
+        return;
+    }
+    menu_bar(frame, r, menu_bar_h(r), corner, pal);
+    if let Some((side, lift)) = s.dock {
+        dock(frame, r, side, lift, pal);
+    }
+    // A pixel past the wallpaper, whose edge is between two.
+    let around = Path::new(|b| {
+        rr_in(b, r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0, 0.0);
+        rr_in(b, r.x, r.y, r.width, r.height, corner);
+    });
+    frame.fill(&around, Fill { rule: fill::Rule::EvenOdd, ..Fill::from(s.ground) });
+    if let Some(ring) = s.ring {
+        frame.stroke(&rr(r.x, r.y, r.width, r.height, corner), Stroke::default().with_color(ring).with_width(2.0));
+    }
+}
+
+/// The new look's name and mode of a screen, each on a plate of the card's.
+fn name_plates(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, s: &Screen, pal: &Palette) {
+    let (x, y, h) = (inner.x + 6.0, inner.y + mb + 6.0, 19.0);
+    let num = s.num.to_string();
+    let (name, mode) = (Style::Subheadline, Style::Caption);
+    let (px, heavy) = (name.token(lume_ui::tokens::now()).size, name.emphasized_weight());
+    let num_w = text_w(&num, px, heavy);
+    let w = 7.0 + num_w + 5.0 + text_w(s.label, px, heavy) + 8.0;
+    if w >= inner.width - 8.0 {
+        return;
+    }
+    frame.fill(&rr(x, y, w, h, h / 2.0), pal.card);
+    let mid = y + h / 2.0;
+    label(frame, &num, Point::new(x + 7.0, mid), px, pal.accent_ink, heavy, Horizontal::Left);
+    label(frame, s.label, Point::new(x + 12.0 + num_w, mid), px, pal.fg, heavy, Horizontal::Left);
+    let Some(sub) = s.sub else { return };
+    let px = mode.token(lume_ui::tokens::now()).size;
+    let w = text_w(sub, px, mode.weight()) + 15.0;
+    if w < inner.width - 8.0 && inner.height - mb > 50.0 {
+        let y = y + h + 3.0;
+        frame.fill(&rr(x, y, w, 16.0, 8.0), pal.card);
+        label(frame, sub, Point::new(x + 7.0, y + 8.0), px, pal.fg_subtle, mode.weight(), Horizontal::Left);
+    }
+}
+
 /// One screen in `r`: thin bezel, wallpaper, menu bar on the main one, name.
 pub fn screen(
     frame: &mut Frame<cosmic::Renderer>,
@@ -601,7 +711,7 @@ pub fn screen(
     wall: Option<&Wall>,
     pass: Pass,
 ) {
-    let radius = (r.height * 0.09).min(7.0);
+    let radius = (r.height * 0.09).min(if pal.new { 10.0 } else { 7.0 });
     let inner = Rectangle::new(
         Point::new(r.x + BEZEL, r.y + BEZEL),
         Size::new(r.width - 2.0 * BEZEL, r.height - 2.0 * BEZEL),
@@ -637,7 +747,7 @@ pub fn screen(
                 r.height + 7.0,
                 radius + 3.5,
             ),
-            Stroke::default().with_color(pal.accent).with_width(2.4),
+            Stroke::default().with_color(pal.ring).with_width(2.4),
         );
     }
     if s.state == ScreenState::Off {
@@ -681,6 +791,9 @@ pub fn screen(
     };
     if mb > 0.0 {
         menu_bar(frame, inner, mb, (radius - BEZEL).max(1.5), pal);
+        if pal.new && inner.width > 120.0 {
+            small_dock(frame, inner, pal);
+        }
     }
     // The bezel: an even-odd ring that also covers the thumbnail's corners.
     let ring = Path::new(|b| {
@@ -698,7 +811,10 @@ pub fn screen(
         &ring,
         Fill {
             rule: fill::Rule::EvenOdd,
-            ..Fill::from(if mirror {
+            ..Fill::from(if pal.new {
+                // The gap between a screen and the ring of the chosen one.
+                pal.table()
+            } else if mirror {
                 alpha(pal.bezel(), 0.55)
             } else {
                 pal.bezel()
@@ -708,11 +824,15 @@ pub fn screen(
     let edge = rr(r.x + 0.5, r.y + 0.5, r.width - 1.0, r.height - 1.0, radius);
     if mirror {
         frame.stroke(&edge, dashed(1.5, pal.accent, &[5.0, 4.0]));
-    } else {
+    } else if !pal.new {
         frame.stroke(
             &edge,
             Stroke::default().with_color(pal.rim()).with_width(1.0),
         );
+    }
+    if pal.new {
+        name_plates(frame, inner, mb, s, pal);
+        return;
     }
     // The name, on a numbered chip.
     let white = Color::WHITE;

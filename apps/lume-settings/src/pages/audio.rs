@@ -500,7 +500,7 @@ impl Page {
         );
         let notif_block: Element<'a, Msg> = widget::column::with_children(vec![
             notif_header.into(),
-            indented(notif_caption, 2.0),
+            indented_today(notif_caption),
         ])
         .spacing(4)
         .width(Length::Fill)
@@ -801,6 +801,11 @@ fn indented<'a>(content: impl Into<Element<'a, Msg>>, top: f32) -> Element<'a, M
         .padding(Padding { top, right: 0.0, bottom: 0.0, left: 30.0 })
         .width(Length::Fill)
         .into()
+}
+
+/// Under the title in the new look; today set in, as far as a device's name.
+fn indented_today<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
+    if crate::widgets::nevoa() { content.into() } else { indented(content, 2.0) }
 }
 
 fn centered_empty<'a>(msg: &'a str, look: &Look) -> Element<'a, Msg> {

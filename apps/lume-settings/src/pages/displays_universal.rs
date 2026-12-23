@@ -2485,7 +2485,7 @@ impl Arrange {
         let pal = &self.pal;
         frame.fill(
             &art::rr(0.0, 0.0, size.width, size.height, 12.0),
-            pal.content,
+            pal.table(),
         );
         art::dots(
             frame,

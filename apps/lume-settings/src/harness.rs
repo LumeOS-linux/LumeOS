@@ -1681,3 +1681,46 @@ fn a_long_name_leaves_its_marks_whole() {
     assert_eq!(long.children()[0].bounds().width, 182.0);
     assert_eq!(long.children()[1].bounds(), Rectangle { x: 188.0, y: 2.0, width: 12.0, height: 12.0 });
 }
+
+/// In the new look a card is as tall as its rows, 46 each, the lines between
+/// them counted; today a row is as tall as what is in it.
+#[test]
+fn the_rows_of_a_card_are_46_tall_in_the_new_look() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
+    let lay = |n: usize| {
+        let rows = (0..n).map(|_| crate::widgets::row("Title", Some("What it does".into()), cosmic::widget::Space::new(), &look)).collect();
+        let mut card: cosmic::Element<'_, ()> = crate::widgets::card(rows, &look);
+        let mut tree = Tree::new(&card);
+        card.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(650.0, 900.0))).size().height
+    };
+    if crate::widgets::nevoa() {
+        assert_eq!([lay(1), lay(3), lay(7)], [46.0, 138.0, 322.0]);
+    } else {
+        assert!(lay(1) > 46.0);
+    }
+}
+
+/// The ring around what is chosen is seen on the page and on a card, in both
+/// themes, whatever the accent is: the page's own list, the drawing's two and
+/// the one the user has.
+#[test]
+fn the_ring_of_the_chosen_is_seen_in_every_accent() {
+    if !crate::widgets::nevoa() {
+        return;
+    }
+    let accents = pages::appearance::SWATCHES.into_iter().chain(["#006ECE", "#4149BE", "#ABB1FF", "#FFFFFF", "#000000"]);
+    for hex in accents {
+        let accent = crate::look::parse_hex(hex).expect("a colour");
+        for dark in [false, true] {
+            let look = Look::new(dark, accent);
+            let ring = crate::widgets::chosen_ink(&look);
+            for under in [look.card_bg, look.content_bg] {
+                let seen = lume_ui::palette::contrast(ring, under);
+                assert!(seen >= 3.0, "{hex}, dark {dark}: {seen:.2} on {under:?}");
+            }
+        }
+    }
+}

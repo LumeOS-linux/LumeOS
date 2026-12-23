@@ -5,23 +5,57 @@
 
 use std::sync::OnceLock;
 
+/// Of those, the ones that group the thousands with a space, not a point.
+const SPACED: &[&str] = &[
+    "fr", "ru", "pl", "cs", "sk", "sv", "fi", "nb", "nn", "no", "hu", "uk", "bg", "lt", "lv", "et", "kk",
+];
+
 /// Languages whose numbers take a decimal comma.
 const COMMA: &[&str] = &[
     "pt", "de", "fr", "es", "it", "nl", "ru", "pl", "cs", "sk", "sv", "da", "fi", "nb", "nn", "no", "tr", "id",
     "ro", "hu", "el", "uk", "bg", "hr", "sl", "sr", "lt", "lv", "et", "ca", "gl", "eu", "is", "vi", "az", "kk",
 ];
 
-fn decimal_comma() -> bool {
-    static COMMA_LOCALE: OnceLock<bool> = OnceLock::new();
-    *COMMA_LOCALE.get_or_init(|| {
+/// The language of the numeric locale, read once.
+fn numeric_lang() -> &'static str {
+    static LANG: OnceLock<String> = OnceLock::new();
+    LANG.get_or_init(|| {
         let locale = ["LC_ALL", "LC_NUMERIC", "LANG"]
             .iter()
             .filter_map(|k| std::env::var(k).ok())
             .find(|v| !v.is_empty())
             .unwrap_or_default();
-        let lang = locale.split(['_', '.', '@']).next().unwrap_or("");
-        COMMA.contains(&lang)
+        locale.split(['_', '.', '@']).next().unwrap_or("").to_string()
     })
+}
+
+fn decimal_comma() -> bool {
+    COMMA.contains(&numeric_lang())
+}
+
+/// A whole number with its thousands apart: "4.012" where "7,7 kB" has a
+/// comma, "4,012" where it is "7.7 kB".
+pub fn whole(n: u64) -> String {
+    whole_in(n, numeric_lang())
+}
+
+fn whole_in(n: u64, lang: &str) -> String {
+    let apart = if SPACED.contains(&lang) {
+        '\u{a0}'
+    } else if COMMA.contains(&lang) {
+        '.'
+    } else {
+        ','
+    };
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(apart);
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// `g_format_size(bytes)`: "1 byte", "596 bytes", "7,7 kB", "33,4 MB".
@@ -49,7 +83,13 @@ fn size_with(bytes: u64, comma: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::size_with;
+    use super::{size_with, whole_in};
+
+    #[test]
+    fn thousands_are_never_apart_as_decimals_are() {
+        assert_eq!(["pt", "en", "fr", ""].map(|l| whole_in(4012, l)), ["4.012", "4,012", "4\u{a0}012", "4,012"]);
+        assert_eq!([0, 999, 1000, 1_423_104].map(|n| whole_in(n, "pt")), ["0", "999", "1.000", "1.423.104"]);
+    }
 
     #[test]
     fn sizes_as_g_format_size() {

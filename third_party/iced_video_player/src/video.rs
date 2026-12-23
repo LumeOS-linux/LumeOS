@@ -47,7 +47,35 @@ fn is_valid_framerate(framerate: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_framerate;
+    use super::*;
+
+    /// Two seconds of a test card.
+    fn card() -> Video {
+        gst::init().unwrap();
+        let line = "videotestsrc num-buffers=60 ! video/x-raw,format=NV12,width=64,height=64,framerate=30/1 ! appsink name=sink";
+        let pipeline = gst::parse::launch(line).unwrap().downcast::<gst::Pipeline>().unwrap();
+        let sink = pipeline.by_name("sink").unwrap().downcast::<gst_app::AppSink>().unwrap();
+        Video::from_gst_pipeline(pipeline, sink, None).unwrap()
+    }
+
+    #[test]
+    fn a_video_sought_back_from_its_end_goes_on_from_there() {
+        let mut video = card();
+        video.get_mut().is_eos = true;
+        video.set_paused(true);
+        video.seek(Duration::from_secs(1), true).unwrap();
+        assert!(!video.eos());
+        video.set_paused(false);
+        assert!(!video.read().restart_stream);
+    }
+
+    #[test]
+    fn a_video_played_at_its_end_starts_over() {
+        let mut video = card();
+        video.get_mut().is_eos = true;
+        video.set_paused(false);
+        assert!(video.read().restart_stream);
+    }
 
     #[test]
     fn variable_framerate_is_valid() {
@@ -565,7 +593,12 @@ impl Video {
     /// Passing `true` to the `accurate` parameter will result in more accurate seeking,
     /// however, it is also slower. For most seeks (e.g., scrubbing) this is not needed.
     pub fn seek(&mut self, position: impl Into<Position>, accurate: bool) -> Result<(), Error> {
-        self.get_mut().seek(position, accurate)
+        let mut inner = self.get_mut();
+        inner.seek(position, accurate)?;
+        // lume: it is not at its end any more, wherever it went. Else playing
+        // it from there starts it over (`set_paused`).
+        inner.is_eos = false;
+        Ok(())
     }
 
     /// Set the playback speed of the media.
