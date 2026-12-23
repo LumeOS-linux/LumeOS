@@ -44,7 +44,7 @@ fn kind(error: &str) -> Option<Refusal> {
         (Refusal::Out, &["keyper does not answer", "connectionrefused", "econnrefused", "connection refused", "unable to connect", "can't reach"]),
         (Refusal::BrokeOff, &[
             "econnreset", "connection closed", "connection lost", "connection error", "socket hang up", "mid-response", "mid-stream",
-            "response was produced", "never arrived", "stopped arriving", "response stream was malformed",
+            "response was produced", "never arrived", "stopped arriving", "stream_truncated", "empty or malformed response", "response stream was malformed",
         ]),
         (Refusal::Stumbled, &["api error: 5", "overloaded", "not your usage limit"]),
         (Refusal::Limit, &["limit"]),
@@ -210,6 +210,12 @@ mod tests {
     #[test]
     fn what_may_pass_is_known_and_has_its_words() {
         for (said, told) in [
+            // as `claude` 2.1.355 writes it, without the address and the counts
+            ("API Error: 502 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway.", STUMBLED),
+            ("API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.", BROKE_OFF),
+            ("API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)", TUNNEL_OUT),
+            ("API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. This was the non-streaming retry of streaming request (no Anthropic request-id), which failed with: stream_truncated, StreamTruncatedError", BROKE_OFF),
+            // and other ways it was written, or may be
             ("API Error: 529 Overloaded", STUMBLED),
             ("API Error: 502 The model API did not respond.", STUMBLED),
             ("API Error: Server is temporarily limiting requests (not your usage limit)", STUMBLED),
@@ -221,7 +227,7 @@ mod tests {
         ] {
             assert_eq!((may_pass(said), of_the_account(said).as_deref()), (true, Some(told)), "{said}");
         }
-        for said in [crate::engine::NO_ANSWER, "Cancelled by user.", "API Error: 400 bad", "Claude worker exited unexpectedly", "You've hit your weekly limit"] {
+        for said in [crate::engine::NO_ANSWER, "Cancelled by user.", "API Error: 400 bad", "the JSON in this file is malformed", "Claude worker exited unexpectedly", "You've hit your weekly limit"] {
             assert!(!may_pass(said) && !is_cut(said), "{said}");
         }
         assert!(!is_cut(crate::keyper::NOT_THERE), "nothing had begun");
