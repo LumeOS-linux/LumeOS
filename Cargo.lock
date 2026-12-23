@@ -5603,6 +5603,7 @@ dependencies = [
  "env_logger",
  "libcosmic",
  "log",
+ "lume-tokens",
  "lume-ui",
  "serde",
  "serde_json",

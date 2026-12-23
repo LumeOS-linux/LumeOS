@@ -21,6 +21,7 @@
 
 mod engine;
 mod entry;
+mod nevoa;
 mod plate;
 mod units;
 
@@ -85,8 +86,19 @@ const fn cols(scientific: bool) -> usize {
 }
 
 /// The window's width in a mode, with the history or not.
-const fn width(scientific: bool, history: bool) -> f32 {
-    keys_across(cols(scientific), KEY) + 2.0 * PAD + if history { HISTORY_W } else { 0.0 }
+fn width(scientific: bool, history: bool) -> f32 {
+    let keys = keys_across(cols(scientific), KEY) + 2.0 * PAD;
+    let keys = if nevoa::on() { keys.max(nevoa::least_width()) } else { keys };
+    keys + if history { HISTORY_W } else { 0.0 }
+}
+
+/// The window's height as it opens, and its least, in the look in use.
+fn height() -> f32 {
+    if nevoa::on() { nevoa::HEIGHT } else { HEIGHT }
+}
+
+fn min_height() -> f32 {
+    if nevoa::on() { nevoa::MIN_HEIGHT } else { HEIGHT - ROWS as f32 * (KEY - KEY_LOW) }
 }
 
 /// A key's diameter where the keys have `room`: in the window's own size,
@@ -103,10 +115,13 @@ fn main() -> cosmic::iced::Result {
     let prefs = Prefs::read();
     // `lume-calc 12×(3+4)`: opens with that expression computed.
     let expression = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let settings = Settings::default()
-        .size(Size::new(width(prefs.advanced, false), HEIGHT))
-        .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(HEIGHT - ROWS as f32 * (KEY - KEY_LOW)));
-    cosmic::app::run::<App>(lume_ui::settings(settings), (prefs, expression))
+    // First what sets the size of the letters: the window's width counts them.
+    let settings = lume_ui::settings(Settings::default());
+    let settings = settings
+        .size(Size::new(width(prefs.advanced, false), height()))
+        .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(min_height()));
+    lume_ui::sidebar::init(APP_ID);
+    cosmic::app::run::<App>(settings, (prefs, expression))
 }
 
 /// What a keypad key does.
@@ -294,6 +309,8 @@ enum Message {
     Sized(iced::window::Id, Size),
     /// What the compositor said to this ask for a size.
     Resized(u64, Resize),
+    /// The compositor put the window in full screen, or took it out.
+    Fullscreen(bool),
     /// The size of this ask had the time to come.
     SizeLate(u64),
     Advanced(bool),
@@ -685,7 +702,12 @@ impl App {
                 .class(flat(colors.ink(0.08), colors.ink(0.14), lume_ui::tokens::RADIUS_CTL))
                 .into()
         });
-        let column = widget::column::with_children(rows.collect::<Vec<_>>())
+        self.tape_of(rows.collect(), ground)
+    }
+
+    /// The history's `rows`, scrolled, over `ground`.
+    fn tape_of<'a>(&self, rows: Vec<Element<'a, Message>>, ground: Color) -> Element<'a, Message> {
+        let column = widget::column::with_children(rows)
             .padding(Padding { top: 0.0, right: 10.0, bottom: 10.0, left: 10.0 })
             .width(Length::Fill);
         // The newest at the bottom, by the keys, from the first line on.
@@ -705,9 +727,10 @@ impl App {
         text::px(*FIGURES.iter().find(fits).unwrap_or(&FIGURES[FIGURES.len() - 1]))
     }
 
-    fn display(&self, room: f32) -> Element<'_, Message> {
-        let colors = self.colors();
+    /// The entry, in `room`, its caret in `caret`.
+    fn field_view(&self, room: f32, caret: Color) -> Element<'_, Message> {
         self.field.replace(self.expression.clone());
+        let fg = if nevoa::on() { self.look.fg } else { self.colors().fg };
         let field = widget::text_input::text_input("0", self.expression.as_str())
             .id(Self::entry_id())
             .on_input(Message::Input)
@@ -717,11 +740,16 @@ impl App {
             .line_height(LineHeight::Absolute(FIGURES_H.into()))
             .align_right()
             .steady_caret()
-            .caret_color(colors.operator[0])
+            .caret_color(caret)
             .padding(0)
-            .style(entry_style(self.look))
+            .style(entry_style(self.look, fg))
             .width(Length::Fill);
-        let field = entry::entry(field, self.expression.as_str(), Message::Shortcut);
+        entry::entry(field, self.expression.as_str(), Message::Shortcut)
+    }
+
+    fn display(&self, room: f32) -> Element<'_, Message> {
+        let colors = self.colors();
+        let field = self.field_view(room, colors.operator[0]);
 
         let (above, ink) = match &self.error {
             Some(error) => (error.as_str(), colors.danger),
@@ -818,8 +846,7 @@ fn flat(hover: Color, pressed: Color, radius: f32) -> cosmic::theme::Button {
 }
 
 /// The entry: flat on the window, as GNOME's; the caret shows the focus.
-fn entry_style(look: Palette) -> cosmic::theme::TextInput {
-    let fg = Colors::new(look.dark).fg;
+fn entry_style(look: Palette, fg: Color) -> cosmic::theme::TextInput {
     let face = move |_: &cosmic::Theme| text_input::Appearance {
         background: Background::Color(Color::TRANSPARENT),
         border_radius: lume_ui::tokens::RADIUS_CTL.into(),
@@ -868,7 +895,7 @@ impl cosmic::Application for App {
             look,
             lights: lume_ui::lights::State::default(),
             advanced: prefs.advanced,
-            size: Size::new(width(prefs.advanced, false), HEIGHT),
+            size: Size::new(width(prefs.advanced, false), height()),
             drawn: (prefs.advanced, false),
             asked_size: None,
             asks: 0,
@@ -903,7 +930,9 @@ impl cosmic::Application for App {
             Message::Look(look) => {
                 self.glass = capsules(look.dark);
                 self.look = look;
+                lume_ui::sidebar::reload();
             }
+            Message::Fullscreen(on) => lume_ui::sidebar::set_fullscreen(on),
             Message::Sized(id, size) => {
                 // The field's menu is a window, too.
                 if self.core.main_window_id() != Some(id) {
@@ -1085,7 +1114,20 @@ impl cosmic::Application for App {
         Task::none()
     }
 
+    fn style(&self) -> Option<iced::theme::Style> {
+        // In the new look the bar, which may be clear, and the page paint all
+        // of the window.
+        nevoa::on().then_some(iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
+    }
+
     fn view(&self) -> Element<'_, Message> {
+        if nevoa::on() {
+            return self.nevoa();
+        }
         let colors = self.colors();
         let d = self.key_size();
         let keys_w = keys_across(cols(self.drawn.0), d);
@@ -1115,7 +1157,7 @@ impl cosmic::Application for App {
             event::listen_with(keys),
             event::listen_with(|event, _, id| match event {
                 IcedEvent::Window(iced::window::Event::Resized(size)) => Some(Message::Sized(id, size)),
-                _ => None,
+                _ => lume_ui::sidebar::fullscreen_event(&event).map(Message::Fullscreen),
             }),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ])
@@ -1148,10 +1190,14 @@ mod tests {
     #[test]
     fn the_window_is_the_keys_and_the_display() {
         // The sizes of the approved preview, whole physical pixels at 1.6.
-        assert_eq!((width(false, false), width(true, false)), (320.0, 620.0));
-        assert_eq!(width(true, true), 860.0);
+        let keys = |scientific| keys_across(cols(scientific), KEY) + 2.0 * PAD;
+        assert_eq!((keys(false), keys(true), HISTORY_W), (320.0, 620.0, 240.0));
         assert_eq!(HEIGHT, 540.0);
-        for v in [KEY, GAP, PAD, HEIGHT, width(false, false), width(true, false), HISTORY_W] {
+        // In the new look the letters of its bar may ask for more.
+        let bar = if nevoa::on() { nevoa::least_width() } else { 0.0 };
+        assert_eq!((width(false, false), width(true, false)), (320.0_f32.max(bar), 620.0_f32.max(bar)));
+        assert_eq!(width(true, true), width(true, false) + 240.0);
+        for v in [KEY, GAP, PAD, HEIGHT, keys(false), keys(true), HISTORY_W] {
             assert_eq!((v * 1.6).fract(), 0.0, "{v}");
         }
     }

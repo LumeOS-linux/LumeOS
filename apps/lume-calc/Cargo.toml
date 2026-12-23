@@ -16,4 +16,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+lume-tokens = { path = "../../crates/lume-tokens", features = ["live"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
