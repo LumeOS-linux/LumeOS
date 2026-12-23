@@ -610,13 +610,13 @@ impl Page {
 
         // The new look's are small, with symbols, and what goes on is tinted.
         let [test_open_btn, prev_btn, next_btn] = if new {
-            use lume_ui::shell::button::{Kind, Size as Tall, button};
+            use lume_ui::shell::button::{Size as Tall, button};
             let small = |says: &'static str| button(says, look.palette).size(Tall::Small);
             let glyph = crate::icons::glyph_handle;
             [
                 small("Test Open").icon(glyph("play_fill")).on_press(Msg::TestOpen).view(),
                 small("Prev").icon(glyph("chevron_left")).on_press(Msg::StepPreview(-1)).view(),
-                small("Tab Next").kind(Kind::Chosen).trailing(glyph("chevron_right")).on_press(Msg::StepPreview(1)).view(),
+                small("Tab Next").trailing(glyph("chevron_right")).on_press(Msg::StepPreview(1)).view(),
             ]
         } else {
             [test_open_btn, prev_btn, next_btn]
