@@ -739,6 +739,27 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
     }
 }
 
+/// A draft that was there goes with the text, and the user reads so.
+#[tokio::test]
+async fn a_draft_that_went_with_the_text_is_told() {
+    let typing = Typing::into_an(SLOW, "send-draft");
+    let sent = Arc::clone(&typing.seen);
+    FIELD.set(Some(Box::new(move || Some(if enters(&sent) > 0 { String::new() } else { format!("oi, tudo bem? {}", typed(&sent).concat()) }))));
+    let claude = FakeCli::saying("send-draft", &format!("while read -r l; do {}done", line_of(json!({ "ops": [{ "type": "type_text", "text": "até já", "submit": true }], "done": true }))));
+    let mut events = {
+        let mut st = typing.shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx.subscribe()
+    };
+    picture_taken(&typing.shared).await;
+    assert!(start_prompt_turn(&typing.shared, "manda até já".into(), None, None).await.ok);
+    let (_, said) = finished(&mut events).await;
+    FIELD.set(None);
+    describe_screen(None);
+    assert_eq!((typed(&typing.seen).len(), typing.enters()), (1, 1), "{said}");
+    assert!(said.contains("nviei o texto junto com o que já estava escrito"), "{said}");
+}
+
 /// C2: an Enter that is a step of its own does not go after a text that the page took either.
 #[tokio::test]
 async fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {

@@ -5385,6 +5385,7 @@ async fn run_plan(
             let message = matches!(&steps[steps_behind(i, &steps)], Step::Type { text, .. } if asks_to_send(prompt) && !is_an_address(text));
             log.done.push(match (nowhere, sent && message) {
                 (true, _) => format!("mandei o texto, mas {NOWHERE}"),
+                (_, true) if line.ends_with(crate::actions::ADDED) => "enviei o texto junto com o que já estava escrito".into(),
                 (_, true) => "enviei o texto".into(),
                 _ if report.saw.get(i).is_some_and(|saw| saw.idle) => format!("{}, mas não vi nada aparecer", told(line, read, prompt)),
                 _ => told(line, read, prompt),
