@@ -23,7 +23,7 @@ use cosmic::widget::popover::{Position, popover};
 use cosmic::widget::{self, container, icon, pane_grid, segmented_button};
 use cosmic_term::config::{AppTheme, ColorScheme, ColorSchemeKind};
 use cosmic_term::shortcuts::{self, KeyBindAction};
-use lume_ui::palette::{Palette, SEEN, atop, on_accent, toward};
+use lume_ui::palette::{Palette, SEEN, atop, contrast, toward};
 use lume_ui::shell::button::{Kind, button};
 use lume_ui::shell::group::{self, group};
 use lume_ui::shell::menu::{self, Line, Menu, menu};
@@ -205,7 +205,10 @@ fn framed(event: window::Event) -> Message {
 /// `ground`: a terminal's is its palette's, not the page's.
 fn seen_on(mark: Color, ground: Color) -> Color {
     let ground = Color { a: 1.0, ..ground };
-    toward(mark, on_accent(ground), &[ground], SEEN)
+    // Toward the end that is farther from it: one of the two reads on any.
+    let ends = [Color::WHITE, Color::BLACK];
+    let end = if contrast(ends[0], ground) >= contrast(ends[1], ground) { ends[0] } else { ends[1] };
+    toward(mark, end, &[ground], SEEN)
 }
 
 /// The pane in the window's top left corner.
@@ -1083,7 +1086,6 @@ mod tests {
     /// the pointer over it and the button held down.
     #[test]
     fn what_is_on_is_seen_and_answers_the_pointer() {
-        use lume_ui::palette::contrast;
         if !on() {
             return;
         }
@@ -1107,7 +1109,6 @@ mod tests {
     /// there are, and every gray one of the user's may have.
     #[test]
     fn the_line_round_the_pane_in_use_is_seen_on_every_palette() {
-        use lume_ui::palette::contrast;
         let there_are = palettes::all(&cosmic_term::config::Config::default());
         let there_are = there_are.iter().map(|palette| (palette.name.clone(), prefs::hex(palette.scheme.background)));
         let grounds: Vec<_> = there_are.chain((0..=255).map(|v| (format!("gray {v}"), Color::from_rgb8(v, v, v)))).collect();
