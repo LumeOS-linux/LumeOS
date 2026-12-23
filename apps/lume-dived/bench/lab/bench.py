@@ -263,6 +263,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             root, web = here.root, here.web
             config = {**jail.ON, "engine": engine,
                       **json.loads((box / "config.json").read_text()), **case.config}
+            if jail.KEYPER:  # this Dive starts no model without a key, not even the scripted one
+                jail.relay(jail.KEYPER_PORT, jail.KEYPER_DOOR)
             if level == "A":
                 (root / "script.json").write_text(json.dumps(case.script or []))
                 stub = root / "bin/stub"
@@ -270,7 +272,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 stub.chmod(0o755)
                 config |= {"engine": "claude", "claude_bin": str(stub)}
             else:
-                jail.relay(*((jail.KEYPER_PORT, jail.KEYPER_DOOR) if jail.KEYPER else ()))
+                if not jail.KEYPER:
+                    jail.relay()
                 for cli in ("claude",) if jail.KEYPER else ("claude", "agy"):
                     if real := shutil.which(cli):
                         shim = root / "bin" / f"metered-{cli}"
@@ -458,7 +461,7 @@ def outside(level, name, a, config):
     if a.client:
         python = ["env", "PYTHONHOME=/usr", str(client(a.dived))]
     extra = [p for p in {a.comp, a.dived, *python[2:], *apps, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
-    cmd = [*jail.command(box, brain=brain, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", *python, str(HERE / "bench.py"), "inside", level, name,
+    cmd = [*jail.command(box, brain=brain or jail.KEYPER, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", *python, str(HERE / "bench.py"), "inside", level, name,
            "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else []), *(["--as-used"] if a.as_used else [])]
     started = time.time()
     try:
@@ -635,7 +638,7 @@ def main():
     if not a.hud and (need := [n for n in names if CASES[n].by_hud]):
         print(f"NOT RUN, they need --hud: {', '.join(need)}")
         names = [n for n in names if n not in need]
-    if a.level == "B" and jail.KEYPER and (missing := jail.keyper_ready()):
+    if jail.KEYPER and (missing := jail.keyper_ready()):
         sys.exit(missing)
     if a.level == "B" and not jail.KEYPER and jail.login_minutes() < 60:
         sys.exit("the login of the Claude CLI expires within the hour: use `claude` once outside, then run again")
