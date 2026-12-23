@@ -1324,7 +1324,7 @@ impl Palette {
     /// The ink of what is written in `color` on `plate`, soft: over glass, not
     /// every one of them reads. Where it is kept, an accent the user picked is
     /// made lighter or darker by as little as it takes.
-    pub(crate) fn on_soft(&self, color: Color, plate: Color) -> Color {
+    pub fn on_soft(&self, color: Color, plate: Color) -> Color {
         let reads = match self.place {
             Place::Solid => true,
             Place::Sheet => self.dark && color != self.accent,
