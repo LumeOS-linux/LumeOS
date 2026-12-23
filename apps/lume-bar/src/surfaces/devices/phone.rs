@@ -309,10 +309,10 @@ fn action<'a>(look: &crate::Look, icon: Option<&'static str>, name: &'static str
     r.view()
 }
 
-/// Whether a device's links stand on a line of their own: on another one than this phone and the PC, both are offered beside the
+/// Whether a device's links stand on a line of their own: on another one than this phone and the PC, that knows it, both are offered beside the
 /// name of that one, which takes the line.
 fn links_below(device: &Phone, info: &BtDevice) -> bool {
-    info.kind == "audio" && info.with == "other" && device.bt_moving_mac != info.mac
+    info.kind == "audio" && info.with == "other" && info.pc_paired && device.bt_moving_mac != info.mac
 }
 
 /// How many of the listed devices take three lines.
@@ -864,9 +864,12 @@ mod tests {
 
     #[test]
     fn two_links_beside_the_name_of_another_device_take_a_line_of_their_own() {
-        let on = |mac: &str, kind: &str, with: &str| BtDevice { mac: mac.into(), kind: kind.into(), with: with.into(), ..BtDevice::default() };
+        let on = |mac: &str, kind: &str, with: &str| BtDevice { mac: mac.into(), kind: kind.into(), with: with.into(), pc_paired: true, ..BtDevice::default() };
         let mut phone = Phone { bt: vec![on("1", "audio", "other"), on("2", "audio", "phone"), on("3", "watch", "other")], ..Phone::default() };
         assert_eq!(tall_rows(&phone), 1);
+        phone.bt[0].pc_paired = false;
+        assert_eq!(tall_rows(&phone), 0, "one link fits beside the name");
+        phone.bt[0].pc_paired = true;
         phone.bt_moving_mac = "1".into();
         assert_eq!(tall_rows(&phone), 0, "on its way it has none");
     }
