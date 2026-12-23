@@ -406,12 +406,6 @@ pub struct TopbarConfig {
     pub notification_width: f32,
 }
 
-/// How strong the veil over the wallpaper is until Settings says. The new
-/// look's light ink needs its 0.25 to read at 4.5:1 up to `wall_dark_to`.
-fn veil_opacity() -> f32 {
-    if surfaces::kit::nevoa() { 0.25 } else { 0.22 }
-}
-
 impl Default for TopbarConfig {
     fn default() -> Self {
         Self {
@@ -427,7 +421,7 @@ impl Default for TopbarConfig {
             island_modules: IslandModules::default(),
             topbar_tahoe_ink: TahoeInk::Auto,
             topbar_tahoe_scrim: false,
-            topbar_tahoe_scrim_opacity: veil_opacity(),
+            topbar_tahoe_scrim_opacity: tokens::now().bar.veil_opacity,
             topbar_border: true,
             topbar_radius: 11.0,
             topbar_margin: 6.0,
@@ -503,7 +497,7 @@ impl TopbarConfig {
                 .map(TahoeInk::parse)
                 .unwrap_or_default(),
             topbar_tahoe_scrim: flag("topbar_tahoe_scrim", false),
-            topbar_tahoe_scrim_opacity: num("topbar_tahoe_scrim_opacity", veil_opacity(), 0.04, 0.75),
+            topbar_tahoe_scrim_opacity: num("topbar_tahoe_scrim_opacity", tokens::now().bar.veil_opacity, 0.04, 0.75),
             topbar_border: flag("topbar_border", true),
             topbar_radius: num("topbar_radius", 11.0, 6.0, 16.0),
             topbar_margin: num("topbar_margin", 6.0, 0.0, 16.0),
