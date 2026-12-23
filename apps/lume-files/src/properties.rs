@@ -28,7 +28,7 @@ use cosmic::{Element, theme};
 use cosmic_files::item::{Item, ItemMetadata, ItemThumbnail};
 use cosmic_files::mime_app::Mime;
 
-use crate::{Message, dates, dlg, ops, view};
+use crate::{Message, dates, look, ops, view};
 
 /// Modal width (px), matching the other dialogs in `ops.rs`.
 pub const DIALOG_WIDTH: f32 = 420.0;
@@ -519,7 +519,7 @@ impl Properties {
     fn footer_view(&self) -> Element<'_, Message> {
         widget::row::with_capacity(2)
             .push(widget::space::horizontal())
-            .push(dlg::button("Close", dlg::Act::Plain, Some(Message::Op(ops::Event::DialogCancel))))
+            .push(look::button("Close", look::Act::Plain, Some(Message::Op(ops::Event::DialogCancel))))
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .into()
@@ -541,6 +541,9 @@ impl Properties {
 /// the labels, the icon, the values and Close (libcosmic's light divider
 /// insets itself 8 px more on each side, so the values seemed to overrun it).
 fn rule<'a>() -> Element<'a, Message> {
+    if look::nevoa() {
+        return look::rule();
+    }
     widget::container(widget::Space::new())
         .width(Length::Fill)
         .height(1)

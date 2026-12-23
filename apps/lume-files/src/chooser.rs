@@ -15,7 +15,7 @@ use cosmic_files::item::Item;
 use serde::{Deserialize, Serialize};
 
 use crate::Message;
-use crate::dlg::{self, Act};
+use crate::look::{self, Act};
 
 /// What kind of XDG FileChooser portal request we are serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,7 +387,7 @@ impl ChooserState {
                 .on_input(|s| Message::Chooser(Event::SaveNameInput(s)))
                 .on_submit(|_| Message::Chooser(Event::Confirm))
                 .width(Length::Fill);
-            let input = dlg::field(input);
+            let input = look::field(input);
             rows.push(
                 widget::row::with_capacity(2)
                     .push(label)
@@ -647,14 +647,23 @@ impl ChooserState {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "this folder".into());
 
+        let body = format!(
+            "A file named \"{name}\" already exists in \"{folder}\". Replacing it will overwrite its current contents."
+        );
+        if look::nevoa() {
+            return Some(
+                look::ask("Replace existing file?", 420.0)
+                    .part(look::said(body))
+                    .action("Cancel", Act::Plain, Some(Message::Chooser(Event::OverwriteCancel)))
+                    .action("Replace", Act::Overwrite, Some(Message::Chooser(Event::OverwriteConfirm)))
+                    .view(),
+            );
+        }
         let theme = cosmic::theme::active();
         let dark = theme.cosmic().is_dark;
         let fg: Color = theme.cosmic().on_bg_color().into();
         let destructive = Color::from_rgb8(0xE5, 0x48, 0x4D);
 
-        let body = format!(
-            "A file named \"{name}\" already exists in \"{folder}\". Replacing it will overwrite its current contents."
-        );
         let actions = widget::row::with_capacity(3)
             .push(widget::space::horizontal())
             .push(secondary_pill(
@@ -840,8 +849,8 @@ fn secondary_pill<'a>(
     dark: bool,
     with_chevron: bool,
 ) -> Element<'a, Message> {
-    if dlg::nevoa() && !with_chevron {
-        return dlg::new_button(label, Act::Plain, msg);
+    if look::nevoa() && !with_chevron {
+        return look::new_button(label, Act::Plain, msg);
     }
     let base = if dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.11)
@@ -908,8 +917,8 @@ fn secondary_pill<'a>(
 }
 
 fn primary_pill<'a>(label: String, msg: Option<Message>, accent: Color, act: Act) -> Element<'a, Message> {
-    if dlg::nevoa() {
-        return dlg::new_button(label, act, msg);
+    if look::nevoa() {
+        return look::new_button(label, act, msg);
     }
     let hover = Color {
         r: (accent.r * 0.90).clamp(0.0, 1.0),

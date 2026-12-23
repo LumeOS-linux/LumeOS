@@ -22,7 +22,6 @@ mod chrome;
 mod columns_dialog;
 mod dates;
 mod dbus;
-mod dlg;
 mod dnd;
 mod drop_spot;
 mod float;
@@ -34,6 +33,7 @@ mod icons;
 #[cfg(test)]
 mod identity_tests;
 mod layout;
+mod look;
 mod marquee;
 mod motion;
 mod menu;
@@ -2902,7 +2902,10 @@ impl App {
                 }
             }
             Message::Frame => self.prune(Instant::now()),
-            Message::ThemeChanged => lume_ui::sidebar::reload(),
+            Message::ThemeChanged => {
+                look::changed();
+                lume_ui::sidebar::reload();
+            }
             Message::None => {}
         }
         Task::none()
@@ -5208,7 +5211,7 @@ impl Application for App {
         // Finder's panel does.
         if let Some(ql) = &self.quick_look {
             let window = Size::new(self.window_w, self.window_h);
-            let card = float::dialog(ql.view(window, self.scale), lume_ui::tokens::RADIUS_DIALOG, None);
+            let card = float::panel(ql.view(window, self.scale), lume_ui::tokens::RADIUS_DIALOG, None);
             layers.push(
                 widget::container(widget::mouse_area(card).on_press(Message::None).on_right_press(Message::None))
                     .center(Length::Fill)

@@ -14,7 +14,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, mouse}
 use cosmic::widget;
 
 use crate::Message;
-use crate::dlg::{self, Act};
+use crate::look::{self, Act};
 use crate::viewprefs::{Column, Columns, Place};
 
 /// Compact macOS Finder View Options inspector width.
@@ -163,9 +163,14 @@ impl ColumnsDialog {
         let theme = cosmic::theme::active();
         let dark = theme.cosmic().is_dark;
         let fg: Color = theme.cosmic().on_bg_color().into();
-        let subtle = Color { a: if dark { 0.56 } else { 0.52 }, ..fg };
+        let new = look::nevoa();
+        let p = look::palette();
+        let fg = if new { p.fg } else { fg };
+        let subtle = if new { p.fg_subtle } else { Color { a: if dark { 0.56 } else { 0.52 }, ..fg } };
         let accent: Color = theme.cosmic().accent_color().into();
-        let divider_c = if dark {
+        let divider_c = if new {
+            p.control.line
+        } else if dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.09)
         } else {
             Color::from_rgba(0.0, 0.0, 0.0, 0.08)
@@ -228,6 +233,20 @@ impl ColumnsDialog {
             ..Default::default()
         })));
 
+        let header: Element<'_, Message> = if new {
+            widget::container(
+                widget::row::with_capacity(2)
+                    .push(lume_ui::text::headline("Visible Columns").width(Length::Fill))
+                    .push(look::close_button(ev(Event::Close)))
+                    .align_y(Alignment::Center),
+            )
+            .center_y(44)
+            .padding([0.0, 8.0, 0.0, 16.0])
+            .into()
+        } else {
+            header.into()
+        };
+
         let hairline = move || -> Element<'_, Message> {
             widget::container(widget::Space::new())
                 .width(Length::Fill)
@@ -239,6 +258,7 @@ impl ColumnsDialog {
                 .into()
         };
 
+        let pad_x = if new { 16.0 } else { 14.0 };
         let mut body = widget::column::with_capacity(8).push(header).push(hairline());
 
         // ---- Optional folder scope section (macOS Finder style) ----
@@ -259,7 +279,7 @@ impl ColumnsDialog {
                     .spacing(9)
                     .align_y(Alignment::Center),
                 )
-                .padding([10.0, 14.0])
+                .padding([10.0, pad_x])
                 .width(Length::Fill),
             )
             .interaction(mouse::Interaction::Pointer)
@@ -272,7 +292,7 @@ impl ColumnsDialog {
             lume_ui::text::styled("Show Columns:", lume_ui::text::Style::Subheadline, true)
                 .class(cosmic::style::Text::Color(subtle)),
         )
-        .padding(Padding { top: 10.0, right: 14.0, bottom: 4.0, left: 14.0 });
+        .padding(Padding { top: 10.0, right: pad_x, bottom: 4.0, left: pad_x });
 
         let cols: Vec<Column> = self.cols.configurable(self.place).collect();
         let rows_n = cols.len();
@@ -287,7 +307,7 @@ impl ColumnsDialog {
                     .width(Length::Fill)
                     .into(),
                 lume_ui::text::styled("Always", lume_ui::text::Style::Caption, false)
-                    .class(cosmic::style::Text::Color(Color { a: 0.42, ..fg }))
+                    .class(cosmic::style::Text::Color(if new { p.control.ink_3 } else { Color { a: 0.42, ..fg } }))
                     .into(),
             ])
             .spacing(9)
@@ -333,7 +353,7 @@ impl ColumnsDialog {
                 .spacing(8)
                 .align_y(Alignment::Center),
         )
-        .padding([12.0, 14.0])
+        .padding([12.0, pad_x])
         .width(Length::Fill);
 
         body = body.push(footer);
@@ -386,6 +406,9 @@ impl ColumnsDialog {
             .padding([0.0, 6.0, 0.0, 8.0])
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                if look::nevoa() {
+                    return look::object(dragging, target, hovered);
+                }
                 let bg = if dragging {
                     Some(Background::Color(Color { a: 0.12, ..accent }))
                 } else if hovered {
@@ -478,8 +501,8 @@ fn reorder_button<'a>(
 }
 
 fn secondary_pill<'a>(label: &'static str, msg: Message, fg: Color, dark: bool) -> Element<'a, Message> {
-    if dlg::nevoa() {
-        return dlg::new_button(label, Act::Plain, Some(msg));
+    if look::nevoa() {
+        return look::new_button(label, Act::Plain, Some(msg));
     }
     // macOS Tahoe capsule secondary button (30 px height, full pill radius).
     let base = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.11) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.08) };
@@ -515,8 +538,8 @@ fn secondary_pill<'a>(label: &'static str, msg: Message, fg: Color, dark: bool) 
 }
 
 fn primary_pill<'a>(label: &'static str, msg: Message, accent: Color) -> Element<'a, Message> {
-    if dlg::nevoa() {
-        return dlg::new_button(label, Act::Main, Some(msg));
+    if look::nevoa() {
+        return look::new_button(label, Act::Main, Some(msg));
     }
     // Authentic macOS Tahoe Finder "Done" primary pill button (30 px tall, 13 px Semibold, capsule).
     let hover = Color {

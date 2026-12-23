@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 
 use crate::Message;
 use crate::anim::{self, Tween};
-use crate::dlg::{self, Act};
+use crate::look::{self, Act};
 use crate::float;
 
 /// How long an error banner stays visible before auto-dismissing.
@@ -1180,7 +1180,7 @@ impl Ops {
                                 .class(cosmic::style::Text::Custom(lume_ui::dim))
                                 .width(Length::Fill),
                         )
-                        .push(dlg::small_button("Keep Open", false, Message::ClosePromptDismiss))
+                        .push(look::small_button("Keep Open", false, Message::ClosePromptDismiss))
                         .spacing(8)
                         .align_y(Alignment::Center);
                     rows.push(notice.into());
@@ -1212,7 +1212,7 @@ impl Ops {
                         .class(cosmic::style::Text::Custom(lume_ui::dim))
                         .width(Length::Fill),
                     )
-                    .push(dlg::small_button("Close Anyway", true, Message::CloseForceExit))
+                    .push(look::small_button("Close Anyway", true, Message::CloseForceExit))
                     .spacing(8)
                     .align_y(Alignment::Center);
                 rows.push(force_row.into());
@@ -1258,8 +1258,9 @@ impl Ops {
     }
 
     fn card_of<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
-        let space = theme::spacing();
-        let (width, content): (f32, Element<'_, Message>) = match dialog {
+        let cancel = || Some(Message::Op(Event::DialogCancel));
+        let confirm = || Some(Message::Op(Event::DialogConfirm));
+        match dialog {
             Dialog::NewFolder {
                 parent,
                 name,
@@ -1274,27 +1275,17 @@ impl Ops {
                 if can_create {
                     input = input.on_submit(|_| Message::Op(Event::DialogConfirm));
                 }
-                let mut col = widget::column::with_capacity(4)
-                    .push(lume_ui::text::headline("New Folder"))
-                    .push(dlg::field(input))
-                    .spacing(space.space_s);
+                let mut ask = look::ask("New Folder", 400.0).part(look::field(input));
                 if let Err(reason) = validation
                     && !reason.is_empty()
                 {
-                    col = col.push(
-                        lume_ui::text::subheadline(reason)
-                            .class(cosmic::style::Text::Custom(lume_ui::dim)),
-                    );
+                    ask = ask.part(look::said_small(reason));
                 }
-                let actions = widget::row::with_capacity(3)
-                    .push(widget::space::horizontal())
-                    .push(dlg::button("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel))))
-                    .push(dlg::button("Create", Act::Main, can_create.then_some(Message::Op(Event::DialogConfirm))))
-                    .spacing(space.space_xs)
-                    .align_y(Alignment::Center);
-                (400.0, col.push(actions).into())
+                ask.action("Cancel", Act::Plain, cancel())
+                    .action("Create", Act::Main, can_create.then(confirm).flatten())
+                    .view()
             }
-            Dialog::NetworkAuth { uri, auth, input_id, .. } => (420.0, network_auth_card(uri, auth, input_id)),
+            Dialog::NetworkAuth { uri, auth, input_id, .. } => network_auth_card(uri, auth, input_id),
             Dialog::PermanentlyDelete { paths } => {
                 let body = if paths.len() == 1 {
                     let name = paths[0]
@@ -1308,15 +1299,7 @@ impl Ops {
                         paths.len()
                     )
                 };
-                (
-                    420.0,
-                    confirm_card(
-                        "Permanently Delete?",
-                        body,
-                        "Delete",
-                        Message::Op(Event::DialogConfirm),
-                    ),
-                )
+                confirm_card("Permanently Delete?", body, "Delete")
             }
             Dialog::DeleteTrash { items } => {
                 let body = if items.len() == 1 {
@@ -1328,70 +1311,47 @@ impl Ops {
                         items.len()
                     )
                 };
-                (
-                    420.0,
-                    confirm_card(
-                        "Permanently Delete?",
-                        body,
-                        "Delete",
-                        Message::Op(Event::DialogConfirm),
-                    ),
-                )
+                confirm_card("Permanently Delete?", body, "Delete")
             }
-            Dialog::EmptyTrash => (
-                420.0,
-                confirm_card(
-                    "Empty Trash?",
-                    "All items in Trash will be permanently deleted. This cannot be undone.".into(),
-                    "Empty Trash",
-                    Message::Op(Event::DialogConfirm),
-                ),
+            Dialog::EmptyTrash => confirm_card(
+                "Empty Trash?",
+                "All items in Trash will be permanently deleted. This cannot be undone.".into(),
+                "Empty Trash",
             ),
             Dialog::Replace(prompt) => {
                 let apply = prompt.apply_to_all;
-                let mut col = widget::column::with_capacity(6)
-                    .push(lume_ui::text::headline(format!("Replace \"{}\"?", prompt.to.name)))
-                    .push(
-                        lume_ui::text::body(
-                            "An item with the same name already exists in this location.",
-                        )
-                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
-                    )
-                    .push(item_summary(
+                let answer = |a| Some(Message::Op(Event::ReplaceAnswer(a)));
+                let mut ask = look::ask(format!("Replace \"{}\"?", prompt.to.name), 500.0)
+                    .part(look::said("An item with the same name already exists in this location."))
+                    .part(item_summary(
                         if prompt.to.metadata.is_dir() { "Existing folder" } else { "Existing file" },
                         &prompt.to,
                         &prompt.to_modified,
                     ))
-                    .push(item_summary(
+                    .part(item_summary(
                         if prompt.from.metadata.is_dir() { "New folder" } else { "New file" },
                         &prompt.from,
                         &prompt.from_modified,
-                    ))
-                    .spacing(space.space_s);
+                    ));
                 if prompt.multiple {
                     let label = if prompt.conflict_count > 1 {
                         format!("Apply to all ({})", prompt.conflict_count)
                     } else {
                         "Apply to all".to_string()
                     };
-                    col = col.push(
+                    ask = ask.part(
                         widget::checkbox(apply)
                             .label(label)
                             .on_toggle(|v| Message::Op(Event::ReplaceApplyToAll(v))),
                     );
                 }
-                let answer = |a| Some(Message::Op(Event::ReplaceAnswer(a)));
-                let actions = widget::row::with_capacity(5)
-                    .push(dlg::button("Cancel", Act::Plain, answer(ReplaceResult::Cancel)))
-                    .push(widget::space::horizontal())
-                    .push(dlg::button("Skip", Act::Plain, answer(ReplaceResult::Skip(apply))))
-                    .push(dlg::button("Keep Both", Act::Plain, answer(ReplaceResult::KeepBoth)))
-                    .push(dlg::button("Replace", Act::Overwrite, answer(ReplaceResult::Replace(apply))))
-                    .spacing(space.space_xs)
-                    .align_y(Alignment::Center);
-                (500.0, col.push(actions).into())
+                ask.leading(look::button("Cancel", Act::Plain, answer(ReplaceResult::Cancel)))
+                    .action("Skip", Act::Plain, answer(ReplaceResult::Skip(apply)))
+                    .action("Keep Both", Act::Plain, answer(ReplaceResult::KeepBoth))
+                    .action("Replace", Act::Overwrite, answer(ReplaceResult::Replace(apply)))
+                    .view()
             }
-            Dialog::Properties(props) => (crate::properties::DIALOG_WIDTH, props.view()),
+            Dialog::Properties(props) => dialog_card_public(props.view(), crate::properties::DIALOG_WIDTH),
             Dialog::CloseWhileBusy => {
                 let summaries: Vec<String> = self
                     .pending
@@ -1423,13 +1383,7 @@ impl Ops {
                 } else {
                     "Closing now will cancel the running operations. Wait for them to finish before closing, or cancel and close now?"
                 };
-                let mut col = widget::column::with_capacity(5)
-                    .push(lume_ui::text::headline(title))
-                    .push(
-                        lume_ui::text::body(body)
-                            .class(cosmic::style::Text::Custom(lume_ui::dim)),
-                    )
-                    .spacing(space.space_s);
+                let mut ask = look::ask(title, 500.0).part(look::said(body));
                 if !summaries.is_empty() {
                     let extra = summaries.len().saturating_sub(3);
                     let mut list = widget::column::with_capacity(4).spacing(4);
@@ -1437,45 +1391,17 @@ impl Ops {
                         list = list.push(lume_ui::text::subheadline(line));
                     }
                     if extra > 0 {
-                        list = list.push(
-                            lume_ui::text::subheadline(format!("+{extra} more"))
-                                .class(cosmic::style::Text::Custom(lume_ui::dim)),
-                        );
+                        list = list.push(look::said_small(format!("+{extra} more")));
                     }
-                    col = col.push(
-                        widget::container(list)
-                            .padding([8, 10])
-                            .width(Length::Fill)
-                            .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
-                                let c = t.cosmic();
-                                cosmic::iced::widget::container::Style {
-                                    background: Some(Background::Color(
-                                        c.primary(t.transparent).base.into(),
-                                    )),
-                                    border: Border {
-                                        radius: lume_ui::tokens::RADIUS_GROUP.into(),
-                                        width: 1.0,
-                                        color: c.bg_divider().into(),
-                                    },
-                                    ..Default::default()
-                                }
-                            }))),
-                    );
+                    ask = ask.part(look::plate(list));
                 }
-                let mut actions = widget::row::with_capacity(4)
-                    .push(dlg::button("Cancel", Act::Plain, Some(Message::ClosePromptDismiss)))
-                    .push(widget::space::horizontal());
+                ask = ask.leading(look::button("Cancel", Act::Plain, Some(Message::ClosePromptDismiss)));
                 if !all_finishing {
-                    actions = actions.push(dlg::button("Cancel & Close", Act::Danger, Some(Message::CloseCancelAndExit)));
+                    ask = ask.action("Cancel & Close", Act::Danger, Some(Message::CloseCancelAndExit));
                 }
-                actions = actions
-                    .push(dlg::button("Close When Finished", Act::Main, Some(Message::CloseWaitForFinish)))
-                    .spacing(space.space_xs)
-                    .align_y(Alignment::Center);
-                (500.0, col.push(actions).into())
+                ask.action("Close When Finished", Act::Main, Some(Message::CloseWaitForFinish)).view()
             }
-        };
-        dialog_card(content, width)
+        }
     }
 }
 
@@ -1534,67 +1460,34 @@ fn item_summary<'a>(heading: &'a str, item: &'a Item, modified: &'a str) -> Elem
         .push(lume_ui::text::emphasized(heading, lume_ui::text::Style::Body))
         .spacing(2);
     if !meta.is_empty() {
-        details = details.push(
-            lume_ui::text::subheadline(meta).class(cosmic::style::Text::Custom(lume_ui::dim)),
-        );
+        details = details.push(look::said_small(meta));
     }
-    widget::container(
+    look::plate(
         widget::row::with_capacity(2)
             .push(widget::icon::icon(item.icon_handle_list.clone()).size(32))
             .push(details)
             .spacing(12)
             .align_y(Alignment::Center),
     )
-    .padding([8, 10])
-    .width(Length::Fill)
-    .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
-        let c = t.cosmic();
-        cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(c.primary(t.transparent).base.into())),
-            border: Border {
-                radius: lume_ui::tokens::RADIUS_GROUP.into(),
-                width: 1.0,
-                color: c.bg_divider().into(),
-            },
-            ..Default::default()
-        }
-    })))
-    .into()
 }
 
-fn confirm_card<'a>(
-    title: &'a str,
-    body: String,
-    confirm_label: &'a str,
-    on_confirm: Message,
-) -> Element<'a, Message> {
-    let space = theme::spacing();
-    let actions = widget::row::with_capacity(3)
-        .push(widget::space::horizontal())
-        .push(dlg::button("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel))))
-        .push(dlg::button(confirm_label, Act::Danger, Some(on_confirm)))
-        .spacing(space.space_xs)
-        .align_y(Alignment::Center);
-    widget::column::with_capacity(3)
-        .push(lume_ui::text::headline(title))
-        .push(lume_ui::text::body(body).class(cosmic::style::Text::Custom(lume_ui::dim)))
-        .push(actions)
-        .spacing(space.space_m)
-        .into()
+fn confirm_card<'a>(title: &'a str, body: String, confirm_label: &'a str) -> Element<'a, Message> {
+    look::ask(title, 420.0)
+        .gap(theme::spacing().space_m)
+        .part(look::said(body))
+        .action("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel)))
+        .action(confirm_label, Act::Danger, Some(Message::Op(Event::DialogConfirm)))
+        .view()
 }
 
 /// The network sign-in: what gvfs asks (its message's first line as the
 /// title, the rest under it), each field it wants, Remember Password and
 /// Connect Anonymously when it offers them. Enter in a field connects.
 fn network_auth_card<'a>(uri: &'a str, auth: &'a MounterAuth, input_id: &widget::Id) -> Element<'a, Message> {
-    let space = theme::spacing();
     let mut parts = auth.message.splitn(2, '\n');
     let title = parts.next().filter(|t| !t.trim().is_empty()).unwrap_or("Sign In");
     let body = parts.next().map(str::trim).filter(|b| !b.is_empty()).unwrap_or(uri);
-    let mut col = widget::column::with_capacity(8)
-        .push(lume_ui::text::headline(title))
-        .push(lume_ui::text::subheadline(body).class(cosmic::style::Text::Custom(lume_ui::dim)))
-        .spacing(space.space_s);
+    let mut ask = look::ask(title, 420.0).part(look::said_small(body));
     let confirm = || Message::Op(Event::DialogConfirm);
     let fields = [
         ("Username", auth.username_opt.as_deref(), AuthField::User),
@@ -1616,24 +1509,21 @@ fn network_auth_card<'a>(uri: &'a str, auth: &'a MounterAuth, input_id: &widget:
         if std::mem::take(&mut first) {
             input = input.id(input_id.clone());
         }
-        col = col.push(dlg::field(input));
+        ask = ask.part(look::field(input));
     }
     if let Some(remember) = auth.remember_opt {
-        col = col.push(
+        ask = ask.part(
             widget::checkbox(remember)
                 .label("Remember password")
                 .on_toggle(|on| Message::Op(Event::AuthRemember(on))),
         );
     }
-    let mut actions = widget::row::with_capacity(4).spacing(space.space_xs).align_y(Alignment::Center);
     if auth.anonymous_opt.is_some() {
-        actions = actions.push(dlg::aside("Connect Anonymously", Message::Op(Event::AuthAnonymous)));
+        ask = ask.leading(look::aside("Connect Anonymously", Message::Op(Event::AuthAnonymous)));
     }
-    actions = actions
-        .push(widget::space::horizontal())
-        .push(dlg::button("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel))))
-        .push(dlg::button("Connect", Act::Main, Some(confirm())));
-    col.push(actions).into()
+    ask.action("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel)))
+        .action("Connect", Act::Main, Some(confirm()))
+        .view()
 }
 
 /// A dialog's card without inner padding (the content brings its own
@@ -1647,11 +1537,10 @@ pub fn dialog_card_public<'a>(content: Element<'a, Message>, width: f32) -> Elem
     card(content, width, 20.0)
 }
 
-fn dialog_card<'a>(content: Element<'a, Message>, width: f32) -> Element<'a, Message> {
-    card(content, width, 20.0)
-}
-
 fn card<'a>(content: Element<'a, Message>, width: f32, padding: f32) -> Element<'a, Message> {
+    if look::nevoa() {
+        return lume_ui::shell::sheet::sheet(look::palette(), |_| content).padding(padding).width(width).view();
+    }
     widget::container(content)
         .padding(padding)
         .width(Length::Fixed(width))
