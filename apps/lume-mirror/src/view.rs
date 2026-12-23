@@ -263,7 +263,7 @@ pub fn notice<'a, M: Clone + 'static>(
 /// is behind, this only tints it.
 pub fn plate<'a, M: 'a>(look: &Palette, focused: bool, share: f32) -> Element<'a, M> {
     if nevoa::on() {
-        return nevoa::plate(look, focused, share);
+        return nevoa::plate(look, share);
     }
     let opacity = sidebar::alpha(focused) * share;
     let color = faded(Color { a: 1.0, ..glass_of(look).card }, opacity);

@@ -301,12 +301,12 @@ impl App {
     }
 
     /// Glass while there is some to see: the compositor blurs behind the
-    /// window only then. With the frame that is drawn now.
+    /// window only then, and in the new look never, for its notices are on a
+    /// page. With the frame that is drawn now.
     fn declare_glass(&self) {
         let Some(id) = self.core.main_window_id() else { return };
-        // For what the new look draws on it to be as clear.
-        sidebar::declare_whole(self.focused);
-        let clear = (self.phase != Phase::Live || self.before.is_some()) && sidebar::alpha(self.focused) < 1.0;
+        let notice = self.phase != Phase::Live || self.before.is_some();
+        let clear = !nevoa::on() && notice && sidebar::alpha(self.focused) < 1.0;
         // Past any size it gets: it ends where the window does.
         let all = Rectangle { x: 0.0, y: 0.0, width: 32767.0, height: 32767.0 };
         // Declared with none too: a window without any is taken for opaque, and
@@ -642,13 +642,17 @@ impl cosmic::Application for App {
                     return later(SETTLES, Message::Fit(self.sizes));
                 }
             }
-            Message::Fit(sizes) => {
-                if sizes == self.sizes
-                    && let Some(zoom) = zoom_that_fits(self.shape, self.zoom, self.given)
-                {
+            Message::Fit(sizes) if sizes == self.sizes => {
+                if let Some(zoom) = zoom_that_fits(self.shape, self.zoom, self.given) {
                     return self.resize(self.shape, zoom);
                 }
+                // The capsules went with the size before (`resize`), and a
+                // pointer that is still on the window does not enter it again.
+                if self.core.main_window_id().is_some_and(|id| self.bar_pointers.contains(&id)) {
+                    return self.open_bar();
+                }
             }
+            Message::Fit(_) => {}
             Message::Session(number, event) if number == self.number => return self.session(event),
             Message::Session(..) => {}
             Message::Press(Press::Connect) => return self.connect(),
@@ -817,6 +821,8 @@ fn open_settings() {
 
 #[cfg(test)]
 mod tests {
+    use cosmic::Application;
+
     use super::*;
 
     fn options(args: &[&str]) -> Result<Options, String> {
@@ -854,6 +860,28 @@ mod tests {
         assert!(fits.height <= 700.0 && fits.height > 690.0, "{fits:?}");
         // It is, then.
         assert_eq!(zoom_that_fits(SHAPE, zoom, fits), None);
+    }
+
+    /// The phone's first picture has not quite the shape the window opens with.
+    #[test]
+    fn a_window_that_opens_under_the_pointer_has_its_capsules() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let id = window::Id::unique();
+        app.core.set_main_window_id(Some(id));
+        let takes = |app: &mut App, shape: (u32, u32)| {
+            let _ = app.update(Message::Session(app.number, session::Event::Size(shape.0, shape.1)));
+            assert!(app.bar.is_none(), "still of the size before");
+            let _ = app.update(Message::Sized(id, window_size(shape, 1.0)));
+            let _ = app.update(Message::Fit(app.sizes));
+        };
+        let _ = app.update(Message::Pointer(id, true));
+        assert!(app.bar.is_some());
+        takes(&mut app, (744, 1600));
+        assert!(app.bar.is_some(), "the pointer is still on it");
+        // Not on it, none.
+        let _ = app.update(Message::Pointer(id, false));
+        takes(&mut app, (1600, 744));
+        assert!(app.bar.is_none());
     }
 
     #[test]
