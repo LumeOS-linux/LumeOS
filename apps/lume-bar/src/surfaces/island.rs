@@ -592,7 +592,7 @@ impl Tokens {
             },
             p,
             drawn_anew: true,
-            told_by: if rows.is_some() && told() == Told::Line { p.control.line } else { clear },
+            told_by: if rows.is_some() && told() == States::Line { p.control.line } else { clear },
         }
     }
 
@@ -878,7 +878,7 @@ impl Tokens {
 /// How what is chosen is told from what is under the pointer and what is held,
 /// on glass so clear that the main ink reads on no plate stronger than theirs.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Told {
+enum States {
     /// By steps under that plate: a third under the pointer, two when held.
     Steps,
     /// By a line around what is chosen or held.
@@ -889,11 +889,11 @@ enum Told {
 
 /// To be chosen on photographs of the three: `LUME_ISLAND_STATES=line` or
 /// `weight` draws the other two. It goes with the choice.
-fn told() -> Told {
-    static AS: std::sync::LazyLock<Told> = std::sync::LazyLock::new(|| match std::env::var("LUME_ISLAND_STATES").as_deref() {
-        Ok("line") => Told::Line,
-        Ok("weight") => Told::Weight,
-        _ => Told::Steps,
+fn told() -> States {
+    static AS: std::sync::LazyLock<States> = std::sync::LazyLock::new(|| match std::env::var("LUME_ISLAND_STATES").as_deref() {
+        Ok("line") => States::Line,
+        Ok("weight") => States::Weight,
+        _ => States::Steps,
     });
     *AS
 }
@@ -950,8 +950,8 @@ fn hold_on_cards(mut p: Look, drawn: &palette::ControlColors) -> (Look, Option<[
     let tight = same(|c| c.row_on, |c| c.fill) || same(|c| c.pressed, |c| c.hover);
     let most = c.row_on;
     let rows = tight.then(|| match told() {
-        Told::Steps => [part(most, 1.0 / 3.0), part(most, 2.0 / 3.0)],
-        Told::Line | Told::Weight => [c.fill; 2],
+        States::Steps => [part(most, 1.0 / 3.0), part(most, 2.0 / 3.0)],
+        States::Line | States::Weight => [c.fill; 2],
     });
     if tight {
         (c.row_on_hover, c.row_on_pressed) = (most, most);
@@ -4570,7 +4570,7 @@ mod tests {
                         assert!(most.a > some.a && some.a > least.a, "{what}: {most:?} {some:?} {least:?}");
                     }
                 }
-                assert_eq!((t.told_by.a, told()), (0.0, Told::Steps), "the line is for the photographs");
+                assert_eq!((t.told_by.a, told()), (0.0, States::Steps), "the line is for the photographs");
                 for behind in [Color::BLACK, Color::WHITE] {
                     let sheet = palette::atop(t.shell_bg, behind);
                     let card = palette::atop(t.card_bg, sheet);
