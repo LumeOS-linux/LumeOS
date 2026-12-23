@@ -1547,7 +1547,7 @@ pub fn empty_line<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, look: &Look) -> El
 
 /// The veil of a button with no plate of its own.
 fn veil_class(radius: cosmic::iced::border::Radius, look: &Look) -> cosmic::style::Button {
-    let c = look.palette.control;
+    let (c, pressed) = (look.palette.control, look.palette.row_pressed());
     let style = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(Background::Color);
@@ -1558,7 +1558,7 @@ fn veil_class(radius: cosmic::iced::border::Radius, look: &Look) -> cosmic::styl
         active: Box::new(move |_, _| style(None)),
         disabled: Box::new(move |_| style(None)),
         hovered: Box::new(move |_, _| style(Some(c.fill))),
-        pressed: Box::new(move |_, _| style(Some(c.fill_2))),
+        pressed: Box::new(move |_, _| style(Some(pressed))),
     }
 }
 
