@@ -840,6 +840,19 @@ impl Tokens {
         palette::toward(self.ink, self.fg, &under, palette::SEEN)
     }
 
+    /// The name of a tab that is not chosen, on their track, pointed at and
+    /// held too: as near the secondary ink as it reads there.
+    fn tab_ink(&self) -> Color {
+        if !self.drawn_anew {
+            return self.sec;
+        }
+        let on = |behind: Color| {
+            let track = palette::atop(self.well, palette::atop(self.shell_bg, behind));
+            [track, palette::atop(self.veil_hover, track), palette::atop(self.veil_pressed, track)]
+        };
+        palette::toward(self.sec, self.fg, &[on(Color::BLACK), on(Color::WHITE)].concat(), WORDS)
+    }
+
     /// Behind the mark of an activity.
     fn mark_well(&self) -> Color {
         if self.drawn_anew { self.card_hover } else { self.accent_soft }
@@ -1999,7 +2012,7 @@ impl Island {
             .into_iter()
             .map(|(tab, name, show_dot, badge)| {
                 let active = active_tab == tab;
-                let ink = if active { t.fg } else { t.sec };
+                let ink = if active { t.fg } else { t.tab_ink() };
                 let bg = if active {
                     if t.drawn_anew {
                         t.row_on()[0]
@@ -2362,7 +2375,7 @@ impl Island {
                             .class(cosmic::style::Text::Color(if selected && !t.drawn_anew { t.ink } else { t.fg })),
                         widget::Space::new().width(Length::Fill),
                         ui_text::footnote(if selected { "Active" } else { "" })
-                            .class(cosmic::style::Text::Color(t.sec)),
+                            .class(cosmic::style::Text::Color(if t.drawn_anew { t.fg } else { t.sec })),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center);
@@ -4552,7 +4565,9 @@ mod tests {
                     for plate in t.row_on().into_iter().chain([t.veil_hover, t.veil_pressed]) {
                         reads(t.fg, palette::atop(plate, track), 4.6, "a tab's name");
                     }
-                    reads(t.sec, track, 4.5, "a tab that is not chosen");
+                    for plate in [Color::TRANSPARENT, t.veil_hover, t.veil_pressed] {
+                        reads(t.tab_ink(), palette::atop(plate, track), 4.6, "a tab that is not chosen");
+                    }
                     let p = t.p.on_card();
                     let c = &p.control;
                     reads(p.fg, palette::atop(c.thumb, palette::atop(c.track, card)), 4.5, "the length in use");
