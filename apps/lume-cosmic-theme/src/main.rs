@@ -17,6 +17,8 @@
 //!                               a path in HOME by line (none in `hoje`)
 //!   lume-cosmic-theme --file N  the text of one of them; nothing is written
 
+use std::path::{Path, PathBuf};
+
 use cosmic_config::{Config, ConfigSet, CosmicConfigEntry};
 use cosmic_theme::palette::{Srgb, Srgba};
 use cosmic_theme::{CornerRadii, Density, FontConfig, FontWeight, Theme, ThemeBuilder, ThemeMode};
@@ -207,6 +209,31 @@ fn icon_overlay(variant: &str) -> (String, u64) {
         let _ = std::fs::write(&index_path, index);
     }
     (name, newest)
+}
+
+/// Whether an icon theme of this name is installed.
+fn has_icons(name: &str) -> bool {
+    let data = std::env::var("XDG_DATA_HOME").ok().filter(|d| d.starts_with('/')).unwrap_or_else(|| format!("{}/.local/share", home()));
+    let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let mut roots = vec![PathBuf::from(home()).join(".icons"), Path::new(&data).join("icons")];
+    // Where this program writes its own, whatever the variables say.
+    roots.push(PathBuf::from(home()).join(".local/share/icons"));
+    roots.extend(dirs.split(':').map(|d| Path::new(d).join("icons")));
+    !name.is_empty() && roots.iter().any(|r| r.join(name).join("index.theme").is_file())
+}
+
+/// `ours` when it is installed. When it is not, the icons in use stay, for no
+/// app to be sent to a theme that is not there; without any, libcosmic's own.
+fn icons_or_kept(ours: String, dark: bool) -> String {
+    use cosmic_config::ConfigGet;
+    if has_icons(&ours) {
+        return ours;
+    }
+    let config = if dark { Theme::dark_config() } else { Theme::light_config() };
+    let kept = config.ok().and_then(|c| c.get::<String>("icon_theme").ok()).filter(|n| !n.is_empty());
+    let kept = kept.unwrap_or_else(|| if dark { ThemeBuilder::dark() } else { ThemeBuilder::light() }.icon_theme);
+    eprintln!("lume-cosmic-theme: no icon theme is called {ours}: {kept} stays");
+    kept
 }
 
 fn font(family: &str, weight: FontWeight) -> FontConfig {
@@ -407,21 +434,19 @@ fn look_stamp() -> String {
     if lume_tokens::now().nevoa() { format!(" {}", lume_tokens::values::STAMP) } else { String::new() }
 }
 
-/// What is in the four folders of the theme, as one number: the stamp has it,
-/// so that a theme another program wrote over this one is seen. The names of
-/// the icons and of the pointer are not counted: Settings writes them too.
-/// None when a folder cannot be read.
-fn on_disk() -> Option<u64> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| std::path::Path::new(&home()).join(".config"));
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut add = |bytes: &[u8]| {
-        for b in bytes.iter().chain(&[0]) {
-            hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    };
+/// The files of the four folders of the theme, by their path from `cosmic`.
+type Files = std::collections::BTreeMap<String, Vec<u8>>;
+
+/// The names of the icons and of the pointer: another program's there are no
+/// reason to write the rest again. (The ones chosen in Settings are not there:
+/// it writes them in `v1`, and these are `v2`.)
+fn is_icons(name: &str) -> bool {
+    name.ends_with("/icon_theme") || name.ends_with("/cursor_theme")
+}
+
+/// Those under `base`, None when a folder cannot be read.
+fn files(base: &Path) -> Option<Files> {
+    let mut found = Files::new();
     let folders = [
         (cosmic_theme::DARK_THEME_BUILDER_ID, ThemeBuilder::VERSION),
         (cosmic_theme::LIGHT_THEME_BUILDER_ID, ThemeBuilder::VERSION),
@@ -429,24 +454,63 @@ fn on_disk() -> Option<u64> {
         (cosmic_theme::LIGHT_THEME_ID, Theme::VERSION),
     ];
     for (id, version) in folders {
-        let folder = base.join(format!("cosmic/{id}/v{version}"));
-        let mut keys: Vec<_> = std::fs::read_dir(folder).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        keys.sort();
-        for key in keys {
+        let folder = format!("{id}/v{version}");
+        for key in std::fs::read_dir(base.join("cosmic").join(&folder)).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
             let name = key.file_name()?.to_string_lossy().into_owned();
-            if name.starts_with('.') || ["icon_theme", "cursor_theme"].contains(&name.as_str()) {
-                continue;
+            if !name.starts_with('.') {
+                found.insert(format!("{folder}/{name}"), std::fs::read(&key).ok()?);
             }
-            add(name.as_bytes());
-            add(&std::fs::read(&key).ok()?);
         }
     }
-    Some(hash)
+    Some(found)
 }
 
-/// The stamp of `inputs` with the theme that is on disk now.
-fn stamp(inputs: &str) -> Option<String> {
-    on_disk().map(|hash| format!("{inputs}\n{hash:016x}"))
+fn config_base() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    base.unwrap_or_else(|| Path::new(&home()).join(".config"))
+}
+
+fn on_disk() -> Option<Files> {
+    files(&config_base())
+}
+
+/// Writes in `base` those of `files` that are not there as they are, all of
+/// them if `all`: every one that changes is read again by every COSMIC app
+/// that is open. Each is whole or not there; none is waited for on the disk,
+/// because one that is lost is seen by the stamp and written again.
+fn write_changed(base: &Path, wanted: &Files, all: bool) -> std::io::Result<()> {
+    for (name, text) in wanted {
+        let path = base.join("cosmic").join(name);
+        if !all && std::fs::read(&path).is_ok_and(|now| now == *text) {
+            continue;
+        }
+        let folder = path.parent().unwrap_or(base);
+        std::fs::create_dir_all(folder)?;
+        // A name that cosmic-config does not take for a key.
+        let aside = folder.join(format!(".atomicwrite-lume.{}", std::process::id()));
+        if let Err(e) = std::fs::write(&aside, text).and_then(|()| std::fs::rename(&aside, &path)) {
+            let _ = std::fs::remove_file(&aside);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Whether everything that was written is on disk as it was written.
+fn holds(disk: &Files, written: &Files) -> bool {
+    !written.is_empty() && written.iter().filter(|(name, _)| !is_icons(name)).all(|(name, text)| disk.get(name) == Some(text))
+}
+
+/// The stamp of `inputs` with the theme of `disk`: one that another program
+/// wrote over is seen, because the number is no longer its files'.
+fn stamp(inputs: &str, disk: &Files) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for bytes in disk.iter().filter(|(name, _)| !is_icons(name)).flat_map(|(name, text)| [name.as_bytes(), text]) {
+        for b in bytes.iter().chain(&[0]) {
+            hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{inputs}\n{hash:016x}")
 }
 
 fn set_bool_if_changed(cfg: &Config, key: &str, val: bool) -> Result<(), cosmic_config::Error> {
@@ -475,19 +539,22 @@ fn apply_mode_only(dark: bool) -> Result<(), String> {
     mode.write_entry(&cfg).map_err(|e| err("write mode", e))
 }
 
-fn apply_themes(inp: &Inputs, icon_themes: &[String; 2]) -> Result<(), String> {
+/// Writes the themes, and says what was written: they are made in a folder of
+/// this run's own, which no other program knows, and only what differs goes
+/// from there to its place. None when there is no such folder: then everything
+/// is written, straight to its place.
+fn apply_themes(inp: &Inputs, icon_themes: &[String; 2], all: bool) -> Result<Option<Files>, String> {
     let err = |what: &str, e: cosmic_config::Error| format!("{what}: {e:?}");
-    for dark in [true, false] {
-        let b = builder(inp, dark, &icon_themes[if dark { 0 } else { 1 }]);
-        let (bcfg, tcfg) = if dark {
-            (ThemeBuilder::dark_config(), Theme::dark_config())
-        } else {
-            (ThemeBuilder::light_config(), Theme::light_config())
-        };
-        let bcfg = bcfg.map_err(|e| err("builder config", e))?;
-        let tcfg = tcfg.map_err(|e| err("theme config", e))?;
-        b.write_entry(&bcfg).map_err(|e| err("write builder", e))?;
-        finished(b.build(), inp, dark).write_entry(&tcfg).map_err(|e| err("write theme", e))?;
+    // In memory when there is where: cosmic-config waits for the disk at each
+    // of the 145 files.
+    let memory = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir());
+    let aside = memory.unwrap_or_else(|| Path::new(&home()).join(".cache/lumeos")).join(format!("lume-cosmic-theme.{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&aside);
+    let written = write_themes(inp, icon_themes, |id, version| Config::with_custom_path(id, version, aside.clone())).ok().and_then(|()| files(&aside));
+    let _ = std::fs::remove_dir_all(&aside);
+    match &written {
+        Some(themes) => write_changed(&config_base(), themes, all).map_err(|e| format!("write theme: {e}"))?,
+        None => write_themes(inp, icon_themes, Config::new)?,
     }
 
     let tk = Config::new("com.system76.CosmicTk", 1).map_err(|e| err("toolkit config", e))?;
@@ -496,6 +563,25 @@ fn apply_themes(inp: &Inputs, icon_themes: &[String; 2]) -> Result<(), String> {
     set_bool_if_changed(&tk, "show_maximize", false).map_err(|e| err("show_maximize", e))?;
     set_density_if_changed(&tk, "header_size", Density::Compact).map_err(|e| err("header_size", e))?;
     set_density_if_changed(&tk, "interface_density", Density::Compact).map_err(|e| err("interface_density", e))?;
+    Ok(written)
+}
+
+/// The dark and the light one, each with its builder, in the folders `open`
+/// gives for an id and a version.
+fn write_themes(inp: &Inputs, icon_themes: &[String; 2], open: impl Fn(&str, u64) -> Result<Config, cosmic_config::Error>) -> Result<(), String> {
+    let err = |what: &str, e: cosmic_config::Error| format!("{what}: {e:?}");
+    for dark in [true, false] {
+        let b = builder(inp, dark, &icon_themes[if dark { 0 } else { 1 }]);
+        let (builder_id, theme_id) = if dark {
+            (cosmic_theme::DARK_THEME_BUILDER_ID, cosmic_theme::DARK_THEME_ID)
+        } else {
+            (cosmic_theme::LIGHT_THEME_BUILDER_ID, cosmic_theme::LIGHT_THEME_ID)
+        };
+        let bcfg = open(builder_id, ThemeBuilder::VERSION).map_err(|e| err("builder config", e))?;
+        let tcfg = open(theme_id, Theme::VERSION).map_err(|e| err("theme config", e))?;
+        b.write_entry(&bcfg).map_err(|e| err("write builder", e))?;
+        finished(b.build(), inp, dark).write_entry(&tcfg).map_err(|e| err("write theme", e))?;
+    }
     Ok(())
 }
 
@@ -543,24 +629,34 @@ fn main() {
     let stamp_path = format!("{}/.cache/lumeos/cosmic-theme.stamp", home());
     let (dark_icons, dark_mtime) = icon_overlay("dark");
     let (light_icons, light_mtime) = icon_overlay("light");
-    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}{}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font, look_stamp());
+    // Without the icons it says so: it is written again once they are there.
+    let icons = if has_icons(&dark_icons) && has_icons(&light_icons) { "" } else { " no icons" };
+    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}{icons}{}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font, look_stamp());
     // The stamp says what was written last, by this program; the disk, whether
     // it is still there.
     let written = std::fs::read_to_string(&stamp_path).ok();
-    let need_themes = arg == "--force" || written.is_none() || written != stamp(&theme_stamp);
+    let need_themes = arg == "--force" || written.is_none() || written != on_disk().map(|disk| stamp(&theme_stamp, &disk));
 
     if need_themes {
-        if let Err(e) = apply_themes(&inp, &[dark_icons, light_icons]) {
-            eprintln!("lume-cosmic-theme: {e}");
-            std::process::exit(1);
-        }
-        if let Some(dir) = std::path::Path::new(&stamp_path).parent() {
+        let ours = match apply_themes(&inp, &[icons_or_kept(dark_icons, true), icons_or_kept(light_icons, false)], arg == "--force") {
+            Ok(written) => written,
+            Err(e) => {
+                eprintln!("lume-cosmic-theme: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(dir) = Path::new(&stamp_path).parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        // Without one, it is written again next time.
-        let _ = match stamp(&theme_stamp) {
-            Some(stamp) => std::fs::write(&stamp_path, stamp),
-            None => std::fs::remove_file(&stamp_path),
+        // Only what was read and found to be this program's is stamped: another
+        // one that wrote in the meantime must not pass for it. Without a stamp,
+        // it is written again next time.
+        let _ = match on_disk().zip(ours).filter(|(disk, ours)| holds(disk, ours)) {
+            Some((disk, _)) => std::fs::write(&stamp_path, stamp(&theme_stamp, &disk)),
+            None => {
+                eprintln!("lume-cosmic-theme: the theme on disk is not the one written: it is written again next time");
+                std::fs::remove_file(&stamp_path)
+            }
         };
     }
     if let Err(e) = apply_mode_only(inp.dark) {
@@ -633,5 +729,38 @@ mod tests {
                 assert!(!theme.frosted_windows, "no glass is asked for");
             }
         }
+    }
+
+    /// Another program that writes between this one's writing and its stamp.
+    #[test]
+    fn only_what_was_written_is_stamped() {
+        let base = std::env::temp_dir().join(format!("lume-cosmic-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let icons = [String::from("a"), String::from("b")];
+        let write = |font: &str, to: &str| {
+            let inp = read_inputs(&serde_json::json!({ "ui_font": font }));
+            write_themes(&inp, &icons, |id, version| Config::with_custom_path(id, version, base.join(to))).unwrap();
+            files(&base.join(to)).unwrap()
+        };
+        let ours = write("Adwaita Sans", "ours");
+        assert!(ours.len() > 100, "{} files", ours.len());
+        assert!(holds(&write("Adwaita Sans", "disk"), &ours), "the same theme, written twice, is not the same");
+        let mut more = ours.clone();
+        more.insert("of a newer version".into(), Vec::new());
+        more.insert(ours.keys().find(|n| is_icons(n)).unwrap().clone(), b"\"Papirus\"".to_vec());
+        assert!(holds(&more, &ours));
+
+        let other = write("SF Pro Text", "disk");
+        assert!(!holds(&other, &ours));
+        assert_ne!(stamp("same", &other), stamp("same", &ours));
+        for name in ours.keys().filter(|n| n.ends_with("/font")) {
+            let mut one = ours.clone();
+            one.insert(name.clone(), other[name].clone());
+            assert!(!holds(&one, &ours), "{name} of another's");
+            one.remove(name);
+            assert!(!holds(&one, &ours), "{name} missing");
+        }
+        assert!(!holds(&ours, &Files::new()), "nothing written holds nothing");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
