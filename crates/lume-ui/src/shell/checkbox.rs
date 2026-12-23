@@ -11,27 +11,31 @@ use cosmic::iced::{Alignment, Border, Color, Event, Length, Rectangle, Size};
 use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
-use crate::shell::{button, row};
+use crate::shell::{button, focus, row};
 use crate::text::{self, Style};
 use crate::tokens;
 
-pub fn checkbox<'a, M: Clone + 'static>(checked: bool, palette: Palette) -> Checkbox<'a, M> {
-    Checkbox { checked, label: None, on_toggle: None, palette }
+/// A box that says `name` beside it, unless it is [`Checkbox::bare`].
+pub fn checkbox<'a, M: Clone + 'static>(checked: bool, name: impl Into<Cow<'a, str>>, palette: Palette) -> Checkbox<'a, M> {
+    Checkbox { checked, name: name.into(), bare: false, on_toggle: None, palette }
 }
 
 /// See [`checkbox`]. Without a message to send it is off.
 #[allow(missing_debug_implementations)]
 pub struct Checkbox<'a, M> {
     checked: bool,
-    label: Option<Cow<'a, str>>,
+    name: Cow<'a, str>,
+    bare: bool,
     on_toggle: Option<M>,
     palette: Palette,
 }
 
 impl<'a, M: Clone + 'static> Checkbox<'a, M> {
+    /// The box alone: its name is written by it already, or is its tip. Who
+    /// hears the screen has it all the same.
     #[must_use]
-    pub fn label(mut self, label: impl Into<Cow<'a, str>>) -> Self {
-        self.label = Some(label.into());
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -63,8 +67,8 @@ impl<'a, M: Clone + 'static> Checkbox<'a, M> {
             ..Default::default()
         })));
         let mut all = widget::row::with_capacity(2).spacing(t.gap).align_y(Alignment::Center).push(tick);
-        if let Some(label) = self.label {
-            all = all.push(text::text(label, Style::Body).class(cosmic::style::Text::Color(shown(p.fg))));
+        if !self.bare {
+            all = all.push(text::text(self.name.clone(), Style::Body).class(cosmic::style::Text::Color(shown(p.fg))));
         }
         let style = move |focused: bool| {
             let mut s = widget::button::Style::new();
@@ -83,7 +87,8 @@ impl<'a, M: Clone + 'static> Checkbox<'a, M> {
                 pressed: Box::new(move |focused, _| style(focused)),
             })
             .on_press_maybe(self.on_toggle);
-        Element::new(Space(button.into()))
+        let button = Space(focus::called(button, self.name).into());
+        focus::ring(Element::new(button), t.radius, &p).into()
     }
 }
 
@@ -179,6 +184,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Space<'_, M> {
         viewport: &Rectangle,
     ) {
         self.0.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.0.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 }
 

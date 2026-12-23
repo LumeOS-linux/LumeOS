@@ -12,6 +12,7 @@ use cosmic::widget::{self, container};
 use crate::palette::Palette;
 use crate::relief::Relief;
 use crate::shell::button::{self, lifted};
+use crate::shell::focus;
 use crate::shell::lift::Lift;
 use crate::text::{self, Style};
 use crate::tokens;
@@ -137,6 +138,8 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
             })
             .on_press(self.message);
         let under = lifted(set, &p);
-        Lift::new(button, if raised { under } else { Relief { shadows: Default::default(), ..under } }, t.radius).into()
+        let place = Lift::new(button, if raised { under } else { Relief { shadows: Default::default(), ..under } }, t.radius);
+        // A place is as wide as the sidebar, which ends where it does.
+        focus::ring(place, t.radius, &p).inside().into()
     }
 }

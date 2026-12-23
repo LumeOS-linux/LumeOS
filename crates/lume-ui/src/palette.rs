@@ -1339,6 +1339,12 @@ impl Palette {
         if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN) }
     }
 
+    /// The accent as the ring of the keyboard's focus is seen (3:1), on a page
+    /// and on a card.
+    pub fn focus_ink(&self) -> Color {
+        self.on_plates(self.accent, &[Color::TRANSPARENT], SEEN)
+    }
+
     /// `color` as it reads (`least`) on every one of `plates`, at rest and under
     /// the pointer, where this palette writes.
     fn on_plates(&self, color: Color, plates: &[Color], least: f64) -> Color {

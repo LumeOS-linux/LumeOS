@@ -15,6 +15,7 @@ use lume_tokens::Set;
 use crate::HeaderTab;
 use crate::palette::Palette;
 use crate::relief::relief;
+use crate::shell::focus;
 use crate::shell::{button, window};
 use crate::text::{self, Style};
 use crate::tokens;
@@ -175,7 +176,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     if !look.raised {
         lift.shadows = Default::default();
     }
-    let pill: Element<'a, M> = relief(pill, lift, t.radius).into();
+    let pill: Element<'a, M> = focus::ring(relief(pill, lift, t.radius), t.radius, &p).in_bar().into();
     if !closable {
         return pill;
     }
@@ -210,7 +211,7 @@ fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, on_
         .width(t.close)
         .height(t.close)
         .class(cosmic::style::Svg::Custom(std::rc::Rc::new(move |_| svg::Style { color: Some(ink) })));
-    widget::button::custom(widget::container(glyph).center(t.close_button))
+    let button = widget::button::custom(widget::container(glyph).center(t.close_button))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(None)),
@@ -218,8 +219,8 @@ fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, on_
             hovered: Box::new(move |_, _| style(Some(hover))),
             pressed: Box::new(move |_, _| style(Some(pressed))),
         })
-        .on_press(on_press)
-        .into()
+        .on_press(on_press);
+    focus::named(button, "Close Tab", t.close_button / 2.0, p).inside().no_tip().into()
 }
 
 /// A tab as wide as its name, and wider by its × while it has one: the one in
@@ -362,6 +363,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Grown<'_, M> {
         if let Some(pill) = layout.children().next() {
             self.parts[0].as_widget().drag_destinations(&tree.children[0], pill, renderer, dnd_rectangles);
         }
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let of = self.parts.iter().zip(layout.children()).zip(&tree.children);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
 }
 
@@ -522,6 +529,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Line<'_, M> {
             let at = at.with_virtual_offset(layout.virtual_offset());
             child.as_widget().drag_destinations(tree, at, renderer, dnd_rectangles);
         }
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let of = self.children.iter().zip(layout.children()).zip(&tree.children);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
 }
 

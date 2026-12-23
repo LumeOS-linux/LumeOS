@@ -23,7 +23,7 @@ use cosmic::widget;
 
 use crate::lights::{self, Light};
 use crate::palette::{Palette, atop};
-use crate::shell::button;
+use crate::shell::focus;
 use crate::text::{self, Style};
 use crate::{tokens, unified};
 
@@ -157,7 +157,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         }
         let ink = if self.state.active { p.fg } else { p.fg_subtle };
         let tone = crate::sidebar::sheet(&p, self.state.active);
-        let mut items = vec![disc_button(MENU, ink, Veils::of(&p, None), &p, menu)];
+        let mut items = vec![disc_button(MENU, "Window Menu", ink, Veils::of(&p, None), &p, menu)];
         items.extend(self.start);
         let middle: Element<'a, M> = match (self.tabs, self.title) {
             (Some(tabs), _) => tabs,
@@ -172,13 +172,13 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         items.push(widget::container(middle).width(Length::Fill).center_y(Length::Fill).clip(true).into());
         items.extend(self.end);
         let buttons = in_order(self.buttons).map(|light| {
-            let glyph = match light {
-                Light::Minimize => MINIMIZE,
-                Light::Zoom if self.maximized => RESTORE,
-                Light::Zoom => MAXIMIZE,
-                Light::Close => CLOSE,
+            let (glyph, name) = match light {
+                Light::Minimize => (MINIMIZE, "Minimize"),
+                Light::Zoom if self.maximized => (RESTORE, "Restore"),
+                Light::Zoom => (MAXIMIZE, "Maximize"),
+                Light::Close => (CLOSE, "Close"),
             };
-            disc_button(glyph, ink, Veils::of(&p, Some(light)), &p, on(Event::Lights(lights::Event::Press(light))))
+            disc_button(glyph, name, ink, Veils::of(&p, Some(light)), &p, on(Event::Lights(lights::Event::Press(light))))
         });
         items.push(widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>()).into());
         let row = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
@@ -227,8 +227,9 @@ impl Veils {
 }
 
 /// A control of the app's own in the bar, as the window's buttons are:
-/// `glyph` is a symbolic icon.
-pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, open: bool, palette: Palette, on_press: M) -> Element<'a, M> {
+/// `glyph` is a symbolic icon, and `name` what it does, for who hears the
+/// screen and in the tip under the pointer.
+pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl Into<Cow<'a, str>>, open: bool, palette: Palette, on_press: M) -> Element<'a, M> {
     let set = tokens::now();
     if !set.nevoa() {
         return crate::header_button(glyph, open, on_press);
@@ -239,19 +240,22 @@ pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, open: bool, 
     if open {
         veils.hover = veils.pressed;
     }
-    disc(icon.into(), palette.fg, rest, veils, &palette, on_press)
+    let name = name.into();
+    let button = disc(icon.into(), name.clone(), palette.fg, rest, veils, &palette, on_press);
+    if open { button } else { focus::tip(button, name, palette) }
 }
 
-fn disc_button<'a, M: Clone + 'static>(glyph: &'static [u8], ink: Color, veils: Veils, p: &Palette, on_press: M) -> Element<'a, M> {
+fn disc_button<'a, M: Clone + 'static>(glyph: &'static [u8], name: &'static str, ink: Color, veils: Veils, p: &Palette, on_press: M) -> Element<'a, M> {
     let size = tokens::now().window.glyph;
     // Its colour is the button's, which changes under the pointer.
     let mut icon = widget::icon::from_svg_bytes(glyph);
     icon.symbolic = true;
-    disc(widget::icon::icon(icon).size(size.round() as u16).into(), ink, None, veils, p, on_press)
+    disc(widget::icon::icon(icon).size(size.round() as u16).into(), name.into(), ink, None, veils, p, on_press)
 }
 
 fn disc<'a, M: Clone + 'static>(
     glyph: Element<'a, M>,
+    name: Cow<'a, str>,
     ink: Color,
     rest: Option<Color>,
     veils: Veils,
@@ -260,28 +264,25 @@ fn disc<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     let set = tokens::now();
     let (t, p) = (&set.window, *p);
-    let style = move |veil: Option<Color>, ink: Color, focused: bool| {
+    let style = move |veil: Option<Color>, ink: Color| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(Background::Color);
         s.border_radius = (t.disc / 2.0).into();
         s.text_color = Some(ink);
         s.icon_color = Some(ink);
-        if focused {
-            button::ring(&mut s, set, &p);
-            s.border_width = t.focus_gap;
-        }
         s
     };
     let over = veils.ink.unwrap_or(ink);
     let button = widget::button::custom(widget::container(glyph).center(t.disc))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(rest, ink, focused)),
-            disabled: Box::new(move |_| style(None, ink, false)),
-            hovered: Box::new(move |focused, _| style(Some(veils.hover), over, focused)),
-            pressed: Box::new(move |focused, _| style(Some(veils.pressed), over, focused)),
+            active: Box::new(move |_, _| style(rest, ink)),
+            disabled: Box::new(move |_| style(None, ink)),
+            hovered: Box::new(move |_, _| style(Some(veils.hover), over)),
+            pressed: Box::new(move |_, _| style(Some(veils.pressed), over)),
         })
         .on_press(on_press);
+    let button = focus::ring(focus::called(button, name), t.disc / 2.0, &p).in_bar();
     Element::new(Reach { content: button.into(), size: t.button })
 }
 
@@ -407,6 +408,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reach<'_, M> {
     ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
         let at = layout.children().next()?;
         self.content.as_widget_mut().overlay(&mut tree.children[0], at, renderer, viewport, translation)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let of = [&self.content].iter().zip(layout.children()).zip(&tree.children);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
 }
 
