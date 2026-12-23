@@ -463,9 +463,6 @@ struct Tokens {
     p: Look,
     /// Drawn with the shell's own controls (the set `nevoa`).
     drawn_anew: bool,
-    /// Around what is chosen and what is held, on glass so clear that their
-    /// plates are about as strong as that of what is pointed at.
-    told_by: Color,
 }
 
 /// The plate of a file of the shelf, and those of its two buttons: they are
@@ -592,7 +589,6 @@ impl Tokens {
             },
             p,
             drawn_anew: true,
-            told_by: if rows.is_some() && told() == States::Line { p.control.line } else { clear },
         }
     }
 
@@ -654,7 +650,6 @@ impl Tokens {
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
-                told_by: Color::TRANSPARENT,
             };
         }
         if look.dark {
@@ -699,7 +694,6 @@ impl Tokens {
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
-                told_by: Color::TRANSPARENT,
             }
         } else {
             Self {
@@ -743,7 +737,6 @@ impl Tokens {
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
-                told_by: Color::TRANSPARENT,
             }
         }
     }
@@ -875,29 +868,6 @@ impl Tokens {
     }
 }
 
-/// How what is chosen is told from what is under the pointer and what is held,
-/// on glass so clear that the main ink reads on no plate stronger than theirs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum States {
-    /// By steps under that plate: a third under the pointer, two when held.
-    Steps,
-    /// By a line around what is chosen or held.
-    Line,
-    /// By its letters alone.
-    Weight,
-}
-
-/// To be chosen on photographs of the three: `LUME_ISLAND_STATES=line` or
-/// `weight` draws the other two. It goes with the choice.
-fn told() -> States {
-    static AS: std::sync::LazyLock<States> = std::sync::LazyLock::new(|| match std::env::var("LUME_ISLAND_STATES").as_deref() {
-        Ok("line") => States::Line,
-        Ok("weight") => States::Weight,
-        _ => States::Steps,
-    });
-    *AS
-}
-
 /// What a word on the open island's glass is to have over anything, in the new
 /// look: a little over [`palette::READS`], as its other inks.
 const WORDS: f64 = 4.6;
@@ -911,7 +881,7 @@ fn has_hue(c: Color) -> bool {
 /// reads on them on one of its cards, which lightens the dark one a little
 /// more; and, where what is chosen or held is then no stronger than what is
 /// under the pointer and `drawn` has it so, the plates of a row under the
-/// pointer and held. There a button has half of the strongest at rest, and
+/// pointer and held: a third and two of what is chosen. There a button has half of the strongest at rest, and
 /// three quarters under the pointer.
 fn held_on_cards(p: Look, drawn: &palette::ControlColors) -> (Look, Option<[Color; 2]>) {
     type Held = (Look, Option<[Color; 2]>);
@@ -950,10 +920,7 @@ fn hold_on_cards(mut p: Look, drawn: &palette::ControlColors) -> (Look, Option<[
     // A row's plates are weaker than a button's: they are full for longer.
     let (rows, buttons) = (same(|c| c.row_on, |c| c.fill), same(|c| c.pressed, |c| c.hover));
     let most = c.row_on;
-    let rows = rows.then(|| match told() {
-        States::Steps => [part(most, 1.0 / 3.0), part(most, 2.0 / 3.0)],
-        States::Line | States::Weight => [c.fill; 2],
-    });
+    let rows = rows.then(|| [part(most, 1.0 / 3.0), part(most, 2.0 / 3.0)]);
     if rows.is_some() {
         (c.row_on_hover, c.row_on_pressed) = (most, most);
         c.fill = part(most, 0.5);
@@ -1252,7 +1219,6 @@ fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_
     } else {
         (34.0, 17.0, Color::TRANSPARENT, [t.ctl_hover, t.ctl_pressed()], Color::TRANSPARENT, t.edge_soft, t.fg, Shadow::default())
     };
-    let edge_held = if t.drawn_anew { t.told_by } else { edge_h };
     let mk = move |c: Color, e: Color| {
         let mut s = widget::button::Style::new();
         s.background = (c.a > 0.0).then_some(Background::Color(c));
@@ -1275,7 +1241,7 @@ fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_
         active: Box::new(move |_, _| mk(bg, edge)),
         disabled: Box::new(move |_| mk(bg, edge)),
         hovered: Box::new(move |_, _| mk(hover, edge_h)),
-        pressed: Box::new(move |_, _| mk(held, edge_held)),
+        pressed: Box::new(move |_, _| mk(held, edge_h)),
     })
     .on_press(on_press);
     container(button)
@@ -2083,9 +2049,8 @@ impl Island {
                 let mk = move |is_hover: bool, held: bool| {
                     let mut s = widget::button::Style::new();
                     s.border_radius = 999.0.into();
-                    let edge = if t.drawn_anew && (active || held) { t.told_by } else { tab_edge };
-                    s.border_width = if edge.a > 0.0 { 1.0 } else { 0.0 };
-                    s.border_color = edge;
+                    s.border_width = if tab_edge.a > 0.0 { 1.0 } else { 0.0 };
+                    s.border_color = tab_edge;
                     s.background = if active && is_hover && t.drawn_anew {
                         Some(Background::Color(if held { on_pressed } else { on_hover }))
                     } else if bg.a > 0.0 {
@@ -2406,10 +2371,6 @@ impl Island {
                     let mk = move |is_hover: bool, held: bool| {
                         let mut s = widget::button::Style::new();
                         s.border_radius = t.corners.row.into();
-                        if (selected || held) && t.told_by.a > 0.0 {
-                            s.border_width = 1.0;
-                            s.border_color = t.told_by;
-                        }
                         s.background = if t.drawn_anew {
                             match (selected, is_hover, held) {
                                 (true, _, true) => Some(on_pressed),
@@ -4572,7 +4533,6 @@ mod tests {
                         assert!(most.a > some.a && some.a > least.a, "{what}: {most:?} {some:?} {least:?}");
                     }
                 }
-                assert_eq!((t.told_by.a, told()), (0.0, States::Steps), "the line is for the photographs");
                 for behind in [Color::BLACK, Color::WHITE] {
                     let sheet = palette::atop(t.shell_bg, behind);
                     let card = palette::atop(t.card_bg, sheet);
