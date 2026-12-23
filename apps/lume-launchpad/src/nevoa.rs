@@ -111,7 +111,6 @@ pub fn chevron(p: &Palette) -> ChevronPaint {
 /// The search field, how the apps are sorted, and those that are hidden.
 pub fn top_bar<'a>(
     query: &'a str,
-    submit: Message,
     width: f32,
     sort: LaunchpadSortMode,
     hidden: usize,
@@ -121,7 +120,7 @@ pub fn top_bar<'a>(
     let mut input = widget::text_input::text_input("Search", query)
         .id(SEARCH_INPUT_ID.clone())
         .on_input(Message::SearchInput)
-        .on_submit(move |_| submit.clone())
+        .on_submit(|_| Message::ActivateChosen)
         .width(width)
         .leading_icon(container(glyph(&ICON_SEARCH, GLYPH)).padding([0.0, 7.0, 0.0, 0.0]).align_y(Alignment::Center).into());
     if !query.is_empty() {

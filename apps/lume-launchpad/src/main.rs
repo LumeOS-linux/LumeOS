@@ -423,6 +423,8 @@ pub enum Message {
     WindowRescaled(window::Id, f32),
     TilePress { page: usize, index: usize },
     SearchTileActivate(usize),
+    /// Enter: what is chosen in the search or in the grid.
+    ActivateChosen,
     OpenAppContextMenu { app_id: String, in_folder: Option<String> },
     OpenFolderContextMenu { folder_id: String },
     ContextHover(Option<usize>),
@@ -1193,6 +1195,8 @@ impl Launchpad {
                 }
                 self.activate_grid_slot(page, index)
             }
+
+            Message::ActivateChosen => self.activate_chosen(),
 
             Message::SearchTileActivate(i) => {
                 if let Some(row) = self.search_rows.get(i).cloned() {
@@ -2199,6 +2203,26 @@ impl Launchpad {
         self.begin_hide()
     }
 
+    /// Opens what is chosen in the search or in the grid; nothing while a
+    /// card is over them.
+    fn activate_chosen(&mut self) -> Task<Message> {
+        let covered = self.context_menu.is_some()
+            || self.info_app_id.is_some()
+            || self.show_hidden_sheet
+            || self.open_folder.is_some();
+        if covered || self.window.is_none() || self.entrance.is_closing() {
+            return Task::none();
+        }
+        if !self.query.trim().is_empty() {
+            return match self.search_rows.get(self.search_selected).cloned() {
+                Some(row) => self.launch_app(row.app_id()),
+                None => Task::none(),
+            };
+        }
+        let (page, index) = self.selected.unwrap_or((self.pager.page(), 0));
+        self.activate_grid_slot(page, index)
+    }
+
     fn activate_grid_slot(&mut self, page: usize, index: usize) -> Task<Message> {
         let Some(item) = self.cached_pages.get(page).and_then(|p| p.get(index)).cloned() else {
             return Task::none();
@@ -2399,6 +2423,12 @@ impl Launchpad {
             }
         }
 
+        // An Enter that something focused took was for it alone: a button does
+        // its own, and the search field asks for the same as this.
+        if matches!(key, keyboard::Key::Named(Named::Enter)) {
+            return if status == event::Status::Ignored { self.activate_chosen() } else { Task::none() };
+        }
+
         // Search mode keyboard navigation.
         if !self.query.trim().is_empty() {
             let n = self.search_rows.len();
@@ -2418,12 +2448,6 @@ impl Launchpad {
                 }
                 keyboard::Key::Named(Named::ArrowUp) if n > 0 => {
                     self.search_selected = self.search_selected.saturating_sub(cols);
-                    return Task::none();
-                }
-                keyboard::Key::Named(Named::Enter) => {
-                    if let Some(row) = self.search_rows.get(self.search_selected).cloned() {
-                        return self.launch_app(row.app_id());
-                    }
                     return Task::none();
                 }
                 keyboard::Key::Named(Named::Backspace) if status == event::Status::Ignored => {
@@ -2494,9 +2518,6 @@ impl Launchpad {
                     self.selected = Some((np, ni));
                     return Task::none();
                 }
-                keyboard::Key::Named(Named::Enter) => {
-                    return self.activate_grid_slot(cur_p, cur_i);
-                }
                 _ => {}
             }
         }
@@ -2525,13 +2546,8 @@ impl Launchpad {
 
     fn top_bar_view(&self, look: Look) -> Element<'_, Message> {
         let search_w = (self.monitor.width * 0.24).clamp(260.0, 380.0);
-        let submit_msg = if !self.search_rows.is_empty() {
-            Message::SearchTileActivate(self.search_selected)
-        } else {
-            Message::Nop
-        };
         if nevoa::is_on() {
-            let items = nevoa::top_bar(&self.query, submit_msg, search_w, self.sort_mode, self.store.hidden.len(), self.palette);
+            let items = nevoa::top_bar(&self.query, search_w, self.sort_mode, self.store.hidden.len(), self.palette);
             return self.top_bar_frame(items);
         }
         let sub = look.sub;
@@ -2543,7 +2559,7 @@ impl Launchpad {
         let input = widget::text_input::inline_input("Search", self.query.as_str())
             .id(SEARCH_INPUT_ID.clone())
             .on_input(Message::SearchInput)
-            .on_submit(move |_| submit_msg.clone())
+            .on_submit(|_| Message::ActivateChosen)
             .size(lume_ui::text::px(14.5))
             .width(Length::Fill);
 
