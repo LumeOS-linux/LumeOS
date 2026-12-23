@@ -1774,6 +1774,20 @@ mod tests {
         }
     }
 
+    /// The measures the menu always had, by hand: what `nevoa` brought in is
+    /// not to move them.
+    #[test]
+    fn in_hoje_the_menu_measures_what_it_did() {
+        if nevoa::on() {
+            return;
+        }
+        let line = lume_ui::text::Style::Subheadline.line_height();
+        assert_eq!((menu_w(), surf_w(), card_top()), (250.0, 300, 50.0));
+        assert_eq!((card_height(ONE), card_height(SPLIT)), (259.0 + line, 313.0 + line));
+        let place = popup_placement(Size::new(1024.0, 762.0), false);
+        assert_eq!((place.surf_right, place.surf_top, place.pad_l, place.pad_r, place.pad_t), (1022, 8, 39.0, 11.0, 43.0));
+    }
+
     #[test]
     fn the_tab_s_row_is_there_with_several_tabs_only() {
         let items = |panes, tabs| menu_items(Shape { panes, tabs });

@@ -1035,6 +1035,54 @@ mod tests {
         assert_eq!(closing_key(&Key::Character("y".into())), None);
     }
 
+    /// What is behind the question hears no key; one held down answers nothing.
+    #[test]
+    fn the_question_keeps_the_keyboard_to_itself() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::advanced::renderer::Headless;
+        use cosmic::iced::advanced::widget::operation::{Operation, Outcome, focusable};
+        use cosmic::iced::event::Status;
+        use cosmic::iced::keyboard::{Location, Modifiers, key};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = iced::futures::executor::block_on(new).expect("tiny-skia");
+        let behind = widget::button::custom(text::body("Behind")).on_press(Message::TabClose(None));
+        let view = crate::layered(behind.into(), Some(Element::new(Keys)));
+        let mut ui = UserInterface::build(view, Size::new(200.0, 100.0), Cache::default(), &mut renderer);
+        // The button behind has the keyboard, as one pressed before may.
+        let mut focus: Box<dyn Operation<()>> = Box::new(focusable::focus_next());
+        loop {
+            ui.operate(&renderer, focus.as_mut());
+            match focus.finish() {
+                Outcome::Chain(next) => focus = next,
+                Outcome::None | Outcome::Some(()) => break,
+            }
+        }
+        let press = |key: Key, repeat: bool| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: key::Physical::Code(key::Code::Enter),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat,
+            })
+        };
+        let mut send = |event: Event| {
+            let mut messages = Vec::new();
+            let (_, status) = ui.update(&[event], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+            assert_eq!(status, [Status::Captured]);
+            messages
+        };
+        let enter = || Key::Named(Named::Enter);
+        assert!(send(press(enter(), true)).is_empty(), "held down");
+        assert!(send(press(Key::Character("x".into()), false)).is_empty(), "of nobody");
+        assert!(matches!(send(press(enter(), false))[..], [Message::Closing(ClosingMsg::Press)]));
+        assert!(matches!(send(press(Key::Named(Named::Escape), false))[..], [Message::Closing(ClosingMsg::Cancel)]));
+    }
+
     #[test]
     fn the_first_pane_is_the_one_at_the_top_left() {
         use pane_grid::Axis::{Horizontal, Vertical};
