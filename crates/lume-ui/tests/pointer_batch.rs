@@ -221,7 +221,7 @@ fn all() -> Element<'static, Said> {
         let face = cosmic::widget::Space::new().width(100.0).height(50.0);
         cosmic::widget::mouse_area(face).on_press(Said::Pressed(name)).on_enter(Said::In(name)).on_exit(Said::Out(name)).on_double_press(Said::Twice(name)).on_scroll(move |_| Said::Rolled(name)).into()
     };
-    let areas = cosmic::widget::row::with_children(["a", "b", "c", "d"].map(area).into());
+    let areas = cosmic::widget::row::with_children(["a", "b", "c", "d"].map(area));
     let slider = cosmic::widget::slider(0.0..=100.0, 50.0, Said::Slid).step(1.0).width(200.0);
     cosmic::widget::column::with_children(vec![pair(false), areas.into(), slider.into()]).into()
 }
