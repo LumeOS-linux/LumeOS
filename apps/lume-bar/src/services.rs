@@ -124,6 +124,8 @@ services! {
     pieces: pieces,
     notifications: notifications if "notifications",
     alerts: alerts if "alerts" @ deferred,
+    // "Automatic lock is not running": lume-idle away for 35 s (autolock.rs).
+    autolock: autolock @ deferred,
     bluelight: bluelight @ deferred,
     caffeine: caffeine @ deferred,
     // settings.json hypr_decorations re-applied on every Hyprland reload; Super+W.

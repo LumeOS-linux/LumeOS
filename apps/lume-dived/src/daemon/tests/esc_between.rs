@@ -11,7 +11,7 @@ fn begins(name: &str, hears_for: Duration) -> (Arc<Mutex<SharedState>>, Arc<std:
     let _ = fs::remove_file(&mark);
     {
         let mut st = shared.try_lock().unwrap();
-        (st.esc_mark, st.hears_outside_for) = (mark.clone(), hears_for);
+        (st.esc_mark, st.hears_outside_for, st.outside_may_act) = (mark.clone(), hears_for, true);
     }
     (shared, seen, mark)
 }

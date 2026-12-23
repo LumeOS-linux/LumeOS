@@ -85,7 +85,7 @@ impl Drawn {
             edge: shown(edge),
             shadows: if enabled { shadows } else { Default::default() },
             ink: written(p.fg),
-            faint: written(p.fg_subtle),
+            faint: written(p.subtle_on(track)),
         }
     }
 }

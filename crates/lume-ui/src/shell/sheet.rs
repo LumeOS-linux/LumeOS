@@ -11,7 +11,7 @@ use cosmic::widget::container;
 use lume_tokens::Set;
 
 use crate::frame::framed;
-use crate::palette::{FrameColors, Palette, Place, atop, popup_shadow_ceiling, shadow};
+use crate::palette::{FrameColors, Palette, Place, popup_shadow_ceiling, shadow};
 use crate::relief::{Relief, relief};
 use crate::shell::button;
 use crate::tokens;
@@ -91,8 +91,9 @@ pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, 
             None => framed(content, bg, radius, p.card.frame, shadow(t.shadow_y, t.shadow_blur, p.card.shadow)).into(),
         };
     }
-    // The line is laid over the panel, never see-through on its own.
-    let frame = FrameColors { outer: atop(p.sheet.line, bg), inner: bg };
+    // No rim: over the panel it would be a second line, more opaque than the
+    // sheet.
+    let frame = FrameColors::line(p.sheet.line);
     let [wide, contact] = shadows_of(set, p);
     framed(content, bg, radius, frame, wide).and_shadow(contact).into()
 }
@@ -228,6 +229,58 @@ mod tests {
             let glass = p.with_popup_material(Some(0.4)).popup_look_of(&set, p.popup_tone());
             let [wide, contact] = shadows_of(&set, &glass).map(|s| s.color.a);
             assert!(wide < glass.sheet.shadow.a && at_edge(wide, contact) <= popup_shadow_ceiling(0.4) + 1e-4, "dark {dark}");
+        }
+    }
+
+    /// Over a bright ground and a dark one, from the middle of a side in to the
+    /// middle of the sheet, but for the line: the ground is seen through each
+    /// pixel as much as through any other.
+    #[test]
+    fn a_sheet_of_glass_is_as_opaque_at_its_edge_as_in_its_middle() {
+        use cosmic::iced::advanced::renderer::{Headless, Style};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Size, mouse};
+        const AT: usize = 40;
+        let room = Size::new(240.0, 160.0);
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let base = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true).with_popup_material(Some(set.popup_glass.opacity));
+            let p = base.popup_look_of(&set, base.popup_tone()).on_sheet();
+            assert!(p.card.bg.a < 1.0);
+            let mut seen: Vec<Vec<u8>> = Vec::new();
+            for ground in [Color::WHITE, Color::BLACK] {
+                let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+                let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+                let hole = cosmic::widget::Space::new().width(160).height(80);
+                let sheet: Element<'_, ()> = container(drawn(&set, &p, hole.into(), 24.0, p.card.bg)).padding(AT as f32).into();
+                let mut ui = UserInterface::build(sheet, room, Cache::default(), &mut renderer);
+                let style = Style { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
+                ui.draw(&mut renderer, &cosmic::theme::Theme::dark(), &style, mouse::Cursor::Unavailable);
+                let rgba = renderer.screenshot(Size::new(240, 160), 1.0, ground);
+                let at = |x: usize| <[u8; 3]>::try_from(&rgba[(80 * 240 + x) * 4..][..3]).unwrap();
+                let middle = at(120);
+                for x in AT + 1..120 {
+                    let off = at(x).iter().zip(middle).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                    assert!(off <= 2, "dark {dark}, on {ground:?}, {} px in: {:?}, the sheet is {middle:?}", x - AT, at(x));
+                }
+                assert_ne!(at(AT), middle, "the line");
+                seen.push(rgba.to_vec());
+            }
+            // At a corner, from what shows of the white and of the black: no
+            // pixel of the sheet lets more through than its middle, and none
+            // in from the line less.
+            let opacity = |x: usize, y: usize| {
+                let at = (y * 240 + x) * 4;
+                1.0 - (f32::from(seen[0][at]) - f32::from(seen[1][at])) / 255.0
+            };
+            let middle = opacity(120, 80);
+            for (x, y) in (AT..AT + 24).flat_map(|x| (AT..AT + 24).map(move |y| (x, y))) {
+                let to = |v: usize| (AT + 24) as f32 - (v as f32 + 0.5);
+                let deep = 24.0 - to(x).hypot(to(y));
+                let a = opacity(x, y);
+                assert!(deep < 0.75 || a >= middle - 0.03, "dark {dark}, {deep:.2} px in: {a:.2}, the sheet {middle:.2}");
+                assert!(deep < 2.0 || (a - middle).abs() <= 0.02, "dark {dark}, {deep:.2} px in: {a:.2}, the sheet {middle:.2}");
+            }
         }
     }
 
