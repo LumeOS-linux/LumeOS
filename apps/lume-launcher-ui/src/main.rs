@@ -341,9 +341,9 @@ struct Launcher {
     surface_focused: bool,
     animations_enabled: bool,
     needs_default_refresh: bool,
-    /// What was asked before the field's last change: a shortcut with a digit
-    /// is also typed by the field.
-    before_input: String,
+    /// The field's last change, what was asked before it and after: a
+    /// shortcut with a digit is also typed by the field.
+    typed: Option<(String, String)>,
     list_expanded: bool,
     scale: f32,
     monitor_metrics: (f64, f32),
@@ -1811,7 +1811,7 @@ impl Application for Launcher {
                 surface_focused: false,
                 animations_enabled,
                 needs_default_refresh: false,
-                before_input: String::new(),
+                typed: None,
                 list_expanded: false,
                 scale: 1.0,
                 monitor_metrics: (1080.0, 1.0),
@@ -2043,7 +2043,7 @@ impl Application for Launcher {
                 Task::none()
             }
             Message::Input(q) => {
-                self.before_input.clone_from(&self.query);
+                self.typed = Some((self.query.clone(), q.clone()));
                 if q == self.query {
                     return Task::none();
                 }
@@ -2141,6 +2141,7 @@ impl Application for Launcher {
 
                 // Alt/Super + 1/2/3 switches mode directly.
                 if (mods.alt() || mods.logo())
+                    && !mods.control()
                     && let keyboard::Key::Character(c) = &key
                 {
                     let mode = match c.as_str() {
@@ -2150,9 +2151,12 @@ impl Application for Launcher {
                         _ => None,
                     };
                     if let Some(mode) = mode {
-                        // The field has just typed the digit too.
-                        if status == event::Status::Captured {
-                            let before = std::mem::take(&mut self.before_input);
+                        // The field has typed the digit too, if that is what the
+                        // last change did and nothing was written since.
+                        if let Some((before, after)) = self.typed.take()
+                            && after == self.query
+                            && is_typed(&before, &after, c)
+                        {
                             self.set_query(before);
                         }
                         return self.update(Message::SetMode(mode));
@@ -4051,6 +4055,15 @@ fn kind_label(r: &Row) -> &'static str {
     }
 }
 
+/// Whether `after` is `before` with `key` written in it: somewhere, or in the
+/// place of what was selected.
+fn is_typed(before: &str, after: &str, key: &str) -> bool {
+    after.match_indices(key).any(|(at, _)| {
+        let rest = &after[at + key.len()..];
+        before.strip_prefix(&after[..at]).is_some_and(|b| b.ends_with(rest))
+    })
+}
+
 /// Returns `true` when a `KeyPressed` event that was already captured by the
 /// focused `text_input` still needs to reach `Launcher::update(Message::Key)`
 /// (navigation, shortcuts, Enter, Esc, Tab, or mode-pop Backspace). Plain typing
@@ -4688,6 +4701,45 @@ mod tests {
                 assert_eq!((app.mode, app.query.as_str()), (mode, typed));
             }
         }
+        // One with Ctrl is none of these, and the field takes the key without
+        // writing it: what was there stays, however many times.
+        let chord = |app: &mut Launcher, mods| {
+            let _ = app.update(Message::Key(keyboard::Key::Character("3".into()), mods, event::Status::Captured));
+        };
+        let write = |app: &mut Launcher, q: &str| {
+            let _ = app.update(Message::Input(q.into()));
+        };
+        let (alt, ctrl_alt) = (keyboard::Modifiers::ALT, keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT);
+        let mut app = launcher_of(Mode::Files, Vec::new());
+        write(&mut app, "ga");
+        write(&mut app, "gar");
+        chord(&mut app, ctrl_alt);
+        chord(&mut app, ctrl_alt);
+        assert_eq!((app.mode, app.query.as_str()), (Mode::Files, "gar"));
+        // Taken with nothing written, after one that was.
+        write(&mut app, "gar3");
+        chord(&mut app, alt);
+        chord(&mut app, alt);
+        assert_eq!((app.mode, app.query.as_str()), (Mode::Running, "gar"));
+        // Two keys written before the shortcut is told of the first.
+        write(&mut app, "gar3");
+        write(&mut app, "gar33");
+        chord(&mut app, alt);
+        chord(&mut app, alt);
+        assert!(app.query.starts_with("gar"), "{}", app.query);
+        app.set_query("gar".into());
+        write(&mut app, "gar3");
+        write(&mut app, "gar3a");
+        chord(&mut app, alt);
+        assert_eq!(app.query, "gar3a");
+        // In the middle, and over what was selected: a 3, too.
+        for (before, after) in [("garden", "gar3den"), ("garden", "3"), ("garden", "g3n"), ("3", "3"), ("33", "333")] {
+            app.set_query(before.into());
+            write(&mut app, after);
+            chord(&mut app, alt);
+            assert_eq!(app.query, before);
+        }
+
         // The digit by itself is typed, in any mode.
         for mode in Mode::ALL {
             let mut app = launcher_of(mode, Vec::new());
