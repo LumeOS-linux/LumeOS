@@ -10796,7 +10796,8 @@ pub(crate) mod tests {
         assert_eq!(in_task(epoch, dispatch_ops(shared, &key())).await, Err(STOPPED.into()), "{how}");
         let _ = in_task(epoch, arm_kill_switch(shared)).await;
         let end = tokio::time::timeout(Duration::from_secs(2), finished(events)).await;
-        assert_eq!(end.expect(how), (false, LOST.to_string()), "{how}");
+        let maybe = if sent > 0 { " Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo." } else { "" };
+        assert_eq!(end.expect(how), (false, format!("{LOST}{maybe}")), "{how}");
         assert_eq!((acquired(seen), inputs(seen)), (1, sent), "{how}: no other lease in silence");
         let st = shared.lock().await;
         assert!(st.lease.is_none() && st.lent().is_none() && !st.status.lease_active && !st.turn_open, "{how}");
