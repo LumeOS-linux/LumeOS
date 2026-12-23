@@ -154,6 +154,12 @@ impl Surface for Sound {
     const WIDTH: f32 = 290.0;
     const SERVICES: &'static [&'static str] = &["audio", "bt", "buds"];
 
+    /// With the Buds and a few apps the card passes the default's height, and
+    /// its last rows were cut.
+    fn max_height(&self, screen: &Screen) -> f32 {
+        (screen.height - 100.0).clamp(Self::MAX_HEIGHT, 960.0)
+    }
+
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         cosmic::task::future(async {
             let n = tokio::task::spawn_blocking(notif_audio::read_notification).await.unwrap_or_default();
@@ -460,6 +466,12 @@ fn icon_w() -> f32 {
     if kit::nevoa() { 24.0 } else { 18.0 }
 }
 
+/// Between a slider's icon and its track, which in today's look has the
+/// knob's room at its ends.
+fn track_gap() -> f32 {
+    if kit::nevoa() { 10.0 } else { 10.0 - KNOB / 2.0 }
+}
+
 /// The system volume: the speaker (a click mutes) · the track · the loud speaker.
 fn volume_row<M: Clone + 'static>(
     look: &Look,
@@ -468,13 +480,15 @@ fn volume_row<M: Clone + 'static>(
     on_change: impl Fn(f32) -> M + 'static,
     on_release: M,
 ) -> Element<'static, M> {
+    // In the new look its track starts right after the speaker.
+    let speaker_w = if kit::nevoa() { 15.0 } else { icon_w() };
     container(
         widget::row::with_children(vec![
-            container(mouse_area(kit::icon("speaker_fill", 15.0, look.fg)).on_press(on_mute)).center_x(icon_w()).into(),
+            container(mouse_area(kit::icon("speaker_fill", 15.0, look.fg)).on_press(on_mute)).center_x(speaker_w).into(),
             container(kit::track(look, value, on_change, on_release)).width(Length::Fill).into(),
             container(kit::icon("speaker_3_fill", 17.0, look.fg)).center_x(22).into(),
         ])
-        .spacing(10.0 - KNOB / 2.0)
+        .spacing(track_gap())
         .align_y(Alignment::Center),
     )
     .padding([0, PAD as u16])
@@ -502,7 +516,7 @@ fn mixer_row<M: Clone + 'static>(
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(if muted { look.fg_subtle } else { look.fg }));
     widget::column::with_children(vec![
-        container(name).padding([0, PAD as u16]).height(16).width(Length::Fill).into(),
+        container(name).padding([0, PAD as u16]).height(if kit::nevoa() { 15.0 } else { 16.0 }).width(Length::Fill).into(),
         kit::gap(LABEL_GAP),
         container(
             widget::row::with_children(vec![
@@ -512,7 +526,7 @@ fn mixer_row<M: Clone + 'static>(
                     .into(),
                 widget::Space::new().width(22).into(),
             ])
-            .spacing(10.0 - KNOB / 2.0)
+            .spacing(track_gap())
             .align_y(Alignment::Center),
         )
         .padding([0, PAD as u16])
@@ -621,6 +635,15 @@ mod tests {
         assert_eq!(firefox.volume, 0.8, "the loudest stands for the app");
         assert!(!firefox.muted, "muted only when every stream is");
         assert!(g[0].muted && g[0].key == "mpv");
+    }
+
+    #[test]
+    fn the_card_has_room_for_the_buds_and_two_apps() {
+        // The approved panel's height, with both.
+        for (height, room) in [(1440.0, 796.0), (1125.0, 796.0), (720.0, Sound::MAX_HEIGHT)] {
+            let screen = Screen { height, ..Default::default() };
+            assert!(Sound::default().max_height(&screen) >= room, "{height}");
+        }
     }
 
     #[test]
