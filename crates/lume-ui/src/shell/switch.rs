@@ -365,7 +365,7 @@ impl Drawn {
     fn borders(&self, set: &Set, radius: f32) -> (Border, Option<Border>) {
         let edge = Border { radius: radius.into(), width: set.switch.edge_w, color: self.edge };
         if set.nevoa() {
-            (Border { width: 0.0, color: Color::TRANSPARENT, ..edge }, (self.edge.a > 0.0).then_some(edge))
+            (edge, None)
         } else {
             (edge, None)
         }
