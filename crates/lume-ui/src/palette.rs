@@ -1485,9 +1485,11 @@ impl Palette {
     }
 
     /// The ink of what is written in `color` on `plate`, soft: over glass, not
-    /// every one of them reads. Where it is kept, it goes as little towards the
-    /// whole ink as it takes to be read under the pointer too; an accent the
-    /// user picked, lighter or darker on a page and towards that ink on glass.
+    /// every one of them reads. A red or a green there is made lighter or
+    /// darker, as little as it takes to be read under the pointer too, and is
+    /// still red or green; the whole ink is only for where that is not enough.
+    /// The accent is that ink on a sheet and on a card, and one the user picked
+    /// is made to read on a page.
     pub fn on_soft(&self, color: Color, plate: Color) -> Color {
         self.on_soft_plate(color, plate, true)
     }
@@ -1537,6 +1539,10 @@ impl Palette {
     }
 
     fn on_soft_plate(&self, color: Color, plate: Color, pointed: bool) -> Color {
+        let on_glass = matches!(self.place, Place::Sheet | Place::Card);
+        if self.nevoa && on_glass && color != self.accent {
+            return if self.turning() { color } else { readable(color, &self.under(&[plate], pointed), READS, self.fg, true) };
+        }
         let reads = match self.place {
             Place::Solid | Place::Window => true,
             Place::Sheet => self.dark && color != self.accent,
@@ -1909,7 +1915,10 @@ mod popup_material {
                         let hex = |c: Color| c.into_rgba8()[..3].iter().map(|v| format!("{v:02X}")).collect::<String>();
                         let at = format!("dark {dark} accent {} {opacity} {:?} {what}: {} {before:.2} -> {} {now:.2}", hex(accent), p.place, hex(was), hex(ink));
                         println!("INK {at}");
-                        assert!(now >= least || (ink == p.fg && opacity < 0.86), "{at}");
+                        // Nothing is lighter than the whole ink: on a dark
+                        // card at 0.7 it is what there is, 3.86.
+                        assert!(now >= least || (ink == p.fg && opacity < 0.86 && now >= 3.8), "{at}");
+                        assert!(what != "danger soft" || ink != p.fg || opacity < 0.86, "still red: {at}");
                     }
                 }
             }
