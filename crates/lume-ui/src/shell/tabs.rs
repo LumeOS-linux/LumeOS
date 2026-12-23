@@ -611,4 +611,115 @@ mod tests {
             assert!(t.pad_x >= around && t.close_edge >= around && t.close_gap >= around, "{visual}");
         }
     }
+
+    /// A name that is `0` wide, cut to what it is given, as a text is.
+    struct Name(f32);
+
+    impl Widget<(), cosmic::Theme, cosmic::Renderer> for Name {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::new(self.0.min(limits.max().width), 10.0))
+        }
+
+        fn draw(&self, _: &Tree, _: &mut cosmic::Renderer, _: &cosmic::Theme, _: &renderer::Style, _: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {}
+    }
+
+    fn software() -> cosmic::Renderer {
+        use cosmic::iced::advanced::renderer::Headless;
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        cosmic::iced::futures::executor::block_on(new).expect("tiny-skia")
+    }
+
+    fn nevoa() -> &'static Set {
+        static SET: std::sync::OnceLock<Set> = std::sync::OnceLock::new();
+        SET.get_or_init(|| lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set)
+    }
+
+    /// How wide the last thing in the first of all things in it is: a tab's
+    /// name.
+    fn name_w(node: &layout::Node) -> f32 {
+        node.children().first().map_or(node.size().width, name_w)
+    }
+
+    fn laid(children: Vec<Element<'_, ()>>, shared: bool, room: f32, renderer: &cosmic::Renderer) -> Vec<f32> {
+        let t = &nevoa().tab;
+        let mut line = Line { children, gap: t.bar_gap, height: t.height, max: f32::INFINITY, shared };
+        let mut tree = Tree::empty();
+        tree.children = Widget::<(), _, _>::children(&line);
+        let node = line.layout(&mut tree, renderer, &layout::Limits::new(Size::ZERO, Size::new(room, t.height)));
+        node.children().iter().map(name_w).collect()
+    }
+
+    /// Whatever the letter, its weight and the scale make a name's width: the
+    /// tab in use, with its ×, and one that is not.
+    #[test]
+    fn a_name_with_room_to_spare_is_given_all_it_asked_for() {
+        let (t, renderer) = (&nevoa().tab, software());
+        let room = t.close_gap + t.close;
+        let tab = |w: f32, active: bool| -> Element<'_, ()> {
+            let name = widget::container(Element::new(Name(w))).padding([0.0, t.pad_x]);
+            let close = widget::Space::new().into();
+            Element::new(Grown { parts: [name.into(), close], active, room, edge: 0.0, height: t.height })
+        };
+        let (mut cut, mut all) = (Vec::new(), 0);
+        for i in 0..4000 {
+            let w = 14.0 + i as f32 * 0.037_31;
+            for (name, active) in laid(vec![tab(w, true), tab(w, false)], false, 1000.0, &renderer).into_iter().zip([true, false]) {
+                all += 1;
+                if name < w {
+                    cut.push((w, name, active));
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{} of {all} are cut: {:?}", cut.len(), &cut[..cut.len().min(4)]);
+    }
+
+    /// The same with real names in the letter that is here, in a bar and in a
+    /// strip where the tabs share the room.
+    #[test]
+    fn a_short_name_is_never_written_with_an_ellipsis() {
+        let renderer = software();
+        let p = Palette::of(nevoa(), false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+        let names = [
+            "Notes", "Garden", "Build", "Server", "Music", "Home", "Photos", "Downloads", "Terminal", "Logs", "Tests", "Mail", "src", "lume-ui", "~", "Recipes",
+            "Kitchen", "Travel", "Invoices", "Reading List", "a", "WWW", "illi", "Projects", "Backup", "Taxes 2026", "vim", "htop", "ssh", "main.rs", "Jardim", "Notícias",
+        ];
+        let mut cut = Vec::new();
+        for text in [11.0, 12.0, 12.5, 12.8, 13.0, 13.8667, 14.0, 16.0] {
+            let mut set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+            set.tab.text = text;
+            let set: &'static Set = Box::leak(Box::new(set));
+            for (active, shared) in [(true, false), (false, false), (true, true), (false, true)] {
+                let tabs = |alone: bool| {
+                    let tab = |name: &'static str| {
+                        let item = HeaderTab { label: name.into(), active, glow: if active { 1.0 } else { 0.0 }, on_select: (), on_close: () };
+                        one(set, &p, item, true, shared, false)
+                    };
+                    if alone { names.iter().map(|n| vec![tab(n)]).collect::<Vec<_>>() } else { vec![names.iter().map(|n| tab(n)).collect()] }
+                };
+                let limits = layout::Limits::new(Size::ZERO, Size::new(9000.0, 100.0));
+                let asked = tabs(true).into_iter().flatten().map(|mut tab| {
+                    let mut tree = Tree::new(&tab);
+                    name_w(&tab.as_widget_mut().layout(&mut tree, &renderer, &limits))
+                });
+                let asked: Vec<f32> = asked.collect();
+                let got = laid(tabs(false).remove(0), shared, 9000.0, &renderer);
+                cut.extend(names.iter().zip(asked).zip(got).filter(|((_, a), g)| g < a).map(|((n, a), g)| (*n, text, active, shared, a, g)));
+            }
+        }
+        assert!(cut.is_empty(), "{} are cut: {:?}", cut.len(), &cut[..cut.len().min(8)]);
+    }
+
+    /// Where they do not fit, the widest is still the one that is cut.
+    #[test]
+    fn without_room_a_long_name_gives_way_and_a_short_one_does_not() {
+        let renderer = software();
+        let tab = |w: f32| -> Element<'_, ()> { Element::new(Name(w)) };
+        let got = laid(vec![tab(40.3), tab(400.7)], false, 200.0, &renderer);
+        assert_eq!(got[0], 40.3);
+        assert!(got[1] < 160.0 && got[1] > 100.0, "{got:?}");
+    }
 }
