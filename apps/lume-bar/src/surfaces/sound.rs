@@ -17,6 +17,9 @@ use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_settings_core::audio::{self as notif_audio, NotificationAudio, SinkIconKind};
 use lume_shell_core::{audio, buds, observer, shell};
 
+use lume_ui::text::Style as TextStyle;
+
+use super::bluetooth::{figures, panel_column};
 use super::devices::{self, buds::buds_view};
 use super::kit::{self, KNOB, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
@@ -268,6 +271,9 @@ impl Surface for Sound {
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
         let v = self.volume_drag.unwrap_or(if a.muted { 0.0 } else { a.volume.min(1.0) });
         let vol_label = if a.muted { "Muted".to_string() } else { format!("{}%", (v * 100.0).round() as i32) };
+        if kit::nevoa() {
+            return self.panel(shared, v, vol_label, buds_out);
+        }
         col.push(
             container(
                 widget::row::with_children(vec![
@@ -383,6 +389,52 @@ impl Surface for Sound {
 }
 
 impl Sound {
+    /// The approved panel: the system's volume, the notifications', each
+    /// app's, and where it plays.
+    fn panel<'a>(&'a self, shared: &Shared<'a>, volume: f32, says: String, buds_out: bool) -> Element<'a, Msg> {
+        let (look, a, n) = (&shared.look, &shared.sv.audio, &self.notif);
+        let says = mouse_area(figures(says, TextStyle::Callout, true, look.fg_subtle)).on_press(Msg::Mute);
+        let system = lume_ui::text::styled("System", TextStyle::Subheadline, true).class(cosmic::style::Text::Color(look.fg_subtle));
+        let bell = symbol(look, if n.muted { "bell_slash_fill" } else { "bell_fill" }, n.muted);
+        let mut col = vec![
+            kit::head(look, "Sound", Some(says.into())),
+            container(system).padding(Padding { top: 8.0, right: PAD, bottom: LABEL_GAP, left: PAD }).into(),
+            volume_row(look, volume, Msg::Mute, Msg::VolumeDrag, Msg::VolumeRelease),
+            kit::gap(12.0),
+            mixer_row(look, "Notifications".into(), bell, n.muted, n.volume, Msg::NotifMute, Msg::NotifDrag, Msg::NotifRelease),
+            kit::gap(12.0),
+        ];
+        let apps = groups(&a.streams);
+        if !apps.is_empty() {
+            col.push(kit::rule(look));
+            // Of the panel's own ink: it is no group of rows.
+            col.push(kit::heading(&Look { fg_subtle: look.fg, ..*look }, "Apps".into(), None));
+            let last = apps.len() - 1;
+            for (i, g) in apps.into_iter().enumerate() {
+                let dragged = self.group_drag.as_ref().filter(|(key, _)| *key == g.key).map(|(_, v)| *v);
+                let (mute, key) = (Msg::GroupMute(g.key.clone()), g.key.clone());
+                let drag = move |v| Msg::GroupDrag(key.clone(), v);
+                let value = dragged.unwrap_or(g.volume.min(1.0));
+                col.push(mixer_row(look, g.name.clone(), app_icon(look, &g), g.muted, value, mute, drag, Msg::GroupRelease));
+                col.push(kit::gap(if i == last { 12.0 } else { 6.0 }));
+            }
+        }
+        col.push(kit::rule(look));
+        col.push(kit::heading(look, "Output".into(), None));
+        for s in &a.sinks {
+            let on = s.name == a.default;
+            let (icon, words) = (sink_icon(&s.name, &shared.sv.bt.connected), on.then(|| "Active output".to_string()));
+            col.push(kit::well_row(look, icon, s.description.clone(), words, on, on, None, Msg::SetSink(s.name.clone())));
+        }
+        if buds_out {
+            col.extend([kit::gap(6.0), kit::rule(look)]);
+            col.push(buds_view(shared, now_ms(), false, None, None, true).map(Msg::Buds));
+        }
+        col.push(kit::rule(look));
+        col.push(kit::row_item(look, None, "Sound Settings…".into(), false, true, Msg::OpenSettings));
+        panel_column(col)
+    }
+
     /// The write [`NOTIF_DEBOUNCE`] after this move, unless another comes first.
     fn notif_later(&mut self) -> Task<Msg> {
         self.notif_gen += 1;
@@ -403,6 +455,11 @@ impl Sound {
     }
 }
 
+/// The column of the sliders' icons.
+fn icon_w() -> f32 {
+    if kit::nevoa() { 24.0 } else { 18.0 }
+}
+
 /// The system volume: the speaker (a click mutes) · the track · the loud speaker.
 fn volume_row<M: Clone + 'static>(
     look: &Look,
@@ -413,7 +470,7 @@ fn volume_row<M: Clone + 'static>(
 ) -> Element<'static, M> {
     container(
         widget::row::with_children(vec![
-            container(mouse_area(kit::icon("speaker_fill", 15.0, look.fg)).on_press(on_mute)).center_x(18).into(),
+            container(mouse_area(kit::icon("speaker_fill", 15.0, look.fg)).on_press(on_mute)).center_x(icon_w()).into(),
             container(kit::track(look, value, on_change, on_release)).width(Length::Fill).into(),
             container(kit::icon("speaker_3_fill", 17.0, look.fg)).center_x(22).into(),
         ])
@@ -449,7 +506,7 @@ fn mixer_row<M: Clone + 'static>(
         kit::gap(LABEL_GAP),
         container(
             widget::row::with_children(vec![
-                container(mouse_area(container(icon).center(18)).on_press(on_toggle)).center_x(18).into(),
+                container(mouse_area(container(icon).center(18)).on_press(on_toggle)).center_x(icon_w()).into(),
                 container(kit::track(look, if muted { 0.0 } else { value }, on_change, on_release))
                     .width(Length::Fill)
                     .into(),

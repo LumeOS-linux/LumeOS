@@ -14,8 +14,11 @@ use lume_shell_core::uplink::{self, Kind, Route};
 use lume_ui::palette;
 use lume_ui::shell::row::{hover_gate, row};
 
+use lume_ui::text::{Style as TextStyle, styled};
+
 use super::kit::{self, PAD};
 use super::{Cx, Screen, Shared, Surface};
+use crate::Look;
 
 /// Activity spinner step (Spinner.qml: 8 spokes × 80 ms).
 const SPINNER_TICK: Duration = Duration::from_millis(80);
@@ -42,6 +45,49 @@ pub struct Uplink {
 }
 
 impl Uplink {
+    /// The approved panel: the paths there are, or the best of them.
+    fn panel(&self, look: &Look, net_state: &net::State) -> Element<'static, Msg> {
+        let subtle = cosmic::style::Text::Color(look.fg_subtle);
+        let path = styled(active_label(self.status.current), TextStyle::Body, true).class(subtle);
+        let line = styled(self.status_line(net_state), TextStyle::Callout, false).wrapping(Wrapping::None).class(subtle);
+        let line = container(line).padding(Padding { top: 2.0, right: PAD, bottom: 8.0, left: PAD }).width(Length::Fill).clip(true);
+        let mut rows = Vec::new();
+        for route in &self.status.routes {
+            // Those that cannot be used stay, with why.
+            let on_press = (route.usable && !self.busy).then(|| Msg::Use(route.kind.mode()));
+            let row = kit::line_row(look, route_label(route.kind).into()).symbol(route_icon(route.kind));
+            rows.push(row.detail(route.detail.clone()).checked(route.active).on_press_maybe(on_press).view());
+        }
+        rows.extend([kit::gap(2.0), kit::rule(look)]);
+        let auto = kit::line_row(look, "Automatic".into()).symbol("arrow_2_circlepath").detail("best available path");
+        rows.push(auto.on_press_maybe((!self.busy).then_some(Msg::Use("auto"))).view());
+        let mut col = vec![
+            kit::head(look, "Internet", Some(path.into())),
+            line.into(),
+            kit::rule(look),
+            kit::heading(look, "Connect via".into(), None),
+            hover_gate(widget::column::with_children(rows)),
+        ];
+        col.extend(self.footer(look));
+        col.push(kit::gap(4.0));
+        kit::column(col)
+    }
+
+    /// Whether it is switching, could not, or two paths are tied.
+    fn footer(&self, look: &Look) -> Option<Element<'static, Msg>> {
+        let (mark, words, color) = if self.busy {
+            (spinner_svg(13.0, look.fg_subtle, self.spinner_phase), "Switching…".to_string(), look.fg_subtle)
+        } else if let Some(err) = &self.last_error {
+            (kit::icon("exclamationmark_circle_fill", 13.0, look.danger), err.clone(), look.danger)
+        } else if self.status.tie {
+            let mark = kit::icon("exclamationmark_triangle_fill", 13.0, look.fg_subtle);
+            (mark, "Routes tied on the same metric".to_string(), look.fg_subtle)
+        } else {
+            return None;
+        };
+        Some(footer_row(mark, words, color))
+    }
+
     fn has_footer(&self) -> bool {
         self.busy || self.last_error.is_some() || self.status.tie
     }
@@ -168,6 +214,9 @@ impl Surface for Uplink {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
+        if kit::nevoa() {
+            return self.panel(look, &shared.sv.net);
+        }
         let disabled_fg = palette::over(look.card.bg, look.fg, 0.4);
         let mut col: Vec<Element<'static, Msg>> = Vec::new();
 
@@ -255,25 +304,7 @@ impl Surface for Uplink {
         col.push(hover_gate(widget::column::with_children(rows)));
 
         // --- Footer: switching spinner, last error, or tied-metric warning ---
-        if self.busy {
-            col.push(footer_row(
-                spinner_svg(13.0, look.fg_subtle, self.spinner_phase),
-                "Switching…".to_string(),
-                look.fg_subtle,
-            ));
-        } else if let Some(err) = &self.last_error {
-            col.push(footer_row(
-                kit::icon("exclamationmark_circle_fill", 13.0, look.danger),
-                err.clone(),
-                look.danger,
-            ));
-        } else if self.status.tie {
-            col.push(footer_row(
-                kit::icon("exclamationmark_triangle_fill", 13.0, look.fg_subtle),
-                "Routes tied on the same metric".to_string(),
-                look.fg_subtle,
-            ));
-        }
+        col.extend(self.footer(look));
 
         kit::column(col)
     }

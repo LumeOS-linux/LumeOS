@@ -12,6 +12,7 @@ use cosmic::widget::{self, container, svg, text};
 use lume_shell_core::fan;
 use lume_ui::shell::row::hover_gate;
 
+use super::bluetooth::spinner_svg as spinner;
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::Look;
@@ -168,6 +169,9 @@ impl Surface for Fan {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
+        if kit::nevoa() {
+            return self.panel(look);
+        }
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
 
         let fan_header = if self.fan.temp_c > 0 {
@@ -239,6 +243,72 @@ impl Surface for Fan {
 
         hover_gate(container(widget::column::with_children(col).spacing(2)).padding(10).width(Length::Fill))
     }
+}
+
+impl Fan {
+    /// The approved panel: the fan's level, and the graphics card's clock.
+    fn panel<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let (fan, gpu) = (&self.fan, &self.gpu);
+        let pick = |icon, name: &str, detail: &'static str, on: bool, waits: bool, busy: bool, say: Msg| {
+            let ink = kit::disc_ink(look, on);
+            let mark = match icon {
+                RowIcon::Symbol(name) => kit::icon(name, 15.0, ink),
+                RowIcon::Autorenew => inline_svg(AUTORENEW_SVG, 15.0, ink),
+            };
+            let row = kit::disc_row(look, mark, name.into()).detail(detail).on(on).height(42.0).on_press_maybe((!busy).then_some(say));
+            if waits { row.trailing(spinner(14.0, look.fg_subtle, self.spin)).view() } else { row.view() }
+        };
+        let heat = if fan.temp_c > 0 { format!(" · CPU {} °C", fan.temp_c) } else { String::new() };
+        let mut col = vec![kit::heading(look, format!("Fan · {} RPM{heat}", fan.rpm), None)];
+        let busy = self.fan_pending.is_some();
+        for (level, icon, name, detail) in [
+            ("auto", RowIcon::Autorenew, "Automatic", "EC follows the temperature"),
+            ("4", RowIcon::Symbol("mode_fan"), "Medium", "level 4"),
+            ("7", RowIcon::Symbol("mode_fan"), "High", "level 7"),
+            ("full-speed", RowIcon::Symbol("mode_fan"), "Maximum", "full speed, loudest"),
+        ] {
+            let waits = self.fan_pending == Some(level);
+            col.push(pick(icon, name, detail, fan.level == level, waits, busy, Msg::SetFan(level)));
+        }
+        let (fan_failed, gpu_failed) = self.errors_visible();
+        if fan_failed {
+            col.push(failure(look, &self.fan_error));
+        }
+        if gpu.available {
+            col.push(kit::rule(look));
+            let clock = if gpu.mhz > 0 { format!(" · {} MHz", gpu.mhz) } else { String::new() };
+            let power = if gpu.on_ac { "on AC" } else { "on battery" };
+            col.push(kit::heading(look, format!("GPU{clock} · {power}"), None));
+            let held = gpu.pref == "high" && !gpu.on_ac;
+            let high = if held { "paused on battery" } else { "on AC only, automatic on battery" };
+            let busy = self.gpu_pending.is_some();
+            for (mode, icon, name, detail) in [
+                ("auto", RowIcon::Autorenew, "Automatic", "driver scales the clock"),
+                ("high", RowIcon::Symbol("speed"), "Maximum", high),
+            ] {
+                let waits = self.gpu_pending == Some(mode);
+                col.push(pick(icon, name, detail, gpu.pref == mode, waits, busy, Msg::SetGpu(mode)));
+            }
+        }
+        if gpu_failed {
+            col.push(failure(look, &self.gpu_error));
+        }
+        let col = widget::column::with_children(col).padding(Padding { top: 8.0, bottom: 6.0, ..Padding::ZERO });
+        hover_gate(col.width(Length::Fill))
+    }
+}
+
+/// What went wrong, whole: it may be the command that is to be run.
+fn failure<'a>(look: &Look, words: &'a str) -> Element<'a, Msg> {
+    let words = lume_ui::text::styled(words, lume_ui::text::Style::Subheadline, false)
+        .wrapping(Wrapping::WordOrGlyph)
+        .class(cosmic::style::Text::Color(look.fg_subtle))
+        .width(Length::Fill);
+    let line = vec![inline_svg(ERROR_SVG, 13.0, look.fg_subtle), words.into()];
+    container(widget::row::with_children(line).spacing(6).align_y(Alignment::Center))
+        .padding(Padding { top: 4.0, right: kit::PAD, bottom: 2.0, left: kit::PAD })
+        .width(Length::Fill)
+        .into()
 }
 
 #[derive(Clone, Copy)]

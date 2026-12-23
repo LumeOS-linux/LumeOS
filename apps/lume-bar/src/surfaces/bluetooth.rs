@@ -13,9 +13,11 @@ use cosmic::widget;
 use lume_shell_core::bluetooth::{self, Known};
 use lume_shell_core::shell;
 use lume_ui::palette;
+use lume_ui::shell::button::{Button, Kind, Size, button};
 use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
 use lume_ui::shell::row::hover_gate;
 use lume_ui::shell::switch::switch;
+use lume_ui::text::Style as TextStyle;
 
 use super::kit::{self, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
@@ -283,6 +285,91 @@ impl Bluetooth {
         )
         .padding([0, 6])
         .into()
+    }
+
+    /// The approved panel: what is paired, what is found, and the settings.
+    fn panel<'a>(&'a self, shared: &Shared<'a>, powered: bool) -> Element<'a, Msg> {
+        let look = &shared.look;
+        let power = switch(powered, Msg::TogglePower, *look).animated(shared.animations).view();
+        let mut col = vec![kit::head(look, "Bluetooth", Some(power))];
+        if powered {
+            col.push(kit::rule(look));
+            let (mine, others): (Vec<&Known>, Vec<&Known>) = self.devices.iter().partition(|d| d.paired);
+            let mut list = vec![kit::heading(look, "My Devices".into(), None)];
+            if mine.is_empty() {
+                list.push(kit::note(look, "No paired devices".into()));
+            }
+            list.extend(mine.into_iter().map(|d| self.device(look, d)));
+            list.push(kit::gap(6.0));
+            let scan = button(if self.scanning { "Stop" } else { "Scan" }, *look).size(Size::Tiny).on_press(Msg::ToggleScan);
+            let mut end: Vec<Element<'a, Msg>> = Vec::new();
+            if self.scanning {
+                end.push(spinner_svg(11.0, look.fg_subtle, self.spinner_phase));
+            }
+            end.push(scan.view());
+            let end = widget::row::with_children(end).spacing(4).align_y(Alignment::Center);
+            list.push(kit::heading(look, "Other Devices".into(), Some(end.into())));
+            if others.is_empty() {
+                let words = if self.scanning { "Searching…" } else { "Scan to find nearby devices" };
+                list.push(kit::note(look, words.into()));
+            }
+            list.extend(others.into_iter().map(|d| self.device(look, d)));
+            let scroller = fast_wheel(hover_gate(widget::column::with_children(list).width(Length::Fill)))
+                .width(Length::Fill)
+                .height(Length::Shrink)
+                .step(WHEEL_STEP)
+                .animations(shared.animations)
+                .on_scroll(Msg::Scrolled);
+            col.push(container(scroller).width(Length::Fill).max_height(MAX_LIST_H).into());
+        }
+        col.push(kit::rule(look));
+        col.push(kit::row_item(look, None, "Bluetooth Settings…".into(), false, true, Msg::OpenSettings));
+        let Some(target) = &self.forget_target else { return panel_column(col) };
+
+        let name = &target.name;
+        let words = format!("\"{name}\" will be unpaired. You'll have to pair it again to use it.");
+        let ask = widget::column::with_children(vec![
+            lume_ui::text::styled("Forget this device?", TextStyle::Body, true).class(cosmic::style::Text::Color(look.fg)).into(),
+            lume_ui::text::styled(words, TextStyle::Subheadline, false).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+            kit::gap(4.0),
+            answers(
+                8.0,
+                button("Cancel", *look).strong().width(78).on_press(Msg::CancelForget),
+                button("Forget", *look).strong().kind(Kind::Danger).width(78).on_press(Msg::ConfirmForget),
+            ),
+        ])
+        .spacing(8);
+        let ask = kit::ask(look, Self::WIDTH - 32.0, ask, Msg::CancelForget);
+        asking(panel_column(col), MODAL_MIN_H, ask)
+    }
+
+    fn device<'a>(&'a self, look: &Look, dev: &'a Known) -> Element<'a, Msg> {
+        let busy = self.busy.as_ref().filter(|b| b.mac == dev.mac).map(|b| b.kind);
+        let failed = busy.is_none() && self.error.as_ref().is_some_and(|e| e.mac == dev.mac);
+        let hovered = self.hovered.as_deref() == Some(dev.mac.as_str());
+        let mark = kit::icon(device_icon(&dev.icon), 14.5, kit::disc_ink(look, dev.connected));
+        let row = kit::disc_row(look, mark, dev.name.clone()).on(dev.connected).on_press_maybe(Some(Msg::RowClicked(dev.mac.clone())));
+        let row = match busy {
+            Some(kind) => row.detail(kind.label()),
+            None if failed => row.wrong("Failed"),
+            None if dev.connected => row.detail("Connected"),
+            None if dev.paired => row.detail("Not Connected"),
+            None => row.detail("Available"),
+        };
+        let row = if busy.is_some() {
+            row.trailing(spinner_svg(13.0, look.fg_subtle, self.spinner_phase))
+        } else if dev.paired && hovered {
+            let ask = Msg::AskForget { mac: dev.mac.clone(), name: dev.name.clone() };
+            row.trailing(quiet_button(look, "xmark", 12.0, 24.0, ask))
+        } else if let Some(charge) = dev.battery.filter(|_| dev.connected) {
+            let low = charge <= 15 && !dev.charging;
+            let color = if low { look.danger } else { look.fg_subtle };
+            row.trailing(figures(format!("{charge}%"), TextStyle::Callout, false, color))
+        } else {
+            row
+        };
+        // The message is for the button that forgets it, there only under the pointer.
+        mouse_area(row.view()).on_enter(Msg::Hover(Some(dev.mac.clone()))).on_exit(Msg::Hover(None)).into()
     }
 
     fn forget_modal<'a>(&'a self, look: &Look, target: &'a ForgetTarget) -> Element<'a, Msg> {
@@ -617,6 +704,9 @@ impl Surface for Bluetooth {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let powered = self.powered(shared);
+        if kit::nevoa() {
+            return self.panel(shared, powered);
+        }
         let subtle_dim = palette::over(look.card.bg, look.fg_subtle, 0.8);
 
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
@@ -816,6 +906,48 @@ fn device_icon(icon: &str) -> &'static str {
     } else {
         "bluetooth"
     }
+}
+
+/// A panel of the new look around its parts, as [`kit::column`] for what
+/// borrows from its surface.
+pub(super) fn panel_column<'a, M: 'a>(parts: Vec<Element<'a, M>>) -> Element<'a, M> {
+    widget::column::with_children(parts)
+        .padding(Padding { top: PAD, bottom: 6.0, left: 0.0, right: 0.0 })
+        .width(Length::Fill)
+        .into()
+}
+
+/// `panel` under what it asks ([`kit::ask`]), at least `room` tall.
+pub(super) fn asking<'a, M: 'a>(panel: Element<'a, M>, room: f32, ask: Element<'a, M>) -> Element<'a, M> {
+    let strut = widget::Space::new().width(0).height(room);
+    let panel = widget::row::with_children(vec![strut.into(), panel]).width(Length::Fill);
+    Stack::with_children(vec![panel.into(), ask]).width(Length::Fill).into()
+}
+
+/// The two buttons of what a panel asks, at its right.
+pub(super) fn answers<'a, M: Clone + 'static>(gap: f32, no: Button<'a, M>, yes: Button<'a, M>) -> Element<'a, M> {
+    let row = widget::row::with_children(vec![no.view(), yes.view()]).spacing(gap);
+    container(row).width(Length::Fill).align_x(Alignment::End).into()
+}
+
+/// A symbol that is pressed, `side` across, with a plate only under the pointer.
+pub(super) fn quiet_button<'a, M: Clone + 'static>(look: &Look, name: &'static str, size: f32, side: f32, on_press: M) -> Element<'a, M> {
+    let radius = lume_ui::tokens::now().control.radius_small;
+    let button = widget::button::custom(container(kit::icon(name, size, look.fg_subtle)).center(side))
+        .padding(0)
+        .class(kit::bare_button(look.fg_subtle, radius))
+        .on_press(on_press);
+    crate::hover::veil(button, look.control.fill_2, radius).pressed(look.control.fill).into()
+}
+
+/// A number that changes, in figures of one width.
+pub(super) fn figures<'a, M: 'a>(s: String, style: TextStyle, strong: bool, color: Color) -> Element<'a, M> {
+    let font = if strong { style.font_emphasized() } else { style.font() };
+    lume_ui::text::styled(s, style, strong)
+        .font(lume_ui::text::tabular(font))
+        .wrapping(Wrapping::None)
+        .class(cosmic::style::Text::Color(color))
+        .into()
 }
 
 /// 8-spoke macOS-style activity indicator (Spinner.qml).
