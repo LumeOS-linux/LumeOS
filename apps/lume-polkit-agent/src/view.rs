@@ -30,7 +30,7 @@ const PAD: f32 = 20.0;
 /// Around the sheet, for its shadow.
 const AIR: f32 = 48.0;
 /// The sheet centered in it, with room for all that opens at once.
-pub const SURFACE: (u32, u32) = ((WIDTH + 2.0 * AIR) as u32, 760);
+pub const SURFACE: (u32, u32) = ((WIDTH + 2.0 * AIR) as u32, 880);
 
 const ICON: f32 = 48.0;
 /// The most bullets (or echoed characters) that fit beside the user.
@@ -532,7 +532,8 @@ mod tests {
             for m in said {
                 let Msg::Over(row, on) = m else { panic!("{m:?}") };
                 d.pointed(row, on);
-                if on {
+                // It says twice that the pointer came (`mouse_area`).
+                if on && came.last() != Some(&row) {
                     came.push(row);
                 }
             }
