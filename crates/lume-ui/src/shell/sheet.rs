@@ -11,7 +11,7 @@ use cosmic::widget::container;
 use lume_tokens::Set;
 
 use crate::frame::framed;
-use crate::palette::{FrameColors, Palette, Place, atop, shadow};
+use crate::palette::{FrameColors, Palette, Place, atop, popup_shadow_ceiling, shadow};
 use crate::relief::{Relief, relief};
 use crate::shell::button;
 use crate::tokens;
@@ -62,7 +62,7 @@ impl<'a, M: 'a> Sheet<'a, M> {
     pub fn view(self) -> Element<'a, M> {
         let (set, p) = (tokens::now(), self.palette);
         let content = inked(self.content, self.padding, self.width, &p);
-        let bg = if set.nevoa() && p.place == Place::Solid { p.sheet.solid } else { p.card.bg };
+        let bg = if p.nevoa && p.place == Place::Solid { p.sheet.solid } else { p.card.bg };
         drawn(set, &p, content, self.corners.unwrap_or(set.sheet.radius), bg)
     }
 }
@@ -84,7 +84,7 @@ fn inked<'a, M: 'a>(content: Element<'a, M>, padding: Padding, width: Length, p:
 /// The sheet itself: its panel, its line and its shadows.
 pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius: f32, bg: Color) -> Element<'a, M> {
     let (t, c) = (&set.sheet, &p.sheet);
-    if !set.nevoa() {
+    if !p.nevoa {
         // As the popups are framed: by the glass, or by their card.
         return match p.glass {
             Some(g) => framed(content, bg, radius, p.card.frame, g.contact[0]).and_shadow(g.contact[1]).into(),
@@ -93,9 +93,27 @@ pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, 
     }
     // The line is laid over the panel, never see-through on its own.
     let frame = FrameColors { outer: atop(c.line, bg), inner: bg };
-    framed(content, bg, radius, frame, shadow(t.shadow_y, t.shadow_blur, c.shadow))
-        .and_shadow(shadow(t.contact_y, t.contact_blur, c.contact))
+    let k = p.glass.map_or(1.0, |g| shade_share(g.opacity / set.popup_glass.opacity, popup_shadow_ceiling(g.opacity), c.shadow.a, c.contact.a));
+    let shade = |color: Color| Color { a: color.a * k, ..color };
+    framed(content, bg, radius, frame, shadow(t.shadow_y, t.shadow_blur, shade(c.shadow)))
+        .and_shadow(shadow(t.contact_y, t.contact_blur, shade(c.contact)))
         .into()
+}
+
+/// How much of its two shadows a sheet of glass keeps: as much as it is
+/// `clearer` than the drawing's, and no more than `ceiling` at its edge, for
+/// lume-comp tells a sheet from its shadows by how opaque a pixel is.
+fn shade_share(clearer: f32, ceiling: f32, large: f32, contact: f32) -> f32 {
+    let k = clearer.min(1.0);
+    let both = at_edge(k * large, k * contact);
+    if both <= ceiling { k } else { k * ceiling / both }
+}
+
+/// Two shadows just out of what casts them, where each is at most half of
+/// itself.
+fn at_edge(large: f32, contact: f32) -> f32 {
+    let (a, b) = (0.5 * large, 0.5 * contact);
+    a + b - a * b
 }
 
 /// A card on a sheet, or on the page of a window.
@@ -168,5 +186,32 @@ impl<'a, M: 'a> From<Sheet<'a, M>> for Element<'a, M> {
 impl<'a, M: 'a> From<Card<'a, M>> for Element<'a, M> {
     fn from(c: Card<'a, M>) -> Self {
         c.view()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// lume-comp takes a pixel this opaque for the sheet: a shadow, never.
+    #[test]
+    fn the_shadows_are_never_taken_for_the_sheet() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
+            for opacity in [0.2, 0.55, set.popup_glass.opacity, 1.0] {
+                let (ceiling, large, contact) = (popup_shadow_ceiling(opacity), p.sheet.shadow.a, p.sheet.contact.a);
+                let k = shade_share(opacity / set.popup_glass.opacity, ceiling, large, contact);
+                assert!(at_edge(k * large, k * contact) <= ceiling + 1e-4, "dark {dark} at {opacity}");
+                assert_eq!(k == 1.0, opacity >= set.popup_glass.opacity, "as the drawing has them: {opacity}");
+            }
+        }
+    }
+
+    fn set_accent(set: &Set, dark: bool) -> Color {
+        match set.palette.accent.get(dark) {
+            lume_tokens::Paint::Color { opaque, .. } => tokens::color(opaque),
+            _ => unreachable!(),
+        }
     }
 }

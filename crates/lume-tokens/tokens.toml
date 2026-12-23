@@ -256,6 +256,14 @@ font = 13.0
 tall_row_h = 30.0
 disabled = 0.4
 sub = 10.0
+# What the rows under it are of: over it, at its sides, under it.
+header_pad = [4.0, 10.0, 5.0]
+# The mark of what is on.
+check = 12.0
+# From the name to its shortcut, at least.
+key_gap = 18.0
+# As wide as a menu is until it is told, for its rows to be as one.
+width = 220.0
 # A row that says two things.
 double_row_h = 44.0
 
@@ -308,6 +316,12 @@ radius_large = 9.0
 # Between the icon and the label, and the icon's size.
 gap = 4.0
 icon = 12.0
+# A round one inside a field.
+height_inset = 24.0
+radius_inset = 12.0
+icon_inset = 14.0
+# Of a large one with nothing else.
+icon_large = 12.0
 # The two short shadows of a raised control (`palette.control.shadow`, `contact`).
 shadow_y = 1.0
 shadow_blur = 2.0
@@ -603,6 +617,8 @@ busy = 0.7
 [avatar]
 size = 28.0
 text = 12.0
+size_large = 84.0
+text_large = 30.0
 
 # A word or a number on a plate (`shell::label`).
 [label]
@@ -623,6 +639,8 @@ title_gap = 6.0
 row_min_h = 46.0
 row_pad = [7.0, 15.0]
 row_gap = 12.0
+# Between a row's title and what is under it.
+detail_gap = 1.0
 
 # A key of the keyboard, and one in a line of hints (`shell::key`).
 [key]
@@ -631,13 +649,20 @@ height_small = 20.0
 pad_x = 7.0
 pad_x_small = 6.0
 radius = 8.0
+# Narrower than tall, it is as wide as it is tall.
 text = 11.5
-text_small = 11.0
+text_small = 11.5
 
 # The bar's items (lume-bar). `wall_dark_to`: up to this lightness, the
 # wallpaper under it is a dark one.
 [bar]
 wall_dark_to = 0.46
+# What the bar is until the user picks, 1.0 for yes: with nothing of its own
+# behind what is on it (or of glass), and with a veil under it; and how
+# strong that is.
+transparent = 0.0
+veil = 0.0
+veil_opacity = 0.22
 item_radius = 7.0
 ws_radius = 6.0
 ws_shadow_y = 1.0
@@ -654,8 +679,43 @@ art_radius = 5.5
 art_shadow_y = 1.0
 art_shadow_blur = 4.0
 
+# What lies over the wallpaper of the lock and the login (`shell::wall`): the
+# veil at the top, half way and at the bottom, over a dark wallpaper and a
+# light one, with someone there and with nobody.
+[wall]
+veil_dark = [0.24, 0.05, 0.34]
+veil_dark_idle = [0.14, 0.08, 0.18]
+veil_light = [0.25, 0.06, 0.30]
+veil_light_idle = [0.16, 0.16, 0.16]
+middle = 0.62
+# The shade under the time and under the date, on a dark one.
+shade = 0.24
+shade_y = 3.0
+shade_y_small = 1.0
+
+# A notification that came, and the bar's cards of the day.
+[toast]
+radius = 20.0
+[glance]
+radius = 22.0
+
+# A box to tick (`shell::checkbox`).
+[checkbox]
+size = 18.0
+radius = 6.0
+line_w = 1.5
+gap = 8.0
+
+# How far along something is, only shown (`shell::level`).
+[level]
+height = 5.0
+
 # The places at a window's side (`shell::side`).
 [side]
+title_pad = [10.0, 8.0, 3.0]
+rule_pad = [6.0, 8.0]
+# The line of the accent inside one that something is dragged over.
+drop_w = 2.0
 width = 248.0
 # Of a place inside another, by level.
 indent = 16.0
@@ -756,6 +816,8 @@ tip_radius = 9.0
 # `island_transparency`; lume-comp's `IslandLens::FORTE` is the same.
 [island]
 opacity = 0.26
+# Open.
+open_opacity = 0.26
 
 # ---------------------------------------------------------------------------
 # The raw colours more than one token takes. Programs never see these names;
@@ -914,12 +976,24 @@ scrim_capture = { dark = { color = "black", alpha = 0.50 }, light = { color = "b
 recording = { dark = "#E5484D", light = "#E5484D" }
 focus = { dark = "#F59E0B", light = "#F59E0B" }
 music = { dark = "#93251D", light = "#93251D" }
+# White is written on these: what is lit (Night Light; Do Not Disturb), the
+# day it is, a capture's plate.
+warm = { dark = "#B46000", light = "#B46000" }
+dnd = { dark = "#5653C8", light = "#5653C8" }
+today = { dark = "#D0342C", light = "#D0342C" }
+capture = { dark = "#4A5260", light = "#4A5260" }
 
 # On a picture, whatever it is: a word's plate, a button's, and their ink.
 [palette.picture]
 plate = { dark = { color = "#0F1117", alpha = 0.86 }, light = { color = "#0F1117", alpha = 0.86 } }
 button = { dark = { color = "#0F1117", alpha = 0.78 }, light = { color = "#0F1117", alpha = 0.78 } }
 ink = { dark = "white", light = "white" }
+
+# The wallpaper of a login without one, top to bottom.
+[palette.wall]
+top = { dark = "#16203A", light = "#16203A" }
+middle = { dark = "#2B3A63", light = "#2B3A63" }
+bottom = { dark = "#1B2440", light = "#1B2440" }
 
 # On the bar. `dark` and `light` are the wallpaper's here, not the theme's.
 [palette.bar]
@@ -998,6 +1072,9 @@ key_digit = { size = 28.0, line = 34.0, weight = "regular", emphasized = "medium
 key_tool = { size = 23.0, line = 28.0, weight = "medium", emphasized = "semibold" }
 key_sign = { size = 33.0, line = 40.0, weight = "medium", emphasized = "semibold" }
 key_name = { size = 20.0, line = 24.0, weight = "regular", emphasized = "medium" }
+# The time and the date over the wallpaper.
+clock = { size = 92.0, line = 94.0, weight = "semibold", emphasized = "bold" }
+clock_date = { size = 23.0, line = 28.0, weight = "medium", emphasized = "semibold" }
 
 # ---------------------------------------------------------------------------
 # The set `nevoa`: only what differs from the values above, by the same
@@ -1016,7 +1093,17 @@ gray = { dark = 31.0, light = 244.0 }
 saturation = 1.15
 radius = 24.0
 
+[nevoa.shell]
+opacity = 0.86
+
+[nevoa.text]
+mono_family = "Adwaita Mono"
+
+[nevoa.island]
+open_opacity = 0.86
+
 [nevoa.control]
+icon_large = 17.0
 height = 30.0
 height_small = 26.0
 height_large = 36.0
@@ -1108,7 +1195,10 @@ card_contact_y = 1.0
 card_contact_blur = 1.5
 
 [nevoa.bar]
+transparent = 1.0
+veil = 1.0
 wall_dark_to = 0.31
+veil_opacity = 0.25
 item_radius = 8.0
 ws_idle = 0.84
 

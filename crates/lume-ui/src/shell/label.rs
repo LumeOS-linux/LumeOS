@@ -34,17 +34,17 @@ fn look(kind: Kind, p: &Palette) -> (Color, Color) {
     let c = &p.control;
     match kind {
         Kind::Neutral => (c.fill, p.fg),
-        Kind::Accent => (c.chosen, p.on_soft(p.accent)),
-        Kind::Good => (c.success_soft, p.on_soft(p.success)),
-        Kind::Stop => (c.danger_soft, p.on_soft(p.danger)),
-        Kind::Warn => (c.fill, p.on_soft(p.warn)),
+        Kind::Accent => (c.chosen, p.on_soft(p.accent, c.chosen)),
+        Kind::Good => (c.success_soft, p.on_soft(p.success, c.success_soft)),
+        Kind::Stop => (c.danger_soft, p.on_soft(p.danger, c.danger_soft)),
+        Kind::Warn => (c.fill, p.on_soft(p.warn, c.fill)),
         Kind::Solid => (p.accent, c.on_accent),
         Kind::OnPicture => (p.picture.plate, p.picture.ink),
     }
 }
 
 pub fn label<'a, M: 'a>(text: impl Into<Cow<'a, str>>, kind: Kind, palette: Palette) -> Label<'a, M> {
-    Label { text: text.into(), icon: None, kind, solid: false, mono: false, large: false, palette }
+    Label { text: text.into(), icon: None, kind, solid: false, strong: false, mono: false, large: false, palette }
 }
 
 /// See [`label`].
@@ -54,6 +54,7 @@ pub struct Label<'a, M> {
     icon: Option<Element<'a, M>>,
     kind: Kind,
     solid: bool,
+    strong: bool,
     mono: bool,
     large: bool,
     palette: Palette,
@@ -74,6 +75,13 @@ impl<'a, M: 'a> Label<'a, M> {
         self
     }
 
+    /// Its word heavier.
+    #[must_use]
+    pub fn strong(mut self) -> Self {
+        self.strong = true;
+        self
+    }
+
     /// A name typed by hand, as a connector's.
     #[must_use]
     pub fn mono(mut self) -> Self {
@@ -91,10 +99,10 @@ impl<'a, M: 'a> Label<'a, M> {
     pub fn view(self) -> Element<'a, M> {
         let (t, p) = (&tokens::now().label, self.palette);
         let (plate, ink) = look(self.kind, &p);
-        // On a picture or solid, the ink is its own; the large one's is the text's.
+        // The large one's is the text's.
         let ink = if self.large && self.kind == Kind::Accent { p.fg } else { ink };
         let plate = if self.solid { atop(plate, p.sheet.solid) } else { plate };
-        let strong = self.large || matches!(self.kind, Kind::Solid | Kind::OnPicture);
+        let strong = self.strong || self.large || matches!(self.kind, Kind::Solid | Kind::OnPicture);
         let word = if self.mono { text::mono(self.text, Style::Footnote) } else { text::styled(self.text, Style::Footnote, strong) };
         let word = word
             .size(Pixels(text::px(if self.large { t.large_text } else { t.text })))

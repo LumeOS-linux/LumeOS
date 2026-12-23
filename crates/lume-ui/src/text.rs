@@ -117,6 +117,10 @@ pub enum Style {
     KeySign,
     /// Calculator: 20/24, Regular (a function's name).
     KeyName,
+    /// 92/94, Semibold: the time over the wallpaper.
+    Clock,
+    /// 23/28, Medium: the date under it.
+    ClockDate,
 }
 
 impl Style {
@@ -172,6 +176,8 @@ impl Style {
             Style::KeyTool => style.key_tool,
             Style::KeySign => style.key_sign,
             Style::KeyName => style.key_name,
+            Style::Clock => style.clock,
+            Style::ClockDate => style.clock_date,
         }
     }
 
@@ -320,6 +326,13 @@ pub fn emphasized<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style) -> Text<'a>
 pub fn styled<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, emphasized: bool) -> Text<'a> {
     let font = if emphasized { style.font_emphasized() } else { style.font() };
     build(s, style, font)
+}
+
+/// `s` in `style` made `share` of its size, the line with it: for what
+/// shrinks with its window, a calculator's key.
+pub fn scaled<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, share: f32) -> Text<'a> {
+    let line = LineHeight::Absolute(Pixels((style.line_height() * share).round()));
+    text(s, style).size(Pixels(style.size() * share)).line_height(line)
 }
 
 /// `s` in the interface's monospace, at `style`'s size.
