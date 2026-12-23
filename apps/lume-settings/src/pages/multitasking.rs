@@ -500,7 +500,7 @@ impl Page {
             let ink_select =
                 crate::widgets::select(&self.tahoe_ink_labels, Some(tahoe_ink_idx), Msg::TahoeInk, look);
             topbar_rows.push(row(
-                crate::widgets::said("Tahoe text & icon ink", "Text & icon color"),
+                crate::widgets::said("Tahoe text & icon ink", "Text & icon ink"),
                 Some("Auto adapts to the top band of your current wallpaper".into()),
                 ink_select,
                 look,

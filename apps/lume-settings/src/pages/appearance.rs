@@ -918,7 +918,7 @@ impl Page {
                     crate::widgets::said("Spotlight blur", "Search blur"),
                     Some(crate::widgets::said(
                         "How much the Spotlight frosts what is behind it",
-                        "How much the search window frosts what is behind it",
+                        "How much the search frosts what is behind it",
                     )),
                     format!("{}%", spotlight_blur.round() * 10.0),
                     slider(
