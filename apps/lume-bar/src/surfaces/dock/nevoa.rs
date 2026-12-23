@@ -49,6 +49,10 @@ pub(super) fn dot(ink: Color, look: &Look, alpha: f32) -> Color {
     // As `plate` draws it.
     p.card.bg = if look.popup_opacity.is_some() { Color { a: alpha, ..look.card.bg } } else { look.sheet.solid };
     p.place = Place::Window;
+    // An accent the user picked nears the whole ink too: at the nearest
+    // lightness that is seen here it could go the other way, and be lost over
+    // everything else.
+    p.picked = false;
     // A dot has no veil under the pointer.
     p.control.fill = Color::TRANSPARENT;
     p.on_row(ink, SEEN)
