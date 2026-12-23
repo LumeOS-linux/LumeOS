@@ -199,6 +199,7 @@ fn metric_tile<'a>(
     let base_bg = if selected { colors.tile_selected } else { colors.card };
     let hover_bg = if selected { colors.tile_selected_hover } else { colors.tile_hover };
     let radius = colors.radius(TILE_RADIUS);
+    let pressed_bg = if selected { colors.tile_selected_pressed } else { colors.tile_pressed };
     let (edge, hover_edge) = (colors.cc_edge(base_bg), colors.cc_edge(hover_bg));
 
     // With nothing read (no sensor), the new look has no line for it.
@@ -252,7 +253,7 @@ fn metric_tile<'a>(
                     .line_height(line(11.0))
                     .font(medium())
                     .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(colors.quiet(colors.fg_subtle, hover_bg))),
+                    .class(cosmic::style::Text::Color(colors.quiet(colors.fg_subtle, pressed_bg))),
             )
             .width(Length::Fill)
             .clip(true)
@@ -288,7 +289,7 @@ fn metric_tile<'a>(
             active: Box::new(move |_, _| make_style(base_bg, edge)),
             disabled: Box::new(move |_| make_style(base_bg, edge)),
             hovered: Box::new(move |_, _| make_style(hover_bg, hover_edge)),
-            pressed: Box::new(move |_, _| make_style(hover_bg, hover_edge)),
+            pressed: Box::new(move |_, _| make_style(pressed_bg, hover_edge)),
         })
         .on_press(Msg::SelectTab(target_tab));
     if colors.nevoa {

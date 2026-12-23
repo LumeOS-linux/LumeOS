@@ -60,6 +60,9 @@ pub struct Colors {
     pub tile_selected: Color,
     pub tile_hover: Color,
     pub tile_selected_hover: Color,
+    /// Held down, whichever it is.
+    pub tile_pressed: Color,
+    pub tile_selected_pressed: Color,
     pub track_core: Color,
 }
 
@@ -122,6 +125,8 @@ impl Colors {
             tile_selected,
             tile_hover,
             tile_selected_hover,
+            tile_pressed: tile_hover,
+            tile_selected_pressed: tile_selected_hover,
             track_core: palette::over(surface, fg, if dark { 0.08 } else { 0.06 }),
         }
     }
@@ -151,6 +156,8 @@ impl Colors {
             tile_selected: c.row_on,
             tile_hover: atop(c.fill, if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }),
             tile_selected_hover: c.row_on_hover,
+            tile_pressed: atop(c.pressed, if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }),
+            tile_selected_pressed: c.row_on_pressed,
             track_core: c.fill_2,
         }
     }
@@ -283,6 +290,8 @@ mod tests {
                 ("app, pointed at", c.row_veil),
                 ("tile", c.card),
                 ("tile, pointed at", c.tile_hover),
+                ("tile, pressed", c.tile_pressed),
+                ("tile in use, pressed", c.tile_selected_pressed),
                 ("tile in use", c.tile_selected),
                 ("tile in use, pointed at", c.tile_selected_hover),
             ];
