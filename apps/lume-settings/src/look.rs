@@ -60,7 +60,34 @@ pub fn parse_hex(s: &str) -> Option<Color> {
 }
 
 impl Look {
+    /// The colours of the pages, all from the palette of the shared controls.
+    fn of_palette(palette: lume_ui::palette::Palette) -> Look {
+        let (p, c) = (palette, palette.control);
+        Look {
+            dark: p.dark,
+            accent: p.accent,
+            fg: p.fg,
+            fg_subtle: p.fg_subtle,
+            sidebar_bg: p.sheet.solid,
+            content_bg: p.window.page,
+            // Solid, for what is laid over other things.
+            card_bg: lume_ui::palette::atop(p.sheet.card_solid, p.window.page),
+            card_edge: c.line,
+            row_divider: c.line,
+            edge: c.line,
+            search_bg: c.fill,
+            sidebar_search: c.fill,
+            control_bg: c.base,
+            control_hover: c.hover,
+            control_pressed: c.pressed,
+            palette,
+        }
+    }
+
     pub fn new(dark: bool, accent: Color) -> Look {
+        if crate::widgets::nevoa() {
+            return Look::of_palette(lume_ui::palette::Palette::new(dark, accent, 1.0));
+        }
         let rgba = Color::from_rgba;
         if dark {
             // LumeOS dark palette (exact match to docs/settings-lume.html).

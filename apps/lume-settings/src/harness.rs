@@ -190,6 +190,7 @@ impl Bench {
             demo_scroll: None,
             account: ("Gabriel".into(), "G".into()),
             lights: lume_ui::lights::State::default(),
+            maximized: false,
             title: private_title::Title::default(),
         };
         let _ = app.pages.show(section, &app.ctx);
