@@ -190,9 +190,11 @@ impl App {
     }
 
     fn nevoa_bar(&self) -> Element<'_, Message> {
+        // What is written on the bar, as clear as it is.
+        let p = sidebar::on_glass(&self.look);
         let modes = segmented(
             vec![("Basic".into(), !self.advanced, Message::Advanced(false)), ("Scientific".into(), self.advanced, Message::Advanced(true))],
-            self.look,
+            p,
         );
         let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized).tabs(modes.small());
         if self.history_w() <= 0.0 {
@@ -200,16 +202,15 @@ impl App {
         }
         let mut head = vec![text::headline("History").width(Length::Fill).into()];
         if !self.history.is_empty() {
-            head.push(self.small(sym::TRASH, SMALL_ICON, false, Message::ClearHistory));
+            head.push(self.small(p, sym::TRASH, SMALL_ICON, false, Message::ClearHistory));
         }
         let head = widget::row::with_children(head).align_y(Alignment::Center);
         bar.end(container(head).padding(Padding { left: 14.0, ..Padding::ZERO }).width(HISTORY_HEAD_W)).view()
     }
 
-    /// A button with an icon alone, flat until the pointer is on it; `on`:
+    /// A button with an icon alone, in the ink of `p`, flat until the pointer is on it; `on`:
     /// what it opens is open.
-    fn small(&self, icon: Symbol, size: f32, on: bool, message: Message) -> Element<'_, Message> {
-        let p = self.look;
+    fn small(&self, p: Palette, icon: Symbol, size: f32, on: bool, message: Message) -> Element<'_, Message> {
         let radius = tokens::now().control.radius_small;
         let ink = if on { mark(&p) } else { p.fg };
         let style = move |fill: Option<Color>| widget::button::Style {
@@ -237,9 +238,9 @@ impl App {
 
     fn nevoa_display(&self, room: f32) -> Element<'_, Message> {
         let p = self.look;
-        let mut line = vec![self.small(sym::CLOCK, CLOCK, self.history_open, Message::ToggleHistory)];
+        let mut line = vec![self.small(self.look, sym::CLOCK, CLOCK, self.history_open, Message::ToggleHistory)];
         if !self.expression.is_empty() {
-            line.push(self.small(sym::DOC_ON_DOC, SMALL_ICON, false, Message::Copy));
+            line.push(self.small(self.look, sym::DOC_ON_DOC, SMALL_ICON, false, Message::Copy));
         }
         if self.drawn.0 {
             let unit = if self.prefs.degrees { "Deg" } else { "Rad" };
