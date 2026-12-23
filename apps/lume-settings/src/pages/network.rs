@@ -143,8 +143,13 @@ impl Page {
         };
         let new = nevoa();
         let line = |icon: &str, first: bool, connected: bool, body: Element<'a, Msg>, toggle: Msg| -> Element<'a, Msg> {
+            let ink = match connected {
+                true if new => crate::widgets::chosen_ink(look),
+                true => look.accent,
+                false => look.fg_subtle,
+            };
             let content = widget::row::with_children(vec![
-                glyph(icon, 18.0, if connected { look.accent } else { look.fg_subtle }),
+                glyph(icon, 18.0, ink),
                 body,
                 text_button(if connected { "Disconnect" } else { "Connect" }).compact().view(Some(toggle), look),
             ])
