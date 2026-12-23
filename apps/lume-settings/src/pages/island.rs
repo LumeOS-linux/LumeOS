@@ -684,14 +684,70 @@ impl Page {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        if self.dragging_orb.is_some() {
-            event::listen_with(|ev, _, _| match ev {
-                Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::OrbDragMove(position)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::OrbDragEnd),
-                _ => None,
-            })
-        } else {
-            Subscription::none()
+        // The release is heard always: a quick click may end before this is
+        // asked again for the press it began with, and the orb would stay held.
+        let released = event::listen_with(|ev, _, _| match ev {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::OrbDragEnd),
+            _ => None,
+        });
+        if self.dragging_orb.is_none() {
+            return released;
         }
+        let moved = event::listen_with(|ev, _, _| match ev {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::OrbDragMove(position)),
+            _ => None,
+        });
+        Subscription::batch([released, moved])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmic::iced::advanced::subscription::{self as sub, into_recipes};
+    use cosmic::iced::futures::{StreamExt, executor::block_on, stream};
+    use lume_settings_core::store::Store;
+
+    use super::*;
+
+    /// What `page`, as it is, makes of `event`.
+    fn hears(page: &Page, event: Event) -> Vec<Msg> {
+        let heard = sub::Event::Interaction {
+            window: cosmic::iced::window::Id::unique(),
+            event,
+            status: cosmic::iced::event::Status::Ignored,
+        };
+        into_recipes(page.subscription())
+            .into_iter()
+            .flat_map(|r| block_on(r.stream(stream::iter([heard.clone()]).boxed()).collect::<Vec<_>>()))
+            .collect()
+    }
+
+    /// A click so quick that its release comes before the page is asked again
+    /// what it listens to: the orb is let go.
+    #[test]
+    fn a_quick_click_lets_go_of_the_orb() {
+        let dir = std::env::temp_dir().join(format!("lume-settings-island-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let mut ctx = Ctx {
+            store: Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: super::super::PageScroll::default(),
+        };
+        let (mut page, _) = Page::new(&ctx);
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: Point::new(9.0, 9.0) });
+        // What it listened to before the press.
+        let after = hears(&page, release);
+        assert!(hears(&page, moved.clone()).is_empty(), "nothing follows the pointer at rest");
+        let _ = page.update(Msg::OrbDragStart("media".into()), &mut ctx);
+        assert_eq!(hears(&page, moved).len(), 1);
+        assert_eq!(after.len(), 1, "the release is heard at rest");
+        for msg in after {
+            let _ = page.update(msg, &mut ctx);
+        }
+        assert!(page.dragging_orb.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
