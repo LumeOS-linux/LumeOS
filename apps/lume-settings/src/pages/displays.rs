@@ -1953,7 +1953,9 @@ impl Page {
             is(Tone::Dock, "Dock Trigger Zone", "— reveals Dock".into()),
             is(Tone::Pass, "Pass-Through Zone", format!("— crosses freely to {lower}")),
         ])
-        .spacing(16);
+        .spacing(16)
+        .wrap()
+        .vertical_spacing(4.0);
 
         let col = widget::column::with_children(vec![
             header.into(),

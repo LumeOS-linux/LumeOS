@@ -1336,7 +1336,7 @@ pub fn color_field<'a, M: Clone + 'static>(
         widget::text_input("#RRGGBB", text_value)
             .on_input(on_input)
             .on_submit(move |_| on_submit.clone())
-            .width(Length::Fixed(90.0)),
+            .width(Length::Fixed(if nevoa() { 90.0 * lume_ui::text::scale().max(1.0) } else { 90.0 })),
         13.0,
         FieldEdge::Filled,
         look,
