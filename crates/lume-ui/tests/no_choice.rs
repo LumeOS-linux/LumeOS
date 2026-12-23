@@ -41,7 +41,10 @@ fn an_empty_settings_file_means_the_tokens() {
     let file = dir.join("lumeos/settings.json");
     // A program nobody told yet asks, once, and has the material and what a
     // popup is by default from the same answer.
-    *answer.lock().unwrap() = r#"{"ok":true,"window_glass":true,"popup_default":0.55,"tones":[]}"#.to_string();
+    *answer.lock().unwrap() = format!(
+        r#"{{"ok":true,"window_glass":true,"popup_default":0.55,"popup_glass":"{}","tones":[]}}"#,
+        lume_tokens::values::popup_glass::STAMP
+    );
     std::fs::write(&file, r#"{"blur_enabled":true}"#).unwrap();
     assert_eq!(theme::read().popup_opacity, Some(0.55), "asked");
     assert_eq!(theme::read().popup_opacity, Some(0.55));

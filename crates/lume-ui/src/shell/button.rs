@@ -185,12 +185,12 @@ pub fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, on_press: None, palette }
+    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
 }
 
 /// One with an icon alone, square unless [`Button::width`] says.
 pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, palette: Palette) -> Button<'a, M> {
-    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, on_press: None, palette }
+    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
@@ -205,6 +205,7 @@ pub struct Button<'a, M> {
     trailing: Option<icon::Handle>,
     key: Option<Cow<'a, str>>,
     lit: bool,
+    focused: bool,
     on_press: Option<M>,
     palette: Palette,
 }
@@ -256,6 +257,13 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         self
     }
 
+    /// The keyboard is on it, where the program moves it itself.
+    #[must_use]
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
     /// Held as pressed: the menu it opens is open.
     #[must_use]
     pub fn lit(mut self, lit: bool) -> Self {
@@ -288,7 +296,11 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         // One with an icon alone is square until it is told how wide it is.
         let wide = if self.width == Length::Shrink { Length::Fixed(m.height) } else { self.width };
         let mut content = widget::row::with_capacity(4).spacing(t.gap).align_y(Alignment::Center);
-        let glyph = text::px(if self.size == Size::Inset { t.icon_inset } else { t.icon }).round() as u16;
+        let glyph = text::px(match self.size {
+            Size::Inset => t.icon_inset,
+            Size::Large if square => t.icon_large,
+            _ => t.icon,
+        }).round() as u16;
         if let Some(icon) = self.icon {
             content = content.push(widget::icon::icon(icon).size(glyph));
         }
@@ -312,7 +324,9 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         }
         let content = widget::container(content).center_y(m.height).padding([0.0, if square { 0.0 } else { m.pad_x }]);
         let content = if square { content.center_x(wide) } else { content.center_x(self.width) };
+        let marked = self.focused;
         let style = move |plate_of: [Color; 2], focused: bool| {
+            let focused = focused || marked;
             let mut s = widget::button::Style::new();
             s.background = Some(plate(plate_of));
             s.border_radius = m.radius.into();

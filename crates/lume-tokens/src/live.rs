@@ -74,7 +74,7 @@ const EXCEPT: [(&str, &[&str]); 5] = [
 
 /// The same in the set `nevoa`: a popup there is drawn with all the others,
 /// on a sheet whose gray is agreed with the compositor.
-const ONLY_THE_SHEET: &[&str] = &["palette.card.bg", "palette.frame.line", "palette.frame.rim", "palette.card.shadow"];
+const ONLY_THE_SHEET: &[&str] = &["palette.frame.line", "palette.frame.rim", "palette.card.shadow"];
 
 /// Where a token, changed live, still shows the value built in: everywhere,
 /// in some places, or (None) nowhere.

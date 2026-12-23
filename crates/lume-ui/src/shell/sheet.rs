@@ -93,21 +93,27 @@ pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, 
     }
     // The line is laid over the panel, never see-through on its own.
     let frame = FrameColors { outer: atop(c.line, bg), inner: bg };
-    let k = p.glass.map_or(1.0, |g| shade_share(g.opacity, c.shadow.a, c.contact.a));
+    let k = p.glass.map_or(1.0, |g| shade_share(g.opacity / set.popup_glass.opacity, popup_shadow_ceiling(g.opacity), c.shadow.a, c.contact.a));
     let shade = |color: Color| Color { a: color.a * k, ..color };
     framed(content, bg, radius, frame, shadow(t.shadow_y, t.shadow_blur, shade(c.shadow)))
         .and_shadow(shadow(t.contact_y, t.contact_blur, shade(c.contact)))
         .into()
 }
 
-/// How much of its two shadows a sheet of glass `opacity` opaque keeps:
-/// lume-comp tells it from them by how opaque a pixel is.
-fn shade_share(opacity: f32, large: f32, contact: f32) -> f32 {
-    // Just out of the sheet's edge a shadow is at most this much of itself.
-    const AT_EDGE: f32 = 0.8;
-    let (a, b) = (AT_EDGE * large, AT_EDGE * contact);
-    let both = a + b - a * b;
-    if both <= 0.0 { 1.0 } else { (popup_shadow_ceiling(opacity) / both).min(1.0) }
+/// How much of its two shadows a sheet of glass keeps: as much as it is
+/// `clearer` than the drawing's, and no more than `ceiling` at its edge, for
+/// lume-comp tells a sheet from its shadows by how opaque a pixel is.
+fn shade_share(clearer: f32, ceiling: f32, large: f32, contact: f32) -> f32 {
+    let k = clearer.min(1.0);
+    let both = at_edge(k * large, k * contact);
+    if both <= ceiling { k } else { k * ceiling / both }
+}
+
+/// Two shadows just out of what casts them, where each is at most half of
+/// itself.
+fn at_edge(large: f32, contact: f32) -> f32 {
+    let (a, b) = (0.5 * large, 0.5 * contact);
+    a + b - a * b
 }
 
 /// A card on a sheet, or on the page of a window.
@@ -194,12 +200,11 @@ mod tests {
         for dark in [true, false] {
             let p = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
             for opacity in [0.2, 0.55, set.popup_glass.opacity, 1.0] {
-                let k = shade_share(opacity, p.sheet.shadow.a, p.sheet.contact.a);
-                let (a, b) = (0.8 * k * p.sheet.shadow.a, 0.8 * k * p.sheet.contact.a);
-                assert!(a + b - a * b <= popup_shadow_ceiling(opacity) + 1e-4, "dark {dark} at {opacity}");
+                let (ceiling, large, contact) = (popup_shadow_ceiling(opacity), p.sheet.shadow.a, p.sheet.contact.a);
+                let k = shade_share(opacity / set.popup_glass.opacity, ceiling, large, contact);
+                assert!(at_edge(k * large, k * contact) <= ceiling + 1e-4, "dark {dark} at {opacity}");
+                assert_eq!(k == 1.0, opacity >= set.popup_glass.opacity, "as the drawing has them: {opacity}");
             }
-            let drawn = shade_share(set.popup_glass.opacity, p.sheet.shadow.a, p.sheet.contact.a);
-            assert!(drawn > 0.95, "as the drawing has them, near enough: {drawn}");
         }
     }
 
