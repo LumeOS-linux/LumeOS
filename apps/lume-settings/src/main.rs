@@ -186,6 +186,9 @@ enum Message {
     /// A click on a row of the open list.
     SelectClick(usize),
     SelectClose,
+    /// A window is there. A list is scrolled to its chosen row only then:
+    /// before, there is nothing to scroll.
+    SelectOpened(window::Id),
     Scale(f32),
     /// What the compositor says a window is: full screen, maximized.
     Mode(window::Id, lume_ui::window_state::Mode),
@@ -712,8 +715,15 @@ impl App {
         ])
         .spacing(1)
         .width(Length::Fill);
+        let chev_ink = if widgets::nevoa() {
+            // As it is on the solid sidebar, and a mark that is seen on glass:
+            // `on_row` takes a whole ink.
+            look.palette.on_row(look::mix(look.fg, look.sidebar_bg, 0.45), lume_ui::palette::SEEN)
+        } else {
+            Color { a: 0.45, ..look.fg }
+        };
         let chev = symbol(sym::CHEVRON_RIGHT, 10.5, Weight::Semibold)
-            .class(cosmic::style::Text::Color(Color { a: 0.45, ..look.fg }));
+            .class(cosmic::style::Text::Color(chev_ink));
         let inner = widget::row::with_children(vec![avatar, names.into(), chev.into()])
             .spacing(10)
             .align_y(Alignment::Center);
@@ -1267,22 +1277,21 @@ impl App {
                 let close_old = self.close_select_popup();
                 let popup_id = window::Id::unique();
                 let settings = select::popup_settings(parent, popup_id, &req);
-                let initial_sel = req.selected;
                 let active_id = req.select_id;
                 let state = select::PopupState::new(popup_id, req);
-                let scroll_task = initial_sel.map_or_else(Task::none, |idx| {
-                    iced::widget::scrollable::scroll_to(
-                        state.scroll_id.clone(),
-                        iced::widget::scrollable::AbsoluteOffset {
-                            x: Some(0.0),
-                            y: Some(state.scroll_offset_for(idx)),
-                        },
-                    )
-                });
                 select::set_active_select(Some(active_id));
                 self.select_popup = Some(state);
                 let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
-                return Task::batch([close_old, open.chain(scroll_task)]);
+                return Task::batch([close_old, open]);
+            }
+            Message::SelectOpened(id) => {
+                let open = self.select_popup.as_ref().filter(|pop| pop.id == id);
+                if let Some((pop, chosen)) = open.and_then(|pop| Some((pop, pop.selected?))) {
+                    return iced::widget::scrollable::scroll_to(
+                        pop.scroll_id.clone(),
+                        iced::widget::scrollable::AbsoluteOffset { x: Some(0.0), y: Some(pop.scroll_offset_for(chosen)) },
+                    );
+                }
             }
             Message::SelectHover(hovered) => {
                 if let Some(pop) = &mut self.select_popup {
@@ -1568,6 +1577,7 @@ impl Application for App {
             event::listen_with(|event, _, id| match event {
                 Event::Window(window::Event::CloseRequested | window::Event::Closed) => Some(Message::CloseRequested(id)),
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
+                Event::Window(window::Event::Opened { .. }) => Some(Message::SelectOpened(id)),
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
                     event::wayland::WindowEvent::WindowState(state),
                 ))) => Some(Message::Mode(id, lume_ui::window_state::Mode::from_state(state))),

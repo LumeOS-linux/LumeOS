@@ -1639,3 +1639,19 @@ fn the_click_that_opens_a_list_picks_nothing_from_it() {
         assert!(messages.iter().any(|m| matches!(m, Message::SelectClose)), "a click on the shadow closes it: {messages:?}");
     }
 }
+
+/// The value in use is in sight as a long list opens, which it is scrolled to
+/// once its window is there and not before.
+#[test]
+fn a_list_goes_to_its_chosen_row_when_its_window_is_there() {
+    let mut b = Bench::new(Section::DateTime);
+    let labels: Vec<String> = (0..60).map(|i| format!("Zone {i}")).collect();
+    let req = select::OpenRequest { select_id: u64::MAX, trigger: Rectangle::default(), labels, selected: Some(40) };
+    let popup = window::Id::unique();
+    let state = select::PopupState::new(popup, req);
+    let (row, seen) = (state.scroll_offset_for(40), state.scroll_offset_for(0));
+    assert!(row > seen, "the 40th is past the first ones");
+    b.app.select_popup = Some(state);
+    assert_eq!(b.app.update(Message::SelectOpened(window::Id::unique())).units(), 0, "another window");
+    assert_eq!(b.app.update(Message::SelectOpened(popup)).units(), 1, "the list's");
+}
