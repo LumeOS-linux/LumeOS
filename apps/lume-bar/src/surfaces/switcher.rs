@@ -408,8 +408,8 @@ pub struct Switcher {
     grabbed: HashMap<String, Grab>,
     /// Bumped when the list changes: the ring snaps then, it does not slide.
     list: u64,
-    /// Where the ring slides from, and since when (TahoeCards).
-    slide: Option<(Point, Instant)>,
+    /// Where the ring slides from ([`Switcher::ring`]), and since when (TahoeCards).
+    slide: Option<(Vec<(usize, f32)>, Instant)>,
     /// When the overlay revealed, driving the per-profile GPU entrance animation.
     open_started: Option<Instant>,
 }
@@ -634,7 +634,11 @@ impl Switcher {
     }
 
     fn tahoe_geo(&self) -> TahoeGeo {
-        TahoeGeo::new(self.entries.len(), self.screen.0, self.screen.1)
+        self.tahoe_geo_on(self.screen)
+    }
+
+    fn tahoe_geo_on(&self, screen: (f32, f32)) -> TahoeGeo {
+        TahoeGeo::new(self.entries.len(), screen.0, screen.1)
     }
 
     fn icons_geo(&self) -> IconsGeo {
@@ -649,8 +653,9 @@ impl Switcher {
         CoverGeo::new(self.entries.len(), self.screen.0, self.screen.1)
     }
 
-    fn card_size(&self) -> (f32, f32) {
-        lume_switcher::card_size(self.active_style(), self.entries.len(), self.screen)
+    /// The card's size on `screen`: with "All", each monitor has its own.
+    fn card_size(&self, screen: (f32, f32)) -> (f32, f32) {
+        lume_switcher::card_size(self.active_style(), self.entries.len(), screen)
     }
 
     /// Capture width in physical pixels appropriate for the active style.
@@ -896,27 +901,34 @@ impl Switcher {
             .map(|(_, _, e)| e.address.clone())
     }
 
-    /// The ring's place now (TahoeCards only).
-    fn ring(&self) -> Point {
-        let to = self.tahoe_geo().cell(self.selected);
+    /// The ring's place now, as how much of it is on each cell (TahoeCards
+    /// only): the cells are not at the same place on every monitor.
+    fn ring(&self) -> Vec<(usize, f32)> {
         let dur_ms = self.profile.effective_ring_ms();
-        if dur_ms == 0 {
-            return to;
-        }
-        match self.slide {
-            Some((from, start)) => {
-                let t = ring_progress(start, dur_ms, self.profile.anim_curve);
-                Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
-            }
-            None => to,
-        }
+        let Some((from, start)) = self.slide.as_ref().filter(|_| dur_ms > 0) else {
+            return vec![(self.selected, 1.0)];
+        };
+        let t = ring_progress(*start, dur_ms, self.profile.anim_curve);
+        let mut at: Vec<(usize, f32)> = from.iter().filter(|(i, _)| *i != self.selected).map(|(i, part)| (*i, part * (1.0 - t))).collect();
+        let had: f32 = from.iter().filter(|(i, _)| *i == self.selected).map(|(_, part)| part).sum();
+        at.push((self.selected, had * (1.0 - t) + t));
+        at
+    }
+
+    /// [`Self::ring`] in the card of `screen`.
+    fn ring_on(&self, screen: (f32, f32)) -> Point {
+        let geo = self.tahoe_geo_on(screen);
+        self.ring().into_iter().fold(Point::ORIGIN, |p, (i, part)| {
+            let cell = geo.cell(i);
+            Point::new(p.x + cell.x * part, p.y + cell.y * part)
+        })
     }
 
     #[cfg(test)]
     fn moving(&self) -> bool {
         let ring_ms = self.profile.effective_ring_ms();
         (self.active_style() == SwitcherStyle::TahoeCards
-            && self.slide.is_some_and(|(_, s)| ring_sliding(s, ring_ms)))
+            && self.slide.as_ref().is_some_and(|(_, s)| ring_sliding(*s, ring_ms)))
             || self.thumbs.values().any(|t| t.since.is_some_and(quick_running))
     }
 
@@ -1209,7 +1221,7 @@ impl Switcher {
             }
             Msg::Frame => {
                 let ring_ms = self.profile.effective_ring_ms();
-                if self.slide.is_some_and(|(_, s)| !ring_sliding(s, ring_ms)) {
+                if self.slide.as_ref().is_some_and(|(_, s)| !ring_sliding(*s, ring_ms)) {
                     self.slide = None;
                 }
                 for thumb in self.thumbs.values_mut() {
@@ -1354,6 +1366,8 @@ fn window_corner(boxed: f32, drawn: f32, full: f32) -> f32 {
 struct BarHost<'a, 'l> {
     sw: &'a Switcher,
     look: &'l Look,
+    /// The one this card is on.
+    screen: (f32, f32),
 }
 
 impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
@@ -1413,7 +1427,7 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
 
     /// Where the glide has got to (`Switcher::ring`), not where it goes.
     fn ring(&self, ring: Element<'a, Msg>, _at: Point) -> Element<'a, Msg> {
-        let rc = self.sw.ring();
+        let rc = self.sw.ring_on(self.screen);
         pin(ring).x(rc.x - RING_OUT).y(rc.y - RING_OUT).into()
     }
 
@@ -1467,8 +1481,8 @@ impl Switcher {
         }
     }
 
-    /// The card's content, in the active style.
-    fn card_view<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+    /// The card's content, in the active style, on `screen`.
+    fn card_view<'a>(&'a self, look: &Look, screen: (f32, f32)) -> Element<'a, Msg> {
         let items: Vec<Item> = self
             .entries
             .iter()
@@ -1485,7 +1499,7 @@ impl Switcher {
         let card = Card {
             look,
             style: self.active_style(),
-            screen: self.screen,
+            screen,
             items: &items,
             selected: self.selected,
             active: self.active,
@@ -1502,9 +1516,32 @@ impl Switcher {
                 SwitcherSlot::SuperTab => "Super",
             },
         };
-        lume_switcher::view(&card, &BarHost { sw: self, look })
+        lume_switcher::view(&card, &BarHost { sw: self, look, screen })
+    }
+
+    /// The whole card, laid out for `screen`.
+    fn view_at<'a>(&'a self, shared: &Shared<'a>, screen: (f32, f32)) -> Element<'a, Msg> {
+        let look = &shared.look;
+        let card = lume_switcher::frame(self.card_size(screen).0, look, self.card_view(look, screen));
+        let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
+        let out = match self.open_started {
+            Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
+                content: card,
+                started,
+                style: self.profile.anim_style,
+                curve: self.profile.anim_curve,
+                dur_ms,
+            }),
+            _ => card,
+        };
+        let busy = (self.active_style() == SwitcherStyle::TahoeCards
+            && self.profile.effective_ring_ms() > 0
+            && self.slide.is_some())
+            || self.thumbs.values().any(|t| t.since.is_some());
+        lume_ui::pace::paced(out, busy, |_| Msg::Frame)
     }
 }
+
 // ── Surface Trait Implementation ───────────────────────────────────────────
 
 impl Surface for Switcher {
@@ -1544,17 +1581,17 @@ impl Surface for Switcher {
         }
     }
 
-    fn width(&self, _shared: &Shared, _screen: &Screen) -> f32 {
-        self.card_size().0
+    fn width(&self, _shared: &Shared, screen: &Screen) -> f32 {
+        self.card_size((screen.width, screen.height)).0
     }
 
-    fn max_height(&self, _screen: &Screen) -> f32 {
-        self.card_size().1
+    fn max_height(&self, screen: &Screen) -> f32 {
+        self.card_size((screen.width, screen.height)).1
     }
 
     /// Centered in the screen BELOW the bar (room for shadow above/below).
     fn anchor(&self, screen: &Screen) -> Option<Point> {
-        let (card_w, card_h) = self.card_size();
+        let (card_w, card_h) = self.card_size((screen.width, screen.height));
         let top = BAR_H + ((screen.height - BAR_H - card_h - 68.0) / 2.0).round().max(0.0) + 30.0;
         Some(Point::new(((screen.width - card_w) / 2.0).round(), top))
     }
@@ -1612,25 +1649,11 @@ impl Surface for Switcher {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
-        let look = &shared.look;
-        let card_w = self.card_size().0;
-        let card = lume_switcher::frame(card_w, look, self.card_view(look));
-        let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
-        let out = match self.open_started {
-            Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
-                content: card,
-                started,
-                style: self.profile.anim_style,
-                curve: self.profile.anim_curve,
-                dur_ms,
-            }),
-            _ => card,
-        };
-        let busy = (self.active_style() == SwitcherStyle::TahoeCards
-            && self.profile.effective_ring_ms() > 0
-            && self.slide.is_some())
-            || self.thumbs.values().any(|t| t.since.is_some());
-        lume_ui::pace::paced(out, busy, |_| Msg::Frame)
+        self.view_at(shared, self.screen)
+    }
+
+    fn view_for<'a>(&'a self, shared: &Shared<'a>, screen: &Screen) -> Element<'a, Msg> {
+        self.view_at(shared, (screen.width, screen.height))
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -1850,10 +1873,9 @@ pub(super) mod tests {
         assert!(!eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 200.0).active);
     }
 
-    #[test]
-    fn ring_glide_respects_profile_duration_and_anim_toggle() {
-        let entry = |a: &str| Entry {
-            address: a.into(),
+    fn an_entry() -> Entry {
+        Entry {
+            address: "a".into(),
             class: String::new(),
             title: String::new(),
             workspace_id: 1,
@@ -1861,15 +1883,55 @@ pub(super) mod tests {
             origin: None,
             group_count: 1,
             width: 0.0,
-        };
+        }
+    }
+
+    /// Where the glide has got to, on each monitor's own grid; a second move
+    /// midway goes on from there.
+    #[test]
+    fn the_ring_is_at_the_same_point_of_its_way_on_every_screen() {
+        let mut s = Switcher { selected: 5, ..Default::default() };
+        s.entries = vec![an_entry(); 13];
+        let (big, small) = ((1800.0, 1125.0), (1280.0, 800.0));
+        assert_ne!(s.tahoe_geo_on(big).cell(5), s.tahoe_geo_on(small).cell(5));
+        for screen in [big, small] {
+            assert_eq!(s.ring_on(screen), s.tahoe_geo_on(screen).cell(5), "at rest");
+        }
+        s.slide = Some((vec![(0, 0.25), (5, 0.25), (2, 0.5)], Instant::now()));
+        let parts = s.ring();
+        assert!((parts.iter().map(|p| p.1).sum::<f32>() - 1.0).abs() < 1e-4, "{parts:?}");
+        assert_eq!(parts.iter().filter(|p| p.0 == 5).count(), 1, "one part a cell: it never grows past the list");
+    }
+
+    /// Up and Down go by the grid of the monitor in use, whatever the columns
+    /// of the others' (each has its own card with "All").
+    #[test]
+    fn up_and_down_go_by_the_screen_in_use() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        for screen in [(2560.0, 1440.0), (1280.0, 800.0), (500.0, 900.0)] {
+            for style in [SwitcherStyle::TahoeCards, SwitcherStyle::MacosIcons] {
+                let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+                slot.surface = Switcher { entries: vec![an_entry(); 13], screen, active: true, ..Default::default() };
+                slot.surface.profile.style = style;
+                let columns = if style == SwitcherStyle::MacosIcons { slot.surface.icons_geo().columns } else { slot.surface.tahoe_geo().columns };
+                let _ = slot.update(Msg::Move(Step::Down), &shared);
+                assert_eq!(slot.surface.selected, columns, "{style:?} on {screen:?}");
+                let _ = slot.update(Msg::Move(Step::Up), &shared);
+                assert_eq!(slot.surface.selected, 0, "{style:?} on {screen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ring_glide_respects_profile_duration_and_anim_toggle() {
         let mut s = Switcher {
-            entries: ["a", "b"].map(entry).into(),
+            entries: vec![an_entry(); 2],
             selected: 1,
             ..Default::default()
         };
-        let from = s.tahoe_geo().cell(0);
-        let to = s.tahoe_geo().cell(1);
-        s.slide = Some((from, Instant::now()));
+        let to = vec![(1, 1.0)];
+        s.slide = Some((vec![(0, 1.0)], Instant::now()));
 
         // Active glide with default profile (ring_duration_ms = 110, Spring).
         assert!(s.moving());
