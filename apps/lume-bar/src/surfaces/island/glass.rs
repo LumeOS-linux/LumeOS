@@ -137,10 +137,11 @@ impl LensAsk {
     }
 }
 
-/// The gray of the light glass's card and the dark one's, lume-comp's
-/// (`lume::glass::Tint`: 246 and 34).
-const LIGHT_INK: f32 = 246.0 / 255.0;
-const DARK_INK: f32 = 34.0 / 255.0;
+/// The gray of the glass's card on one side: the material's, which lume-comp
+/// tints what is behind for (`lume::glass::Tint`).
+fn gray(dark: bool) -> f32 {
+    lume_ui::tokens::now().popup_glass.gray.get(dark) / 255.0
+}
 
 /// The colours of the shell's palette on one side.
 fn side(dark: bool) -> crate::Look {
@@ -175,6 +176,14 @@ impl Handle {
     }
 }
 
+/// The two ends of what can be behind the island: what reads over both reads
+/// over anything.
+pub(crate) const ENDS: [Color; 2] = [Color::BLACK, Color::WHITE];
+
+/// What the inks beside the main one are held to: a little over
+/// [`lume_ui::palette::READS`], so that what is drawn in 8 bits is not under it.
+const READS: f64 = 4.6;
+
 /// From this opacity on, the secondary ink reads on a sheet over anything.
 const SECONDARY_READS: f32 = 0.86;
 
@@ -200,18 +209,28 @@ impl IslandGlass {
         tone.clamp(0.0, 1.0)
     }
 
-    /// The open island's sheet, in the set `nevoa`. It is to be more opaque
-    /// than the pill, 0.86; until lume-comp can be told so it is as clear as
-    /// the pill, and there the secondary ink does not read over what is dark:
-    /// all of it is written in the main one ([`Self::open_muted`]). Both go
-    /// back to the drawing here, at once.
+    /// The open island's sheet, in the set `nevoa`: as clear as the pill, as
+    /// lume-comp can be told of one opacity only.
     pub(crate) fn open_sheet(self) -> Self {
         self
     }
 
-    /// The secondary ink on [`Self::open_sheet`], and the faint one.
+    /// The secondary ink on [`Self::open_sheet`], and the faint one: as far on
+    /// the way to the main one as they take to read on the sheet and on a card
+    /// on it, with black behind and with white.
     pub(crate) fn open_muted(&self) -> (Color, Color) {
-        if self.secondary_reads() { (self.fg_muted(), self.fg_faint()) } else { (self.fg(), self.fg()) }
+        use lume_ui::palette::{atop, toward};
+        let on = |dark: bool, pick: fn(&crate::Look) -> Color| {
+            let (p, sheet) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
+            let under = ENDS.map(|behind| atop(sheet, behind));
+            toward(pick(&p), p.fg, &[under[0], under[1], atop(p.sheet.card, under[0]), atop(p.sheet.card, under[1])], READS)
+        };
+        let ink = |pick: fn(&crate::Look) -> Color| match self.tone {
+            t if t <= 0.0 => on(false, pick),
+            t if t >= 1.0 => on(true, pick),
+            t => mix(on(false, pick), on(true, pick), t),
+        };
+        (ink(|p| p.fg_subtle), ink(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle }))
     }
 
     pub(crate) fn secondary_reads(&self) -> bool {
@@ -238,7 +257,8 @@ impl IslandGlass {
 
     /// The card over the lens, `extra` more opaque (a hover).
     pub(crate) fn card(&self, extra: f32) -> Color {
-        let gray = LIGHT_INK + (DARK_INK - LIGHT_INK) * self.tone;
+        let (light, dark) = (gray(false), gray(true));
+        let gray = light + (dark - light) * self.tone;
         Color::from_rgba(gray, gray, gray, (self.opacity + extra).clamp(0.0, 1.0))
     }
 
@@ -261,7 +281,8 @@ impl IslandGlass {
 
     /// What is written on it: the main text, the secondary (74 % on the light
     /// glass, 70 % on the dark, measured at 4.8:1 at least in the preview) and
-    /// the faint.
+    /// the faint. In the new look the secondary goes as far on the way to the
+    /// main as it takes to read whatever is behind, this clear.
     pub(crate) fn fg(&self) -> Color {
         if crate::surfaces::kit::nevoa() {
             return self.of(|p| p.fg);
@@ -271,7 +292,7 @@ impl IslandGlass {
 
     pub(crate) fn fg_muted(&self) -> Color {
         if crate::surfaces::kit::nevoa() {
-            return self.of(|p| p.fg_subtle);
+            return self.on_any_ground(|p| p.fg_subtle, READS);
         }
         self.mix(Color::from_rgba(0.071, 0.082, 0.110, 0.74), Color::from_rgba(1.0, 1.0, 1.0, 0.70))
     }
@@ -279,12 +300,26 @@ impl IslandGlass {
     /// The accent written with on it (a label, an icon, the equalizer): the
     /// popups' rule for their glass (`lume_ui::palette::accent_text`), on its
     /// tone; at rest only that side is worked out.
+    ///
+    /// In the new look, which keeps the theme's tone over anything, it goes as
+    /// far on the way to the main ink as a mark takes to be seen on this glass,
+    /// however clear, and on a card on it. While the tone turns, half way, not
+    /// even the main ink reads.
     pub(crate) fn accent_text(&self, accent: Color) -> Color {
-        use lume_ui::palette::accent_text;
+        use lume_ui::palette::{SEEN, accent_text, atop, toward};
+        let on = |dark: bool| {
+            let ink = accent_text(accent, dark);
+            if !crate::surfaces::kit::nevoa() {
+                return ink;
+            }
+            let (p, sheet) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
+            let under = ENDS.map(|behind| atop(sheet, behind));
+            toward(ink, p.fg, &[under[0], under[1], atop(p.sheet.card, under[0]), atop(p.sheet.card, under[1])], SEEN)
+        };
         match self.tone {
-            t if t <= 0.0 => accent_text(accent, false),
-            t if t >= 1.0 => accent_text(accent, true),
-            t => mix(accent_text(accent, false), accent_text(accent, true), t),
+            t if t <= 0.0 => on(false),
+            t if t >= 1.0 => on(true),
+            t => mix(on(false), on(true), t),
         }
     }
 
@@ -293,9 +328,15 @@ impl IslandGlass {
     /// is behind. The glass keeps the theme's tone over anything, so its own
     /// green meets the other end too.
     pub(crate) fn success(&self) -> Color {
+        self.on_any_ground(|p| p.success, lume_ui::palette::READS)
+    }
+
+    /// The ink `pick` of its tone's palette, as it reads (`least`) on this card
+    /// with black behind it and with white; the main one where not even it does.
+    fn on_any_ground(&self, pick: impl Fn(&crate::Look) -> Color, least: f64) -> Color {
         let on = |dark: bool| {
             let (p, card) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
-            lume_ui::palette::on_any_ground(p.success, p.fg, card, lume_ui::palette::READS)
+            lume_ui::palette::on_any_ground(pick(&p), p.fg, card, least)
         };
         match self.tone {
             t if t <= 0.0 => on(false),
@@ -306,7 +347,7 @@ impl IslandGlass {
 
     pub(crate) fn fg_faint(&self) -> Color {
         if crate::surfaces::kit::nevoa() {
-            return self.of(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle });
+            return self.on_any_ground(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle }, READS);
         }
         self.mix(Color::from_rgba(0.071, 0.082, 0.110, 0.50), Color::from_rgba(1.0, 1.0, 1.0, 0.48))
     }
@@ -457,14 +498,14 @@ mod tests {
     fn its_colors_turn_with_the_tone() {
         let light = IslandGlass { opacity: 0.26, tone: 0.0 };
         let dark = IslandGlass { opacity: 0.26, tone: 1.0 };
-        assert_eq!(light.card(0.0), Color::from_rgba(LIGHT_INK, LIGHT_INK, LIGHT_INK, 0.26));
+        assert_eq!(light.card(0.0), Color::from_rgba(gray(false), gray(false), gray(false), 0.26));
         let card = dark.card(0.0);
-        assert!((card.r - DARK_INK).abs() < 1e-6 && (card.a - 0.26).abs() < 1e-6);
+        assert!((card.r - gray(true)).abs() < 1e-6 && (card.a - 0.26).abs() < 1e-6);
         if crate::surfaces::kit::nevoa() {
             // The palette's, whole, each of its side.
             for (glass, dark) in [(light, false), (dark, true)] {
-                let p = side(dark);
-                assert_eq!((glass.fg(), glass.fg_muted()), (p.fg, p.fg_subtle), "dark {dark}");
+                let (p, opaque) = (side(dark), IslandGlass { opacity: 1.0, ..glass });
+                assert_eq!((glass.fg(), opaque.fg_muted()), (p.fg, p.fg_subtle), "dark {dark}");
                 assert_eq!((p.fg.a, p.fg_subtle.a), (1.0, 1.0));
             }
         } else {
@@ -474,6 +515,36 @@ mod tests {
         assert!(!light.dark() && dark.dark());
         let half = IslandGlass { opacity: 0.26, tone: 0.5 };
         assert!((half.fg().r - (light.fg().r + dark.fg().r) / 2.0).abs() < 1e-6);
+    }
+
+    /// What is written on the pill reads over anything, as clear as the owner
+    /// has it (0.74) and more opaque; and its card is the material's gray, for
+    /// which lume-comp tints what is behind.
+    #[test]
+    fn in_nevoa_the_pills_secondary_ink_reads_over_anything() {
+        use lume_ui::palette::{READS, atop, contrast};
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for (tone, dark) in [(0.0, false), (1.0, true)] {
+            assert_eq!((gray(dark) * 255.0).round(), if dark { 31.0 } else { 255.0 });
+            for opacity in [0.74, 0.8, 0.86, 0.92, 1.0] {
+                let glass = IslandGlass { opacity, tone };
+                for (what, ink) in [("main", glass.fg()), ("secondary", glass.fg_muted()), ("faint", glass.fg_faint())] {
+                    let least = [Color::BLACK, Color::WHITE].map(|behind| contrast(ink, atop(glass.card(0.0), behind)));
+                    let least = least[0].min(least[1]);
+                    println!("ISLAND dark {dark} {opacity} {what} {ink:?} {least:.2}");
+                    assert!(least >= READS, "dark {dark}, {opacity}: {what} {least}");
+                }
+                let card = side(dark).sheet.card;
+                for (what, ink) in [("secondary", glass.open_muted().0), ("faint", glass.open_muted().1)] {
+                    let grounds = [Color::BLACK, Color::WHITE].map(|behind| atop(glass.card(0.0), behind));
+                    let least = grounds.iter().flat_map(|g| [contrast(ink, *g), contrast(ink, atop(card, *g))]).fold(f64::MAX, f64::min);
+                    println!("ISLAND open dark {dark} {opacity} {what} {ink:?} {least:.2}");
+                    assert!(least >= READS, "open, dark {dark}, {opacity}: {what} {least}");
+                }
+            }
+        }
     }
 
     /// The Buds' green over the pill at 0.74, at rest and under the pointer,

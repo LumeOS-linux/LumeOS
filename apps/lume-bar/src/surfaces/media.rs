@@ -26,7 +26,7 @@ use lume_ui::text::Style;
 use lume_ui::{anim, palette};
 
 use super::clipboard::picker::Skin;
-use super::kit::nevoa;
+use super::kit::{self, nevoa};
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::{F7_SCALE, Look, symbols};
 
@@ -597,7 +597,8 @@ fn fmt_time_us(us: i64) -> String {
 
 fn cover_view<'a>(look: &Look, art: Option<&PathBuf>) -> Element<'a, Msg> {
     let (mat, edge, edge_w, radius) = if nevoa() {
-        (look.control.chosen, look.control.line, 1.0, Skin::of(look).picture)
+        let skin = Skin::of(look);
+        (skin.mat, skin.mat_edge, 1.0, skin.picture)
     } else {
         let mix = |dark: f32, light: f32| palette::over(look.card.bg, look.accent, if look.dark { dark } else { light });
         (mix(0.26, 0.18), mix(0.40, 0.30), 0.5, COVER_RADIUS)
@@ -611,7 +612,7 @@ fn cover_view<'a>(look: &Look, art: Option<&PathBuf>) -> Element<'a, Msg> {
             .border_radius([radius; 4])
             .into(),
         None => {
-            let accent = look.accent;
+            let accent = kit::accent_ink(look, mat);
             let note_sz = (26.0 * F7_SCALE).round();
             container(
                 svg(symbols::get("music_note"))
@@ -688,7 +689,7 @@ fn source_button<'a>(look: &Look) -> Element<'a, Msg> {
 /// A round button's veil under the pointer, and pressed.
 fn veils(look: &Look) -> (Color, Color) {
     if nevoa() {
-        return (look.control.fill_2, look.control.fill);
+        return (look.control.hover, look.control.pressed);
     }
     (look.hover, palette::over(look.hover, if look.dark { Color::WHITE } else { Color::BLACK }, 0.07))
 }
@@ -709,7 +710,13 @@ fn island_btn<'a>(
     x_offset: f32,
     on_press: Msg,
 ) -> Element<'a, Msg> {
-    let base_fg = if active { look.accent } else { look.fg };
+    let (hover, pressed) = veils(look);
+    // A mode that is on: a gray plate, and its symbol as a check is drawn.
+    let base_fg = match active {
+        true if nevoa() => look.mark(),
+        true => look.accent,
+        false => look.fg,
+    };
     let icon_color = if enabled { base_fg } else { palette::over(look.card.bg, base_fg, 0.35) };
 
     let glyph: Element<'a, Msg> = match icon {
@@ -726,10 +733,9 @@ fn island_btn<'a>(
     };
 
     let radius = size / 2.0;
-    let (hover, pressed) = veils(look);
     let [accent_soft, accent_hover, accent_pressed] = if nevoa() {
-        let chosen = look.control.chosen;
-        [chosen, palette::atop(look.control.fill, chosen), chosen]
+        let c = &look.control;
+        [c.row_on, c.row_on_hover, c.row_on_pressed]
     } else {
         let mix = |dark: f32, light: f32| palette::over(look.card.bg, look.accent, if look.dark { dark } else { light });
         [mix(0.22, 0.10), mix(0.30, 0.18), mix(0.36, 0.24)]
