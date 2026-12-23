@@ -435,18 +435,24 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Line<'_, M> {
             child.as_widget_mut().layout(&mut tree.children[i], renderer, &limits)
         };
         // Their own width is asked for only where it counts.
-        let asked: Vec<f32> = if self.shared {
-            vec![0.0; self.children.len()]
+        let mut asked: Vec<Option<layout::Node>> = if self.shared {
+            self.children.iter().map(|_| None).collect()
         } else {
             let max = self.max.min(limits.max().width);
-            self.children.iter_mut().enumerate().map(|(i, c)| lay(i, c, 0.0, max).size().width).collect()
+            self.children.iter_mut().enumerate().map(|(i, c)| Some(lay(i, c, 0.0, max))).collect()
         };
-        let widths = widths(&asked, room, self.max, self.shared);
+        let own: Vec<f32> = asked.iter().map(|node| node.as_ref().map_or(0.0, |node| node.size().width)).collect();
+        let widths = widths(&own, room, self.max, self.shared);
         let mut x = 0.0;
         let nodes = self.children.iter_mut().enumerate().map(|(i, c)| {
-            let node = lay(i, c, if self.shared { widths[i] } else { 0.0 }, widths[i]).move_to(Point::new(x, 0.0));
+            // One that has all it asked for stays as it was laid. Laid again
+            // in that very width, what is taken off for the × and the sides
+            // may leave its name a last bit less than it had, and cut it.
+            let node = asked[i].take().filter(|_| widths[i] >= own[i]);
+            let node = node.unwrap_or_else(|| lay(i, c, if self.shared { widths[i] } else { 0.0 }, widths[i]));
+            let at = Point::new(x, 0.0);
             x += widths[i] + self.gap;
-            node
+            node.move_to(at)
         });
         let nodes: Vec<_> = nodes.collect();
         let width = if self.shared { limits.max().width } else { (x - self.gap).max(0.0) };
