@@ -171,7 +171,7 @@ pub fn card<'a>(
     rows: Vec<Row<'a>>,
     width: f32,
     hover: Option<u8>,
-    on_hover: impl Fn(Hover) -> Message,
+    on_hover: impl Fn(Hover) -> Message + 'a,
 ) -> Element<'a, Message> {
     card_capped(rows, width, hover, None, on_hover)
 }
@@ -181,10 +181,10 @@ pub fn card_capped<'a>(
     width: f32,
     hover: Option<u8>,
     max_height: Option<f32>,
-    on_hover: impl Fn(Hover) -> Message,
+    on_hover: impl Fn(Hover) -> Message + 'a,
 ) -> Element<'a, Message> {
     if look::nevoa() {
-        return new_card(rows, width, max_height, on_hover);
+        return new_card(rows, width, hover, max_height, on_hover);
     }
     let lead = rows.iter().any(Row::has_lead);
     let theme = cosmic::theme::active();
@@ -318,18 +318,23 @@ pub fn card_capped<'a>(
         .into()
 }
 
-/// The menu of `rows` as lume-ui draws it. Its rows light up on their own:
-/// `on_hover` hears only that the pointer left.
-fn new_card<'a>(rows: Vec<Row<'a>>, width: f32, max_height: Option<f32>, on_hover: impl Fn(Hover) -> Message) -> Element<'a, Message> {
-    widget::mouse_area(new_menu(rows, width, max_height))
+/// The menu of `rows` as lume-ui draws it. One row is lit: the pointer's, or
+/// with the pointer out of the card the one whose submenu is open.
+fn new_card<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<u8>, max_height: Option<f32>, on_hover: impl Fn(Hover) -> Message + 'a) -> Element<'a, Message> {
+    let left = on_hover(Hover::Exit);
+    // The row there is over the lines is no line.
+    let over = rows.iter().filter(|r| matches!(r, Row::Widget(..))).count();
+    let menu = new_menu(rows, width, hover.and_then(|row| usize::from(row).checked_sub(over)), max_height)
+        .on_pointer(move |line| on_hover(Hover::Enter((line + over) as u8, None)));
+    widget::mouse_area(menu)
         .on_press(Message::None)
         .on_right_press(Message::None)
         .on_scroll(|_| Message::None)
-        .on_exit(on_hover(Hover::Exit))
+        .on_exit(left)
         .into()
 }
 
-fn new_menu<'a>(rows: Vec<Row<'a>>, width: f32, max_height: Option<f32>) -> lume_ui::shell::menu::Menu<'a, Message> {
+fn new_menu<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<usize>, max_height: Option<f32>) -> lume_ui::shell::menu::Menu<'a, Message> {
     use lume_ui::shell::menu;
     let glyph = |s| lume_ui::symbol::symbol(s, 14.0, cosmic::iced::font::Weight::Normal);
     let mut above = None;
@@ -368,7 +373,7 @@ fn new_menu<'a>(rows: Vec<Row<'a>>, width: f32, max_height: Option<f32>) -> lume
         });
     }
     let over = above.as_ref().map_or(0.0, |(_, height)| *height);
-    let mut menu = menu::menu(lines, look::popup_palette()).width(width).marks_left().lit(open_row);
+    let mut menu = menu::menu(lines, look::popup_palette()).width(width).marks_left().lit(hover.or(open_row));
     if let Some((content, height)) = above {
         menu = menu.above(content, height);
     }
@@ -440,17 +445,21 @@ mod tests {
         if !look::nevoa() {
             return;
         }
-        let (all, menu) = (rows(), new_menu(rows(), NEW_W, None));
+        let (all, menu) = (rows(), new_menu(rows(), NEW_W, None, None));
         assert_eq!(menu.height(), row_top(&all, all.len()) + CARD_PAD);
         // The widget is over the lines: they are one place earlier.
         for i in 1..all.len() {
             assert_eq!(menu.line_y(i - 1), row_top(&all, i), "row {i}");
         }
-        assert_eq!(new_menu(rows(), NEW_W, Some(120.0)).height(), 120.0);
+        assert_eq!(new_menu(rows(), NEW_W, None, Some(120.0)).height(), 120.0);
     }
 
     /// What the card sends for `events`, each with the pointer where it is.
     fn sent(events: &[(cosmic::iced::Event, cosmic::iced::Point)]) -> Vec<Message> {
+        sent_by(events, |_| Message::None)
+    }
+
+    fn sent_by(events: &[(cosmic::iced::Event, cosmic::iced::Point)], on_hover: fn(Hover) -> Message) -> Vec<Message> {
         use cosmic::iced::core::renderer::Headless;
         use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
         use cosmic::iced::{Size, mouse};
@@ -458,7 +467,7 @@ mod tests {
         let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
         let all = rows();
         let size = Size::new(NEW_W, row_top(&all, all.len()) + CARD_PAD);
-        let card = card(all, NEW_W, None, |_| Message::None);
+        let card = card(all, NEW_W, None, on_hover);
         let mut ui = UserInterface::build(card, size, Cache::default(), &mut renderer);
         let mut messages = Vec::new();
         for (event, at) in events {
@@ -496,6 +505,21 @@ mod tests {
         assert!(sent(&[(press.clone(), open), (release.clone(), check)]).is_empty());
         let chosen = sent(&[(press, open), (release, open)]);
         assert!(matches!(&chosen[..], [Message::MenuAction(m)] if matches!(**m, Message::Open)), "{chosen:?}");
+    }
+
+    /// The pointer tells its row by the place the program knows it by.
+    #[test]
+    fn the_pointer_lights_the_row_it_is_on() {
+        use cosmic::iced::{Event, Point, mouse::Event::CursorMoved};
+        if !look::nevoa() {
+            return;
+        }
+        let all = rows();
+        for row in [3, 5, 6] {
+            let at = Point::new(NEW_W / 2.0, row_top(&all, row) + ROW_H / 2.0);
+            let told = sent_by(&[(Event::Mouse(CursorMoved { position: at }), at)], |h| Message::MenuHover(crate::menu::Pane::Main, h));
+            assert!(matches!(&told[..], [Message::MenuHover(_, Hover::Enter(r, _))] if usize::from(*r) == row), "{row}: {told:?}");
+        }
     }
 
     #[test]

@@ -711,6 +711,8 @@ pub enum Message {
     PathInput(String),
     PathComplete,
     PathPick(usize),
+    /// The pointer moved on a suggestion: it is the one picked, as with ↑/↓.
+    PathPoint(usize),
     PathSubmit,
     PathListed(u64, PathBuf, Vec<String>),
     Mount(MounterKey, MounterItem),
@@ -2070,6 +2072,11 @@ impl App {
                         vec![widget::text_input::focus(id.clone()), widget::text_input::move_cursor_to_end(id)];
                     tasks.extend(request.map(list_task));
                     return Task::batch(tasks);
+                }
+            }
+            Message::PathPoint(i) => {
+                if let Some(edit) = &mut self.path_edit {
+                    edit.selected = Some(i);
                 }
             }
             Message::PathPick(i) => {

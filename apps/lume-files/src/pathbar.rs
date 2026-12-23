@@ -264,7 +264,7 @@ impl PathEdit {
             };
             // Over the folder, in the window: nothing shows through it.
             let lines = self.suggestions.iter().enumerate().map(line).collect();
-            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.selected).view());
+            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.selected).on_pointer(Message::PathPoint).view());
         }
         let rows = self
             .suggestions
