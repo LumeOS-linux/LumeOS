@@ -240,3 +240,17 @@ fn a_password_is_drawn_as_its_mask_whatever_was_done_to_it() {
         assert!(what == "empty" || apart(letters, mask).is_some(), "{what}");
     }
 }
+
+#[test]
+fn zz_why() {
+    let clicked = std::thread::spawn(|| {
+        let new = <Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let mut f = Field { value: "\u{2022}".into(), password: false, size: 22.0, weight: Weight::Normal, copied: Copied(String::new()), renderer, cache: Some(Cache::default()) };
+        f.see(Some(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))));
+        f.see(Some(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))))
+    }).join().unwrap();
+    let typed = told(false, ["\u{2022}"; 3], "x").swap_remove(1).1;
+    let columns = |a: &[u8]| (0..600usize).filter(|x| (20..60).any(|y| a[(y * 600 + x) * 4] > 150)).collect::<Vec<_>>();
+    println!("WHY {:?}\ntyped {:?}\nclicked {:?}", apart(&typed, &clicked), columns(&typed), columns(&clicked));
+}
