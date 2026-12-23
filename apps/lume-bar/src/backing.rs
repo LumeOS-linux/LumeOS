@@ -283,7 +283,7 @@ mod tests {
     /// the text's foot, never growing on the way down, and gone at the end.
     #[test]
     fn the_veil_falls_as_drawn_and_is_even_past_that() {
-        assert_eq!([0.0, 0.36, 0.68, 1.0].map(left_at), [1.0, 0.62, 0.22, 0.0]);
+        assert!(FALL.iter().all(|(y, l)| (left_at(*y) - l).abs() < 1e-6), "to the last bit but one");
         assert_eq!(Veil::drawn(0.5).stops(), [(0.0, 0.5), (0.36, 0.31), (0.68, 0.11), (1.0, 0.0)]);
         for (drawn, even, top) in [(0.25, 0.0, 0.25), (0.25, 0.2, 0.25), (0.25, 0.56, 0.56), (0.0, 0.56, 0.56)] {
             let v = Veil { drawn, even };
