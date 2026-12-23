@@ -134,6 +134,14 @@ fn recolour(look: &Look, svg: &str, table: &Table) -> Result<String, String> {
             out.push_str(tag);
             continue;
         }
+        // Inkscape's own window, with a colour for its desk.
+        if tag.starts_with("<sodipodi:") {
+            if !tag.ends_with("/>") {
+                open.push(None);
+            }
+            out.push_str(tag);
+            continue;
+        }
         let part = id(tag).or(open.last().copied().flatten());
         colours(look, tag, part, table, &mut out)?;
         if !tag.ends_with("/>") {
@@ -228,10 +236,11 @@ mod tests {
             let svg = drawing(&look).unwrap();
             let shape = |svg: &str| svg.lines().map(|l| l.split('#').next().unwrap().to_string()).collect::<Vec<_>>();
             assert_eq!(shape(&svg), shape(old), "dark {dark}: the drawing itself changed");
+            let drawn: String = svg.lines().filter(|l| !["pagecolor", "bordercolor", "deskcolor"].iter().any(|k| l.contains(k))).collect();
             for color in ["#3584e4", "#4990e7", "#ebebed", "#2e2e32"] {
                 // The colours of the old look, unless a token is the same.
                 let ours = look.colors().iter().any(|(_, c)| c.hex().eq_ignore_ascii_case(color));
-                assert!(ours || !svg.contains(color), "dark {dark}: {color} was left");
+                assert!(ours || !drawn.contains(color), "dark {dark}: {color} was left");
             }
         }
     }
