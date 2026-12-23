@@ -152,16 +152,12 @@ fn the_shortcuts_of_a_field_do_what_they_did() {
     assert_eq!((cut.value.as_str(), cut.copied.0.as_deref()), ("", Some("one two")));
     cut.letter("v", CTRL, "\u{16}");
     assert_eq!(cut.value, "one two", "and Ctrl+V puts it back");
-    // The older keys for the same three. What Shift+Delete leaves in the field
-    // is not told here: it takes one letter more, with or without this fix.
+    // The older keys for two of the three (Shift+Delete is below).
     let mut older = all(false);
     older.named(Named::Insert, Code::Insert, CTRL);
     assert_eq!((older.value.as_str(), older.copied.0.as_deref()), ("one two", Some("one two")), "Ctrl+Insert");
     older.copied.0 = Some("three".into());
     assert_eq!(older.named(Named::Insert, Code::Insert, Modifiers::SHIFT).value, "three", "Shift+Insert");
-    let mut cut = all(false);
-    cut.named(Named::Delete, Code::Delete, Modifiers::SHIFT);
-    assert_eq!(cut.copied.0.as_deref(), Some("one two"), "Shift+Delete");
     let mut secret = all(true);
     secret.letter("c", CTRL, "\u{3}").letter("x", CTRL, "\u{18}");
     assert_eq!((secret.value.as_str(), secret.copied.0.as_deref()), ("one two", None), "a password is not copied");
@@ -183,4 +179,36 @@ fn ctrl_still_goes_by_words() {
     let mut start = field(false);
     start.named(Named::Home, Code::Home, NONE).named(Named::ArrowRight, Code::ArrowRight, CTRL).letter("e", NONE, "e");
     assert!(["onee two", "one etwo"].contains(&start.value.as_str()), "{}", start.value);
+}
+
+/// Cut by either pair of keys, a selection leaves the field whole and is what
+/// was copied, wherever it stood; Shift+Insert puts it back.
+#[test]
+fn shift_delete_cuts_the_selection_as_ctrl_x_does() {
+    for old_keys in [true, false] {
+        // From the end: this many to the left, then this many selected.
+        for (left, selected, stays, taken) in [(0, 3, "one ", "two"), (2, 3, "onwo", "e t"), (4, 3, " two", "one"), (0, 7, "", "one two")] {
+            let mut field = Field::new("one two", false);
+            for (times, held) in [(left, NONE), (selected, Modifiers::SHIFT)] {
+                for _ in 0..times {
+                    field.named(Named::ArrowLeft, Code::ArrowLeft, held);
+                }
+            }
+            if old_keys {
+                field.named(Named::Delete, Code::Delete, Modifiers::SHIFT);
+            } else {
+                field.letter("x", CTRL, "\u{18}");
+            }
+            assert_eq!((field.value.as_str(), field.copied.0.as_deref()), (stays, Some(taken)), "Shift+Delete: {old_keys}");
+            assert_eq!(field.named(Named::Insert, Code::Insert, Modifiers::SHIFT).value, "one two", "Shift+Delete: {old_keys}");
+        }
+    }
+    // With nothing selected it is Delete, and a password goes but is not copied.
+    let delete = |password, before: Named, code, held| {
+        let mut field = Field::new("one two", password);
+        field.named(before, code, held).named(Named::Delete, Code::Delete, Modifiers::SHIFT);
+        (field.value.clone(), field.copied.0.clone())
+    };
+    assert_eq!(delete(false, Named::Home, Code::Home, NONE), ("ne two".into(), None));
+    assert_eq!(delete(true, Named::Home, Code::Home, Modifiers::SHIFT), (String::new(), None));
 }
