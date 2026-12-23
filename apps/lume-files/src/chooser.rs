@@ -368,7 +368,7 @@ impl ChooserState {
         let dark = theme.cosmic().is_dark;
         let fg: Color = theme.cosmic().on_bg_color().into();
         let accent: Color = theme.cosmic().accent_color().into();
-        let dim = Color { a: if dark { 0.58 } else { 0.54 }, ..fg };
+        let dim = if look::nevoa() { look::palette().fg_subtle } else { Color { a: if dark { 0.58 } else { 0.54 }, ..fg } };
         let divider = Color { a: if dark { 0.11 } else { 0.09 }, ..fg };
         let bg = if dark {
             Color::from_rgb8(0x1E, 0x20, 0x28)
@@ -512,6 +512,11 @@ impl ChooserState {
             .spacing(10)
             .width(Length::Fill);
 
+        if look::nevoa() {
+            let bar = widget::container(content).padding([11.0, 16.0]).width(Length::Fill);
+            return widget::column::with_capacity(2).push(look::rule()).push(bar).width(Length::Fill).into();
+        }
+
         let bar = widget::container(content)
             .padding(Padding::from([11.0, 16.0]))
             .width(Length::Fill)
@@ -543,6 +548,18 @@ impl ChooserState {
     pub fn filter_menu_view(&self) -> Option<Element<'_, Message>> {
         if !self.filter_menu_open || self.req.filters.is_empty() {
             return None;
+        }
+        if look::nevoa() {
+            use lume_ui::shell::menu;
+            let row = |label: &str, chosen: bool, target| -> menu::Line<'_, Message> {
+                menu::item(label.to_string(), Message::Chooser(Event::SelectFilter(target))).checked(chosen).into()
+            };
+            let named = self.req.filters.iter().enumerate();
+            let mut lines: Vec<_> = named.map(|(i, f)| row(&f.name, self.active_filter == Some(i), Some(i))).collect();
+            if self.has_all_files_fallback {
+                lines.push(row("All Files", self.active_filter.is_none(), None));
+            }
+            return Some(menu::menu(lines, look::palette()).marks_left().width(240.0).view());
         }
         let theme = cosmic::theme::active();
         let dark = theme.cosmic().is_dark;

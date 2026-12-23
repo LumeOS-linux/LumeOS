@@ -218,8 +218,8 @@ pub fn glyph_button<'a>(glyph: impl Into<Element<'a, Message>>, side: f32, messa
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |focused, _| style(None, focused)),
             disabled: Box::new(move |_| style(None, false)),
-            hovered: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
-            pressed: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
+            hovered: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
+            pressed: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
         })
         .on_press_maybe(message)
         .into()
@@ -287,7 +287,12 @@ pub fn small_button<'a>(label: &'a str, stops: bool, message: Message) -> Elemen
 
 /// What is typed in.
 pub fn field(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
-    if nevoa() { lume_ui::shell::field::field(input, false, palette()) } else { input }
+    field_of(input, false)
+}
+
+/// The same; `wrong` when what is in it is.
+pub fn field_of(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
+    if nevoa() { lume_ui::shell::field::field(input, wrong, palette()) } else { input }
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use cosmic::widget;
 
 use crate::Message;
 use crate::layout::{Layout, View};
+use crate::look;
 use crate::menu_ui::{self, Hover, Row, Sub};
 use crate::starred::Starred;
 use crate::tab::Tab;
@@ -503,6 +504,24 @@ fn sub_rows<'a>(sub: Sub, tab: &Tab, templates: &[Template], open_with: &[AppCho
 fn icon_size<'a>(can_out: bool, can_in: bool) -> Element<'a, Message> {
     use cosmic::iced::{Background, Border, Color};
     use lume_ui::symbol::{sym, symbol};
+
+    if look::nevoa() {
+        let step = |s, on: bool, message| {
+            look::glyph_button(symbol(s, 12.0, cosmic::iced::font::Weight::Normal), 26.0, on.then_some(message))
+        };
+        let steps = widget::row::with_capacity(2)
+            .push(step(sym::MINUS, can_out, Message::ZoomOut))
+            .push(step(sym::PLUS, can_in, Message::ZoomIn))
+            .spacing(2);
+        let row = widget::row::with_capacity(2)
+            .push(lume_ui::text::text("Icon Size", lume_ui::text::Style::Row).width(Length::Fill))
+            .push(lume_ui::shell::sheet::inset(steps, look::popup_palette()))
+            .align_y(Alignment::Center);
+        return widget::container(row)
+            .center_y(Length::Fill)
+            .padding([0.0, menu_ui::metrics::TEXT_PAD_R, 0.0, menu_ui::metrics::TEXT_PAD_L])
+            .into();
+    }
 
     let step_btn = |s: lume_ui::symbol::Symbol, enabled: bool, msg: Option<Message>, radius: [f32; 4]| {
         let glyph = widget::container(symbol(s, 11.5, cosmic::iced::font::Weight::Semibold))

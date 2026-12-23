@@ -14,7 +14,10 @@ use cosmic::Element;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget;
 
+use lume_ui::text::Style;
+
 use crate::Message;
+use crate::look;
 
 /// Tahoe's menu measures: the suite's (`lume_ui::tokens::menu`) and the
 /// Files' own few on top.
@@ -29,6 +32,8 @@ pub mod metrics {
     pub const ACCEL_GAP: f32 = 28.0;
     /// Uniform fixed card width across all menus regardless of item label length.
     pub const FIXED_W: f32 = 248.0;
+    /// The same in the new look, which spells the shortcuts in words.
+    pub const NEW_W: f32 = 276.0;
 }
 use metrics::*;
 
@@ -140,7 +145,7 @@ fn sf_glyph<'a>(s: lume_ui::symbol::Symbol, size: f32, weight: cosmic::iced::fon
 
 /// Uniform fixed card width regardless of text length (long labels truncate cleanly).
 pub fn natural_width(_rows: &[Row<'_>]) -> f32 {
-    FIXED_W
+    if look::nevoa() { NEW_W } else { FIXED_W }
 }
 
 /// How far down the card row `index` starts (for a cascade beside it).
@@ -151,6 +156,7 @@ pub fn row_top(rows: &[Row<'_>], index: usize) -> f32 {
             .take(index)
             .map(|row| match row {
                 Row::Separator => 2.0 * SEP_GAP + SEP_H,
+                Row::Section(_) if look::nevoa() => Style::Subheadline.line_height() + CARD_PAD,
                 Row::Section(_) => SECTION_H,
                 Row::Widget(_, h) => *h,
                 _ => ROW_H,
@@ -177,6 +183,9 @@ pub fn card_capped<'a>(
     max_height: Option<f32>,
     on_hover: impl Fn(Hover) -> Message,
 ) -> Element<'a, Message> {
+    if look::nevoa() {
+        return new_card(rows, width, max_height, on_hover);
+    }
     let lead = rows.iter().any(Row::has_lead);
     let theme = cosmic::theme::active();
     let (fg, grey, on_accent) = (fg(&theme), grey(&theme), on_accent(&theme));
@@ -238,13 +247,7 @@ pub fn card_capped<'a>(
                 if !accel.is_empty() {
                     line = line.push(text(accel, grey_c));
                 }
-                // A choice made in place (a sort, a toggle) leaves the menu
-                // open, as the Finder's view options do.
-                let message = message.map(|m| match m {
-                    Message::MenuStay(inner) => *inner,
-                    m => Message::MenuAction(Box::new(m)),
-                });
-                lit_row(line.into(), lit, false, message)
+                lit_row(line.into(), lit, false, message.map(chosen))
             }
             Row::Sub { label, icon, sub, open } => {
                 // Only one solid accent row at a time: when a submenu is open
@@ -315,6 +318,75 @@ pub fn card_capped<'a>(
         .into()
 }
 
+/// The menu of `rows` as lume-ui draws it. Its rows light up on their own:
+/// `on_hover` hears only that the pointer left.
+fn new_card<'a>(rows: Vec<Row<'a>>, width: f32, max_height: Option<f32>, on_hover: impl Fn(Hover) -> Message) -> Element<'a, Message> {
+    widget::mouse_area(new_menu(rows, width, max_height))
+        .on_press(Message::None)
+        .on_right_press(Message::None)
+        .on_scroll(|_| Message::None)
+        .on_exit(on_hover(Hover::Exit))
+        .into()
+}
+
+fn new_menu<'a>(rows: Vec<Row<'a>>, width: f32, max_height: Option<f32>) -> lume_ui::shell::menu::Menu<'a, Message> {
+    use lume_ui::shell::menu;
+    let glyph = |s| lume_ui::symbol::symbol(s, 14.0, cosmic::iced::font::Weight::Normal);
+    let mut above = None;
+    let mut open_row = None;
+    let mut lines: Vec<menu::Line<'a, Message>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        lines.push(match row {
+            Row::Separator => menu::separator(),
+            Row::Section(title) => menu::header(title),
+            // The one there is comes first, over the lines.
+            Row::Widget(content, height) => {
+                above = Some((content, height));
+                continue;
+            }
+            Row::Action { label, icon, accel, message, check } => {
+                let enabled = message.is_some();
+                let mut item = menu::item(label, message.map_or(Message::None, chosen)).enabled(enabled).checked(check == Some(true));
+                if let Some(icon) = icon.filter(|_| check != Some(true)) {
+                    item = item.icon(glyph(icon));
+                }
+                if !accel.is_empty() {
+                    item = item.key(accel);
+                }
+                item.into()
+            }
+            Row::Sub { label, icon, sub, open } => {
+                if open {
+                    open_row = Some(lines.len());
+                }
+                let mut item = menu::item(label, Message::MenuSubToggle(sub)).sub();
+                if let Some(icon) = icon {
+                    item = item.icon(glyph(icon));
+                }
+                item.into()
+            }
+        });
+    }
+    let over = above.as_ref().map_or(0.0, |(_, height)| *height);
+    let mut menu = menu::menu(lines, look::popup_palette()).width(width).marks_left().lit(open_row);
+    if let Some((content, height)) = above {
+        menu = menu.above(content, height);
+    }
+    match max_height {
+        Some(most) => menu.scroll((most - 2.0 * CARD_PAD - over).max(ROW_H)),
+        None => menu,
+    }
+}
+
+/// What choosing a row sends. A choice made in place (a sort, a toggle)
+/// leaves the menu open, as the Finder's view options do.
+fn chosen(message: Message) -> Message {
+    match message {
+        Message::MenuStay(inner) => *inner,
+        message => Message::MenuAction(Box::new(message)),
+    }
+}
+
 /// A row's highlight: solid accent when `lit`, soft neutral tint when `soft`.
 fn lit_row<'a>(line: Element<'a, Message>, lit: bool, soft: bool, on_press: Option<Message>) -> Element<'a, Message> {
     let row = widget::container(line)
@@ -342,5 +414,44 @@ fn lit_row<'a>(line: Element<'a, Message>, lit: bool, soft: bool, on_press: Opti
     match on_press {
         Some(m) => area.on_press(m).into(),
         None => area.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lume_ui::symbol::sym;
+
+    fn rows<'a>() -> Vec<Row<'a>> {
+        vec![
+            Row::Widget(widget::Space::new().into(), 35.0),
+            Row::Separator,
+            Row::Section("Sort By"),
+            Row::check("A-Z", "", true, Message::None),
+            Row::disabled("No Templates", ""),
+            Row::sub_icon("Share", sym::EYE, Sub::Share, true),
+            Row::action_icon("Open", sym::EYE, "Enter", Message::Open),
+        ]
+    }
+
+    /// The popup is made as big as `row_top` says, before it is drawn.
+    #[test]
+    fn a_menu_is_as_tall_as_its_popup() {
+        if !look::nevoa() {
+            return;
+        }
+        let (all, menu) = (rows(), new_menu(rows(), NEW_W, None));
+        assert_eq!(menu.height(), row_top(&all, all.len()) + CARD_PAD);
+        // The widget is over the lines: they are one place earlier.
+        for i in 1..all.len() {
+            assert_eq!(menu.line_y(i - 1), row_top(&all, i), "row {i}");
+        }
+        assert_eq!(new_menu(rows(), NEW_W, Some(120.0)).height(), 120.0);
+    }
+
+    #[test]
+    fn what_a_row_sends_is_the_same_in_both_looks() {
+        assert!(matches!(chosen(Message::Open), Message::MenuAction(m) if matches!(*m, Message::Open)));
+        assert!(matches!(chosen(Message::MenuStay(Box::new(Message::ToggleHidden))), Message::ToggleHidden));
     }
 }
