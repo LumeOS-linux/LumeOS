@@ -133,7 +133,7 @@ pub fn look_for(namespace: &str, base: &Palette) -> Option<Palette> {
     let mut tones = tones();
     tones.shell = base.popup_tone();
     let tone = tones.tone(namespace, Instant::now()).unwrap_or(tones.shell);
-    Some(base.popup_look(tone))
+    Some(base.popup_look(tone).on_sheet())
 }
 
 /// What is known of lume-comp's material: not asked yet, it has it, it has
@@ -149,11 +149,11 @@ const ASK_AGAIN: Duration = Duration::from_secs(10);
 const ASK_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// What lume-comp said of its material, from a client that follows it
-/// (`popup_tones` answered `ok` or not, or lume-comp went away). Whether that
-/// changed what was known.
-pub fn confirm(has: bool) -> bool {
-    // It may be another lume-comp: asked again what a popup is by default.
-    *DEFAULT.lock().unwrap_or_else(PoisonError::into_inner) = Told::Unknown;
+/// (`popup_tones` answered `ok` or not, or lume-comp went away), with the
+/// `popup_default` of the same answer. Whether that changed what was known of
+/// the material.
+pub fn confirm(has: bool, popup_default: Option<f32>) -> bool {
+    told_default(popup_default);
     known(has)
 }
 
@@ -182,21 +182,21 @@ pub fn material_confirmed() -> bool {
 fn ask_comp() -> bool {
     let Some(line) = ask_tones() else { return false };
     WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
-    *DEFAULT.lock().unwrap_or_else(PoisonError::into_inner) = Told::Said(popup_default(&line));
+    told_default(popup_default(&line));
     has_material(&line)
 }
 
 /// How opaque lume-comp takes a popup's card for while settings.json does not
-/// say: what it told, if it told one.
-#[derive(Clone, Copy)]
-enum Told {
-    Unknown,
-    /// Asked in vain, not to be asked again before [`ASK_AGAIN`].
-    Silent(Instant),
-    Said(Option<f32>),
+/// say: what the lume-comp that has the material told with it, if it did.
+static DEFAULT: Mutex<Option<f32>> = Mutex::new(None);
+
+fn told_default(opacity: Option<f32>) {
+    *DEFAULT.lock().unwrap_or_else(PoisonError::into_inner) = sound(opacity);
 }
 
-static DEFAULT: Mutex<Told> = Mutex::new(Told::Unknown);
+fn sound(opacity: Option<f32>) -> Option<f32> {
+    opacity.filter(|o| *o > 0.0 && *o <= 1.0)
+}
 
 /// How opaque a popup's card is, from the value of settings.json
 /// `popup_transparency`; None: opaque, without the material (Blur off, a
@@ -212,22 +212,12 @@ pub fn popup_opacity(value: Option<&serde_json::Value>, blur_enabled: bool) -> O
 }
 
 fn comp_default() -> Option<f32> {
-    let mut told = DEFAULT.lock().unwrap_or_else(PoisonError::into_inner);
-    let ask = match *told {
-        Told::Said(opacity) => return opacity,
-        Told::Silent(at) => at.elapsed() >= ASK_AGAIN,
-        Told::Unknown => true,
-    };
-    if ask {
-        *told = ask_tones().map_or_else(|| Told::Silent(Instant::now()), |line| Told::Said(popup_default(&line)));
-    }
-    if let Told::Said(opacity) = *told { opacity } else { None }
+    *DEFAULT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn popup_default(answer: &str) -> Option<f32> {
     let v: serde_json::Value = serde_json::from_str(answer.trim()).ok()?;
-    let opacity = v.get("popup_default")?.as_f64()? as f32;
-    (opacity > 0.0 && opacity <= 1.0).then_some(opacity)
+    Some(v.get("popup_default")?.as_f64()? as f32)
 }
 
 static WINDOW_GLASS: AtomicU8 = AtomicU8::new(UNKNOWN);
@@ -252,6 +242,10 @@ pub fn window_glass_confirmed() -> bool {
 }
 
 fn has_window_glass(answer: &str) -> bool {
+    says_window_glass(answer) && has_material(answer)
+}
+
+fn says_window_glass(answer: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(answer.trim())
         .is_ok_and(|v| v.get("window_glass").and_then(serde_json::Value::as_bool) == Some(true))
 }
@@ -273,11 +267,16 @@ fn ask_tones() -> Option<String> {
 
 /// Whether lume-comp's answer to `popup_tones` says it has the material: an
 /// older one refuses the request (`ok` false).
+///
+/// And that it is this one's: `popup_glass` is the hash of the values its
+/// glass was built with (`lume_tokens::values::popup_glass::STAMP`). With
+/// other values the card and the glass under it would not agree, so there is
+/// none and the popups are solid.
 pub fn has_material(answer: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(answer.trim())
-        .ok()
-        .and_then(|v| v.get("ok")?.as_bool())
-        .unwrap_or(false)
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(answer.trim()) else { return false };
+    // Something that is no hash is not this one's.
+    let theirs = v.get("popup_glass").map(|t| t.as_str().unwrap_or_default());
+    v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) && lume_tokens::glass_agrees(theirs)
 }
 
 #[cfg(test)]
@@ -288,8 +287,11 @@ mod tests {
 
     #[test]
     fn only_a_lume_comp_that_says_so_has_glass_for_windows() {
-        assert!(has_window_glass("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n"));
-        assert!(!has_window_glass(r#"{"ok":true,"tones":[]}"#));
+        let stamp = lume_tokens::values::popup_glass::STAMP;
+        assert!(has_window_glass(&format!("{{\"ok\":true,\"window_glass\":true,\"popup_glass\":\"{stamp}\"}}\n")));
+        assert!(!has_window_glass(r#"{"ok":true,"window_glass":true,"popup_glass":"0123456789abcdef"}"#), "other values");
+        assert!(says_window_glass("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n"));
+        assert!(!says_window_glass(r#"{"ok":true,"tones":[]}"#));
         assert!(!has_window_glass(r#"{"ok":false,"error":"unknown op"}"#));
         assert!(!has_window_glass(""));
     }
@@ -352,7 +354,12 @@ mod tests {
 
     #[test]
     fn only_a_lume_comp_that_answers_ok_has_the_material() {
-        assert!(has_material(r#"{"ok":true,"tones":[]}"#));
+        let stamp = lume_tokens::values::popup_glass::STAMP;
+        assert!(has_material(&format!(r#"{{"ok":true,"popup_glass":"{stamp}","tones":[]}}"#)));
+        assert_eq!(has_material(r#"{"ok":true,"tones":[]}"#), lume_tokens::glass_agrees(None), "from before the hash");
+        assert!(!has_material(r#"{"ok":true,"popup_glass":"0123456789abcdef"}"#), "other values");
+        assert!(!has_material(r#"{"ok":true,"popup_glass":7}"#));
+        assert!(!has_material(&format!(r#"{{"ok":false,"popup_glass":"{stamp}"}}"#)));
         // An older lume-comp: the request is not one it knows.
         assert!(!has_material(r#"{"ok":false,"error":"invalid request: unknown variant `popup_tones`"}"#));
         assert!(!has_material(""));
@@ -363,7 +370,7 @@ mod tests {
     fn a_default_is_only_what_lume_comp_says() {
         assert_eq!(popup_default(r#"{"ok":true,"popup_default":0.55,"tones":[]}"#), Some(0.55));
         for silent in [r#"{"ok":true,"window_glass":true,"tones":[]}"#, r#"{"popup_default":"0.55"}"#, r#"{"popup_default":0}"#, r#"{"popup_default":7}"#, ""] {
-            assert_eq!(popup_default(silent), None, "{silent}");
+            assert_eq!(sound(popup_default(silent)), None, "{silent}");
         }
     }
 }

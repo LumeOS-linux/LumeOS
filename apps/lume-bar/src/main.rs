@@ -300,7 +300,7 @@ macro_rules! shared {
 fn ask_lens_tones(asked: u64) -> Task<Message> {
     cosmic::task::future(async move {
         let path = lume_wm::lume_comp::socket_path();
-        Message::LensTones(asked, lume_wm::lume_comp::popup_tones_at(&path).await.unwrap_or_default())
+        Message::LensTones(asked, lume_wm::lume_comp::popup_tones_at(&path).await.unwrap_or_default().tones)
     })
 }
 
@@ -1368,10 +1368,10 @@ impl Application for Bar {
                 surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
                 self.sync_bar_glyphs();
             }
-            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+            Message::ToneNews(lume_wm::ToneNews::Material { has, popup_default }) => {
                 // lume-comp came or went: it tells every tone again.
                 surfaces::tone::forget_all();
-                surfaces::tone::confirm(has);
+                surfaces::tone::confirm(has, popup_default);
                 let again = self.ask_lens_tones_again();
                 return Task::batch([again, self.update(Message::Look(read_look()))]);
             }
@@ -1781,7 +1781,10 @@ mod tests {
         assert!((bar_hairline(op, 0.0).a - 0.10).abs() < 1e-6, "light: black at 10 %");
         assert!(bar_hairline(op, 1.0).a <= ceiling && ceiling < 0.8 * 0.85 * op, "dark: under the ceiling");
         assert!((bar_hairline(1.0, 1.0).a - 0.35).abs() < 1e-6, "an opaque card: the preview's 35 %");
-        // The bar's look on the material: black ink at 86 % on the light glass.
+        if lume_ui::tokens::now().nevoa() {
+            return;
+        }
+        // The bar's look on today's material: black ink at 86 % on the light glass.
         let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
         let base = Look::new_with_blur(false, accent, 1.0, true).with_popup_material(Some(op));
         let bar = surfaces::tone::look_for(NAMESPACE, &base).expect("the bar is of the material");

@@ -121,9 +121,20 @@ circle_radius = 17.0
 inactive_tab = 0.6
 label = 0.55
 
-# The segmented control (`segmented`).
+# The segmented control (`shell::segmented`, and `segmented` until its last
+# program moves): a sunken track, the item in use raised in it.
 [segmented]
 height = 32.0
+radius = 16.0
+thumb_radius = 14.0
+gap = 0.0
+text = 13.0
+# In a row that has less room.
+small_height = 26.0
+small_radius = 13.0
+small_thumb_radius = 11.0
+small_pad_x = 10.0
+small_text = 11.5
 # Between the track and the thumb, all round.
 inset = 2.0
 # An item's left and right room.
@@ -241,6 +252,20 @@ text_pad_r = 13.0
 sep_gap = 5.0
 sep_h = 1.0
 font = 13.0
+# A row of a list to choose from; one that is off, of its opacity; the ›.
+tall_row_h = 30.0
+disabled = 0.4
+sub = 10.0
+# What the rows under it are of: over it, at its sides, under it.
+header_pad = [4.0, 10.0, 5.0]
+# The mark of what is on.
+check = 12.0
+# From the name to its shortcut, at least.
+key_gap = 18.0
+# As wide as a menu is until it is told, for its rows to be as one.
+width = 220.0
+# A row that says two things.
+double_row_h = 44.0
 
 # The shell's pieces (lumeos's QML, measured)
 
@@ -265,6 +290,60 @@ plate_pad = [15.0, 18.0]
 # A section title's height (`section_title`).
 section_title_h = 18.0
 
+# The button (`shell::button`), the only one there is to be: Settings' row
+# button until the other set. Its sizes: a row's or a toolbar's, a dense one,
+# the smallest, a dialog's.
+[control]
+height = 28.0
+height_small = 22.0
+height_tiny = 22.0
+height_large = 34.0
+# The label's side inset, and its size at the scale 1 of Text size.
+pad_x = 12.0
+pad_x_tight = 5.0
+text_tight = 11.0
+pad_x_small = 9.0
+pad_x_tiny = 9.0
+pad_x_large = 12.0
+text = 12.5
+text_small = 11.5
+text_tiny = 11.5
+text_large = 12.5
+radius = 9.0
+radius_small = 9.0
+radius_tiny = 9.0
+radius_large = 9.0
+# Between the icon and the label, and the icon's size.
+gap = 4.0
+icon = 12.0
+# A round one inside a field.
+height_inset = 24.0
+radius_inset = 12.0
+icon_inset = 14.0
+# Of a large one with nothing else.
+icon_large = 12.0
+# The two short shadows of a raised control (`palette.control.shadow`, `contact`).
+shadow_y = 1.0
+shadow_blur = 2.0
+contact_y = 2.0
+contact_blur = 6.0
+# The keyboard's focus: a ring of the accent this wide, this far out.
+focus_w = 2.5
+focus_gap = 2.0
+# What is off, as one with all that is on it (`Palette::off`), of its own
+# opacity: a button; any other control.
+disabled = 0.4
+dimmed = 0.45
+
+# What is typed in (`shell::field`).
+[field]
+height = 28.0
+radius = 9.0
+pad_x = 8.0
+text = 12.5
+edge_w = 0.5
+focus_w = 1.0
+
 # Popover rows (`shell::row`, `PopoverRow.qml`).
 [row]
 # Default row height (`Theme.qml`: `popoverRowH: 32`).
@@ -281,105 +360,78 @@ outer_pad_x = 6.0
 # The check mark's size (`PopoverRow.qml`: 15 × 0.9).
 check = 14.0
 
-# The dropdown (`shell::select`, `SettingsSelect.qml`).
+# The field that opens a list (`shell::select`): a raised control with the
+# choice in it and two arrows at its end.
 [select]
-# Field height (`SettingsSelect.qml`: `implicitHeight: 24`).
-field_height = 24.0
-# Field corner radius (LumeOS floating control).
-field_radius = 10.0
-# Open list corner radius (`Theme.qml`: `settingsRadius: 12`).
-list_radius = 12.0
-# Max list height before scrolling (`SettingsSelect.qml`: `Math.min(220, ...)`).
-max_list_height = 220.0
-# The field: dark rest and hover (text colour over the card), light
-# hover (text colour over white); its edge (text colour over the fill).
-field_dark_rest = 0.14
-field_dark_hover = 0.20
-field_light_hover = 0.07
-field_edge = { dark = 0.10, light = 0.10 }
-field_edge_w = 1.0
-# The field's insets (`leftMargin 10`, `rightMargin 4..6`), the chevron
-# and the gap before it.
-field_pad_l = 10.0
-field_pad_r = 6.0
-chevron = 16.0
-chevron_gap = 6.0
-# The open list: dark fill (text colour over the card; light is white),
-# shadow alpha, offset and blur, vertical padding, gap under the field.
-list_dark_fill = 0.08
-list_shadow = { dark = 0.25, light = 0.09 }
-list_shadow_y = 2.0
-list_shadow_blur = 10.0
-list_pad_y = 6.0
-list_gap = 4.0
-list_edge_w = 1.0
+pad_l = 12.0
+pad_r = 9.0
+gap = 8.0
+arrows = 13.0
 
-# The − / + stepper (`shell::stepper`, `SettingsStepper.qml`).
+# The − / + stepper (`shell::stepper`): the value between its two buttons, on
+# one plate.
 [stepper]
-# Diameter of each round button (`Theme.qml`: `settingsStepperButtonW/H: 30`).
-button_size = 30.0
-# Light buttons: rest, hover, pressed (text colour over the card; dark
-# takes the palette's button fills).
-light_rest = 0.10
-light_hover = 0.16
-light_pressed = 0.22
-# The button's hairline (text colour over its fill), and its width.
-edge = { dark = 0.07, light = 0.05 }
-edge_w = 0.5
-# Disabled: the number at 40 % over the card, the sign at 30 % over the button.
-disabled_text = 0.4
-disabled_sign = 0.30
-# The sign's size, the number's side inset, between number and buttons.
-sign = 10.0
-value_pad_x = 4.0
-spacing = 8.0
+height = 28.0
+radius = 9.0
+pad = [2.0, 3.0]
+button = 22.0
+button_radius = 6.5
+sign = 9.0
+# The value: at least this wide, its side inset and its size.
+value_min_w = 0.0
+value_pad_x = 7.0
+text = 12.0
+gap = 2.0
+# The plate, its edge and the hairlines between its three parts (none in
+# `nevoa`, whose plate is a control's).
+plate = { dark = "#2F333F", light = "#FBFCFE" }
+edge = { dark = { color = "white", alpha = 0.13 }, light = { color = "#0F172A", alpha = 0.12 } }
+edge_w = 1.0
+divider = { dark = { color = "white", alpha = 0.09 }, light = { color = "#0F172A", alpha = 0.09 } }
+divider_h = 12.0
+shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "#0A1426", alpha = 0.06 } }
+shadow_y = 1.0
+shadow_blur = 4.0
+# A button under the pointer and pressed, and its sign when off.
+hover = { dark = { color = "white", alpha = 0.10 }, light = { color = "#0F172A", alpha = 0.08 } }
+pressed = { dark = { color = "white", alpha = 0.16 }, light = { color = "#0F172A", alpha = 0.13 } }
+off = 0.30
+# The value when all of it is off, over the card.
+off_text = 0.4
 
-# The switch (`shell::switch`): the round one (`SettingsSwitch.qml`) and
-# Tahoe's (`.tahoe()`).
+# The switch (`shell::switch`): a track and a knob that travels in it.
 [switch]
-# Normal switch size in px (`SettingsSwitch.qml`: 36 × 20).
-normal_size = { w = 36.0, h = 20.0 }
-# Popover (`onGlass`) switch size in px (`SettingsSwitch.qml`: 30 × 17).
-compact_size = { w = 30.0, h = 17.0 }
-# Menu-row (`mini`) switch size in px (`SettingsSwitch.qml`: 26 × 15).
-mini_size = { w = 26.0, h = 15.0 }
-# Knob inset inside the capsule track in px (`SettingsSwitch.qml`: `_inset: 2`).
-knob_inset = 2.0
-# Hover: white over the track on dark or when on, the text colour on
-# light when off.
-hover_lighten = 0.08
-hover_darken = 0.06
+size = { w = 38.0, h = 20.0 }
+# The knob, on and off: as wide or as round as each says.
+knob = { w = 22.0, h = 16.0 }
+knob_off = { w = 22.0, h = 16.0 }
+# A menu's row: the same scaled by 0.8.
+mini_size = { w = 30.4, h = 16.0 }
+mini_knob = { w = 17.6, h = 12.8 }
+mini_knob_off = { w = 17.6, h = 12.8 }
+# While pressed the knob stretches toward its travel.
+press_stretch = 4.0
+# The off track (and a slider's empty part): white over a dark card, black
+# over a light one.
+off = { dark = 0.30, light = 0.24 }
+# Hover: white over the track on dark or when on; black on light when off.
+hover_lighten = 0.06
+hover_darken = 0.04
+# The track's hairline: white when on, else white on dark and black on light.
+edge_w = 0.75
+edge_on = 0.18
+edge_off = { dark = 0.09, light = 0.08 }
+# The knob: its hairline (black), pressed its white and its white hairline,
+# and its shade on the track (black), offset and blur.
+knob_edge = 0.08
+knob_pressed = 0.72
+knob_pressed_edge = 0.78
+knob_shadow = { dark = 0.34, light = 0.22 }
+knob_shadow_y = 1.5
+knob_shadow_blur = 4.5
 # Disabled: the track at half over the card; the knob white at 70 % over it.
 disabled_track = 0.5
 disabled_knob = 0.7
-# The track's hairline (text colour over the track) and its width.
-track_edge = { dark = 0.08, light = 0.05 }
-edge_w = 0.5
-# The knob's hairline (text colour over white) and shadow.
-knob_edge = 0.08
-knob_shadow = { dark = 0.25, light = 0.12 }
-knob_shadow_y = 1.0
-knob_shadow_blur = 2.0
-
-# LumeOS / macOS Tahoe 26 switch: 38 × 20 track with a 22 × 16 horizontal
-# pill knob inset 2 px, high-contrast neutral off track.
-tahoe_size = { w = 38.0, h = 20.0 }
-tahoe_knob = { w = 22.0, h = 16.0 }
-# Menu rows: Tahoe's size scaled by 0.8.
-tahoe_mini_size = { w = 30.4, h = 16.0 }
-tahoe_mini_knob = { w = 17.6, h = 12.8 }
-# While pressed the knob stretches toward its travel, as AppKit's does.
-tahoe_press_stretch = 4.0
-# The off track (and the Tahoe slider's empty part): clear contrast on
-# both dark and light cards.
-tahoe_off = { dark = 0.30, light = 0.24 }
-# Hover: white over the track on dark or when on; black on light when off.
-tahoe_hover_lighten = 0.06
-tahoe_hover_darken = 0.04
-# The knob's shade on the track (black), its offset and blur.
-tahoe_knob_shadow = { dark = 0.30, light = 0.18 }
-tahoe_knob_shadow_y = 0.5
-tahoe_knob_shadow_blur = 2.0
 
 # The sliders (`shell::slider`): the round ones (`CcSlider.qml`,
 # `SettingsSlider.qml`) and Tahoe's (`slider::tahoe`).
@@ -521,6 +573,190 @@ edge_w = 0.5
 glyph = 8.0
 glyph_alpha = 0.55
 
+# What a popup or a dialog is on, and the card and the box inside it
+# (`shell::sheet`), each with its two shadows.
+[sheet]
+radius = 18.0
+shadow_y = 11.0
+shadow_blur = 30.0
+contact_y = 0.0
+contact_blur = 0.0
+card_radius = 14.0
+card_shadow_y = 0.0
+card_shadow_blur = 0.0
+card_contact_y = 0.0
+card_contact_blur = 0.0
+inset_radius = 12.0
+line_w = 1.0
+
+# A dialog inside a window, and a notice (`shell::dialog`).
+[dialog]
+width = 420.0
+pad = 20.0
+icon_gap = 14.0
+# From the title to what it says, from that to the buttons, between two.
+gap = 10.0
+actions_gap = 18.0
+button_gap = 10.0
+notice_line_w = 1.5
+notice_min_h = 38.0
+notice_pad = [4.0, 12.0]
+notice_radius = 12.0
+
+# A box for what is typed that its program draws (`shell::field::well`).
+[well]
+height = 50.0
+radius = 15.0
+pad_l = 11.0
+pad_r = 13.0
+line_w = 2.0
+# While what is in it is looked at.
+busy = 0.7
+
+# A person, by their first letter (`shell::avatar`).
+[avatar]
+size = 28.0
+text = 12.0
+size_large = 84.0
+text_large = 30.0
+
+# A word or a number on a plate (`shell::label`).
+[label]
+# One with more room, on a line of controls: its height and its text.
+large_h = 24.0
+large_text = 12.0
+radius = 7.0
+pad = [2.0, 8.0]
+text = 10.0
+line = 13.0
+gap = 5.0
+
+# Titled groups of rows (`shell::group`).
+[group]
+radius = 16.0
+title_pad = [0.0, 6.0]
+title_gap = 6.0
+row_min_h = 46.0
+row_pad = [7.0, 15.0]
+row_gap = 12.0
+# Between a row's title and what is under it.
+detail_gap = 1.0
+
+# A key of the keyboard, and one in a line of hints (`shell::key`).
+[key]
+height = 24.0
+height_small = 20.0
+pad_x = 7.0
+pad_x_small = 6.0
+radius = 8.0
+# Narrower than tall, it is as wide as it is tall.
+text = 11.5
+text_small = 11.5
+
+# The bar's items (lume-bar). `wall_dark_to`: up to this lightness, the
+# wallpaper under it is a dark one.
+[bar]
+wall_dark_to = 0.46
+# What the bar is until the user picks, 1.0 for yes: with nothing of its own
+# behind what is on it (or of glass), and with a veil under it; and how
+# strong that is.
+transparent = 0.0
+veil = 0.0
+veil_opacity = 0.22
+item_radius = 7.0
+ws_radius = 6.0
+ws_shadow_y = 1.0
+ws_shadow_blur = 4.0
+# How seen a workspace that is not the one shown is, and an empty one.
+ws_idle = 0.78
+ws_empty = 0.46
+badge_radius = 6.0
+text = 12.5
+text_strong = 13.0
+text_small = 11.5
+text_badge = 10.0
+art_radius = 5.5
+art_shadow_y = 1.0
+art_shadow_blur = 4.0
+
+# What lies over the wallpaper of the lock and the login (`shell::wall`): the
+# veil at the top, half way and at the bottom, over a dark wallpaper and a
+# light one, with someone there and with nobody.
+[wall]
+veil_dark = [0.24, 0.05, 0.34]
+veil_dark_idle = [0.14, 0.08, 0.18]
+veil_light = [0.25, 0.06, 0.30]
+veil_light_idle = [0.16, 0.16, 0.16]
+middle = 0.62
+# The shade under the time and under the date, on a dark one.
+shade = 0.24
+shade_y = 3.0
+shade_y_small = 1.0
+
+# A notification that came, and the bar's cards of the day.
+[toast]
+radius = 20.0
+[glance]
+radius = 22.0
+
+# A box to tick (`shell::checkbox`).
+[checkbox]
+size = 18.0
+radius = 6.0
+line_w = 1.5
+gap = 8.0
+
+# How far along something is, only shown (`shell::level`).
+[level]
+height = 5.0
+
+# The places at a window's side (`shell::side`).
+[side]
+title_pad = [10.0, 8.0, 3.0]
+rule_pad = [6.0, 8.0]
+# The line of the accent inside one that something is dragged over.
+drop_w = 2.0
+width = 248.0
+# Of a place inside another, by level.
+indent = 16.0
+item_h = 32.0
+radius = 12.0
+pad_x = 8.0
+gap = 9.0
+between = 2.0
+
+# The bar along a window's top (`shell::window`). In `hoje` it is the strip
+# with the lights, and only its height is of here.
+[window]
+bar_h = 52.0
+pad_x = 6.0
+gap = 8.0
+# A button: where it is pressed, the disc seen under the pointer, its glyph.
+button = 40.0
+disc = 26.0
+glyph = 15.0
+# The ring of the keyboard's focus is this far out of the disc.
+focus_gap = 1.0
+# The page's corner beside a sidebar.
+page_radius = 16.0
+
+# A tab (`shell::tabs`): as wide as its name, or an equal share of its strip.
+# In `hoje` the tabs are `header_tabs`'.
+[tab]
+height = 24.0
+radius = 12.0
+pad_x = 12.0
+# Between two that share a strip, and between two in a window's bar.
+gap = 4.0
+bar_gap = 0.0
+text = 11.0
+# Its × and where that is pressed, between it and the name, and from it to
+# the edge of a tab that shares its strip.
+close = 12.0
+close_button = 20.0
+close_gap = 8.0
+close_edge = 10.0
+
 # The fade at a scrolled list's edges (`shell::edge_fade`).
 [edge_fade]
 # Default fade band height (`EdgeFade.qml`: `height: 28`).
@@ -533,8 +769,38 @@ height = 28.0
 
 # `popup_transparency`. Agreed with lume-comp, which works out the glass for
 # a card this opaque (`Tint::BASE`): change both, and never live.
+#
+# The rest of the table is the glass itself: lume-comp has a copy of this
+# crate, draws by these values and tells their hash (`popup_glass::STAMP`) in
+# its answer to `popup_tones`. With another hash, or none, a popup is opaque
+# and asks for no glass.
 [popup_glass]
 opacity = 0.55
+# The card's gray, 0 to 255: what the client draws and the glass counts on.
+gray = { dark = 34.0, light = 246.0 }
+# As dark as the glass may be under a light card, and as light under a dark
+# one (luminance).
+floor = 0.52
+ceiling = 0.06
+saturation = 1.25
+# How much of its colour is kept past the floor and the ceiling, from where
+# what is bright is held back (luminance), and by how much.
+chroma = 0.35
+knee = 0.55
+bright = 0.40
+# The most opaque the glass's own tint gets.
+most = 0.95
+# Card and shadow are told apart by their alpha: a card has this much of
+# `opacity` at least, a shadow this much of that at most.
+card_share = 0.85
+shadow_share = 0.8
+# The least a menu lume-comp draws has without the material.
+menu_least = 0.68
+# The blur's step until Settings says (`popup_blur_strength`), and the grain.
+blur = 6.0
+grain = 0.03
+# The corner of a popup, which is the glass's.
+radius = 18.0
 
 # `shell_opacity`.
 [shell]
@@ -543,10 +809,15 @@ opacity = 1.0
 # `dock_transparency`.
 [dock]
 opacity = 0.335
+# Its plate's corner, and that of an app's name over it.
+radius = 20.0
+tip_radius = 9.0
 
 # `island_transparency`; lume-comp's `IslandLens::FORTE` is the same.
 [island]
 opacity = 0.26
+# Open.
+open_opacity = 0.26
 
 # ---------------------------------------------------------------------------
 # The raw colours more than one token takes. Programs never see these names;
@@ -607,6 +878,8 @@ accent_soft_hover = { dark = { accent = 1.0, alpha = 0.30 }, light = { over = "w
 # On light, `Theme._ccAccentTint`: the accent 62 % of the way to white.
 accent_outline = { dark = { accent = 1.28 }, light = { over = "accent", with = "white", amount = 0.62 } }
 success = { dark = "#6FCF97", light = "#2E7D32" }
+# To be looked at, and not yet wrong.
+warn = { dark = "#FF9F0A", light = "#FF9500" }
 link = { dark = "#85B8FF", light = "#1A6FD8" }
 selection = { dark = { color = "white", alpha = 0.10 }, light = { color = "black", alpha = 0.075 } }
 glyph_bg = { dark = { color = "white", alpha = 0.07 }, light = { color = "black", alpha = 0.06 } }
@@ -625,6 +898,122 @@ divider = { dark = { over = "card", with = "white", amount = 0.065 }, light = { 
 track = { dark = { over = "card", with = "white", amount = 0.16 }, light = { over = "card", with = "black", amount = 0.12 } }
 row_hover = { dark = { color = "fg", alpha = 0.08 }, light = { color = "fg", alpha = 0.08 } }
 row_pressed = { dark = { color = "fg", alpha = 0.12 }, light = { color = "fg", alpha = 0.12 } }
+
+# What is pressed, dragged and typed in (`shell::button` and the rest of the
+# controls). A raised one goes from `top` to `base`; `fill` and `fill_2` are
+# the veils of what is sunken or under the pointer.
+[palette.control]
+top = { dark = "button", light = "button" }
+base = { dark = "button", light = "button" }
+hover = { dark = "button_hover", light = "button_hover" }
+pressed = { dark = "button_pressed", light = "button_pressed" }
+fill = { dark = { color = "white", alpha = 0.06 }, light = { color = "black", alpha = 0.055 } }
+fill_2 = { dark = { color = "white", alpha = 0.11 }, light = { color = "black", alpha = 0.10 } }
+# The faintest ink that is still read.
+ink_3 = { dark = "fg_subtle", light = "fg_subtle" }
+shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+# The primary button's top, over the accent; its base is the accent.
+accent_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
+# Under the pointer and pressed.
+accent_hover = { dark = { accent = 1.06 }, light = { accent = 1.06 } }
+accent_pressed = { dark = { accent = 0.89285713 }, light = { accent = 0.89285713 } }
+# The same top and hover on `palette.accent` itself, as drawn for it.
+own_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
+own_hover = { dark = { accent = 1.06 }, light = { accent = 1.06 } }
+# A slider's knob, top and bottom.
+knob_top = { dark = "white", light = "white" }
+knob_base = { dark = "white", light = "white" }
+# The hairline around what is typed in or dragged.
+line = { dark = { color = "white", alpha = 0.10 }, light = { color = "black", alpha = 0.10 } }
+# The hairline around a button that is off, on a page or in a dialog: without
+# its shadow the plate would be lost there.
+off_line = { dark = { color = "white", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+# What is written on the accent, if it reads there; else white or the dark ink.
+on_accent = { dark = "white", light = "white" }
+# The button of what cannot be undone, whole in its red (the owner's, 22/12):
+# at rest, under the pointer and pressed, and what is written on it.
+danger_solid = { dark = "button", light = "button" }
+danger_hover = { dark = "button_hover", light = "button_hover" }
+danger_pressed = { dark = "button_pressed", light = "button_pressed" }
+on_danger_solid = { dark = "danger", light = "danger" }
+# The soft plates, whose label has the colour itself: chosen, what stops or
+# warns without destroying anything, good.
+chosen = { dark = { accent = 1.0, alpha = 0.22 }, light = { accent = 1.0, alpha = 0.10 } }
+# The line around the chosen one.
+chosen_line = { dark = { accent = 1.0, alpha = 0.0 }, light = { accent = 1.0, alpha = 0.0 } }
+danger_soft = { dark = "button", light = "button" }
+success_soft = { dark = "button", light = "button" }
+
+# A window's page and, until lume-comp's glass reaches it, its bar; and the
+# bar's buttons, pressed (the veil under the pointer is `control.fill_2`),
+# the one that closes under the pointer and pressed, and its × then.
+[palette.window]
+page = { dark = "panel", light = "panel" }
+pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
+close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
+close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
+on_close = { dark = "fg", light = "fg" }
+
+# A sheet that nothing shows through, the line and the two shadows of a sheet;
+# the card on one with glass and on a solid one, its two shadows; and what
+# dims the window under a dialog.
+[palette.sheet]
+solid = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
+line = { dark = { color = "white", alpha = 0.095 }, light = { color = "black", alpha = 0.12 } }
+shadow = { dark = { color = "black", alpha = 0.34 }, light = { color = [0.05, 0.08, 0.14], alpha = 0.24 } }
+contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+card = { dark = { color = "ink-dark", alpha = 0.055 }, light = { color = "ink-light", alpha = 0.035 } }
+card_solid = { dark = { color = "ink-dark", alpha = 0.055 }, light = { color = "ink-light", alpha = 0.035 } }
+card_shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+card_contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+scrim = { dark = { color = "black", alpha = 0.28 }, light = { color = "black", alpha = 0.28 } }
+# Over the whole screen, while a part of it is chosen.
+scrim_capture = { dark = { color = "black", alpha = 0.50 }, light = { color = "black", alpha = 0.50 } }
+
+# What is going on, the same on both themes.
+[palette.mark]
+recording = { dark = "#E5484D", light = "#E5484D" }
+focus = { dark = "#F59E0B", light = "#F59E0B" }
+music = { dark = "#93251D", light = "#93251D" }
+# White is written on these: what is lit (Night Light; Do Not Disturb), the
+# day it is, a capture's plate.
+warm = { dark = "#B46000", light = "#B46000" }
+dnd = { dark = "#5653C8", light = "#5653C8" }
+today = { dark = "#D0342C", light = "#D0342C" }
+capture = { dark = "#4A5260", light = "#4A5260" }
+
+# On a picture, whatever it is: a word's plate, a button's, and their ink.
+[palette.picture]
+plate = { dark = { color = "#0F1117", alpha = 0.86 }, light = { color = "#0F1117", alpha = 0.86 } }
+button = { dark = { color = "#0F1117", alpha = 0.78 }, light = { color = "#0F1117", alpha = 0.78 } }
+ink = { dark = "white", light = "white" }
+
+# The wallpaper of a login without one, top to bottom.
+[palette.wall]
+top = { dark = "#16203A", light = "#16203A" }
+middle = { dark = "#2B3A63", light = "#2B3A63" }
+bottom = { dark = "#1B2440", light = "#1B2440" }
+
+# On the bar. `dark` and `light` are the wallpaper's here, not the theme's.
+[palette.bar]
+ink = { dark = "#F5F7FC", light = "#12151C" }
+ink_2 = { dark = { color = "#F5F7FC", alpha = 0.74 }, light = { color = "#12151C", alpha = 0.68 } }
+veil = { dark = "black", light = "white" }
+hover = { dark = { color = "white", alpha = 0.14 }, light = { color = "#0F172A", alpha = 0.08 } }
+on = { dark = { color = "white", alpha = 0.0 }, light = { color = "#0F172A", alpha = 0.0 } }
+rule = { dark = { color = "white", alpha = 0.16 }, light = { color = "#0F172A", alpha = 0.16 } }
+ws_on = { dark = { color = "white", alpha = 0.16 }, light = { color = "white", alpha = 0.44 } }
+ws_line = { dark = { color = "white", alpha = 0.095 }, light = { color = "#0F172A", alpha = 0.10 } }
+ws_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black", alpha = 0.05 } }
+art_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black", alpha = 0.20 } }
+
+# Behind a person's letter: the first one's, and the others'; and the letter.
+[palette.avatar]
+own = { dark = "#98989E", light = "#98989E" }
+other = { dark = "#468CC6", light = "#468CC6" }
+on_own = { dark = "white", light = "white" }
+on_other = { dark = "white", light = "white" }
 
 # The frame of a card: its line, and the rim inside it, this much of the way
 # from the card made opaque to white.
@@ -683,6 +1072,9 @@ key_digit = { size = 28.0, line = 34.0, weight = "regular", emphasized = "medium
 key_tool = { size = 23.0, line = 28.0, weight = "medium", emphasized = "semibold" }
 key_sign = { size = 33.0, line = 40.0, weight = "medium", emphasized = "semibold" }
 key_name = { size = 20.0, line = 24.0, weight = "regular", emphasized = "medium" }
+# The time and the date over the wallpaper.
+clock = { size = 92.0, line = 94.0, weight = "semibold", emphasized = "bold" }
+clock_date = { size = 23.0, line = 28.0, weight = "medium", emphasized = "semibold" }
 
 # ---------------------------------------------------------------------------
 # The set `nevoa`: only what differs from the values above, by the same
@@ -695,16 +1087,191 @@ ink-light = "#1A1B1E"
 ink-2-light = "#4C4E54"
 ink-bar-light = "#1A1B1E"
 
+[nevoa.popup_glass]
+opacity = 0.86
+gray = { dark = 31.0, light = 244.0 }
+saturation = 1.15
+radius = 24.0
+
+[nevoa.shell]
+opacity = 0.86
+
+[nevoa.text]
+mono_family = "Adwaita Mono"
+
+[nevoa.island]
+open_opacity = 0.86
+
+[nevoa.control]
+icon_large = 17.0
+height = 30.0
+height_small = 26.0
+height_large = 36.0
+pad_x = 13.0
+pad_x_small = 10.0
+pad_x_tiny = 8.0
+pad_x_large = 17.0
+text = 12.0
+text_small = 11.0
+text_tiny = 10.0
+text_large = 13.0
+radius = 12.0
+radius_small = 10.0
+radius_tiny = 8.0
+radius_large = 12.0
+gap = 6.0
+disabled = 0.5
+
+# A round knob, small and in a ring while off, larger and filled when on.
+[nevoa.switch]
+size = { w = 38.0, h = 22.0 }
+knob = { w = 16.0, h = 16.0 }
+knob_off = { w = 12.0, h = 12.0 }
+mini_size = { w = 30.4, h = 17.6 }
+mini_knob = { w = 12.8, h = 12.8 }
+mini_knob_off = { w = 9.6, h = 9.6 }
+edge_w = 1.5
+# Held, it stays a circle.
+press_stretch = 0.0
+
+# Filled in the ink, not in the accent.
+[nevoa.slider]
+tahoe_track_h = 8.0
+tahoe_knob = { w = 16.0, h = 16.0 }
+tahoe_height = 24.0
+tahoe_tick_drop = 11.0
+tahoe_knob_edge_w = 1.0
+
+[nevoa.stepper]
+height = 30.0
+pad = [0.0, 0.0]
+button = 30.0
+button_radius = 12.0
+# 52 with its insets.
+value_min_w = 44.0
+value_pad_x = 4.0
+gap = 0.0
+off = 0.35
+
+[nevoa.segmented]
+height = 30.0
+radius = 12.0
+thumb_radius = 10.0
+item_pad_x = 12.0
+gap = 2.0
+text = 12.0
+small_radius = 12.0
+small_thumb_radius = 9.0
+small_pad_x = 9.0
+small_text = 11.0
+
+[nevoa.field]
+height = 30.0
+radius = 12.0
+pad_x = 10.0
+text = 13.0
+edge_w = 1.0
+focus_w = 2.0
+
+[nevoa.window]
+bar_h = 40.0
+
+[nevoa.tab]
+height = 26.0
+radius = 13.0
+text = 12.0
+close = 11.0
+
+[nevoa.sheet]
+radius = 24.0
+shadow_y = 18.0
+shadow_blur = 44.0
+contact_y = 1.0
+contact_blur = 2.0
+card_radius = 16.0
+card_shadow_y = 3.0
+card_shadow_blur = 9.0
+card_contact_y = 1.0
+card_contact_blur = 1.5
+
+[nevoa.bar]
+transparent = 1.0
+veil = 1.0
+wall_dark_to = 0.31
+veil_opacity = 0.25
+item_radius = 8.0
+ws_idle = 0.84
+
+[nevoa.menu]
+highlight_radius = 12.0
+
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
 danger = { dark = "#FFB4AC", light = "#A8201A" }
 success = { dark = "#8FE0A6", light = "#1A6530" }
+warn = { dark = "#FFB65C", light = "#884A00" }
 rule = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
 divider = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
 separator = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
 row_veil = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
 glyph_bg = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
 row_veil_pressed = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+
+[nevoa.palette.control]
+top = { dark = { color = "white", alpha = 0.15 }, light = "white" }
+base = { dark = { color = "white", alpha = 0.10 }, light = "#F3F3F5" }
+hover = { dark = { color = "white", alpha = 0.19 }, light = "white" }
+pressed = { dark = { color = "white", alpha = 0.10 }, light = "#F3F3F5" }
+fill = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
+fill_2 = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+ink_3 = { dark = "#C0C3C9", light = "#62656C" }
+shadow = { dark = { color = "black", alpha = 0.28 }, light = { color = "#14161E", alpha = 0.15 } }
+contact = { dark = { color = "black", alpha = 0.16 }, light = { color = "#14161E", alpha = 0.08 } }
+accent_top = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
+accent_hover = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
+accent_pressed = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
+own_top = { dark = "#B8BDFF", light = "#5159C8" }
+own_hover = { dark = "#B8BDFF", light = "#5159C8" }
+knob_base = { dark = "#ECEDF0", light = "#ECEDF0" }
+line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
+off_line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
+on_accent = { dark = "#14163A", light = "white" }
+chosen = { dark = { accent = 1.0, alpha = 0.17 }, light = { accent = 1.0, alpha = 0.13 } }
+chosen_line = { dark = { accent = 1.0, alpha = 0.40 }, light = { accent = 1.0, alpha = 0.40 } }
+danger_solid = { dark = "#A8201A", light = "#A8201A" }
+danger_hover = { dark = "#B92C25", light = "#B92C25" }
+danger_pressed = { dark = "#A8201A", light = "#A8201A" }
+on_danger_solid = { dark = "white", light = "white" }
+danger_soft = { dark = { color = "#FF786C", alpha = 0.17 }, light = { color = "#A8201A", alpha = 0.12 } }
+success_soft = { dark = { color = "#6ED28C", alpha = 0.16 }, light = { color = "#1E6B34", alpha = 0.13 } }
+
+[nevoa.palette.sheet]
+solid = { dark = "#1B1C20", light = "#F8F8F6" }
+line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
+shadow = { dark = { color = "black", alpha = 0.46 }, light = { color = "#14161E", alpha = 0.20 } }
+contact = { dark = { color = "black", alpha = 0.40 }, light = { color = "#14161E", alpha = 0.10 } }
+card = { dark = { color = "white", alpha = 0.075 }, light = { color = "white", alpha = 0.52 } }
+card_solid = { dark = { color = "white", alpha = 0.055 }, light = "white" }
+card_shadow = { dark = { color = "black", alpha = 0.14 }, light = { color = "#14161E", alpha = 0.055 } }
+card_contact = { dark = { color = "black", alpha = 0.20 }, light = { color = "#14161E", alpha = 0.07 } }
+
+[nevoa.palette.bar]
+hover = { dark = { color = "#F5F7FC", alpha = 0.12 }, light = { color = "#12151C", alpha = 0.12 } }
+on = { dark = { color = "#F5F7FC", alpha = 0.18 }, light = { color = "#12151C", alpha = 0.18 } }
+rule = { dark = { color = "#F5F7FC", alpha = 0.16 }, light = { color = "#12151C", alpha = 0.16 } }
+ws_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black", alpha = 0.0 } }
+
+[nevoa.palette.avatar]
+own = { dark = "#F4F4F2", light = "#1A1B1E" }
+other = { dark = "#2F6FA8", light = "#2F6FA8" }
+on_own = { dark = "#1B1C20", light = "#F8F8F6" }
+
+[nevoa.palette.window]
+page = { dark = "#1B1C20", light = "#F8F8F6" }
+pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
+close_hover = { dark = "#B3261E", light = "#B3261E" }
+close_pressed = { dark = "#861D17", light = "#861D17" }
+on_close = { dark = "white", light = "white" }
 
 [nevoa.palette.card]
 divider = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }

@@ -32,8 +32,8 @@ mod live {
     fn a_value_is_changed_alone() {
         let mut want = FACTORY.clone();
         want.menu.row_h = 30.0;
-        want.switch.track_edge.dark = 0.5;
-        assert_eq!(set("[tokens.menu]\nrow_h = 30.0\n[tokens.switch.track_edge]\ndark = 0.5\n"), want);
+        want.switch.edge_off.dark = 0.5;
+        assert_eq!(set("[tokens.menu]\nrow_h = 30.0\n[tokens.switch.edge_off]\ndark = 0.5\n"), want);
     }
 
     #[test]
@@ -77,7 +77,9 @@ mod live {
             for path in ["glass.dark.fg takes a build to show", "unified.title_dark takes a build to show", "palette.fg takes a build to show in the popups"] {
                 assert!(ink.iter().any(|n| n.starts_with(path)), "{path}: {ink:?}");
             }
-            assert!(ink.iter().any(|n| n.starts_with("palette.fg ") && n.ends_with("in Settings, the Calculator and the Editor")), "{ink:?}");
+            assert!(ink.iter().any(|n| n.starts_with("palette.fg ") && n.ends_with("in Settings")), "{ink:?}");
+            let subtle = notes("[tokens.base]\nink-2-dark = \"#112233\"\n");
+            assert!(subtle.iter().any(|n| n.starts_with("palette.fg_subtle ") && n.ends_with("in Settings, the Calculator and the Editor")), "{subtle:?}");
         }
         let other = if VISUAL == "hoje" { "nevoa" } else { "hoje" };
         let t = tried(&format!("[tokens]\nvisual = {other:?}\n")).unwrap();
@@ -96,6 +98,24 @@ mod live {
         assert_eq!(set("[tokens.palette.rule]\ndark = { amount = 0.5 }\n"), want);
         let e = tried("[tokens.text.style.body]\nsise = 20.0\n").unwrap_err();
         assert!(e.contains("text.style.body: `sise` means nothing here"), "{e}");
+    }
+
+    /// The controls of `hoje` are the plain button and `danger`, by name.
+    #[test]
+    fn a_colour_named_by_another_may_be_a_mix_or_have_an_alpha() {
+        let of = |tokens: &str| tried(&format!("[tokens]\nvisual = \"hoje\"\n{tokens}")).unwrap().set.palette;
+        let p = of("[tokens.palette.button]\ndark = { over = \"panel\", with = \"white\", amount = 0.2 }\n");
+        assert!(matches!(p.button.dark, Paint::Over { .. }));
+        assert_eq!((p.control.top.dark, p.control.danger_solid.dark), (p.button.dark, p.button.dark));
+        assert_eq!(p.control.top.light, of("").button.light, "the other side stays");
+        let p = of("[tokens.palette.danger]\nlight = { color = \"#112233\", alpha = 0.5 }\n");
+        assert!(matches!(p.danger.light, Paint::Color { opaque, .. } if opaque.a == 0.5));
+        assert_eq!(p.control.on_danger_solid.light, p.danger.light);
+        let p = of("[tokens.palette.button_hover]\ndark = { accent = 1.1 }\n");
+        assert_eq!(p.control.hover.dark, p.button_hover.dark);
+        // One step only.
+        let e = tried("[tokens]\nvisual = \"hoje\"\n[tokens.palette.button]\ndark = \"danger\"\n").unwrap_err();
+        assert!(e.contains("`button` is itself another colour's name"), "{e}");
     }
 
     /// Each of these brought a program down, or would draw nothing.
@@ -124,7 +144,7 @@ mod live {
         for n in ["-1.0", "1000.5", "1e300", "nan"] {
             refused(&format!("[tokens.menu]\nrow_h = {n}\n"), "menu.row_h: ");
             refused(&format!("[tokens.list]\nrow_pad = [8.0, {n}]\n"), "list.row_pad: ");
-            refused(&format!("[tokens.switch.normal_size]\nw = {n}\n"), "switch.normal_size: ");
+            refused(&format!("[tokens.switch.size]\nw = {n}\n"), "switch.size: ");
         }
         refused("[tokens]\nheader_icon = 0\n", "header_icon: ");
         refused("[tokens.text]\nmono_family = \"\"\n", "text.mono_family: ");
@@ -145,7 +165,7 @@ mod live {
             ("[tokens.popup_glass]\nopacity = 0.3", "popup_glass: agreed with the compositor"),
         ] {
             let e = tried(text).unwrap_err();
-            assert!(e.contains(says), "{text} said {e}");
+            assert!(e.starts_with(says) || !says.starts_with("palette.") && e.contains(says), "{text} said {e}");
         }
         assert!(tried("[tokens\n").is_err());
     }

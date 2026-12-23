@@ -120,17 +120,15 @@ pub mod tahoe {
     use cosmic::iced::advanced::renderer::{self, Renderer as _};
     use cosmic::iced::advanced::widget::{Tree, Widget, tree};
     use cosmic::iced::advanced::{Clipboard, Shell, mouse};
-    use cosmic::iced::{Background, Border, Color, Event, Length, Rectangle, Shadow, Size, Vector, touch};
+    use cosmic::iced::{Background, Border, Color, Event, Length, Rectangle, Shadow, Size, touch};
     use cosmic::Element;
 
     use crate::palette::{self, Palette};
 
-    use crate::tokens::slider as t;
-    pub const TRACK_H: f32 = t::TAHOE_TRACK_H;
+    use crate::shell::button::{plate, shadows};
+    use crate::tokens::{self, Set, slider as t};
+    // As built; what is drawn is `tokens::now()`'s.
     pub const KNOB: (f32, f32) = t::TAHOE_KNOB;
-    pub const TICK: f32 = t::TAHOE_TICK;
-    /// From the track's centre down to the ticks' centre.
-    pub const TICK_DROP: f32 = t::TAHOE_TICK_DROP;
     /// The widget's height: the knob and its shadow.
     pub const HEIGHT: f32 = t::TAHOE_HEIGHT;
     /// On a popup of the popups' material (F70): a capsule this tall, concave,
@@ -218,11 +216,11 @@ pub mod tahoe {
         }
 
         fn knob_w(&self) -> f32 {
-            if self.thick() { GLASS_H } else { KNOB.0 }
+            if self.thick() { GLASS_H } else { tokens::now().slider.tahoe_knob.0 }
         }
 
         fn height(&self) -> f32 {
-            if self.thick() { GLASS_TOUCH_H } else { HEIGHT }
+            if self.thick() { GLASS_TOUCH_H } else { tokens::now().slider.tahoe_height }
         }
 
         /// How many steps, when there are few enough to dot.
@@ -252,13 +250,57 @@ pub mod tahoe {
     }
 
     /// Where the knob sits for a fraction `t` of the range.
-    fn knob(bounds: Rectangle, t: f32) -> Rectangle {
-        let cy = bounds.center_y();
-        Rectangle {
-            x: bounds.x + (bounds.width - KNOB.0).max(0.0) * t,
-            y: cy - KNOB.1 / 2.0,
-            width: KNOB.0,
-            height: KNOB.1,
+    fn knob(bounds: Rectangle, (width, height): (f32, f32), t: f32) -> Rectangle {
+        let x = bounds.x + (bounds.width - width).max(0.0) * t;
+        Rectangle { x, y: bounds.center_y() - height / 2.0, width, height }
+    }
+
+    /// The colours of a slider off the glass.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Drawn {
+        track: Color,
+        filled: Color,
+        tick: Color,
+        /// Top and bottom.
+        knob: [Color; 2],
+        knob_edge: Color,
+        knob_shadows: [Shadow; 2],
+    }
+
+    impl Drawn {
+        fn new(set: &Set, p: &Palette, enabled: bool) -> Drawn {
+            let (t, c) = (&set.slider, &p.control);
+            // `nevoa`: filled in the ink, a round knob of a control's height.
+            if set.nevoa() {
+                let shown = |c: Color| if enabled { c } else { Color { a: c.a * set.control.dimmed, ..c } };
+                return Drawn {
+                    track: shown(c.fill_2),
+                    filled: if enabled { p.fg } else { p.off(p.fg, set.control.dimmed) },
+                    tick: shown(c.ink_3),
+                    // Never seen through: the track goes under it.
+                    knob: [c.knob_top, c.knob_base].map(|c| if enabled { c } else { p.off(c, set.control.dimmed) }),
+                    knob_edge: shown(c.line),
+                    knob_shadows: if enabled { shadows(set, p) } else { [Shadow::default(); 2] },
+                };
+            }
+            let dim = |c: Color| if enabled { c } else { palette::over(p.card.bg, c, t.tahoe_disabled) };
+            let tick = if p.dark { Color::WHITE } else { Color::BLACK };
+            Drawn {
+                track: dim(super::super::switch::off_track(set, p)),
+                filled: dim(p.accent),
+                tick: dim(palette::over(p.card.bg, tick, t.tahoe_tick_ink.get(p.dark))),
+                knob: if enabled { [c.knob_top, c.knob_base] } else { [palette::over(p.card.bg, Color::WHITE, t.tahoe_disabled_knob); 2] },
+                knob_edge: Color { a: t.tahoe_knob_edge, ..Color::BLACK },
+                knob_shadows: [
+                    Shadow::default(),
+                    // Settings: 228 under the knob on a 246 card, 236 over it.
+                    palette::shadow(
+                        t.tahoe_knob_shadow_y,
+                        t.tahoe_knob_shadow_blur,
+                        Color { a: t.tahoe_knob_shadow.get(p.dark), ..Color::BLACK },
+                    ),
+                ],
+            }
         }
     }
 
@@ -392,63 +434,48 @@ pub mod tahoe {
                 });
                 return;
             }
-            let dim = |c: Color| if enabled { c } else { palette::over(p.card.bg, c, t::TAHOE_DISABLED) };
-            let t = self.fraction();
-            let k = knob(b, t);
+            let set = tokens::now();
+            let t = &set.slider;
+            let d = Drawn::new(set, &p, enabled);
+            let k = knob(b, t.tahoe_knob, self.fraction());
             let cy = b.center_y();
-            let track = Rectangle { x: b.x, y: cy - TRACK_H / 2.0, width: b.width, height: TRACK_H };
-            let round = Border { radius: (TRACK_H / 2.0).into(), ..Border::default() };
-            renderer.fill_quad(
-                renderer::Quad { bounds: track, border: round, ..renderer::Quad::default() },
-                Background::Color(dim(super::super::switch::tahoe_grey(&p))),
-            );
-            let filled = Rectangle { width: (k.center_x() - b.x).max(TRACK_H), ..track };
-            renderer.fill_quad(
-                renderer::Quad { bounds: filled, border: round, ..renderer::Quad::default() },
-                Background::Color(dim(p.accent)),
-            );
+            let track = Rectangle { x: b.x, y: cy - t.tahoe_track_h / 2.0, width: b.width, height: t.tahoe_track_h };
+            let round = Border { radius: (t.tahoe_track_h / 2.0).into(), ..Border::default() };
+            renderer.fill_quad(renderer::Quad { bounds: track, border: round, ..renderer::Quad::default() }, Background::Color(d.track));
+            let filled = Rectangle { width: (k.center_x() - b.x).max(t.tahoe_track_h), ..track };
+            renderer.fill_quad(renderer::Quad { bounds: filled, border: round, ..renderer::Quad::default() }, Background::Color(d.filled));
             let n = self.tick_count();
             if n >= 2 {
-                let ink = dim(if p.dark {
-                    palette::over(p.card.bg, Color::WHITE, t::TAHOE_TICK_INK.dark)
-                } else {
-                    palette::over(p.card.bg, Color::BLACK, t::TAHOE_TICK_INK.light)
-                });
+                let size = t.tahoe_tick;
                 for i in 0..n {
-                    let x = knob(b, i as f32 / (n - 1) as f32).center_x();
+                    let x = knob(b, t.tahoe_knob, i as f32 / (n - 1) as f32).center_x();
+                    let y = cy + t.tahoe_tick_drop;
                     renderer.fill_quad(
                         renderer::Quad {
-                            bounds: Rectangle {
-                                x: x - TICK / 2.0,
-                                y: cy + TICK_DROP - TICK / 2.0,
-                                width: TICK,
-                                height: TICK,
-                            },
-                            border: Border { radius: (TICK / 2.0).into(), ..Border::default() },
+                            bounds: Rectangle { x: x - size / 2.0, y: y - size / 2.0, width: size, height: size },
+                            border: Border { radius: (size / 2.0).into(), ..Border::default() },
                             ..renderer::Quad::default()
                         },
-                        Background::Color(ink),
+                        Background::Color(d.tick),
                     );
                 }
             }
-            let fill = if enabled { Color::WHITE } else { palette::over(p.card.bg, Color::WHITE, t::TAHOE_DISABLED_KNOB) };
+            let round = Border { radius: (t.tahoe_knob.1 / 2.0).into(), ..Border::default() };
+            let [far, near] = d.knob_shadows;
+            if far.color.a > 0.0 {
+                renderer.fill_quad(
+                    renderer::Quad { bounds: k, border: round, shadow: far, ..renderer::Quad::default() },
+                    Background::Color(Color::TRANSPARENT),
+                );
+            }
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: k,
-                    border: Border {
-                        radius: (KNOB.1 / 2.0).into(),
-                        width: t::TAHOE_KNOB_EDGE_W,
-                        color: Color { a: t::TAHOE_KNOB_EDGE, ..Color::BLACK },
-                    },
-                    // Settings: 228 under the knob on a 246 card, 236 over it.
-                    shadow: Shadow {
-                        color: Color { a: t::TAHOE_KNOB_SHADOW.get(p.dark), ..Color::BLACK },
-                        offset: Vector::new(0.0, t::TAHOE_KNOB_SHADOW_Y),
-                        blur_radius: t::TAHOE_KNOB_SHADOW_BLUR,
-                    },
+                    border: Border { width: t.tahoe_knob_edge_w, color: d.knob_edge, ..round },
+                    shadow: near,
                     ..renderer::Quad::default()
                 },
-                Background::Color(fill),
+                plate(d.knob),
             );
         }
     }
@@ -464,15 +491,16 @@ pub mod tahoe {
         use super::*;
 
         fn pal() -> Palette {
-            Palette::new(false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0)
+            let set = lume_tokens::live::tried("[tokens]\nvisual = \"hoje\"\n").unwrap().set;
+            Palette::of(&set, false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false)
         }
 
         #[test]
         fn the_knob_stays_on_the_track_and_follows_the_cursor() {
             let b = Rectangle { x: 10.0, y: 0.0, width: 200.0, height: HEIGHT };
-            assert_eq!(knob(b, 0.0).x, 10.0);
-            assert_eq!(knob(b, 1.0).x + KNOB.0, 210.0);
-            assert_eq!(knob(b, 0.5).center_y(), b.center_y());
+            assert_eq!(knob(b, KNOB, 0.0).x, 10.0);
+            assert_eq!(knob(b, KNOB, 1.0).x + KNOB.0, 210.0);
+            assert_eq!(knob(b, KNOB, 0.5).center_y(), b.center_y());
             let s = slider(0.0..=1.0, 0.0, |v| v, pal());
             // The knob's centre lands under the cursor.
             assert!((s.value_at(b, 10.0 + KNOB.0 / 2.0 + (200.0 - KNOB.0) * 0.5) - 0.5).abs() < 1e-6);
@@ -524,6 +552,44 @@ pub mod tahoe {
             assert_eq!(slider(0.0..=1.0, 0.0, |v| v, off).height(), HEIGHT);
         }
 
+        fn set(visual: &str) -> Set {
+            lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set
+        }
+
+        /// What it was drawn with before.
+        #[test]
+        fn today_it_is_drawn_as_before() {
+            let set = set("hoje");
+            for dark in [true, false] {
+                let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+                let ink = if dark { Color::WHITE } else { Color::BLACK };
+                let track = palette::over(p.card.bg, ink, if dark { 0.30 } else { 0.24 });
+                let tick = palette::over(p.card.bg, ink, if dark { 0.30 } else { 0.28 });
+                let d = Drawn::new(&set, &p, true);
+                assert_eq!((d.track, d.filled, d.tick, d.knob), (track, p.accent, tick, [Color::WHITE; 2]));
+                assert_eq!((d.knob_edge.a, d.knob_shadows[0].color.a), (0.06, 0.0));
+                assert_eq!(d.knob_shadows[1].color.a, if dark { 0.35 } else { 0.20 });
+                let off = Drawn::new(&set, &p, false);
+                assert_eq!((off.track, off.filled), (palette::over(p.card.bg, track, 0.5), palette::over(p.card.bg, p.accent, 0.5)));
+                assert_eq!(off.knob, [palette::over(p.card.bg, Color::WHITE, 0.7); 2]);
+            }
+        }
+
+        #[test]
+        fn in_nevoa_how_much_is_filled_is_seen_at_3_and_it_all_fits() {
+            let set = set("nevoa");
+            let t = &set.slider;
+            for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)] {
+                let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+                let d = Drawn::new(&set, &p, true);
+                let track = Color { a: 1.0, ..palette::over(ground, d.track, d.track.a) };
+                assert!(palette::contrast(d.filled, track) >= 3.0, "dark {dark}");
+            }
+            assert!(t.tahoe_knob.1 <= t.tahoe_height && t.tahoe_track_h <= t.tahoe_knob.1);
+            assert!(t.tahoe_tick_drop - t.tahoe_tick / 2.0 >= t.tahoe_knob.1 / 2.0, "a dot is not under the knob");
+            assert!(t.tahoe_tick_drop + t.tahoe_tick / 2.0 <= t.tahoe_height / 2.0, "nor out of the widget");
+        }
+
         #[test]
         fn steps_snap_and_dot() {
             let b = Rectangle { x: 0.0, y: 0.0, width: 100.0, height: HEIGHT };
@@ -534,7 +600,7 @@ pub mod tahoe {
             assert_eq!(slider(0.0..=1.0, 0.0, |v| v, pal()).ticks().tick_count(), 0);
             assert_eq!(slider(0.0..=100.0, 0.0, |v| v, pal()).step(1.0).ticks().tick_count(), 0);
             // Settings: dots at the knob's centre for each step.
-            assert_eq!(knob(b, 0.0).center_x(), KNOB.0 / 2.0);
+            assert_eq!(knob(b, KNOB, 0.0).center_x(), KNOB.0 / 2.0);
         }
     }
 }

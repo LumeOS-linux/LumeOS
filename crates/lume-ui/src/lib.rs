@@ -323,7 +323,7 @@ fn translucent_capsule_look(dark: bool, is_chip: bool) -> glass::Look {
         look.rim_hi = if is_chip { 0.16 } else { 0.10 };
         look.rim_lo = 0.03;
         look.shadow = Color::from_rgba(0.0, 0.0, 0.0, if is_chip { 0.28 } else { 0.14 });
-        look.fg = Color::from_rgba(0xF5 as f32 / 255.0, 0xF7 as f32 / 255.0, 0xFC as f32 / 255.0, 0.94);
+        look.fg = Color { a: 0.94, ..translucent_ink(dark) };
     } else {
         look.fill = if is_chip {
             Color::from_rgba(1.0, 1.0, 1.0, 0.98)
@@ -340,7 +340,7 @@ fn translucent_capsule_look(dark: bool, is_chip: bool) -> glass::Look {
     look
 }
 
-fn header_tabs_inner<'a, M: Clone + 'static, F>(
+pub(crate) fn header_tabs_inner<'a, M: Clone + 'static, F>(
     tabs: Vec<HeaderTab<'a, M>>,
     edges: (f32, f32),
     max_tab_w: Option<f32>,
@@ -988,11 +988,7 @@ pub fn header_button<'a, M: Clone + 'static>(icon: widget::icon::Handle, active:
 }
 
 fn translucent_ink(dark: bool) -> Color {
-    if dark {
-        Color::from_rgb8(0xF5, 0xF7, 0xFC)
-    } else {
-        Color::from_rgb8(0x14, 0x17, 0x1F)
-    }
+    if dark { tokens::glass::dark::FG } else { tokens::glass::light::FG }
 }
 
 fn translucent_flat_style(dark: bool, alpha: f32, radius: f32) -> widget::button::Style {

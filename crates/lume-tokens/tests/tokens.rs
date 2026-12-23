@@ -24,6 +24,12 @@ fn the_constants_are_the_file_s() {
     let rust = generate(FILE, Some(VISUAL)).unwrap();
     assert!(rust.contains(STAMP), "the program was built with other tokens");
     assert!(STAMP.starts_with(&format!("lume-tokens {VISUAL} ")));
+    // The set asked for is the one built in, not the file's own in its place.
+    let asked = std::env::var("LUME_VISUAL").unwrap_or_default();
+    println!("{STAMP}, asked for: {asked:?}");
+    if !asked.is_empty() {
+        assert_eq!(VISUAL, asked);
+    }
 }
 
 /// A small file with `lines` in it.
@@ -76,7 +82,7 @@ fn a_wrong_value_stops_the_build_and_says_where() {
 #[test]
 fn a_set_only_changes_what_is_there() {
     assert_eq!(generate(FILE, Some("azul")).unwrap_err(), "there is no set called `azul`");
-    let set = |lines: &str| generate(&format!("{FILE}\n[nevoa.menu]\n{lines}\n"), None);
+    let set = |lines: &str| generate(&FILE.replacen("\n[nevoa.menu]\n", &format!("\n[nevoa.menu]\n{lines}\n"), 1), None);
     // Wrong in the set that is not in use, and the build stops all the same.
     assert!(set("row_hh = 28.0").unwrap_err().contains("nevoa: menu.row_hh: no token is called this"));
     assert!(set("row_h = 28").unwrap_err().contains("nevoa: menu.row_h: it is a f32, not a u16"));
@@ -91,7 +97,7 @@ fn nevoa_takes_its_own_and_today_s_for_the_rest() {
     for path in ["palette.danger", "palette.fg", "palette.track_filled", "palette.card.row_hover", "unified.title_dark"] {
         assert!(differ.contains(&path), "{path} is the same in both: {differ:?}");
     }
-    assert!(!differ.iter().any(|p| p.starts_with("menu.") || p.starts_with("text.")), "{differ:?}");
+    assert!(!differ.iter().any(|p| p.starts_with("menu.row_") || p.starts_with("text.style.")), "{differ:?}");
 }
 
 #[test]
@@ -101,4 +107,22 @@ fn a_comment_changes_no_stamp_and_a_value_does() {
     let other = FILE.replacen("radius_ctl = 10.0", "radius_ctl = 11.0", 1);
     assert_ne!(other, FILE);
     assert_ne!(stamp(FILE), stamp(&other));
+}
+
+/// The hash told to lume-comp is of its table alone, and of all of it.
+#[test]
+fn the_glass_has_a_hash_of_its_own() {
+    let stamp = |text: &str, visual: &str| {
+        let rust = generate(text, Some(visual)).unwrap();
+        let glass = &rust[rust.find("pub mod popup_glass").unwrap()..];
+        glass.split("STAMP: &str = \"").nth(1).unwrap()[..16].to_string()
+    };
+    let [today, nevoa] = ["hoje", "nevoa"].map(|v| stamp(FILE, v));
+    assert_ne!(today, nevoa);
+    assert_eq!(lume_tokens::values::popup_glass::STAMP, if VISUAL == "hoje" { &today } else { &nevoa });
+    assert_eq!(stamp(&FILE.replace("\nradius_ctl = 10.0", "\nradius_ctl = 11.0"), "hoje"), today, "another table's");
+    for (was, is) in [("\nfloor = 0.52", "\nfloor = 0.53"), ("gray = { dark = 34.0", "gray = { dark = 35.0"), ("\ngrain = 0.03", "\ngrain = 0.04")] {
+        assert!(FILE.contains(was), "{was}");
+        assert_ne!(stamp(&FILE.replace(was, is), "hoje"), today, "{was}");
+    }
 }

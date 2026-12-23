@@ -4295,7 +4295,13 @@ impl App {
                 self.update(Message::Quit)
             };
         }
-        if self.ops.has_dialog() || self.tab().rename.is_some() || self.bookmark_rename.is_some() {
+        // Under a dialog, or with a name being typed, the folder does not hear the keys.
+        if self.ops.has_dialog()
+            || self.columns_dialog.is_some()
+            || self.chooser.as_ref().is_some_and(|c| c.overwrite_confirm.is_some())
+            || self.tab().rename.is_some()
+            || self.bookmark_rename.is_some()
+        {
             return Task::none();
         }
         // Lone modifier keys (Super, Alt, Shift, Control…) and compositor Super chords
@@ -4320,12 +4326,22 @@ impl App {
         {
             return Task::none();
         }
+        // Escape comes to `on_escape` too, before or after this, and that one
+        // closes what is in front: closed here, it would close the next as well.
+        if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+            return Task::none();
+        }
+        // Under a menu, a key closes it and does nothing else.
         if self.menu.is_some() || self.bookmark_menu.is_some() {
             self.menu = None;
             self.bookmark_menu = None;
-            if matches!(key.as_ref(), Key::Named(Named::Escape)) {
-                return Task::none();
-            }
+            return Task::none();
+        }
+        if let Some(ch) = &mut self.chooser
+            && ch.filter_menu_open
+        {
+            ch.filter_menu_open = false;
+            return Task::none();
         }
 
         let ctrl = mods.control();
@@ -4942,8 +4958,9 @@ impl Application for App {
                 return Task::none();
             }
         }
-        if self.menu.take().is_some() || self.bookmark_menu.take().is_some() {
-            return Task::none();
+        if self.menu.is_some() || self.bookmark_menu.is_some() {
+            // Its popup goes with it.
+            return self.update(Message::MenuClose);
         }
         if self.quick_look.take().is_some() {
             return Task::none();
@@ -5629,6 +5646,182 @@ mod args_tests {
         };
         let (app, _init_task) = <App as cosmic::Application>::init(Core::default(), flags);
         app
+    }
+
+    /// An app with one folder chosen. It is not on the disk, so Delete asks
+    /// before anything, as Shift+Delete does, and touches nothing.
+    fn app_with_a_choice() -> App {
+        let mut app = make_test_app();
+        let mut tab = Tab::new(9, Location::Path("/tmp/lume-files-keys".into()), View::List);
+        let item = tab::tests::fake_item("/tmp/lume-files-keys/a", "a", true, 0, "inode/directory");
+        let scan = Scan {
+            tab: 9,
+            scan_gen: tab.scan_gen,
+            items: vec![item],
+            modified: vec![String::new()],
+            modified_full: vec![String::new()],
+            free: None,
+        };
+        tab.scanned(scan, viewprefs::Columns::default());
+        tab.select_all();
+        *app.tab_mut() = tab;
+        app
+    }
+
+    /// The keys that act on files: Delete, Shift+Delete, Cut, Paste, Paste to
+    /// move, New Folder, Rename and Enter.
+    fn acting_keys() -> Vec<(Modifiers, Key)> {
+        let ctrl = |c: &str| (Modifiers::CTRL, Key::Character(c.into()));
+        vec![
+            (Modifiers::empty(), Key::Named(Named::Delete)),
+            (Modifiers::SHIFT, Key::Named(Named::Delete)),
+            ctrl("x"),
+            ctrl("v"),
+            (Modifiers::CTRL | Modifiers::ALT, Key::Character("v".into())),
+            (Modifiers::CTRL | Modifiers::SHIFT, Key::Character("n".into())),
+            (Modifiers::empty(), Key::Named(Named::F2)),
+            (Modifiers::empty(), Key::Named(Named::Enter)),
+        ]
+    }
+
+    /// With `cover` open over the folder, none of those keys does anything.
+    fn deaf_under(cover: impl Fn(&mut App)) {
+        for (mods, key) in acting_keys() {
+            let mut app = app_with_a_choice();
+            cover(&mut app);
+            let had = (app.ops.has_dialog(), app.tab().rename.is_some());
+            let task = app.on_key(mods, key.clone());
+            assert_eq!(task.units(), 0, "{mods:?} {key:?}");
+            assert_eq!((app.ops.has_dialog(), app.tab().rename.is_some()), had, "{mods:?} {key:?}");
+            assert_eq!(app.tab().selected.len(), 1, "{mods:?} {key:?}");
+            assert_eq!(app.tab().location.path_opt(), Some(&PathBuf::from("/tmp/lume-files-keys")), "{mods:?} {key:?}");
+        }
+    }
+
+    fn a_places_menu() -> places::BookmarkMenu {
+        places::BookmarkMenu {
+            path: "/tmp/lume-files-keys".into(),
+            label: "keys".into(),
+            point: Point::ORIGIN,
+            hover: None,
+        }
+    }
+
+    fn chooser_state() -> chooser::ChooserState {
+        chooser::ChooserState::new(serde_json::from_str(r#"{"kind":"open_file"}"#).expect("a request"), None)
+    }
+
+    #[test]
+    fn the_keys_act_on_the_folder_with_nothing_over_it() {
+        for (mods, key) in acting_keys() {
+            let mut app = app_with_a_choice();
+            let task = app.on_key(mods, key.clone());
+            let acted = task.units() > 0 || app.ops.has_dialog() || app.tab().rename.is_some();
+            assert!(acted, "{mods:?} {key:?}");
+        }
+    }
+
+    #[test]
+    fn no_key_acts_on_the_folder_under_visible_columns() {
+        deaf_under(|app| drop(app.handle(Message::ColumnsDialog(true))));
+    }
+
+    #[test]
+    fn no_key_acts_on_the_folder_under_a_dialog() {
+        deaf_under(|app| drop(app.handle(Message::PermanentlyDelete)));
+    }
+
+    #[test]
+    fn no_key_acts_on_the_folder_under_the_choosers_replace() {
+        deaf_under(|app| {
+            let mut ch = chooser_state();
+            ch.overwrite_confirm = Some("/tmp/lume-files-keys/a".into());
+            app.chooser = Some(ch);
+        });
+    }
+
+    #[test]
+    fn a_key_under_a_menu_closes_it_and_no_more() {
+        let open = |app: &mut App| app.menu = Some(menu::ContextMenu::new(menu::Kind::Empty, Point::ORIGIN));
+        deaf_under(open);
+        let mut app = app_with_a_choice();
+        open(&mut app);
+        let _ = app.on_key(Modifiers::empty(), Key::Named(Named::Delete));
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn a_key_under_a_places_menu_closes_it_and_no_more() {
+        deaf_under(|app| app.bookmark_menu = Some(a_places_menu()));
+    }
+
+    #[test]
+    fn a_key_under_the_choosers_filters_closes_them_and_no_more() {
+        deaf_under(|app| {
+            let mut ch = chooser_state();
+            ch.filter_menu_open = true;
+            app.chooser = Some(ch);
+        });
+    }
+
+    /// Escape is told twice, in either order: one layer closes, and what is
+    /// behind it stays.
+    #[test]
+    fn escape_closes_the_front_layer_alone() {
+        fn escape(app: &mut App, key_first: bool) {
+            for key in [key_first, !key_first] {
+                let _ = if key {
+                    app.on_key(Modifiers::empty(), Key::Named(Named::Escape))
+                } else {
+                    app.on_escape()
+                };
+            }
+        }
+        for key_first in [true, false] {
+            let mut app = app_with_a_choice();
+            app.menu = Some(menu::ContextMenu::new(menu::Kind::Empty, Point::ORIGIN));
+            app.menu_popup = Some(window::Id::unique());
+            escape(&mut app, key_first);
+            assert!(app.menu.is_none() && app.tab().selected.len() == 1, "menu, key first: {key_first}");
+            assert!(app.menu_popup.is_none(), "the menu's popup, key first: {key_first}");
+
+            let mut app = app_with_a_choice();
+            app.bookmark_menu = Some(a_places_menu());
+            app.menu_popup = Some(window::Id::unique());
+            escape(&mut app, key_first);
+            assert!(app.bookmark_menu.is_none() && app.tab().selected.len() == 1, "places menu, key first: {key_first}");
+            assert!(app.menu_popup.is_none(), "the places menu's popup, key first: {key_first}");
+
+            let mut app = app_with_a_choice();
+            let _ = app.handle(Message::QuickLook);
+            app.menu = Some(menu::ContextMenu::new(menu::Kind::Empty, Point::ORIGIN));
+            escape(&mut app, key_first);
+            assert!(app.menu.is_none() && app.quick_look.is_some(), "over Quick Look, key first: {key_first}");
+
+            let mut app = app_with_a_choice();
+            let mut ch = chooser_state();
+            ch.filter_menu_open = true;
+            app.chooser = Some(ch);
+            let task = app.on_key(Modifiers::empty(), Key::Named(Named::Escape));
+            assert_eq!(task.units(), 0);
+            assert!(app.chooser.as_ref().is_some_and(|c| c.filter_menu_open), "on_escape closes the filters");
+            escape(&mut app, key_first);
+            assert!(app.chooser.as_ref().is_some_and(|c| !c.filter_menu_open), "filters, key first: {key_first}");
+            assert_eq!(app.tab().selected.len(), 1);
+        }
+    }
+
+    #[test]
+    fn no_key_acts_on_the_folder_while_a_name_or_a_path_is_typed() {
+        deaf_under(|app| drop(app.handle(Message::RenameStart)));
+        deaf_under(|app| {
+            app.bookmark_rename = Some(places::BookmarkRename {
+                path: "/tmp/lume-files-keys".into(),
+                text: "keys".into(),
+                id: cosmic::widget::Id::unique(),
+            });
+        });
+        deaf_under(|app| app.path_edit = Some(pathbar::PathEdit::new("/tmp/".into())));
     }
 
     #[test]

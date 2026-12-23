@@ -66,7 +66,7 @@ fn edge_barrier_lua(enabled: bool, a: f64, b: f64, inside: bool, mode: u8) -> St
 
 async fn request_lume_comp(req: &str) -> std::io::Result<String> {
     if let Some(expr) = req.strip_prefix("dispatch ") {
-        dispatch_lume_comp(expr).await;
+        dispatch_lume_comp(expr).await?;
         return Ok("ok".into());
     }
     match req {
@@ -111,10 +111,14 @@ async fn request_lume_comp(req: &str) -> std::io::Result<String> {
     }
 }
 
-async fn dispatch_lume_comp(expr: &str) {
+/// A dispatch on `lume-comp`: an error for one it has no [`WmAction`] for, which is not
+/// done, as well as for one it refused.
+async fn dispatch_lume_comp(expr: &str) -> std::io::Result<()> {
     let Some(mut action) = parse_lua_dispatch(expr) else {
-        log::debug!("lume-comp ignoring unsupported dispatch expression: {expr}");
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("no lume-comp action for the dispatch `{expr}`"),
+        ));
     };
     // Resolve implicit focused window target when Lua omitted an explicit address.
     let needs_focused = match &action {
@@ -138,20 +142,42 @@ async fn dispatch_lume_comp(expr: &str) {
             _ => {}
         }
     }
-    if let Err(err) = lume_wm::lume_comp::send_action(action).await {
-        log::warn!("lume-comp dispatch failed: {err}");
-    }
+    lume_wm::lume_comp::send_action(action).await
 }
 
 /// A dispatch: Hyprland 0.57 takes a Lua expression (`hl.dsp.focus({ workspace = 3 })`).
-/// On `lume-comp`, common Lua expressions are translated into [`WmAction`]s.
+/// On `lume-comp`, common Lua expressions are translated into [`WmAction`]s; one that is not is
+/// not done, and said so in the log.
 pub async fn dispatch(expr: &str) {
     if is_lume_comp() {
-        dispatch_lume_comp(expr).await;
+        if let Err(err) = dispatch_lume_comp(expr).await {
+            log::warn!("lume-comp dispatch failed: {err}");
+        }
         return;
     }
     if let Err(err) = request(&format!("dispatch {expr}")).await {
         log::warn!("hyprland dispatch failed: {err}");
+    }
+}
+
+/// Ends the session: on `lume-comp` its `end_session`, as Super+Shift+E does; on Hyprland its
+/// `exit` dispatch. The error says why it could not, in words for the screen.
+pub async fn end_session() -> Result<(), String> {
+    if is_lume_comp() {
+        return lume_wm::lume_comp::send_action(WmAction::EndSession)
+            .await
+            .map_err(|err| end_session_error(&err.to_string()));
+    }
+    request("dispatch hl.dsp.exit()").await.map(|_| ()).map_err(|err| err.to_string())
+}
+
+/// What to say when `lume-comp` did not end the session: one from before `end_session` refuses
+/// it as an unknown request.
+fn end_session_error(err: &str) -> String {
+    if err.contains("unknown variant") {
+        "this lume-comp is too old for it. Super+Shift+E logs out.".to_string()
+    } else {
+        err.to_string()
     }
 }
 
@@ -765,6 +791,10 @@ pub fn parse_lua_dispatch(expr: &str) -> Option<WmAction> {
         return Some(WmAction::ToggleFloat { id });
     }
 
+    if trimmed.contains("hl.dsp.exit(") {
+        return Some(WmAction::EndSession);
+    }
+
     if trimmed.contains("hl.dsp.focus(") {
         if let Some(id) = extract_window_address(trimmed) {
             return Some(WmAction::FocusWindow { id });
@@ -1222,6 +1252,33 @@ mod null_id_tests {
         assert_eq!(ws2.len(), 2);
         assert!(!ws2[0].1);
         assert!(ws2[1].1);
+    }
+
+    /// The System Menu's Log Out, also as Hyprland's own dispatch: lume-comp's `end_session`.
+    #[test]
+    fn exit_is_the_end_of_the_session_on_lume_comp() {
+        assert_eq!(parse_lua_dispatch("hl.dsp.exit()"), Some(WmAction::EndSession));
+        assert_eq!(
+            serde_json::to_string(&WmAction::EndSession).unwrap(),
+            r#"{"type":"end_session"}"#
+        );
+    }
+
+    /// An older lume-comp refuses `end_session` as a request it does not know: said in words.
+    #[test]
+    fn an_older_lume_comp_says_so_on_the_screen() {
+        let old = "invalid request: unknown variant `end_session`, expected one of `focus_workspace`";
+        assert!(end_session_error(old).contains("too old"));
+        assert!(end_session_error(old).contains("Super+Shift+E"));
+        assert_eq!(end_session_error("connection refused"), "connection refused");
+    }
+
+    /// A dispatch lume-comp has no action for is not done, and is an error, not silence.
+    #[tokio::test]
+    async fn a_dispatch_without_an_action_is_an_error() {
+        let err = dispatch_lume_comp("hl.dsp.workspace.toggle_special()").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("toggle_special"));
     }
 
     #[test]

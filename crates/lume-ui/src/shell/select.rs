@@ -1,208 +1,157 @@
-//! Inline expanding select control (`SettingsSelect.qml`).
-//!
-//! Because layer surfaces cannot open native floating popups here, the option
-//! list expands inline below the field inside a rounded card of [`super::row::row`]
-//! items wrapped in [`super::row::hover_gate`]. The caller owns `open: bool`.
+//! The closed field of a list of choices: the one in use and two arrows, on a
+//! raised control. The list itself is its owner's, in a popup of its own.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Shadow, Vector};
-use cosmic::widget::{self, container, svg};
 use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{Alignment, Color, Length, Padding, Pixels};
+use cosmic::widget::{self, svg};
 
-use crate::palette::{self, Palette};
-use crate::tokens::select as t;
-use crate::shell::row::{self, ROW_HEIGHT};
+use crate::palette::Palette;
+use crate::relief::Relief;
+use crate::shell::button::{Size, lifted, plate, ring};
+use crate::shell::lift::Lift;
+use crate::text::{self, Style};
+use crate::tokens::{self, Set};
 
-/// Closed select field height in px (`SettingsSelect.qml`: `implicitHeight: 24`).
-pub const FIELD_HEIGHT: f32 = t::FIELD_HEIGHT;
-/// Closed select corner radius in px (`Theme.qml`: `radiusCtl: 7`).
-pub const FIELD_RADIUS: f32 = t::FIELD_RADIUS;
-/// Expanded options card corner radius in px (`Theme.qml`: `radiusGroup: 12`).
-pub const LIST_RADIUS: f32 = t::LIST_RADIUS;
-/// Maximum scrollable list height in px (`SettingsSelect.qml`: `listHeight` cap 220).
-pub const MAX_LIST_HEIGHT: f32 = t::MAX_LIST_HEIGHT;
+/// Up and down: it opens a list, over the field and under it.
+const ARROWS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="#2e3436" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg>"##;
 
-// Solid triangle chevron (`SettingsSelect.qml`: `arrow_drop_down`), flipped up when open.
-const CHEVRON_DOWN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="#2e3436" d="M4.5 6.2L8 10.2L11.5 6.2z"/></svg>"##;
-const CHEVRON_UP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="#2e3436" d="M4.5 9.8L8 5.8L11.5 9.8z"/></svg>"##;
-
-/// Creates an inline expanding select control (`SettingsSelect.qml`).
-pub fn select<'a, S: AsRef<str>, M: Clone + 'static>(
-    options: &'a [S],
-    selected: usize,
-    open: bool,
-    on_toggle: M,
-    on_select: impl Fn(usize) -> M + 'a,
-    palette: Palette,
-) -> Select<'a, M> {
-    Select {
-        options: options.iter().map(AsRef::as_ref).collect(),
-        selected,
-        open,
-        on_toggle,
-        on_select: Box::new(on_select),
-        palette,
-        width: Length::Fill,
-        placeholder: "",
-    }
+/// The field's plate at rest (held down while its list is open), under the
+/// pointer and pressed, its ink and its arrows'.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    rest: [Color; 2],
+    hover: [Color; 2],
+    pressed: [Color; 2],
+    ink: Color,
+    arrows: Color,
+    raised: bool,
 }
 
-/// Builder for an inline expanding select control (`SettingsSelect.qml`).
-#[allow(missing_debug_implementations)]
-pub struct Select<'a, M> {
-    options: Vec<&'a str>,
-    selected: usize,
-    open: bool,
-    on_toggle: M,
-    on_select: Box<dyn Fn(usize) -> M + 'a>,
-    palette: Palette,
-    width: Length,
-    placeholder: &'a str,
-}
-
-impl<'a, M: Clone + 'static> Select<'a, M> {
-    /// Sets the width of the select control and its inline list (default `Length::Fill`).
-    #[must_use]
-    pub fn width(mut self, width: impl Into<Length>) -> Self {
-        self.width = width.into();
-        self
-    }
-
-    /// Sets fallback text shown when `selected` is out of bounds.
-    #[must_use]
-    pub fn placeholder(mut self, placeholder: &'a str) -> Self {
-        self.placeholder = placeholder;
-        self
-    }
-
-    /// Consumes the builder and returns the select as an [`Element`].
-    pub fn view(self) -> Element<'a, M> {
-        let p = self.palette;
-        let current = self.options.get(self.selected).copied().unwrap_or(self.placeholder);
-        let field = field_button(current, self.open, self.on_toggle, p);
-
-        if !self.open {
-            return container(field).width(self.width).into();
+impl Look {
+    fn new(set: &Set, p: &Palette, on: bool, open: bool) -> Look {
+        let (c, share) = (&p.control, set.control.dimmed);
+        let look = Look {
+            rest: [c.top, c.base],
+            hover: [c.hover; 2],
+            pressed: [c.pressed; 2],
+            ink: p.fg,
+            arrows: p.fg_subtle,
+            raised: true,
+        };
+        match (on, open) {
+            (true, false) => look,
+            (true, true) => Look { rest: look.pressed, hover: look.pressed, raised: false, ..look },
+            (false, _) => {
+                let rest = look.rest.map(|c| Color { a: c.a * share, ..c });
+                Look { rest, hover: rest, pressed: rest, ink: p.off(look.ink, share), arrows: p.off(look.arrows, share), raised: false }
+            }
         }
-
-        let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(self.options.len());
-        for (idx, label) in self.options.iter().enumerate() {
-            let msg = (self.on_select)(idx);
-            rows.push(row::row(*label, p).checked(idx == self.selected).on_press(msg).into());
-        }
-        let total_h = self.options.len() as f32 * ROW_HEIGHT;
-        let list_col: Element<'a, M> =
-            widget::column::with_children(rows).width(Length::Fill).into();
-        let gated = row::hover_gate(list_col);
-        let body: Element<'a, M> = if total_h > MAX_LIST_HEIGHT {
-            crate::scroll::thin(gated)
-                .height(MAX_LIST_HEIGHT)
-                .into()
-        } else {
-            gated
-        };
-
-        // `SettingsSelect.qml`: dark `#2e2e33` (lifted over card.bg), light `#ffffff`.
-        let list_bg = if p.dark {
-            palette::over(p.card.bg, p.fg, t::LIST_DARK_FILL)
-        } else {
-            Color { a: p.card.bg.a, ..Color::WHITE }
-        };
-        let list_shadow = Shadow {
-            // `SettingsSelect.qml`: soft lift off the card (0.09 light / 0.25 dark).
-            color: Color { a: t::LIST_SHADOW.get(p.dark), ..p.card.shadow },
-            offset: Vector::new(0.0, t::LIST_SHADOW_Y),
-            blur_radius: t::LIST_SHADOW_BLUR,
-        };
-
-        let list_card = container(body)
-            .width(Length::Fill)
-            // `SettingsSelect.qml`: `padding: 6`; horizontal 0 because `row` adds 6 px inset.
-            .padding([t::LIST_PAD_Y, 0.0])
-            .clip(true)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(list_bg.into()),
-                text_color: Some(p.fg),
-                icon_color: Some(p.fg),
-                border: Border { radius: LIST_RADIUS.into(), width: t::LIST_EDGE_W, color: p.card.edge },
-                shadow: list_shadow,
-                ..Default::default()
-            })));
-
-        widget::column::with_children(vec![field, list_card.into()])
-            .spacing(t::LIST_GAP)
-            .width(self.width)
-            .into()
     }
 }
 
-impl<'a, M: Clone + 'static> From<Select<'a, M>> for Element<'a, M> {
-    fn from(s: Select<'a, M>) -> Self {
-        s.view()
-    }
-}
-
-fn field_button<'a, M: Clone + 'static>(
-    label: &'a str,
+/// The field that says `current`, held down while its list is `open`.
+/// Without a message to send it is off.
+pub fn select<'a, M: Clone + 'static>(
+    current: impl Into<Cow<'a, str>>,
     open: bool,
-    on_toggle: M,
+    on_press: Option<M>,
+    width: impl Into<Length>,
     p: Palette,
 ) -> Element<'a, M> {
-    // `SettingsSelect.qml`: dark rest ~0.20 / hover ~0.24, light white / hover ~0.95.
-    let (rest, hover) = if p.dark {
-        (palette::over(p.card.bg, p.fg, t::FIELD_DARK_REST), palette::over(p.card.bg, p.fg, t::FIELD_DARK_HOVER))
-    } else {
-        let white = Color { a: p.card.bg.a, ..Color::WHITE };
-        (white, palette::over(white, p.fg, t::FIELD_LIGHT_HOVER))
-    };
-    let base = if open { hover } else { rest };
-    let edge_alpha = t::FIELD_EDGE.get(p.dark);
-    let fg = p.fg;
+    with_icon(None, current, open, on_press, width, p)
+}
 
-    let make_style = move |bg: Color| {
+/// The same with something before what it says: the app's icon.
+pub fn with_icon<'a, M: Clone + 'static>(
+    icon: Option<Element<'a, M>>,
+    current: impl Into<Cow<'a, str>>,
+    open: bool,
+    on_press: Option<M>,
+    width: impl Into<Length>,
+    p: Palette,
+) -> Element<'a, M> {
+    let set = tokens::now();
+    let current: Cow<'a, str> = current.into();
+    let (t, m) = (&set.select, Size::Normal.measures(set));
+    let look = Look::new(set, &p, on_press.is_some(), open);
+    let width = width.into();
+    let (ink, faint) = (look.ink, look.arrows);
+    let said = vec![
+        text::text(current, Style::Control)
+            .size(Pixels(text::px(m.text)))
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+            .width(width)
+            .class(cosmic::style::Text::Color(ink))
+            .into(),
+        svg(svg::Handle::from_memory(ARROWS))
+            .width(t.arrows)
+            .height(t.arrows)
+            .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(faint) })))
+            .into(),
+    ];
+    let content = widget::row::with_children(icon.into_iter().chain(said).collect::<Vec<Element<'a, M>>>()).spacing(t.gap).align_y(Alignment::Center);
+    let content = widget::container(content).center_y(m.height).padding(Padding { left: t.pad_l, right: t.pad_r, ..Padding::ZERO });
+    let style = move |fill: [Color; 2], focused: bool| {
         let mut s = widget::button::Style::new();
-        s.background = Some(Background::Color(bg));
-        s.border_radius = FIELD_RADIUS.into();
-        s.border_width = t::FIELD_EDGE_W;
-        s.border_color = if open { p.card.edge } else { palette::over(bg, fg, edge_alpha) };
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
+        s.background = Some(plate(fill));
+        s.border_radius = m.radius.into();
+        s.text_color = Some(ink);
+        s.icon_color = Some(ink);
+        if focused {
+            ring(&mut s, set, &p);
+        }
         s
     };
+    let button = widget::button::custom(content)
+        .padding(0)
+        .width(width)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |focused, _| style(look.rest, focused)),
+            disabled: Box::new(move |_| style(look.rest, false)),
+            hovered: Box::new(move |focused, _| style(look.hover, focused)),
+            pressed: Box::new(move |focused, _| style(look.pressed, focused)),
+        })
+        .on_press_maybe(on_press);
+    let mut under = lifted(set, &p);
+    if !look.raised {
+        under = Relief { shadows: Default::default(), ..under };
+    }
+    Lift::new(button, under, m.radius).into()
+}
 
-    let chevron = svg(svg::Handle::from_memory(if open { CHEVRON_UP_SVG } else { CHEVRON_DOWN_SVG }))
-        .width(t::CHEVRON)
-        .height(t::CHEVRON)
-        .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(fg) })));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let content = widget::row::with_children(vec![
-        crate::text::body(label)
-            .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(fg))
-            .width(Length::Fill)
-            .into(),
-        chevron.into(),
-    ])
-    .spacing(t::CHEVRON_GAP)
-    .align_y(Alignment::Center);
-
-    widget::button::custom(
-        container(content)
-            // `SettingsSelect.qml`: leftMargin 10, rightMargin 4..6.
-            .padding(cosmic::iced::Padding { top: 0.0, bottom: 0.0, left: t::FIELD_PAD_L, right: t::FIELD_PAD_R })
-            .height(FIELD_HEIGHT)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding(0)
-    .class(cosmic::style::Button::Custom {
-        active: Box::new(move |_, _| make_style(base)),
-        disabled: Box::new(move |_| make_style(rest)),
-        hovered: Box::new(move |_, _| make_style(hover)),
-        pressed: Box::new(move |_, _| make_style(hover)),
-    })
-    .on_press(on_toggle)
-    .into()
+    /// The values are written here by hand: today's button's, and the
+    /// approved drawing's.
+    #[test]
+    fn it_looks_as_the_raised_control_it_is() {
+        let hex = |c: Color| {
+            let [r, g, b, a] = c.into_rgba8();
+            format!("{r:02X}{g:02X}{b:02X}/{:.2}", f32::from(a) / 255.0)
+        };
+        for (visual, dark, want) in [
+            ("hoje", true, ["38383D/1.00", "38383D/1.00", "45454A/1.00", "2E2E33/1.00", "F5F7FC/1.00", "98A0B0/1.00"]),
+            ("hoje", false, ["E8E8EB/1.00", "E8E8EB/1.00", "D9D9DB/1.00", "CCCCCF/1.00", "1D1D1F/1.00", "636770/1.00"]),
+            ("nevoa", true, ["FFFFFF/0.15", "FFFFFF/0.10", "FFFFFF/0.19", "FFFFFF/0.10", "F4F4F2/1.00", "C6C8CD/1.00"]),
+            ("nevoa", false, ["FFFFFF/1.00", "F3F3F5/1.00", "FFFFFF/1.00", "F3F3F5/1.00", "1A1B1E/1.00", "4C4E54/1.00"]),
+        ] {
+            let set = lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set;
+            let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+            let l = Look::new(&set, &p, true, false);
+            assert_eq!([l.rest[0], l.rest[1], l.hover[0], l.pressed[0], l.ink, l.arrows].map(hex), want, "{visual} dark {dark}");
+            // Its list open, it stays down; off, it is flat and says less.
+            let open = Look::new(&set, &p, true, true);
+            assert_eq!((open.rest, open.hover, open.raised), (l.pressed, l.pressed, false));
+            let off = Look::new(&set, &p, false, false);
+            assert!(!off.raised && off.rest[0].a < l.rest[0].a && off.ink.a == 1.0 && off.ink != l.ink);
+        }
+    }
 }

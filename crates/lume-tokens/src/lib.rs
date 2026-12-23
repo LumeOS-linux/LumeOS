@@ -30,6 +30,45 @@ pub mod set {
 }
 pub use set::Set;
 
+impl Set {
+    /// Whether it is the new look. Only for a widget drawn another way in it,
+    /// where no value would do; it goes with `hoje`. A program asks
+    /// it in one module at most, for what no token settles.
+    pub fn nevoa(&self) -> bool {
+        self.visual == "nevoa"
+    }
+}
+
+/// Whether the compositor's glass is of the values built in here, by the hash
+/// it tells (`popup_glass` in its answer to `popup_tones`): with others, the
+/// sheet a program draws and the glass under it would not agree. The one
+/// place that is settled. None: it tells none, as those of before the hash,
+/// which were all built with today's.
+pub fn glass_agrees(theirs: Option<&str>) -> bool {
+    agrees(theirs, values::popup_glass::STAMP, values::VISUAL == "hoje")
+}
+
+fn agrees(theirs: Option<&str>, stamp: &str, silent: bool) -> bool {
+    theirs.map_or(silent, |theirs| theirs == stamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_glass_is_used_only_with_the_same_values() {
+        for silent in [true, false] {
+            assert!(agrees(Some("00c0ffee00c0ffee"), "00c0ffee00c0ffee", silent));
+            assert!(!agrees(Some("0123456789abcdef"), "00c0ffee00c0ffee", silent));
+            assert!(!agrees(Some(""), "00c0ffee00c0ffee", silent));
+        }
+        assert!(agrees(None, "00c0ffee00c0ffee", true), "from before the hash, with today's values");
+        assert!(!agrees(None, "00c0ffee00c0ffee", false), "and with the new ones");
+        assert!(glass_agrees(Some(values::popup_glass::STAMP)));
+    }
+}
+
 /// The set in use when it is not the one built in.
 static NOW: AtomicPtr<Set> = AtomicPtr::new(std::ptr::null_mut());
 

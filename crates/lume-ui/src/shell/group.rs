@@ -1,0 +1,170 @@
+//! Titled groups of rows, as the pages of Settings are made of. The values
+//! are `[group]`.
+
+use std::borrow::Cow;
+
+use cosmic::Element;
+use cosmic::iced::border::Radius;
+use cosmic::iced::{Alignment, Background, Color, Length};
+use cosmic::widget::{self, container};
+
+use crate::palette::Palette;
+use crate::relief::{Relief, relief};
+use crate::shell::{button, sheet};
+use crate::text::{self, Style};
+use crate::tokens;
+
+/// The rows `rows` on one card, under `title` when it has one.
+pub fn group<'a, M: Clone + 'static>(title: impl Into<Cow<'a, str>>, rows: Vec<Row<'a, M>>, palette: Palette) -> Group<'a, M> {
+    Group { title: title.into(), rows, note: None, palette }
+}
+
+/// See [`group`].
+#[allow(missing_debug_implementations)]
+pub struct Group<'a, M> {
+    title: Cow<'a, str>,
+    rows: Vec<Row<'a, M>>,
+    note: Option<Cow<'a, str>>,
+    palette: Palette,
+}
+
+/// A row of a group: what it is of, and its control at the right end.
+pub fn row<'a, M: Clone + 'static>(title: impl Into<Cow<'a, str>>) -> Row<'a, M> {
+    Row { title: title.into(), detail: None, leading: None, trailing: None, on_press: None, enabled: true }
+}
+
+/// See [`row`].
+#[allow(missing_debug_implementations)]
+pub struct Row<'a, M> {
+    title: Cow<'a, str>,
+    detail: Option<Cow<'a, str>>,
+    leading: Option<Element<'a, M>>,
+    trailing: Option<Element<'a, M>>,
+    on_press: Option<M>,
+    enabled: bool,
+}
+
+impl<'a, M: Clone + 'static> Row<'a, M> {
+    /// Under the title, what it does or how it is.
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Before the title.
+    #[must_use]
+    pub fn leading(mut self, icon: impl Into<Element<'a, M>>) -> Self {
+        self.leading = Some(icon.into());
+        self
+    }
+
+    #[must_use]
+    pub fn trailing(mut self, control: impl Into<Element<'a, M>>) -> Self {
+        self.trailing = Some(control.into());
+        self
+    }
+
+    /// The whole of it is pressed.
+    #[must_use]
+    pub fn on_press(mut self, message: M) -> Self {
+        self.on_press = Some(message);
+        self
+    }
+
+    /// Off, its words fade; its control is its program's to turn off.
+    #[must_use]
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    fn view(self, p: &Palette, corners: Radius) -> Element<'a, M> {
+        let set = tokens::now();
+        let t = &set.group;
+        let shown = |c: Color| if self.enabled { c } else { Color { a: c.a * set.control.dimmed, ..c } };
+        let mut words = widget::column::with_capacity(2).spacing(t.detail_gap).width(Length::Fill);
+        words = words.push(text::text(self.title, Style::Body).font(Style::Row.font()).class(cosmic::style::Text::Color(shown(p.fg))));
+        if let Some(detail) = self.detail {
+            words = words.push(text::subheadline(detail).class(cosmic::style::Text::Color(shown(p.fg_subtle))));
+        }
+        // At least as tall as the token says: an unseen strut beside it.
+        let strut = widget::Space::new().width(0).height(t.row_min_h - 2.0 * t.row_pad[0]);
+        let row = widget::row::with_capacity(4).push_maybe(self.leading).push(words).push_maybe(self.trailing);
+        let row = widget::row::with_capacity(2).push(strut).push(row.spacing(t.row_gap).align_y(Alignment::Center)).align_y(Alignment::Center);
+        let content = container(row).padding(t.row_pad).width(Length::Fill);
+        let Some(message) = self.on_press.filter(|_| self.enabled) else { return content.into() };
+        let (hover, pressed) = (p.control.fill, p.control.fill_2);
+        let p = *p;
+        let style = move |veil: Option<Color>, focused: bool| {
+            let mut s = widget::button::Style::new();
+            s.background = veil.map(Background::Color);
+            s.border_radius = corners;
+            if focused {
+                button::ring(&mut s, set, &p);
+            }
+            s
+        };
+        widget::button::custom(content)
+            .padding(0)
+            .width(Length::Fill)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |focused, _| style(None, focused)),
+                disabled: Box::new(move |_| style(None, false)),
+                hovered: Box::new(move |focused, _| style(Some(hover), focused)),
+                pressed: Box::new(move |focused, _| style(Some(pressed), focused)),
+            })
+            .on_press(message)
+            .into()
+    }
+}
+
+impl<'a, M: Clone + 'static> Group<'a, M> {
+    /// Under the card, what is to be known of it.
+    #[must_use]
+    pub fn note(mut self, note: impl Into<Cow<'a, str>>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    pub fn view(self) -> Element<'a, M> {
+        let set = tokens::now();
+        let (t, p) = (&set.group, self.palette.on_card());
+        let (n, line) = (self.rows.len(), p.control.line);
+        let mut rows = widget::column::with_capacity(2 * n);
+        for (i, row) in self.rows.into_iter().enumerate() {
+            if i > 0 {
+                let rule = container(widget::Space::new().width(Length::Fill).height(set.sheet.line_w)).class(
+                    cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(Background::Color(line)),
+                        ..Default::default()
+                    })),
+                );
+                rows = rows.push(container(rule).padding([0.0, t.row_pad[1]]));
+            }
+            let (top, foot) = (if i == 0 { t.radius } else { 0.0 }, if i + 1 == n { t.radius } else { 0.0 });
+            rows = rows.push(row.view(&p, Radius::from([top, top, foot, foot])));
+        }
+        let card: Element<'a, M> = relief(rows, Relief { wire: line, ..sheet::plate(set, &p) }, t.radius).into();
+        let of = self.palette;
+        let quiet = move |words: Cow<'a, str>, strong: bool| {
+            let words = text::styled(words, Style::Subheadline, strong).class(cosmic::style::Text::Color(of.fg_subtle));
+            container(words).padding(t.title_pad)
+        };
+        let mut all = widget::column::with_capacity(3).spacing(t.title_gap);
+        if !self.title.is_empty() {
+            all = all.push(quiet(self.title, true));
+        }
+        all = all.push(card);
+        if let Some(note) = self.note {
+            all = all.push(quiet(note, false));
+        }
+        all.into()
+    }
+}
+
+impl<'a, M: Clone + 'static> From<Group<'a, M>> for Element<'a, M> {
+    fn from(g: Group<'a, M>) -> Self {
+        g.view()
+    }
+}

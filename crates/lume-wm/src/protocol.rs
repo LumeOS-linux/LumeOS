@@ -150,6 +150,14 @@ pub struct PopupTone {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PopupTonesReply {
     pub ok: bool,
+    /// How opaque `lume-comp` takes a popup's card for while settings.json does not say; an older
+    /// one does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_default: Option<f32>,
+    /// The hash of the values its glass was built with (`lume_tokens::glass_agrees`); one from
+    /// before it does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_glass: Option<String>,
     #[serde(default)]
     pub tones: Vec<PopupTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,6 +553,9 @@ pub enum WmAction {
     /// (`lume_plume`, from the `plume` executable), for as long as the connection it was asked
     /// on stays open; never under the session lock.
     SetLayerCaptureHidden { namespace: String, hidden: bool },
+    /// Ends the session as Super+Shift+E does: `lume-comp` answers, then stops, and greetd
+    /// shows the login screen. The shell's Log Out, once the user confirmed it.
+    EndSession,
 }
 
 /// Part of a layer surface that has to stay on an output while `lume-comp` moves it.
@@ -865,6 +876,10 @@ mod tests {
         assert!(reply.ok);
         assert_eq!(reply.tones[0].namespace, "lume_bar");
         assert_eq!(reply.tones[0].luma, None);
+        assert_eq!(reply.popup_default, None, "an older one");
+        let reply: PopupTonesReply =
+            serde_json::from_str(r#"{"ok":true,"window_glass":true,"popup_default":0.55,"tones":[]}"#).unwrap();
+        assert_eq!(reply.popup_default, Some(0.55));
     }
 
     #[test]

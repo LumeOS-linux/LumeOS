@@ -90,3 +90,22 @@ fresh; tool "$tmp/bin" 'COSMIC theme applied: accent #4DA7F5, dark, Adwaita Sans
 before=$(picture); run; untouched "an older lume-cosmic-theme alone: nothing written"
 tool "$home/.local/bin" '#4DA7F5'; run; everywhere '#4da7f5' "the next one"; ok "an older one first: the next one answers"
 fresh; settings '{}'; before=$(picture); run; untouched "no lume-cosmic-theme: nothing written"
+
+# A full disk: a write that stops halfway (over <KiB>, an error as ENOSPC is)
+# replaces nothing and leaves nothing behind.
+run_full() {
+    (trap '' XFSZ; ulimit -f "$1"; env -i HOME="$home" PATH="$tmp/bin:/usr/bin:/bin" bash "$script" 2>&1) | cat > "$tmp/out"
+    [[ ${PIPESTATUS[0]} == 0 ]] || fail "it ended in error"
+}
+fresh; tool "$tmp/bin" '#4DA7F5'; settings '{"accent":"#006ECE"}'; run
+settings '{"accent":"#0f8"}'; before=$(picture); run_full 0; untouched "a full disk: everything as it was"
+fresh; tool "$tmp/bin" '#4DA7F5'; settings '{"accent":"#006ECE"}'
+mkdir -p "$(dirname "$css")"
+for i in $(seq 400); do echo "window.a$i { color: red; }"; done > "$css"
+for i in $(seq 400); do echo "k$i=1"; done >> "$kv"
+before=$(md5sum "$css" "$kv"); run_full 1
+[[ "$before" == "$(md5sum "$css" "$kv")" ]] || fail "a full disk halfway: a file was cut"
+grep -qs -- '--accent-bg-color: #006ece;' "$gtk4" || fail "a full disk halfway: what fits is written"
+[[ -z "$(find "$home/.config" -type f -name '*.??????')" ]] || fail "a full disk halfway: something was left behind"
+ok "a full disk halfway: gtk.css and Kvantum's whole, nothing left behind"
+run; grep -q 'a400 ' "$css" && grep -q 'accent.css' "$css" && grep -qx 'highlight.color=#006ece' "$kv" || fail "room again"; ok "room again: written"
