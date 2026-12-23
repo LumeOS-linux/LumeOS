@@ -549,7 +549,9 @@ impl Tokens {
 
     fn new(look: &Look, skin: IslandSkin) -> Self {
         if kit::nevoa() {
-            return Self::nevoa(look, skin == IslandSkin::Obsidian || look.dark, None);
+            // The theme's side, as the pill it comes out of (`topbar.rs`): the
+            // skin, always the obsidian one, has no say in it.
+            return Self::nevoa(look, look.dark, None);
         }
         let mut t = Self::skin(look, skin);
         t.quiet = t.sec;
@@ -779,7 +781,6 @@ impl Tokens {
         let deep = deep(look.accent) * g.tone.clamp(0.0, 1.0);
         let toward = |c: Color| glass::mix(Color { a: c.a, ..look.accent }, Color { a: c.a, ..t.ink }, deep);
         t.accent_soft = toward(t.accent_soft);
-        t.accent_soft = toward(t.accent_soft);
         if t.drawn_anew {
             return t;
         }
@@ -807,7 +808,7 @@ enum BtnKind {
 pub(crate) fn media_ink(look: &Look, skin: IslandSkin, glass: Option<glass::IslandGlass>) -> Color {
     match glass {
         Some(g) => g.accent_text(look.accent),
-        None if kit::nevoa() => palette::accent_text(look.accent, skin == IslandSkin::Obsidian || look.dark),
+        None if kit::nevoa() => palette::accent_text(look.accent, look.dark),
         None if skin == IslandSkin::Obsidian || look.dark => Color::from_rgb8(0xFF, 0x6B, 0x63),
         None => look.accent,
     }
@@ -4011,7 +4012,7 @@ mod tests {
         let look = Look::new(false, accent, 0.84);
         let opaque = Tokens::new(&look, IslandSkin::Obsidian);
         if opaque.drawn_anew {
-            assert!(opaque.dark, "always dark, in the user's accent");
+            assert!(!opaque.dark, "the theme's side, in the user's accent");
             assert_eq!(opaque.accent, look.accent);
             return;
         }
@@ -4049,7 +4050,7 @@ mod tests {
                 for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
                     let dark = skin == IslandSkin::Obsidian || theme_dark;
                     let opaque = match dark {
-                        _ if kit::nevoa() => palette::accent_text(look.accent, dark),
+                        _ if kit::nevoa() => palette::accent_text(look.accent, theme_dark),
                         true => coral,
                         false => look.accent,
                     };
@@ -4170,6 +4171,52 @@ mod tests {
                     ..glass_coat(true)
                 };
                 assert_eq!(coat.at(&shape, 1.0, 0.625).1, Border { radius: 26.0.into(), width: 0.625, color: edge });
+            }
+        }
+    }
+
+    /// In the set `nevoa` without the glass, the island is on the side of the
+    /// pill it comes out of (`Topbar::dynamic_island`), the theme's, in either
+    /// skin: the sheet, its line, what is written, the bars of the sound and
+    /// the dormant handle.
+    #[test]
+    fn in_nevoa_without_glass_the_island_is_on_its_pill_s_side() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
+                let t = Tokens::of(&look, skin, None);
+                assert_eq!(t.dark, dark, "{skin:?}");
+                assert_eq!((t.shell_bg, t.shell_edge), (look.sheet.solid, palette::atop(look.sheet.line, look.sheet.solid)));
+                assert_eq!((t.fg, t.sec), (look.fg, look.fg_subtle));
+                assert_eq!(media_ink(&look, skin, None), t.ink);
+                assert_eq!(glass::Handle::of(None, t.dark).fill, t.shell_bg);
+            }
+        }
+    }
+
+    /// On the glass as clear as the pill, what is written on the open island
+    /// reads over anything behind it, on the sheet and on its cards, before
+    /// lume-comp does a thing for it.
+    #[test]
+    fn in_nevoa_the_open_island_reads_over_black_and_white() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            let g = glass::IslandGlass { opacity: 0.74, tone: if dark { 1.0 } else { 0.0 } };
+            let t = Tokens::of(&look, IslandSkin::Obsidian, Some(g));
+            for behind in [Color::BLACK, Color::WHITE] {
+                let sheet = palette::atop(t.shell_bg, behind);
+                for (ground, on) in [(sheet, "the sheet"), (palette::atop(t.card_bg, sheet), "a card")] {
+                    for (ink, what) in [(t.fg, "fg"), (t.sec, "sec"), (t.ter, "ter"), (t.quiet, "quiet")] {
+                        let c = palette::contrast(ink, ground);
+                        assert!(c >= 4.5, "dark {dark}, over {behind:?}: {what} on {on}: {c:.2}");
+                    }
+                }
             }
         }
     }

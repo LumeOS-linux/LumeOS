@@ -477,6 +477,7 @@ fn banner_card<'a>(
                     divider,
                     truncate_chars(act_label, 18),
                     primary,
+                    true,
                     Msg::InvokeAction {
                         key: key.to_string(),
                         id: n.id,
@@ -491,6 +492,7 @@ fn banner_card<'a>(
                 ctl_hover,
                 divider,
                 format!("Open {}", truncate_chars(app_label, 12)),
+                true,
                 true,
                 Msg::Activate { key: key.to_string(), id: n.id },
             ));
@@ -531,6 +533,7 @@ fn banner_card<'a>(
             divider,
             "Send".to_string(),
             true,
+            false,
             Msg::ReplySubmit { key: key.to_string(), id: n.id },
         );
 
@@ -562,6 +565,7 @@ fn line(radius: f32, color: Color) -> Border {
     Border { radius: radius.into(), width: if color.a > 0.0 { 1.0 } else { 0.0 }, color }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn action_btn<'a>(
     look: &Look,
     ctl_bg: Color,
@@ -569,11 +573,14 @@ fn action_btn<'a>(
     divider: Color,
     label: String,
     primary: bool,
+    // As tall as the row of actions, less than the reply's.
+    small: bool,
     on_press: Msg,
 ) -> Element<'a, Msg> {
     if kit::nevoa() {
-        use lume_ui::shell::button::{Kind, button};
-        let b = button(label, *look).kind(if primary { Kind::Primary } else { Kind::Neutral }).on_press(on_press);
+        use lume_ui::shell::button::{Kind, Size, button};
+        let kind = if primary { Kind::Primary } else { Kind::Neutral };
+        let b = button(label, *look).kind(kind).size(if small { Size::Small } else { Size::Normal }).on_press(on_press);
         return if primary { b.strong() } else { b }.view();
     }
     let (bg, hover, edge, fg) = if primary {
