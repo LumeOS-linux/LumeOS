@@ -788,6 +788,7 @@ impl LumeHintsApp {
             ..Default::default()
         });
 
+        let open_task = if nevoa::on() { open_task.chain(nevoa::no_glass(id)) } else { open_task };
         Task::batch([teardown_warm, teardown_old, open_task])
     }
 
@@ -853,6 +854,7 @@ impl LumeHintsApp {
                     exclusive_zone: 0,
                     ..Default::default()
                 });
+                let open = if nevoa::on() { open.chain(nevoa::no_glass(id)) } else { open };
                 Task::batch([teardown, open])
             }
         }

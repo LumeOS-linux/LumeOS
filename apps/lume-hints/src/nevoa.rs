@@ -12,10 +12,11 @@ use cosmic::iced::advanced::text::{self as core, Renderer as _};
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Renderer as _, mouse, renderer};
 use cosmic::iced::alignment::Vertical;
+use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::widget::canvas::{Frame, Path, Stroke};
 use cosmic::iced::widget::text::{Ellipsize, Wrapping};
 use cosmic::iced::{
-    Alignment, Background, Border, Color, Length, Padding, Pixels, Point, Rectangle, Shadow, Size, Vector,
+    Alignment, Background, Border, Color, Length, Padding, Pixels, Point, Rectangle, Shadow, Size, Vector, window,
 };
 use cosmic::widget::{self, container};
 use lume_ui::palette::Palette;
@@ -117,6 +118,12 @@ fn rule<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
             Box::new(move |_| container::Style { background: Some(Background::Color(color)), ..Default::default() }),
         ));
     container(line).padding([0.0, RULE_GAP]).into()
+}
+
+/// No glass under `id`: all that is ours is solid, and a cell picked is seen through for what is in
+/// it to be read. Of a layer that asks for nothing, the compositor decides.
+pub fn no_glass<M: Send + 'static>(id: window::Id) -> cosmic::app::Task<M> {
+    set_blur_region(id, Some(Vec::new())).discard()
 }
 
 /// Around the capsule of free mode, for its shadow.
