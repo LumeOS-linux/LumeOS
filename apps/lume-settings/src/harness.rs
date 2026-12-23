@@ -2165,7 +2165,7 @@ fn s4_snapshot() {
     std::fs::create_dir_all(tuning.parent().unwrap()).unwrap();
     std::fs::write(&tuning, include_str!("s4-tuning.toml")).unwrap();
     lume_ui::tokens::refresh(&tuning);
-    let group = lume_ui::tokens::now().group;
+    let group = &lume_ui::tokens::now().group;
     assert_eq!((group.row_min_h, group.title_gap), (48.0, 8.0), "the values tried were not taken");
     let mut fonts = cosmic::iced::advanced::graphics::text::font_system().write().unwrap();
     let family = fonts.raw().db().faces().any(|f| f.families.iter().any(|(n, _)| n == "Adwaita Sans"));
