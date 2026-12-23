@@ -16,26 +16,65 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Rectangle, Size};
 use cosmic::widget;
 
+use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
+use lume_ui::tokens;
+
 use crate::look::Look;
 
-/// Card radius (LumeOS balanced 14 px, matches settings-lume.html).
-pub const RADIUS_GROUP: f32 = 14.0;
+/// Whether this is the new look. The pages ask here and nowhere else, and only
+/// for what changes place or form: a colour or a measure is a token's.
+pub fn nevoa() -> bool {
+    tokens::now().nevoa()
+}
+
+/// The measures of groups and rows that change with the look.
+struct Form {
+    title_top: f32,
+    /// A row's own padding, top and bottom.
+    row_pad: f32,
+    /// Between a row's text and its control.
+    row_gap: f32,
+    /// Between a row's title and its subtitle.
+    lines_gap: f32,
+    slider_w: f32,
+    /// What a slider's number has, so the sliders of a card end together.
+    number_w: f32,
+}
+
+impl Form {
+    fn now() -> Form {
+        if nevoa() {
+            Form { title_top: 0.0, row_pad: 7.0, row_gap: 12.0, lines_gap: 1.0, slider_w: 210.0, number_w: 60.0 }
+        } else {
+            Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
+        }
+    }
+}
+
+/// A row's own top and bottom padding, for the rows a page lays out itself.
+#[allow(dead_code)] // for the pages still to be moved to the new look
+pub fn row_pad() -> f32 {
+    Form::now().row_pad
+}
+
+/// Card radius.
+pub const RADIUS_GROUP: f32 = tokens::RADIUS_GROUP;
 /// Canonical toolbar height: sidebar search, page search fields, page-level
-/// segmented tabs, and primary toolbar buttons are all uniformly 28 px tall.
-pub const TOOLBAR_H: f32 = 28.0;
+/// segmented tabs, and primary toolbar buttons are all as tall as a control.
+pub const TOOLBAR_H: f32 = tokens::control::HEIGHT;
 /// Canonical card-row control height: buttons, text inputs, selects, and
-/// steppers share the exact same 28 px height as toolbar controls.
-pub const ROW_CTL_H: f32 = 28.0;
+/// steppers share the exact same height as toolbar controls.
+pub const ROW_CTL_H: f32 = tokens::control::HEIGHT;
 /// Canonical toolbar corner radius (sidebar search, page search fields,
 /// toolbar buttons, and segmented control tracks).
-pub const RADIUS_TOOLBAR: f32 = 9.0;
+pub const RADIUS_TOOLBAR: f32 = tokens::control::RADIUS;
 /// Clean alias kept for existing callers referencing toolbar squircle radius.
 #[allow(dead_code)]
 pub const RADIUS_SQUIRCLE: f32 = RADIUS_TOOLBAR;
 /// Canonical active pill radius inside a segmented control (`RADIUS_TOOLBAR - 2.5`).
 pub const RADIUS_SEGMENT_PILL: f32 = 6.5;
 /// Canonical card-row control radius (buttons, steppers, text fields — matches `RADIUS_TOOLBAR`).
-pub const RADIUS_ROW_CTL: f32 = 9.0;
+pub const RADIUS_ROW_CTL: f32 = tokens::control::RADIUS;
 /// Clean alias kept for existing callers referencing row control radius.
 pub const RADIUS_CTL: f32 = RADIUS_ROW_CTL;
 /// Clean alias kept for existing callers referencing row button height.
@@ -53,8 +92,8 @@ pub const WEIGHT_TITLE: Weight = lume_ui::text::WEIGHT_TITLE;
 pub const WEIGHT_ROW: Weight = lume_ui::text::WEIGHT_ROW;
 pub const WEIGHT_BODY: Weight = lume_ui::text::WEIGHT_BODY;
 /// List rows and their hover.
-pub const RADIUS_ROW: f32 = 9.0;
-/// A row's own top/bottom padding inside a card.
+pub const RADIUS_ROW: f32 = tokens::RADIUS_SELECTION;
+/// A row's own top/bottom padding inside a card, today; [`row_pad`] follows the look.
 pub const ROW_PAD: f32 = 10.0;
 /// Minimum height of a card row.
 pub const ROW_MIN_H: f32 = 46.0;
@@ -128,13 +167,19 @@ pub fn group_title<'a, M: 'a>(title: &'a str, look: &Look) -> Element<'a, M> {
 
 /// Logical height of [`group_title`] / [`group_title_owned`] at the current text scale.
 pub fn group_title_height() -> f32 {
-    TITLE_TOP + line_px(scaled_px(FONT_GROUP))
+    Form::now().title_top + line_px(scaled_px(FONT_GROUP))
+}
+
+/// The title's text: as it is written in the new look, in capitals today.
+fn title_text<'a, M: 'a>(title: String, look: &Look) -> widget::Text<'a, cosmic::Theme> {
+    let title = if nevoa() { title } else { title.to_uppercase() };
+    text::<M>(title, FONT_GROUP, look.fg_subtle, Weight::Semibold)
 }
 
 /// `group_title` for a title made at run time (LumeOS `.s-group-label`: 11 px semibold uppercase).
 pub fn group_title_owned<'a, M: 'a>(title: String, look: &Look) -> Element<'a, M> {
-    widget::container(text::<M>(title.to_uppercase(), FONT_GROUP, look.fg_subtle, Weight::Semibold))
-        .padding(Padding { top: TITLE_TOP, left: TITLE_X, right: 0.0, bottom: 0.0 })
+    widget::container(title_text::<M>(title, look))
+        .padding(Padding { top: Form::now().title_top, left: TITLE_X, right: 0.0, bottom: 0.0 })
         .into()
 }
 
@@ -156,7 +201,7 @@ pub fn group_at<'a, M: 'a>(first: bool, title: &'a str, card: Element<'a, M>, lo
 
 /// `group` for the first block of a page (no room over the title).
 pub fn group_flush<'a, M: 'a>(title: &'a str, card: Element<'a, M>, look: &Look) -> Element<'a, M> {
-    let title = widget::container(text::<M>(title.to_uppercase(), FONT_GROUP, look.fg_subtle, Weight::Semibold))
+    let title = widget::container(title_text::<M>(title.to_string(), look))
         .padding(Padding { left: TITLE_X, ..Padding::ZERO });
     widget::column::with_children(vec![title.into(), card]).spacing(TITLE_GAP).width(Length::Fill).into()
 }
@@ -165,13 +210,14 @@ pub fn group_flush<'a, M: 'a>(title: &'a str, card: Element<'a, M>, look: &Look)
 /// 1 px divider between them.
 pub fn card<'a, M: 'a>(rows: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M> {
     let n = rows.len();
+    let row_pad = Form::now().row_pad;
     let mut col = widget::column::with_capacity(n * 2);
     for (i, r) in rows.into_iter().enumerate() {
         // A strut holds the row at its least height.
-        let strut = widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * ROW_PAD);
+        let strut = widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * row_pad);
         let r = widget::row::with_children(vec![strut.into(), widget::container(r).width(Length::Fill).into()])
             .align_y(Alignment::Center);
-        col = col.push(widget::container(r).padding([ROW_PAD, 0.0]).width(Length::Fill));
+        col = col.push(widget::container(r).padding([row_pad, 0.0]).width(Length::Fill));
         if i + 1 < n {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
         }
@@ -187,6 +233,25 @@ pub fn card_raw<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> E
 /// The card's plate with no padding of its own (LumeOS card: subtle 1px border + soft depth).
 pub fn card_flush<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> Element<'a, M> {
     let (bg, edge, dark) = (look.card_bg, look.card_edge, look.dark);
+    if nevoa() {
+        // Until the crate has a card: its line, and the controls' soft shadow.
+        let t = tokens::now();
+        let shadow = cosmic::iced::Shadow {
+            color: look.palette.control.contact,
+            offset: cosmic::iced::Vector::new(0.0, t.control.contact_y),
+            blur_radius: t.control.contact_blur,
+        };
+        let border = Border { radius: t.radius_group.into(), width: 1.0, color: look.palette.control.line };
+        return widget::container(content)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                border,
+                shadow,
+                ..Default::default()
+            })))
+            .width(Length::Fill)
+            .into();
+    }
     widget::container(content)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
             background: Some(Background::Color(bg)),
@@ -202,6 +267,26 @@ pub fn card_flush<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) ->
         .into()
 }
 
+/// The two inks of a row that is off.
+fn off_inks(look: &Look) -> (Color, Color) {
+    if nevoa() {
+        let share = tokens::now().control.dimmed;
+        return (look.palette.off(look.fg, share), look.palette.off(look.fg_subtle, share));
+    }
+    (Color { a: look.fg.a * 0.45, ..look.fg }, Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle })
+}
+
+/// A row's title and its optional subtitle, one under the other.
+fn row_text<'a, M: 'a>(title: Cow<'a, str>, subtitle: Option<Cow<'a, str>>, fg: Color, sub_c: Color) -> Element<'a, M> {
+    let mut left = widget::column::with_capacity(2)
+        .spacing(Form::now().lines_gap)
+        .push(text::<M>(title, FONT_ROW, fg, Weight::Medium));
+    if let Some(sub) = subtitle {
+        left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
+    }
+    widget::container(left).width(Length::Fill).into()
+}
+
 /// A row: title (`FONT_ROW` Medium) and optional subtitle (`FONT_SUB`, subtle) on the left,
 /// `suffix` on the right (matches settings-lume.html `.s-row`).
 pub fn row<'a, M: 'a>(
@@ -210,15 +295,12 @@ pub fn row<'a, M: 'a>(
     suffix: impl Into<Element<'a, M>>,
     look: &Look,
 ) -> Element<'a, M> {
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Medium));
-    if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, FONT_SUB, look.fg_subtle, Weight::Normal));
-    }
+    let left = row_text(title.into(), subtitle, look.fg, look.fg_subtle);
     widget::row::with_children(vec![
-        widget::container(left).width(Length::Fill).into(),
+        left,
         suffix.into(),
     ])
-    .spacing(14)
+    .spacing(Form::now().row_gap)
     .align_y(Alignment::Center)
     .into()
 }
@@ -243,18 +325,14 @@ pub fn switch_row_disabled<'a, M: Clone + 'static>(
     noop: M,
     look: &Look,
 ) -> Element<'a, M> {
-    let fg = Color { a: look.fg.a * 0.45, ..look.fg };
-    let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Medium));
-    if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
-    }
+    let (fg, sub_c) = off_inks(look);
+    let left = row_text(title.into(), subtitle, fg, sub_c);
     let sw: Element<'a, M> = lume_ui::shell::switch::switch(value, move |_| noop.clone(), look.palette)
         .tahoe()
         .disabled()
         .into();
-    widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), sw])
-        .spacing(14)
+    widget::row::with_children(vec![left, sw])
+        .spacing(Form::now().row_gap)
         .align_y(Alignment::Center)
         .into()
 }
@@ -265,13 +343,18 @@ pub fn switch<'a, M: Clone + 'static>(value: bool, on_toggle: impl Fn(bool) -> M
 }
 
 /// A non-interactive, dimmed Settings slider at a fixed value.
-pub fn slider_disabled<'a, M: 'a>(
+pub fn slider_disabled<'a, M: Clone + 'static>(
     range: std::ops::RangeInclusive<f32>,
     value: f32,
     look: &Look,
 ) -> Element<'a, M> {
     let (lo, hi) = (*range.start(), *range.end());
     let v = value.clamp(lo, hi);
+    if nevoa() {
+        // Off it never calls this.
+        let never = |_: f32| -> M { unreachable!("a slider that is off sends nothing") };
+        return lume_ui::shell::slider::tahoe::slider(range, v, never, look.palette).disabled().into();
+    }
     let face = SliderFace {
         t: if hi > lo { (v - lo) / (hi - lo) } else { 0.0 },
         fill: Color { a: look.accent.a * 0.35, ..look.accent },
@@ -298,6 +381,16 @@ pub fn slider<'a, M: Clone + 'static>(
     use cosmic::iced::widget::slider as s;
     let (lo, hi) = (*range.start(), *range.end());
     let v = value.clamp(lo, hi);
+    if nevoa() {
+        let mut new = lume_ui::shell::slider::tahoe::slider(range, v, on_change, look.palette);
+        if step > 0.0 {
+            new = new.step(step);
+        }
+        if let Some(release) = on_release {
+            new = new.on_release(release);
+        }
+        return new.into();
+    }
     let face = SliderFace {
         t: if hi > lo { (v - lo) / (hi - lo) } else { 0.0 },
         fill: look.accent,
@@ -531,8 +624,36 @@ fn button_style(bg: Color, fg: Color, radius: f32) -> widget::button::Style {
     s
 }
 
+/// The controls' plate in the new look, for a button whose content is a page's
+/// own: what says a label is `shell::button`.
+fn plate_class(look: &Look, radius: f32) -> cosmic::style::Button {
+    let (p, t) = (look.palette, &tokens::now().control);
+    let c = p.control;
+    let style = move |[top, base]: [Color; 2], ink: Color, focused: bool| {
+        let down = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI));
+        let mut s = button_style(top, ink, radius);
+        s.background = Some(Background::Gradient(down.add_stop(0.0, top).add_stop(1.0, base).into()));
+        if focused {
+            // The border, unseen, is the gap.
+            (s.border_width, s.border_color) = (t.focus_gap, Color::TRANSPARENT);
+            (s.outline_width, s.outline_color) = (t.focus_w, p.accent);
+        }
+        s
+    };
+    let off = [c.top, c.base].map(|c| Color { a: c.a * t.disabled, ..c });
+    cosmic::style::Button::Custom {
+        active: Box::new(move |focused, _| style([c.top, c.base], p.fg, focused)),
+        disabled: Box::new(move |_| style(off, p.off(p.fg, t.disabled), false)),
+        hovered: Box::new(move |focused, _| style([c.hover; 2], p.fg, focused)),
+        pressed: Box::new(move |focused, _| style([c.pressed; 2], p.fg, focused)),
+    }
+}
+
 /// A neutral borderless macOS Tahoe grey button on settings surfaces.
 pub fn button_class(look: &Look, radius: f32) -> cosmic::style::Button {
+    if nevoa() {
+        return plate_class(look, radius);
+    }
     let (rest, hover, pressed, fg) = (look.control_bg, look.control_hover, look.control_pressed, look.fg);
     cosmic::style::Button::Custom {
         active: Box::new(move |_, _| button_style(rest, fg, radius)),
@@ -548,6 +669,9 @@ pub fn button_class(look: &Look, radius: f32) -> cosmic::style::Button {
 
 /// A compact borderless neutral grey button (Expand preview, Change…, Forget, Apply…).
 pub fn small_button<'a, M: Clone + 'static>(label: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    if nevoa() {
+        return button(label, look.palette).on_press_maybe(on_press).into();
+    }
     widget::button::custom(
         widget::container(text::<M>(label, FONT_CTL, look.fg, Weight::Medium).wrapping(Wrapping::None))
             .height(ROW_CTL_H)
@@ -577,6 +701,15 @@ pub fn page_spaced<'a, M: 'a>(blocks: Vec<Element<'a, M>>, spacing: f32) -> Elem
 /// A filled TextButton across the page (Copy system info): 34 px, the
 /// accent with its lighter outline, an 11 px label and a 12 px glyph after.
 pub fn wide_accent_button<'a, M: Clone + 'static>(label: &'a str, glyph: &str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    if nevoa() {
+        return button(label, look.palette)
+            .kind(Kind::Primary)
+            .size(ButtonSize::Large)
+            .icon(crate::icons::glyph_handle(glyph))
+            .width(Length::Fill)
+            .on_press_maybe(on_press)
+            .into();
+    }
     let accent = look.accent;
     let hover = crate::look::mix(Color::WHITE, accent, 0.06);
     let pressed = crate::look::mix(Color::BLACK, accent, 0.11);
@@ -611,6 +744,9 @@ pub fn wide_accent_button<'a, M: Clone + 'static>(label: &'a str, glyph: &str, o
 
 /// The accent button (Apply, Keep): white label on the accent.
 pub fn accent_button<'a, M: Clone + 'static>(label_text: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    if nevoa() {
+        return button(label_text, look.palette).kind(Kind::Primary).on_press_maybe(on_press).into();
+    }
     let accent = look.accent;
     let hover = crate::look::mix(Color::WHITE, accent, 0.08);
     let pressed = crate::look::mix(Color::BLACK, accent, 0.12);
@@ -698,19 +834,17 @@ pub fn slider_row<'a, M: 'a>(
     bottom: f32,
     look: &Look,
 ) -> Element<'a, M> {
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Medium));
-    if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, FONT_SUB, look.fg_subtle, Weight::Normal));
-    }
+    let left = row_text(title.into(), subtitle, look.fg, look.fg_subtle);
+    let form = Form::now();
     let ctl = widget::row::with_children(vec![
-        widget::container(slider).width(Length::Fixed(SLIDER_COMPACT_W)).into(),
-        widget::container(text::<M>(value, 12.0, look.fg_subtle, Weight::Normal)).align_right(Length::Fixed(46.0)).into(),
+        widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
+        widget::container(text::<M>(value, 12.0, look.fg_subtle, Weight::Normal)).align_right(Length::Fixed(form.number_w)).into(),
     ])
     .spacing(10)
     .align_y(Alignment::Center);
     widget::container(
-        widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), ctl.into()])
-            .spacing(14)
+        widget::row::with_children(vec![left, ctl.into()])
+            .spacing(form.row_gap)
             .align_y(Alignment::Center),
     )
     .padding(Padding { bottom, ..Padding::ZERO })
@@ -727,21 +861,18 @@ pub fn slider_row_disabled<'a, M: 'a>(
     bottom: f32,
     look: &Look,
 ) -> Element<'a, M> {
-    let fg = Color { a: look.fg.a * 0.45, ..look.fg };
-    let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Medium));
-    if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
-    }
+    let (fg, sub_c) = off_inks(look);
+    let left = row_text(title.into(), subtitle, fg, sub_c);
+    let form = Form::now();
     let ctl = widget::row::with_children(vec![
-        widget::container(slider).width(Length::Fixed(SLIDER_COMPACT_W)).into(),
-        widget::container(text::<M>(value, 12.0, sub_c, Weight::Normal)).align_right(Length::Fixed(46.0)).into(),
+        widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
+        widget::container(text::<M>(value, 12.0, sub_c, Weight::Normal)).align_right(Length::Fixed(form.number_w)).into(),
     ])
     .spacing(10)
     .align_y(Alignment::Center);
     widget::container(
-        widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), ctl.into()])
-            .spacing(14)
+        widget::row::with_children(vec![left, ctl.into()])
+            .spacing(form.row_gap)
             .align_y(Alignment::Center),
     )
     .padding(Padding { bottom, ..Padding::ZERO })
@@ -813,9 +944,45 @@ pub enum FieldEdge {
     Capsule,
 }
 
+/// The field of the new look, from the same tokens as `shell::field`, that may
+/// show no plate at rest (`Plain`) or none at all (`Capsule`).
+fn bare_field(edge: FieldEdge, look: &Look) -> cosmic::theme::TextInput {
+    let (p, t) = (look.palette, &tokens::now().field);
+    let c = p.control;
+    let bare = (Color::TRANSPARENT, 0.0, Color::TRANSPARENT);
+    let (rest, focus) = match edge {
+        FieldEdge::Capsule => (bare, bare),
+        FieldEdge::Plain => (bare, (c.fill, t.focus_w, p.accent)),
+        FieldEdge::Filled | FieldEdge::Outlined | FieldEdge::Search => ((c.fill, t.edge_w, c.line), (c.fill, t.focus_w, p.accent)),
+    };
+    let style = move |(plate, border_width, border_color): (Color, f32, Color)| widget::text_input::Appearance {
+        background: Background::Color(plate),
+        border_radius: t.radius.into(),
+        border_offset: None,
+        border_width,
+        border_color,
+        label_color: p.fg,
+        placeholder_color: p.fg_subtle,
+        selected_text_color: c.on_accent,
+        icon_color: Some(p.fg),
+        text_color: Some(p.fg),
+        selected_fill: p.accent,
+    };
+    cosmic::theme::TextInput::Custom {
+        active: Box::new(move |_| style(rest)),
+        error: Box::new(move |_| style(rest)),
+        hovered: Box::new(move |_| style(rest)),
+        focused: Box::new(move |_| style(focus)),
+        disabled: Box::new(move |_| style(rest)),
+    }
+}
+
 /// The fields' look (Theme: radiusCtl, filledControlBorder): a hairline at
 /// rest, a 1 px accent ring while typing. libcosmic's own has a 2 px border.
 pub fn field_style(edge: FieldEdge, look: &Look) -> cosmic::theme::TextInput {
+    if nevoa() {
+        return bare_field(edge, look);
+    }
     let (dark, fg, accent) = (look.dark, look.fg, look.accent);
     let placeholder = match edge {
         // Tahoe: #717171 on the light capsule.
@@ -868,6 +1035,10 @@ pub fn text_field<'a, M: Clone + 'static>(
     edge: FieldEdge,
     look: &Look,
 ) -> widget::TextInput<'a, M> {
+    if nevoa() {
+        let field = lume_ui::shell::field::field(input, false, look.palette);
+        return if edge == FieldEdge::Plain { field.style(field_style(edge, look)) } else { field };
+    }
     let scaled = scaled_px(size);
     let line = line_px(scaled);
     input
@@ -887,14 +1058,19 @@ pub fn color_field<'a, M: Clone + 'static>(
     on_pick: M,
     look: &Look,
 ) -> Element<'a, M> {
+    let (swatch_radius, swatch_edge) = if nevoa() {
+        (tokens::now().control.radius_tiny, look.palette.control.line)
+    } else {
+        (RADIUS_CTL, if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.20) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.14) })
+    };
     let swatch = widget::mouse_area(
         plain(
             widget::Space::new(),
             current,
             Border {
-                radius: RADIUS_CTL.into(),
+                radius: swatch_radius.into(),
                 width: 1.0,
-                color: if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.20) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.14) },
+                color: swatch_edge,
             },
         )
         .width(22)
@@ -931,8 +1107,16 @@ pub fn list_row<'a, M: 'a>(content: Element<'a, M>, height: f32, first: bool, lo
     top_divider(body, 12.0, 12.0, look.row_divider)
 }
 
+/// The size, of the new look's, of a button drawn `height` tall today.
+fn button_size(height: f32) -> ButtonSize {
+    if height <= tokens::now().control.height_small { ButtonSize::Small } else { ButtonSize::Normal }
+}
+
 /// A compact fixed-size neutral grey control button (Disconnect 96 × 24, Forget 70 × 24).
 pub fn sized_button<'a, M: Clone + 'static>(label_text: &'a str, w: f32, h: f32, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    if nevoa() {
+        return button(label_text, look.palette).size(button_size(h)).width(w).on_press_maybe(on_press).into();
+    }
     widget::button::custom(widget::container(text::<M>(label_text, 12.0, look.fg, Weight::Normal)).center(Length::Fill))
         .width(w)
         .height(h)
@@ -1065,6 +1249,22 @@ impl<'a> TextButton<'a> {
     }
 
     pub fn view<M: Clone + 'static>(self, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+        if nevoa() {
+            let kind = if self.filled {
+                Kind::Primary
+            } else if self.danger {
+                // It tries again what failed; it destroys nothing.
+                Kind::Stop
+            } else {
+                Kind::Neutral
+            };
+            let size = if self.compact { ButtonSize::Small } else { self.height.map_or(ButtonSize::Normal, button_size) };
+            let mut new = button(self.label, look.palette).kind(kind).size(size).on_press_maybe(on_press);
+            if let Some(name) = self.glyph {
+                new = new.icon(crate::icons::glyph_handle(name));
+            }
+            return new.into();
+        }
         // Canonical card-row height (`ROW_CTL_H = 28 px`, or 22 px dense compact).
         let (height, pad, px, icon, weight) = if self.compact {
             (22.0, 9.0, FONT_COMPACT, 10.0, Weight::Medium)
@@ -1155,6 +1355,11 @@ pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + '
     enabled: bool,
     look: &Look,
 ) -> Element<'a, M> {
+    if nevoa() {
+        let items = options.iter().map(|&(value, says)| (Cow::Borrowed(says), value == active, on_select(value))).collect();
+        let new = lume_ui::shell::segmented::segmented(items, look.palette).enabled(enabled);
+        return if full_width { new.fill() } else { new }.view();
+    }
     const TRACK_PAD: f32 = 3.0;
     const PILL_H: f32 = TOOLBAR_H - 2.0 * TRACK_PAD;
 
@@ -1260,6 +1465,15 @@ pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + '
 /// A capsule badge ("In use", "Default"): the accent on Theme.accentSoftBg,
 /// `pad` px at both ends, `height` tall. `alpha` fades it with its row.
 pub fn badge<'a, M: 'a>(label_text: &'a str, pad: f32, height: f32, alpha: f32, look: &Look) -> Element<'a, M> {
+    if nevoa() {
+        let (p, radius) = (look.palette, tokens::now().control.radius_tiny.min(height / 2.0));
+        let (plate, ink) = (Color { a: p.control.chosen.a * alpha, ..p.control.chosen }, Color { a: alpha, ..p.accent });
+        let says = text::<M>(label_text, lume_ui::text::Style::Footnote.size(), ink, Weight::Normal).wrapping(Wrapping::None);
+        return self::plain(widget::container(says).center_y(height), plate, Border { radius: radius.into(), ..Default::default() })
+            .padding([0.0, pad])
+            .height(height)
+            .into();
+    }
     let bg = if look.dark {
         Color { a: 0.22 * alpha, ..look.accent }
     } else {
@@ -1278,7 +1492,10 @@ pub fn badge<'a, M: 'a>(label_text: &'a str, pad: f32, height: f32, alpha: f32, 
 
 /// The pop-up while its row is disabled: the option and the badge at 40 %,
 /// nothing to open.
-pub fn select_disabled<'a, M: 'a>(option: &'a str, look: &Look) -> Element<'a, M> {
+pub fn select_disabled<'a, M: Clone + 'static>(option: &'a str, look: &Look) -> Element<'a, M> {
+    if nevoa() {
+        return lume_ui::shell::select::select(option, false, None, Length::Shrink, look.palette);
+    }
     let fg = Color { a: 0.4, ..look.fg };
     let content = widget::row::with_children(vec![label(option, FONT_ROW, fg), caret(look, 0.4)])
         .spacing(6)
@@ -1338,16 +1555,20 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
             .on_press(clear);
         row = row.push(button);
     }
-    let bg = look.search_bg;
-    let edge = look.card_edge;
+    let (bg, edge, edge_w, radius, pad_x) = if nevoa() {
+        let (t, c) = (&tokens::now().field, &look.palette.control);
+        (c.fill, c.line, t.edge_w, t.radius.min(height / 2.0), t.pad_x)
+    } else {
+        (look.search_bg, look.card_edge, 1.0, radius, 10.0)
+    };
     widget::container(row)
         .height(height)
         .width(Length::Fill)
-        .padding([0, 10])
+        .padding([0.0, pad_x])
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
             background: Some(Background::Color(bg)),
-            border: Border { radius: radius.into(), width: 1.0, color: edge },
+            border: Border { radius: radius.into(), width: edge_w, color: edge },
             ..Default::default()
         })))
         .into()
@@ -1507,6 +1728,9 @@ pub fn hover_bg<'a, M: 'a>(content: impl Into<Element<'a, M>>, color: Color, rad
 
 /// Theme.rowHoverBg: black 5.5 % (light), white 6 % (dark).
 pub fn row_hover_color(look: &Look) -> Color {
+    if nevoa() {
+        return look.palette.card.row_hover;
+    }
     if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.04) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.028) }
 }
 
@@ -1807,6 +2031,9 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SvgPlate<'a, M> {
 
 /// LumeOS circular icon button style (full pill radius + subtle 1 px glass edge).
 pub fn round_button_class(look: &Look, radius: f32) -> cosmic::style::Button {
+    if nevoa() {
+        return plate_class(look, radius);
+    }
     let (bg, hover, pressed, edge, fg) = (
         look.control_bg,
         look.control_hover,

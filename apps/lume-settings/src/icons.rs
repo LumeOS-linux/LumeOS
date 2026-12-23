@@ -77,6 +77,18 @@ const F7: &[&str] = &[
     "moon_fill",
 ];
 
+/// The glyph `name` for a button of `lume_ui`, which draws it in its own ink
+/// and at its own size.
+pub fn glyph_handle(name: &str) -> cosmic::widget::icon::Handle {
+    let bytes = glyph_bytes(name).unwrap_or_else(|| {
+        log::warn!("no glyph {name:?}");
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+    });
+    let mut handle = cosmic::widget::icon::from_svg_bytes(bytes);
+    handle.symbolic = true;
+    handle
+}
+
 /// SymbolicIcon: the glyph `name` in a `size` box, in `color`.
 pub fn glyph<'a, M: 'a>(name: &str, size: f32, color: cosmic::iced::Color) -> cosmic::Element<'a, M> {
     use cosmic::widget::{self, svg};
