@@ -176,7 +176,7 @@ mod tests {
         let set = |visual: &str| lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set;
         assert_eq!(ink(&set("hoje")), None);
         let [light, dark] = ink(&set("nevoa")).unwrap();
-        for (ink, want, page) in [(light, 0x62_656C, 0xF8_F8F6), (dark, 0xC0_C3C9, 0x1B_1C20)] {
+        for (ink, want, page) in [(light, 0x62_656C, 0xFF_FFFF), (dark, 0xC0_C3C9, 0x1B_1C20)] {
             let of = |h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8);
             assert_eq!(ink, Color { a: 0.72, ..of(want) });
             assert!(contrast(over(of(page), ink, ink.a), of(page)) >= 3.0, "{ink:?}");

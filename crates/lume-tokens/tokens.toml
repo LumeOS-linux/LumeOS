@@ -1321,7 +1321,7 @@ danger_soft = { dark = { color = "#FF786C", alpha = 0.17 }, light = { color = "#
 success_soft = { dark = { color = "#6ED28C", alpha = 0.16 }, light = { color = "#1E6B34", alpha = 0.13 } }
 
 [nevoa.palette.sheet]
-solid = { dark = "#1B1C20", light = "#F8F8F6" }
+solid = { dark = "#1B1C20", light = "#FFFFFF" }
 line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
 shadow = { dark = { color = "black", alpha = 0.46 }, light = { color = "#14161E", alpha = 0.20 } }
 contact = { dark = { color = "black", alpha = 0.40 }, light = { color = "#14161E", alpha = 0.10 } }
@@ -1339,10 +1339,10 @@ ws_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black
 [nevoa.palette.avatar]
 own = { dark = "#F4F4F2", light = "#1A1B1E" }
 other = { dark = "#2F6FA8", light = "#2F6FA8" }
-on_own = { dark = "#1B1C20", light = "#F8F8F6" }
+on_own = { dark = "#1B1C20", light = "#FFFFFF" }
 
 [nevoa.palette.window]
-page = { dark = "#1B1C20", light = "#F8F8F6" }
+page = { dark = "#1B1C20", light = "#FFFFFF" }
 pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
 close_hover = { dark = "#B3261E", light = "#B3261E" }
 close_pressed = { dark = "#861D17", light = "#861D17" }
