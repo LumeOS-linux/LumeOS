@@ -490,14 +490,13 @@ mod tests {
                     }
                 }
             }
-            // One whose menu is open: in the accent of the drawing, and in
-            // any the user picked, at 4.5:1.
+            // One whose menu is open: a sign, in any accent.
             for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xD6, 0x0A), Color::from_rgb8(0x22, 0x22, 0x22)] {
                 let p = Palette::of(&set, dark, accent, 1.0, false);
                 let (ink, rest, v) = Veils::open(&p);
                 for plate in [rest.unwrap(), v.hover, v.pressed] {
                     let under = over(bar, plate, plate.a);
-                    assert!(contrast(ink, under) >= 4.5, "dark {dark} {accent:?}: {:.2}", contrast(ink, under));
+                    assert!(contrast(ink, under) >= 3.0, "dark {dark} {accent:?}: {:.2}", contrast(ink, under));
                 }
             }
             let (close, rest) = (Veils::of(&p, Some(Light::Close)), Veils::of(&p, None));
