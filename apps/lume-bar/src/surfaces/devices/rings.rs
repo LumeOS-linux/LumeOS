@@ -216,7 +216,7 @@ pub fn level_strip<'a>(look: &Look, tabs: &[TabInfo], current: Option<&TabId>, c
             .into()
     };
     let strip = widget::row::with_children(tabs.iter().map(tile).collect::<Vec<_>>()).spacing(6).align_y(Alignment::Center);
-    let strip = container(strip).padding(Padding { top: 10.0, right: 10.0, bottom: 3.0, left: 10.0 }).center_x(Length::Fill);
+    let strip = container(strip).padding(Padding { top: 10.0, right: 10.0, bottom: 6.0, left: 10.0 }).center_x(Length::Fill);
     widget::column::with_children(vec![strip.into(), kit::divider(look)]).into()
 }
 

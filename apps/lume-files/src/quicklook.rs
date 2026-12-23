@@ -19,6 +19,7 @@ use cosmic::{Element, widget};
 use cosmic_files::item::{Item, ItemThumbnail};
 
 use crate::Message;
+use crate::look;
 
 /// PROVISIONAL: the card's share of the window, each way.
 pub const SIZE: f32 = 0.72;
@@ -124,19 +125,24 @@ impl QuickLook {
     pub fn view(&self, window: Size, scale: f32) -> Element<'_, Message> {
         let (w, h) = ((window.width * SIZE).max(320.0), (window.height * SIZE).max(240.0));
         let item = &self.item;
-        let mut head = widget::row::with_capacity(3)
-            .push(apple_close_button(Message::QuickLook))
-            .push(
-                lume_ui::text::headline(item.display_name.as_str())
-                    .wrapping(cosmic::iced::advanced::text::Wrapping::None)
-                    .width(Length::Fill),
-            )
-            .spacing(10)
-            .align_y(Alignment::Center);
+        let title = lume_ui::text::headline(item.display_name.as_str())
+            .wrapping(cosmic::iced::advanced::text::Wrapping::None)
+            .width(Length::Fill);
+        // The new look closes at the right, as its windows do.
+        let new = look::nevoa();
+        let mut head = widget::row::with_capacity(3).spacing(10).align_y(Alignment::Center);
+        head = if new {
+            head.push(widget::container(title).padding([0.0, 0.0, 0.0, HEAD_PAD]))
+        } else {
+            head.push(apple_close_button(Message::QuickLook)).push(title)
+        };
         if !item.metadata.is_dir()
             && let Some(app) = &self.app
         {
-            head = head.push(widget::button::standard(format!("Open with {app}")).on_press(Message::QuickLookOpen));
+            head = head.push(look::button(format!("Open with {app}"), look::Act::Plain, Some(Message::QuickLookOpen)));
+        }
+        if new {
+            head = head.push(look::close_button(Message::QuickLook));
         }
         let body: Element<'_, Message> = match &self.preview {
             // Drawn once on the GPU (see `allocation`): until then the
@@ -166,7 +172,8 @@ impl QuickLook {
         };
         let foot = lume_ui::text::subheadline(info(item))
             .wrapping(cosmic::iced::advanced::text::Wrapping::None)
-            .class(cosmic::style::Text::Custom(lume_ui::dim));
+            .class(cosmic::style::Text::Custom(crate::look::dim));
+        let foot = widget::container(foot).padding([0.0, 0.0, 0.0, if new { HEAD_PAD } else { 0.0 }]);
         let content = widget::column::with_capacity(3)
             .push(head)
             .push(body)
@@ -177,6 +184,9 @@ impl QuickLook {
         crate::ops::dialog_card_bare(content.into(), w)
     }
 }
+
+/// The title's and the foot's inset, in the new look.
+const HEAD_PAD: f32 = 4.0;
 
 /// macOS Apple red traffic-light close button (`#F4726A`, 14 px circle,
 /// bold `#4A1210` `×` revealed on hover), matching `lume_ui::lights` and `hyprbars.lua`.
@@ -240,7 +250,7 @@ fn info(item: &Item) -> String {
     if !item.metadata.is_dir() {
         parts.push(crate::units::size(crate::tab::item_size_key(item)));
     }
-    if let Some(modified) = crate::tab::item_modified(item) {
+    if let Some(modified) = item.metadata.modified() {
         parts.push(format!("Modified {}", crate::dates::full(modified)));
     }
     parts.join(" · ")

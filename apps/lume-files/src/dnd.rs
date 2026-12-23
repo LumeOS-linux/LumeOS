@@ -288,14 +288,17 @@ pub fn icon(items: &[&Item], count: usize, scale: f32) -> (Element<'static, ()>,
         let name = lume_ui::text::emphasized(item.display_name.clone(), lume_ui::text::Style::Callout)
             .wrapping(Wrapping::None)
             .ellipsize(Ellipsize::Middle(EllipsizeHeightLimit::Lines(1)))
-            .class(cosmic::style::Text::Color(Color::WHITE));
+            .class(cosmic::style::Text::Color(if crate::look::nevoa() { crate::look::palette().control.on_accent } else { Color::WHITE }));
         let pill = widget::container(name)
             .padding([2.0, 8.0])
             .max_width(NAME_W)
             .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
                 cosmic::iced::widget::container::Style {
                     background: Some(Background::Color(t.cosmic().accent_color().into())),
-                    border: Border { radius: 6.0.into(), ..Default::default() },
+                    border: Border {
+                        radius: if crate::look::nevoa() { lume_ui::tokens::now().control.radius_tiny } else { 6.0 }.into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }
             })));
@@ -341,6 +344,12 @@ pub fn icon(items: &[&Item], count: usize, scale: f32) -> (Element<'static, ()>,
                 ..Default::default()
             }
         })));
+    let badge: Element<'static, ()> = if crate::look::nevoa() {
+        use lume_ui::shell::label;
+        label::label(count_label(count), label::Kind::Solid, crate::look::palette()).view()
+    } else {
+        badge.into()
+    };
     let badge_min = widget::container(badge).width(Length::Shrink).height(BADGE_H);
     layers.push(widget::container(badge_min).width(w).height(h).align_x(Alignment::End).into());
     let stack = cosmic::iced::widget::Stack::with_children(layers).width(w).height(h);

@@ -40,7 +40,12 @@ pub fn phone_view<'a>(
             pct.wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg_subtle)).into()
         });
         col.push(kit::head(look, device.title(), pct));
-        col.push(look::state(status_line(device, now_ms), look.fg_subtle));
+        col.push(if device.known && !live {
+            let why = reason_text(device, now_ms, true);
+            look::state_and_why("Disconnected".into(), look.fg_subtle, Some((why, look.fg_subtle)))
+        } else {
+            look::state(status_line(device, now_ms), look.fg_subtle)
+        });
     } else {
         // Header: title left, battery % right (20 px tall, PAD inset).
         let mut header_items: Vec<Element<'a, Msg>> = vec![
@@ -762,7 +767,9 @@ fn link_text(device: &Phone) -> String {
     }
 }
 
-fn reason_text(device: &Phone, now_ms: i64) -> String {
+/// Why the device is not reached. On a line of its own, the parts are apart as
+/// in the other lines, and the age stays whole.
+fn reason_text(device: &Phone, now_ms: i64, own_line: bool) -> String {
     match device.error.as_str() {
         "offline" => {
             let last = device
@@ -770,7 +777,10 @@ fn reason_text(device: &Phone, now_ms: i64) -> String {
                 .as_ref()
                 .filter(|t| !t.last_seen.is_empty())
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t.last_seen).ok())
-                .map(|dt| format!(", last seen {}", ago(dt.timestamp_millis(), now_ms)))
+                .map(|dt| {
+                    let ago = ago(dt.timestamp_millis(), now_ms);
+                    if own_line { format!(" · last seen {}", ago.replace(' ', "\u{a0}")) } else { format!(", last seen {ago}") }
+                })
                 .unwrap_or_default();
             format!("Offline on Tailscale{last}")
         }
@@ -791,7 +801,7 @@ fn status_line(device: &Phone, now_ms: i64) -> String {
         return "Checking…".into();
     }
     if !device.reachable {
-        return format!("Disconnected · {}", reason_text(device, now_ms));
+        return format!("Disconnected · {}", reason_text(device, now_ms, false));
     }
     let mut parts: Vec<String> = Vec::new();
     if device.battery >= 0 {
@@ -876,5 +886,18 @@ mod tests {
         phone.bt[0].pc_paired = true;
         phone.bt_moving_mac = "1".into();
         assert_eq!(tall_rows(&phone), 0, "on its way it has none");
+    }
+
+    #[test]
+    fn on_a_line_of_its_own_the_age_of_the_last_sight_is_not_broken() {
+        let seen = chrono::DateTime::parse_from_rfc3339("2026-12-23T03:00:00Z").unwrap().timestamp_millis();
+        let mut phone = Phone { known: true, error: "offline".into(), ..Phone::default() };
+        let tailscale = phone.tailscale.get_or_insert_with(Default::default);
+        tailscale.last_seen = "2026-12-23T03:00:00Z".into();
+        let now = seen + 3 * 3_600_000;
+        assert_eq!(reason_text(&phone, now, true), "Offline on Tailscale · last seen 3\u{a0}h\u{a0}ago");
+        assert_eq!(status_line(&phone, now), "Disconnected · Offline on Tailscale, last seen 3 h ago");
+        phone.tailscale = None;
+        assert_eq!(reason_text(&phone, now, true), "Offline on Tailscale");
     }
 }

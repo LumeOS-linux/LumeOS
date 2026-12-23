@@ -39,6 +39,17 @@ impl Set {
     }
 }
 
+impl Ground {
+    /// The colour of a ground that is no other token's: `white`. None of those
+    /// that are, which who paints has at hand.
+    pub const fn fixed(self) -> Option<Color> {
+        match self {
+            Ground::White => Some(Color::new(1.0, 1.0, 1.0, 1.0)),
+            Ground::Panel | Ground::Pill | Ground::Card | Ground::Accent => None,
+        }
+    }
+}
+
 /// Whether the compositor's glass is of the values built in here, by the hash
 /// it tells (`popup_glass` in its answer to `popup_tones`): with others, the
 /// sheet a program draws and the glass under it would not agree. The one

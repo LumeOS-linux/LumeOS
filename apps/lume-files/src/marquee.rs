@@ -1185,13 +1185,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                 && rect.intersects(&clip)
             {
                 let mut accent: Color = theme.cosmic().accent_color().into();
-                let fill = Color { a: if theme.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent };
+                let mut fill = crate::view::drop_fill(theme);
                 accent.a = 0.9;
+                let mut border = Border { color: accent, width: 1.5, radius: drop.radius.into() };
+                if crate::look::nevoa() {
+                    border = crate::look::object(false, true, false).border;
+                    fill = crate::look::palette().control.chosen;
+                }
                 renderer.with_layer(clip, |renderer| {
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: rect,
-                            border: Border { color: accent, width: 1.5, radius: drop.radius.into() },
+                            border,
                             ..renderer::Quad::default()
                         },
                         Background::Color(fill),
@@ -1223,11 +1228,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             if let Some(clip) = bounds.intersection(viewport) {
                 let mut accent: Color = theme.cosmic().accent_color().into();
                 accent.a = 0.85;
+                let mut border = Border { color: accent, width: 2.0, radius: 10.0.into() };
+                if crate::look::nevoa() {
+                    border = crate::look::object(false, true, false).border;
+                }
                 renderer.with_layer(clip, |renderer| {
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: ring,
-                            border: Border { color: accent, width: 2.0, radius: 10.0.into() },
+                            border,
                             ..renderer::Quad::default()
                         },
                         Background::Color(Color::TRANSPARENT),
@@ -1266,17 +1275,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             {
                 let mut accent: Color = theme.cosmic().accent_color().into();
                 let dark = theme.cosmic().is_dark;
-                let fill = Color { a: if dark { 0.16 } else { 0.14 }, ..accent };
+                let mut fill = Color { a: if dark { 0.16 } else { 0.14 }, ..accent };
                 accent.a = if dark { 0.68 } else { 0.56 };
+                let mut border = Border { color: accent, width: 1.0, radius: 4.0.into() };
+                if crate::look::nevoa() {
+                    border = crate::look::object(false, true, false).border;
+                    fill = crate::look::palette().control.chosen;
+                }
                 renderer.with_layer(clip, |renderer| {
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: draw_rect,
-                            border: Border {
-                                color: accent,
-                                width: 1.0,
-                                radius: 4.0.into(),
-                            },
+                            border,
                             ..renderer::Quad::default()
                         },
                         Background::Color(fill),

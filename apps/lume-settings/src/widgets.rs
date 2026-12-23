@@ -46,7 +46,7 @@ impl Form {
     fn now() -> Form {
         if nevoa() {
             let t = &tokens::now().group;
-            Form { title_top: t.title_pad[0], row_pad: t.row_pad[0], row_gap: t.row_gap, lines_gap: 0.0, slider_w: 210.0, number_w: 60.0 }
+            Form { title_top: t.title_pad[0], row_pad: t.row_pad[0], row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
         } else {
             Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
         }
@@ -57,6 +57,18 @@ impl Form {
 #[allow(dead_code)] // for the pages still to be moved to the new look
 pub fn row_pad() -> f32 {
     Form::now().row_pad
+}
+
+/// Beside what a row has, inside its padding: it holds the row at its least
+/// height. Of no width said as such: a row drops a child that is 0 wide, and
+/// so today's rows are as tall as what is in them.
+pub fn row_strut<'a, M: 'a>() -> Element<'a, M> {
+    let strut = widget::Space::new();
+    if nevoa() {
+        let t = &tokens::now().group;
+        return strut.width(Length::Shrink).height(t.row_min_h - 2.0 * t.row_pad[0]).into();
+    }
+    strut.width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into()
 }
 
 /// Card radius.
@@ -139,6 +151,17 @@ pub fn text<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, px: f32, color: Color, w
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(scaled).into()))
         .font(font(weight))
         .class(cosmic::style::Text::Color(color))
+}
+
+/// Text in a style of the tokens, at its regular weight or its emphasized one.
+pub fn styled<'a, M: 'a>(
+    s: impl Into<Cow<'a, str>> + 'a,
+    style: lume_ui::text::Style,
+    emphasized: bool,
+    color: Color,
+) -> widget::Text<'a, cosmic::Theme> {
+    let weight = if emphasized { style.emphasized_weight() } else { style.weight() };
+    text::<M>(s, style.token(tokens::now()).size, color, weight)
 }
 
 /// A one-line label that never wraps.
@@ -242,6 +265,117 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HeadAndTail<'a, M> {
     }
 }
 
+/// How far around what is chosen its ring is.
+const CHOSEN_GAP: f32 = 2.0;
+/// The room that ring needs around it.
+pub const CHOSEN_ROOM: f32 = CHOSEN_GAP + 2.5;
+
+/// The colour of the ring around what is chosen: the accent, or as near to it
+/// as is seen (3:1) on the page and on a card, whatever the user picked.
+pub fn chosen_ink(look: &Look) -> Color {
+    look.palette.on_row(look.accent, lume_ui::palette::SEEN)
+}
+
+/// `content`, of corners `radius`, with the accent's ring around it when it is
+/// the one chosen. The ring takes no room: [`CHOSEN_ROOM`] is the page's to leave.
+pub fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, on: bool, radius: f32, look: &Look) -> Element<'a, M> {
+    let ring = if on { chosen_ink(look) } else { Color::TRANSPARENT };
+    let radius = radius + CHOSEN_ROOM;
+    let mark = plain(
+        widget::Space::new(),
+        Color::TRANSPARENT,
+        Border { radius: radius.into(), width: if on { CHOSEN_ROOM - CHOSEN_GAP } else { 0.0 }, color: ring },
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+    Element::new(Around { content: content.into(), mark: mark.into() })
+}
+
+/// `mark` [`CHOSEN_ROOM`] around `content`, under it; the events are the content's.
+struct Around<'a, M> {
+    content: Element<'a, M>,
+    mark: Element<'a, M>,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for Around<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content), Tree::new(&self.mark)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut [&mut self.content, &mut self.mark]);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let content = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let size = content.size();
+        let around = Size::new(size.width + 2.0 * CHOSEN_ROOM, size.height + 2.0 * CHOSEN_ROOM);
+        let mark = self.mark.as_widget_mut().layout(&mut tree.children[1], renderer, &layout::Limits::new(around, around));
+        layout::Node::with_children(size, vec![content, mark.move_to((-CHOSEN_ROOM, -CHOSEN_ROOM))])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let mut at = layout.children();
+        let (Some(content), Some(mark)) = (at.next(), at.next()) else { return };
+        self.mark.as_widget().draw(&tree.children[1], renderer, theme, style, mark, cursor, viewport);
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        if let Some(content) = layout.children().next() {
+            self.content.as_widget_mut().operate(&mut tree.children[0], content, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(content) = layout.children().next() {
+            self.content.as_widget_mut().update(&mut tree.children[0], event, content, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        layout.children().next().map_or_else(Default::default, |content| {
+            self.content.as_widget().mouse_interaction(&tree.children[0], content, cursor, viewport, renderer)
+        })
+    }
+}
+
 /// Words that are others in the new look.
 pub fn said(today: &'static str, new: &'static str) -> &'static str {
     if nevoa() { new } else { today }
@@ -290,11 +424,11 @@ pub fn card<'a, M: 'a>(rows: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M>
     let row_pad = Form::now().row_pad;
     let mut col = widget::column::with_capacity(n * 2);
     for (i, r) in rows.into_iter().enumerate() {
-        // A strut holds the row at its least height.
-        let strut = widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * row_pad);
-        let r = widget::row::with_children(vec![strut.into(), widget::container(r).width(Length::Fill).into()])
+        let r = widget::row::with_children(vec![row_strut(), widget::container(r).width(Length::Fill).into()])
             .align_y(Alignment::Center);
-        col = col.push(widget::container(r).padding([row_pad, 0.0]).width(Length::Fill));
+        // In the new look the line over a row is of its height.
+        let top = if nevoa() && i > 0 { row_pad - 1.0 } else { row_pad };
+        col = col.push(widget::container(r).padding(Padding { top, bottom: row_pad, ..Padding::ZERO }).width(Length::Fill));
         if i + 1 < n {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
         }
@@ -976,7 +1110,7 @@ pub fn slider_column<'a, M: 'a>(
     ])
     .spacing(8)
     .align_y(Alignment::Center);
-    let tick_color = Color { a: 0.35, ..look.fg_subtle };
+    let tick_color = if nevoa() { look.palette.control.ink_3 } else { Color { a: 0.35, ..look.fg_subtle } };
     let tick = || plain(widget::Space::new(), tick_color, Border { radius: 1.0.into(), ..Default::default() }).width(2).height(2);
     let ticks = widget::row::with_children(vec![
         tick().into(),
@@ -1139,7 +1273,7 @@ pub fn color_field<'a, M: Clone + 'static>(
     look: &Look,
 ) -> Element<'a, M> {
     let (swatch_radius, swatch_edge) = if nevoa() {
-        (tokens::now().control.radius_tiny, look.palette.control.line)
+        (tokens::now().control.radius, look.palette.control.line)
     } else {
         (RADIUS_CTL, if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.20) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.14) })
     };
@@ -1153,8 +1287,8 @@ pub fn color_field<'a, M: Clone + 'static>(
                 color: swatch_edge,
             },
         )
-        .width(22)
-        .height(22),
+        .width(if nevoa() { 30 } else { 22 })
+        .height(if nevoa() { 30 } else { 22 }),
     )
     .interaction(cosmic::iced::mouse::Interaction::Pointer)
     .on_press(on_pick);
@@ -1996,7 +2130,7 @@ pub fn tile<'a, M: 'a>(info: &crate::sections::Info, size: f32, radius: f32, dar
 }
 
 pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f32, dark: bool, active: bool) -> Element<'a, M> {
-    let tint = Color::from_rgb8((info.tint >> 16) as u8, (info.tint >> 8) as u8, info.tint as u8);
+    let tint = info.color();
     let top = crate::look::mix(Color::WHITE, tint, 0.14);
     let top_rgb = (((top.r * 255.0).round() as u32) << 16)
         | (((top.g * 255.0).round() as u32) << 8)
