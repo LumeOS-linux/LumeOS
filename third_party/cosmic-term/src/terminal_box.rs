@@ -450,7 +450,7 @@ where
         tree: &widget::Tree,
         renderer: &mut Renderer,
         theme: &Theme,
-        _style: &renderer::Style,
+        style: &renderer::Style,
         layout: Layout<'_>,
         cursor_position: mouse::Cursor,
         viewport: &Rectangle,
@@ -458,6 +458,7 @@ where
         let instant = Instant::now();
 
         let state = tree.state.downcast_ref::<State>();
+        state.scale.set(style.scale_factor as f32);
 
         let cosmic_theme = theme.cosmic();
         let corner_radius = if let Some(r) = self.pane_border_radius {
@@ -882,7 +883,8 @@ where
                     // lume: as thick as `cursor_line` asks (see `line_cursor`)
                     CursorShape::Beam | CursorShape::Underline => {
                         let cell = [width, height];
-                        if let Some(rect) = line_cursor(cursor.shape, col, line, cell, self.cursor_line) {
+                        let thickness = whole_pixels(self.cursor_line, state.scale.get());
+                        if let Some(rect) = line_cursor(cursor.shape, col, line, cell, thickness) {
                             let quad = Quad {
                                 bounds: rect + (view_position - Point::ORIGIN),
                                 snap: self.cursor_line.is_some(),
@@ -969,7 +971,8 @@ where
                 cosmic::iced::window::Event::RedrawRequested(now) => {
                     // lume: step the cursor's trail and blink.
                     if self.cursor_animation != CursorAnimation::Off {
-                        let frame = cursor_frame(self.terminal, &terminal, self.cursor_line);
+                        let thickness = whole_pixels(self.cursor_line, state.scale.get());
+                        let frame = cursor_frame(self.terminal, &terminal, thickness);
                         match state.cursor_anim.step(*now, frame, self.cursor_animation, state.is_focused) {
                             Some(cosmic::iced::window::RedrawRequest::NextFrame) => shell.request_redraw(),
                             Some(at) => shell.request_redraw_at(at),
@@ -2052,6 +2055,8 @@ pub struct State {
     autoscroll: DragAutoscroll,
     preedit: Option<input_method::Preedit>,
     cursor_anim: CursorAnim,
+    /// lume: the window's, as last drawn.
+    scale: Cell<f32>,
 }
 
 impl State {
@@ -2068,6 +2073,7 @@ impl State {
             autoscroll: DragAutoscroll::new(AUTOSCROLL_INTERVAL),
             preedit: None,
             cursor_anim: CursorAnim::default(),
+            scale: Cell::new(1.0),
         }
     }
 }
@@ -2147,7 +2153,28 @@ mod tests {
     use super::{
         CursorAnimation, CursorShape, EdgeScrollDirection, Point, Rectangle, Size,
         accumulate_wheel_lines, edge_scroll_adjustment, line_cursor, should_restart_cursor_blink,
+        whole_pixels,
     };
+
+    #[test]
+    fn a_line_cursor_is_as_thick_in_every_column_and_line() {
+        // As the quads' shader puts an edge on a pixel.
+        let edge = |at: f32| (at + 0.001).round();
+        for (scale, pixels) in [(1.0, 2.0), (16.0 / 15.0, 2.0), (1.25, 3.0), (1.5, 3.0), (2.0, 4.0)] {
+            let thickness = whole_pixels(Some(2.0), scale);
+            for cell in [[8.4, 20.0], [9.6, 22.5], [7.2, 17.0]] {
+                for (origin, at) in [0.0, 0.5, 7.0].into_iter().flat_map(|o| (0..300).map(move |at| (o, at))) {
+                    let bar = line_cursor(CursorShape::Beam, at, 0, cell, thickness).unwrap();
+                    let left = (origin + bar.x) * scale;
+                    assert_eq!(edge(left + bar.width * scale) - edge(left), pixels, "column {at} at {scale}");
+                    let under = line_cursor(CursorShape::Underline, 0, at as i32, cell, thickness).unwrap();
+                    let top = (origin + under.y) * scale;
+                    assert_eq!(edge(top + under.height * scale) - edge(top), pixels, "line {at} at {scale}");
+                }
+            }
+        }
+        assert_eq!(whole_pixels(None, 1.5), None);
+    }
 
     #[test]
     fn a_line_cursor_as_thick_as_asked_stays_in_its_own_line() {
@@ -2411,6 +2438,13 @@ mod tests {
         assert_eq!(delta, 1);
         assert!((remainder - 0.25).abs() < f32::EPSILON);
     }
+}
+
+/// lume: `thickness` as the whole pixels of the screen it is nearest to, one
+/// at least. Of any other, a quad's edges are rounded each on its own, and
+/// the cursor would be a pixel thicker in one column than in the next.
+fn whole_pixels(thickness: Option<f32>, scale: f32) -> Option<f32> {
+    thickness.map(|thick| (thick * scale).round().max(1.0) / scale)
 }
 
 /// lume: the bar or the underline cursor in its cell, relative to the text
