@@ -338,7 +338,7 @@ pub(super) fn add_chip<'a>(shared: &Shared<'a>, key: &'static str) -> Element<'a
     let row = widget::row::with_children(vec![
         control_icon(key, shared, CHIP_SYMBOL, look.fg),
         label.into(),
-        kit::icon("plus", 13.0, look.accent),
+        kit::icon("plus", 13.0, kit::check_ink(look, false)),
     ])
     .spacing(6)
     .align_y(Alignment::Center);
@@ -410,7 +410,7 @@ pub(super) fn output<'a>(look: &Look, symbol: &'static str, name: String, curren
         .class(cosmic::style::Text::Color(look.fg));
     let mut row = widget::row::with_capacity(3).spacing(10).align_y(Alignment::Center).push(kit::icon(symbol, 21.0, look.fg)).push(label);
     if current {
-        row = row.push(kit::icon("checkmark_alt", 18.0, look.accent));
+        row = row.push(kit::icon("checkmark_alt", 18.0, kit::check_ink(look, false)));
     }
     let radius = tokens::now().sheet.card_radius;
     let row = container(row).width(Length::Fill).height(55).align_y(Alignment::Center).padding([0, 15]);
