@@ -809,14 +809,24 @@ impl Tokens {
         t.toned(look, g)
     }
 
-    /// The palette of what is on a tab. On the dark island's chosen one the
-    /// accent does not read, lit as its plate is: as on the glass, the ink does.
-    fn on_tab(&self, chosen: bool) -> Look {
-        let mut p = self.p;
-        if chosen && self.dark {
-            p.place = palette::Place::Sheet;
+    /// A mark in the accent on any of `plates`, on a card: in the new look, as
+    /// near [`Tokens::ink`] as it is seen there, whatever is behind the island.
+    fn mark_on(&self, plates: &[Color]) -> Color {
+        if !self.drawn_anew {
+            return self.ink;
         }
-        p
+        let on = |behind: Color| {
+            let card = palette::atop(self.card_bg, palette::atop(self.shell_bg, behind));
+            plates.iter().map(move |plate| palette::atop(*plate, card))
+        };
+        let under: Vec<Color> = on(Color::BLACK).chain(on(Color::WHITE)).collect();
+        palette::toward(self.ink, self.fg, &under, palette::SEEN)
+    }
+
+    /// Under the check of the output in use: its row, at rest and under the
+    /// pointer, in the box of the outputs.
+    fn output_plates(&self) -> [Color; 2] {
+        [self.accent_soft, self.ctl_hover].map(|row| palette::atop(row, self.ctl_bg))
     }
 
     /// What is written on the glass, in its tone's colours, also while it turns.
@@ -1913,7 +1923,8 @@ impl Island {
                         .into(),
                 );
                 if let Some(b) = badge.as_ref().filter(|_| t.drawn_anew) {
-                    parts.push(label(b.clone(), LabelKind::Accent, t.on_tab(active)).view());
+                    // A word: in the tab's ink, for the accent is not read there.
+                    parts.push(ui_text::emphasized(b.clone(), TextStyle::Footnote).wrapping(Wrapping::None).class(cosmic::style::Text::Color(ink)).into());
                 } else if let Some(b) = badge {
                     let b_bg = t.accent_soft;
                     let b_fg = t.ink;
@@ -2236,7 +2247,7 @@ impl Island {
                     let label = friendly_sink_name(&sink.description);
                     let row_el = row![
                         container(if selected {
-                            kit::icon("checkmark_alt", 11.5, t.ink)
+                            kit::icon("checkmark_alt", 11.5, t.mark_on(&t.output_plates()))
                         } else {
                             widget::Space::new().width(11.5).height(11.5).into()
                         })
@@ -2376,7 +2387,7 @@ impl Island {
 
         // External Live Activity strip via IPC (`lume-bar msg island activity ...`).
         if let Some(act) = &self.activity {
-            let ico_well = container(svg(glyphs::lume_logo(t.ink)).width(14).height(14))
+            let ico_well = container(svg(glyphs::lume_logo(t.mark_on(&[t.accent_soft]))).width(14).height(14))
                 .width(30)
                 .height(30)
                 .align_x(Alignment::Center)
@@ -2389,7 +2400,7 @@ impl Island {
 
             let mut right_acts: Vec<Element<'a, Msg>> = Vec::new();
             if !act.badge.is_empty() && t.drawn_anew {
-                right_acts.push(label(truncate_chars(&act.badge, 12), LabelKind::Accent, t.p.on_card()).view());
+                right_acts.push(label(truncate_chars(&act.badge, 12), LabelKind::Neutral, t.p.on_card()).view());
             } else if !act.badge.is_empty() {
                 right_acts.push(
                     container(
@@ -4148,7 +4159,9 @@ mod tests {
                     for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
                         assert_eq!(media_ink(&look, skin, Some(g)), t.ink, "{skin:?}, tone {tone}, theme dark {theme_dark}");
                     }
-                    assert_eq!(t.ink, palette::accent_text(look.accent, g.dark()));
+                    if !t.drawn_anew {
+                        assert_eq!(t.ink, palette::accent_text(look.accent, g.dark()));
+                    }
                     // The glass's tone says the side, whatever the theme's is.
                     let skin = if g.dark() {
                         Tokens::new(&Look { dark: true, ..look }, IslandSkin::Obsidian)
@@ -4339,6 +4352,43 @@ mod tests {
         }
     }
 
+    /// As clear as the owner has it, and as from the factory: over black and
+    /// over white, a mark in the accent is seen on the pill and on the open
+    /// island, whatever the accent, and a word beside it is read.
+    #[test]
+    fn in_nevoa_the_island_s_accent_is_seen_as_clear_as_it_is() {
+        if !kit::nevoa() {
+            return;
+        }
+        let accents = [0x006ECE, 0x3584E4, 0xFFCC00, 0x202060_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
+        for (dark, opacity) in [(false, 0.74), (true, 0.74), (false, 0.92), (true, 0.92)] {
+            let theme = lume_ui::theme::accent(None, dark);
+            for accent in accents.into_iter().chain([theme]) {
+                let look = Look::new(dark, accent, 1.0);
+                let g = glass::IslandGlass { opacity, tone: if dark { 1.0 } else { 0.0 } };
+                let t = Tokens::of(&look, IslandSkin::Obsidian, Some(g));
+                for behind in [Color::BLACK, Color::WHITE] {
+                    let sheet = palette::atop(t.shell_bg, behind);
+                    let card = palette::atop(t.card_bg, sheet);
+                    let reads = |ink: Color, ground: Color, least: f64, what: &str| {
+                        let c = palette::contrast(ink, ground);
+                        assert!(c >= least - 0.02, "{what}, dark {dark}, {opacity}, {accent:?}, over {behind:?}: {c:.2}");
+                    };
+                    reads(media_ink(&look, IslandSkin::Obsidian, Some(g)), sheet, 3.0, "the equalizer");
+                    reads(t.ink, card, 3.0, "a mark on a card");
+                    reads(t.mark_on(&[t.accent_soft]), palette::atop(t.accent_soft, card), 3.0, "an activity's");
+                    for plate in t.output_plates() {
+                        reads(t.mark_on(&t.output_plates()), palette::atop(plate, card), 3.0, "an output's check");
+                    }
+                    // Words are in the main ink, the most there is: on a plate of
+                    // the dark glass over white, a little under 4.6.
+                    reads(t.fg, palette::atop(look.control.fill_2, sheet), 4.3, "the pill's badge");
+                    reads(t.fg, palette::atop(look.control.fill, card), 4.3, "the island's badge");
+                }
+            }
+        }
+    }
+
     /// On the dark glass as clear as the pill a file's plate and its buttons'
     /// make the plate of a button straight on a card, no more; anywhere else
     /// they are as drawn.
@@ -4365,20 +4415,6 @@ mod tests {
                     assert!(its.a > 0.0 && (both.a - card_s.a).abs() < 1e-6, "{both:?}, {card_s:?}");
                 }
             }
-        }
-    }
-
-    /// The accent of a label on the dark island's chosen tab, plate over plate,
-    /// is not read: there the label takes the ink's palette. No other one does.
-    #[test]
-    fn in_nevoa_the_chosen_tab_s_number_is_not_in_the_accent() {
-        if !kit::nevoa() {
-            return;
-        }
-        for dark in [false, true] {
-            let t = Tokens::of(&Look::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0), IslandSkin::Obsidian, None);
-            assert_eq!(t.on_tab(false), t.p, "dark {dark}");
-            assert_eq!(t.on_tab(true).place, if dark { palette::Place::Sheet } else { palette::Place::Solid });
         }
     }
 
