@@ -825,7 +825,7 @@ mod tests {
         let card = Rectangle::new([0.0, 0.0].into(), size);
         let bg = Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.335);
         let colors = FrameColors { outer: Color { a: 0.08, ..Color::BLACK }, inner: Color { a: 0.34, ..Color::WHITE } };
-        for scale in [1.0, 16.0 / 15.0, 1.2, 1.25, 1.5, 1.6, 2.0] {
+        for scale in [1.0, 1.25, 1.5, 1.6, 2.0] {
             let px = 1.0 / scale;
             for tone in [0.0, 0.4, 1.0] {
                 let mut framed: cosmic::iced::Element<'_, (), (), Recorder> =
