@@ -36,6 +36,28 @@ const ROW_GAP: f32 = 1.0;
 const MENU_RADIUS: f32 = 13.0;
 const ROW_RADIUS: f32 = 8.0;
 
+/// From the field to its menu.
+const FIELD_GAP: f32 = 6.0;
+/// The menu's room for its shadow at the side of the field. The popup begins
+/// this much before the menu whether it opens down or up, which its anchor
+/// says once for both: with the field's height and its two gaps, no more fits.
+const ROOM_NEAR: f32 = 18.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Room {
+    near: f32,
+    side: f32,
+    far: f32,
+}
+
+impl Room {
+    /// Around the menu, in a popup that opened down, or up.
+    fn padding(self, up: bool) -> Padding {
+        let (top, bottom) = if up { (self.far, self.near) } else { (self.near, self.far) };
+        Padding { top, right: self.side, bottom, left: self.side }
+    }
+}
+
 /// The menu's measures: the menus' own in the new look, those above today.
 struct Menu {
     pad: f32,
@@ -55,14 +77,14 @@ impl Menu {
         }
     }
 
-    /// What its popup has around it for its shadow: above, at each side, below.
-    /// Today's has none.
-    fn room() -> [f32; 3] {
+    /// What its popup has around it for its shadow: toward the field, at each
+    /// side, away from the field. Today's has none.
+    fn room() -> Room {
         if !nevoa() {
-            return [0.0; 3];
+            return Room { near: 0.0, side: 0.0, far: 0.0 };
         }
         let t = &lume_ui::tokens::now().sheet;
-        [(t.shadow_blur - t.shadow_y).max(0.0), t.shadow_blur, t.shadow_blur + t.shadow_y].map(f32::ceil)
+        Room { near: ROOM_NEAR, side: t.shadow_blur.ceil(), far: (t.shadow_blur + t.shadow_y).ceil() }
     }
 
     /// `count` rows and the gaps between them.
@@ -116,6 +138,9 @@ pub struct PopupState {
     pub hovered: Option<usize>,
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
+    /// Where the field begins, and whether the menu opened over it.
+    field_y: f32,
+    up: bool,
 }
 
 impl PopupState {
@@ -129,7 +154,15 @@ impl PopupState {
             hovered: req.selected,
             typeahead: String::new(),
             typeahead_at: None,
+            field_y: req.trigger.y,
+            up: false,
         }
+    }
+
+    /// The compositor says where the popup went: it begins over the field when
+    /// there was no room for it under.
+    pub fn placed(&mut self, y: i32) {
+        self.up = (y as f32) < self.field_y;
     }
 
     /// Computes the vertical scroll offset that brings `index` cleanly into the
@@ -250,10 +283,9 @@ fn take_result(select_id: u64) -> Option<usize> {
 /// Builds Wayland `SctkPopupSettings` anchoring the blurred `xdg_popup` cleanly
 /// 6 px below and right-aligned with the trigger (`docs/dropdown-lume.html`).
 pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenRequest) -> SctkPopupSettings {
-    let [above, side, below] = Menu::room();
-    let menu_h = Menu::now().height(req.labels.len()).round();
-    let h = menu_h + above + below;
-    let w = MENU_W.round() + 2.0 * side;
+    let room = Menu::room();
+    let h = Menu::now().height(req.labels.len()).round() + room.near + room.far;
+    let w = MENU_W.round() + 2.0 * room.side;
 
     let x = req.trigger.x.round() as i32;
     let y = req.trigger.y.round() as i32;
@@ -263,14 +295,21 @@ pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenReques
     use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
         Anchor, Gravity,
     };
+    // Down, the popup begins at the anchor's bottom, and up it ends at its top;
+    // an offset would not turn with it, and leave the menu far from the field.
+    let (anchor_rect, offset) = if nevoa() {
+        let in_ = (room.near - FIELD_GAP) as i32;
+        (Rectangle { x, y: y + in_, width: tw + room.side as i32, height: (th - 2 * in_).max(1) }, (0, 0))
+    } else {
+        (Rectangle { x, y, width: tw, height: th }, (0, FIELD_GAP as i32))
+    };
     let positioner = SctkPositioner {
         size: Some((w as u32, h as u32)),
         size_limits: Limits::NONE.min_width(w).max_width(w).min_height(h).max_height(h),
-        anchor_rect: Rectangle { x, y, width: tw, height: th },
+        anchor_rect,
         anchor: Anchor::BottomRight,
         gravity: Gravity::BottomLeft,
-        // The menu itself is 6 under the field, their right sides in line.
-        offset: (side as i32, 6 - above as i32),
+        offset,
         // Slide X/Y + Flip X/Y (xdg_positioner::ConstraintAdjustment bitmask = 15).
         constraint_adjustment: 15,
         reactive: true,
@@ -283,8 +322,7 @@ pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenReques
         parent_size: None,
         grab: true,
         close_with_children: false,
-        // A click on the shadow is a click outside.
-        input_zone: (side > 0.0).then(|| vec![Rectangle { x: side, y: above, width: MENU_W.round(), height: menu_h }]),
+        input_zone: None,
     }
 }
 
@@ -299,6 +337,7 @@ pub fn popup_view<'a, M: Clone + 'static>(
     popup_opacity: Option<f32>,
     on_hover: impl Fn(Option<usize>) -> M + 'a,
     on_pick: impl Fn(usize) -> M + 'a,
+    on_close: M,
 ) -> Element<'a, M> {
     if nevoa() {
         use lume_ui::shell::menu::{item, menu};
@@ -316,8 +355,9 @@ pub fn popup_view<'a, M: Clone + 'static>(
             .lit(state.hovered);
         let gone = on_hover(None);
         let list = widget::mouse_area(list.on_pointer(move |i| on_hover(Some(i)))).on_exit(gone);
-        let [top, side, bottom] = Menu::room();
-        return widget::container(list).padding(Padding { top, right: side, bottom, left: side }).into();
+        let list = widget::container(list).padding(Menu::room().padding(state.up));
+        // A click on the shadow is one outside.
+        return widget::mouse_area(list).on_press(on_close).into();
     }
     let dark = look.dark;
     // On the popups' material (F70), the card lume-comp works its glass out for.
@@ -729,6 +769,31 @@ mod tests {
         let last = menu.rows_h(40);
         assert_eq!(scroll_offset_for(39, 40), last - (MAX_MENU_H - 2.0 * menu.pad));
         assert_eq!(scroll_offset_for(2, 3), 0.0);
+    }
+
+    /// The compositor turns the anchor and not the offset.
+    #[test]
+    fn a_menu_is_as_far_from_its_field_down_as_up() {
+        let trigger = Rectangle { x: 700.0, y: 400.0, width: 120.0, height: 30.0 };
+        let req = OpenRequest { select_id: 1, trigger, labels: vec!["a".into(), "b".into()], selected: None };
+        let at = popup_settings(window::Id::unique(), window::Id::unique(), &req).positioner;
+        if !nevoa() {
+            assert_eq!((at.anchor_rect.y, at.anchor_rect.height, at.offset), (400, 30, (0, 6)), "today's");
+            return;
+        }
+        let (h, room) = (at.size.unwrap().1 as f32, Menu::room());
+        assert_eq!(at.offset, (0, 0));
+        let down = (at.anchor_rect.y + at.anchor_rect.height) as f32;
+        assert_eq!(down + room.padding(false).top, 430.0 + FIELD_GAP);
+        let up = at.anchor_rect.y as f32 - h;
+        assert_eq!(up + h - room.padding(true).bottom, 400.0 - FIELD_GAP);
+        // Its right side is the field's.
+        assert_eq!((at.anchor_rect.x + at.anchor_rect.width) as f32 - room.side, 820.0);
+        let mut state = PopupState::new(window::Id::unique(), req);
+        state.placed(down as i32);
+        assert!(!state.up);
+        state.placed(up as i32);
+        assert!(state.up);
     }
 
     #[test]

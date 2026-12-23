@@ -11,6 +11,12 @@ pub fn whitesur(relative: &str) -> cosmic::widget::icon::Handle {
     h
 }
 
+/// The glyph of a section with no SF Symbol: in the new look one of the
+/// program's own, and today WhiteSur's, which has to be installed.
+pub fn section_glyph(info: &crate::sections::Info) -> cosmic::widget::icon::Handle {
+    if crate::widgets::nevoa() { glyph_handle(info.glyph()) } else { whitesur(info.symbolic) }
+}
+
 /// Resolves an application icon name or path to its file on disk using the
 /// shell's icon theme. Performs blocking filesystem lookups — call inside
 /// `spawn_blocking`, never on the UI thread.
@@ -124,7 +130,9 @@ mod tests {
             "settings_ethernet",
             "vpn_key",
             "file_download",
-        ]) {
+        ])
+        .chain(crate::sections::ALL.iter().filter(|i| i.sf.is_empty()).map(|i| i.glyph()))
+        {
             assert!(glyph_bytes(g).is_some(), "{g}");
         }
     }

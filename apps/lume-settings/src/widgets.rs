@@ -1517,6 +1517,19 @@ pub fn search_field<'a, M: Clone + 'static>(
     search_field_sized(placeholder, value, on_input, None, TOOLBAR_H, look)
 }
 
+/// `input` as a search is in the new look: the shared field, which shows the
+/// focus, a lens before the words and, with `clear`, a × after them.
+pub fn search_box<'a, M: Clone + 'static>(input: widget::TextInput<'a, M>, clear: Option<M>, look: &Look) -> Element<'a, M> {
+    let faint = look.fg_subtle;
+    let mut input = input.leading_icon(crate::icons::glyph("search", 14.0, faint)).width(Length::Fill);
+    if let Some(clear) = clear {
+        let cross = widget::container(crate::icons::glyph("xmark", 11.0, faint)).center(18);
+        let cross = widget::mouse_area(cross).interaction(cosmic::iced::mouse::Interaction::Pointer).on_press(clear);
+        input = input.trailing_icon(cross.into());
+    }
+    lume_ui::shell::field::field(input, false, look.palette).into()
+}
+
 /// A search field `height` tall, styled with the same squircle capsule as the
 /// sidebar search field (`RADIUS_TOOLBAR` at `TOOLBAR_H`).
 pub fn search_field_sized<'a, M: Clone + 'static>(
@@ -1527,6 +1540,10 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
     height: f32,
     look: &Look,
 ) -> Element<'a, M> {
+    if nevoa() {
+        let input = widget::text_input(placeholder, value).on_input(on_input);
+        return search_box(input, on_clear.filter(|_| !value.is_empty()), look);
+    }
     let radius = if height >= 28.0 { RADIUS_TOOLBAR } else { (height * 0.36).min(RADIUS_TOOLBAR) };
     let input_px = scaled_px(FONT_CTL);
     let line = line_px(input_px);
@@ -1558,20 +1575,15 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
             .on_press(clear);
         row = row.push(button);
     }
-    let (bg, edge, edge_w, radius, pad_x) = if nevoa() {
-        let (t, c) = (&tokens::now().field, &look.palette.control);
-        (c.fill, c.line, t.edge_w, t.radius.min(height / 2.0), t.pad_x)
-    } else {
-        (look.search_bg, look.card_edge, 1.0, radius, 10.0)
-    };
+    let (bg, edge) = (look.search_bg, look.card_edge);
     widget::container(row)
         .height(height)
         .width(Length::Fill)
-        .padding([0.0, pad_x])
+        .padding([0, 10])
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
             background: Some(Background::Color(bg)),
-            border: Border { radius: radius.into(), width: edge_w, color: edge },
+            border: Border { radius: radius.into(), width: 1.0, color: edge },
             ..Default::default()
         })))
         .into()
@@ -1918,7 +1930,7 @@ pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f
         Some(sym) => lume_ui::symbol::symbol(sym, (size * 0.54).round(), Weight::Medium)
             .class(cosmic::style::Text::Color(Color::WHITE))
             .into(),
-        None => widget::icon(crate::icons::whitesur(info.symbolic))
+        None => widget::icon(crate::icons::section_glyph(info))
             .size((size * 0.56).round() as u16)
             .class(cosmic::theme::Svg::custom(|_| cosmic::iced::widget::svg::Style { color: Some(Color::WHITE) }))
             .into(),

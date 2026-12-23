@@ -184,6 +184,8 @@ enum Message {
     SelectHover(Option<usize>),
     SelectPick(usize),
     SelectClose,
+    /// Where the compositor put an open list, from the window's top.
+    SelectPlaced(window::Id, i32),
     Scale(f32),
     /// What the compositor says a window is: full screen, maximized.
     Mode(window::Id, lume_ui::window_state::Mode),
@@ -639,7 +641,7 @@ impl App {
             let place = lume_ui::shell::side::item(info.label, Message::Select(info.section))
                 .icon(widgets::tile_state(info, 24.0, 6.5, look.dark, active))
                 .chosen(active)
-                .focused(self.lights.active);
+                .focused(self.frame_lights().active);
             return by_pointer::by_pointer(place.view(look.palette));
         }
         let ink = if active { Color::WHITE } else { look.fg };
@@ -748,23 +750,12 @@ impl App {
         let look = self.ctx.look;
         let subtle = Color { a: 0.45, ..look.fg };
         if widgets::nevoa() {
-            let glass = symbol(sym::MAGNIFYINGGLASS, 12.0, Weight::Medium).class(cosmic::style::Text::Color(look.fg_subtle));
-            let mut input = widget::text_input("Search settings…", &self.query)
-                .leading_icon(glass.into())
-                .width(Length::Fill)
+            let input = widget::text_input("Search settings…", &self.query)
                 .id(SEARCH_ID.clone())
                 .on_input(Message::Query)
                 .on_submit(|_| Message::SearchSubmit);
-            if !self.query.is_empty() {
-                let clear = symbol(sym::XMARK, 9.0, Weight::Semibold).class(cosmic::style::Text::Color(look.fg_subtle));
-                input = input.trailing_icon(
-                    widget::mouse_area(widget::container(clear).center(18))
-                        .interaction(iced::mouse::Interaction::Pointer)
-                        .on_press(Message::Query(String::new()))
-                        .into(),
-                );
-            }
-            return widget::container(lume_ui::shell::field::field(input, false, look.palette)).padding([0.0, NAV_PAD_X]).into();
+            let clear = (!self.query.is_empty()).then(|| Message::Query(String::new()));
+            return widget::container(widgets::search_box(input, clear, &look)).padding([0.0, NAV_PAD_X]).into();
         }
         let input_px = widgets::scaled_px(widgets::FONT_CTL);
         let line = widgets::line_px(input_px);
@@ -855,7 +846,7 @@ impl App {
         // The window's only see-through part, over the compositor's blur.
         let bg = if widgets::nevoa() {
             // Of one sheet with the bar over it.
-            lume_ui::sidebar::sheet(&look.palette, self.lights.active)
+            lume_ui::sidebar::sheet(&look.palette, self.frame_lights().active)
         } else {
             lume_ui::sidebar::plate(look.sidebar_bg, self.lights.active)
         };
@@ -904,6 +895,14 @@ impl App {
         .into()
     }
 
+    /// The window's focus as its frame shows it. An open list of choices is a
+    /// part of the window: in the new look it does not dim it, though the
+    /// compositor gives the list the focus.
+    fn frame_lights(&self) -> lume_ui::lights::State {
+        let active = self.lights.active || (widgets::nevoa() && self.select_popup.is_some());
+        lume_ui::lights::State { active, ..self.lights }
+    }
+
     /// The window in the new look: one bar along its top, and under it the
     /// sidebar and the page.
     fn framed(&self) -> Element<'_, Message> {
@@ -933,7 +932,7 @@ impl App {
                 .wrapping(iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(ink))
         };
-        let here = name(self.section, if self.lights.active { p.fg } else { p.fg_subtle }, true);
+        let here = name(self.section, if self.frame_lights().active { p.fg } else { p.fg_subtle }, true);
         let title: Element<'_, Message> = match self.section.parent() {
             Some(parent) => widget::row::with_children(vec![
                 widget::mouse_area(name(parent, p.fg_subtle, false))
@@ -950,7 +949,7 @@ impl App {
         };
         // The arrows begin a gap past where the page does.
         let aside = SIDEBAR_W - t.window.pad_x - t.window.button - t.window.gap;
-        let bar = frame::bar(self.lights, p, |event| match event {
+        let bar = frame::bar(self.frame_lights(), p, |event| match event {
             Bar::Lights(e) => Message::Lights(e),
             Bar::Menu => Message::WindowMenu,
             Bar::Drag => Message::Drag,
@@ -1301,6 +1300,11 @@ impl App {
             Message::SelectClose => {
                 return self.close_select_popup();
             }
+            Message::SelectPlaced(id, y) => {
+                if let Some(pop) = self.select_popup.as_mut().filter(|pop| pop.id == id) {
+                    pop.placed(y);
+                }
+            }
             Message::Mode(id, mode) => {
                 if self.win == Some(id) {
                     lume_ui::sidebar::set_fullscreen(mode.fullscreen);
@@ -1470,6 +1474,7 @@ impl Application for App {
                 popup_opacity,
                 Message::SelectHover,
                 Message::SelectPick,
+                Message::SelectClose,
             );
         }
         if self.win != Some(id) {
@@ -1478,7 +1483,7 @@ impl Application for App {
         profile::mark("view");
         let look = self.ctx.look;
         lume_ui::sidebar::apply(APP_ID, |key| self.ctx.store.get(key));
-        lume_ui::sidebar::declare(id, SIDEBAR_W, self.lights.active);
+        lume_ui::sidebar::declare(id, SIDEBAR_W, self.frame_lights().active);
         let inside: Element<'_, Message> = if widgets::nevoa() {
             self.framed()
         } else {
@@ -1562,6 +1567,11 @@ impl Application for App {
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
                     event::wayland::WindowEvent::WindowState(state),
                 ))) => Some(Message::Mode(id, lume_ui::window_state::Mode::from_state(state))),
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
+                    event::wayland::PopupEvent::Configured { y, .. },
+                    _,
+                    popup,
+                ))) => Some(Message::SelectPlaced(popup, y)),
                 _ => None,
             }),
             if self.animating() { lume_ui::anim::frames().map(|_| Message::Frame) } else { Subscription::none() },
