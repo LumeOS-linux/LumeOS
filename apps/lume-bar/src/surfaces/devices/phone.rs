@@ -3,6 +3,7 @@
 //! confirmation, Bluetooth audio handoff rows, screen mirror / file send, and Refresh.
 
 use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::{stack, text::Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector, mouse};
 use cosmic::widget::{self, container, mouse_area, svg, text};
@@ -280,6 +281,17 @@ pub fn phone_view<'a>(
     }
 }
 
+/// Whether a device's links stand on a line of their own: on another one than this phone and the PC, both are offered beside the
+/// name of that one, which takes the line.
+fn links_below(device: &Phone, info: &BtDevice) -> bool {
+    info.kind == "audio" && info.with == "other" && device.bt_moving_mac != info.mac
+}
+
+/// How many of the listed devices take three lines.
+pub fn tall_rows(device: &Phone) -> usize {
+    device.bt.iter().filter(|info| links_below(device, info)).count()
+}
+
 /// Checks whether flipping `what` to `on` would cut the phone's only active link (`PhoneView.qml`).
 pub fn switch_cuts_link(device: &Phone, what: Switch, on: bool) -> bool {
     let cell_usable = device.mobile_data && !device.airplane && device.cell_level > 0;
@@ -385,6 +397,8 @@ fn bt_row<'a>(
     let name_el = text(info.name.clone())
         .size(lume_ui::text::px(13.0))
         .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .width(Length::Fill)
         .class(cosmic::style::Text::Color(look.fg));
 
     // Line 2 left: current side + small battery glyph + %.
@@ -467,17 +481,17 @@ fn bt_row<'a>(
         }
     }
 
-    let line2 = widget::row::with_children(vec![
-        container(widget::row::with_children(sub_left).spacing(5).align_y(Alignment::Center))
-            .width(Length::Fill)
-            .clip(true)
-            .into(),
-        widget::row::with_children(trail).spacing(4).align_y(Alignment::Center).into(),
-    ])
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let below = links_below(device, info);
+    let state = container(widget::row::with_children(sub_left).spacing(5).align_y(Alignment::Center)).width(Length::Fill).clip(true);
+    let trail = widget::row::with_children(trail).spacing(if below { 14 } else { 4 }).align_y(Alignment::Center);
+    let mut lines: Vec<Element<'a, Msg>> = vec![name_el.into()];
+    if below {
+        lines.extend([state.into(), trail.into()]);
+    } else {
+        lines.push(widget::row::with_children(vec![state.into(), trail.into()]).spacing(8).align_y(Alignment::Center).into());
+    }
 
-    let text_col = widget::column::with_children(vec![name_el.into(), line2.into()])
+    let text_col = widget::column::with_children(lines)
         .spacing(2)
         .width(Length::Fill);
 
@@ -489,7 +503,7 @@ fn bt_row<'a>(
         container(inner)
             .padding([0, 8])
             .width(Length::Fill)
-            .height(42)
+            .height(if below { 60 } else { 42 })
             .align_y(Alignment::Center),
         look.card.row_hover,
         8.0,
@@ -796,4 +810,18 @@ pub fn has_visible_spinner(device: &phones::Phone) -> bool {
     (device.reachable && !device.busy.is_empty())
         || device.bt_loading
         || !device.bt_moving_mac.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_links_beside_the_name_of_another_device_take_a_line_of_their_own() {
+        let on = |mac: &str, kind: &str, with: &str| BtDevice { mac: mac.into(), kind: kind.into(), with: with.into(), ..BtDevice::default() };
+        let mut phone = Phone { bt: vec![on("1", "audio", "other"), on("2", "audio", "phone"), on("3", "watch", "other")], ..Phone::default() };
+        assert_eq!(tall_rows(&phone), 1);
+        phone.bt_moving_mac = "1".into();
+        assert_eq!(tall_rows(&phone), 0, "on its way it has none");
+    }
 }
