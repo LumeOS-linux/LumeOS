@@ -1182,7 +1182,8 @@ fn window_events() -> Subscription<Message> {
                 Pressed::Named(Named::PageUp) if plain => Some(Message::Step(-12)),
                 Pressed::Named(Named::Tab) if ignored && plain => Some(Message::TabBy(if modifiers.shift() { -1 } else { 1 })),
                 Pressed::Named(Named::Delete) if ignored && !repeat && plain => Some(Message::AskQuit),
-                Pressed::Named(Named::Enter) if !repeat && plain => Some(Message::Enter),
+                // A button with the focus took it: Enter on Cancel only cancels.
+                Pressed::Named(Named::Enter) if ignored && !repeat && plain => Some(Message::Enter),
                 Pressed::Character("f") if modifiers.control() => Some(Message::FocusSearch),
                 _ if ignored && plain => text
                     .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
