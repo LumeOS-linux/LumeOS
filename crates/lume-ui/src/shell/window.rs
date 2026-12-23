@@ -60,6 +60,13 @@ pub enum Event {
     Zoom,
 }
 
+/// Leaves the line around a main window to who draws one: in the set `nevoa`
+/// the compositor, and in the others `libcosmic`, as it does unless told. To
+/// be called as the app starts, with its `core.window`.
+pub fn own_frame(window: &mut cosmic::core::Window) {
+    window.frame = !tokens::now().nevoa();
+}
+
 /// How tall the bar is, for what an app puts by it.
 pub fn height() -> f32 {
     tokens::now().window.bar_h
