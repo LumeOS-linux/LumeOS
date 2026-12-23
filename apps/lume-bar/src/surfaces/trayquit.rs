@@ -357,6 +357,11 @@ pub fn open_for(s: &Ctx<'_>, index: usize) -> Task<Message> {
     open_task(target, anchor_id(index))
 }
 
+/// How tall an alert's buttons are.
+pub(super) fn button_h() -> f32 {
+    if kit::nevoa() { lume_ui::tokens::now().control.height } else { BUTTON_H }
+}
+
 /// The new look's button that Enter presses: its ring is on its edge, and takes no room.
 fn ringed<'a, M: 'a>(look: &Look, button: Element<'a, M>) -> Element<'a, M> {
     let t = &lume_ui::tokens::now().control;
