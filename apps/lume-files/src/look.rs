@@ -651,9 +651,9 @@ mod tests {
         for dark in [false, true] {
             for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xE8, 0xC0, 0x70)] {
                 let page = Palette::new(dark, accent, 1.0);
-                let gray = set.popup_glass.gray.get(dark) / 255.0;
+                let gray = set.window.side_gray.get(dark) / 255.0;
                 for percent in [1.0, 0.86, 0.7_f32] {
-                    let tint = if percent < 1.0 { Color { r: gray, g: gray, b: gray, a: percent } } else { page.sheet.solid };
+                    let tint = if percent < 1.0 { Color { r: gray, g: gray, b: gray, a: percent } } else { page.window.side };
                     let p = lume_ui::sidebar::over_glass(&page, tint);
                     for behind in [Color::WHITE, Color::BLACK] {
                         let glass = over(behind, tint, tint.a);

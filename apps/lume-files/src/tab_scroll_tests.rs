@@ -625,7 +625,7 @@ fn the_bar_is_of_the_sidebar_and_of_the_page() {
                 [shot[k], shot[k + 1], shot[k + 2]]
             };
             let p = look::palette();
-            let [side, page] = [lume_ui::sidebar::sheet(&p, true), p.window.page].map(|c| c.into_rgba8()).map(|c| [c[0], c[1], c[2]]);
+            let [side, page] = [p.window.side, p.window.page].map(|c| c.into_rgba8()).map(|c| [c[0], c[1], c[2]]);
             assert_ne!(side, page);
             let what = format!("choosing {choosing}, dark {dark}, at {scale}");
             assert_eq!([at(edge - 4.0, 3.0), at(edge + 4.0, 3.0)], [side, page], "{what}: the bar");
