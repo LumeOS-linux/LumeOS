@@ -844,6 +844,22 @@ mod tests {
 
     use super::*;
 
+    /// In the set `nevoa` a banner has the line of every sheet over its card,
+    /// and nothing in it a line of its own.
+    #[test]
+    fn in_nevoa_a_banner_s_edge_is_the_sheets_line() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            let coat = Coat::of(&look);
+            assert_eq!(coat.bg, look.sheet.solid, "whole without the glass");
+            assert_eq!(coat.edge, lume_ui::palette::atop(look.sheet.line, coat.bg), "dark {dark}");
+            assert_eq!([coat.card_edge.a, coat.chat.1.a, coat.other.1.a], [0.0; 3]);
+        }
+    }
+
     fn notif(app_name: &str, actions: Vec<(&str, &str)>) -> Notification {
         Notification {
             id: 1,

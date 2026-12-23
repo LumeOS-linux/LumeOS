@@ -483,6 +483,29 @@ mod tests {
         }
     }
 
+    /// In the set `nevoa` the pill, the open island and the dormant handle
+    /// have the line of every sheet, laid over their card, and not the white
+    /// rim of today's; and no light is drawn on it ([`draw_edge`]).
+    #[test]
+    fn in_nevoa_the_edge_is_the_sheets_line() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for (tone, dark) in [(0.0, false), (1.0, true)] {
+            let line = side(dark).sheet.line;
+            let glass = IslandGlass { opacity: 0.74, tone };
+            let card = glass.card(0.0);
+            let rim = glass.rim();
+            assert_eq!(rim, lume_ui::palette::atop(line, card), "dark {dark}");
+            assert!(dark || rim.r < card.r, "on the light glass it is darker than the card");
+            let handle = Handle::of(Some(glass), dark);
+            assert_eq!(handle.edge, lume_ui::palette::atop(line, handle.fill), "the handle, dark {dark}");
+            let mut r = Recorder::default();
+            draw_edge(&mut r, rect(300.0, 4.0, 220.0, 32.0), 15.0, false, tone, 1.6, false, 1.0);
+            assert_eq!((r.images, r.opacities.len()), (0, 0));
+        }
+    }
+
     /// What the edge draws: nothing but its images, counted, and its fades.
     #[derive(Default)]
     struct Recorder {
