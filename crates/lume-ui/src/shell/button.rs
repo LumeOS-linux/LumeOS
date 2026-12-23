@@ -12,7 +12,7 @@ use cosmic::iced::{Background, Color, Gradient, Length, Pixels, Radians, Shadow}
 use cosmic::widget::{self, icon};
 use lume_tokens::Set;
 
-use crate::palette::{Palette, Place, shadow};
+use crate::palette::{Palette, Place, SEEN, shadow};
 use crate::relief::Relief;
 use crate::shell::fit::Line;
 use crate::shell::focus;
@@ -118,6 +118,17 @@ impl Look {
         match kind {
             Kind::Neutral => raised([c.top, c.base], c.hover, c.pressed, p.fg),
             Kind::Primary => raised([c.accent_top, p.accent], c.accent_hover, c.accent_pressed, c.on_accent),
+            // As any row that is the chosen one: the word in the ink, and only
+            // the sign in the accent.
+            Kind::Chosen if p.nevoa => Look {
+                rest: [c.row_on; 2],
+                hover: [c.row_on_hover; 2],
+                pressed: [c.row_on_pressed; 2],
+                ink: p.fg,
+                icon: p.on_plates(p.accent, &[c.row_on, c.row_on_hover, c.row_on_pressed], SEEN, false),
+                raised: false,
+                line: Color::TRANSPARENT,
+            },
             Kind::Chosen => Look { line: c.chosen_line, ..soft(c.chosen, p.accent) },
             Kind::Danger => raised([c.danger_solid; 2], c.danger_hover, c.danger_pressed, c.on_danger_solid),
             Kind::Stop => soft(c.danger_soft, p.danger),
@@ -516,9 +527,10 @@ mod tests {
     }
 
     /// In any accent, that of the user too: on a page and on a card, solid
-    /// and over glass. The factory's is drawn as it is.
+    /// and over glass, its word reads and its sign is seen. The factory's is
+    /// drawn as it is.
     #[test]
-    fn in_nevoa_the_chosen_one_reads_in_the_accent_the_user_picked() {
+    fn in_nevoa_the_chosen_one_reads_whatever_the_accent() {
         let set = set("nevoa");
         for dark in [true, false] {
             let picked = [0x006ECE, 0x3E86BE, 0xFFD60A, 0xFF7043, 0x222222, 0xF0F0F0, 0x808080];
@@ -527,21 +539,9 @@ mod tests {
                 let solid = Palette::of(&set, dark, accent, 1.0, false);
                 let l = Look::new(Kind::Chosen, &solid);
                 if i == 0 {
-                    assert_eq!((l.ink, l.icon, solid.accent_text()), (accent, accent, accent), "the factory's, dark {dark}");
-                    // The drawing's: 4.5 but on a dark card with the pointer
-                    // on it, 4.03 by its flat veil. No less than that.
-                    let page = solid.sheet.solid;
-                    let card = over(page, solid.sheet.card_solid, solid.sheet.card_solid.a);
-                    for (ground, on_card) in [(page, false), (card, true)] {
-                        for (plate, pointed) in [(l.rest[0], false), (l.hover[0], true)] {
-                            let least = if dark && on_card && pointed { 4.0 } else { 4.5 };
-                            let c = contrast(l.ink, over(ground, plate, plate.a));
-                            assert!(c >= least, "the factory's, dark {dark}, card {on_card}, pointed {pointed}: {c:.2}");
-                        }
-                    }
-                    continue;
+                    assert_eq!((l.icon, solid.accent_text()), (accent, accent), "the factory's, dark {dark}");
                 }
-                assert_eq!(l.icon, l.ink, "an icon and its word are one");
+                assert_eq!((l.ink, l.line.a), (solid.fg, 0.0));
                 let page = solid.sheet.solid;
                 let card = over(page, solid.sheet.card_solid, solid.sheet.card_solid.a);
                 let sheet = solid.with_popup_material(Some(set.popup_glass.opacity)).popup_look_of(&set, solid.popup_tone()).on_sheet();
@@ -601,7 +601,7 @@ mod tests {
         }
         let p = Palette::of(&set, false, accent(&set, false), 1.0, false);
         let l = Look::new(Kind::Chosen, &p);
-        assert_eq!([l.rest[0], l.ink, l.line].map(hex), ["4149BE/0.13", "4149BE/1.00", "4149BE/0.40"]);
+        assert_eq!([l.rest[0], l.ink, l.line].map(hex), ["14161E/0.12", "1A1B1E/1.00", "000000/0.00"]);
         assert_eq!(Look::new(Kind::Stop, &p).rest.map(hex), ["A8201A/0.12"; 2]);
     }
 
