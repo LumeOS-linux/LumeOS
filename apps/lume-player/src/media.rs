@@ -44,6 +44,8 @@ struct Sent {
     to: f64,
     /// How many frames there had been.
     frames: u64,
+    /// While paused: what is on screen since is what it brought.
+    paused: bool,
     until: Until,
 }
 
@@ -154,7 +156,7 @@ impl Media {
 
     fn send(&mut self, to: f64, until: Until) {
         self.at.set(to);
-        self.sent = Some(Sent { to, frames: self.video.frames(), until });
+        self.sent = Some(Sent { to, frames: self.video.frames(), paused: self.paused, until });
     }
 
     /// Seeks to `secs` (clamped). `exact` decodes up to the very frame,
@@ -248,8 +250,8 @@ impl Media {
         self.set_paused(true);
         let (middle, start) = self.seen();
         let until = self.on_its_way().and(self.sent.as_ref()).map(|sent| sent.until.back(Instant::now()));
-        let cut = self.sent.as_ref().map(|sent| sent.to);
-        self.seek(step_from(middle, self.frame(), start, cut), true);
+        let sent = self.sent.as_ref().filter(|sent| sent.paused).map(|sent| sent.to);
+        self.seek(step_from(middle, self.frame(), start, sent), true);
         if let (Some(until), Some(sent)) = (until, &mut self.sent) {
             sent.until = until;
         }
@@ -311,16 +313,23 @@ fn middle_of(start: f64, end: f64, frame: f64) -> f64 {
     if end > start { end - frame / 2.0 } else { start + frame / 2.0 }
 }
 
-/// Where to look for the frame before the one with its middle at `middle`. One
-/// that is there for longer than is usual starts earlier than that: from its
-/// start it is half a frame, but from where the last seek `cut` it, a whole
-/// one, and it may take a few of these to get out of it.
-fn step_from(middle: f64, frame: f64, start: Option<f64>, cut: Option<f64>) -> f64 {
+/// Where to look for the frame before the one with its middle at `middle`,
+/// which is what came of the seek to `sent`. One that is there for longer than
+/// is usual starts earlier than that: from its start it is half a frame, but
+/// from where that seek cut it, a whole one, and it may take a few of these to
+/// get out of it.
+///
+/// Such a frame may also say that it ends when one usually does. What is
+/// sought to after that brings the next one, again: it goes on from there.
+fn step_from(middle: f64, frame: f64, start: Option<f64>, sent: Option<f64>) -> f64 {
     let to = middle - frame;
     let Some(start) = start else { return to.max(0.0) };
+    if let Some(sent) = sent.filter(|sent| start - sent > frame / 4.0) {
+        return (sent - frame).max(0.0);
+    }
     // One sought to right at its start is whole all the same.
     let is_long = middle + frame / 2.0 - start > 1.25 * frame;
-    let is_cut = is_long && cut.is_some_and(|cut| (cut - start).abs() < 1e-6);
+    let is_cut = is_long && sent.is_some_and(|sent| (sent - start).abs() < 1e-6);
     to.min(start - if is_cut { frame } else { frame / 2.0 }).max(0.0)
 }
 
@@ -443,5 +452,29 @@ mod tests {
             assert_eq!(back, Until::new(now, false));
         }
         assert_eq!(past.at, start + WAIT);
+    }
+
+    #[test]
+    fn stepping_back_crosses_what_no_frame_covers() {
+        let frame = 1.0 / 30.0;
+        // Matroska's: each says that it ends a thirtieth later, but there are
+        // none at 120 nor from 151 to 159.
+        let there = |n: i32| (100..=170).contains(&n) && n != 120 && !(151..=159).contains(&n);
+        let time = |n: i32| (f64::from(n) * frame * 1000.0).round() / 1000.0;
+        let (mut at, mut start, mut sent) = (165, time(165), None);
+        let (mut seen, mut pressed) = (vec![at], 0);
+        while at > 110 {
+            pressed += 1;
+            assert!(pressed <= 55, "{seen:?}");
+            let to = step_from(middle_of(start, time(at) + frame, frame), frame, Some(start), sent);
+            // The one that is there then, or the next.
+            at = (100..=170).find(|n| there(*n) && to < time(*n) + frame - 1e-3).unwrap();
+            start = to.max(time(at));
+            sent = Some(to);
+            if seen.last() != Some(&at) {
+                seen.push(at);
+            }
+        }
+        assert_eq!(seen, (110..=165).rev().filter(|n| there(*n)).collect::<Vec<_>>());
     }
 }
