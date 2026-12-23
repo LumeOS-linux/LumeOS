@@ -1290,7 +1290,7 @@ impl Topbar {
             let n = s.island.shelf_count;
             let cnt = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
             let el = row![
-                right::sym("folder_open", 12.0, Color::from_rgb8(0x60, 0xA5, 0xFA)),
+                right::sym("folder_open", 12.0, shelf_ink(new_look, fg)),
                 ui_text::emphasized("Shelf", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1615,7 +1615,7 @@ impl Topbar {
                 }
                 OrbKind::Shelf => {
                     row![
-                        right::sym("folder_open", 11.0, Color::from_rgb8(0x60, 0xA5, 0xFA)),
+                        right::sym("folder_open", 11.0, shelf_ink(new_look, fg)),
                         ui_text::emphasized(s.island.shelf_count.to_string(), TextStyle::Footnote)
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
                             .class(cosmic::style::Text::Color(fg)),
@@ -2768,6 +2768,12 @@ impl Measures {
     }
 }
 
+/// The shelf's folder, on its orb and in the island's pill. In the new look it
+/// is of the words' own ink: today's light blue is 1.7:1 on a light pill.
+fn shelf_ink(new_look: bool, fg: Color) -> Color {
+    if new_look { fg } else { Color::from_rgb8(0x60, 0xA5, 0xFA) }
+}
+
 /// The hover veil of a bare bar item, right on the bar.
 pub(crate) fn item_veil<'a>(look: &Look, item: impl Into<Element<'a, Msg>>) -> crate::hover::Veil<'a, Msg> {
     crate::hover::veil(item, look.bar.get(look.dark).hover, tokens::now().bar.item_radius)
@@ -3807,6 +3813,19 @@ mod tests {
         for of_the_bar in ["s.look", "s.off", "s.mark", "s.least"] {
             assert!(!pill.contains(of_the_bar), "{of_the_bar}");
         }
+    }
+
+    /// The shelf's folder reads like the count beside it in the new look, on
+    /// a light pill and on a dark one; today's blue is as it was.
+    #[test]
+    fn the_shelf_s_folder_is_of_the_words_ink_in_the_new_look() {
+        let blue = Color::from_rgb8(0x60, 0xA5, 0xFA);
+        for fg in [Color::BLACK, Color::WHITE] {
+            assert_eq!((shelf_ink(true, fg), shelf_ink(false, fg)), (fg, blue));
+        }
+        // Both places ask for it: the blue is written once, in `shelf_ink`.
+        let code = include_str!("topbar.rs").split("\nmod tests {").next().unwrap();
+        assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (1, 2));
     }
 
     /// One build of the pill: what plays, whether anything else is to show,
