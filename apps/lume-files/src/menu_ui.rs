@@ -339,7 +339,7 @@ fn new_card<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<u8>, max_height: O
 
 fn new_menu<'a>(rows: Vec<Row<'a>>, palette: lume_ui::palette::Palette, width: f32, hover: Option<usize>, max_height: Option<f32>) -> lume_ui::shell::menu::Menu<'a, Message> {
     use lume_ui::shell::menu;
-    let glyph = |s| lume_ui::symbol::symbol(s, 14.0, cosmic::iced::font::Weight::Normal);
+    let glyph = |s| crate::look::glyph(s, 14.0);
     let mut above = None;
     let mut open_row = None;
     let mut lines: Vec<menu::Line<'a, Message>> = Vec::with_capacity(rows.len());

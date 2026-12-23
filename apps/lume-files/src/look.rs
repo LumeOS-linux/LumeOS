@@ -336,10 +336,15 @@ fn glyph_button_in<'a>(
         .into()
 }
 
+/// A symbol as heavy as the text it is beside.
+pub fn glyph<'a>(s: lume_ui::symbol::Symbol, size: f32) -> cosmic::iced::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    lume_ui::symbol::symbol(s, size, lume_ui::text::Style::Body.weight())
+}
+
 /// What closes a card, at the right end of its head.
 pub fn close_button<'a>(message: Message) -> Element<'a, Message> {
     use lume_ui::symbol::{sym, symbol};
-    glyph_button(symbol(sym::XMARK, 11.0, cosmic::iced::font::Weight::Medium), 28.0, Some(message))
+    glyph_button(symbol(sym::XMARK, 11.0, lume_ui::text::Style::Row.weight()), 28.0, Some(message))
 }
 
 /// What is pointed at, chosen or about to take a drop.
@@ -539,14 +544,12 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
 
 /// The same field open, typed in: as tall, and what it says in its place.
 pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'a, Message> {
-    use lume_ui::symbol::{sym, symbol};
+    use lume_ui::symbol::sym;
     let p = on_glass();
     let ink = p.subtle_on(p.control.fill);
-    let magnifier = symbol(sym::MAGNIFYINGGLASS, FIELD_GLYPH, cosmic::iced::font::Weight::Normal)
-        .class(cosmic::style::Text::Color(ink));
-    // No taller than the line that is typed: the input grows with its icons.
-    let clear = symbol(sym::XMARK_CIRCLE_FILL, FIELD_GLYPH, cosmic::iced::font::Weight::Normal);
-    let clear = glyph_button_in(p, clear, CLEAR, false, Some(Message::SearchInput(String::new())));
+    let magnifier = field_glyph(sym::MAGNIFYINGGLASS).class(cosmic::style::Text::Color(ink));
+    let line = lume_ui::text::Style::Body.line_height();
+    let clear = glyph_button_in(p, field_glyph(sym::XMARK_CIRCLE_FILL), line, false, Some(Message::SearchInput(String::new())));
     let input = widget::text_input("Search", query)
         .id(id)
         .on_input(Message::SearchInput)
@@ -556,11 +559,15 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'
     field_on_glass(input).width(width)
 }
 
-/// The glyphs in the bar's field, what clears it, and what is between the
-/// first and the words (the input's own).
-pub const FIELD_GLYPH: f32 = 13.0;
+/// A glyph in the bar's field, no taller than the line that is typed: the
+/// input grows with its icons.
+pub fn field_glyph<'a>(s: lume_ui::symbol::Symbol) -> cosmic::iced::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    let body = lume_ui::text::Style::Body;
+    glyph(s, body.size()).line_height(cosmic::iced::widget::text::LineHeight::Absolute(body.line_height().into()))
+}
+
+/// Between that glyph and the words, as the input has it.
 pub const FIELD_GAP: f32 = 8.0;
-const CLEAR: f32 = 18.0;
 
 #[cfg(test)]
 mod tests {

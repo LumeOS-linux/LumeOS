@@ -507,7 +507,7 @@ fn icon_size<'a>(can_out: bool, can_in: bool) -> Element<'a, Message> {
 
     if look::nevoa() {
         let step = |s, on: bool, message| {
-            look::glyph_button(symbol(s, 12.0, cosmic::iced::font::Weight::Normal), 26.0, on.then_some(message))
+            look::glyph_button(look::glyph(s, 12.0), 26.0, on.then_some(message))
         };
         let steps = widget::row::with_capacity(2)
             .push(step(sym::MINUS, can_out, Message::ZoomOut))

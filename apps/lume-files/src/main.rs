@@ -4891,14 +4891,13 @@ impl App {
     /// and forward at the folder's edge, the title, the view and the folder's
     /// actions, the search and the window's buttons.
     fn window_bar(&self) -> Element<'_, Message> {
-        use cosmic::iced::font::Weight;
         use lume_ui::shell::window as frame;
-        use lume_ui::symbol::{sym, symbol};
+        use lume_ui::symbol::sym;
+        use look::glyph;
         let tab = self.tab();
         let p = look::palette();
         let set = lume_ui::tokens::now();
-        let glyph = |s, size: f32| symbol(s, size, Weight::Normal);
-        let named = |name: &str, size: f32| symbol(symbol_or_dot(name), size, Weight::Normal);
+        let named = |name: &str, size: f32| glyph(symbol_or_dot(name), size);
 
         // The menu's button and the two gaps are of the sidebar's width too.
         let over_sidebar = (self.sidebar_w() + 16.0 - set.window.pad_x - set.window.button - 2.0 * set.window.gap).max(0.0);
@@ -4931,7 +4930,7 @@ impl App {
             look::open_field(query, self.search_id.clone(), search_w).into()
         } else {
             let label = widget::row::with_capacity(2)
-                .push(named("magnifyingglass", look::FIELD_GLYPH))
+                .push(look::field_glyph(sym::MAGNIFYINGGLASS))
                 .push(lume_ui::text::body("Search"))
                 .spacing(look::FIELD_GAP)
                 .align_y(Alignment::Center);
