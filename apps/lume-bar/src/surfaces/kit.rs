@@ -685,11 +685,16 @@ pub fn row_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: 
 /// What a menu's row takes while it is held, over its lit plate, in the new
 /// look. Today's takes nothing.
 pub fn held_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
+    held_veil_in(look, row, radius, 0.0)
+}
+
+/// [`held_veil`] for a row as wide as the card, its plate `inset` in from it.
+pub fn held_veil_in<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32, inset: f32) -> Element<'a, M> {
     if !nevoa() {
         return row.into();
     }
     let [lit, held] = lit_row(look);
-    crate::hover::veil(row, Color::TRANSPARENT, radius).pressed(more(held, lit)).into()
+    crate::hover::veil(row, Color::TRANSPARENT, radius).pressed(more(held, lit)).inset(inset).into()
 }
 
 /// LumeOS popover row with a 28×28 circular icon well (`.pop-well`),
