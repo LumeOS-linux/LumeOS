@@ -9,7 +9,7 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Padding};
 use cosmic::widget::{self, container};
 
-use crate::palette::Palette;
+use crate::palette::{Palette, READS};
 use crate::relief::Relief;
 use crate::shell::button::{self, lifted};
 use crate::shell::focus;
@@ -129,7 +129,8 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         let height = if self.under.is_some() { t.double_item_h } else { t.item_h };
         let name: Element<'a, M> = match self.under {
             Some(under) => {
-                let under = line(text::mono(under, Style::Footnote)).class(cosmic::style::Text::Color(p.fg_subtle));
+                let ink = if self.chosen { p.subtle_on(c.top) } else { p.on_row(p.fg_subtle, READS) };
+                let under = line(text::mono(under, Style::Footnote)).class(cosmic::style::Text::Color(ink));
                 widget::column::with_capacity(2).push(name).push(under).width(Length::Fill).into()
             }
             None => name.into(),

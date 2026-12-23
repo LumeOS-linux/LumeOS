@@ -14,6 +14,7 @@ use cosmic::Element;
 
 use crate::palette::{self, Palette};
 use crate::relief::{Relief, relief};
+use crate::shell::fit::at_least;
 use crate::shell::{button, focus};
 use crate::text::{self, Style};
 use crate::tokens::{self, Set, color};
@@ -176,13 +177,7 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
             .size(Pixels(text::px(t.text)))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.ink));
-        // At least as wide as the token says: an unseen strut under it.
-        let value = widget::column::with_children(vec![
-            widget::Space::new().width(t.value_min_w).height(0).into(),
-            container(value).center_y(t.button).into(),
-        ])
-        .align_x(Alignment::Center);
-        let value = container(value).padding([0.0, t.value_pad_x]);
+        let value = container(at_least(t.value_min_w, value)).center_y(t.button).padding([0.0, t.value_pad_x]);
 
         let mut parts: Vec<Element<'a, M>> =
             vec![step_button(MINUS_SVG, "Decrease", dec_msg, look, p, set), value.into(), step_button(PLUS_SVG, "Increase", inc_msg, look, p, set)];

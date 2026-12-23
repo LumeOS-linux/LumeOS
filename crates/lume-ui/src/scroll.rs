@@ -54,6 +54,18 @@ pub fn snap_offset(offset: f32) -> f32 {
     (offset * s).round() / s
 }
 
+/// The scrollbars' colour in `set`, on the light theme and on the dark one, for
+/// libcosmic's every scrollable; `None` leaves them the theme's own.
+pub(crate) fn ink(set: &lume_tokens::Set) -> Option<[cosmic::iced::Color; 2]> {
+    let share = set.scrollbar.ink;
+    (share > 0.0).then(|| {
+        [false, true].map(|dark| {
+            let ink = crate::palette::Palette::of(set, dark, crate::theme::accent(None, dark), 1.0, false).control.ink_3;
+            cosmic::iced::Color { a: ink.a * share, ..ink }
+        })
+    })
+}
+
 /// A wheel notch in logical pixels (the default: the tuned one is in
 /// [`feel`]), the touchpad glide's time constant in seconds, and how many
 /// times a touchpad's pixels count.
@@ -154,6 +166,21 @@ mod tests {
             }
         }
         set_display_scale(1.0);
+    }
+
+    /// The drawing's third ink, as strong as shows at 3:1 on the page.
+    #[test]
+    fn in_nevoa_the_scroller_is_the_drawing_s_and_today_it_is_the_theme_s() {
+        use crate::palette::{contrast, over};
+        use cosmic::iced::Color;
+        let set = |visual: &str| lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set;
+        assert_eq!(ink(&set("hoje")), None);
+        let [light, dark] = ink(&set("nevoa")).unwrap();
+        for (ink, want, page) in [(light, 0x62_656C, 0xF8_F8F6), (dark, 0xC0_C3C9, 0x1B_1C20)] {
+            let of = |h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8);
+            assert_eq!(ink, Color { a: 0.72, ..of(want) });
+            assert!(contrast(over(of(page), ink, ink.a), of(page)) >= 3.0, "{ink:?}");
+        }
     }
 
     #[test]
