@@ -271,7 +271,8 @@ fn card_height(n: &Notification) -> f32 {
 struct Coat {
     bg: Color,
     edge: Color,
-    shadow: Color,
+    /// What it casts: in the new look, a sheet's wide one.
+    shadow: Shadow,
     /// The card in it, its line, and a button under the pointer.
     card: Color,
     card_edge: Color,
@@ -295,7 +296,7 @@ impl Coat {
             return Coat {
                 bg,
                 edge: lume_ui::palette::atop(look.sheet.line, bg),
-                shadow: look.sheet.shadow,
+                shadow: lume_ui::shell::sheet::shadows(look)[0],
                 card: if look.glass.is_some() { look.sheet.card } else { look.sheet.card_solid },
                 card_edge: clear,
                 hover: c.hover,
@@ -311,7 +312,7 @@ impl Coat {
         Coat {
             bg: Color::from_rgb(0.020, 0.024, 0.035),
             edge: Color::from_rgba(1.0, 1.0, 1.0, 0.045),
-            shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.48),
+            shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.48), offset: Vector::new(0.0, 10.0), blur_radius: 26.0 },
             card: Color::from_rgb(0.082, 0.088, 0.105),
             card_edge: crisp,
             hover: Color::from_rgb(0.135, 0.143, 0.168),
@@ -561,7 +562,7 @@ fn banner_card<'a>(
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(coat.bg.into()),
             border: line(RADIUS, coat.edge),
-            shadow: Shadow { color: coat.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 26.0 },
+            shadow: coat.shadow,
             ..Default::default()
         })))
         .into()
@@ -864,6 +865,7 @@ mod tests {
             assert_eq!(coat.bg, look.sheet.solid, "whole without the glass");
             assert_eq!(coat.edge, lume_ui::palette::atop(look.sheet.line, coat.bg), "dark {dark}");
             assert_eq!([coat.card_edge.a, coat.chat.1.a, coat.other.1.a], [0.0; 3]);
+            assert_eq!(coat.shadow, lume_ui::shell::sheet::shadows(&look)[0], "the sheet's own, dark {dark}");
         }
     }
 
