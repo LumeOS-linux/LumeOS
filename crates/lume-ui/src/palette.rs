@@ -1195,11 +1195,14 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
     Color { r, g, b, a: accent.a }
 }
 
-/// `ink` as a label reads on all of `under` (4.5:1): itself if it does, else
-/// its hue at the nearest lightness that does; `or`, where none does.
-fn readable(ink: Color, under: &[Color], or: Color) -> Color {
-    const READS: f64 = 4.5;
-    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= READS);
+/// The contrast (WCAG) of a label, and of an icon.
+const READS: f64 = 4.5;
+const SEEN: f64 = 3.0;
+
+/// `ink` with a contrast of `least` on all of `under`: itself if it has it,
+/// else its hue at the nearest lightness that does; `or`, where none does.
+fn readable(ink: Color, under: &[Color], least: f64, or: Color) -> Color {
+    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= least);
     if reads(ink) {
         return ink;
     }
@@ -1324,9 +1327,18 @@ impl Palette {
             Place::Sheet => self.dark && color != self.accent,
             Place::Card => !self.dark,
         };
-        if !reads {
-            return self.fg;
-        }
+        if reads { self.on_plate(color, plate, READS) } else { self.fg }
+    }
+
+    /// The same of an icon. On a page it is the word's, as one; over glass,
+    /// where the word may not be in `color`, it still is, at 3:1.
+    pub(crate) fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
+        if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plate(color, plate, SEEN) }
+    }
+
+    /// `color` as it reads (`least`) on `plate`, at rest and under the pointer,
+    /// where this palette writes.
+    fn on_plate(&self, color: Color, plate: Color, least: f64) -> Color {
         // Today's are as they are.
         if !self.nevoa {
             return color;
@@ -1347,7 +1359,7 @@ impl Palette {
                 vec![if self.place == Place::Card { over(sheet, self.sheet.card, self.sheet.card.a) } else { sheet }]
             }
         };
-        readable(color, &grounds.into_iter().flat_map(under).collect::<Vec<Color>>(), self.fg)
+        readable(color, &grounds.into_iter().flat_map(under).collect::<Vec<Color>>(), least, self.fg)
     }
 
     /// `ink`, written or drawn on a plate that is off, where plate and ink
@@ -1364,7 +1376,15 @@ impl Palette {
         if self.place == Place::Card && self.dark {
             return self.fg;
         }
-        self.glass.map_or(self.accent, |g| g.accent_text(self.accent))
+        match self.glass {
+            Some(g) => g.accent_text(self.accent),
+            // On a page, and on a raised control: a menu's line that is lit.
+            None if self.nevoa => {
+                let c = &self.control;
+                [Color::TRANSPARENT, c.top, c.base].into_iter().fold(self.accent, |ink, plate| self.on_plate(ink, plate, READS))
+            }
+            None => self.accent,
+        }
     }
 
     /// This palette with the popups' material on at `opacity` (None: off).
