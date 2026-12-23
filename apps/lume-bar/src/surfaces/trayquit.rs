@@ -347,6 +347,16 @@ pub fn open_for(s: &Ctx<'_>, index: usize) -> Task<Message> {
 
 /// An alert's Cancel, ringed in the accent when it is the one Enter presses (`default`).
 pub(super) fn cancel_button<'a, M: Clone + 'a>(look: &Look, on_press: M, default: bool) -> Element<'a, M> {
+    neutral_button(look, "Cancel", Some(on_press), default)
+}
+
+/// An alert's button that loses nothing; inactive without `on_press`.
+pub(super) fn neutral_button<'a, M: Clone + 'a>(
+    look: &Look,
+    label: &'static str,
+    on_press: Option<M>,
+    default: bool,
+) -> Element<'a, M> {
     let (ink, a_rest, a_hover, a_press) =
         if look.dark { (Color::WHITE, 0.11, 0.16, 0.22) } else { (Color::BLACK, 0.06, 0.09, 0.14) };
     let bg_rest = over(look.card.bg, ink, a_rest);
@@ -368,7 +378,7 @@ pub(super) fn cancel_button<'a, M: Clone + 'a>(look: &Look, on_press: M, default
     };
     widget::button::custom(
         container(
-            text("Cancel")
+            text(label)
                 .size(lume_ui::text::px(12.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(fg)),
@@ -387,7 +397,7 @@ pub(super) fn cancel_button<'a, M: Clone + 'a>(look: &Look, on_press: M, default
         hovered: Box::new(move |_, _| style(bg_hover)),
         pressed: Box::new(move |_, _| style(bg_press)),
     })
-    .on_press(on_press)
+    .on_press_maybe(on_press)
     .into()
 }
 

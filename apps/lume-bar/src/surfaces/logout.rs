@@ -1,11 +1,13 @@
-//! The System Menu's Log Out, asked first: nothing asks the windows to close
-//! before the session ends, so what is not saved is lost. The card of the
-//! tray's quit (`trayquit`), in the middle of the screen; Cancel is the
-//! default, Enter and Escape press it. Super+Shift+E logs out at once.
+//! Asked before the session ends. The System Menu's Log Out always: nothing asks the windows to
+//! close first. Restart and Shut Down, there and in the power menu, only when a program says that
+//! it couldn't save something ([`unsaved`]); then all three say whose work would be lost. The card
+//! of the tray's quit (`trayquit`), in the middle of the screen; Cancel is the default, Enter and
+//! Escape press it. Super+Shift+E logs out at once, or opens this when something is unsaved.
 //!
-//! Confirmed, it asks the compositor to end the session
-//! ([`hypr::end_session`]); one that cannot (an older lume-comp) says why on
-//! the card, which stays open.
+//! Confirmed, it asks the compositor to end the session ([`hypr::end_session`]), or logind for the
+//! others; a compositor that cannot (an older lume-comp) says why on the card, which stays open.
+
+use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
@@ -15,11 +17,15 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Event as IcedEvent, Length, Padding, Subscription, event};
 use cosmic::widget::{self, container};
 use lume_shell_core::hypr;
+use lume_shell_core::power::{self, PowerAction};
+use lume_shell_core::unsaved::{self, Unsaved};
 use lume_ui::text::{self, Style};
 
 use super::kit;
-use super::trayquit::{TITLE_H, TITLE_LINE, cancel_button, destructive_button};
-use super::{Cx, Placement, Screen, Shared, Surface};
+use super::power_osd::after_exit;
+use super::trayquit::{TITLE_H, TITLE_LINE, cancel_button, destructive_button, neutral_button};
+use super::{Cx, Event, Placement, Screen, Shared, Surface};
+use crate::Message;
 
 const PAD: f32 = 14.0;
 const TOP_PAD: f32 = PAD + 2.0;
@@ -28,7 +34,14 @@ const ICON_SIZE: f32 = 44.0;
 const BODY_LINE: f32 = 15.0;
 /// Room for three lines: the error («Couldn't log out: this lume-comp is too
 /// old for it. Super+Shift+E logs out.») takes three; the text, two, centred.
-const BODY_H: f32 = 3.0 * BODY_LINE;
+const BODY_H: f32 = LINES as f32 * BODY_LINE;
+const LINES: usize = 3;
+/// Two programs of two lines, and how many more there are.
+const LINES_MAX: usize = 5;
+/// The characters a line of the body has room for, with some to spare for wide ones.
+const LINE_CHARS: usize = 34;
+/// How often it is read again while the card is open: a program may save meanwhile.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 const BUTTON_H: f32 = 28.0;
 const BUTTON_GAP: f32 = 10.0;
 const CARD_W: f32 = 260.0;
@@ -36,8 +49,67 @@ const CARD_H: f32 = TOP_PAD + ICON_SIZE + 10.0 + TITLE_H + 3.0 + BODY_H + 12.0 +
 
 const BODY: &str = "Open apps will close, and anything not saved will be lost.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Way {
+    #[default]
+    LogOut,
+    Restart,
+    ShutDown,
+}
+
+impl Way {
+    fn verb(self) -> &'static str {
+        match self {
+            Way::LogOut => "Log Out",
+            Way::Restart => "Restart",
+            Way::ShutDown => "Shut Down",
+        }
+    }
+
+    fn anyway(self) -> &'static str {
+        match self {
+            Way::LogOut => "Log Out Anyway",
+            Way::Restart => "Restart Anyway",
+            Way::ShutDown => "Shut Down Anyway",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Way::LogOut => "login",
+            Way::Restart => "arrow_counterclockwise",
+            Way::ShutDown => "power",
+        }
+    }
+}
+
+/// Leaves this way, from another surface, which closes: asks first when something is unsaved, and
+/// to log out always.
+pub(super) fn leave(way: Way, cx: &mut Cx<'_, '_>) {
+    let way = match way {
+        Way::LogOut => "log-out",
+        Way::Restart => "restart",
+        Way::ShutDown => "shut-down",
+    };
+    cx.send(Message::Surfaces(Event::Ipc("leave".into(), way.into())));
+}
+
+async fn read() -> Vec<Unsaved> {
+    unsaved::list().await.unwrap_or_else(|err| {
+        log::warn!("lume-bar: logind didn't say whether something is unsaved: {err}");
+        Vec::new()
+    })
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// Asked for from another surface or the socket: the card opens if it has to.
+    Leave(Way),
+    /// What is unsaved, before the card opens.
+    First(Way, Vec<Unsaved>),
+    /// And while it is open.
+    Look,
+    Now(Vec<Unsaved>),
     Cancel,
     Confirm,
     /// What the compositor answered.
@@ -46,6 +118,14 @@ pub enum Msg {
 
 #[derive(Default)]
 pub struct LogOut {
+    way: Way,
+    unsaved: Vec<Unsaved>,
+    /// Something was unsaved since the card opened.
+    was_unsaved: bool,
+    /// The body's lines, from what was unsaved as it opened: an open card doesn't change its size.
+    lines: usize,
+    /// Read already: it opens as it is.
+    ready: bool,
     /// Asked, no answer yet.
     asking: bool,
     /// Why it could not, shown instead of the body.
@@ -61,18 +141,48 @@ impl Surface for LogOut {
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD_EXCLUSIVE: bool = true;
 
-    fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
-        *self = Self::default();
-        Task::none()
+    fn max_height(&self, _screen: &Screen) -> f32 {
+        CARD_H + (self.lines.max(LINES) - LINES) as f32 * BODY_LINE
     }
 
-    fn on_close(&mut self) {
+    fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
+        if std::mem::take(&mut self.ready) {
+            return Task::none();
+        }
         *self = Self::default();
+        cosmic::task::future(async { Msg::Now(read().await) })
+    }
+
+    /// What it says stays for the fade; opening starts over.
+    fn on_close(&mut self) {
+        self.ready = false;
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         match msg {
+            Msg::Leave(way) => return cosmic::task::future(async move { Msg::First(way, read().await) }),
+            Msg::First(Way::Restart, unsaved) if unsaved.is_empty() => {
+                return after_exit(cx.shared.animations, power::act(PowerAction::Reboot));
+            }
+            Msg::First(Way::ShutDown, unsaved) if unsaved.is_empty() => {
+                return after_exit(cx.shared.animations, power::act(PowerAction::PowerOff));
+            }
+            Msg::First(way, unsaved) => {
+                let lines = lines_for(unsaved.len());
+                *self = Self { way, was_unsaved: !unsaved.is_empty(), unsaved, lines, ready: true, ..Self::default() };
+                cx.open();
+            }
+            Msg::Look => return cosmic::task::future(async { Msg::Now(read().await) }),
+            Msg::Now(unsaved) => {
+                self.was_unsaved |= !unsaved.is_empty();
+                self.unsaved = unsaved;
+            }
             Msg::Cancel => cx.close(),
+            Msg::Confirm if self.way != Way::LogOut => {
+                let action = if self.way == Way::Restart { PowerAction::Reboot } else { PowerAction::PowerOff };
+                cx.close();
+                return after_exit(cx.shared.animations, power::act(action));
+            }
             Msg::Confirm => {
                 if self.asking {
                     return Task::none();
@@ -99,7 +209,7 @@ impl Surface for LogOut {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let title = container(
-            text::emphasized("Log Out?", Style::Headline)
+            text::emphasized(self.title(), Style::Headline)
                 .line_height(TITLE_LINE)
                 .wrapping(Wrapping::None)
                 .align_x(Horizontal::Center)
@@ -113,30 +223,40 @@ impl Surface for LogOut {
 
         let (said, color) = match &self.error {
             Some(err) => (format!("Couldn't log out: {err}"), look.danger),
-            None => (BODY.to_string(), look.fg_subtle),
+            None => (self.body(), look.fg_subtle),
         };
+        let body_h = self.lines.max(LINES) as f32 * BODY_LINE;
         let body = container(
             text::text(said, Style::Subheadline)
                 .line_height(cosmic::iced::widget::text::LineHeight::Relative(1.3))
-                .wrapping(Wrapping::Word)
+                // A name may be one long word.
+                .wrapping(Wrapping::WordOrGlyph)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(color)),
         )
         .width(Length::Fill)
-        .height(BODY_H)
+        .height(body_h)
         .center_x(Length::Fill)
-        .center_y(BODY_H)
+        .center_y(body_h)
         .clip(true);
 
+        let on_press = (!self.asking).then_some(Msg::Confirm);
+        let confirm = if !self.unsaved.is_empty() {
+            destructive_button(look, self.way.anyway(), on_press)
+        } else if self.way == Way::LogOut {
+            destructive_button(look, self.way.verb(), on_press)
+        } else {
+            neutral_button(look, self.way.verb(), on_press, false)
+        };
         let buttons = widget::row::with_children(vec![
             cancel_button(look, Msg::Cancel, true),
-            destructive_button(look, "Log Out", (!self.asking).then_some(Msg::Confirm)),
+            confirm,
         ])
         .spacing(BUTTON_GAP)
         .width(Length::Fill);
 
         widget::column::with_children(vec![
-            container(kit::icon("login", 34.0, look.fg))
+            container(kit::icon(self.way.icon(), 34.0, look.fg))
                 .width(Length::Fill)
                 .height(ICON_SIZE)
                 .center_x(Length::Fill)
@@ -158,8 +278,87 @@ impl Surface for LogOut {
         if !open {
             return Subscription::none();
         }
-        event::listen_with(|ev, _, _| key_msg(&ev))
+        Subscription::batch([
+            event::listen_with(|ev, _, _| key_msg(&ev)),
+            cosmic::iced::time::every(LOOK_AGAIN).map(|_| Msg::Look),
+        ])
     }
+
+    /// `lume-bar msg leave log-out|restart|shut-down`.
+    fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
+        match (verb, arg) {
+            ("leave", "log-out") => Some(Msg::Leave(Way::LogOut)),
+            ("leave", "restart") => Some(Msg::Leave(Way::Restart)),
+            ("leave", "shut-down") => Some(Msg::Leave(Way::ShutDown)),
+            _ => None,
+        }
+    }
+}
+
+impl LogOut {
+    fn title(&self) -> String {
+        let rest = if self.unsaved.is_empty() { "?" } else { " Without Saving?" };
+        format!("{}{rest}", self.way.verb())
+    }
+
+    fn body(&self) -> String {
+        if !self.unsaved.is_empty() {
+            lost(&self.unsaved, self.lines.max(LINES))
+        } else if self.way != Way::LogOut && self.was_unsaved {
+            "Everything is saved now.".into()
+        } else {
+            BODY.into()
+        }
+    }
+}
+
+/// The lines [`lost`] wants for so many programs.
+fn lines_for(programs: usize) -> usize {
+    match programs {
+        0 | 1 => LINES,
+        2 => LINES_MAX - 1,
+        _ => LINES_MAX,
+    }
+}
+
+/// Whose work would be lost, in so many lines: two for a program, one for how many more there are.
+fn lost(unsaved: &[Unsaved], lines: usize) -> String {
+    let more = |shown| unsaved.len() - shown;
+    let fits = |&shown: &usize| 2 * shown + usize::from(more(shown) > 0) <= lines;
+    let shown = (1..=unsaved.len().min(2)).rev().find(fits).unwrap_or(1);
+    let mut said: Vec<String> = unsaved[..shown].iter().map(one).collect();
+    match more(shown) {
+        0 => {}
+        1 => said.push("and 1 more app".into()),
+        n => said.push(format!("and {n} more apps")),
+    }
+    said.join("\n")
+}
+
+/// «Text Editor: “notes.txt” couldn’t be saved.», in one line, or with what happened in a second
+/// one. A long name loses its middle, never what happened.
+fn one(u: &Unsaved) -> String {
+    let app = middle_out(&u.app, LINE_CHARS / 2);
+    let whole = format!("{app}: {}", u.what);
+    if whole.chars().count() <= LINE_CHARS {
+        return whole;
+    }
+    let Some((name, rest)) = u.what.strip_prefix('“').and_then(|w| w.split_once('”')) else {
+        return format!("{app}:\n{}", middle_out(&u.what, LINE_CHARS));
+    };
+    let name = middle_out(name, LINE_CHARS - app.chars().count() - ": “”".chars().count());
+    format!("{app}: “{name}”\n{}", middle_out(rest.trim(), LINE_CHARS))
+}
+
+/// `s` in `max` characters: its start and, a little longer, its end, where a file has its kind.
+fn middle_out(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return s.into();
+    }
+    let start = (max - 1) / 2;
+    let end = chars.len() - (max - 1 - start);
+    chars[..start].iter().chain(&['…']).chain(&chars[end..]).collect()
 }
 
 /// Enter presses the default button, Cancel, as Escape does: logging out takes the pointer. Not
@@ -203,6 +402,58 @@ mod tests {
     #[test]
     fn the_card_is_as_tall_as_what_it_holds() {
         assert_eq!(CARD_H, 194.0);
+    }
+
+    fn unsaved(app: &str, what: &str) -> Unsaved {
+        Unsaved { app: app.into(), what: what.into() }
+    }
+
+    #[test]
+    fn it_says_whose_work_would_be_lost() {
+        let notes = unsaved("Text Editor", "“notes.txt” couldn’t be saved.");
+        let short = unsaved("Notes", "“a.txt” couldn’t be saved.");
+        assert_eq!(one(&short), "Notes: “a.txt” couldn’t be saved.");
+        assert_eq!(one(&notes), "Text Editor: “notes.txt”\ncouldn’t be saved.");
+        let more = unsaved("Text Editor", "“notes.txt” and 1 more couldn’t be saved.");
+        assert_eq!(one(&more), "Text Editor: “notes.txt”\nand 1 more couldn’t be saved.");
+        let long = unsaved("Text Editor", "“report-on-the-whole-year-final.txt” couldn’t be saved.");
+        assert_eq!(one(&long), "Text Editor: “report-on…final.txt”\ncouldn’t be saved.");
+
+        let many = vec![notes; 4];
+        for (n, end) in [(1, "saved."), (2, "saved."), (3, "and 1 more app"), (4, "and 2 more apps")] {
+            let said = lost(&many[..n], lines_for(n));
+            assert!(said.ends_with(end), "{said}");
+            assert!(said.lines().count() <= lines_for(n), "{said}");
+        }
+        // Opened before it was read: there is room for one.
+        assert_eq!(lost(&many, LINES), "Text Editor: “notes.txt”\ncouldn’t be saved.\nand 3 more apps");
+    }
+
+    #[test]
+    fn no_line_is_longer_than_the_card() {
+        let name = "x".repeat(200);
+        for (app, what) in [
+            ("Text Editor", format!("“{name}” couldn’t be saved.")),
+            (&name, "“notes.txt” couldn’t be saved.".to_string()),
+            (&name, format!("“{name}” and 12 more couldn’t be saved.")),
+            ("Text Editor", name.clone()),
+            ("Text Editor", "“no end".to_string()),
+            ("", String::new()),
+        ] {
+            let said = one(&unsaved(app, &what));
+            assert!(said.lines().count() <= 2, "{said}");
+            assert!(said.lines().all(|l| l.chars().count() <= LINE_CHARS), "{said}");
+        }
+    }
+
+    #[test]
+    fn it_says_so_once_everything_is_saved() {
+        let mut card = LogOut { way: Way::Restart, was_unsaved: true, ..LogOut::default() };
+        assert_eq!((card.title().as_str(), card.body().as_str()), ("Restart?", "Everything is saved now."));
+        card.unsaved = vec![unsaved("Text Editor", "“notes.txt” couldn’t be saved.")];
+        assert_eq!(card.title(), "Restart Without Saving?");
+        let card = LogOut { was_unsaved: true, ..LogOut::default() };
+        assert_eq!((card.title().as_str(), card.body().as_str()), ("Log Out?", BODY));
     }
 
     /// Seen in the VM: the leg of «g» in «Log Out?» was cut at 18 px. The
