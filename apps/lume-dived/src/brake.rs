@@ -29,7 +29,7 @@ use crate::daemon::{
     update_wm_state,
 };
 use crate::glide::Halt;
-use crate::risk::{is_unsaved, is_window_asked_for};
+use crate::risk::is_window_asked_for;
 use crate::scene::Element;
 use crate::terminals;
 use crate::trace;
@@ -236,7 +236,7 @@ fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
 pub(crate) fn closes_what_was_asked(st: &SharedState, id: &str) -> bool {
     let meant = |w: &&WmWindow| is_window_asked_for(&st.asked, &w.app_id, &w.title, st.asked_in.as_deref() == Some(w.id.as_str()));
     let mut found = st.wm_state.windows.iter().filter(meant);
-    let losing = |w: &WmWindow| is_unsaved(&w.title) && !st.lets_go(w);
+    let losing = |w: &WmWindow| confirm::has_unsaved(w) && !st.lets_go(w);
     matches!((found.next(), found.next()), (Some(w), None) if w.id == id && hands_off(w).is_none() && !losing(w))
 }
 

@@ -213,7 +213,7 @@ impl Subject {
         if self.role == "button" && self.keys.is_none() && risk::answers_for_what_is_not_saved(&target, &risk::Around { near: &near, dialog: self.dialog, ..Default::default() }) {
             return true;
         }
-        self.kind == Kind::Close && !self.dialog && self.near.iter().chain([&self.title]).any(|text| risk::is_unsaved(text))
+        self.kind == Kind::Close && !self.dialog && (self.near.iter().chain([&self.title]).any(|text| risk::is_unsaved(text)) || self.app_id != EDITOR && risk::is_dotted(&self.title))
     }
 
     /// Whether the question shows all of the name. Nothing is cut off it in silence, and what stands at the end may
@@ -732,6 +732,12 @@ fn in_portuguese(why: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether the title of a window shows that something is not saved. The editor of LumeOS keeps what is written when its
+/// window closes, whatever its dot says.
+pub fn has_unsaved(window: &WmWindow) -> bool {
+    risk::is_unsaved(&window.title) || window.app_id != EDITOR && risk::is_dotted(&window.title)
+}
+
 /// Whether a window is where it was by its title. The count of what is new, a clock that goes on and the mark of
 /// what is not saved say nothing of it. The mark counts when the window would close. No other digit is let
 /// through: "Contrato (1)" and "Contrato (2)" are two documents.
@@ -914,7 +920,7 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
     let WmAction::CloseWindow { id } = action else { return Ok(None) };
     let window = st.wm_state.windows.iter().find(|w| w.id == *id).ok_or(WINDOW_GONE)?;
     let private = is_window_blocked(&window.app_id, &window.title, &st.config);
-    let losing = risk::is_unsaved(&window.title) && !st.lets_go(window);
+    let losing = has_unsaved(window) && !st.lets_go(window);
     let free = if by_user { !losing && hands_off(window).is_none() } else { closes_what_was_asked(st, id) };
     if free && !private {
         return Ok(None);

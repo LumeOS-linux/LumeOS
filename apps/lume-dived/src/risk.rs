@@ -943,6 +943,13 @@ pub fn is_unsaved(text: &str) -> bool {
     starred || text.trim_start().starts_with('●') || ["(modif", "[modif", "[+]"].iter().any(|mark| low.contains(mark)) || has(&plain(text), NOT_SAVED) && !has(&plain(text), &["no unsaved", "nenhuma alteracao nao salva", "nenhuma mudanca nao salva", "sem alteracoes nao salvas", "sem mudancas nao salvas"])
 }
 
+/// Whether the title of a window has the mark "•" of what is not saved: "• ata.md", "ata.md • - Editor". Between two
+/// names it only parts them, "Mensagens • Instagram", and beside a button it begins a line of a list.
+pub fn is_dotted(title: &str) -> bool {
+    let head = split_title(title).0.trim();
+    head.starts_with('•') || head.ends_with('•')
+}
+
 /// Whether the user wants something closed even if it is not saved.
 pub fn lets_go(asked: &str) -> bool {
     let said = plain(&clauses(asked).join(" "));
@@ -2816,6 +2823,16 @@ mod tests {
             assert!(!is_code(name, &near("Fale com a Ana")), "{name}");
         }
         assert!(!is_code("Mensagem", &near("Digite o código de verificação")));
+    }
+
+    #[test]
+    fn a_dot_in_a_title_is_a_mark_only_at_its_ends() {
+        for title in ["• ata.md - Editor", "ata.md • - Editor", "ata.md •", "•ata.md", "ata.md • — Editor"] {
+            assert!(is_dotted(title), "{title}");
+        }
+        for title in ["ata.md - Editor", "Mensagens • Instagram", "Banda • Canção - Player", ""] {
+            assert!(!is_dotted(title), "{title}");
+        }
     }
 
     #[test]

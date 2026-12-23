@@ -2165,8 +2165,7 @@ async fn closes_as_asked(shared: &Arc<Mutex<SharedState>>, client: &SceneClient,
         let tab = named || st.asked_among.iter().any(|was| was.in_front && confirm::same_title(&was.title, &front.title, false));
         here && tab && risk::is_window_asked_for(&st.asked, &front.app_id, &front.title, here) && !st.turn_guard.told.iter().any(|told| told == TAB_CLOSED)
     };
-    let marked = risk::is_unsaved(&front.title) || front.title.trim_start().starts_with('•');
-    let quiet = has_letter(keys, "w") && !marked && hands_off(front).is_none();
+    let quiet = has_letter(keys, "w") && !confirm::has_unsaved(front) && hands_off(front).is_none();
     asked_for && quiet && matches!(may_be_terminal(client, scene, scene.focused_field()).await, Ok(false))
 }
 
@@ -2293,9 +2292,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let has_key = ops.iter().any(|op| !matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerClick { .. }));
     if ops.iter().all(idle) {
         let closes = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys.as_slice()).filter(|keys| has_letter(keys, "w")) } else { None });
-        let losing = |w: &WmWindow| risk::is_unsaved(&w.title) && !risk::lets_this_go(&risk::Around { app_id: &w.app_id, title: &w.title, asked: &asked, then: &then, thrown: thrown || closed, ..Default::default() });
+        let losing = |w: &WmWindow| confirm::has_unsaved(w) && !risk::lets_this_go(&risk::Around { app_id: &w.app_id, title: &w.title, asked: &asked, then: &then, thrown: thrown || closed, ..Default::default() });
         closing = closes.filter(|_| focused_window(&wm).is_some_and(losing));
-        if closes.is_some() && closing.is_none() && focused_window(&wm).is_some_and(|w| risk::is_unsaved(&w.title)) {
+        if closes.is_some() && closing.is_none() && focused_window(&wm).is_some_and(confirm::has_unsaved) {
             closed_now.push(CLOSED.to_string());
         }
         // Nothing here needs a look, but Ctrl+C stops what runs in a terminal.
@@ -6024,6 +6023,7 @@ pub(crate) mod tests {
                         ("fecha o editor", "ata.md - Editor", "contas.md - Editor", ASKS),
                         ("fecha a aba das contas", "ata.md - Editor", "contas.md - Editor", GOES),
                         ("fecha a aba", "ata.md - Editor", "• ata.md - Editor", ASKS),
+                        ("fecha a aba", "ata.md - Editor", "ata.md • - Editor", ASKS),
                         ("fecha a aba", "Contrato (1) - Editor", "Contrato (2) - Editor", ASKS),
                         ("fecha a aba", "Caixa de entrada - Editor", "(3) Caixa de entrada - Editor", GOES),
                         ("fecha a aba", "(3) Caixa de entrada - Editor", "(4) Caixa de entrada - Editor", GOES),

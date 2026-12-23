@@ -1750,7 +1750,7 @@ async fn window_once(
         st.went_out();
         if let lume_wm::WmAction::CloseWindow { id } = action
             && yes.is_none()
-            && st.wm_state.windows.iter().any(|w| w.id == *id && crate::risk::is_unsaved(&w.title))
+            && st.wm_state.windows.iter().any(|w| w.id == *id && confirm::has_unsaved(w))
         {
             st.turn_guard.told.push(crate::actions::CLOSED.into());
         }
