@@ -781,13 +781,8 @@ fn is_built_in(name: &str) -> bool {
     })
 }
 
-/// Human label for an output matching `Hypr.qml`'s `monitorName` + `Config.monitorLabels`.
+/// A short name of an output: the first word of what the monitor says it is.
 fn monitor_display_name(name: &str, description: &str) -> String {
-    match name {
-        "HDMI-A-1" => return "Samsung".to_string(),
-        "DP-2" => return "Baixo".to_string(),
-        _ => {}
-    }
     if is_built_in(name) {
         return "laptop".to_string();
     }
@@ -1678,7 +1673,7 @@ mod tests {
         // DPMS-off eDP-1 is skipped.
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0].label, "Samsung");
-        assert_eq!(outputs[1].label, "Baixo");
+        assert_eq!(outputs[1].label, "Dell", "whatever its connector");
         assert_eq!((outputs[1].logical_w, outputs[1].logical_h), (1920.0, 1080.0));
 
         let hdmi = &map["HDMI-A-1"];
