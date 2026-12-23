@@ -15,15 +15,23 @@ pub(crate) struct Lift<'a, M> {
     content: Element<'a, M>,
     relief: Relief,
     radius: f32,
+    under_pointer: bool,
 }
 
 impl<'a, M: 'a> Lift<'a, M> {
     pub(crate) fn new(content: impl Into<Element<'a, M>>, relief: Relief, radius: f32) -> Self {
-        Lift { content: content.into(), relief, radius }
+        Lift { content: content.into(), relief, radius, under_pointer: false }
+    }
+
+    /// Raised only while the pointer is on it.
+    #[must_use]
+    pub(crate) fn under_pointer(mut self) -> Self {
+        self.under_pointer = true;
+        self
     }
 }
 
-/// `relief` as it is drawn: held, without the shadows. A line stays.
+/// `relief` as it is drawn: held (or not raised yet), without the shadows. A line stays.
 fn drawn(relief: Relief, held: bool) -> Relief {
     if held { Relief { shadows: Default::default(), ..relief } } else { relief }
 }
@@ -120,7 +128,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Lift<'_, M> {
         let (bounds, held) = (layout.bounds(), tree.state.downcast_ref::<Held>().0);
         // As the button in it: held, and the pointer still on it.
         if bounds.intersects(&viewport.expand(8.0)) {
-            let relief = drawn(self.relief, held && cursor.is_over(bounds));
+            let relief = drawn(self.relief, if self.under_pointer { !cursor.is_over(bounds) } else { held && cursor.is_over(bounds) });
             relief::draw(renderer, bounds, self.radius, &relief, style.scale_factor as f32);
         }
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);

@@ -8,6 +8,7 @@ pub mod card;
 pub mod checkbox;
 pub mod dialog;
 pub mod edge_fade;
+mod faint;
 pub mod fast_wheel;
 pub mod field;
 pub mod group;

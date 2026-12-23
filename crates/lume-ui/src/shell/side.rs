@@ -39,7 +39,7 @@ pub fn rule<'a, M: 'a>(palette: Palette) -> Element<'a, M> {
 }
 
 pub fn item<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, message: M) -> Item<'a, M> {
-    Item { label: label.into(), message, icon: None, trailing: None, chosen: false, focused: true, level: 0 }
+    Item { label: label.into(), message, icon: None, trailing: None, chosen: false, focused: true, level: 0, drop: false }
 }
 
 /// See [`item`].
@@ -52,6 +52,7 @@ pub struct Item<'a, M> {
     chosen: bool,
     focused: bool,
     level: u8,
+    drop: bool,
 }
 
 impl<'a, M: Clone + 'static> Item<'a, M> {
@@ -64,6 +65,13 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
     #[must_use]
     pub fn trailing(mut self, trailing: impl Into<Element<'a, M>>) -> Self {
         self.trailing = Some(trailing.into());
+        self
+    }
+
+    /// Something dragged is over it, to be let go there.
+    #[must_use]
+    pub fn drop(mut self, drop: bool) -> Self {
+        self.drop = drop;
         self
     }
 
@@ -97,7 +105,8 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
             .width(Length::Fill);
         let row = widget::row::with_capacity(3).spacing(t.gap).align_y(Alignment::Center);
         let row = row.push_maybe(self.icon).push(name).push_maybe(self.trailing);
-        let raised = self.chosen && self.focused;
+        let drop = self.drop;
+        let raised = self.chosen && self.focused && !drop;
         let (rest, hover, pressed) = match (self.chosen, self.focused) {
             (true, true) => (Some([c.top, c.base]), [c.hover; 2], [c.pressed; 2]),
             (true, false) => (Some([c.fill; 2]), [c.fill; 2], [c.fill_2; 2]),
@@ -109,7 +118,10 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
             s.border_radius = t.radius.into();
             s.text_color = Some(p.fg);
             s.icon_color = Some(p.fg);
-            if focused {
+            if drop {
+                s.background = Some(Background::Color(c.chosen));
+                (s.border_width, s.border_color) = (t.drop_w, p.accent);
+            } else if focused {
                 button::ring(&mut s, set, &p);
             }
             s

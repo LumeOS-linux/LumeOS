@@ -13,7 +13,7 @@ use cosmic::iced::core::widget::{Operation, Tree, tree};
 use cosmic::iced::core::{Clipboard, Layout, Rectangle, Shell, Size, Widget, layout, mouse, overlay, renderer};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use cosmic::widget::{self, container, svg, text};
-use lume_ui::palette::{Place, atop};
+use lume_ui::palette::Place;
 use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::menu_plate::MenuPlate;
 use lume_ui::shell::slider as shell_slider;
@@ -942,8 +942,9 @@ pub fn rule<M: 'static>(look: &Look) -> Element<'static, M> {
 /// is a layer, for a `stack` with the panel's content.
 #[allow(dead_code)] // For the panels, as they come over.
 pub fn ask<'a, M: Clone + 'static>(look: &Look, width: f32, content: impl Into<Element<'a, M>>, on_cancel: M) -> Element<'a, M> {
-    let card = container(container(content).padding(PAD)).width(width).clip(true);
-    let framed = framed_sheet(card, look.sheet.solid, tokens::now().sheet.radius, look);
+    // Solid whatever the panel is of.
+    let solid = Look { place: Place::Solid, glass: None, ..*look };
+    let framed = sheet(width, tokens::now().sheet.radius, &solid, container(content).padding(PAD).into());
     // The area over the card keeps to itself the clicks nothing in it takes.
     let card = container(widget::mouse_area(framed)).center(Length::Fill);
     widget::mouse_area(card).on_press(on_cancel).into()
@@ -1288,30 +1289,20 @@ pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look,
     }
 }
 
-/// The new look's sheet: its card in one hairline, laid over the card's own
-/// colour so that the glass never shows raw under it, and no light along the
-/// edge.
+/// The new look's sheet, as every program of the shell draws it.
 fn sheet<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
-    let bg = if look.place == Place::Solid { look.sheet.solid } else { look.card.bg };
-    framed_sheet(container(content).width(width).clip(true), bg, radius, look)
-}
-
-fn framed_sheet<'a, M: 'a>(content: impl Into<Element<'a, M>>, bg: Color, radius: f32, look: &Look) -> Element<'a, M> {
-    let colors = lume_ui::palette::FrameColors { outer: atop(look.sheet.line, bg), inner: bg };
-    let [wide, contact] = sheet_shadows(look);
-    lume_ui::frame::framed(content, bg, radius, colors, wide).and_shadow(contact).into()
-}
-
-/// The two shadows of the new look's sheet: the wide one, and the one at its edge.
-fn sheet_shadows(look: &Look) -> [Shadow; 2] {
-    let (t, c) = (&tokens::now().sheet, &look.sheet);
-    [under(t.shadow_y, t.shadow_blur, c.shadow), under(t.contact_y, t.contact_blur, c.contact)]
+    let width = width.into();
+    lume_ui::shell::sheet::sheet(*look, |_| container(content).width(width).clip(true)).width(width).corners(radius).view()
 }
 
 /// The shadow under a popover's card (the first of the material's two).
 pub fn card_shadow(look: &Look) -> Shadow {
     if nevoa() {
-        return sheet_shadows(look)[0];
+        // As much less as the sheet is clearer than the drawing's, for
+        // lume-comp never to take it for the sheet.
+        let (t, c) = (tokens::now(), look.sheet.shadow);
+        let share = look.glass.map_or(1.0, |g| (g.opacity / t.popup_glass.opacity).min(1.0));
+        return under(t.sheet.shadow_y, t.sheet.shadow_blur, Color { a: c.a * share, ..c });
     }
     match look.glass {
         Some(g) => g.contact[0],
