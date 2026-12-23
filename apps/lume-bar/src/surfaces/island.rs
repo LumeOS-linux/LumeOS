@@ -2978,6 +2978,12 @@ impl Island {
             Msg::ToggleMicMute,
         );
 
+        // One line each: the room goes by the length of what they say.
+        let (ring_w, camera_w) = if t.drawn_anew {
+            (Length::FillPortion(81), Length::FillPortion(97))
+        } else {
+            (Length::Fill, Length::Fill)
+        };
         let bottom_btns = row![
             container(lume_btn(
                 t,
@@ -2986,7 +2992,7 @@ impl Island {
                 Face { tight: true, ..Face::new("Ring Light", TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) },
                 Msg::ToggleRingLight,
             ))
-            .width(Length::Fill),
+            .width(ring_w),
             container(lume_btn(
                 t,
                 BtnKind::Normal,
@@ -2994,7 +3000,7 @@ impl Island {
                 Face { tight: true, ..Face::new("Camera Test", TextStyle::Subheadline).mark(Mark::Drawn(VIDEO_SVG), 12.5, 5.0) },
                 Msg::OpenCameraPreview,
             ))
-            .width(Length::Fill),
+            .width(camera_w),
         ]
         .spacing(6)
         .width(Length::Fill);
