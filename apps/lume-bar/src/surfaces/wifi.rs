@@ -36,6 +36,9 @@ const AUTO_SCAN_COOLDOWN: Duration = Duration::from_secs(120);
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Spinner step interval matching `Spinner.qml` (8 spokes × 80 ms = 0.64 s/lap).
 const SPIN_STEP: Duration = Duration::from_millis(80);
+/// How long NetworkManager has to say whether a network is known, while the panel holds the
+/// keyboard: then it is asked for its password, as an unknown one.
+const KNOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const PW_INPUT_ID: &str = "wifi-password-input";
 
 /// A password as typed, which `Debug` does not show.
@@ -998,7 +1001,7 @@ impl Wifi {
                 }
                 self.checking = Some(ssid.clone());
                 return cosmic::task::future(async move {
-                    let known = net::is_known_ssid(&ssid).await;
+                    let known = tokio::time::timeout(KNOWN_TIMEOUT, net::is_known_ssid(&ssid)).await.unwrap_or(false);
                     Msg::KnownChecked(ssid, known)
                 });
             }
@@ -1017,6 +1020,7 @@ impl Wifi {
                 return focus_password();
             }
             Msg::PasswordChanged(pw) => {
+                self.unclicked = false;
                 self.password = pw.0;
             }
             Msg::PasswordClicked => self.unclicked = false,
