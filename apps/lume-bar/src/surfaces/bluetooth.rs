@@ -949,7 +949,7 @@ pub(super) fn quiet_button<'a, M: Clone + 'static>(look: &Look, name: &'static s
         .padding(0)
         .class(kit::bare_button(look.fg_subtle, radius))
         .on_press(on_press);
-    crate::hover::veil(button, look.control.fill_2, radius).pressed(look.control.fill).into()
+    crate::hover::veil(button, look.control.hover, radius).pressed(look.control.pressed).into()
 }
 
 /// A number that changes, in figures of one width.

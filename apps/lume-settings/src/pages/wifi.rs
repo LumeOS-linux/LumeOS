@@ -40,7 +40,8 @@ const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
 const COLLAPSED_NETS: usize = 5;
 /// The new look's: the line of the switch, the network in use's own and its
-/// facts', and what a signal's number has.
+/// facts', which are read as a list and stay close, and what a signal's number
+/// has.
 const TOP_H: f32 = 34.0;
 const ACTIVE_H: f32 = 50.0;
 const FACT_H: f32 = 36.0;
@@ -882,7 +883,7 @@ impl Page {
     fn active_card_new<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let header = widget::row::with_children(vec![
             symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, widgets::chosen_ink(look)),
-            clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg)),
+            widgets::words(clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg))),
             widgets::text_button("Disconnect").compact().view(Some(Msg::Disconnect), look),
         ])
         .spacing(lume_ui::tokens::now().group.row_gap)
@@ -893,7 +894,7 @@ impl Page {
             mono_value_row("DNS", &self.active.dns, look),
             value_row("Security", wifi::display_security(&self.active.security), look),
         ];
-        let mut lines = vec![widgets::line(header, ACTIVE_H).into()];
+        let mut lines = vec![widgets::line_least(header, ACTIVE_H)];
         lines.extend(facts.into_iter().map(|fact| widgets::line(fact, FACT_H).into()));
         widgets::card_lines(lines, look)
     }
@@ -917,7 +918,7 @@ impl Page {
                 .spacing(t.row_gap)
                 .align_y(Alignment::Center)
                 .push(symbolic_icon(signal_icon_path(net.signal), 18, look.fg))
-                .push(name.width(Length::Fill));
+                .push(widgets::words(name.width(Length::Fill)));
             if self.connecting_ssid.as_deref() == Some(net.ssid.as_str()) {
                 row = row.push(label("Connecting…", widgets::FONT_SUB, accent));
             }
@@ -937,11 +938,11 @@ impl Page {
             };
             let row = widget::row::with_children(vec![
                 symbolic_icon(icon, 12, accent),
-                widgets::styled::<Msg>(says, Style::Callout, true, accent).wrapping(Wrapping::None).into(),
+                widgets::words(widgets::styled::<Msg>(says, Style::Callout, true, accent).wrapping(Wrapping::None)),
             ])
             .spacing(6)
             .align_y(Alignment::Center);
-            let row = widgets::line(widget::container(row).center_x(Length::Fill), t.row_min_h);
+            let row = widgets::line_least(widget::container(row).center_x(Length::Fill), t.row_min_h);
             lines.push(widgets::line_button(row, widgets::line_corners(n - 1, n), Some(Msg::ToggleShowAll), look));
         }
         widgets::card_lines(lines, look)
@@ -1550,6 +1551,9 @@ fn dialog_frame<'a>(inner: Element<'a, Msg>, on_dismiss: Msg, progress: f32, loo
 }
 
 fn symbolic_icon<'a>(path: &'static str, size: u16, color: Color) -> Element<'a, Msg> {
+    if crate::widgets::nevoa() {
+        return crate::icons::glyph(crate::icons::own_glyph(path), f32::from(size), color);
+    }
     widget::icon::icon(crate::icons::whitesur(path))
         .size(size)
         .class(cosmic::theme::Svg::custom(move |_| cosmic::iced::widget::svg::Style { color: Some(color) }))
@@ -1645,9 +1649,9 @@ fn saved_row_new<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
     .into()
 }
 
-/// A name on one line, cut where the row's controls begin.
+/// A name on one line, ended in `…` where the row's controls begin.
 fn clipped<'a>(name: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
-    widget::container(name.wrapping(Wrapping::None)).width(Length::Fill).clip(true).into()
+    widget::container(widgets::one_line(name)).width(Length::Fill).clip(true).into()
 }
 
 fn icon_button<'a>(

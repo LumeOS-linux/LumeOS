@@ -329,13 +329,13 @@ impl Find {
         }
         field.push(option(letters("Aa"), "Match Case", config.find_case_sensitive, Message::ToggleCaseSensitive, look));
         field.push(option(letters(".*"), "Regular Expression", config.find_use_regex, Message::ToggleUseRegex, look));
-        field.push(option(
-            symbol(sym::PENCIL, 12.0, Weight::Medium).into(),
-            "Replace",
-            self.mode == Mode::Replace,
-            Message::ToggleReplace,
-            look,
-        ));
+        let replacing = self.mode == Mode::Replace;
+        let pencil = symbol(sym::PENCIL, 12.0, Weight::Medium);
+        let pencil = match &look.nevoa {
+            Some(p) => nevoa::sign(pencil, replacing, p),
+            None => pencil.into(),
+        };
+        field.push(option(pencil, "Replace", replacing, Message::ToggleReplace, look));
         let (back, on) = (found.then_some(Message::Previous), found.then_some(Message::Next));
         let steps: Element<'_, Message> = match &look.nevoa {
             Some(p) => nevoa::steps(back, on, p),

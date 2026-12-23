@@ -986,16 +986,16 @@ impl Page {
 
     fn exceptions_card<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look: &Look = &ctx.look;
-        let mut col = widget::column::with_capacity(8).spacing(0);
-        col = col.push(
-            widget::container(text::<Msg>(
-                "These apps ignore the opacity above and keep their own, focused and unfocused. Every other window follows the opacity above.",
-                11.0,
-                look.fg_subtle,
-                Weight::Normal,
-            ))
-            .padding([10, 0]),
+        let new = widgets::nevoa();
+        let says = text::<Msg>(
+            "These apps ignore the opacity above and keep their own, focused and unfocused. Every other window follows the opacity above.",
+            11.0,
+            look.fg_subtle,
+            Weight::Normal,
         );
+        // In the new look the card gives each its height and the line over it.
+        let line = |row: widget::Row<'a, Msg, cosmic::Theme>| -> Element<'a, Msg> { if new { row.into() } else { row.height(44).into() } };
+        let mut rows: Vec<Element<'a, Msg>> = vec![if new { widgets::words(says) } else { widget::container(says).padding([10, 0]).into() }];
         for e in Self::exceptions(ctx) {
             let (act, inact) = ((e.active * 100.0).round() as f32, (e.inactive * 100.0).round() as f32);
             let (c1, c2, c3) = (e.class.clone(), e.class.clone(), e.class.clone());
@@ -1003,10 +1003,9 @@ impl Page {
                 .padding(6)
                 .on_press(Msg::RemoveException(c3))
                 .class(widgets::button_class(look, 7.0));
-            col = col.push(widgets::fill(look.row_divider, Length::Fill, 1));
-            col = col.push(
+            rows.push(line(
                 widget::row::with_children(vec![
-                    widget::container(label(e.class, 13.0, look.fg)).width(Length::Fill).clip(true).into(),
+                    widgets::words(widget::container(label(e.class, 13.0, look.fg)).width(Length::Fill).clip(true)),
                     said_of("Focused", look),
                     stepper(act, 50.0..=100.0, 1.0, move |v| Msg::Exception(c1.clone(), v, inact), look).suffix("%").view(),
                     said_of("Unfocused", look),
@@ -1014,20 +1013,28 @@ impl Page {
                     remove.into(),
                 ])
                 .spacing(8)
-                .align_y(Alignment::Center)
-                .height(44),
-            );
+                .align_y(Alignment::Center),
+            ));
         }
-        col = col.push(widgets::fill(look.row_divider, Length::Fill, 1));
         let has = self.add_options.len() > 1;
-        let mut add = widget::row::with_capacity(2).spacing(10).align_y(Alignment::Center).height(44).push(
+        let mut add = widget::row::with_capacity(2).spacing(10).align_y(Alignment::Center).push(widgets::words(
             widget::container(label(if has { "Add an open app" } else { "Open the app to add it here" }, 13.0, look.fg))
                 .width(Length::Fill),
-        );
+        ));
         if has {
             add = add.push(crate::widgets::select(&self.add_options, Some(0), Msg::AddException, look));
         }
-        col = col.push(add);
+        rows.push(line(add));
+        if new {
+            return card(rows, look);
+        }
+        let mut col = widget::column::with_capacity(2 * rows.len()).spacing(0);
+        for (i, row) in rows.into_iter().enumerate() {
+            if i > 0 {
+                col = col.push(widgets::fill(look.row_divider, Length::Fill, 1));
+            }
+            col = col.push(row);
+        }
         card_raw(col, look)
     }
 

@@ -78,7 +78,9 @@ impl Page {
             if !widgets::nevoa() {
                 return widgets::card_ruled(rows, 14.0, 10.0, look);
             }
-            let line = |(i, row): (usize, Element<'a, Msg>)| widgets::line_least(row, if i == 0 { 56.0 } else { 36.0 });
+            // The facts are read, not pressed: each as tall as its words and their room.
+            let least = lume_ui::tokens::now().group.row_min_h;
+            let line = |(i, row): (usize, Element<'a, Msg>)| widgets::line_least(widgets::words(row), if i == 0 { least } else { 0.0 });
             widgets::card_lines(rows.into_iter().enumerate().map(line).collect(), look)
         };
 

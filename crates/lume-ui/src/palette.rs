@@ -377,8 +377,11 @@ pub struct AvatarColors {
 /// A window's page and the buttons of its bar (`shell::window`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowColors {
-    /// Opaque: the page, and the bar.
+    /// Opaque: the page, and the bar over it.
     pub page: Color,
+    /// A sidebar where nothing shows through it, from the top of the window to
+    /// its foot: never the page's.
+    pub side: Color,
     /// A button's disc when pressed; the one that closes under the pointer
     /// and pressed, and its × then.
     pub pressed: Color,
@@ -578,6 +581,7 @@ impl Palette {
             },
             window: WindowColors {
                 page: paint(values.window.page),
+                side: paint(values.window.side),
                 pressed: paint(values.window.pressed),
                 close_hover: paint(values.window.close_hover),
                 close_pressed: paint(values.window.close_pressed),
@@ -1442,10 +1446,11 @@ impl Palette {
     /// can be, and a plate under them is weakened where even the whole ink would
     /// not. Under some 64 % in the dark theme, and 54 % in the light one, the
     /// whole ink is under [`READS`] too: there it is what is written with.
-    /// Itself where nothing shows through, and in `hoje`.
+    /// A sidebar that is solid is of a tone of its own, and its inks too.
+    /// Itself on what is solid and of the sheet's, and in `hoje`.
     #[must_use]
     pub(crate) fn on_window(mut self, tint: Color) -> Palette {
-        if !self.nevoa || tint.a >= 1.0 || self.place == Place::Window {
+        if !self.nevoa || self.place == Place::Window || (tint.a >= 1.0 && tint == self.sheet.solid) {
             return self;
         }
         self.place = Place::Window;
@@ -1532,14 +1537,15 @@ impl Palette {
     }
 
     /// The check of what is chosen, in a menu or in a list: the accent, at
-    /// [`SEEN`] at rest and on what is under the pointer, in one colour.
+    /// [`SEEN`] at rest, on what is under the pointer and on the plate of the
+    /// row that is the chosen one, in one colour.
     pub fn mark(&self) -> Color {
         let c = &self.control;
         match self.place {
             // A page's, and `hoje`'s.
             Place::Solid => self.accent_text(),
-            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base, c.row_on_pressed], SEEN, false),
-            Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill], SEEN, false),
+            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base, c.row_on, c.row_on_hover, c.row_on_pressed], SEEN, false),
+            Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.row_on, c.row_on_hover, c.row_on_pressed], SEEN, false),
         }
     }
 
@@ -1914,6 +1920,9 @@ mod popup_material {
                         ("danger soft", p.on_soft(p.danger, c.danger_soft), page.danger, c.danger_soft, READS),
                         ("mark", p.mark(), accent, none, SEEN),
                         ("focus", p.focus_ink(), accent, none, SEEN),
+                        ("mark on the chosen", p.mark(), accent, c.row_on, SEEN),
+                        ("mark on it pointed", p.mark(), accent, c.row_on_hover, SEEN),
+                        ("mark on it pressed", p.mark(), accent, c.row_on_pressed, SEEN),
                         ("a menu's row", p.fg, page.fg, p.menu_veils(&set)[0], READS),
                         ("the same pressed", p.fg, page.fg, p.menu_veils(&set)[1], READS),
                         ("a chosen row", p.fg, page.fg, c.row_on, READS),
@@ -1937,6 +1946,50 @@ mod popup_material {
                 }
             }
         }
+    }
+
+    /// In every accent Settings offers, the factory's, the owner's and the ends
+    /// of what may be typed: on a page and its card, and in a popup over what
+    /// it reads worst on.
+    #[test]
+    fn in_nevoa_the_mark_is_seen_on_the_chosen_row_in_any_accent() {
+        // The floor and the ceiling of a sheet are of the set built in.
+        if lume_tokens::values::VISUAL != "nevoa" {
+            return;
+        }
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let picked = [
+            0x0088FF, 0x3E86BE, 0x009688, 0x4CAF50, 0xFF7043, 0xE53935, 0xE91E63, 0x7E57C2, 0x607D8B, 0x006ECE, 0x0000FF, 0x001040, 0xFFD60A,
+            0x808080, 0xFFFFFF, 0x000000_u32,
+        ];
+        let picked = picked.map(|h| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8));
+        let mut least = (f64::MAX, String::new());
+        for dark in [false, true] {
+            for accent in [plain(set.palette.accent.get(dark))].into_iter().chain(picked) {
+                let page = Palette::of(&set, dark, accent, 1.0, true);
+                let solid = page.sheet.solid;
+                let mut places = vec![(page, solid), (page, over(solid, page.sheet.card_solid, page.sheet.card_solid.a))];
+                for opacity in [0.92, 0.86_f32] {
+                    let sheet = page.with_popup_material(Some(opacity)).popup_look_of(&set, page.popup_tone()).on_sheet();
+                    for behind in [Color::WHITE, Color::BLACK] {
+                        let glass = over(behind, sheet.card.bg, sheet.card.bg.a);
+                        places.extend([(sheet, glass), (sheet.on_card(), over(glass, sheet.sheet.card, sheet.sheet.card.a))]);
+                    }
+                }
+                for (p, ground) in places {
+                    let c = &p.control;
+                    for (what, plate) in [("alone", Color::TRANSPARENT), ("chosen", c.row_on), ("pointed", c.row_on_hover), ("pressed", c.row_on_pressed)] {
+                        let seen = contrast(p.mark(), over(ground, plate, plate.a));
+                        let at = format!("dark {dark} {accent:?} {:?} {what}: {:?} {seen:.2}", p.place, p.mark());
+                        assert!(seen >= SEEN, "{at}");
+                        if seen < least.0 {
+                            least = (seen, at);
+                        }
+                    }
+                }
+            }
+        }
+        println!("MARK the least: {}", least.1);
     }
 
     #[test]

@@ -43,12 +43,13 @@ pub fn look(base: Look, p: &Palette) -> Look {
         pill_active_bg: c.fill_2,
         pill_edge: Color::TRANSPARENT,
         tile_hover: c.fill,
-        tile_selected: c.chosen,
-        tile_selected_edge: if p.dark { c.chosen_line } else { Color::TRANSPARENT },
+        tile_selected: c.row_on,
+        tile_selected_lit: c.row_on_hover,
+        tile_selected_edge: Color::TRANSPARENT,
         tile_fallback_bg: c.fill_2,
-        icon_shadow: c.shadow,
+        icon_shadow: Color::TRANSPARENT,
         folder_tile_bg: if base.is_glass() { p.sheet.card } else { p.sheet.card_solid },
-        folder_tile_edge: Color::TRANSPARENT,
+        folder_tile_edge: c.line,
         folder_modal_bg: ground(p),
         folder_modal_edge: p.sheet.line,
         menu_bg: ground(p),
@@ -80,10 +81,9 @@ pub fn tile_radius() -> f32 {
     tokens::now().sheet.card_radius
 }
 
-/// A closed folder casts what a card does.
+/// A closed folder is on the veil, as the icons are: it casts nothing.
 pub fn folder_plate(plate: Plate) -> Plate {
-    let t = &tokens::now().sheet;
-    Plate { shadow: cast(t.card_shadow_y, t.card_shadow_blur, plate.shadow.color), ..plate }
+    Plate { shadow: Shadow::default(), ..plate }
 }
 
 pub fn dots(p: &Palette) -> DotsPaint {
@@ -94,7 +94,6 @@ pub fn dots(p: &Palette) -> DotsPaint {
 pub fn chevron(p: &Palette) -> ChevronPaint {
     let set = tokens::now();
     let (look, m) = (button::Look::new(button::Kind::Neutral, p), button::Size::Large.measures(set));
-    let t = &set.control;
     ChevronPaint {
         side: m.height,
         radius: m.radius,
@@ -103,7 +102,7 @@ pub fn chevron(p: &Palette) -> ChevronPaint {
         hover: look.hover,
         pressed: look.pressed,
         ink: look.ink,
-        shadows: [cast(t.shadow_y, t.shadow_blur, p.control.shadow), cast(t.contact_y, t.contact_blur, p.control.contact)],
+        shadows: [Shadow::default(); 2],
         faint: None,
     }
 }

@@ -280,8 +280,9 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Popover {
+    #[default]
     None,
     Modes,
     Actions,
@@ -335,6 +336,8 @@ struct Launcher {
     enter_down: bool,
     row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
+    /// Goes up with each key, as it opens and as its rows are others: see [`Hand`].
+    presses: u32,
     hovered: Option<usize>,
     popover: Popover,
     pop_selected: usize,
@@ -910,6 +913,37 @@ struct ListState {
     nodes: Vec<cosmic::iced::core::layout::Node>,
     refill_sent: bool,
     decode_sent: bool,
+    hand: Hand,
+}
+
+/// The last key or change of the list, and what is open over it.
+type Still = (u32, Popover);
+
+/// Whether the pointer is being moved by a hand. A list that comes, or changes,
+/// under one that rests, or a desk that is knocked, must not take the choice
+/// from who is typing.
+#[derive(Default)]
+struct Hand {
+    /// What it was still at, of [`Launcher::still_at`].
+    key: Still,
+    /// Where the pointer was first seen since.
+    from: Option<Point>,
+    moving: bool,
+}
+
+impl Hand {
+    /// How far it goes before it counts.
+    const SLACK: f32 = 4.0;
+
+    /// The pointer is at `at`, over the list as it is since `key`: if what is under it is to know.
+    fn moved(&mut self, key: Still, at: Point) -> bool {
+        if self.key != key {
+            *self = Self { key, ..Self::default() };
+        }
+        let from = *self.from.get_or_insert(at);
+        self.moving |= from.distance(at) >= Self::SLACK;
+        self.moving
+    }
 }
 
 /// Single-layer positioned container for the clipped result list with built-in
@@ -937,6 +971,8 @@ struct PositionedList<'a> {
     undecoded_rows: Vec<f32>,
     /// The new look: instead of the veils, the shell's scroller in this ink.
     scroller: Option<Color>,
+    /// The new look, where the pointer chooses: only a [`Hand`] does, since this.
+    by_hand: Option<Still>,
     items: Vec<ListItem<'a>>,
 }
 
@@ -974,6 +1010,7 @@ impl<'a> PositionedList<'a> {
             open_anim,
             undecoded_rows: Vec::new(),
             scroller: None,
+            by_hand: None,
             items: Vec::with_capacity(capacity),
         }
     }
@@ -1020,6 +1057,7 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
             nodes: Vec::new(),
             refill_sent: false,
             decode_sent: false,
+            hand: Hand::default(),
         })
     }
 
@@ -1168,6 +1206,11 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
             event,
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
         );
+        if let (Some(key), Event::Mouse(mouse::Event::CursorMoved { position })) = (self.by_hand, event)
+            && !tree.state.downcast_mut::<ListState>().hand.moved(key, *position)
+        {
+            return;
+        }
         let nodes = &tree.state.downcast_ref::<ListState>().nodes;
         for ((item, state), node) in self
             .items
@@ -1606,13 +1649,13 @@ impl Look {
             sub: p.fg_subtle,
             section: p.fg_subtle,
             kind: p.fg_subtle,
-            selection: c.base,
+            selection: c.row_on,
             selection_edge: Color::TRANSPARENT,
-            selection_shadow: c.shadow,
-            // Over the dark glass only the whole ink reads on a raised plate, as
-            // on lume-ui's buttons.
+            selection_shadow: Color::TRANSPARENT,
+            // Over the dark glass only the whole ink reads on a plate, as on lume-ui's
+            // buttons.
             sel_sub: if p.dark && p.place != lume_ui::palette::Place::Solid { p.fg } else { p.fg_subtle },
-            selection_relief: Some(kit::raised(p)),
+            selection_relief: None,
             header_rule: c.line,
             hover: c.fill,
             shadow: p.card.shadow,
@@ -1827,6 +1870,7 @@ impl Application for Launcher {
                 enter_down: false,
                 row_bespoke_icons: Vec::new(),
                 selected: 0,
+                presses: 0,
                 hovered: None,
                 popover: Popover::None,
                 pop_selected: 0,
@@ -1952,6 +1996,9 @@ impl Application for Launcher {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Input(_) | Message::Key(..)) {
+            self.presses = self.presses.wrapping_add(1);
+        }
         match message {
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
@@ -2057,6 +2104,7 @@ impl Application for Launcher {
                     })
                     .collect();
                 self.rows = resp;
+                self.presses = self.presses.wrapping_add(1);
                 // What was open was of a row of the ones before.
                 if self.popover == Popover::Actions {
                     self.popover = Popover::None;
@@ -2380,6 +2428,7 @@ impl Application for Launcher {
             Message::Nop => {
                 if self.popover != Popover::None {
                     self.popover = Popover::None;
+                    self.presses = self.presses.wrapping_add(1);
                 }
                 if self.window.is_some() {
                     widget::text_input::focus(INPUT_ID.clone())
@@ -2391,6 +2440,16 @@ impl Application for Launcher {
                 let focus_task = self.frame();
                 let icon_task = self.decode_missing_icons();
                 Task::batch([focus_task, icon_task])
+            }
+            // In the new look one row is lit: the pointer moves the one the keyboard
+            // does, and the list stays where it is. A sum is what Enter copies, and
+            // what a menu is open on is not changed under it.
+            Message::Hover(i) if self.palette.nevoa => {
+                if self.calc_val.is_none() && self.popover == Popover::None && i < self.rows.rows.len() {
+                    self.selected = i;
+                    self.plate_anim.snap_to(self.target_plate_y());
+                }
+                Task::none()
             }
             Message::Hover(i) => {
                 if i != self.selected && self.hovered != Some(i) {
@@ -2639,6 +2698,7 @@ impl Application for Launcher {
                 capacity,
             );
             list_items.scroller = look.kit.map(|p| p.fg_subtle);
+            list_items.by_hand = look.kit.is_some().then_some(self.still_at());
 
             // GPU-direct sliding elevated selection card (Tahoe Depth: crisp floating
             // white/elevated plate + soft contact shadow). Rendered FIRST in the same
@@ -2718,10 +2778,9 @@ impl Application for Launcher {
                 .width(row_w)
                 .height(ROW_H)
                 .align_y(Alignment::Center);
-                let calc_row: Element<'_, Message> = match &look.kit {
-                    Some(p) => lume_ui::relief::relief(calc_row, kit::raised(p), PLATE_RADIUS).into(),
-                    None => calc_row.class(fill(sel, ROW_RADIUS)).into(),
-                };
+                // As the chosen row's, which is not there while a sum is.
+                let radius = if look.kit.is_some() { PLATE_RADIUS } else { ROW_RADIUS };
+                let calc_row = calc_row.class(fill(sel, radius));
                 let calc_row =
                     mouse_area(calc_row).interaction(mouse::Interaction::Pointer).on_press(Message::CopyCalc(val_copy));
 
@@ -3370,6 +3429,7 @@ impl Launcher {
         self.focused = false;
         self.surface_focused = false;
         self.popover = Popover::None;
+        self.presses = self.presses.wrapping_add(1);
         self.hovered = None;
         self.list_expanded = false;
         self.open_requested_at = Some(Instant::now());
@@ -3689,6 +3749,7 @@ impl Launcher {
     /// Its program takes a while to go, or asks first and stays: the row goes
     /// now, and comes back if the window is there after that.
     fn drop_row(&mut self, index: usize) {
+        self.presses = self.presses.wrapping_add(1);
         let place = self.place();
         let mut rows = Response::clone(&self.rows);
         rows.rows.remove(index);
@@ -3705,6 +3766,11 @@ impl Launcher {
         if self.popover == Popover::Actions {
             self.popover = Popover::None;
         }
+    }
+
+    /// See [`Hand`].
+    fn still_at(&self) -> Still {
+        (self.presses, self.popover)
     }
 
     fn move_selection(&mut self, delta: isize) -> Task<Message> {
@@ -3908,6 +3974,10 @@ impl Launcher {
         // tree and redraw the surface unnecessarily.
         if !is_selected && !is_hovered {
             area = area.on_enter(Message::Hover(i));
+            // The keyboard may have taken the choice from under it.
+            if look.kit.is_some() && self.calc_val.is_none() && self.popover == Popover::None {
+                area = area.on_move(move |_| Message::Hover(i));
+            }
         }
         if is_hovered {
             area = area.on_exit(Message::Unhover(i));
@@ -4472,6 +4542,93 @@ mod tests {
             msgs.iter().any(|m| matches!(m, Message::Activate(i) if *i == edge_row)),
             "just above the band the row is the list's: {msgs:?}"
         );
+    }
+
+    /// The new look lights one row. A pointer that rests, or is knocked, as the rows
+    /// come under it leaves the choice to who types; a hand takes it, the list
+    /// where it was, and takes it back from the arrows in the row it is in.
+    #[test]
+    fn a_hand_and_the_keyboard_move_the_same_row() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let (mut app, id) = populated_launcher(40, true);
+        if !app.palette.nevoa {
+            return;
+        }
+        let mut renderer = headless_renderer();
+        let mut cache = Cache::default();
+        let mut to = |app: &mut Launcher, x: f32, y: f32| {
+            let size = Size::new(WIDTH as f32, HEIGHT as f32);
+            let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            let (at, mut msgs) = (list_cursor(x, y), Vec::new());
+            let moved = Event::Mouse(mouse::Event::CursorMoved { position: at.position().unwrap() });
+            let _ = ui.update(&[moved], at, &mut renderer, &mut clipboard::Null, &mut msgs);
+            cache = ui.into_cache();
+            for m in msgs {
+                let _ = app.update(m);
+            }
+            (app.selected, app.hovered)
+        };
+        let middle = |app: &Launcher, i: usize| app.row_y(i) + ROW_H / 2.0;
+        let down = |app: &mut Launcher| {
+            let key = keyboard::Key::Named(keyboard::key::Named::ArrowDown);
+            let _ = app.update(Message::Key(key, keyboard::Modifiers::empty(), event::Status::Ignored));
+        };
+        let (x, y) = (CARD_W / 2.0, middle(&app, 3));
+        assert_eq!(to(&mut app, x, y), (0, None), "it was there as the rows came");
+        assert_eq!(to(&mut app, x + 2.0, y), (0, None), "a knock");
+        assert_eq!(to(&mut app, x + 9.0, y), (3, None), "a hand");
+        assert_eq!(app.scroll_anim.target(), 0.0);
+        let y = middle(&app, 4);
+        assert_eq!(to(&mut app, x + 9.0, y), (4, None), "and on");
+        down(&mut app);
+        assert_eq!(app.selected, 5);
+        assert_eq!(to(&mut app, x + 8.0, y), (5, None), "it rests: the key has it");
+        assert_eq!(to(&mut app, x, y), (4, None), "back, from inside its row");
+        // Other rows under a hand that was moving: it starts again.
+        let others = |app: &mut Launcher, n: usize, from: usize| {
+            let id = app.next_id;
+            app.next_id += 1;
+            let rows = (from..from + n).map(|i| app_row(&format!("app.{i:04}"), "")).collect();
+            let _ = app.update(Message::Results(Arc::new(Response { id, rows, ..Response::default() })));
+        };
+        others(&mut app, 30, 100);
+        assert_eq!(app.selected, 0);
+        for off in [1.0, 2.0, 3.0] {
+            assert_eq!(to(&mut app, x + off, y), (0, None), "{off} after other rows");
+        }
+        assert_eq!(to(&mut app, x + 5.0, y), (4, None), "a hand again");
+        // The same when one of them goes.
+        app.drop_row(0);
+        assert_eq!(app.selected, 3);
+        assert_eq!(to(&mut app, x + 6.0, y), (3, None));
+        assert_eq!(to(&mut app, x + 9.0, y), (3, None), "3 after one is gone");
+        assert_eq!(to(&mut app, x + 10.0, y), (4, None));
+        // Asked by no one's hand and the same: it goes on.
+        app.quiet_query = Some(app.next_id);
+        let same = app.rows.rows.clone();
+        let id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response { id, rows: same, ..Response::default() })));
+        let y = middle(&app, 5);
+        assert_eq!(to(&mut app, x + 10.0, y), (5, None), "nothing changed under it");
+        // A menu that opens and closes with the pointer still is a change too.
+        app.popover = Popover::Actions;
+        let _ = app.update(Message::Nop);
+        app.selected = 6;
+        assert_eq!(to(&mut app, x + 11.0, y), (6, None), "1 after the menu");
+        app.selected = 4;
+        // What a menu is open on stays.
+        app.popover = Popover::Actions;
+        let y = middle(&app, 6);
+        let _ = app.update(Message::Hover(6));
+        assert_eq!((to(&mut app, x, y).0, app.popover), (4, Popover::Actions));
+        // A sum is what Enter copies.
+        app.popover = Popover::None;
+        app.calc_val = Some("4".into());
+        let _ = app.update(Message::Hover(6));
+        assert_eq!(app.selected, 4);
     }
 
     /// WCAG contrast of the card's ink over the VM's worst backgrounds at
@@ -5397,23 +5554,13 @@ mod tests {
                 4.5,
             );
         }
-        // The chosen row's plate, from its top to its foot. The letter of a
-        // program without an icon is in the middle of it: its line is 14 of
-        // the row's 38, and is over the plate at its lightest where it starts.
-        for (place, plate) in [("the chosen row's top", c.top), ("its foot", c.base)] {
-            for (what, ink) in [("title", look.fg), ("subtitle and kind", look.sel_sub)] {
-                check(format!("{what} on {place}"), ink, atop(plate, sheet), 4.5);
-            }
-            check(
-                format!("a folder or a file on its disc on {place}"),
-                p.fg,
-                atop(look.glyph_bg, atop(plate, sheet)),
-                3.0,
-            );
+        // The chosen row's plate, or a sum's.
+        let chosen = atop(look.selection, sheet);
+        for (what, ink) in [("title", look.fg), ("subtitle and kind", look.sel_sub)] {
+            check(format!("{what} on the chosen row"), ink, chosen, 4.5);
         }
-        let at = (ROW_H - 14.0) / 2.0 / ROW_H;
-        let behind = atop(lume_ui::palette::mix(c.top, c.base, at), sheet);
-        check("a letter on its disc on the chosen row".into(), look.fg, atop(look.glyph_bg, behind), 4.5);
+        check("a letter on its disc on the chosen row".into(), look.fg, atop(look.glyph_bg, chosen), 4.5);
+        check("a row's button on the chosen row".into(), p.fg, atop(c.top, chosen), 4.5);
         // The same plate is a button's, a key's and a menu's lit line. lume-ui
         // writes a shortcut on it in the whole ink over the dark glass.
         let shortcut = if p.dark && p.place != Place::Solid { p.fg } else { p.fg_subtle };

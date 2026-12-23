@@ -34,7 +34,7 @@ pub fn nevoa() -> bool {
 /// The measures of groups and rows that change with the look.
 struct Form {
     title_top: f32,
-    /// A row's own padding, top and bottom.
+    /// What a row keeps clear at its top and bottom; its words, more (`words`).
     row_pad: f32,
     /// Between a row's text and its control.
     row_gap: f32,
@@ -49,7 +49,7 @@ impl Form {
     fn now() -> Form {
         if nevoa() {
             let t = &tokens::now().group;
-            Form { title_top: t.title_pad[0], row_pad: t.row_pad[0], row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
+            Form { title_top: t.title_pad[0], row_pad: t.control_pad, row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
         } else {
             Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
         }
@@ -69,7 +69,7 @@ pub fn row_strut<'a, M: 'a>() -> Element<'a, M> {
     let strut = widget::Space::new();
     if nevoa() {
         let t = &tokens::now().group;
-        return strut.width(Length::Shrink).height(t.row_min_h - 2.0 * t.row_pad[0]).into();
+        return strut.width(Length::Shrink).height((t.row_min_h - 2.0 * t.control_pad).max(0.0)).into();
     }
     strut.width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into()
 }
@@ -115,7 +115,13 @@ pub const ROW_PAD: f32 = 10.0;
 /// Minimum height of a card row.
 pub const ROW_MIN_H: f32 = 46.0;
 /// Card padding left/right.
-pub const CARD_PAD_H: f32 = 15.0;
+const CARD_PAD_H: f32 = 15.0;
+
+/// What a card keeps clear at the sides of its rows.
+pub fn card_pad_h() -> f32 {
+    if nevoa() { tokens::now().group.row_pad[1] } else { CARD_PAD_H }
+}
+
 /// Extra vertical padding inside a card.
 pub const CARD_PAD_V: f32 = 0.0;
 /// Space between the blocks of a page (settings-lume.html `.s-page-col`).
@@ -441,7 +447,7 @@ pub fn card<'a, M: 'a>(rows: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M>
 
 /// The card look around any content (padded like a SettingsCard).
 pub fn card_raw<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> Element<'a, M> {
-    card_flush(widget::container(content).padding([CARD_PAD_V, CARD_PAD_H]).width(Length::Fill), look)
+    card_flush(widget::container(content).padding([CARD_PAD_V, card_pad_h()]).width(Length::Fill), look)
 }
 
 /// The plate of `shell::group`, for the cards whose rows a page lays out.
@@ -450,7 +456,7 @@ fn group_plate(look: &Look) -> Relief {
     let (t, c) = (&set.sheet, &p.sheet);
     let shadow = |y: f32, blur: f32, color: Color| cosmic::iced::Shadow { color, offset: cosmic::iced::Vector::new(0.0, y), blur_radius: blur };
     Relief {
-        wire: p.control.line,
+        wire: p.sheet.line,
         shadows: [
             shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
             shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
@@ -497,7 +503,20 @@ fn row_text<'a, M: 'a>(title: Cow<'a, str>, subtitle: Option<Cow<'a, str>>, fg: 
     if let Some(sub) = subtitle {
         left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
     }
-    widget::container(left).width(Length::Fill).into()
+    words(widget::container(left).width(Length::Fill))
+}
+
+/// The words of a row, in the new look clear of its edges by `row_pad`; what
+/// is beside them, a control in the middle, by `control_pad` alone.
+pub fn words<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    let content = content.into();
+    if !nevoa() {
+        return content;
+    }
+    let t = &tokens::now().group;
+    let more = (t.row_pad[0] - t.control_pad).max(0.0);
+    let fill = content.as_widget().size().width;
+    widget::container(content).padding([more, 0.0]).width(fill).into()
 }
 
 /// A row: title (`FONT_ROW` Medium) and optional subtitle (`FONT_SUB`, subtle) on the left,
@@ -1079,6 +1098,18 @@ where
 /// Compact right-aligned slider width (sliders never stretch full-row across a card).
 pub const SLIDER_COMPACT_W: f32 = 216.0;
 
+/// The number of a slider, at the end of `room`; in the new look on one line,
+/// and wider than that when it is.
+pub fn slider_number<'a, M: 'a>(value: String, ink: Color, room: f32) -> Element<'a, M> {
+    let number = text::<M>(value, 12.0, ink, Weight::Normal);
+    if !nevoa() {
+        return widget::container(number).align_right(Length::Fixed(room)).into();
+    }
+    // With a height of nothing by name a column drops it.
+    let least = widget::Space::new().width(room);
+    widget::column::with_children(vec![number.wrapping(Wrapping::None).into(), least.into()]).align_x(Alignment::End).into()
+}
+
 /// A compact inline slider row: title + optional subtitle on the left, compact
 /// 216 px slider + value readout on the right (never spans the full row width).
 pub fn slider_row<'a, M: 'a>(
@@ -1093,7 +1124,7 @@ pub fn slider_row<'a, M: 'a>(
     let form = Form::now();
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
-        widget::container(text::<M>(value, 12.0, look.fg_subtle, Weight::Normal)).align_right(Length::Fixed(form.number_w)).into(),
+        slider_number(value, look.fg_subtle, form.number_w),
     ])
     .spacing(10)
     .align_y(Alignment::Center);
@@ -1121,7 +1152,7 @@ pub fn slider_row_disabled<'a, M: 'a>(
     let form = Form::now();
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
-        widget::container(text::<M>(value, 12.0, sub_c, Weight::Normal)).align_right(Length::Fixed(form.number_w)).into(),
+        slider_number(value, sub_c, form.number_w),
     ])
     .spacing(10)
     .align_y(Alignment::Center);
@@ -1348,7 +1379,10 @@ pub fn color_field<'a, M: Clone + 'static>(
 /// A SettingsCard with its own `contentMargins` all round (the lists: 2;
 /// a card of facts: 14) instead of the row-list padding.
 pub fn card_pad<'a, M: 'a>(content: impl Into<Element<'a, M>>, pad: f32, look: &Look) -> Element<'a, M> {
-    card_raw(widget::container(content).padding([pad - CARD_PAD_V, pad - CARD_PAD_H]).width(Length::Fill), look)
+    // Today a list asks for less than its card keeps, and is wider by that much.
+    let side = pad - card_pad_h();
+    let side = if nevoa() { side.max(0.0) } else { side };
+    card_raw(widget::container(content).padding([pad - CARD_PAD_V, side]).width(Length::Fill), look)
 }
 
 /// A list row `height` tall (Wi-Fi, Bluetooth, saved networks) with, but
@@ -1457,10 +1491,17 @@ pub fn line<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> widge
 
 /// A row of [`card_lines`] as tall as what is in it, and `height` at least.
 pub fn line_least<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> Element<'a, M> {
-    let pad = tokens::now().group.row_pad;
+    let t = &tokens::now().group;
+    let pad = [t.control_pad, t.row_pad[1]];
     let strut = widget::Space::new().width(Length::Shrink).height((height - 2.0 * pad[0]).max(0.0));
     let row = widget::row::with_children(vec![strut.into(), widget::container(content).width(Length::Fill).into()]);
     widget::container(row.align_y(Alignment::Center)).padding(pad).width(Length::Fill).into()
+}
+
+/// A name on one line: where it does not fit it ends in `…`, and today it is
+/// cut there.
+pub fn on_a_line<'a>(name: widget::Text<'a, cosmic::Theme>) -> widget::Text<'a, cosmic::Theme> {
+    if nevoa() { one_line(name) } else { name.wrapping(Wrapping::None) }
 }
 
 /// `t` on one line, with `…` where it does not fit.
@@ -1485,21 +1526,34 @@ pub fn lead_row<'a, M: 'a>(
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
         words = words.push(one_line(text::<M>(sub, FONT_SUB, look.fg_subtle, WEIGHT_BODY)));
     }
-    widget::row::with_children(vec![lead.into(), widget::container(words).width(Length::Fill).clip(true).into(), end.into()])
+    widget::row::with_children(vec![lead.into(), self::words(widget::container(words).width(Length::Fill).clip(true)), end.into()])
         .spacing(form.row_gap)
         .align_y(Alignment::Center)
         .into()
 }
 
+/// How tall a row of [`lead_row`] with two lines is: it grows with the letter.
+/// For a list that counts its rows without laying them out.
+pub fn two_lines_h() -> f32 {
+    two_lines_at(lume_ui::text::scale())
+}
+
+/// The same with the letter `scale` times its size.
+pub(crate) fn two_lines_at(scale: f32) -> f32 {
+    let t = &tokens::now().group;
+    let words = line_px(FONT_ROW * scale) + t.detail_gap + line_px(FONT_SUB * scale);
+    (words + 2.0 * t.row_pad[0]).max(t.row_min_h)
+}
+
 /// What a card says instead of its rows.
 pub fn empty_line<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
     let words = styled::<M>(s, lume_ui::text::Style::Callout, false, look.fg_subtle);
-    line_least(widget::container(words).center_x(Length::Fill), tokens::now().group.row_min_h)
+    line_least(self::words(widget::container(words).center_x(Length::Fill)), tokens::now().group.row_min_h)
 }
 
 /// The veil of a button with no plate of its own.
 fn veil_class(radius: cosmic::iced::border::Radius, look: &Look) -> cosmic::style::Button {
-    let c = look.palette.control;
+    let (c, pressed) = (look.palette.control, look.palette.row_pressed());
     let style = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(Background::Color);
@@ -1510,7 +1564,7 @@ fn veil_class(radius: cosmic::iced::border::Radius, look: &Look) -> cosmic::styl
         active: Box::new(move |_, _| style(None)),
         disabled: Box::new(move |_| style(None)),
         hovered: Box::new(move |_, _| style(Some(c.fill))),
-        pressed: Box::new(move |_, _| style(Some(c.fill_2))),
+        pressed: Box::new(move |_, _| style(Some(pressed))),
     }
 }
 

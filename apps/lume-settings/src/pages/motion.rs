@@ -19,6 +19,7 @@ use std::f32::consts::PI;
 use std::time::Duration;
 
 use cosmic::Element;
+use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::border::Radius;
 use cosmic::iced::font::Weight;
@@ -749,7 +750,9 @@ impl Page {
                     None => new.view(),
                 }
             };
-            let says = mono(self.stage_status_caption(), TextStyle::Footnote, look);
+            let says = mono(self.stage_status_caption(), TextStyle::Footnote, look)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .width(Length::Fill);
             let foot = widget::row::with_children(vec![
                 container(says).width(Length::Fill).clip(true).into(),
                 small("Loop", Some("repeat"), self.loop_mode, Msg::ToggleLoop),
@@ -1126,7 +1129,12 @@ impl Page {
 
     fn plot_well<'a>(canvas: Element<'a, Msg>, caption: String, look: &Look) -> Element<'a, Msg> {
         if widgets::nevoa() {
-            let inside = widget::column::with_children(vec![canvas, mono(caption, TextStyle::Footnote, look).into()])
+            // In large text it is wider than the plot: it goes on below.
+            let caption = mono(caption, TextStyle::Footnote, look)
+                .wrapping(Wrapping::WordOrGlyph)
+                .align_x(Horizontal::Center)
+                .width(Length::Fill);
+            let inside = widget::column::with_children(vec![canvas, caption.into()])
                 .spacing(6)
                 .align_x(Alignment::Center)
                 .width(Length::Fixed(PLOT_SIZE));
@@ -1509,14 +1517,13 @@ fn mini_slider_row<'a>(
     slider_el: Element<'a, Msg>,
     look: &Look,
 ) -> Element<'a, Msg> {
-    let header = widget::row::with_children(vec![
-        mini_title(title, hint, look).into(),
-        widget::text(value)
-            .size(12.0)
-            .font(Font::MONOSPACE)
-            .class(cosmic::style::Text::Color(look.fg_subtle))
-            .into(),
-    ])
+    let value = if widgets::nevoa() {
+        // As large as the text size of the settings asks.
+        mono(value, TextStyle::Callout, look)
+    } else {
+        widget::text(value).size(12.0).font(Font::MONOSPACE).class(cosmic::style::Text::Color(look.fg_subtle))
+    };
+    let header = widget::row::with_children(vec![mini_title(title, hint, look).into(), value.into()])
     .spacing(8)
     .align_y(Alignment::Center)
     .width(Length::Fill);
@@ -1631,11 +1638,12 @@ fn rounded_rect_radii(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32,
 #[derive(Clone, Copy, PartialEq)]
 struct Sheet {
     body: Color,
-    head: Color,
+    /// Its hairline, all around it.
+    edge: Color,
     ink: Color,
     faint: Color,
+    /// What stands for a line of words.
     line: Color,
-    shadow: Color,
     radius: f32,
 }
 
@@ -1644,11 +1652,10 @@ impl Sheet {
         let (p, set) = (&look.palette, tokens::now());
         Sheet {
             body: p.sheet.solid,
-            head: lume_ui::palette::atop(p.control.fill, p.sheet.solid),
+            edge: p.sheet.line,
             ink: look.fg,
             faint: look.fg_subtle,
             line: p.control.fill_2,
-            shadow: p.sheet.shadow,
             radius: set.sheet.radius * STAGE_K,
         }
     }
@@ -1924,8 +1931,9 @@ impl StageCanvas {
         let Rectangle { x, y, width: w, height: h } = at;
         let of = |c: Color| Color { a: c.a * alpha, ..c };
         let radius = sheet.radius.min(w / 2.0).min(h / 2.0);
-        frame.fill(&rounded_rect(x, y + 4.0, w, h, radius), of(sheet.shadow));
         frame.fill(&rounded_rect(x, y, w, h, radius), of(sheet.body));
+        let around = rounded_rect(x - 0.5, y - 0.5, w + 1.0, h + 1.0, radius + 0.5);
+        frame.stroke(&around, Stroke::default().with_color(of(sheet.edge)).with_width(1.0));
         // At what is left of its size when it shrinks, each as far in.
         let k = (h / 110.0).min(1.0);
         let mut bar = |left: f32, top: f32, share: f32, tall: f32, color: Color| {
@@ -1954,11 +1962,11 @@ impl StageCanvas {
         }
     }
 
-    /// A strip of the window the Genie bends: of its bar, or of its page.
+    /// A strip of the window the Genie bends: of its bar, or of its page (one
+    /// ground in the new look).
     fn strip(&self, is_header: bool) -> Color {
         match (self.sheet, is_header, self.dark) {
-            (Some(sheet), true, _) => sheet.head,
-            (Some(sheet), false, _) => sheet.body,
+            (Some(sheet), ..) => sheet.body,
             (None, true, true) => Color::from_rgba8(54, 62, 80, 0.96),
             (None, true, false) => Color::from_rgba8(230, 236, 246, 0.97),
             (None, false, true) => Color::from_rgba8(30, 33, 43, 0.95),
@@ -2075,6 +2083,11 @@ impl StageCanvas {
                 let dock_y = h - 20.0;
 
                 match self.minimize_style {
+                    // Not bent yet, or no longer: the window there is in every
+                    // scene. The strips are only for the bend.
+                    MinimizeStyle::Genie | MinimizeStyle::Suck if self.sheet.is_some() && p <= 0.0 => {
+                        self.draw_window(frame, win_x, win_y, win_w, win_h, 1.0, "", false);
+                    }
                     MinimizeStyle::Genie => {
                         let strips = self.genie_grid.clamp(12, 32) as usize;
                         let curve = self.genie_curve.max(0.15);

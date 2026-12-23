@@ -214,6 +214,18 @@ impl Sim {
         self.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
     }
 
+    /// The scrolling the app asks of the listing.
+    fn scroll(&mut self, task: Task<Message>) {
+        use cosmic::iced::futures::StreamExt as _;
+        let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else { return };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        while let std::task::Poll::Ready(Some(action)) = stream.poll_next_unpin(&mut cx) {
+            if let cosmic::iced::runtime::Action::Widget(mut operation) = action {
+                self.ui(|ui, renderer, _| ui.operate(renderer, operation.as_mut()));
+            }
+        }
+    }
+
     fn look(&mut self) -> Look {
         let (mut look, id) = (Look::default(), view::listing_id());
         self.ui(|ui, renderer, _| ui.operate(renderer, &mut Reader(&mut look, id)));
@@ -897,5 +909,128 @@ fn a_drop_on_a_link_goes_where_the_link_leads() {
     assert!(plan("to-folder", &["gone"]).is_empty());
     for to in ["to-file", "broken", "home"] {
         assert!(plan(to, &["a", "b"]).is_empty(), "{to}");
+    }
+}
+
+/// A batch of events heard late: the pointer is already at `end`.
+fn late(sim: &mut Sim, events: Vec<Event>, end: Point) {
+    let events: Vec<Event> = events.into_iter().chain([moved(end)]).collect();
+    sim.at = end;
+    let messages = sim.ui(|ui, renderer, board| {
+        let mut messages = Vec::new();
+        let _ = ui.update(&events, mouse::Cursor::Available(end), renderer, board, &mut messages);
+        messages
+    });
+    for message in messages {
+        sim.send(message);
+    }
+}
+
+fn moved(position: Point) -> Event {
+    Event::Mouse(mouse::Event::CursorMoved { position })
+}
+
+fn button(down: bool) -> Event {
+    let left = mouse::Button::Left;
+    Event::Mouse(if down { mouse::Event::ButtonPressed(left) } else { mouse::Event::ButtonReleased(left) })
+}
+
+/// A click the app hears late is of the file it was made on, not of the one
+/// the pointer is on by then: in the window, and in Open and Save.
+#[test]
+fn a_late_click_is_of_the_file_it_was_made_on() {
+    for view in [View::List, View::Grid] {
+        for kind in ["", "open_file", "save_file"] {
+            let mut sim = Sim::new(view, false);
+            if !kind.is_empty() {
+                let request = serde_json::from_str(&format!(r#"{{"kind":"{kind}","current_name":"mine.txt"}}"#)).unwrap();
+                sim.app.chooser = Some(chooser::ChooserState::new(request, None));
+                sim.frame();
+            }
+            let what = format!("{view:?}, {kind:?}");
+            let shown = sim.shown();
+            let ((_, far), (name, at)) = (shown[0].clone(), shown[shown.len() / 2].clone());
+            let events = vec![moved(far), moved(at), button(true), button(false)];
+            late(&mut sim, events, far);
+            assert_eq!(sim.selected(), [name.clone()], "{what}");
+            if kind == "save_file" {
+                assert_eq!(sim.app.chooser.as_ref().unwrap().save_name, name, "{what}");
+            }
+            // The hand trembles in it: still a click, and nothing is dragged.
+            sim.app.last_click = None;
+            let near = Point::new(at.x + 3.0, at.y + 1.0);
+            late(&mut sim, vec![moved(at), button(true), moved(near), button(false)], far);
+            assert_eq!((sim.selected(), sim.board.0.len(), sim.app.own_drag), (vec![name], 0, false), "{what}");
+        }
+    }
+}
+
+/// A drag heard late is of the file it began on.
+#[test]
+fn a_late_drag_is_of_the_file_it_began_on() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let shown = sim.shown();
+        let ((_, far), (name, at)) = (shown[0].clone(), shown[shown.len() / 2].clone());
+        let steps = (1..10).map(|k| moved(Point::new(at.x + 3.0 * k as f32, at.y)));
+        let events = [moved(at), button(true)].into_iter().chain(steps).collect();
+        late(&mut sim, events, far);
+        assert_eq!((sim.board.0.clone(), sim.selected()), (vec![vec![name.clone()]], vec![name]), "{view:?}");
+    }
+}
+
+/// Two clicks in one batch open the folder they were on.
+#[test]
+fn a_late_double_click_opens_what_it_was_on() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, true);
+        let shown = sim.shown();
+        let ((_, far), (name, at)) = (shown[0].clone(), shown[shown.len() / 2].clone());
+        late(&mut sim, vec![moved(at), button(true), button(false), button(true), button(false)], far);
+        assert_eq!(sim.app.tab().location, Location::Path(sim.dir.join(name)), "{view:?}");
+    }
+}
+
+/// The hand still, a click is of what is under it now: with the listing
+/// scrolled, turned around or another one, after a menu, or the pointer come
+/// into the window there.
+#[test]
+fn a_click_with_the_hand_still_is_of_what_is_there_now() {
+    for view in [View::List, View::Grid] {
+        for what in ["scrolled", "turned", "another folder", "after a menu", "come in"] {
+            let mut sim = Sim::new(view, false);
+            let (before, at) = sim.middle();
+            sim.point(at);
+            sim.frame();
+            match what {
+                "scrolled" => {
+                    let look = sim.look();
+                    let row = look.names.iter().map(|(_, b)| b.y).filter(|y| *y > look.names[0].1.y).fold(f32::MAX, f32::min) - look.names[0].1.y;
+                    sim.app.tab_mut().scroll_y = 2.0 * row;
+                    let task = view::scroll_task(2.0 * row);
+                    sim.scroll(task);
+                }
+                "turned" => sim.turn_around(),
+                "another folder" => sim.scan(&(0..200).map(|i| format!("Item {:03}", i + 300)).collect::<Vec<_>>()),
+                "after a menu" => {
+                    sim.send(Message::ContextEmpty(Some(at)));
+                    sim.frame();
+                    sim.send(Message::MenuClose);
+                }
+                _ => {
+                    // Out by one side, and in by another: only that is told.
+                    sim.at = sim.shown()[0].1;
+                    sim.event(Event::Mouse(mouse::Event::CursorLeft));
+                    sim.event(Event::Mouse(mouse::Event::CursorEntered));
+                }
+            }
+            sim.frame();
+            let at = sim.at;
+            let now = sim.there(at);
+            assert!(what == "after a menu" || now != before, "{view:?}, {what}: the same file");
+            sim.event(button(true));
+            sim.event(button(false));
+            assert_eq!(sim.selected(), [now], "{view:?}, {what}");
+        }
     }
 }

@@ -35,8 +35,9 @@ mod lume {
     pub const DARK_SECONDARY: [f32; 3] = [0.22, 0.22, 0.24];
     pub const DARK_SUCCESS: &str = "6FCF97";
     pub const DARK_DANGER: &str = "FF6B6B";
-    // Surfaces, light: _lightBg, white cards, _lightButtonBg.
-    pub const LIGHT_BG: [f32; 3] = [0.97, 0.97, 0.97];
+    // Surfaces, light: white, by its owner's word (2026-12-23), and so are the
+    // cards; _lightButtonBg.
+    pub const LIGHT_BG: [f32; 3] = [1.0, 1.0, 1.0];
     pub const LIGHT_PRIMARY: [f32; 3] = [1.0, 1.0, 1.0];
     pub const LIGHT_SECONDARY: [f32; 3] = [0.91, 0.91, 0.92];
     pub const LIGHT_SUCCESS: &str = "2E7D32";
@@ -634,7 +635,7 @@ fn main() {
     let (light_icons, light_mtime) = icon_overlay("light");
     // Without the icons it says so: it is written again once they are there.
     let icons = if has_icons(&dark_icons) && has_icons(&light_icons) { "" } else { " no icons" };
-    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}{icons}{}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font, look_stamp());
+    let theme_stamp = format!("v8 {} {} {} {dark_mtime} {light_mtime}{icons}{}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font, look_stamp());
     // The stamp says what was written last, by this program; the disk, whether
     // it is still there.
     let written = std::fs::read_to_string(&stamp_path).ok();

@@ -247,9 +247,9 @@ impl winit::window::Window for SctkWinitWindow {
         // XXX not applicable to wrapped surfaces
     }
 
-    fn set_transparent(&self, transparent: bool) {
-        todo!()
-    }
+    /// lume: a layer surface or a popup says itself where it is opaque. This
+    /// is asked of one that declares its glass (`commands::glass`).
+    fn set_transparent(&self, _transparent: bool) {}
 
     fn rwh_06_display_handle(
         &self,

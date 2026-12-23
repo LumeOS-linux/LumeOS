@@ -1467,14 +1467,14 @@ impl Page {
         suffix: Element<'a, Msg>,
         look: &Look,
     ) -> Element<'a, Msg> {
-        let (gap, pad) = if widgets::nevoa() { (1, 0) } else { (2, 4) };
+        let (gap, pad) = if widgets::nevoa() { (lume_ui::tokens::now().group.detail_gap, 0) } else { (2.0, 4) };
         let mut left = widget::column::with_capacity(2)
             .spacing(gap)
             .push(text::<Msg>(title, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW));
         if let Some((s, c)) = sub {
             left = left.push(text::<Msg>(s, crate::widgets::FONT_SUB, c, crate::widgets::WEIGHT_BODY)).padding([pad, 0]);
         }
-        widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), suffix])
+        widget::row::with_children(vec![crate::widgets::words(widget::container(left).width(Length::Fill)), suffix])
             .spacing(12)
             .align_y(Alignment::Center)
             .into()

@@ -1762,24 +1762,83 @@ fn a_long_name_leaves_its_marks_whole() {
     assert_eq!(long.children()[1].bounds(), Rectangle { x: 188.0, y: 2.0, width: 12.0, height: 12.0 });
 }
 
-/// In the new look a card is as tall as its rows, 46 each, the lines between
-/// them counted; today a row is as tall as what is in it.
+/// In the new look a card is as tall as its rows, the lines between them
+/// counted: each at the least one, unless its words, clear by the row's
+/// padding, or its control, clear by its own, need more. Today a row is as tall
+/// as what is in it.
 #[test]
-fn the_rows_of_a_card_are_46_tall_in_the_new_look() {
+fn the_rows_of_a_card_are_as_tall_as_the_tokens_say_in_the_new_look() {
     use cosmic::iced::advanced::{layout::Limits, widget::Tree};
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
     let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
-    let lay = |n: usize| {
-        let rows = (0..n).map(|_| crate::widgets::row("Title", Some("What it does".into()), cosmic::widget::Space::new(), &look)).collect();
+    let lay = |n: usize, under: Option<&'static str>, control: f32| {
+        let row = |_| crate::widgets::row("Title", under.map(Into::into), cosmic::widget::Space::new().width(40).height(control), &look);
+        let rows = (0..n).map(row).collect();
         let mut card: cosmic::Element<'_, ()> = crate::widgets::card(rows, &look);
         let mut tree = Tree::new(&card);
         card.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(650.0, 900.0))).size().height
     };
     if crate::widgets::nevoa() {
-        assert_eq!([lay(1), lay(3), lay(7)], [46.0, 138.0, 322.0]);
+        let t = &lume_ui::tokens::now().group;
+        let least = t.row_min_h;
+        assert_eq!([lay(1, None, 0.0), lay(3, None, 0.0), lay(7, None, 0.0)], [1.0, 3.0, 7.0].map(|n| n * least));
+        // A button does not make its row taller, and one too tall does.
+        assert_eq!([lay(1, None, 26.0), lay(1, None, least - 2.0 * t.control_pad)], [least; 2]);
+        assert_eq!(lay(1, None, least), least + 2.0 * t.control_pad);
+        let two = lay(1, Some("What it does"), 0.0);
+        assert!(two >= least && lay(1, Some("What it does"), 30.0) == two, "{two}");
+        assert_eq!(lay(3, Some("What it does"), 0.0), 3.0 * two);
     } else {
-        assert!(lay(1) > 46.0);
+        assert!(lay(1, Some("What it does"), 0.0) > 46.0);
+    }
+}
+
+/// The number of a slider has its room whatever it says, so that a card's
+/// sliders end together, and one that does not fit is still on one line.
+#[test]
+fn the_number_of_a_slider_keeps_its_room() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    if !widgets::nevoa() {
+        return;
+    }
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let lay = |says: &str| {
+        let mut number: cosmic::Element<'_, ()> = crate::widgets::slider_number(says.into(), Color::BLACK, 60.0);
+        let mut tree = Tree::new(&number);
+        number.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(650.0, 900.0))).size()
+    };
+    let (short, wide) = (lay("0"), lay("1000000000 px/s"));
+    assert_eq!([short.width, lay("9%").width, lay("10%").width], [60.0; 3]);
+    assert!(wide.width > 60.0 && wide.height == short.height, "{wide:?}, and {short:?}");
+}
+
+/// Where what is in a card begins, from the card's side: what is asked for,
+/// today, less than the card's own room too, as the lists ask; in the new look
+/// never less than the rows'.
+#[test]
+fn what_is_in_a_card_begins_where_it_asks() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
+    let sides = |pad: f32| {
+        let inside = cosmic::widget::Space::new().width(cosmic::iced::Length::Fill).height(20.0);
+        let mut card: cosmic::Element<'_, ()> = crate::widgets::card_pad(inside, pad, &look);
+        let mut tree = Tree::new(&card);
+        let whole = card.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(650.0, 900.0)));
+        let (mut node, mut x) = (&whole, whole.bounds().x);
+        while let Some(child) = node.children().first() {
+            node = child;
+            x += node.bounds().x;
+        }
+        (x, whole.bounds().width - x - node.bounds().width)
+    };
+    for pad in [2.0_f32, 14.0, 20.0] {
+        let room = if crate::widgets::nevoa() { pad.max(crate::widgets::card_pad_h()) } else { pad };
+        let (left, right) = sides(pad);
+        assert!((left - room).abs() < 0.1 && (right - room).abs() < 0.1, "{pad}: {left} and {right}, not {room}");
     }
 }
 
@@ -1935,6 +1994,7 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         (Section::Devices, "parear", 1, "CloseModal"),
         (Section::Devices, "parear-parado", 1, "CloseModal"),
         (Section::Devices, "parear-lendo", 1, "CloseModal"),
+        (Section::Devices, "parear-ausente", 1, "CloseModal"),
     ] {
         let mut b = Bench::new(section);
         let _ = b.draw();
@@ -2009,6 +2069,7 @@ fn sheets_snapshot() {
         (Section::Devices, "parear-parado"),
         (Section::Devices, "parear-reiniciando"),
         (Section::Devices, "parear-falhou"),
+        (Section::Devices, "parear-ausente"),
         (Section::Devices, "pasta"),
         (Section::Appearance, "cor"),
         (Section::Decorations, "cor"),
@@ -2035,6 +2096,46 @@ fn sheets_snapshot() {
         }
     }
     lume_ui::text::set_scale(was);
+}
+
+/// In the new look an app's row is as tall as the list counts it, its two lines
+/// are inside it with the room of any row, and it grows with the letter. The
+/// letter is the program's, and the other tests draw meanwhile: it is only
+/// counted here, up to the largest there is.
+#[test]
+fn an_apps_row_holds_its_two_lines() {
+    use cosmic::iced::core::widget::{Id, Operation, operation::Outcome};
+    if !widgets::nevoa() {
+        return;
+    }
+    struct Words(Vec<(String, Rectangle)>);
+    impl Operation<Vec<(String, Rectangle)>> for Words {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Vec<(String, Rectangle)>>)) {
+            on(self);
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_string(), bounds));
+        }
+        fn finish(&self) -> Outcome<Vec<(String, Rectangle)>> {
+            Outcome::Some(self.0.clone())
+        }
+    }
+    let mut b = Bench::new(Section::Applications);
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(sample_apps(40)))));
+    let _ = b.draw();
+    let words = b.operate(Words(Vec::new())).expect("the words of the window");
+    let at = |of: &str| words.iter().position(|(t, _)| t == of).unwrap_or_else(|| panic!("no {of:?} in the window"));
+    let (h, pad) = (widgets::two_lines_h(), lume_ui::tokens::now().group.row_pad[0]);
+    for i in 0..3 {
+        let name = at(&format!("Application {i:02}"));
+        let (top, foot) = (words[name].1.y, words[name + 1].1.y + words[name + 1].1.height);
+        assert_eq!(words[name + 1].0, "Utility", "row {i}");
+        let next = words[at(&format!("Application {:02}", i + 1))].1.y;
+        assert!((next - top - h).abs() < 0.6, "row {i}: {} apart, {h} counted", next - top);
+        assert!(foot - top + 2.0 * pad <= h + 0.6, "row {i}: {} of words in {h}", foot - top);
+    }
+    let sizes = [1.0, 14.0 / 13.0, 16.0 / 13.0, 18.0 / 13.0].map(widgets::two_lines_at);
+    assert!(sizes.windows(2).all(|w| w[0] <= w[1]) && sizes[0] < sizes[3], "{sizes:?}");
 }
 
 /// A network that fails with no sheet open says why in its own row, whole, in
@@ -2118,7 +2219,10 @@ fn back_and_forward_are_in_the_corner() {
     if !widgets::nevoa() {
         return;
     }
+    // On the line of the window's buttons, whatever the bar's height is.
     let y = lume_ui::shell::window::height() / 2.0;
+    let w = &lume_ui::tokens::now().window;
+    let (back, forward_at) = (w.pad_x + w.button + w.gap, w.pad_x + w.button + w.gap + NAV_BTN + 2.0);
     let press_twice = |b: &mut Bench, x: f32| {
         let at = Point::new(x, y);
         b.cursor = mouse::Cursor::Available(at);
@@ -2142,7 +2246,8 @@ fn back_and_forward_are_in_the_corner() {
                 b.app.forward = if lit { vec![Section::Audio] } else { Vec::new() };
                 let _ = b.draw();
                 let case = format!("{section:?} {width} {lit}");
-                for (x, forward) in [(54.5, false), (83.5, false), (86.5, true), (115.5, true)] {
+                let ends = |from: f32| [from + 0.5, from + NAV_BTN - 0.5];
+                for (x, forward) in [(ends(back)[0], false), (ends(back)[1], false), (ends(forward_at)[0], true), (ends(forward_at)[1], true)] {
                     let said = press_twice(&mut b, x);
                     match (lit, forward) {
                         (true, false) => assert!(matches!(said[..], [Message::Back, Message::Back]), "{case} {x}: {said:?}"),
@@ -2188,7 +2293,7 @@ fn arrows_snapshot() {
                 }
                 b.scale = scale;
                 if scene == "ponteiro" {
-                    b.cursor = mouse::Cursor::Available(Point::new(69.0, lume_ui::shell::window::height() / 2.0));
+                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; w.pad_x + w.button + w.gap + NAV_BTN / 2.0 }, lume_ui::shell::window::height() / 2.0));
                 }
                 let _ = b.draw();
                 let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);

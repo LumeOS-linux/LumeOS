@@ -445,6 +445,10 @@ pub struct App {
     menu_popup_shape: menu::Shape,
     menu_popup_ready: bool,
     menu_popup_maximized: bool,
+    /// How much wider the menu is for its letters, and what it was measured
+    /// with: how large they are, their face, the shortcuts of the user's own.
+    menu_wider: u16,
+    menu_measured: Option<(f32, iced::Font, shortcuts::Shortcuts)>,
     menu_focus: Option<usize>,
     config_handler: Option<cosmic_config::Config>,
     /// The preferences dialog, when open, and its page.
@@ -1537,7 +1541,7 @@ impl App {
             .on_click(Message::PaneClicked)
             .on_resize(6, Message::PaneResized)
             .on_drag(Message::PaneDragged);
-            if nevoa::on() { self.nevoa_panes(grid.into()) } else { grid.into() }
+            if nevoa::on() { self.nevoa_panes(grid.into(), chrome.bg) } else { grid.into() }
         };
 
         stage
@@ -1675,6 +1679,8 @@ impl Application for App {
             closing: None,
             menu_popup_ready: false,
             menu_popup_maximized: false,
+            menu_wider: 0,
+            menu_measured: None,
             menu_focus: None,
             config_handler: flags.config_handler,
             prefs: None,
