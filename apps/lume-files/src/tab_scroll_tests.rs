@@ -604,25 +604,43 @@ fn the_page_s_corner_is_round_under_whatever_is_on_it() {
     if !look::nevoa() {
         return;
     }
-    // How far the line in the corner is from the page's own colour, and how
-    // far the page is a little in, where it is only the page.
-    let corner = |sim: &mut Sim| {
-        let mut ui =
-            UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+    const SIDE: usize = 24;
+    // The corner of what is drawn, `SIDE` px of it each way.
+    fn corner(sim: &mut Sim, bare: bool) -> Vec<[u8; 3]> {
+        let (x, y) = (sim.app.content_x(), look::bar_h());
         let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
+        let (view, cache) = if bare {
+            // The page with nothing on it.
+            let page = lume_ui::shell::window::page(cosmic::widget::Space::new(), true, &look::palette());
+            let page = cosmic::widget::container(page).padding([y, 0.0, 0.0, x]).width(Length::Fill).height(Length::Fill);
+            (cosmic::Element::from(page), Default::default())
+        } else {
+            (Application::view(&sim.app), std::mem::take(&mut sim.cache))
+        };
+        let mut ui = UserInterface::build(view, SIZE, cache, &mut sim.renderer);
         ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
-        sim.cache = ui.into_cache();
+        let cache = ui.into_cache();
+        if !bare {
+            sim.cache = cache;
+        }
         let (w, h) = (SIZE.width as u32, SIZE.height as u32);
         let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), 1.0, Color::BLACK);
+        let (x, y) = (x as usize, y as usize);
+        let at = |k: usize| 4 * ((y + k / SIDE) * w as usize + x + k % SIDE);
+        (0..SIDE * SIDE).map(|k| [0, 1, 2].map(|c| shot[at(k) + c])).collect()
+    }
+    let apart = |a: &[u8; 3], b: &[u8; 3]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+    // The page's line and its curve, up to where the folder's own things start.
+    let check = |sim: &mut Sim, what: &str| {
+        let (bare, drawn) = (corner(sim, true), corner(sim, false));
         let page = look::palette().window.page.into_rgba8();
-        let (x, y) = (sim.app.content_x() as usize, look::bar_h() as usize);
-        let off = |x: usize, y: usize| {
-            let at = 4 * (y * w as usize + x);
-            (0..3).map(|c| shot[at + c].abs_diff(page[c])).max().unwrap()
-        };
-        // The line crosses the diagonal some 5 px in.
-        let line = (2..8).map(|k| off(x + k, y + k)).max().unwrap();
-        (line, off(x + 24, y + 2))
+        let page = [page[0], page[1], page[2]];
+        assert_eq!(bare[SIDE * SIDE - 1], page, "{what}: that is not the page");
+        let near = |k: &usize| k / SIDE + k % SIDE < 14;
+        let line = (0..SIDE * SIDE).filter(near).map(|k| apart(&bare[k], &page)).max().unwrap();
+        assert!(line >= 16, "{what}: there is no line to look for ({line})");
+        let (off, k) = (0..SIDE * SIDE).filter(near).map(|k| (apart(&bare[k], &drawn[k]), k)).max().unwrap();
+        assert!(off <= 3, "{what}: the corner is painted over at {}, {} ({off} of {line})", k % SIDE, k / SIDE);
     };
     for (what, view, n, tabs) in [
         ("a list", View::List, 600, 1),
@@ -643,15 +661,12 @@ fn the_page_s_corner_is_round_under_whatever_is_on_it() {
             if scrolled && n > 0 {
                 sim.key(Named::End);
             }
-            let (line, page) = corner(&mut sim);
-            assert!(line >= 8, "{what}, scrolled {scrolled}: the corner is painted over ({line})");
-            assert!(page <= 2, "{what}, scrolled {scrolled}: that is not the page ({page})");
+            check(&mut sim, &format!("{what}, scrolled {scrolled}"));
         }
     }
     let mut sim = Sim::new();
     sim.read(View::List, 40);
     sim.send(Message::SearchInput("item".into()));
     sim.frames();
-    let (line, _) = corner(&mut sim);
-    assert!(line >= 8, "a search: the corner is painted over ({line})");
+    check(&mut sim, "a search");
 }

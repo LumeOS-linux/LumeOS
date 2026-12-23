@@ -5373,10 +5373,13 @@ impl Application for App {
         }
         // The folder pane paints its own opaque fill (the list and the
         // scrollbar's gutter included), as the root does under everything.
+        // The new look's page is painted under it (`shell::window::page`).
+        let own: fn(&cosmic::Theme) -> cosmic::iced::Color =
+            if look::nevoa() { |_| cosmic::iced::Color::TRANSPARENT } else { view::content_bg };
         let pane = widget::container(main.width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(view::fill_rounded(view::content_bg, look::page_corners()));
+            .class(view::fill(own));
         let sidebar_w = self.sidebar_w();
         if self.chooser.is_none()
             && let Some(id) = self.core.main_window_id()
