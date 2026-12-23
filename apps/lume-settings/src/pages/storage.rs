@@ -166,11 +166,10 @@ fn new_mount_row<'a>(m: &'a MountInfo, look: &Look) -> Element<'a, Msg> {
     use lume_ui::shell::level::{Kind, level};
     use lume_ui::text::{Style, mono};
     let (ink, kind) = if m.pct >= 0.90 { (look.palette.danger, Kind::Stop) } else { (look.fg, Kind::Neutral) };
-    let source = mono(format!("{}  ·  {}", m.source, m.fstype), Style::Footnote)
-        .wrapping(Wrapping::None)
+    let source = widgets::one_line(mono(format!("{}  ·  {}", m.source, m.fstype), Style::Footnote))
         .class(cosmic::style::Text::Color(look.fg_subtle));
     let words = widget::column::with_children(vec![
-        widgets::styled::<Msg>(m.target.as_str(), Style::Body, true, look.fg).wrapping(Wrapping::None).into(),
+        widgets::one_line(widgets::styled::<Msg>(m.target.as_str(), Style::Body, true, look.fg)).into(),
         source.into(),
     ])
     .spacing(1);

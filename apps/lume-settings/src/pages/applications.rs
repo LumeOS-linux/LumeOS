@@ -377,10 +377,10 @@ impl Page {
     /// One app, in the new look.
     fn new_detail<'a>(&'a self, back: Element<'a, Msg>, e: &'a DesktopEntry, sub: String, look: &Look) -> Element<'a, Msg> {
         let t = lume_ui::tokens::now();
-        let name = text::<Msg>(e.name.as_str(), Style::Title2.token(t).size, look.fg, widgets::WEIGHT_TITLE).wrapping(Wrapping::None);
+        let name = widgets::one_line(text::<Msg>(e.name.as_str(), Style::Title2.token(t).size, look.fg, widgets::WEIGHT_TITLE));
         let words = widget::column::with_children(vec![
             name.into(),
-            widgets::styled::<Msg>(sub, Style::Subheadline, false, look.fg_subtle).wrapping(Wrapping::None).into(),
+            widgets::one_line(widgets::styled::<Msg>(sub, Style::Subheadline, false, look.fg_subtle)).into(),
         ])
         .spacing(2);
         let head = widget::row::with_children(vec![
@@ -414,24 +414,25 @@ impl Page {
 
     fn detail<'a>(&'a self, e: &'a DesktopEntry, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
-        let back = widget::mouse_area(
-            widget::row::with_children(vec![
-                glyph("chevron_left", 14.0, look.fg_subtle),
-                label("Applications", 13.0, look.fg_subtle),
-            ])
-            .spacing(4)
-            .height(24)
-            .align_y(Alignment::Center),
-        )
-        .interaction(mouse::Interaction::Pointer)
-        .on_press(Msg::Back);
+        let back = widget::row::with_children(vec![
+            glyph::<Msg>("chevron_left", 14.0, look.fg_subtle),
+            label("Applications", 13.0, look.fg_subtle),
+        ])
+        .spacing(4)
+        .height(24)
+        .align_y(Alignment::Center);
+        let back: Element<'a, Msg> = if widgets::nevoa() {
+            widgets::plain_button(back, Msg::Back, look)
+        } else {
+            widget::mouse_area(back).interaction(mouse::Interaction::Pointer).on_press(Msg::Back).into()
+        };
 
         let generic = Self::about(e);
         // The desktop file's name, as the QML's ids are.
         let file = format!("{}.desktop", e.id);
         let sub = if generic.is_empty() { file } else { format!("{generic} · {file}") };
         if widgets::nevoa() {
-            return self.new_detail(back.into(), e, sub, look);
+            return self.new_detail(back, e, sub, look);
         }
         let head = card_raw(
             widget::container(

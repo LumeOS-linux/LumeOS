@@ -1458,6 +1458,12 @@ pub fn line_least<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) ->
     widget::container(row.align_y(Alignment::Center)).padding(pad).width(Length::Fill).into()
 }
 
+/// `t` on one line, with `…` where it does not fit.
+pub fn one_line<'a>(t: widget::Text<'a, cosmic::Theme>) -> widget::Text<'a, cosmic::Theme> {
+    use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
+    t.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+}
+
 /// A row as [`row`]'s, with what it is of (an icon, a tile) before its words.
 /// Each of these is of one line: a list's rows are all as tall.
 pub fn lead_row<'a, M: 'a>(
@@ -1467,14 +1473,12 @@ pub fn lead_row<'a, M: 'a>(
     end: impl Into<Element<'a, M>>,
     look: &Look,
 ) -> Element<'a, M> {
-    use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
-    let one = |t: widget::Text<'a, cosmic::Theme>| t.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
     let form = Form::now();
     let mut words = widget::column::with_capacity(2)
         .spacing(form.lines_gap)
-        .push(one(text::<M>(title, FONT_ROW, look.fg, WEIGHT_ROW)));
+        .push(one_line(text::<M>(title, FONT_ROW, look.fg, WEIGHT_ROW)));
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
-        words = words.push(one(text::<M>(sub, FONT_SUB, look.fg_subtle, WEIGHT_BODY)));
+        words = words.push(one_line(text::<M>(sub, FONT_SUB, look.fg_subtle, WEIGHT_BODY)));
     }
     widget::row::with_children(vec![lead.into(), widget::container(words).width(Length::Fill).clip(true).into(), end.into()])
         .spacing(form.row_gap)
@@ -1514,6 +1518,13 @@ pub fn line_button<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     let button = widget::button::custom(row).padding(0).width(Length::Fill).class(veil_class(corners, look)).on_press_maybe(on_press);
     focus::ring(button, corners, &look.palette).inside().into()
+}
+
+/// Words pressed as they are, with no plate until the pointer is on them.
+pub fn plain_button<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, on_press: M, look: &Look) -> Element<'a, M> {
+    let radius = tokens::now().control.radius_small;
+    let button = widget::button::custom(content).padding(0).class(veil_class(radius.into(), look)).on_press(on_press);
+    focus::ring(button, radius, &look.palette).into()
 }
 
 /// A button that is only its icon until the pointer is on it, `size` wide;

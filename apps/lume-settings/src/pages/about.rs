@@ -57,7 +57,7 @@ impl Page {
         let dash = |s: &'a str| if s.is_empty() { "—" } else { s };
 
         let heading = |icon: &'static str, title: &'a str, caption: &'a str| -> Element<'a, Msg> {
-            widget::row::with_children(vec![
+            let row = widget::row::with_children(vec![
                 crate::icons::glyph(icon, 26.0, look.accent),
                 widget::column::with_children(vec![
                     text::<Msg>(title, 15.0, look.fg, Weight::Semibold).into(),
@@ -67,9 +67,9 @@ impl Page {
                 .into(),
             ])
             .spacing(12)
-            .align_y(Alignment::Center)
-            .height(33)
-            .into()
+            .align_y(Alignment::Center);
+            // In the new look its line grows with the letter.
+            if widgets::nevoa() { row.into() } else { row.height(33).into() }
         };
         // The heading and the facts under it: lines of their own heights in the new look.
         let card = |rows: Vec<Element<'a, Msg>>, look: &Look| {

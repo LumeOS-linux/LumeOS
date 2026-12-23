@@ -1021,6 +1021,37 @@ fn generals_rows_open_with_the_keyboard() {
     }
 }
 
+/// From an app's own view Enter goes back too, in the new look: it is the first
+/// of the page to take the focus.
+#[test]
+fn an_apps_view_is_left_with_the_keyboard() {
+    if !widgets::nevoa() {
+        return;
+    }
+    let mut b = Bench::new(Section::Applications);
+    let apps = sample_apps(3);
+    let id = apps[0].id.clone();
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(apps))));
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Open(id))));
+    let _ = b.draw();
+    // The sidebar's search, then the way back.
+    b.focus_next();
+    b.focus_next();
+    let (msgs, _) = b.send(Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Enter),
+        modified_key: Key::Named(Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Applications(pages::applications::Msg::Back)))),
+        "{msgs:?}"
+    );
+}
+
 #[test]
 fn applications_virtual_list_scroll_search_tab_enter_and_return() {
     let mut b = Bench::new(Section::Applications);
