@@ -108,6 +108,8 @@ pub struct Wifi {
     scan_wait_epoch: u64,
     /// Password modal target SSID (`None` = modal closed).
     pending_ssid: Option<String>,
+    /// The network clicked, while NetworkManager is asked whether it is known.
+    checking: Option<String>,
     password: String,
     connecting_ssid: Option<String>,
     connect_error: bool,
@@ -129,6 +131,7 @@ impl Default for Wifi {
             scan_wait: false,
             scan_wait_epoch: 0,
             pending_ssid: None,
+            checking: None,
             password: String::new(),
             connecting_ssid: None,
             connect_error: false,
@@ -190,8 +193,21 @@ impl Wifi {
         !used_password || self.pending_ssid.as_deref() == Some(ssid)
     }
 
+    /// Whether the panel is to have the keyboard: with the prompt, and from the click that may
+    /// bring it up. lume-comp gives it only for a click just made, and the answer in between has
+    /// no time limit.
+    fn wants_keys(&self) -> bool {
+        self.pending_ssid.is_some() || self.checking.is_some()
+    }
+
+    /// The answer about `ssid`: whether it is still the one asked about.
+    fn checked(&mut self, ssid: &str) -> bool {
+        self.checking.take_if(|asked| asked == ssid).is_some()
+    }
+
     fn cancel_password(&mut self) {
         self.pending_ssid = None;
+        self.checking = None;
         self.password.clear();
         self.connect_error = false;
     }
@@ -243,13 +259,13 @@ impl Surface for Wifi {
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
-        // The keyboard only while the password prompt shows (WifiIsland.qml
-        // switches keyboardFocus to OnDemand on `pendingSsid`), so an open
-        // island never takes typing away from the window under it.
-        let prompt = self.pending_ssid.is_some();
+        // The keyboard only for the password prompt (WifiIsland.qml switches
+        // keyboardFocus to OnDemand on `pendingSsid`), so an open island
+        // never takes typing away from the window under it.
+        let had = self.wants_keys();
         let task = self.handle(msg, cx);
-        if self.pending_ssid.is_some() != prompt {
-            cx.keyboard(self.pending_ssid.is_some());
+        if self.wants_keys() != had {
+            cx.keyboard(self.wants_keys());
         }
         task
     }
@@ -955,15 +971,18 @@ impl Wifi {
                     return Task::none();
                 }
                 if !secure {
+                    self.checking = None;
                     return self.start_connect(ssid, None);
                 }
+                self.checking = Some(ssid.clone());
                 return cosmic::task::future(async move {
                     let known = net::is_known_ssid(&ssid).await;
                     Msg::KnownChecked(ssid, known)
                 });
             }
             Msg::KnownChecked(ssid, known) => {
-                if self.connecting_ssid.is_some() || self.pending_ssid.is_some() {
+                // Closed, turned off or another one clicked meanwhile.
+                if !self.checked(&ssid) || self.connecting_ssid.is_some() || self.pending_ssid.is_some() {
                     return Task::none();
                 }
                 if known {
@@ -1055,6 +1074,22 @@ mod tests {
         assert!(!wifi.asks_again("Home", true));
         // A saved network whose password no longer works asks for one.
         assert!(wifi.asks_again("Home", false));
+    }
+
+    #[test]
+    fn the_keyboard_is_asked_for_from_the_click_on_a_network() {
+        let mut wifi = Wifi::default();
+        assert!(!wifi.wants_keys());
+        wifi.checking = Some("Home".into());
+        assert!(wifi.wants_keys(), "before the answer, which may be slow");
+        // An answer about another network is late: this one's is still to come.
+        assert!(!wifi.checked("Cafe") && wifi.wants_keys());
+        // Known: it connects, and the keyboard goes back.
+        assert!(wifi.checked("Home") && !wifi.wants_keys());
+        // Closed before the answer: it brings nothing up.
+        wifi.checking = Some("Home".into());
+        wifi.on_close();
+        assert!(!wifi.wants_keys() && !wifi.checked("Home"));
     }
 
     #[test]
