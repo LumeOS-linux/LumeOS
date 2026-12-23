@@ -269,13 +269,12 @@ pub fn window_glass_confirmed() -> bool {
     WINDOW_GLASS.load(Ordering::Relaxed) == HAS
 }
 
+/// `ok` and `window_glass`, and no hash: under a window lume-comp's glass is
+/// what is behind, blurred, with no colour of its own. The program lays its
+/// own over it, so there are no two sets of values to disagree.
 fn has_window_glass(answer: &str) -> bool {
-    says_window_glass(answer) && has_material(answer)
-}
-
-fn says_window_glass(answer: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(answer.trim())
-        .is_ok_and(|v| v.get("window_glass").and_then(serde_json::Value::as_bool) == Some(true))
+    let is = |v: &serde_json::Value, key: &str| v.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+    serde_json::from_str::<serde_json::Value>(answer.trim()).is_ok_and(|v| is(&v, "ok") && is(&v, "window_glass"))
 }
 
 /// lume-comp's answer to `popup_tones`; None: there is none, or it did not.
@@ -317,15 +316,26 @@ mod tests {
     use crate::palette::TONE_TURN;
     use cosmic::iced::Color;
 
+    /// A window needs no hash, only the word; a popup needs the hash. The
+    /// answers are of a lume-comp of the same values, of others, and of one of
+    /// before the hash, as the one of 22/12.
     #[test]
-    fn only_a_lume_comp_that_says_so_has_glass_for_windows() {
+    fn a_window_s_glass_is_told_by_itself_and_a_popup_s_by_the_hash() {
         let stamp = lume_tokens::values::popup_glass::STAMP;
-        assert!(has_window_glass(&format!("{{\"ok\":true,\"window_glass\":true,\"popup_glass\":\"{stamp}\"}}\n")));
-        assert!(!has_window_glass(r#"{"ok":true,"window_glass":true,"popup_glass":"0123456789abcdef"}"#), "other values");
-        assert!(says_window_glass("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n"));
-        assert!(!says_window_glass(r#"{"ok":true,"tones":[]}"#));
-        assert!(!has_window_glass(r#"{"ok":false,"error":"unknown op"}"#));
-        assert!(!has_window_glass(""));
+        let nevoa = lume_tokens::values::VISUAL == "nevoa";
+        for (answer, window, popup) in [
+            (format!(r#"{{"ok":true,"window_glass":true,"popup_glass":"{stamp}"}}"#), true, true),
+            (r#"{"ok":true,"window_glass":true,"popup_glass":"0123456789abcdef"}"#.into(), true, false),
+            ("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n".into(), true, !nevoa),
+            (format!(r#"{{"ok":true,"popup_glass":"{stamp}"}}"#), false, true),
+            (r#"{"ok":true,"tones":[]}"#.into(), false, !nevoa),
+            (r#"{"ok":true,"window_glass":false}"#.into(), false, !nevoa),
+            (r#"{"ok":false,"window_glass":true}"#.into(), false, false),
+            (r#"{"window_glass":true}"#.into(), false, false),
+            (String::new(), false, false),
+        ] {
+            assert_eq!((has_window_glass(&answer), has_material(&answer)), (window, popup), "{answer}");
+        }
     }
 
     #[test]
