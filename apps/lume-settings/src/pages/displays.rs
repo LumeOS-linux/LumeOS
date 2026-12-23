@@ -1066,17 +1066,17 @@ impl Page {
                     dock_cfg.edge_dwell_ms = dwell.round().clamp(30.0, 260.0) as u32;
                 }
                 blocks.push(group(
-                    "INTERACTIVE MULTI-MONITOR DOCK & EDGE ZONES",
+                    "Interactive Multi-Monitor Dock & Edge Zones",
                     self.dock_topology_card(&dock_cfg, look),
                     look,
                 ));
                 blocks.push(group(
-                    "DOCK PLACEMENT & DISPLAYS",
+                    "Dock Placement & Displays",
                     self.dock_placement_card(&dock_cfg, look),
                     look,
                 ));
                 blocks.push(group(
-                    "SHARED BOTTOM EDGE BEHAVIOR",
+                    "Shared Bottom Edge Behavior",
                     self.dock_edge_card(&dock_cfg, look),
                     look,
                 ));
@@ -1581,7 +1581,7 @@ impl Page {
             rows.push(temp);
         }
         // The page's 16 spacing and the title's -8 margin: 8 px.
-        widgets::group_gap(tr("LUZ NOTURNA", "NIGHT LIGHT"), widgets::card_pad(widget::column::with_children(rows).spacing(12), 14.0, look), 8.0, look)
+        widgets::group_gap(tr("Luz noturna", "Night Light"), widgets::card_pad(widget::column::with_children(rows).spacing(12), 14.0, look), 8.0, look)
     }
 
     // -------------------------------------------------------------------------
@@ -1736,7 +1736,7 @@ impl Page {
         .width(Length::Fill);
 
         let presets_col = widget::column::with_children(vec![
-            text::<Msg>("SHARED EDGE ZONE PRESETS", 10.5, look.fg_subtle, Weight::Semibold).into(),
+            text::<Msg>(crate::widgets::said("SHARED EDGE ZONE PRESETS", "Shared edge zone presets"), 10.5, look.fg_subtle, Weight::Semibold).into(),
             presets_row1.into(),
             presets_row2.into(),
         ])

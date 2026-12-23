@@ -297,7 +297,7 @@ impl Page {
             "ios"
         };
         let phys_seg = widgets::segmented_control(
-            &[("ios", "iOS Liquid"), ("snappy", "Snappy"), ("reduced", "Reduce Motion")],
+            &[("ios", crate::widgets::said("iOS Liquid", "Fluid")), ("snappy", "Snappy"), ("reduced", "Reduce Motion")],
             active_physics,
             |k| Msg::SetStr("island_physics", k),
             false,
@@ -314,7 +314,13 @@ impl Page {
                 ),
                 row(
                     "Animation Curve",
-                    Some("iOS liquid spring (soft overshoot), snappy Tahoe curve, or Reduce Motion.".into()),
+                    Some(
+                        crate::widgets::said(
+                            "iOS liquid spring (soft overshoot), snappy Tahoe curve, or Reduce Motion.",
+                            "Fluid spring (soft overshoot), snappy curve, or Reduce Motion.",
+                        )
+                        .into(),
+                    ),
                     phys_seg,
                     look,
                 ),

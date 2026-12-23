@@ -121,7 +121,7 @@ impl Page {
                 look,
             ));
         }
-        let mut blocks = vec![group_flush("DESKTOP", card(rows, look), look)];
+        let mut blocks = vec![group_flush("Desktop", card(rows, look), look)];
 
         if enabled && widgets {
             let mut cards: Vec<Element<'a, Msg>> = Vec::new();
@@ -149,7 +149,7 @@ impl Page {
             ))
             .padding([0.0, CARD_PAD_H]);
             cards.push(hint.into());
-            blocks.push(group("WIDGETS", widget::column::with_children(cards).spacing(10).width(Length::Fill).into(), look));
+            blocks.push(group("Widgets", widget::column::with_children(cards).spacing(10).width(Length::Fill).into(), look));
         }
 
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
