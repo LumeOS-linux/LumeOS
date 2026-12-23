@@ -17,11 +17,13 @@ use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Padding};
 use cosmic::{Element, widget};
+use lume_ui::palette::Palette;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
 
 use crate::chrome::Slide;
 use crate::disk;
+use crate::nevoa::{self, Entry};
 use crate::recent;
 use crate::view::Look;
 
@@ -212,6 +214,9 @@ impl Sidebar {
         if width <= 0.0 {
             return widget::Space::new().into();
         }
+        if let Some(p) = &look.nevoa {
+            return self.nevoa(width, current, look, p);
+        }
         let mut rows: Vec<Element<'_, crate::Message>> = Vec::new();
         if let Some(root) = &self.root {
             rows.push(title(&self.title, look));
@@ -251,6 +256,48 @@ impl Sidebar {
             })),
         );
         widget::row::with_children(vec![column.into(), line.into()]).into()
+    }
+
+    /// In the set `nevoa`, where the window's bar is over it.
+    fn nevoa(&self, width: f32, current: Option<&Path>, look: &Look, p: &Palette) -> Element<'_, crate::Message> {
+        let mut entries = Vec::new();
+        if let Some(root) = &self.root {
+            entries.push(Entry::Title(&self.title));
+            self.places(root, 0, current, &mut entries);
+        }
+        if !self.recent.is_empty() {
+            entries.push(Entry::Title("Recent"));
+            entries.extend(self.recent.iter().map(|entry| {
+                let on = self.root.is_none() && current == Some(entry.path.as_path());
+                Entry::Place { label: &entry.name, folder: None, depth: 0, on, press: Message::Open(entry.path.clone()) }
+            }));
+        }
+        let list = widget::container(nevoa::side_list(entries, look.focused, p))
+            .padding([0.0, PAD, PAD, PAD])
+            .width(Length::Fixed(WIDTH));
+        let ground = lume_ui::sidebar::sheet(p, look.focused);
+        widget::container(lume_ui::scroll::thin(list).height(Length::Fill))
+            .width(width)
+            .height(Length::Fill)
+            .clip(true)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(ground)),
+                ..Default::default()
+            })))
+            .into()
+    }
+
+    fn places<'a>(&'a self, folder: &Path, depth: usize, current: Option<&Path>, entries: &mut Vec<Entry<'a>>) {
+        for item in self.read.get(folder).into_iter().flatten() {
+            let open = item.folder.then(|| self.expanded.contains(&item.path));
+            let press =
+                if item.folder { Message::Folder(item.path.clone()) } else { Message::Open(item.path.clone()) };
+            let on = current == Some(item.path.as_path());
+            entries.push(Entry::Place { label: &item.name, folder: open, depth, on, press });
+            if open == Some(true) {
+                self.places(&item.path, depth + 1, current, entries);
+            }
+        }
     }
 
     fn folder<'a>(

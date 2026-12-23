@@ -671,7 +671,8 @@ fn write_elevated(mut shell: Command, path: &Path, old: Option<&Metadata>, text:
         _ if said.contains("No space left") => io::ErrorKind::StorageFull.into(),
         _ if said.contains("quota exceeded") => io::ErrorKind::QuotaExceeded.into(),
         _ if said.contains("Read-only file system") => io::ErrorKind::ReadOnlyFilesystem.into(),
-        _ => io::Error::other(said.trim().to_string()),
+        // What it said is in the log: it is not for who writes a text.
+        _ => io::Error::other("something went wrong while writing it"),
     })
 }
 

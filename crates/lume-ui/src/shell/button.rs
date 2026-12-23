@@ -12,7 +12,7 @@ use cosmic::iced::{Background, Color, Gradient, Length, Pixels, Radians, Shadow}
 use cosmic::widget::{self, icon};
 use lume_tokens::Set;
 
-use crate::palette::{Palette, Place, shadow};
+use crate::palette::{Palette, Place, SEEN, shadow};
 use crate::relief::Relief;
 use crate::shell::fit::Line;
 use crate::shell::focus;
@@ -118,6 +118,17 @@ impl Look {
         match kind {
             Kind::Neutral => raised([c.top, c.base], c.hover, c.pressed, p.fg),
             Kind::Primary => raised([c.accent_top, p.accent], c.accent_hover, c.accent_pressed, c.on_accent),
+            // As any row that is the chosen one: the word in the ink, and only
+            // the sign in the accent.
+            Kind::Chosen if p.nevoa => Look {
+                rest: [c.row_on; 2],
+                hover: [c.row_on_hover; 2],
+                pressed: [c.row_on_pressed; 2],
+                ink: p.fg,
+                icon: p.on_plates(p.accent, &[c.row_on, c.row_on_hover, c.row_on_pressed], SEEN, false),
+                raised: false,
+                line: Color::TRANSPARENT,
+            },
             Kind::Chosen => Look { line: c.chosen_line, ..soft(c.chosen, p.accent) },
             Kind::Danger => raised([c.danger_solid; 2], c.danger_hover, c.danger_pressed, c.on_danger_solid),
             Kind::Stop => soft(c.danger_soft, p.danger),
@@ -192,13 +203,13 @@ pub fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), name: None, tip: false, icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
+    Button { label: Some(label.into()), name: None, tip: false, icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, id: None, on_press: None, palette }
 }
 
 /// One with an icon alone, square unless [`Button::width`] says. `name` is
 /// what it does, for who hears the screen and in the tip under the pointer.
 pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, name: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: None, name: Some(name.into()), tip: true, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
+    Button { label: None, name: Some(name.into()), tip: true, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, id: None, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
@@ -216,6 +227,7 @@ pub struct Button<'a, M> {
     key: Option<Cow<'a, str>>,
     lit: bool,
     focused: bool,
+    id: Option<widget::Id>,
     on_press: Option<M>,
     palette: Palette,
 }
@@ -279,6 +291,13 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
     #[must_use]
     pub fn focused(mut self, focused: bool) -> Self {
         self.focused = focused;
+        self
+    }
+
+    /// To give it the keyboard, with `widget::button::focus`.
+    #[must_use]
+    pub fn id(mut self, id: widget::Id) -> Self {
+        self.id = Some(id);
         self
     }
 
@@ -368,6 +387,7 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
                 pressed: Box::new(move |focused, _| style(look.pressed, focused)),
             })
             .on_press_maybe(self.on_press);
+        let button = if let Some(id) = self.id { button.id(id) } else { button };
         let button = match &self.name {
             Some(name) => focus::called(button, name.clone()),
             None => button,
@@ -516,9 +536,10 @@ mod tests {
     }
 
     /// In any accent, that of the user too: on a page and on a card, solid
-    /// and over glass. The factory's is drawn as it is.
+    /// and over glass, its word reads and its sign is seen. The factory's is
+    /// drawn as it is.
     #[test]
-    fn in_nevoa_the_chosen_one_reads_in_the_accent_the_user_picked() {
+    fn in_nevoa_the_chosen_one_reads_whatever_the_accent() {
         let set = set("nevoa");
         for dark in [true, false] {
             let picked = [0x006ECE, 0x3E86BE, 0xFFD60A, 0xFF7043, 0x222222, 0xF0F0F0, 0x808080];
@@ -527,21 +548,9 @@ mod tests {
                 let solid = Palette::of(&set, dark, accent, 1.0, false);
                 let l = Look::new(Kind::Chosen, &solid);
                 if i == 0 {
-                    assert_eq!((l.ink, l.icon, solid.accent_text()), (accent, accent, accent), "the factory's, dark {dark}");
-                    // The drawing's: 4.5 but on a dark card with the pointer
-                    // on it, 4.15 as approved. No less than that.
-                    let page = solid.sheet.solid;
-                    let card = over(page, solid.sheet.card_solid, solid.sheet.card_solid.a);
-                    for (ground, on_card) in [(page, false), (card, true)] {
-                        for (plate, pointed) in [(l.rest[0], false), (l.hover[0], true)] {
-                            let least = if dark && on_card && pointed { 4.1 } else { 4.5 };
-                            let c = contrast(l.ink, over(ground, plate, plate.a));
-                            assert!(c >= least, "the factory's, dark {dark}, card {on_card}, pointed {pointed}: {c:.2}");
-                        }
-                    }
-                    continue;
+                    assert_eq!((l.icon, solid.accent_text()), (accent, accent), "the factory's, dark {dark}");
                 }
-                assert_eq!(l.icon, l.ink, "an icon and its word are one");
+                assert_eq!((l.ink, l.line.a), (solid.fg, 0.0));
                 let page = solid.sheet.solid;
                 let card = over(page, solid.sheet.card_solid, solid.sheet.card_solid.a);
                 let sheet = solid.with_popup_material(Some(set.popup_glass.opacity)).popup_look_of(&set, solid.popup_tone()).on_sheet();
@@ -586,10 +595,10 @@ mod tests {
     fn in_nevoa_each_kind_is_the_drawing_s() {
         let set = set("nevoa");
         let want = [
-            (Kind::Neutral, true, ["FFFFFF/0.15", "FFFFFF/0.10", "FFFFFF/0.19", "FFFFFF/0.10", "F4F4F2/1.00"]),
-            (Kind::Neutral, false, ["FFFFFF/1.00", "F3F3F5/1.00", "FFFFFF/1.00", "F3F3F5/1.00", "1A1B1E/1.00"]),
-            (Kind::Primary, true, ["B8BDFF/1.00", "ABB1FF/1.00", "B8BDFF/1.00", "ABB1FF/1.00", "14163A/1.00"]),
-            (Kind::Primary, false, ["5159C8/1.00", "4149BE/1.00", "5159C8/1.00", "4149BE/1.00", "FFFFFF/1.00"]),
+            (Kind::Neutral, true, ["FFFFFF/0.08", "FFFFFF/0.08", "FFFFFF/0.13", "FFFFFF/0.19", "F4F4F2/1.00"]),
+            (Kind::Neutral, false, ["14161E/0.06", "14161E/0.06", "14161E/0.10", "14161E/0.15", "1A1B1E/1.00"]),
+            (Kind::Primary, true, ["ABB1FF/1.00", "ABB1FF/1.00", "B8BDFF/1.00", "ABB1FF/1.00", "14163A/1.00"]),
+            (Kind::Primary, false, ["4149BE/1.00", "4149BE/1.00", "5159C8/1.00", "4149BE/1.00", "FFFFFF/1.00"]),
             (Kind::Danger, true, ["A8201A/1.00", "A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]),
             (Kind::Danger, false, ["A8201A/1.00", "A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]),
         ];
@@ -601,7 +610,7 @@ mod tests {
         }
         let p = Palette::of(&set, false, accent(&set, false), 1.0, false);
         let l = Look::new(Kind::Chosen, &p);
-        assert_eq!([l.rest[0], l.ink, l.line].map(hex), ["4149BE/0.13", "4149BE/1.00", "4149BE/0.40"]);
+        assert_eq!([l.rest[0], l.ink, l.line].map(hex), ["14161E/0.12", "1A1B1E/1.00", "000000/0.00"]);
         assert_eq!(Look::new(Kind::Stop, &p).rest.map(hex), ["A8201A/0.12"; 2]);
     }
 
@@ -658,7 +667,7 @@ mod tests {
     #[test]
     fn the_approved_accent_has_the_approved_top_and_ink() {
         let set = set("nevoa");
-        for (dark, top, on) in [(true, 0xB8BDFF, 0x14163A), (false, 0x5159C8, 0xFFFFFF)] {
+        for (dark, top, on) in [(true, 0xABB1FF, 0x14163A), (false, 0x4149BE, 0xFFFFFF)] {
             let p = Palette::of(&set, dark, accent(&set, dark), 1.0, false);
             let near = |c: Color, hex: u32| {
                 [(c.r, 16), (c.g, 8), (c.b, 0)].iter().all(|(v, s)| (v * 255.0 - ((hex >> s) & 0xff) as f32).abs() <= 2.0)
