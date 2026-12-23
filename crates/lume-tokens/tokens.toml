@@ -135,6 +135,9 @@ small_radius = 13.0
 small_thumb_radius = 11.0
 small_pad_x = 10.0
 small_text = 11.5
+# Before a name, and as far from it.
+icon = 15
+icon_gap = 6.0
 # Between the track and the thumb, all round.
 inset = 2.0
 # An item's left and right room.
@@ -663,6 +666,8 @@ wall_dark_to = 0.46
 transparent = 0.0
 veil = 0.0
 veil_opacity = 0.22
+# Whether the date is by the time until its owner says.
+clock_date = 1.0
 item_radius = 7.0
 ws_radius = 6.0
 ws_shadow_y = 1.0
@@ -712,6 +717,8 @@ height = 5.0
 
 # The places at a window's side (`shell::side`).
 [side]
+# With a second line under the name.
+double_item_h = 44.0
 title_pad = [10.0, 8.0, 3.0]
 rule_pad = [6.0, 8.0]
 # The line of the accent inside one that something is dragged over.
@@ -1197,6 +1204,7 @@ card_contact_blur = 1.5
 [nevoa.bar]
 transparent = 1.0
 veil = 1.0
+clock_date = 0.0
 wall_dark_to = 0.31
 veil_opacity = 0.25
 item_radius = 8.0
