@@ -251,7 +251,8 @@ pub fn phone_view<'a>(
         let top_y = PAD + above + more + wifi_h + data_h + 32.0;
         let (tip_bg, tip_edge) = if nevoa { (look.sheet.solid, look.sheet.line) } else { (Color { a: 1.0, ..look.card.bg }, look.card.edge) };
         let tip_shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 };
-        let (tip_shadow, tip_line) = if nevoa { (Shadow::default(), 1.0) } else { (tip_shadow, 0.5) };
+        // It floats over the panel, as a sheet does over the desktop.
+        let (tip_shadow, tip_line) = if nevoa { (kit::card_shadow(look), 1.0) } else { (tip_shadow, 0.5) };
         let tip_radius = look::row_radius();
         let tip_box = container(
             text(hint)
