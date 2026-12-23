@@ -684,6 +684,7 @@ impl NotificationCenter {
             t,
             Opts {
                 card_w,
+                loose: false,
                 count,
                 expanded,
                 can_expand,

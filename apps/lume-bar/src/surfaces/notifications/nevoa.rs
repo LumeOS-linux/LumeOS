@@ -60,9 +60,20 @@ fn grounded(look: &Look, bg: Color) -> Look {
 }
 
 /// `content` on a sheet with corners of `radius`; `hot`, under the pointer.
+/// It casts a card's short shadows: the centre's stand one under another, and
+/// a sheet's wide ones would add up between them.
 pub fn card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> Element<'a, M> {
+    placed(look, content, radius, width, hot).low().into()
+}
+
+/// A [`card`] over the desktop by itself, with a sheet's shadows.
+pub fn loose<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> Element<'a, M> {
+    placed(look, content, radius, width, hot).into()
+}
+
+fn placed<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> sheet::Sheet<'a, M> {
     let look = if hot { grounded(look, atop(look.row_veil, ground(look))) } else { *look };
-    sheet::sheet(look, |_| content).corners(radius).width(width).into()
+    sheet::sheet(look, |_| content).corners(radius).width(width)
 }
 
 /// The height of the row of actions, and its line.

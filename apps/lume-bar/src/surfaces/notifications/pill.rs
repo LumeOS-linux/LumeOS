@@ -134,6 +134,8 @@ impl Tokens {
 pub struct Opts {
     /// The card's width.
     pub card_w: f32,
+    /// Over the desktop by itself, not one of a list (the new look's shadow).
+    pub loose: bool,
     /// Notifications in its group (stacked sheets & hint show past 1).
     pub count: usize,
     pub expanded: bool,
@@ -441,7 +443,12 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     if kit::nevoa() {
         let press = if slot_count { m.slot.unwrap_or(m.activate) } else { m.activate };
-        let card = nevoa::card(look, card_body, nevoa::card_radius(), Length::Fill, o.hovered && o.hover_veil);
+        let hot = o.hovered && o.hover_veil;
+        let card = if o.loose {
+            nevoa::loose(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+        } else {
+            nevoa::card(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+        };
         return with_close(card, look, o.hovered, press, m.dismiss, m.enter, m.exit);
     }
     let bg = o.bg;
