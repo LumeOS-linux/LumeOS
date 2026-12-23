@@ -317,7 +317,7 @@ impl<M: Clone + 'static> LineRow<M> {
         );
         if let Some(s) = self.detail {
             let s = lume_ui::text::styled(s, TextStyle::Callout, false).wrapping(wrapping);
-            items.push(s.class(cosmic::style::Text::Color(row_ink(look, look.fg_subtle, false))).into());
+            items.push(s.class(cosmic::style::Text::Color(line_detail_ink(look))).into());
         }
         items.extend(self.trailing);
         if self.checked {
@@ -781,6 +781,12 @@ pub fn well_row<M: Clone + 'static>(
 pub fn row_ink(look: &Look, color: Color, on: bool) -> Color {
     let look = if on { look.on_card() } else { *look };
     look.on_row(color, lume_ui::palette::READS)
+}
+
+/// The same of a [`LineRow`]'s detail, whose plate under the pointer is a
+/// raised control and not the veil.
+fn line_detail_ink(look: &Look) -> Color {
+    row_ink(look, look.subtle_on(look.control.top), false)
 }
 
 /// The check of what is chosen, as the menus of every program have it. `on`:
@@ -1405,9 +1411,8 @@ mod tests {
     #[test]
     fn what_a_row_says_reads_under_the_pointer() {
         use lume_ui::palette::{atop, contrast};
-        let own = |dark: bool| Look::new(dark, Color::BLACK, 1.0).accent;
         for dark in [false, true] {
-            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), own(dark)] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), lume_ui::theme::accent(None, dark)] {
                 let base = Look::new_with_blur(dark, accent, 1.0, true)
                     .with_popup_material(Some(lume_ui::palette::POPUP_OPACITY_DEFAULT));
                 let look = base.popup_look(if dark { 1.0 } else { 0.0 }).on_sheet();
@@ -1415,11 +1420,17 @@ mod tests {
                     let (check, words) = (check_ink(&look, on), [look.fg_subtle, look.danger].map(|c| row_ink(&look, c, on)));
                     if !nevoa() {
                         assert_eq!((check, words), (look.accent, [look.fg_subtle, look.danger]));
+                        assert_eq!(line_detail_ink(&look), look.fg_subtle);
                         continue;
                     }
                     let behind = if dark { Color::WHITE } else { Color::BLACK };
                     let sheet = atop(look.card.bg, behind);
                     let rest = if on { atop(look.sheet.card, sheet) } else { sheet };
+                    // A line of a panel lies on the sheet, and is raised.
+                    for ground in [Color::TRANSPARENT, look.control.fill, look.control.top, look.control.base] {
+                        let c = contrast(line_detail_ink(&look), atop(ground, sheet));
+                        assert!(c >= 4.48, "a line's detail, dark {dark}, on {ground:?}: {c:.2}");
+                    }
                     for ground in [rest, atop(look.control.fill, rest), atop(look.card.row_hover, rest)] {
                         let c = contrast(check, ground);
                         assert!(c >= 2.98, "the check, dark {dark}, on {on}, {accent:?}: {c:.2}");
