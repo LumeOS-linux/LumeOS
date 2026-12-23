@@ -4191,11 +4191,12 @@ mod popover_tests {
             let mut b = Bench::new();
             let _runtime = b.rt.enter();
             TEST_MOVES.set(Some(moves));
-            b.sv.hypr = switcher::tests::desktop(1);
+            // One window: the first one's address, 0x0, is nobody's.
+            b.sv.hypr = switcher::tests::desktop(2);
             let up = || {
                 let mut reg = Registry::default();
                 let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
-                assert!(reg.is_open("switcher"));
+                assert!(reg.is_open("switcher"), "moves {moves}, animated {animated}");
                 if !animated {
                     reg.switcher.host.popover_anim = None;
                 }
