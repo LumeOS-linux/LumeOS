@@ -878,10 +878,10 @@ where
             state.steady_caret = self.steady_caret;
             state.caret_color = self.caret_color;
             state.caret_gap = self.caret_gap;
-            // The same text at another size is measured again.
-            if state.dirty || state.laid_size != size {
+            // The same text at another size or in another font is measured again.
+            if state.dirty || state.laid != Some((size, font)) {
                 state.dirty = false;
-                state.laid_size = size;
+                state.laid = Some((size, font));
                 let value = if self.is_secure {
                     &self.value.secure()
                 } else {
@@ -2060,6 +2060,16 @@ pub fn update<'a, Message: Clone + 'static>(
                 focus.updated_at = Instant::now();
                 LAST_FOCUS_UPDATE.with(|x| x.set(focus.updated_at));
 
+                // lume: Shift+Delete is of a selection only: it cuts it, or takes it
+                // away where it is hidden. Before the cut, which leaves none.
+                let selected = state.cursor.selection(value).is_some();
+                let deletes = !modifiers.shift()
+                    || if selected {
+                        is_secure
+                    } else {
+                        platform::is_jump_modifier_pressed(modifiers)
+                    };
+
                 // Ctrl/Command+A/C/V/X, plus the traditional alternate clipboard
                 let clip_key = match key.as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Insert) if modifiers.shift() => {
@@ -2074,11 +2084,6 @@ pub fn update<'a, Message: Clone + 'static>(
                     _ if modifiers.command() => key.to_latin(*physical_key),
                     _ => None,
                 };
-                // lume: Shift+Delete took the selection, and Delete is not to follow it
-                // with a letter of the text as it was, which undid the cut.
-                let cut = clip_key == Some('x')
-                    && !is_secure
-                    && state.cursor.selection(value).is_some();
                 {
                     match clip_key {
                         Some('c') => {
@@ -2095,7 +2100,8 @@ pub fn update<'a, Message: Clone + 'static>(
                         }
                         // XXX if we want to allow cutting of secure text, we need to
                         // update the cache and decide which value to cut
-                        Some('x') => {
+                        // lume: with nothing selected, a cut took the next letter.
+                        Some('x') if selected => {
                             if !is_secure {
                                 if let Some((start, end)) = state.cursor.selection(value) {
                                     let text = value.select(start, end).to_string();
@@ -2250,7 +2256,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         };
                         update_cache(state, &value);
                     }
-                    keyboard::Key::Named(keyboard::key::Named::Delete) if !cut => {
+                    keyboard::Key::Named(keyboard::key::Named::Delete) if deletes => {
                         if platform::is_jump_modifier_pressed(modifiers)
                             && state.cursor.selection(value).is_none()
                         {
@@ -3038,10 +3044,13 @@ pub fn draw<'a, Message>(
             wrapping: text::Wrapping::None,
             ellipsize: text::Ellipsize::None,
         };
-        // Large figures are drawn as they are measured, with the size's own
-        // tracking, which `fill_text` has not: the end stays where it is.
+        // lume: what is typed is drawn as it is measured, with the size's own
+        // tracking, which `fill_text` has not: the caret and the selection are
+        // where its letters are. Only while that is the text to show: a password's
+        // is the mask, never what else may have been measured.
+        let measured = !dnd_icon && state.value.content() == text.content;
         let fill = |renderer: &mut crate::Renderer, color, clip| {
-            if state.align_right && !placeholder_right {
+            if measured {
                 let middle = (text_bounds.height - state.value.raw().min_height()) / 2.0;
                 let at = Point::new(bounds.x, text_bounds.y + middle);
                 renderer.fill_paragraph(state.value.raw(), at, color, clip);
@@ -3212,8 +3221,8 @@ pub struct State {
     steady_caret: bool,
     caret_color: Option<Color>,
     caret_gap: f32,
-    /// The size `value` was last measured at.
-    laid_size: f32,
+    /// The size and the font `value` was last measured in.
+    laid: Option<(f32, iced_core::Font)>,
     context_menu_position: Option<iced_core::Point>,
     clipboard_has_text: bool,
     pub(crate) menu_bar_state: crate::widget::menu::MenuBarState,
@@ -3313,7 +3322,7 @@ impl State {
             steady_caret: false,
             caret_color: None,
             caret_gap: 0.0,
-            laid_size: 0.0,
+            laid: None,
             dirty: false,
             context_menu_position: None,
             clipboard_has_text: false,
