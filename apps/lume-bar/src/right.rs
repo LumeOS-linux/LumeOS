@@ -295,7 +295,7 @@ impl Topbar {
         let look = s.look;
         let n = &s.sv.net;
         let link = Measures::now().link_pad;
-        let dim = |on: bool| if on { look.fg } else { look.fg_subtle };
+        let dim = |on: bool| if on { look.fg } else { s.off };
         match id {
             "wifi" => {
                 let mut c: Vec<Element<'a, Msg>> = Vec::new();
@@ -307,7 +307,7 @@ impl Topbar {
                             .into(),
                     );
                 } else {
-                    c.push(f7("wifi_slash", 18.0, look.fg_subtle));
+                    c.push(f7("wifi_slash", 18.0, s.off));
                 }
                 if let Some((ssid, reveal, present)) = self.presence_wifi_label(s) {
                     c.push(reveal_box(
@@ -339,7 +339,7 @@ impl Topbar {
                 };
                 let mut c = vec![icon];
                 if tie {
-                    c.push(f7("exclamationmark_triangle_fill", 13.0, look.fg_subtle));
+                    c.push(f7("exclamationmark_triangle_fill", 13.0, s.off));
                 }
                 Some(GroupSeg {
                     seg: Seg::Uplink,
@@ -478,7 +478,7 @@ impl Topbar {
         let bt: Vec<_> = s.sv.bt.connected.iter().filter(|d| d.battery.is_some()).collect();
         let count = phones.iter().filter(|p| p.reachable).count() + bt.len();
         let low = phones.iter().any(|p| p.low()) || bt.iter().any(|d| d.battery.is_some_and(|b| b <= 20));
-        let icon = container(sym("devices", 17.0, if count > 0 { look.fg } else { look.fg_subtle }))
+        let icon = container(sym("devices", 17.0, if count > 0 { look.fg } else { s.off }))
             .center_x(20)
             .center_y(20);
         let base = container(icon).padding(Padding { top: 2.0, bottom: 2.0, left: 0.0, right: 4.0 });
@@ -930,7 +930,7 @@ impl Topbar {
         }
         let buds = buds_out(s);
         let sound_icon: Element<'a, Msg> = if buds {
-            let ink = if s.sv.audio.muted { look.fg_subtle } else { look.fg };
+            let ink = if s.sv.audio.muted { s.off } else { look.fg };
             svg(BUDS_GLYPH.with(Clone::clone))
                 .width(20)
                 .height(15)

@@ -38,6 +38,11 @@ pub(crate) fn nevoa() -> bool {
     tokens::now().nevoa()
 }
 
+/// `ink` no fainter than `least`, and as it is where that is less.
+pub(crate) fn no_fainter(ink: Color, least: f32) -> Color {
+    Color { a: ink.a.max(least), ..ink }
+}
+
 /// A shadow straight under what casts it.
 fn under(y: f32, blur: f32, color: Color) -> Shadow {
     Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }

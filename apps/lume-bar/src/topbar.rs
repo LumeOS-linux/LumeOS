@@ -562,6 +562,11 @@ pub struct Ctx<'a> {
     pub island_morph: Option<&'a Cell<surfaces::island::Morph>>,
     /// Effective look for bare items sitting on the topbar (may have adaptive Tahoe ink).
     pub look: Look,
+    /// The ink of a sign on the bar that is off.
+    pub off: Color,
+    /// How faint a text on the bar can be (`kit::no_fainter`); 0 but over the
+    /// wallpaper, in the new look.
+    pub least: f32,
     /// Base system palette for self-backed Tactile Card surfaces (Dynamic Island pill, floating islands).
     pub base_look: Look,
     pub config: TopbarConfig,

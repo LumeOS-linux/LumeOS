@@ -287,6 +287,8 @@ macro_rules! ctx {
             open: $bar.surfaces.open_names(),
             island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
+            off: $bar.off_ink(),
+            least: $bar.backing().map_or(0.0, |b| b.text),
             base_look: $bar.look,
             config: $bar.config,
             now: $bar.now,
@@ -509,12 +511,23 @@ impl Bar {
             l.fg = bar.ink;
             l.fg_subtle = bar.ink_2;
             if let Some(b) = self.backing() {
+                l.fg_subtle = surfaces::kit::no_fainter(bar.ink_2, b.text);
                 let bar = if white { &mut l.bar.dark } else { &mut l.bar.light };
                 (bar.on, bar.hover, bar.ws_on) = (b.on, b.hover, b.ws_on);
             }
             l
         } else {
             self.look
+        }
+    }
+
+    /// The ink of a sign on the bar that is off: what is second in a text can
+    /// be as strong as the ink over a hard wallpaper, and this cannot, or it
+    /// would say that it is on.
+    fn off_ink(&self) -> Color {
+        match self.backing() {
+            Some(b) => surfaces::kit::no_fainter(self.look.bar.get(b.light).ink_2, b.sign),
+            None => self.effective_bar_look().fg_subtle,
         }
     }
 
