@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use lume_dive_core::config::{DiveConfig, resolve_elevenlabs_key};
 use lume_wm::lume_comp::LumeCompBackend;
 
+use crate::keyper::{Key, NoKey};
+
 /// Whether the session may be used for `what`.
 pub(crate) fn reach(what: &str) -> Result<(), String> {
     if cfg!(test) { Err(format!("no {what} in tests")) } else { Ok(()) }
@@ -76,6 +78,36 @@ pub(crate) fn save_switch(config: &DiveConfig, file: &Path) -> std::io::Result<(
 /// The key of the voice service, which costs the user money.
 pub(crate) fn voice_key() -> Option<String> {
     reach("voice key").ok().and_then(|()| resolve_elevenlabs_key())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test finds where the key of Keyper is.
+    pub(crate) static KEYPER: std::cell::RefCell<Result<Key, NoKey>> = std::cell::RefCell::new(Ok(Key::invented("invented-keyper-key")));
+    /// How many more calls find nobody at its port.
+    pub(crate) static KEYPER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The key of Keyper, as it is now. A test never reads the one of the user.
+pub(crate) fn keyper_key() -> Result<Key, NoKey> {
+    #[cfg(test)]
+    return KEYPER.with(|key| key.borrow().clone());
+    #[cfg(not(test))]
+    crate::keyper::load(&lume_dive_core::paths::keyper_key_path())
+}
+
+/// Whether somebody takes calls at the port of Keyper. A test never calls the one of the user.
+pub(crate) async fn keyper_takes_calls() -> bool {
+    #[cfg(test)]
+    return KEYPER_MISSES.with(|left| {
+        let now = left.get();
+        left.set(now.saturating_sub(1));
+        now == 0
+    });
+    #[cfg(not(test))]
+    {
+        reach("Keyper").is_ok() && tokio::time::timeout(std::time::Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", crate::keyper::PORT))).await.is_ok_and(|call| call.is_ok())
+    }
 }
 
 #[cfg(test)]
@@ -155,11 +187,11 @@ mod tests {
         assert_eq!(voice_key(), None);
         assert_ne!(daemon_socket(), lume_dive_core::paths::socket_path());
         assert!(crate::trace::trace_dir().starts_with(std::env::temp_dir()));
-        assert_eq!(SceneClient::enable_session_accessibility().await, Err("no accessibility bus in tests".into()));
+        assert_eq!(SceneClient::set_session_accessibility(true).await, Err("no accessibility bus in tests".into()));
     }
 
     /// Asked for outside this file, these lead to the session with nothing to stop a test.
-    const ONLY_HERE: [&str; 10] = [
+    const ONLY_HERE: [&str; 11] = [
         "LumeCompBackend::new(",
         "LumeCompBackend::default(",
         "lume_comp::socket_path",
@@ -170,6 +202,7 @@ mod tests {
         ".save_switch_to(",
         "paths::config_path",
         "resolve_elevenlabs_key",
+        "keyper_key_path",
     ];
 
     /// What opens a way out: the function it stands in must refuse in a test before it.

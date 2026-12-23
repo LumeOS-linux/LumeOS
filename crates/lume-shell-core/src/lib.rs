@@ -8,6 +8,7 @@
 
 pub mod airplane;
 pub mod alerts;
+pub mod autolock;
 pub mod audio;
 pub mod bluelight;
 pub mod bluetooth;
