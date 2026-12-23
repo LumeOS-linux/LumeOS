@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn the_sidebar_is_told_from_the_page() {
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
-        for (dark, side, page, gray) in [(false, [0xF1; 3], [0xFF; 3], 235.0), (true, [0x23, 0x24, 0x28], [0x1B, 0x1C, 0x20], 36.0)] {
+        for (dark, side, page, gray) in [(false, [0xF1; 3], [0xFF; 3], 235.0), (true, [0x23, 0x24, 0x28], [0x1B, 0x1C, 0x20], 42.0)] {
             let p = Palette::of(&set, dark, Color::BLACK, 1.0, false);
             let of = |[r, g, b]: [u8; 3]| Color::from_rgb8(r, g, b);
             assert_eq!((p.window.side, p.window.page, p.sheet.solid), (of(side), of(page), of(page)), "dark {dark}");
