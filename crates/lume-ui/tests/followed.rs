@@ -17,6 +17,8 @@ const APPS: [(&str, &str); 3] = [("lume-settings", "Settings"), ("lume-calc", "t
 
 #[test]
 fn the_popups_of_the_glass_material_keep_what_the_log_says() {
+    // A window's bar is in no popup: its colours count for its own tokens only.
+    let bar = Palette::of(&tried("").unwrap().set, true, Color::BLACK, 0.8, true).window;
     let looks = |tuning: &str| {
         let set = tried(tuning).unwrap_or_else(|e| panic!("{tuning}: {e}")).set;
         // Everything a popup draws, on both tones, the card's frame too.
@@ -27,10 +29,14 @@ fn the_popups_of_the_glass_material_keep_what_the_log_says() {
             let p = Palette::of(&set, dark, accent, 0.8, true);
             let mut glass = p;
             glass.popup_opacity = Some(0.55);
-            (p, format!("{:?}", glass.popup_look(if dark { 1.0 } else { 0.0 })))
+            let mut look = glass.popup_look(if dark { 1.0 } else { 0.0 });
+            if !tuning.contains("[tokens.palette.window]") {
+                look.window = bar;
+            }
+            (p, format!("{look:?}"))
         })
     };
-    let built = looks("");
+    let (built, with_bar) = (looks(""), looks("[tokens.palette.window]"));
     for path in paths().iter().filter(|p| p.starts_with("palette.")) {
         let (table, name) = path.rsplit_once('.').unwrap();
         let value = match name {
@@ -40,7 +46,7 @@ fn the_popups_of_the_glass_material_keep_what_the_log_says() {
             _ => "{ dark = \"#13579B\", light = \"#13579B\" }",
         };
         let now = looks(&format!("[tokens.{table}]\n{name} = {value}\n"));
-        let glass_follows = (0..4).any(|i| now[i].1 != built[i].1);
+        let glass_follows = (0..4).any(|i| now[i].1 != if table == "palette.window" { &with_bar } else { &built }[i].1);
         // `popup` is another surface's (PopupSurface).
         let says = kept(path).is_some_and(|n| n.contains(GLASS));
         if path == "palette.popup.edge" {
