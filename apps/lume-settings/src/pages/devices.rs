@@ -33,6 +33,8 @@ use crate::widgets::{
 
 const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
+/// What is read sooner than this is not said to be on its way.
+const CHECKING_AFTER: Duration = Duration::from_millis(200);
 const STATUS_TTL: Duration = Duration::from_secs(5);
 /// As long as the token is on the clipboard.
 const TOKEN_NOTE: Duration = Duration::from_secs(60);
@@ -1274,7 +1276,7 @@ impl Page {
         self.connect.pairing_pin = "123 456".into();
         self.secret_allowed = true;
         // Of no computer: there is no token here, only that there would be one.
-        self.loaded = true;
+        self.loaded = which != "parear-lendo";
         self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou");
         self.connect.token_present = which != "parear-sem-token";
         self.connect.relay_url = if which == "parear-sem-relay" { String::new() } else { "wss://relay.example.net".into() };
@@ -1487,7 +1489,13 @@ impl Page {
             _ => {}
         }
         body = match state {
-            Pairing::Unknown => body.push(widgets::sheet_says("Checking lumed daemon…", look)),
+            // As tall as what most often comes after it, and said only when it takes a while.
+            Pairing::Unknown => {
+                let room = widget::motion(self.pairing_steps(false, look)).opacity(0.0);
+                let words = self.modal_born.is_none_or(|t| t.elapsed() >= CHECKING_AFTER);
+                let words = widgets::sheet_says(if words { "Checking lumed daemon…" } else { "" }, look);
+                body.push(Stack::with_children(vec![room.into(), words]))
+            }
             Pairing::Stopped => {
                 let label = if self.busy { "Restarting…" } else { "Restart" };
                 let line = widget::row::with_children(vec![
@@ -1504,22 +1512,32 @@ impl Page {
                 ])
                 .spacing(4),
             ),
-            Pairing::Ready => body
-                .push(step("1.", "Copy the token on this computer.", Some(small_button("Copy Token", Some(Msg::CopyToken), look)), look))
-                .push(step(
-                    "2.",
-                    // The names are the phone's app's.
-                    "On your phone, open Lume Connect, go to Ajustes, Conexão e identidade, and paste it in Token do pareamento. \
-                     Fill in one of the addresses below and tap Salvar e reconectar.",
-                    None,
-                    look,
-                ))
-                .push(card(self.addresses().into_iter().map(|(name, at)| address_row(name, at, look)).collect(), look)),
+            Pairing::Ready => body.push(self.pairing_steps(true, look)),
         };
         let ask = widgets::question(crate::sections::Section::Devices, "Pair New Device", body, look)
             .width(440.0)
             .action(widgets::sheet_button("Done", Kind::Primary, Some(Msg::CloseModal), look));
         widgets::sheet(ask, Some(Msg::CloseModal), self.modal_progress(), look)
+    }
+
+    /// What is done to pair, and where; `live`: its button answers.
+    fn pairing_steps<'a>(&'a self, live: bool, look: &Look) -> Element<'a, Msg> {
+        let ways = self.addresses().into_iter().map(|(name, at)| address_row(name, at, look)).collect();
+        widget::column::with_children(vec![
+            step("1.", "Copy the token on this computer.", Some(small_button("Copy Token", live.then_some(Msg::CopyToken), look)), look),
+            step(
+                "2.",
+                // The names are the phone's app's.
+                "On your phone, open Lume Connect, go to Ajustes, Conexão e identidade, and paste it in Token do pareamento. \
+                 Fill in one of the addresses below and tap Salvar e reconectar.",
+                None,
+                look,
+            ),
+            card(ways, look),
+        ])
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
     }
 
     fn pairing(&self) -> Pairing {
@@ -2384,6 +2402,7 @@ mod tests {
         assert_eq!(page.pairing(), Pairing::Unknown, "nothing is said of what was not read");
         for (which, state, ways) in [
             ("parear", Pairing::Ready, 2),
+            ("parear-lendo", Pairing::Unknown, 2),
             ("parear-copiado", Pairing::Ready, 2),
             ("parear-sem-relay", Pairing::Ready, 1),
             ("parear-sem-token", Pairing::NoToken, 2),
