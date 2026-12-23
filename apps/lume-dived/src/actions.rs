@@ -2701,7 +2701,12 @@ async fn steps_now(
         let ended = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
         report.fates[last] = if ended { Fate::Ran } else { proof::fate_of_change(&changed) };
     }
-    let before_window = before.window_id.clone();
+    // The next page of an assistant: in the same window, also under the same title, or in one of its own.
+    let moved_on = if after.window_id == before.window_id {
+        changed.starts_with("the page changed") || crate::scene::is_next_page(&before.parts(), &after.parts())
+    } else {
+        !before.window_id.is_empty() && !after.window_id.is_empty()
+    };
     let opens = |(step, saw): (&Step, &Saw)| {
         matches!(step, Step::Click { button: DiveMouseButton::Left, count: 1, .. }) && saw.aim.as_ref().is_some_and(|aim| aim.presses() == Presses::Opens)
     };
@@ -2743,7 +2748,7 @@ async fn steps_now(
         guard.record(LastBatch {
             intent,
             screen: after.signature(),
-            moved_on: after.window_id == before_window && changed.starts_with("the page changed") && only_opens,
+            moved_on: only_opens && moved_on,
             error: report.error.clone(),
         });
     }
