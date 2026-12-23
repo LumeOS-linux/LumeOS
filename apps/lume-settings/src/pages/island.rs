@@ -12,6 +12,9 @@ use serde_json::json;
 use super::Ctx;
 use crate::look::Look;
 use crate::widgets::{self, card, group, page, row, switch_row, text};
+use lume_ui::relief::{Relief, relief};
+use lume_ui::shell::button;
+use lume_ui::tokens;
 
 const ORB_META: &[(&str, &str, Color)] = &[
     ("media", "Media", Color::from_rgb(1.0, 0.42, 0.39)),
@@ -48,6 +51,22 @@ pub enum Msg {
     OrbDragOver(String),
     OrbDragEnd,
     ToggleModule(&'static str),
+}
+
+/// An orb in the new look: a small button's plate, to be dragged.
+fn new_chip<'a>(id: &str, label: &'static str, dot: Color, dragged: bool, look: &Look) -> Element<'a, Msg> {
+    let (set, p) = (tokens::now(), &look.palette);
+    let mark = widgets::plain(widget::Space::new(), dot, Border { radius: 3.0.into(), ..Border::default() }).width(6).height(6);
+    let says = widget::row::with_children(vec![mark.into(), text::<Msg>(label, 11.0, look.fg, Weight::Semibold).into()])
+        .spacing(6)
+        .align_y(Alignment::Center);
+    let plate = button::raised(set, p, [p.control.top, p.control.base]);
+    let plate = if dragged { Relief { wire: look.accent, ..plate } } else { plate };
+    mouse_area(relief(container(says).padding([0, 10]).center_y(26), plate, set.control.radius_small))
+        .interaction(if dragged { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
+        .on_press(Msg::OrbDragStart(id.to_string()))
+        .on_enter(Msg::OrbDragOver(id.to_string()))
+        .into()
 }
 
 fn orb_lists(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
@@ -364,6 +383,7 @@ impl Page {
             look,
         );
 
+        let new = widgets::nevoa();
         let orb_layout_block = self.orb_diagram(&left_orbs, &right_orbs, look);
         let orb_dispos_row: Element<'a, Msg> = widget::container(
             widget::column::with_children(vec![
@@ -378,7 +398,7 @@ impl Page {
                         )
                         .into(),
                     ])
-                    .spacing(2)
+                    .spacing(if new { 1 } else { 2 })
                     .width(Length::Fill)
                     .into(),
                     orb_side_seg,
@@ -392,7 +412,7 @@ impl Page {
             .spacing(10)
             .width(Length::Fill),
         )
-        .padding([12, 16])
+        .padding(if new { [5, 0] } else { [12, 16] })
         .width(Length::Fill)
         .into();
 
@@ -467,6 +487,16 @@ impl Page {
                 }
             })))
             .into();
+        // Several of them on at once, in the track of any other choice.
+        let mod_track: Element<'a, Msg> = if new {
+            let items = MODULE_META
+                .iter()
+                .map(|&(id, label)| (label.into(), mods.iter().any(|m| m == id), Msg::ToggleModule(id)))
+                .collect();
+            lume_ui::shell::segmented::segmented(items, look.palette).view()
+        } else {
+            mod_track
+        };
 
         let modules_card = card(
             vec![
@@ -499,6 +529,7 @@ impl Page {
     }
 
     fn orb_diagram<'a>(&'a self, left: &[String], right: &[String], look: &Look) -> Element<'a, Msg> {
+        let new = widgets::nevoa();
         let dragging = self.dragging_orb.as_deref();
         let hot_left = self.drag_moved && self.hover_left == Some(true);
         let hot_right = self.drag_moved && self.hover_left == Some(false);
@@ -510,6 +541,9 @@ impl Page {
                 .copied()
                 .unwrap_or(("media", "Media", look.accent));
             let is_dragged = dragging == Some(id);
+            if new {
+                return new_chip(id, label, dot_c, is_dragged, look);
+            }
             let bg = look.card_bg;
             let edge = if is_dragged { look.accent } else { look.card_edge };
             let dot = container(widget::Space::new())
@@ -565,6 +599,7 @@ impl Page {
             } else {
                 Color::TRANSPARENT
             };
+            let zone_radius = if new { tokens::now().control.radius } else { 10.0 };
             let zone_edge = if hot {
                 look.accent
             } else if is_dragging {
@@ -573,14 +608,14 @@ impl Page {
                 Color::TRANSPARENT
             };
             let mut inner = container(widget::row::with_children(chips).spacing(5).align_y(Alignment::Center))
-                .height(32)
+                .height(if new { 34 } else { 32 })
                 .padding(if items.is_empty() { [0, 14] } else { [0, 4] })
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: (zone_bg.a > 0.0).then_some(zone_bg.into()),
                     border: Border {
-                        radius: 10.0.into(),
+                        radius: zone_radius.into(),
                         width: if zone_edge.a > 0.0 { 1.0 } else { 0.0 },
                         color: zone_edge,
                     },
@@ -603,17 +638,33 @@ impl Page {
                 ..Default::default()
             })));
 
+        // As the island is on a bar of the new look, whole.
+        let center_pill: Element<'a, Msg> = if new {
+            let sheet = look.palette.sheet;
+            let pill = container(text::<Msg>("✦ Island", 11.0, look.fg, Weight::Semibold)).padding([0, 9]).center_y(30);
+            let mut plate = button::raised(tokens::now(), &look.palette, [sheet.solid; 2]);
+            plate.wire = look.palette.control.line;
+            relief(pill, plate, 15.0).into()
+        } else {
+            center_pill.into()
+        };
+
         let mut parts: Vec<Element<'a, Msg>> = Vec::with_capacity(3);
         if let Some(left_el) = build_zone(left, true, hot_left) {
             parts.push(left_el);
         }
-        parts.push(center_pill.into());
+        parts.push(center_pill);
         if let Some(right_el) = build_zone(right, false, hot_right) {
             parts.push(right_el);
         }
 
         let well_bg = look.control_bg;
         let well_edge = look.card_edge;
+        let (well_bg, well_radius, well_line) = if new {
+            (look.palette.control.fill, tokens::now().control.radius, 0.0)
+        } else {
+            (well_bg, 11.0, 1.0)
+        };
         container(
             widget::row::with_children(parts)
                 .spacing(6)
@@ -624,7 +675,7 @@ impl Page {
         .align_x(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(well_bg.into()),
-            border: Border { radius: 11.0.into(), width: 1.0, color: well_edge },
+            border: Border { radius: well_radius.into(), width: well_line, color: well_edge },
             ..Default::default()
         })))
         .into()
