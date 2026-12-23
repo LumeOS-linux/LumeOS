@@ -25,7 +25,7 @@ impl Look {
         let shade = |strength: f32, drawn: Pair<Paint>| {
             let [black, white] = [0.0, 1.0].map(|v| Color::new(v, v, v, 1.0));
             let end = if contrast(on_accent, black) >= contrast(on_accent, white) { black } else { white };
-            if strength > 0.0 { mix(accent, end, strength) } else { paint(drawn) }
+            if strength > 0.0 { mix(paint(drawn), end, strength) } else { paint(drawn) }
         };
         let mut colors = vec![
             ("page", page),

@@ -499,7 +499,7 @@ impl Palette {
         let own = accent == plain(values.accent.get(dark));
         // What is written on it is read under the pointer and pressed too.
         let on_accent = written_on(accent, paint(values.control.on_accent));
-        let shade = |strength: f32, drawn: Pair<Paint>| if strength > 0.0 { away_from(on_accent, accent, strength) } else { paint(drawn) };
+        let shade = |strength: f32, drawn: Pair<Paint>| if strength > 0.0 { away_from(on_accent, paint(drawn), strength) } else { paint(drawn) };
         Palette {
             dark,
             accent,
@@ -1225,8 +1225,8 @@ fn written_on(accent: Color, ink: Color) -> Color {
 /// An `accent` fill gone `strength` of the way from the `ink` on it, to black or
 /// to white: that ink reads on it no worse.
 fn away_from(ink: Color, accent: Color, strength: f32) -> Color {
-    let end = if contrast(ink, Color::BLACK) >= contrast(ink, Color::WHITE) { Color::BLACK } else { Color::WHITE };
-    over(accent, end, strength)
+    let [black, white] = [0.0, 1.0].map(as_light);
+    over(accent, if contrast(ink, black) >= contrast(ink, white) { black } else { white }, strength)
 }
 
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,

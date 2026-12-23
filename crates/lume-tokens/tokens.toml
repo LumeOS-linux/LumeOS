@@ -1381,7 +1381,7 @@ ink_3 = { dark = "#C0C3C9", light = "#62656C" }
 shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
 contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
 accent_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
-accent_hover = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
+accent_hover = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 accent_pressed = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 own_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 own_hover = { dark = { over = "accent", with = "white", amount = 0.08 }, light = "#5159C8" }
