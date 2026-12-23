@@ -105,6 +105,8 @@ const STATUS_W: f32 = 460.0;
 /// Between a successful login and leaving: the controls are gone from the
 /// last frame, so what stays on the screen until the desktop is its wallpaper.
 const LEAVE: Duration = Duration::from_millis(150);
+/// The longest the field waits for the key that answered the question.
+const ANSWERING: Duration = Duration::from_secs(2);
 /// The first frame is on its way well before this, once the surface is open.
 const READY_AFTER: Duration = Duration::from_millis(400);
 /// The longest the first surfaces wait for the wallpaper to be decoded.
@@ -285,6 +287,8 @@ enum Message {
     /// A key of the question, when it is up.
     AskKey(ask::Key),
     AskAnswer(bool),
+    /// That key is up again, or was down for long enough.
+    AskOver,
     /// The theme and the accent, when they could be read.
     Look(Option<Palette>),
     PointerOnSurface(window::Id),
@@ -345,6 +349,8 @@ struct GreeterApp {
     power_hover: Option<PowerAction>,
     /// The question before a restart or a shutdown, over everything.
     ask: Option<ask::Ask>,
+    /// The key that answered it is still down: its repeats are no password.
+    answering: bool,
     clock: ClockSnapshot,
     system_status: SystemStatus,
     status_poll_counter: u8,
@@ -559,7 +565,7 @@ impl GreeterApp {
     fn start_authentication(&mut self) -> Task<Message> {
         // An empty password is no attempt: it would only count against the
         // account (pam_faillock).
-        if self.authenticating || self.leaving || self.ask.is_some() || self.password.is_empty() {
+        if self.authenticating || self.leaving || self.ask.is_some() || self.answering || self.password.is_empty() {
             return Task::none();
         }
         self.error_message = None;
@@ -766,7 +772,7 @@ impl GreeterApp {
     /// The password field, in either visual, without its looks.
     fn password_input(&self) -> widget::TextInput<'_, Message> {
         // Nothing is typed into it while something is asked over it.
-        let busy = self.authenticating || self.ask.is_some();
+        let busy = self.authenticating || self.ask.is_some() || self.answering;
         let input = widget::TextInput::new(if self.authenticating { "Verifying…" } else { "Enter Password" }, self.password.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .password()
@@ -1014,6 +1020,7 @@ impl Application for GreeterApp {
                 .or(ended.map(|name| format!("The desktop of {name} closed as soon as it opened"))),
             power_hover: None,
             ask: None,
+            answering: false,
             clock: ClockSnapshot::now(),
             system_status: SystemStatus::read(),
             status_poll_counter: 0,
@@ -1063,6 +1070,9 @@ impl Application for GreeterApp {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape), ..
                 }) => Some(Message::ClearInput),
+                Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
+                    ask::key(&key).filter(|k| *k == ask::Key::Press).map(|_| Message::AskOver)
+                }
                 // Left by the field and the buttons: only the question listens. Not to a key still held
                 // from before: it would answer at once.
                 Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: false, .. }) if status == event::Status::Ignored => {
@@ -1193,7 +1203,15 @@ impl Application for GreeterApp {
             }
             Message::AskKey(key) => {
                 if let Some(yes) = self.ask.as_mut().and_then(|ask| ask.pressed(key)) {
-                    return self.update(Message::AskAnswer(yes));
+                    self.answering = true;
+                    // Whatever becomes of the key, the field comes back.
+                    let over = Task::perform(tokio::time::sleep(ANSWERING), |()| cosmic::Action::App(Message::AskOver));
+                    return Task::batch([self.update(Message::AskAnswer(yes)), over]);
+                }
+            }
+            Message::AskOver => {
+                if std::mem::take(&mut self.answering) {
+                    return focus_password();
                 }
             }
             Message::AskAnswer(yes) => {
