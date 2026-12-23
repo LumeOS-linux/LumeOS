@@ -5843,11 +5843,6 @@ async fn run_claude_skydive_loop(
             log_without_words(&kind.map_or("plan".into(), |kind| format!("{kind:?} step")), error);
         }
         match result {
-            Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
-                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
-                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
-                break;
-            }
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
