@@ -309,10 +309,16 @@ impl App {
     /// The window's colours, and which of the two looks its parts have.
     fn look(&self) -> view::Look {
         if lume_ui::tokens::now().nevoa() {
-            view::Look::of(&self.palette, self.lights.active)
+            view::Look::of(&self.palette, self.active_window())
         } else {
             view::Look::current()
         }
+    }
+
+    /// Whether the window looks like the one in use. Its own menu is a surface
+    /// that takes the keyboard from it, and is still of it.
+    fn active_window(&self) -> bool {
+        self.lights.active || (lume_ui::tokens::now().nevoa() && self.popup.is_some())
     }
 
     fn doc(&self) -> &Doc {
@@ -1520,7 +1526,9 @@ impl App {
             }
             Message::ContextMenu(open) => {
                 let at = self.context_at.take();
-                if !open {
+                // The right button elsewhere, with the menu open: it opens there.
+                let there = lume_ui::tokens::now().nevoa() && at.is_some();
+                if !open && !there {
                     // A press on the text closes a popup menu, as the scrim
                     // of the menu drawn in the window does.
                     self.context_open = false;
@@ -1729,6 +1737,29 @@ mod tests {
         look_and_save(&mut app, Duration::ZERO);
         assert!(copy.exists());
         cosmic_edit::write::discard(&copy);
+    }
+
+    /// The menu takes the keyboard from the window, whose bar stays as it was.
+    #[test]
+    fn the_window_is_the_one_in_use_while_its_menu_is_open() {
+        let nevoa = lume_ui::tokens::now().nevoa();
+        let mut app = app_with_typed(&["typed\n"]);
+        assert!(app.active_window());
+        app.popup = Some(popup::Popup { id: window::Id::unique(), kind: popup::Kind::Context { has_selection: false } });
+        app.lights.active = false;
+        assert_eq!(app.active_window(), nevoa);
+        app.popup = None;
+        assert!(!app.active_window());
+    }
+
+    /// Where to go to a line is not the search: its button is not lit.
+    #[test]
+    fn only_the_search_lights_its_button() {
+        let mut app = app_with_typed(&["typed\n"]);
+        let _ = app.update(Message::Find(find::Message::OpenGoToLine));
+        assert!(app.find.is_open() && !app.find.is_find_open());
+        let _ = app.update(Message::Find(find::Message::OpenReplace));
+        assert!(app.find.is_find_open());
     }
 
     #[test]

@@ -111,10 +111,10 @@ fn flat<'a, M: Clone + 'static>(
     focus::named(button, name, set.control.radius_small, &p)
 }
 
-/// One of the bar's.
+/// One of the bar's, its sign as heavy as Files' are there.
 fn tool<'a>(icon: Symbol, name: &'static str, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
     let side = tokens::now().control.height;
-    flat(symbol(icon, size, Style::Row.weight()).into(), name, (side, side), on, press, p).in_bar().into()
+    flat(symbol(icon, size, Style::Body.weight()).into(), name, (side, side), on, press, p).in_bar().into()
 }
 
 /// A chevron for a button, which takes no character for its icon.
@@ -130,7 +130,7 @@ impl App {
     /// The window: its bar from side to side, under it the sidebar and the
     /// page, with `page`'s parts one under the other.
     pub(crate) fn nevoa_window<'a>(&'a self, page: Vec<Element<'a, Message>>, look: &Look, p: &Palette, now: Instant) -> Element<'a, Message> {
-        let (beside, focused) = (self.sidebar.width(now), self.lights.active);
+        let (beside, focused) = (self.sidebar.width(now), self.active_window());
         // With the frame that draws them, and before they are made.
         if let Some(id) = self.core.main_window_id() {
             if beside > 0.0 {
@@ -159,7 +159,7 @@ impl App {
         let doc = self.doc();
         // What the bar draws takes it by itself; this is what is put in it.
         let (solid, p) = (*p, &on_glass(p));
-        let of_name = if self.lights.active { p.fg } else { p.fg_subtle };
+        let of_name = if self.active_window() { p.fg } else { p.fg_subtle };
         let mut name = widget::row::with_capacity(2).push(one_line(&doc.title, Style::Body, true).class(ink(of_name)));
         if doc.dirty {
             name = name.push(one_line(" — Edited", Style::Body, false).class(ink(p.fg_subtle)));
@@ -181,12 +181,12 @@ impl App {
             tool(sym::FOLDER, "Open", 16.0, self.recent.is_open(), Message::Recent(recent::Message::Toggle), p),
             tool(sym::SQUARE_AND_ARROW_DOWN, "Save", 16.0, false, Message::Save, p),
             room().into(),
-            tool(sym::MAGNIFYINGGLASS, "Find", 14.5, self.find.is_open(), Message::FindToggle, p),
+            tool(sym::MAGNIFYINGGLASS, "Find", 14.5, self.find.is_find_open(), Message::FindToggle, p),
             room().into(),
-            tool(sym::ELLIPSIS, "More", 15.0, menu, Message::MenuToggle, p),
+            tool(sym::ELLIPSIS, "More", 16.0, menu, Message::MenuToggle, p),
         ])
         .spacing(2);
-        window::bar(self.lights, solid, |event| match event {
+        window::bar(lume_ui::lights::State { active: self.active_window(), ..self.lights }, solid, |event| match event {
             window::Event::Lights(event) => Message::Lights(event),
             window::Event::Menu => Message::WindowMenu,
             window::Event::Drag => Message::Drag,
@@ -211,7 +211,7 @@ impl App {
         });
         let dirty: Vec<bool> = self.docs.iter().map(|doc| doc.dirty).collect();
         let dot = p.control.ink_3;
-        let strip = tabs::tabs(items.collect(), self.tab_motion.edges(now), *p).shared().focused(self.lights.active).wrap(move |i, tab| {
+        let strip = tabs::tabs(items.collect(), self.tab_motion.edges(now), *p).shared().focused(self.active_window()).wrap(move |i, tab| {
             // At its left end, what is not saved.
             let mark: Element<'_, Message> = if dirty.get(i) == Some(&true) { dotted(dot) } else { widget::Space::new().into() };
             let mark = container(mark).center_y(set.height).padding(Padding { left: set.pad_x, ..Padding::ZERO });

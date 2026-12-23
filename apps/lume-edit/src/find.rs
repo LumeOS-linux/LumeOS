@@ -152,7 +152,8 @@ impl Find {
         self.mode != Mode::Closed
     }
 
-    fn is_find_open(&self) -> bool {
+    /// Whether what is open is the search, and not where to go to a line.
+    pub fn is_find_open(&self) -> bool {
         matches!(self.mode, Mode::Find | Mode::Replace)
     }
 
