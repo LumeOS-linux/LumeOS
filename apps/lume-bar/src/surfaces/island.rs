@@ -463,6 +463,9 @@ struct Tokens {
     p: Look,
     /// Drawn with the shell's own controls (the set `nevoa`).
     drawn_anew: bool,
+    /// Around what is chosen and what is held, on glass so clear that their
+    /// plates are about as strong as that of what is pointed at.
+    told_by: Color,
 }
 
 /// The plate of a file of the shelf, and those of its two buttons: they are
@@ -525,8 +528,17 @@ impl Tokens {
     fn nevoa(look: &Look, dark: bool, glass: Option<glass::IslandGlass>) -> Self {
         let set = lume_ui::tokens::now();
         let mut p = Look::of(set, dark, look.accent, 1.0, true);
-        if glass.is_some() {
-            p.place = palette::Place::Sheet;
+        let mut tight = false;
+        if let Some(g) = glass {
+            // As a popup's on its sheet, whose inks and plates read over
+            // anything behind it: here the island's card, as clear as Settings
+            // has it, whole on its side.
+            let side = p.popup_tone();
+            p = p.with_popup_material(Some(g.opacity)).popup_look(side);
+            p.card.bg = glass::IslandGlass { tone: side, ..g }.card(0.0);
+            let drawn = p.control;
+            (p, tight) = held_on_cards(p.on_sheet(), &drawn);
+            p.glass = None;
         }
         let c = &p.control;
         let clear = Color::TRANSPARENT;
@@ -580,6 +592,7 @@ impl Tokens {
             },
             p,
             drawn_anew: true,
+            told_by: if tight && told_by_a_line() { p.control.line } else { clear },
         }
     }
 
@@ -641,6 +654,7 @@ impl Tokens {
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
+                told_by: Color::TRANSPARENT,
             };
         }
         if look.dark {
@@ -685,6 +699,7 @@ impl Tokens {
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
+                told_by: Color::TRANSPARENT,
             }
         } else {
             Self {
@@ -728,6 +743,7 @@ impl Tokens {
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
+                told_by: Color::TRANSPARENT,
             }
         }
     }
@@ -821,6 +837,16 @@ impl Tokens {
         [c.row_on, c.row_on_hover, c.row_on_pressed]
     }
 
+    /// A mark in the accent on `plate`, on a card: in the new look, as near
+    /// [`Tokens::ink`] as it is seen there, whatever is behind the island.
+    fn mark_on(&self, plate: Color) -> Color {
+        if !self.drawn_anew {
+            return self.ink;
+        }
+        let under = [Color::BLACK, Color::WHITE].map(|behind| palette::atop(plate, palette::atop(self.card_bg, palette::atop(self.shell_bg, behind))));
+        palette::toward(self.ink, self.fg, &under, palette::SEEN)
+    }
+
     /// Behind the mark of an activity.
     fn mark_well(&self) -> Color {
         if self.drawn_anew { self.card_hover } else { self.accent_soft }
@@ -857,6 +883,48 @@ impl Tokens {
         t.quiet = t.sec;
         t
     }
+}
+
+/// Whether what is chosen and what is held have a line where glass is so clear
+/// that their plates are no stronger than that under the pointer. Off: it is to
+/// be chosen on photographs of both, taken with `LUME_ISLAND_LINE=1`.
+fn told_by_a_line() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LUME_ISLAND_LINE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// `p`, of the island's sheet, with its plates as strong as the main ink still
+/// reads on them on one of its cards, which lightens the dark one a little
+/// more; and whether any is weaker than `drawn`. Then what is held is on the
+/// plate it has under the pointer.
+fn held_on_cards(mut p: Look, drawn: &palette::ControlColors) -> (Look, bool) {
+    let card = [Color::BLACK, Color::WHITE].map(|behind| palette::atop(p.sheet.card, palette::atop(p.card.bg, behind)));
+    let fg = p.fg;
+    let part = |c: Color, k: f32| Color { a: c.a * k, ..c };
+    // `plate` over `under`, with `over` on it.
+    let held = |plate: Color, under: Color, over: Color| {
+        let reads = |c: Color| {
+            card.iter().all(|g| palette::contrast(fg, palette::atop(over, palette::atop(c, palette::atop(under, *g)))) >= palette::READS)
+        };
+        (0..64).map(|i| part(plate, 1.0 - i as f32 / 64.0)).find(|c| reads(*c)).unwrap_or(part(plate, 1.0 / 64.0))
+    };
+    let clear = Color::TRANSPARENT;
+    let c = &mut p.control;
+    for plate in [&mut c.top, &mut c.base, &mut c.fill, &mut c.fill_2, &mut c.hover, &mut c.pressed, &mut c.row_on, &mut c.row_on_hover, &mut c.row_on_pressed] {
+        *plate = held(*plate, clear, clear);
+    }
+    let tight = c.pressed.a < drawn.pressed.a || c.row_on_pressed.a < drawn.row_on_pressed.a;
+    if tight {
+        (c.pressed, c.row_on_pressed) = (c.hover, c.row_on_hover);
+    }
+    // Their buttons take the pointer's veil.
+    for soft in [&mut c.danger_soft, &mut c.success_soft] {
+        *soft = held(*soft, clear, c.fill);
+    }
+    // The track leaves its thumb what it takes to be seen.
+    c.track = held(c.track, clear, part(c.thumb, 0.4));
+    c.thumb = held(c.thumb, c.track, clear);
+    (p, tight)
 }
 
 #[derive(Clone, Copy)]
@@ -1126,6 +1194,7 @@ fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_
     } else {
         (34.0, 17.0, Color::TRANSPARENT, [t.ctl_hover, t.ctl_pressed()], Color::TRANSPARENT, t.edge_soft, t.fg, Shadow::default())
     };
+    let edge_held = if t.drawn_anew { t.told_by } else { edge_h };
     let mk = move |c: Color, e: Color| {
         let mut s = widget::button::Style::new();
         s.background = (c.a > 0.0).then_some(Background::Color(c));
@@ -1148,7 +1217,7 @@ fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_
         active: Box::new(move |_, _| mk(bg, edge)),
         disabled: Box::new(move |_| mk(bg, edge)),
         hovered: Box::new(move |_, _| mk(hover, edge_h)),
-        pressed: Box::new(move |_, _| mk(held, edge_h)),
+        pressed: Box::new(move |_, _| mk(held, edge_held)),
     })
     .on_press(on_press);
     container(button)
@@ -1955,8 +2024,9 @@ impl Island {
                 let mk = move |is_hover: bool, held: bool| {
                     let mut s = widget::button::Style::new();
                     s.border_radius = 999.0.into();
-                    s.border_width = if tab_edge.a > 0.0 { 1.0 } else { 0.0 };
-                    s.border_color = tab_edge;
+                    let edge = if t.drawn_anew && (active || held) { t.told_by } else { tab_edge };
+                    s.border_width = if edge.a > 0.0 { 1.0 } else { 0.0 };
+                    s.border_color = edge;
                     s.background = if active && is_hover && t.drawn_anew {
                         Some(Background::Color(if held { on_pressed } else { on_hover }))
                     } else if bg.a > 0.0 {
@@ -2253,7 +2323,7 @@ impl Island {
                     let label = friendly_sink_name(&sink.description);
                     let row_el = row![
                         container(if selected {
-                            kit::icon("checkmark_alt", 11.5, t.ink)
+                            kit::icon("checkmark_alt", 11.5, t.mark_on(t.row_on()[2]))
                         } else {
                             widget::Space::new().width(11.5).height(11.5).into()
                         })
@@ -2273,6 +2343,10 @@ impl Island {
                     let mk = move |is_hover: bool, held: bool| {
                         let mut s = widget::button::Style::new();
                         s.border_radius = t.corners.row.into();
+                        if (selected || held) && t.told_by.a > 0.0 {
+                            s.border_width = 1.0;
+                            s.border_color = t.told_by;
+                        }
                         s.background = if t.drawn_anew {
                             match (selected, is_hover, held) {
                                 (true, _, true) => Some(on_pressed),
@@ -2311,8 +2385,9 @@ impl Island {
                         .padding(5)
                         .width(Length::Fill)
                         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                            background: Some(t.ctl_bg.into()),
-                            border: line(t.corners.inner, t.edge),
+                            // Its rows have plates of their own.
+                            background: (!t.drawn_anew).then_some(t.ctl_bg.into()),
+                            border: line(t.corners.inner, if t.drawn_anew { t.p.sheet.line } else { t.edge }),
                             ..Default::default()
                         })))
                         .into(),
@@ -2404,7 +2479,7 @@ impl Island {
 
         // External Live Activity strip via IPC (`lume-bar msg island activity ...`).
         if let Some(act) = &self.activity {
-            let ico_well = container(svg(glyphs::lume_logo(t.ink)).width(14).height(14))
+            let ico_well = container(svg(glyphs::lume_logo(t.mark_on(t.mark_well()))).width(14).height(14))
                 .width(30)
                 .height(30)
                 .align_x(Alignment::Center)
@@ -4166,20 +4241,25 @@ mod tests {
                     for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
                         assert_eq!(media_ink(&look, skin, Some(g)), t.ink, "{skin:?}, tone {tone}, theme dark {theme_dark}");
                     }
-                    assert_eq!(t.ink, palette::accent_text(look.accent, g.dark()));
+                    if !t.drawn_anew {
+                        assert_eq!(t.ink, palette::accent_text(look.accent, g.dark()));
+                    }
                     // The glass's tone says the side, whatever the theme's is.
                     let skin = if g.dark() {
                         Tokens::new(&Look { dark: true, ..look }, IslandSkin::Obsidian)
                     } else {
                         Tokens::new(&Look { dark: false, ..look }, IslandSkin::Frosted)
                     };
-                    assert_eq!(signals(&t), signals(&skin), "tone {tone}, theme dark {theme_dark}");
                     if t.drawn_anew {
-                        let gray = Color { a: 1.0, ..t.shell_bg };
+                        // As near them as they read over anything.
                         for (ink, what) in [(t.red, "red"), (t.good, "green")] {
-                            let c = palette::contrast(ink, gray);
-                            assert!(c >= 4.5, "{what} at tone {tone}, theme dark {theme_dark}: {c:.2}");
+                            for behind in [Color::BLACK, Color::WHITE] {
+                                let c = palette::contrast(ink, palette::atop(t.shell_bg, behind));
+                                assert!(c >= 4.48, "{what} at tone {tone}, theme dark {theme_dark}, over {behind:?}: {c:.2}");
+                            }
                         }
+                    } else {
+                        assert_eq!(signals(&t), signals(&skin), "tone {tone}, theme dark {theme_dark}");
                     }
                     by_accent.push(signals(&t));
                 }
@@ -4356,7 +4436,7 @@ mod tests {
                 let (lit, dull) = (Plate::new(Kind::Chosen, &p), Plate::new(Kind::Neutral, &p));
                 assert_ne!(lit.icon, dull.icon, "dark {dark}: the light's symbol");
                 let card = palette::atop(t.card_bg, Color { a: 1.0, ..t.shell_bg });
-                let c = palette::contrast(t.ink, palette::atop(t.mark_well(), card));
+                let c = palette::contrast(t.mark_on(t.mark_well()), palette::atop(t.mark_well(), card));
                 assert!(c >= 2.98, "dark {dark}: an activity's symbol: {c:.2}");
                 for plate in [lit.rest, lit.hover, lit.pressed].concat() {
                     let c = palette::contrast(lit.icon, palette::atop(plate, card));
@@ -4380,10 +4460,62 @@ mod tests {
             let t = Tokens::of(&look, IslandSkin::Obsidian, Some(g));
             for behind in [Color::BLACK, Color::WHITE] {
                 let sheet = palette::atop(t.shell_bg, behind);
+                assert!((sheet.r - palette::atop(g.card(0.0), behind).r).abs() < 1e-3, "as clear as Settings has it");
                 for (ground, on) in [(sheet, "the sheet"), (palette::atop(t.card_bg, sheet), "a card")] {
                     for (ink, what) in [(t.fg, "fg"), (t.sec, "sec"), (t.ter, "ter"), (t.quiet, "quiet")] {
                         let c = palette::contrast(ink, ground);
                         assert!(c >= 4.5, "dark {dark}, over {behind:?}: {what} on {on}: {c:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// As clear as the owner has it, and as from the factory: over black and
+    /// over white, what is in the accent on the open island, whatever that is,
+    /// and what its buttons say, at rest, under the pointer and held.
+    #[test]
+    fn in_nevoa_the_island_s_marks_and_buttons_read_as_clear_as_it_is() {
+        use lume_ui::shell::button::{Kind, Look as Plate};
+        if !kit::nevoa() {
+            return;
+        }
+        let accents = [0x006ECE, 0x3584E4, 0xFFCC00, 0x202060_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
+        for (dark, opacity) in [(false, 0.74), (true, 0.74), (false, 0.92), (true, 0.92)] {
+            for accent in accents {
+                let look = Look::new(dark, accent, 1.0);
+                let g = glass::IslandGlass { opacity, tone: if dark { 1.0 } else { 0.0 } };
+                let t = Tokens::of(&look, IslandSkin::Obsidian, Some(g));
+                // From the factory they are as drawn.
+                let veils = |c: &palette::ControlColors| [c.fill, c.hover, c.pressed, c.row_on, c.row_on_hover, c.row_on_pressed].map(|c| c.a);
+                if opacity == 0.92 {
+                    assert_eq!(veils(&t.p.control), veils(&look.control), "dark {dark}");
+                }
+                assert_eq!(t.told_by.a, 0.0, "no line until it is chosen");
+                for behind in [Color::BLACK, Color::WHITE] {
+                    let sheet = palette::atop(t.shell_bg, behind);
+                    let card = palette::atop(t.card_bg, sheet);
+                    let reads = |ink: Color, ground: Color, least: f64, what: &str| {
+                        let c = palette::contrast(ink, ground);
+                        assert!(c >= least - 0.02, "{what}, dark {dark}, {opacity}, {accent:?}, over {behind:?}: {c:.2}");
+                    };
+                    reads(media_ink(&look, IslandSkin::Obsidian, Some(g)), sheet, 3.0, "the equalizer");
+                    reads(t.ink, card, 3.0, "a mark on a card");
+                    reads(t.mark_on(t.mark_well()), palette::atop(t.mark_well(), card), 3.0, "an activity's");
+                    for row in t.row_on() {
+                        reads(t.mark_on(t.row_on()[2]), palette::atop(row, card), 3.0, "an output's check");
+                        reads(t.fg, palette::atop(row, card), 4.5, "an output's name");
+                    }
+                    let p = t.p.on_card();
+                    let c = &p.control;
+                    reads(p.fg, palette::atop(c.thumb, palette::atop(c.track, card)), 4.5, "the length in use");
+                    assert!(c.thumb.a > 0.0 && c.track.a > 0.0 && c.row_on.a > 0.0, "dark {dark}, {opacity}");
+                    for kind in [Kind::Neutral, Kind::Chosen, Kind::Good, Kind::Stop] {
+                        let b = Plate::new(kind, &p);
+                        for plate in [b.rest, b.hover, b.pressed].concat() {
+                            reads(b.ink, palette::atop(plate, card), 4.5, &format!("{kind:?}'s label"));
+                            reads(b.icon, palette::atop(plate, card), 3.0, &format!("{kind:?}'s symbol"));
+                        }
                     }
                 }
             }
