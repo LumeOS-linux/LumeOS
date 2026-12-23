@@ -124,7 +124,7 @@ impl Page {
         let look = &ctx.look;
         let s = &self.status;
         let two_lines = |title: String, bold: bool, sub: String| -> Element<'a, Msg> {
-            widget::column::with_children(vec![
+            crate::widgets::words(widget::column::with_children(vec![
                 text::<Msg>(
                     title,
                     crate::widgets::FONT_ROW,
@@ -137,9 +137,8 @@ impl Page {
                     .wrapping(Wrapping::None)
                     .into(),
             ])
-            .spacing(1)
-            .width(Length::Fill)
-            .into()
+            .spacing(if nevoa() { lume_ui::tokens::now().group.detail_gap } else { 1.0 })
+            .width(Length::Fill))
         };
         let new = nevoa();
         let line = |icon: &str, first: bool, connected: bool, body: Element<'a, Msg>, toggle: Msg| -> Element<'a, Msg> {

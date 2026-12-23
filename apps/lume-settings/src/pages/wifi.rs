@@ -844,7 +844,7 @@ impl Page {
     fn active_card_new<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let header = widget::row::with_children(vec![
             symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, widgets::chosen_ink(look)),
-            clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg)),
+            widgets::words(clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg))),
             widgets::text_button("Disconnect").compact().view(Some(Msg::Disconnect), look),
         ])
         .spacing(lume_ui::tokens::now().group.row_gap)
@@ -872,7 +872,7 @@ impl Page {
                 .spacing(t.row_gap)
                 .align_y(Alignment::Center)
                 .push(symbolic_icon(signal_icon_path(net.signal), 18, look.fg))
-                .push(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg)));
+                .push(widgets::words(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg))));
             if self.connecting_ssid.as_deref() == Some(net.ssid.as_str()) {
                 row = row.push(label("Connecting…", widgets::FONT_SUB, accent));
             }
@@ -892,7 +892,7 @@ impl Page {
             };
             let row = widget::row::with_children(vec![
                 symbolic_icon(icon, 12, accent),
-                widgets::styled::<Msg>(says, Style::Callout, true, accent).wrapping(Wrapping::None).into(),
+                widgets::words(widgets::styled::<Msg>(says, Style::Callout, true, accent).wrapping(Wrapping::None)),
             ])
             .spacing(6)
             .align_y(Alignment::Center);

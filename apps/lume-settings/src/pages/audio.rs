@@ -519,7 +519,7 @@ impl Page {
         .into();
 
         if nevoa() {
-            return card(vec![out_block, widget::container(notif_block).padding([4, 0]).into()], look);
+            return card(vec![out_block, crate::widgets::words(notif_block)], look);
         }
         let divider = widget::container(fill(look.row_divider, Length::Fill, 1)).padding([6, 0]);
         let col = widget::column::with_children(vec![out_block, divider.into(), notif_block]).spacing(4).width(Length::Fill);

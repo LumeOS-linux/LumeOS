@@ -791,7 +791,7 @@ impl Page {
 
         let hero_row: Element<'a, Msg> = widget::row::with_children(vec![
             tile.into(),
-            widget::container(titles).width(Length::Fill).clip(true).into(),
+            widgets::words(widget::container(titles).width(Length::Fill).clip(true)),
             switch(powered, Msg::TogglePower, look),
         ])
         .spacing(12)
@@ -915,14 +915,9 @@ impl Page {
             text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
         }
 
-        // In the new look it is the words that make the row, with the group's
-        // padding over and under them: not what comes under the pointer.
-        let words_pad = if new { lume_ui::tokens::now().group.row_pad[0] } else { 0.0 };
-        let text_col = widget::container(text_col).padding([words_pad, 0.0]);
-
         let mut row_items: Vec<Element<'a, Msg>> = vec![
             disc.into(),
-            widget::container(text_col).width(Length::Fill).clip(true).into(),
+            widgets::words(widget::container(text_col).width(Length::Fill).clip(true)),
         ];
 
         if show_actions {
@@ -986,12 +981,11 @@ impl Page {
         let mut row = widget::row::with_children(row_items).spacing(gap).align_y(Alignment::Center);
         if new {
             // As tall as the rows of one line at least.
-            let strut = widget::Space::new().width(Length::Shrink).height(lume_ui::tokens::now().group.row_min_h);
-            row = widget::row::with_children(vec![strut.into(), row.width(Length::Fill).into()]).align_y(Alignment::Center);
+            row = widget::row::with_children(vec![widgets::row_strut(), row.width(Length::Fill).into()]).align_y(Alignment::Center);
         }
         let inner = widget::container(row)
         .width(Length::Fill)
-        .padding([0.0, pad])
+        .padding([if new { lume_ui::tokens::now().group.control_pad } else { 0.0 }, pad])
         .height(height)
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
