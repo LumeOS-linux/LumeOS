@@ -60,6 +60,10 @@ const AFTER_CARD: Duration = Duration::from_millis(40);
 /// events have caught up by then (focus.rs settles in 250 ms).
 const CATCH_UP: Duration = Duration::from_secs(1);
 
+/// After a window goes by its button the next one is under the pointer, its
+/// button too: the second press of a double click is not for it.
+const NEXT_PRESS: Duration = Duration::from_millis(300);
+
 /// Between two captures on Hyprland (which repaints the monitor per frame);
 /// `lume-comp` captures toplevels offscreen so it steps immediately (0 ms).
 const THUMB_STEP_HYPR: Duration = Duration::from_millis(16);
@@ -394,6 +398,8 @@ pub struct Switcher {
     /// the card moves under it, lights nothing until it moves.
     hovered: Option<usize>,
     hover_action: Option<(usize, QuickAction)>,
+    /// Until when the pointer's presses are for the window that went ([`NEXT_PRESS`]).
+    deaf: Option<Instant>,
     /// Where the pointer was last seen, since the card last changed its place.
     pointer: Option<Point>,
     /// The workspace it lists (or whose minimized windows), and its monitor: frozen at open.
@@ -441,6 +447,7 @@ impl Default for Switcher {
             hovered: None,
             hover_action: None,
             pointer: None,
+            deaf: None,
             target_ws: 1,
             target_monitor: -1,
             target_monitor_name: String::new(),
@@ -795,6 +802,11 @@ impl Switcher {
         }
     }
 
+    /// The button the pointer lights: none while it would not answer.
+    fn hot(&self) -> Option<(usize, QuickAction)> {
+        self.hover_action.filter(|(i, _)| self.hovered == Some(*i) && !self.is_deaf())
+    }
+
     /// The list changes, and the card with it: what is under the pointer now
     /// is not what it was put on.
     fn unlight(&mut self) {
@@ -854,6 +866,7 @@ impl Switcher {
         });
         self.prune_icons(|class| shared.sv.hypr.clients.iter().any(|c| c.class == class));
         self.hover_armed = false;
+        self.deaf = None;
         self.hover_origin = None;
         self.unlight();
         let first = shared.sv.focus.mru.first();
@@ -1039,6 +1052,33 @@ impl Switcher {
             hypr::activate_window(&address, origin).await;
             Msg::Nop
         })
+    }
+
+    /// The pointer pressed a window's button. A press that is not for it asks
+    /// for nothing, and puts nothing off.
+    fn by_button(&mut self, i: usize, kind: QuickAction, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        if self.is_deaf() {
+            return Task::none();
+        }
+        let list = self.list;
+        let task = match kind {
+            QuickAction::Close => self.close_entry(i, cx),
+            QuickAction::Minimize => self.minimize_entry(i, cx),
+        };
+        if self.list == list || !self.active {
+            return task;
+        }
+        self.deaf = Some(Instant::now() + NEXT_PRESS);
+        // Drawn again then: the button under the pointer may light.
+        let heard = cosmic::task::future(async move {
+            tokio::time::sleep(NEXT_PRESS).await;
+            Msg::Nop
+        });
+        Task::batch([task, heard])
+    }
+
+    fn is_deaf(&self) -> bool {
+        self.deaf.is_some_and(|until| Instant::now() < until)
     }
 
     fn close_entry(&mut self, i: usize, cx: &mut Cx<'_, '_>) -> Task<Msg> {
@@ -1316,7 +1356,7 @@ impl Switcher {
                 self.activate(self.selected, cx)
             }
             Msg::ActivateIndex(i) => {
-                if self.active && i < self.entries.len() {
+                if self.active && i < self.entries.len() && !self.is_deaf() {
                     self.activate(i, cx)
                 } else {
                     Task::none()
@@ -1359,8 +1399,8 @@ impl Switcher {
                 self.hover_action = a;
                 Task::none()
             }
-            Msg::CloseWindow(i) => self.close_entry(i, cx),
-            Msg::MinimizeWindow(i) => self.minimize_entry(i, cx),
+            Msg::CloseWindow(i) => self.by_button(i, QuickAction::Close, cx),
+            Msg::MinimizeWindow(i) => self.by_button(i, QuickAction::Minimize, cx),
             Msg::CloseSelected => {
                 let target = self.hovered.unwrap_or(self.selected);
                 self.close_entry(target, cx)
@@ -1550,7 +1590,7 @@ impl Switcher {
             selected: self.selected,
             active: self.active,
             hovered: self.hovered,
-            hover_action: self.hover_action.filter(|(i, _)| self.hovered == Some(*i)),
+            hover_action: self.hot(),
             quick_actions: self.profile.quick_actions,
             minimized,
             tag: if minimized { "Minimized" } else { self.slot.label() },
@@ -2043,6 +2083,46 @@ pub(super) mod tests {
         assert_eq!(after(SwitcherStyle::SpotlightList, 6, 1, 2), (Some(2), 4));
         assert_eq!(after(SwitcherStyle::TahoeCards, 13, 4, 6), (Some(6), 7));
         assert_eq!(after(SwitcherStyle::MacosIcons, 13, 4, 6), (Some(6), 7));
+    }
+
+    /// A double click on a window's button is for that window alone; a press
+    /// after it is for the next one. The keys are never held back.
+    #[test]
+    fn a_double_click_closes_one_window() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let open = || {
+            let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+            slot.surface = Switcher { entries: vec![an_entry(); 6], selected: 1, active: true, shown: true, ..Default::default() };
+            slot
+        };
+        for press in [Msg::CloseWindow(1), Msg::MinimizeWindow(1)] {
+            let mut slot = open();
+            slot.surface.profile.include_minimized = false;
+            let _ = slot.update(press.clone(), &shared);
+            assert_eq!(slot.surface.entries.len(), 5);
+            let until = slot.surface.deaf;
+            for again in [press.clone(), Msg::CloseWindow(1), Msg::MinimizeWindow(1), Msg::ActivateIndex(1)] {
+                let _ = slot.update(again, &shared);
+            }
+            assert!(slot.surface.active && slot.surface.entries.len() == 5, "{press:?} twice");
+            assert_eq!(slot.surface.deaf, until, "a press that is not heard puts nothing off");
+            // The next one's button does not look ready either.
+            slot.surface.hovered = Some(1);
+            slot.surface.hover_action = Some((1, QuickAction::Close));
+            assert_eq!(slot.surface.hot(), None);
+            slot.surface.deaf = Some(Instant::now());
+            assert_eq!(slot.surface.hot(), Some((1, QuickAction::Close)));
+            let _ = slot.update(press.clone(), &shared);
+            assert_eq!(slot.surface.entries.len(), 4, "{press:?} later");
+            let _ = slot.update(Msg::CloseSelected, &shared);
+            assert_eq!(slot.surface.entries.len(), 3, "the keys are heard");
+        }
+        // One that asks for nothing holds nothing back.
+        let mut slot = open();
+        slot.surface.entries[1].origin = Some(1);
+        let _ = slot.update(Msg::MinimizeWindow(1), &shared);
+        assert_eq!((slot.surface.entries.len(), slot.surface.deaf), (6, None));
     }
 
     /// Up and Down go by the grid of the monitor in use, whatever the columns
