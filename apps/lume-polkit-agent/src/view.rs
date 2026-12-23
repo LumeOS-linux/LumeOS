@@ -602,9 +602,16 @@ mod tests {
         if !lume_ui::tokens::now().nevoa() {
             return;
         }
-        for dark in [true, false] {
-            let accent = lume_ui::theme::accent(None, dark);
-            sheet(Palette::new(dark, accent, 1.0), |p| card(p, |p| {
+        let mut faint = Vec::new();
+        // The set's own accent, and some a user picks: a mid blue is the
+        // nearest to the plate in the dark, a yellow in the light.
+        for (accent, dark, opacity) in [None, Some("#006ECE"), Some("#F5C211"), Some("#808080")]
+            .into_iter()
+            .flat_map(|a| [(a, true), (a, false)])
+            .flat_map(|(a, dark)| [(a, dark, 1.0), (a, dark, 0.92)])
+        {
+            let look = Palette::new(dark, lume_ui::theme::accent(accent, dark), opacity);
+            sheet(look, |p| card(p, |p| {
                 let on = |picked, lit| row_plate(&p, picked, lit);
                 let all = [on(false, false), on(false, true), on(true, false), on(true, true)];
                 for (i, a) in all.iter().enumerate() {
@@ -615,12 +622,15 @@ mod tests {
                     let under = over(ground, plate, plate.a);
                     let seen = |ink: Color| contrast(over(under, ink, ink.a), under);
                     let (name, login, check) = (seen(p.fg), seen(p.subtle_on(p.control.row_on_hover)), seen(p.mark()));
-                    println!("dark={dark} name={name:.2} login={login:.2} check={check:.2}");
-                    assert!(name >= READS && login >= READS && check >= SEEN, "{dark} {name} {login} {check}");
+                    println!("{accent:?} dark={dark} {opacity} name={name:.2} login={login:.2} check={check:.2}");
+                    if name < READS || login < READS || check < SEEN {
+                        faint.push(format!("{accent:?} dark={dark} {opacity}: {name:.2} {login:.2} {check:.2}"));
+                    }
                 }
                 Element::<Msg>::from(Space::new())
             }));
         }
+        assert!(faint.is_empty(), "{faint:#?}");
     }
 
     #[test]
