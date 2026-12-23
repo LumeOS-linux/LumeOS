@@ -595,8 +595,38 @@ height = 28.0
 
 # `popup_transparency`. Agreed with lume-comp, which works out the glass for
 # a card this opaque (`Tint::BASE`): change both, and never live.
+#
+# The rest of the table is the glass itself: lume-comp has a copy of this
+# crate, draws by these values and tells their hash (`popup_glass::STAMP`) in
+# its answer to `popup_tones`. With another hash, or none, a popup is opaque
+# and asks for no glass.
 [popup_glass]
 opacity = 0.55
+# The card's gray, 0 to 255: what the client draws and the glass counts on.
+gray = { dark = 34.0, light = 246.0 }
+# As dark as the glass may be under a light card, and as light under a dark
+# one (luminance).
+floor = 0.52
+ceiling = 0.06
+saturation = 1.25
+# How much of its colour is kept past the floor and the ceiling, from where
+# what is bright is held back (luminance), and by how much.
+chroma = 0.35
+knee = 0.55
+bright = 0.40
+# The most opaque the glass's own tint gets.
+most = 0.95
+# Card and shadow are told apart by their alpha: a card has this much of
+# `opacity` at least, a shadow this much of that at most.
+card_share = 0.85
+shadow_share = 0.8
+# The least a menu lume-comp draws has without the material.
+menu_least = 0.68
+# The blur's step until Settings says (`popup_blur_strength`), and the grain.
+blur = 6.0
+grain = 0.03
+# The corner of a popup, which is the glass's.
+radius = 18.0
 
 # `shell_opacity`.
 [shell]
@@ -812,6 +842,12 @@ ink-2-dark = "#C6C8CD"
 ink-light = "#1A1B1E"
 ink-2-light = "#4C4E54"
 ink-bar-light = "#1A1B1E"
+
+[nevoa.popup_glass]
+opacity = 0.86
+gray = { dark = 31.0, light = 244.0 }
+saturation = 1.15
+radius = 24.0
 
 [nevoa.control]
 height = 30.0

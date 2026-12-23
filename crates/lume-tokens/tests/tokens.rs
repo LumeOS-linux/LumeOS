@@ -108,3 +108,21 @@ fn a_comment_changes_no_stamp_and_a_value_does() {
     assert_ne!(other, FILE);
     assert_ne!(stamp(FILE), stamp(&other));
 }
+
+/// The hash told to lume-comp is of its table alone, and of all of it.
+#[test]
+fn the_glass_has_a_hash_of_its_own() {
+    let stamp = |text: &str, visual: &str| {
+        let rust = generate(text, Some(visual)).unwrap();
+        let glass = &rust[rust.find("pub mod popup_glass").unwrap()..];
+        glass.split("STAMP: &str = \"").nth(1).unwrap()[..16].to_string()
+    };
+    let [today, nevoa] = ["hoje", "nevoa"].map(|v| stamp(FILE, v));
+    assert_ne!(today, nevoa);
+    assert_eq!(lume_tokens::values::popup_glass::STAMP, if VISUAL == "hoje" { &today } else { &nevoa });
+    assert_eq!(stamp(&FILE.replace("\nradius_ctl = 10.0", "\nradius_ctl = 11.0"), "hoje"), today, "another table's");
+    for (was, is) in [("\nfloor = 0.52", "\nfloor = 0.53"), ("gray = { dark = 34.0", "gray = { dark = 35.0"), ("\ngrain = 0.03", "\ngrain = 0.04")] {
+        assert!(FILE.contains(was), "{was}");
+        assert_ne!(stamp(&FILE.replace(was, is), "hoje"), today, "{was}");
+    }
+}
