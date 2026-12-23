@@ -1371,7 +1371,9 @@ impl Palette {
     /// is over what is behind it. How clear that is was chosen by the user: here
     /// the inks go as near the whole one as it takes to read on the worst there
     /// can be, and a plate under them is weakened where even the whole ink would
-    /// not. Itself where nothing shows through, and in `hoje`.
+    /// not. Under some 64 % in the dark theme, and 54 % in the light one, the
+    /// whole ink is under [`READS`] too: there it is what is written with.
+    /// Itself where nothing shows through, and in `hoje`.
     #[must_use]
     pub(crate) fn on_window(mut self, tint: Color) -> Palette {
         if !self.nevoa || tint.a >= 1.0 || self.place == Place::Window {
