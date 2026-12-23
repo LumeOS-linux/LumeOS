@@ -6033,6 +6033,7 @@ name = "lume-wm"
 version = "0.1.0"
 dependencies = [
  "log",
+ "lume-tokens",
  "serde",
  "serde_json",
  "tokio",
