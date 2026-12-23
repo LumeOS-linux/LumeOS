@@ -1450,6 +1450,44 @@ pub fn line<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> widge
     widget::container(content).padding([0.0, tokens::now().group.row_pad[1]]).center_y(height).width(Length::Fill)
 }
 
+/// A row of [`card_lines`] as tall as what is in it, and `height` at least.
+pub fn line_least<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> Element<'a, M> {
+    let pad = tokens::now().group.row_pad;
+    let strut = widget::Space::new().width(Length::Shrink).height((height - 2.0 * pad[0]).max(0.0));
+    let row = widget::row::with_children(vec![strut.into(), widget::container(content).width(Length::Fill).into()]);
+    widget::container(row.align_y(Alignment::Center)).padding(pad).width(Length::Fill).into()
+}
+
+/// A row as [`row`]'s, with what it is of (an icon, a tile) before its words.
+/// Each of these is of one line: a list's rows are all as tall.
+pub fn lead_row<'a, M: 'a>(
+    lead: impl Into<Element<'a, M>>,
+    title: impl Into<Cow<'a, str>> + 'a,
+    subtitle: Option<Cow<'a, str>>,
+    end: impl Into<Element<'a, M>>,
+    look: &Look,
+) -> Element<'a, M> {
+    use cosmic::iced::widget::text::{Ellipsize, EllipsizeHeightLimit};
+    let one = |t: widget::Text<'a, cosmic::Theme>| t.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+    let form = Form::now();
+    let mut words = widget::column::with_capacity(2)
+        .spacing(form.lines_gap)
+        .push(one(text::<M>(title, FONT_ROW, look.fg, WEIGHT_ROW)));
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        words = words.push(one(text::<M>(sub, FONT_SUB, look.fg_subtle, WEIGHT_BODY)));
+    }
+    widget::row::with_children(vec![lead.into(), widget::container(words).width(Length::Fill).clip(true).into(), end.into()])
+        .spacing(form.row_gap)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// What a card says instead of its rows.
+pub fn empty_line<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
+    let words = styled::<M>(s, lume_ui::text::Style::Callout, false, look.fg_subtle);
+    line_least(widget::container(words).center_x(Length::Fill), tokens::now().group.row_min_h)
+}
+
 /// The veil of a button with no plate of its own.
 fn veil_class(radius: cosmic::iced::border::Radius, look: &Look) -> cosmic::style::Button {
     let c = look.palette.control;
