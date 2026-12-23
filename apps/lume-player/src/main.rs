@@ -203,7 +203,9 @@ impl App {
     }
 
     fn paused(&self) -> bool {
-        self.media.as_ref().is_none_or(|m| m.paused() || m.video.eos())
+        // Not `eos()` too: played again from the end, it is over until a
+        // frame comes. The end itself pauses it.
+        self.media.as_ref().is_none_or(Media::paused)
     }
 
     fn has_video(&self) -> bool {
@@ -299,11 +301,12 @@ impl App {
     }
 
     /// The file gave an error: it stays, paused, under what is said of it.
-    fn failed(&mut self) {
+    fn failed(&mut self) -> Task<Message> {
         if let Some(media) = &mut self.media {
             media.fail();
         }
         self.publish();
+        self.show_controls()
     }
 
     fn seek_to(&mut self, secs: f64, exact: bool) {
@@ -586,12 +589,12 @@ impl App {
             Message::MissingPlugin(msg) => {
                 log::warn!("missing plugin: {msg:?}");
                 self.error = Some("A codec this file needs is not installed".into());
-                self.failed();
+                return self.failed();
             }
             Message::PlaybackError(err) => {
                 log::warn!("playback error: {err}");
                 self.error = Some(CANNOT_PLAY.into());
-                self.failed();
+                return self.failed();
             }
             Message::Tags(tags) => {
                 if self.meta.merge(&tags) {
