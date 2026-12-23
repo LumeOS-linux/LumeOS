@@ -690,8 +690,9 @@ impl App {
             }
             Message::FrameStep(forward) => {
                 if let Some(media) = &mut self.media {
-                    if forward { media.step_forward() } else { media.step_back() }
-                    self.position = media.position();
+                    let from = if media.paused() { self.position } else { media.position() };
+                    self.position = if forward { media.step_forward(from) } else { media.step_back(from) };
+                    dbus::seeked(self.position);
                 }
                 self.publish();
             }

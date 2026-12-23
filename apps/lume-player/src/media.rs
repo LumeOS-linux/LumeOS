@@ -170,23 +170,38 @@ impl Media {
         self.update_flags();
     }
 
-    /// One frame forward (paused), as mpv's `.`.
-    pub fn step_forward(&mut self) {
-        if self.has_video() {
-            self.set_paused(true);
-            self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
+    // Until the pipeline has settled after a seek or a step it does not know
+    // where it is, and `position` is 0. So these are told where they start,
+    // and say where that leads.
+
+    /// One frame forward from `from` (paused), as mpv's `.`.
+    pub fn step_forward(&mut self, from: f64) -> f64 {
+        if !self.has_video() {
+            return from;
         }
+        self.set_paused(true);
+        if self.video.eos() {
+            return from;
+        }
+        self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
+        (from + self.frame()).min(self.duration().max(from))
     }
 
-    /// One frame back (paused), as mpv's `,`: an exact seek a frame earlier.
-    pub fn step_back(&mut self) {
-        if self.has_video() {
-            self.set_paused(true);
-            let fps = self.video.framerate();
-            let frame = if fps.is_finite() && fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 };
-            let to = (self.position() - frame - 0.001).max(0.0);
-            self.seek(to, true);
+    /// One frame back from `from` (paused), as mpv's `,`: an exact seek.
+    pub fn step_back(&mut self, from: f64) -> f64 {
+        if !self.has_video() {
+            return from;
         }
+        self.set_paused(true);
+        let (start, inside) = frame_before(from, self.frame());
+        self.seek(inside, true);
+        start
+    }
+
+    /// How long a frame is shown.
+    fn frame(&self) -> f64 {
+        let fps = self.video.framerate();
+        if fps.is_finite() && fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 }
     }
 
     /// playbin's flags: video and audio always, text only with a subtitle on.
@@ -208,6 +223,13 @@ impl Media {
             Err(err) => log::warn!("failed to set playbin flags: {err}"),
         }
     }
+}
+
+/// Where the frame before the one at `from` starts, and a time well inside of
+/// it: at its very start, rounding could give the one before that.
+fn frame_before(from: f64, frame: f64) -> (f64, f64) {
+    let shown = (from / frame + 0.01).floor();
+    if shown < 1.0 { (0.0, 0.0) } else { ((shown - 1.0) * frame, (shown - 0.5) * frame) }
 }
 
 /// Whether nothing is left to be seen from `secs` on: a frame before the end
@@ -240,15 +262,31 @@ fn language_name(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::at_end;
+    use super::{at_end, frame_before};
 
     #[test]
     fn the_end_is_where_nothing_is_left() {
         assert!(at_end(525.0, 525.0) && at_end(530.0, 525.0));
         // The frame before, as `step_back` asks for it.
         for fps in [24.0, 30.0, 120.0, 240.0] {
-            assert!(!at_end(525.0 - 1.0 / fps - 0.001, 525.0), "{fps}");
+            assert!(!at_end(frame_before(525.0, 1.0 / fps).1, 525.0), "{fps}");
         }
         assert!(!at_end(520.0, 525.0) && !at_end(0.0, 0.1) && !at_end(0.0, 0.0));
+    }
+
+    #[test]
+    fn stepping_back_goes_through_every_frame() {
+        for fps in [10.0, 24000.0 / 1001.0, 30.0, 60.0, 240.0] {
+            let frame = 1.0 / fps;
+            let mut at = 1000.0 * frame;
+            for n in (0..1000).rev() {
+                let (start, inside) = frame_before(at, frame);
+                assert_eq!((inside / frame) as i32, n, "{fps}");
+                at = start;
+            }
+            assert_eq!(frame_before(at, frame), (0.0, 0.0));
+            // From inside of a frame too, as when it is paused while playing.
+            assert_eq!((frame_before(500.7 * frame, frame).1 / frame) as i32, 499, "{fps}");
+        }
     }
 }
