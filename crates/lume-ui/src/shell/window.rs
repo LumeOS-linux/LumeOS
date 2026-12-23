@@ -84,6 +84,14 @@ pub fn title_at(title_x: f32, arrows_w: f32) -> f32 {
     title_x.max(t.pad_x + t.button + 2.0 * t.gap + arrows_w)
 }
 
+/// Where something `width` wide begins in the `room` a bar leaves it, to be in
+/// the middle of the window and not of that room: `aside` is what the bar has
+/// before it and after it. It goes to a side only as far as it has to.
+pub fn centred(width: f32, room: f32, aside: [f32; 2]) -> f32 {
+    let window = aside[0] + room + aside[1];
+    ((window - width) / 2.0 - aside[0]).min(room - width).max(0.0)
+}
+
 /// The bar of a window: `state` is its focus and its buttons'.
 pub fn bar<'a, M: Clone + 'static>(state: lights::State, palette: Palette, on: impl Fn(Event) -> M + 'a) -> Bar<'a, M> {
     Bar {

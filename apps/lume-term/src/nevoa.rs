@@ -54,8 +54,6 @@ type Tabs = segmented_button::Model<segmented_button::SingleSelect>;
 /// The sessions' side, and the status bar.
 const SIDE_W: f32 = 220.0;
 const STATUS_H: f32 = 28.0;
-/// The bar's tabs, and what a tab dragged lights around them.
-const TABS_H: f32 = 32.0;
 const TAB_W: f32 = 200.0;
 const GHOST_H: f32 = 28.0;
 /// A dot before a name.
@@ -352,8 +350,7 @@ impl App {
         } else {
             // In the middle of the window: there are three buttons more at the
             // right end than at the left one.
-            let over = sidebar::on_glass(p);
-            let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { over.fg } else { over.fg_subtle }));
+            let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
             bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 3.0 * set.button + set.gap, ..Padding::ZERO }))
         };
         let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), *p, Message::MenuToggle);
@@ -364,19 +361,18 @@ impl App {
         let (items, edges) = self.tab_items(tabs, now);
         let names: Vec<_> = tabs.iter().map(|tab| (tab, tabs.text(tab).unwrap_or(NEW_TAB_TITLE).to_string())).collect();
         let (pane, look) = (self.pane_model.focused(), tab_dnd::Look::Nevoa(*p));
-        let strip = tabs::tabs(items, edges, *p).max_width(TAB_W).focused(self.lights.active).wrap(move |i, tab| match names.get(i) {
+        let lit = self.tab_drop.is_some().then(|| p.mark());
+        let ink = if self.lights.active { p.fg } else { p.fg_subtle };
+        let side = tokens::now().tab.track_h;
+        let add = small(icons::add(), "New Tab", (side, FIND_GLYPH), false, Message::TabNew, &Palette { fg: ink, ..*p });
+        // What `window::bar` has before the tabs, and after them with the ⋯.
+        let w = &tokens::now().window;
+        let aside = [w.pad_x + w.button + w.gap, w.pad_x + 4.0 * w.button + 2.0 * w.gap];
+        let strip = tabs::tabs(items, edges, *p).track(add, aside, lit).focused(self.lights.active).wrap(move |i, tab| match names.get(i) {
             Some((entity, name)) => tab_dnd::drop_zone(tab_dnd::drag_source(tab, pane, *entity, i, name.clone(), look), 1000 + i as u64, i),
             None => tab,
         });
-        let lit = self.tab_drop.is_some().then(|| sidebar::on_glass(p).mark());
-        let (width, radius) = (tokens::now().side.drop_w, tokens::now().sheet.card_radius);
-        container(strip)
-            .center_y(TABS_H)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                border: Border { radius: radius.into(), width: if lit.is_some() { width } else { 0.0 }, color: lit.unwrap_or(Color::TRANSPARENT) },
-                ..Default::default()
-            })))
-            .into()
+        strip.into()
     }
 
     /// The sessions at the window's side, on the bar's own sheet.

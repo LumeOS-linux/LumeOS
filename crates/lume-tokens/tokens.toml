@@ -812,6 +812,14 @@ close = 12.0
 close_button = 20.0
 close_gap = 8.0
 close_edge = 10.0
+# In a track (`Tabs::track`): how tall it is, what is between it and a tab and
+# between two of them, how wide each tab is, the least it gets before the track
+# scrolls, and what is between the track and the button after it.
+track_h = 30.0
+track_inset = 2.0
+track_w = 180.0
+track_least = 72.0
+track_after = 4.0
 
 # The fade at a scrolled list's edges (`shell::edge_fade`).
 [edge_fade]
