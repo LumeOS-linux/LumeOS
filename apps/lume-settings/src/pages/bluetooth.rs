@@ -920,7 +920,7 @@ impl Page {
         let status_empty = status_text.is_empty();
         let mut text_col = widget::column::with_capacity(2)
             .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 2.0 })
-            .push(text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None));
+            .push(widgets::on_a_line(text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW)));
         if !status_text.is_empty() {
             text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
         }

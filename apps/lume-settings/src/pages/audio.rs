@@ -478,7 +478,7 @@ impl Page {
         let out_header = widget::row::with_children(vec![
             label("Output volume", 13.0, look.fg),
             widget::container(
-                on_a_line(text::<Msg>(default_sink.map(|s| s.description.as_str()).unwrap_or(""), 11.0, look.fg_subtle, Weight::Normal)),
+                crate::widgets::on_a_line(text::<Msg>(default_sink.map(|s| s.description.as_str()).unwrap_or(""), 11.0, look.fg_subtle, Weight::Normal)),
             )
             .width(Length::Fill)
             .clip(true)
@@ -560,7 +560,7 @@ impl Page {
                 widget::row::with_children(vec![
                     radio_circle(is_default, sink.description.as_str(), Msg::SetDefaultSink(sink.name.clone()), look),
                     glyph(sink_glyph(kind), 18.0, look.fg),
-                    widget::container(on_a_line(text::<Msg>(sink.description.as_str(), 13.0, look.fg, name_weight)))
+                    widget::container(crate::widgets::on_a_line(text::<Msg>(sink.description.as_str(), 13.0, look.fg, name_weight)))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
@@ -613,7 +613,7 @@ impl Page {
                 let name = widget::row::with_children(vec![
                     radio_circle(is_default, src.description.as_str(), Msg::SetDefaultSource(src.name.clone()), look),
                     mic,
-                    widget::container(on_a_line(name))
+                    widget::container(crate::widgets::on_a_line(name))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
@@ -680,7 +680,7 @@ impl Page {
                         );
                 } else {
                     header = header.push(
-                        widget::container(on_a_line(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW)))
+                        widget::container(crate::widgets::on_a_line(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW)))
                             .width(Length::Fill)
                             .clip(true),
                     );
@@ -709,12 +709,6 @@ impl Page {
     pub fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([Subscription::run(shell_audio_changes), Subscription::run(extra_audio_changes)])
     }
-}
-
-/// A name on one line: where it does not fit it ends in `…`, and today it is
-/// cut there.
-fn on_a_line<'a>(name: widget::Text<'a, cosmic::Theme>) -> widget::Text<'a, cosmic::Theme> {
-    if nevoa() { crate::widgets::one_line(name) } else { name.wrapping(Wrapping::None) }
 }
 
 /// macOS Tahoe Sound slider: low-volume speaker button on the left (click to
