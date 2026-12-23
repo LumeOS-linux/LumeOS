@@ -22,7 +22,7 @@ use lume_ui::text::{Style as TextStyle, styled};
 
 use crate::{Look, glyphs};
 
-use super::bluetooth::{answers, asking, panel_column};
+use super::bluetooth::{answers, asking, at_least, panel_column};
 use super::kit::{self, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
 
@@ -463,12 +463,7 @@ impl Surface for Wifi {
         };
 
         // Ensure room for the centered password modal even when the list is short.
-        let base: Element<'a, Msg> = widget::row::with_children(vec![
-            widget::Space::new().width(0).height(MODAL_MIN_H).into(),
-            container(main_col).width(Length::Fill).into(),
-        ])
-        .width(Length::Fill)
-        .into();
+        let base = at_least(MODAL_MIN_H, container(main_col).width(Length::Fill).into());
 
         let modal = self.password_modal(look, ssid, busy);
         Stack::new().push(base).push(modal).width(Length::Fill).into()
@@ -1091,6 +1086,24 @@ impl Wifi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surfaces::bluetooth::tests::heights;
+
+    /// With one network the panel is shorter than what it asks: the buttons were cut off.
+    #[test]
+    fn the_prompt_has_its_room_over_a_short_list() {
+        let home = net::Ap { ssid: "Home".into(), signal: 80, secure: true, in_use: false, path: String::new() };
+        let on = Some((true, super::super::Services::default().net.wifi_enabled));
+        let mut wifi = Wifi { aps: vec![home], wifi_override: on, ..Wifi::default() };
+        let short = heights(&wifi).0;
+        assert!(short < MODAL_MIN_H, "{short}");
+        wifi.pending_ssid = Some("Home".into());
+        for wrong in [false, true] {
+            wifi.connect_error = wrong;
+            let (panel, prompt) = heights(&wifi);
+            assert_eq!(panel, MODAL_MIN_H);
+            assert!(prompt > 100.0 && prompt < panel, "wrong {wrong}: {prompt} in {panel}");
+        }
+    }
 
     #[test]
     fn a_cancelled_password_does_not_bring_the_prompt_back() {
