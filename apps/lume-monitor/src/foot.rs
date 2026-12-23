@@ -37,6 +37,8 @@ pub struct History {
     written: Line,
     received: Line,
     sent: Line,
+    cpu_heat: Line,
+    gpu_heat: Line,
 }
 
 impl History {
@@ -57,6 +59,8 @@ impl History {
         self.written.push(at, s.disk_rate.map(|r| r.1 as f32));
         self.received.push(at, s.network_rate.map(|r| r.0 as f32));
         self.sent.push(at, s.network_rate.map(|r| r.1 as f32));
+        self.cpu_heat.push(at, s.cpu_temperature);
+        self.gpu_heat.push(at, s.gpu_temperature);
     }
 }
 
@@ -64,6 +68,7 @@ impl History {
 #[derive(Debug, Default)]
 pub struct Drawn {
     tabs: [Kept; 6],
+    heat: Kept,
     cores: Kept,
 }
 
@@ -72,13 +77,15 @@ pub struct Drawn {
 pub enum Hover {
     /// A moment, in seconds after the boot.
     Moment(Point, f64),
+    /// The same, in the temperatures' graph.
+    Heat(Point, f64),
     Core(Point, usize),
 }
 
 impl Hover {
     pub fn point(self) -> Point {
         match self {
-            Hover::Moment(p, _) | Hover::Core(p, _) => p,
+            Hover::Moment(p, _) | Hover::Heat(p, _) | Hover::Core(p, _) => p,
         }
     }
 }
@@ -99,6 +106,7 @@ fn ceiling(max: f32) -> f32 {
 
 struct Shown<'a> {
     series: Vec<Series<'a>>,
+    min: f32,
     max: f32,
     stacked: bool,
     show: fn(f32) -> String,
@@ -116,41 +124,66 @@ fn watts(v: f32) -> String {
     format!("{v:.1} W")
 }
 
+fn degrees(v: f32) -> String {
+    format!("{v:.0} °C")
+}
+
+/// The machine's temperatures; None when it told none in the graph's time.
+fn heat<'a>(h: &'a History, look: &Look) -> Option<Shown<'a>> {
+    let lines = [("CPU", &h.cpu_heat, look.first), ("GPU", &h.gpu_heat, look.second)];
+    let series: Vec<_> = lines
+        .into_iter()
+        .filter(|(_, line, _)| line.last().is_some())
+        .map(|(name, line, color)| Series { name, line, color })
+        .collect();
+    // From a machine at rest to one that slows down by itself.
+    (!series.is_empty()).then_some(Shown { series, min: 35.0, max: 100.0, stacked: false, show: degrees })
+}
+
+fn fan(turns: u32) -> String {
+    if turns > 0 { format!("Fan {} rpm", fmt::count(turns.into())) } else { "Fan off".into() }
+}
+
 /// The graph a tab has.
 fn shown<'a>(tab: Tab, h: &'a History, s: &System, look: &Look) -> Shown<'a> {
     let of = |name, line, color| Series { name, line, color };
     match tab {
         Tab::Cpu => Shown {
             series: vec![of("System", &h.kernel, look.second), of("User", &h.user, look.first)],
+            min: 0.0,
             max: 100.0,
             stacked: true,
             show: percent,
         },
         Tab::Memory => Shown {
             series: vec![of("Used", &h.memory, pressure(s.pressure, look).1)],
+            min: 0.0,
             max: 100.0,
             stacked: false,
             show: percent,
         },
         Tab::Energy => Shown {
             series: vec![of("CPU + GPU", &h.power, look.first)],
+            min: 0.0,
             max: (h.power.max() / 10.0).ceil().max(1.0) * 10.0,
             stacked: false,
             show: watts,
         },
         Tab::Disk => Shown {
             series: vec![of("Read", &h.read, look.first), of("Written", &h.written, look.second)],
+            min: 0.0,
             max: ceiling(h.read.max().max(h.written.max())),
             stacked: false,
             show: rate,
         },
         Tab::Network => Shown {
             series: vec![of("Received", &h.received, look.first), of("Sent", &h.sent, look.second)],
+            min: 0.0,
             max: ceiling(h.received.max().max(h.sent.max())),
             stacked: false,
             show: rate,
         },
-        Tab::Gpu => Shown { series: vec![of("GPU", &h.gpu, look.first)], max: 100.0, stacked: false, show: percent },
+        Tab::Gpu => Shown { series: vec![of("GPU", &h.gpu, look.first)], min: 0.0, max: 100.0, stacked: false, show: percent },
     }
 }
 
@@ -162,8 +195,8 @@ pub fn tip(tab: Tab, h: &History, s: &System, look: &Look, hover: Hover) -> Opti
             let now = h.cores.get(i)?.last()?;
             Some((Vec::new(), Some(format!("Core {}: {}", i + 1, fmt::percent(now)))))
         }
-        Hover::Moment(_, at) => {
-            let shown = shown(tab, h, s, look);
+        Hover::Moment(_, at) | Hover::Heat(_, at) => {
+            let shown = if matches!(hover, Hover::Heat(..)) { heat(h, look)? } else { shown(tab, h, s, look) };
             let lines: Vec<_> = shown
                 .series
                 .iter()
@@ -323,26 +356,50 @@ pub struct Foot<'a, M> {
     pub look: &'a Look,
     pub scale: f32,
     pub on_moment: fn(Option<(Point, f64)>) -> M,
+    pub on_heat: fn(Option<(Point, f64)>) -> M,
     pub on_core: fn(Option<(Point, usize)>) -> M,
 }
 
 impl<'a, M: 'a> Foot<'a, M> {
     fn graph(&self, title: &'static str, notes: Vec<Element<'a, M>>, top: String) -> Element<'a, M> {
         let shown = shown(self.tab, self.history, self.system, self.look);
-        let mut notes = notes;
-        if shown.series.len() > 1 && !shown.stacked {
+        let named = shown.series.len() > 1 && !shown.stacked;
+        self.graph_of(title, shown, named, notes, top, &self.drawn.tabs[self.tab as usize], self.on_moment)
+    }
+
+    /// The temperatures and the fan, for a machine that tells them.
+    fn heat(&self) -> Option<Element<'a, M>> {
+        let shown = heat(self.history, self.look)?;
+        let top = degrees(shown.max);
+        let fan = self.system.fan.map(|turns| note(fan(turns), None, self.look)).into_iter().collect();
+        Some(self.graph_of("Temperature", shown, true, fan, top, &self.drawn.heat, self.on_heat))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn graph_of(
+        &self,
+        title: &'static str,
+        shown: Shown<'a>,
+        named: bool,
+        mut notes: Vec<Element<'a, M>>,
+        top: String,
+        kept: &'a Kept,
+        on_hover: fn(Option<(Point, f64)>) -> M,
+    ) -> Element<'a, M> {
+        if named {
             notes.extend(shown.series.iter().map(|s| note(s.name, Some((s.color, false)), self.look)));
         }
         notes.push(note(top, None, self.look));
         let graph = Graph {
             series: shown.series,
             now: self.history.now,
+            min: shown.min,
             max: shown.max,
             stacked: shown.stacked,
             grid: self.look.grid,
             scale: self.scale,
-            kept: &self.drawn.tabs[self.tab as usize],
-            on_hover: self.on_moment,
+            kept,
+            on_hover,
         };
         let body = widget::column::with_children(vec![
             heading(title, notes, self.look),
@@ -374,7 +431,7 @@ impl<'a, M: 'a> Foot<'a, M> {
 
     pub fn view(self) -> Element<'a, M> {
         let (s, look) = (self.system, self.look);
-        let degrees = |v: Option<f32>| fmt::or_none(v, |v| format!("{v:.0} °C"));
+        let degrees = |v: Option<f32>| fmt::or_none(v, degrees);
         let minutes = || note("Last 2 minutes", None, look);
         let share = |v: Option<f32>| fmt::or_none(v, fmt::percent);
         let cards: Vec<Element<'a, M>> = match self.tab {
@@ -420,7 +477,7 @@ impl<'a, M: 'a> Foot<'a, M> {
                 let b = s.battery.as_ref();
                 let none = || fmt::NONE.to_string();
                 let top = shown(self.tab, self.history, s, look).max;
-                vec![
+                let mut cards = vec![
                     numbers(
                         vec![
                             ("Battery", b.map_or_else(none, |b| format!("{} %", b.percent)), None),
@@ -437,7 +494,9 @@ impl<'a, M: 'a> Foot<'a, M> {
                         look,
                     ),
                     self.graph("Processor Power", vec![minutes()], format!("{top:.0} W")),
-                ]
+                ];
+                cards.extend(self.heat());
+                cards
             }
             Tab::Disk => {
                 let top = shown(self.tab, self.history, s, look).max;
@@ -533,6 +592,13 @@ mod tests {
         assert_eq!(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["User  10.0 %", "System  5.0 %"]);
         assert_eq!(when.as_deref(), Some("1 s ago"));
         assert_eq!(at(50.0), None, "nothing was read then");
+        let warm = |h: &History| tip(Tab::Energy, h, &s, &look, Hover::Heat(Point::ORIGIN, 104.0)).map(|t| t.0);
+        assert!(heat(&h, &look).is_none() && warm(&h).is_none(), "a machine that tells no temperature has no card of it");
+        h.push(&System { cpu_temperature: Some(61.6), ..system(104.0) });
+        assert_eq!(warm(&h).unwrap().iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["CPU  62 °C"]);
+        h.push(&System { gpu_temperature: Some(54.0), ..system(106.0) });
+        assert_eq!(heat(&h, &look).unwrap().series.iter().map(|s| s.name).collect::<Vec<_>>(), ["CPU", "GPU"]);
+        assert_eq!([0, 2400].map(fan), ["Fan off", "Fan 2,400 rpm"]);
         let core = tip(Tab::Cpu, &h, &s, &look, Hover::Core(Point::ORIGIN, 1)).unwrap();
         assert_eq!(core.1.as_deref(), Some("Core 2: 2.0 %"));
     }

@@ -227,6 +227,7 @@ enum Message {
     /// A character typed with the search not focused starts one.
     Type(String),
     Moment(Option<(Point, f64)>),
+    Heat(Option<(Point, f64)>),
     Core(Option<(Point, usize)>),
     Noop,
 }
@@ -375,6 +376,7 @@ impl cosmic::Application for App {
             look,
             scale: self.scale,
             on_moment: Message::Moment,
+            on_heat: Message::Heat,
             on_core: Message::Core,
         }
         .view();
@@ -648,6 +650,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::Moment(at) => self.hover = at.map(|(p, t)| foot::Hover::Moment(p, t)),
+            Message::Heat(at) => self.hover = at.map(|(p, t)| foot::Hover::Heat(p, t)),
             Message::Core(at) => self.hover = at.map(|(p, i)| foot::Hover::Core(p, i)),
             Message::Noop => {}
         }
