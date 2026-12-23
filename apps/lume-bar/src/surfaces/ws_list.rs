@@ -9,11 +9,12 @@ use std::path::PathBuf;
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{column, row};
 use cosmic::iced::font::{Font, Weight};
 use cosmic::iced::{Alignment, Border, Color, Length, Padding, mouse};
-use cosmic::widget::{self, container, image, mouse_area, svg, text};
+use cosmic::widget::{container, image, mouse_area, svg, text};
 use lume_shell_core::{desks, hypr, icons};
 use lume_ui::text::Style;
 use lume_ui::tokens;
@@ -193,12 +194,15 @@ impl Surface for WsList {
             head_left.push(self.render_icon(lead_class, 16.0, look.fg));
         }
         head_left.push(
-            skin.say(0, format!("Workspace {ws} · {lead_app}"), look.fg).into(),
+            // A long one ends in an ellipsis: the count beside it stays.
+            skin.say(0, format!("Workspace {ws} · {lead_app}"), look.fg)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .width(Length::Fill)
+                .into(),
         );
         let count_txt = if count == 1 { "1 window".to_string() } else { format!("{count} windows") };
         let header = row![
-            row(head_left).spacing(7).align_y(Alignment::Center),
-            widget::Space::new().width(Length::Fill),
+            row(head_left).spacing(7).align_y(Alignment::Center).width(Length::Fill),
             skin.say(1, count_txt, look.fg_subtle),
         ]
         .align_y(Alignment::Center)
