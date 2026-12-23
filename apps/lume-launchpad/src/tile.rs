@@ -48,6 +48,9 @@ pub struct TileGeometry {
     pub radius: f32,
     /// Between the icon and the label.
     pub gap: f32,
+    /// A line of the label, when the icon keeps its place whatever the label
+    /// takes. Without it the two are centered as one block.
+    pub line: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,9 +190,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
         Size::new(Length::Fixed(self.geometry.cell.width), Length::Fixed(self.geometry.cell.height))
     }
 
-    /// The icon over the label, centered as one block.
+    /// The icon over the label.
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, _limits: &layout::Limits) -> layout::Node {
-        let TileGeometry { cell, inset, gap, .. } = self.geometry;
+        let TileGeometry { cell, inset, gap, line, .. } = self.geometry;
         let room = Size::new((cell.width - 2.0 * inset - 8.0).max(0.0), (cell.height - 2.0 * inset - 16.0).max(0.0));
         let icon = self.icon.as_widget_mut().layout(
             &mut tree.children[0],
@@ -203,7 +206,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
             &layout::Limits::new(Size::ZERO, below),
         );
         let (i, l) = (icon.size(), label.size());
-        let top = ((cell.height - i.height - gap - l.height) / 2.0).max(0.0);
+        let top = match line {
+            Some(line) => ((cell.height - i.height - gap - line) / 2.0).round().max(inset),
+            None => ((cell.height - i.height - gap - l.height) / 2.0).max(0.0),
+        };
         layout::Node::with_children(
             cell,
             vec![

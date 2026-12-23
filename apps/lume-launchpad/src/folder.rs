@@ -22,7 +22,7 @@ use crate::icons::{IconCache, bespoke_svg};
 use crate::motion::FolderMotion;
 use crate::stage::{FolderStage, Plate, StagePaint, StagePiece};
 use crate::tile::{ICON_RADIUS, Role, Tile, TileGeometry};
-use crate::{Look, Message};
+use crate::{Look, Message, nevoa};
 
 /// Number of apps shown per mini-page inside an open folder modal (4×3).
 pub const FOLDER_PAGE_COLS: usize = 4;
@@ -235,11 +235,12 @@ pub fn closed_folder_icon<'a>(
 
 /// The closed tile's glass: what the open card starts as and ends as.
 fn closed_plate(look: Look) -> Plate {
-    Plate {
+    let today = Plate {
         fill: look.folder_tile_bg,
         edge: look.folder_tile_edge,
         shadow: Shadow { color: look.icon_shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 },
-    }
+    };
+    if nevoa::is_on() { nevoa::folder_plate(look, today) } else { today }
 }
 
 /// The open card's corners.
@@ -322,6 +323,7 @@ pub fn open_folder_modal<'a>(
     let cell_h = (grid_h / FOLDER_PAGE_ROWS as f32).floor();
     let icon_sz = (cell_w.min(cell_h) * 0.56).clamp(48.0, 74.0).round();
 
+    let (tile_radius, line) = if nevoa::is_on() { (nevoa::tile_radius(), Some(nevoa::label_line())) } else { (16.0, None) };
     let mut rows_col = column![].spacing(4.0).align_x(Alignment::Center);
     for r in 0..FOLDER_PAGE_ROWS {
         let mut r_row = row![].spacing(0.0).align_y(Alignment::Start);
@@ -341,7 +343,7 @@ pub fn open_folder_modal<'a>(
                 let tile = Tile::new(
                     icon,
                     label,
-                    TileGeometry { cell: Size::new(cell_w, cell_h), inset: 0.0, radius: 16.0, gap: 7.0 },
+                    TileGeometry { cell: Size::new(cell_w, cell_h), inset: 0.0, radius: tile_radius, gap: 7.0, line },
                     look.tile_paint(true),
                     Message::FolderTilePress { folder_id: folder.folder_id.clone(), app_id: app_id.clone() },
                     Message::OpenAppContextMenu { app_id: app_id.clone(), in_folder },

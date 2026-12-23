@@ -26,6 +26,7 @@ mod harness;
 mod hover;
 mod icons;
 mod motion;
+mod nevoa;
 mod pager;
 mod stage;
 mod tile;
@@ -112,6 +113,11 @@ static ICON_CLOSE: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|
     svg::Handle::from_memory(doc.as_bytes().to_vec())
 });
 
+/// A glyph in `color`.
+fn tinted(color: Color) -> cosmic::style::Svg {
+    cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(color) }))
+}
+
 fn main() -> cosmic::iced::Result {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
@@ -192,6 +198,8 @@ pub struct Look {
     pub menu_divider: Color,
     pub modal_shadow: Color,
     pub danger: Color,
+    /// The veil, when it is a sheet of the shell's and not the Launchpad's own.
+    pub sheet: Option<VeilPaint>,
 }
 
 /// Larger than any surface: the compositor keeps what fits.
@@ -218,6 +226,9 @@ impl Look {
 
     /// What lies over the blur. Opaque without it.
     fn veil(&self) -> VeilPaint {
+        if let Some(sheet) = self.sheet {
+            return sheet;
+        }
         let (top, middle, bottom) = match (self.is_glass(), self.dark) {
             (true, dark) => {
                 let tint = if dark { Color::from_rgb8(14, 17, 24) } else { Color::from_rgb8(235, 239, 247) };
@@ -265,7 +276,12 @@ impl Look {
         }
     }
 
-    fn read(cfg: &LaunchpadConfig) -> Self {
+    fn read(cfg: &LaunchpadConfig, p: &lume_ui::palette::Palette) -> Self {
+        let today = Self::today(cfg);
+        if nevoa::is_on() { Self { sheet: Some(nevoa::veil(p, today.is_glass())), ..nevoa::look(today, p) } } else { today }
+    }
+
+    fn today(cfg: &LaunchpadConfig) -> Self {
         let inputs = lume_ui::theme::read();
         let dark = inputs.dark;
         let accent = inputs.accent;
@@ -302,6 +318,7 @@ impl Look {
                 menu_divider: w(0.10),
                 modal_shadow: b(0.56),
                 danger: Color::from_rgb8(0xF8, 0x71, 0x71),
+                sheet: None,
             }
         } else {
             let ink = Color::from_rgba(0.078, 0.094, 0.129, 0.94);
@@ -332,6 +349,7 @@ impl Look {
                 menu_divider: b(0.09),
                 modal_shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.26),
                 danger: Color::from_rgb8(0xDC, 0x26, 0x26),
+                sheet: None,
             }
         }
     }
@@ -524,7 +542,7 @@ impl Application for Launchpad {
         lume_ui::scroll::set_display_scale(monitor.scale);
         motion::set_refresh(monitor.hz);
         let metrics = GridMetrics::compute(monitor.width, monitor.height, monitor.scale, config.density);
-        let look = Look::read(&config);
+        let look = Look::read(&config, &lume_ui::theme::current());
         let palette = lume_ui::theme::current();
         let animations_enabled = lume_ui::anim::shell_animations();
 
@@ -646,7 +664,7 @@ impl Application for Launchpad {
         keys: &[&'static str],
         new: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         if keys.contains(&"icon_theme") && !new.icon_theme.is_empty() {
             self.send_icon_theme(&new.icon_theme);
@@ -659,7 +677,7 @@ impl Application for Launchpad {
         _keys: &[&'static str],
         _new: &cosmic::cosmic_theme::ThemeMode,
     ) -> Task<Message> {
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         self.refresh_glass()
     }
@@ -722,13 +740,8 @@ impl Application for Launchpad {
             widget::Space::new().height(self.metrics.bottom_pad).into()
         } else {
             let page_count = self.cached_pages.len();
-            container(PageDots::new(
-                self.pager.clone(),
-                page_count,
-                self.page_stride(),
-                look.dark,
-                Message::GoToPage,
-            ))
+            let paint = if nevoa::is_on() { nevoa::dots(&self.palette) } else { pager::DotsPaint::today(look.dark) };
+            container(PageDots::new(self.pager.clone(), page_count, self.page_stride(), paint, Message::GoToPage))
             .width(Length::Fill)
             .height(self.metrics.bottom_pad)
             .align_x(Alignment::Center)
@@ -753,11 +766,12 @@ impl Application for Launchpad {
         let chevrons: Element<'_, Message> = if searching || page_count < 2 {
             nothing()
         } else {
-            let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - 20.0).max(0.0);
+            let paint = if nevoa::is_on() { nevoa::chevron(&self.palette) } else { pager::ChevronPaint::today(look.dark) };
+            let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - paint.side / 2.0).max(0.0);
             let inset = (self.metrics.side_pad * 0.5 - 20.0).clamp(14.0, 56.0);
             let chevron = |is_next: bool, shown: bool| {
                 let step = if is_next { 1 } else { -1 };
-                Chevron::new(is_next, look.dark, self.animations_enabled, Message::StepPage(step)).shown(shown)
+                Chevron::new(is_next, paint, self.animations_enabled, Message::StepPage(step)).shown(shown)
             };
             container(
                 row![
@@ -1495,7 +1509,7 @@ impl Launchpad {
             Message::ThemeChanged => {
                 self.config = LaunchpadConfig::read();
                 self.animations_enabled = lume_ui::anim::shell_animations();
-                self.look = Look::read(&self.config);
+                self.look = Look::read(&self.config, &lume_ui::theme::current());
                 self.read_palette();
                 self.recompute_grid();
                 self.refresh_glass()
@@ -1872,7 +1886,7 @@ impl Launchpad {
         self.arranged = None;
         self.sort_mode = self.store.sort_mode;
         self.animations_enabled = lume_ui::anim::shell_animations();
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         self.dock_favorites = dock::favorites();
         self.last_apps_sync = None;
@@ -1983,7 +1997,7 @@ impl Launchpad {
         // Reload live config, theme, font scale, dock pins, and monitor geometry.
         self.config = LaunchpadConfig::read();
         self.animations_enabled = lume_ui::anim::shell_animations();
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         self.dock_favorites = dock::favorites();
         if let Some(scale) = lume_ui::saved_text_scale() {
@@ -2489,17 +2503,21 @@ impl Launchpad {
 
     fn top_bar_view(&self, look: Look) -> Element<'_, Message> {
         let search_w = (self.monitor.width * 0.24).clamp(260.0, 380.0);
+        let submit_msg = if !self.search_rows.is_empty() {
+            Message::SearchTileActivate(self.search_selected)
+        } else {
+            Message::Nop
+        };
+        if nevoa::is_on() {
+            let items = nevoa::top_bar(&self.query, submit_msg, search_w, self.sort_mode, self.store.hidden.len(), self.palette);
+            return self.top_bar_frame(items);
+        }
         let sub = look.sub;
         let search_icon = svg(ICON_SEARCH.clone())
             .width(15)
             .height(15)
             .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(sub) })));
 
-        let submit_msg = if !self.search_rows.is_empty() {
-            Message::SearchTileActivate(self.search_selected)
-        } else {
-            Message::Nop
-        };
         let input = widget::text_input::inline_input("Search", self.query.as_str())
             .id(SEARCH_INPUT_ID.clone())
             .on_input(Message::SearchInput)
@@ -2625,8 +2643,12 @@ impl Launchpad {
             }
         }
 
+        self.top_bar_frame(bar_items)
+    }
+
+    fn top_bar_frame<'a>(&self, items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
         container(
-            row(bar_items)
+            row(items)
                 .spacing(12)
                 .align_y(Alignment::Center),
         )
@@ -2739,7 +2761,8 @@ impl Launchpad {
             .wrapping(Wrapping::WordOrGlyph)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
             .width(Length::Fixed((m.cell_w - 14.0).max(54.0)));
-        let geometry = TileGeometry { cell: Size::new(m.cell_w, m.cell_h), inset: 3.0, radius: 18.0, gap: 8.0 };
+        let (radius, line) = if nevoa::is_on() { (nevoa::tile_radius(), Some(nevoa::label_line())) } else { (18.0, None) };
+        let geometry = TileGeometry { cell: Size::new(m.cell_w, m.cell_h), inset: 3.0, radius, gap: 8.0, line };
         Tile::new(icon, label, geometry, look.tile_paint(picture), on_press, on_right_press)
             .animate(self.animations_enabled)
             .entrance(Rc::clone(&self.entrance))
@@ -2774,7 +2797,7 @@ impl Launchpad {
         let m = self.metrics;
         if self.search_rows.is_empty() {
             return container(
-                lume_ui::text::title3("No matching applications")
+                lume_ui::text::styled("No matching applications", lume_ui::text::Style::Title3, nevoa::is_on())
                     .class(cosmic::style::Text::Color(look.sub)),
             )
             .width(Length::Fill)
