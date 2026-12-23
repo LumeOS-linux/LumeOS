@@ -51,6 +51,7 @@ mod launch;
 mod layout;
 mod nevoa;
 mod prefs;
+mod sheets;
 mod shortcut;
 mod store;
 mod widgets;
@@ -2596,7 +2597,7 @@ impl Desktop {
         self.gallery_query.clear();
         lume_ui::tone::forget(GALLERY_NAMESPACE);
         // On the material or not as the desk draws them (`widgets::view`).
-        let material = self.widget_data(&[]).material().is_some();
+        let material = self.widget_data(&[]).as_the_desk();
         let in_use: Vec<(Kind, Span, bool)> = (0..self.screens.len())
             .filter(|i| self.screens[*i].base.is_some())
             .filter_map(|i| self.store.monitors.get(&self.key(i)))
@@ -3776,6 +3777,7 @@ impl Desktop {
             batteries: &self.batteries,
             palette: self.palette,
             solid: self.solid,
+            preview: false,
             lang: glass::Lang { words_pt: *PT, dates_pt: *TIME_PT },
         }
     }

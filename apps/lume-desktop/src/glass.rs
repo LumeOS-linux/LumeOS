@@ -22,7 +22,7 @@ const DESC: f64 = 494.0 / 2048.0;
 
 // After SF Pro, families most Linux systems have: without a match usvg tries
 // «serif» (Times New Roman) and, without that either, draws no text at all.
-const TEXT: &str = "SF Pro Text, Inter, Noto Sans, DejaVu Sans, Liberation Sans";
+pub const TEXT: &str = "SF Pro Text, Inter, Noto Sans, DejaVu Sans, Liberation Sans";
 const DISPLAY: &str = "SF Pro Display, Inter, Noto Sans, DejaVu Sans, Liberation Sans";
 const ROUNDED: &str = "SF Pro Rounded, Inter, Noto Sans, DejaVu Sans, Liberation Sans";
 /// The families after SF Pro, for the test without it.
@@ -125,7 +125,7 @@ impl Material {
 
 /// A number as the preview writes it: rounded to hundredths, as JS's
 /// `Math.round` does (halves up), without a trailing `.0`.
-fn n2(v: f64) -> String {
+pub fn n2(v: f64) -> String {
     let r = (v * 100.0 + 0.5).floor() / 100.0;
     let r = if r == 0.0 { 0.0 } else { r };
     format!("{r}")
@@ -134,7 +134,7 @@ fn n2(v: f64) -> String {
 /// Text for the SVG, in an element or an attribute: XML's five escaped, line
 /// breaks and tabs as spaces, and the control characters XML 1.0 refuses
 /// (one of them would make the whole document fail to parse) left out.
-fn esc(s: &str) -> String {
+pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -162,7 +162,7 @@ fn baseline(top: f64, lh: f64, size: f64) -> f64 {
     top + lh / 2.0 + size * (ASC - (ASC + DESC) / 2.0)
 }
 
-fn centre(cy: f64, size: f64) -> f64 {
+pub fn centre(cy: f64, size: f64) -> f64 {
     cy + size * (ASC - (ASC + DESC) / 2.0)
 }
 
@@ -380,14 +380,19 @@ pub enum Device {
 }
 
 fn glyph(kind: Device, cx: f64, cy: f64, c: Ink) -> String {
+    glyph_in(kind, cx, cy, &fill(c), &stroke(c))
+}
+
+/// The same, painted with the attributes `f` where it is filled and `s` where
+/// it is a line.
+pub fn glyph_in(kind: Device, cx: f64, cy: f64, f: &str, s: &str) -> String {
     let (w, h, body) = match kind {
         Device::Laptop => (
             22.0,
             16.0,
             format!(
                 "<rect x=\"3\" y=\"1.2\" width=\"16\" height=\"10.6\" rx=\"1.8\" fill=\"none\" {s} stroke-width=\"1.8\"/>\
-                 <path d=\"M1 14h20\" fill=\"none\" {s} stroke-width=\"2\" stroke-linecap=\"round\"/>",
-                s = stroke(c)
+                 <path d=\"M1 14h20\" fill=\"none\" {s} stroke-width=\"2\" stroke-linecap=\"round\"/>"
             ),
         ),
         Device::Mouse => (
@@ -395,8 +400,7 @@ fn glyph(kind: Device, cx: f64, cy: f64, c: Ink) -> String {
             20.0,
             format!(
                 "<rect x=\"1.2\" y=\"1.2\" width=\"11.6\" height=\"17.6\" rx=\"5.8\" fill=\"none\" {s} stroke-width=\"1.8\"/>\
-                 <path d=\"M7 4.5v3.5\" fill=\"none\" {s} stroke-width=\"1.8\" stroke-linecap=\"round\"/>",
-                s = stroke(c)
+                 <path d=\"M7 4.5v3.5\" fill=\"none\" {s} stroke-width=\"1.8\" stroke-linecap=\"round\"/>"
             ),
         ),
         Device::Keyboard => (
@@ -404,8 +408,7 @@ fn glyph(kind: Device, cx: f64, cy: f64, c: Ink) -> String {
             14.0,
             format!(
                 "<rect x=\"1\" y=\"1\" width=\"20\" height=\"12\" rx=\"2.4\" fill=\"none\" {s} stroke-width=\"1.7\"/>\
-                 <path d=\"M5 5h.01M8.5 5h.01M12 5h.01M15.5 5h.01M7 9.2h8\" fill=\"none\" {s} stroke-width=\"1.8\" stroke-linecap=\"round\"/>",
-                s = stroke(c)
+                 <path d=\"M5 5h.01M8.5 5h.01M12 5h.01M15.5 5h.01M7 9.2h8\" fill=\"none\" {s} stroke-width=\"1.8\" stroke-linecap=\"round\"/>"
             ),
         ),
         Device::Headset => (
@@ -413,26 +416,67 @@ fn glyph(kind: Device, cx: f64, cy: f64, c: Ink) -> String {
             18.0,
             format!(
                 "<path d=\"M2 12V9a7 7 0 0 1 14 0v3\" fill=\"none\" {s} stroke-width=\"1.8\" stroke-linecap=\"round\"/>\
-                 <rect x=\"1.2\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/><rect x=\"12.6\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/>",
-                s = stroke(c),
-                f = fill(c)
+                 <rect x=\"1.2\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/><rect x=\"12.6\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/>"
             ),
         ),
         Device::Other => (
             16.0,
             20.0,
-            format!("<rect x=\"1.2\" y=\"1.2\" width=\"13.6\" height=\"17.6\" rx=\"3\" fill=\"none\" {} stroke-width=\"1.8\"/>", stroke(c)),
+            format!("<rect x=\"1.2\" y=\"1.2\" width=\"13.6\" height=\"17.6\" rx=\"3\" fill=\"none\" {s} stroke-width=\"1.8\"/>"),
         ),
     };
     format!("<g transform=\"translate({} {})\">{body}</g>", n2(cx - w / 2.0), n2(cy - h / 2.0))
 }
 
 fn bolt(cx: f64, cy: f64, c: Ink) -> String {
-    format!("<g transform=\"translate({} {})\"><path d=\"M4.8 0 0.6 6.6h3l-.8 5.4 4.6-7H4.2z\" {}/></g>", n2(cx - 4.0), n2(cy - 6.0), fill(c))
+    format!("<g transform=\"translate({} {})\"><path d=\"{BOLT}\" {}/></g>", n2(cx - 4.0), n2(cy - 6.0), fill(c))
+}
+
+const BOLT: &str = "M4.8 0 0.6 6.6h3l-.8 5.4 4.6-7H4.2z";
+
+/// The same, in the colour of what it is in.
+pub fn bolt_path(cx: f64, cy: f64) -> String {
+    format!("<path d=\"{BOLT}\" transform=\"translate({} {})\"/>", n2(cx - 4.0), n2(cy - 6.0))
+}
+
+/// `words` with a capital only at the beginning.
+pub fn title(words: &str) -> String {
+    let mut chars = words.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
+}
+
+/// The words, and the dates, of `lang`.
+pub fn words(lang: Lang) -> &'static Words {
+    if lang.words_pt { &PT } else { &EN }
+}
+
+pub fn dates(lang: Lang) -> &'static Dates {
+    if lang.dates_pt { &PT_DATES } else { &EN_DATES }
+}
+
+/// The colours of the processor, the memory and the graphics.
+pub fn ring_colours(dark: bool) -> [&'static str; 3] {
+    inks(dark, false).ring.map(|c| c.hex)
+}
+
+/// At this much or less, a battery is about to end.
+pub const LOW: u8 = 20;
+
+/// The machine's own battery and then its devices'.
+pub fn every_battery(d: &Shown) -> Vec<Cell> {
+    let own = d.own.map(|o| Cell { device: Device::Laptop, pct: o.pct, name: String::new() });
+    own.into_iter().chain(d.devices.iter().cloned()).collect()
+}
+
+/// `body`, drawn in (x, y, w, h) of a card, as a document of its own.
+pub fn piece((x, y, w, h): (f64, f64, f64, f64), defs: &str, body: &str) -> Piece {
+    let (x, y, w, h) = even_out(x, y, w, h);
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"{x} {y} {w} {h}\"><defs>{defs}</defs>{body}</svg>");
+    Piece { x, y, w, h, svg }
 }
 
 /// The names of days and months, as `LC_TIME` says (the bar's rule).
-struct Dates {
+pub struct Dates {
     wd: [&'static str; 7],
     wd_short: [&'static str; 7],
     mo: [&'static str; 12],
@@ -457,33 +501,38 @@ const EN_DATES: Dates = Dates {
 };
 
 impl Dates {
-    fn weekday(&self, i: u32) -> &'static str {
+    pub fn weekday(&self, i: u32) -> &'static str {
         self.wd[i as usize % 7]
     }
 
-    fn short(&self, i: u32) -> &'static str {
+    /// The days' initials, Sunday first.
+    pub fn initials(&self) -> [&'static str; 7] {
+        self.ini
+    }
+
+    pub fn short(&self, i: u32) -> &'static str {
         self.wd_short[i as usize % 7]
     }
 
-    fn month(&self, m: u32) -> &'static str {
+    pub fn month(&self, m: u32) -> &'static str {
         self.mo[m as usize % 12]
     }
 
-    fn long(&self, day: u32, month0: u32) -> String {
+    pub fn long(&self, day: u32, month0: u32) -> String {
         if self.pt { format!("{day} de {}", self.month(month0)) } else { format!("{} {day}", self.month(month0)) }
     }
 }
 
 /// The widgets' words, as `LC_MESSAGES` says (the menus' rule).
-struct Words {
-    no_events: &'static str,
-    mem: &'static str,
-    sys: &'static str,
-    bat: &'static str,
+pub struct Words {
+    pub no_events: &'static str,
+    pub mem: &'static str,
+    pub sys: &'static str,
+    pub bat: &'static str,
     charging: &'static str,
     on_battery: &'static str,
     full: &'static str,
-    no_batteries: &'static str,
+    pub no_batteries: &'static str,
     battery: &'static str,
     pt: bool,
 }
@@ -528,9 +577,19 @@ impl Words {
         }
     }
 
+    /// What the first battery says of itself, and whether it charges.
+    pub fn status(&self, main: &Cell, own: Option<Own>, all: &[Cell]) -> (String, bool) {
+        match (main.device, own) {
+            (Device::Laptop, Some(o)) => {
+                ((if o.full { self.full } else if o.charging { self.charging } else { self.on_battery }).to_string(), o.charging && !o.full)
+            }
+            _ => (self.label(main, all), false),
+        }
+    }
+
     /// A battery's name: its kind, or its model when the kind does not say
     /// which one it is (another kind, or two of the same).
-    fn label(&self, b: &Cell, all: &[Cell]) -> String {
+    pub fn label(&self, b: &Cell, all: &[Cell]) -> String {
         let model = b.name.trim();
         let twins = all.iter().filter(|o| o.device == b.device).count() > 1;
         if !model.is_empty() && (b.device == Device::Other || twins) { model.to_string() } else { self.device(b.device).to_string() }
@@ -767,7 +826,7 @@ pub fn outline(w: f64, h: f64, p: &Params) -> String {
     )
 }
 
-fn document(w: f64, h: f64, defs: &str, body: &str) -> String {
+pub fn document(w: f64, h: f64, defs: &str, body: &str) -> String {
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><defs>{defs}</defs>\
          <g transform=\"translate({MARGIN} {MARGIN})\">{body}</g></svg>"
@@ -816,18 +875,13 @@ fn even_out(x: f64, y: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
 #[allow(clippy::too_many_arguments)]
 fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lang, split: bool) -> Parts {
     let k = inks(dark, p.material);
-    let t = if lang.words_pt { &PT } else { &EN };
-    let dt = if lang.dates_pt { &PT_DATES } else { &EN_DATES };
+    let (t, dt) = (words(lang), dates(lang));
     let mut pieces = Vec::new();
     // What changes with the numbers: a piece of its own when split, in the
     // document otherwise.
     let mut put = |s: &mut String, defs: &mut String, (x, y, pw, ph): (f64, f64, f64, f64), piece_defs: String, body: String| {
         if split {
-            let (x, y, pw, ph) = even_out(x, y, pw, ph);
-            let svg = format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pw}\" height=\"{ph}\" viewBox=\"{x} {y} {pw} {ph}\"><defs>{piece_defs}</defs>{body}</svg>"
-            );
-            pieces.push(Piece { x, y, w: pw, h: ph, svg });
+            pieces.push(piece((x, y, pw, ph), &piece_defs, &body));
         } else {
             *defs += &piece_defs;
             *s += &body;
@@ -1001,9 +1055,8 @@ fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lan
         }
         What::Battery => {
             s += &cap(pad, pad, t.bat, k.fg2, "");
-            let col = |pct: u8| if pct <= 20 { k.red } else { k.bat };
-            let mut all: Vec<Cell> = d.own.map(|o| Cell { device: Device::Laptop, pct: o.pct, name: String::new() }).into_iter().collect();
-            all.extend(d.devices.iter().cloned());
+            let col = |pct: u8| if pct <= LOW { k.red } else { k.bat };
+            let all = every_battery(d);
             if all.is_empty() {
                 s += &text(pad, bot - (p.body_px + 3.0), p.body_px + 3.0, p.body_px, 500, TEXT, k.fg2, &esc(t.no_batteries), "", "");
             } else if w == h {
@@ -1013,12 +1066,7 @@ fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lan
                 s += &ring(pad, top, 52.0, p.ring, main.pct, col(main.pct), k.track);
                 s += &glyph(main.device, pad + 26.0, top + 26.0, k.fg);
                 s += &pct(pad + 64.0, top + 5.0, 28.0, 26.0, k.fg, main.pct, "");
-                let (status, charging) = match (main.device, d.own) {
-                    (Device::Laptop, Some(o)) => {
-                        ((if o.full { t.full } else if o.charging { t.charging } else { t.on_battery }).to_string(), o.charging && !o.full)
-                    }
-                    _ => (t.label(main, &all), false),
-                };
+                let (status, charging) = t.status(main, d.own, &all);
                 if charging {
                     s += &bolt(pad + 64.0 + 4.0, top + 33.0 + 7.0, k.fg2);
                 }
@@ -1622,5 +1670,47 @@ mod tests {
         assert!(sys.contains("stroke-width=\"5\"") && sys.contains("stroke=\"#000000\" stroke-opacity=\"0.1\""));
         // Without it, what they were.
         assert!(content(What::Calendar, 360.0, 170.0, &A, &d, false, EN_ALL).contains("#1d1d1f"));
+    }
+
+    /// What today draws, byte for byte: every widget, at every size, on both
+    /// looks and in both themes, its pieces and its cards, as one number.
+    #[test]
+    fn today_every_document_is_the_one_it_was() {
+        let mut sum = 0xcbf2_9ce4_8422_2325_u64;
+        let mut add = |s: &str| {
+            for b in s.bytes().chain([0]) {
+                sum = (sum ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let full = shown();
+        let none = Shown { own: None, devices: Vec::new(), gpu: None, history: Vec::new(), ..shown() };
+        let mut low = Shown { own: Some(Own { pct: 9, charging: false, full: true }), cpu: 0, mem: 100, day: 6, ..shown() };
+        low.devices.extend([Device::Headset, Device::Other, Device::Mouse].map(|device| Cell { device, pct: 20, name: "A <b> & c".into() }));
+        let other = Shown { own: None, ..low.clone() };
+        for (w, h) in [(170.0, 170.0), (360.0, 170.0), (360.0, 360.0)] {
+            for (dark, p) in [(false, &A), (true, &A), (false, &M), (true, &M)] {
+                for what in [What::Clock, What::Calendar, What::System, What::Battery] {
+                    if h > 170.0 && what != What::Calendar {
+                        continue;
+                    }
+                    for (d, lang) in [(&full, PT_ALL), (&full, EN_ALL), (&none, GR08), (&low, EN_ALL), (&other, PT_ALL)] {
+                        add(&content(what, w, h, p, d, dark, lang));
+                        let split = parts(what, w, h, p, d, dark, lang);
+                        add(&split.base);
+                        for piece in &split.pieces {
+                            add(&format!("{} {} {} {}", piece.x, piece.y, piece.w, piece.h));
+                            add(&piece.svg);
+                        }
+                    }
+                }
+                add(&lift_shadow(w, h, p, dark));
+                add(&outline(w, h, p));
+            }
+            add(&card(w, h, &A, false));
+            add(&card(w, h, &A, true));
+            add(&material_card(w, h, &M, &Material::new(246.0 / 255.0, 0.335, 0.0)));
+            add(&material_card(w, h, &M, &Material::new(34.0 / 255.0, 1.0, 1.0)));
+        }
+        assert_eq!(sum, 0x0);
     }
 }

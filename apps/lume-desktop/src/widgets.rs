@@ -21,7 +21,7 @@ use lume_shell_core::system;
 use lume_ui::palette::Palette;
 use serde::{Deserialize, Serialize};
 
-use crate::glass;
+use crate::{glass, sheets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,6 +154,9 @@ pub struct Data<'a> {
     /// The popups are solid (`lume_ui::tone::popups_solid`), and so is the
     /// widgets' card: there is no glass under it.
     pub solid: bool,
+    /// A preview in the gallery: a card on its sheet, whose palette is then
+    /// `palette`.
+    pub preview: bool,
     /// The words by `LC_MESSAGES`, the dates by `LC_TIME` (as the bar's).
     pub lang: glass::Lang,
 }
@@ -171,6 +174,27 @@ impl Data<'_> {
         }
         let p = &self.palette;
         self.solid.then(|| of(p.with_popup_material(Some(1.0)).popup_look(p.popup_tone()))).flatten()
+    }
+
+    /// The sheet a widget is in the visual `nevoa`, and what it writes with;
+    /// None in the other one.
+    pub fn sheet(&self) -> Option<sheets::Look> {
+        if !crate::nevoa::on() {
+            return None;
+        }
+        if self.preview {
+            return Some(sheets::Look::preview(self.palette));
+        }
+        Some(match lume_ui::tone::look_for(lume_ui::palette::WIDGET_NAMESPACE, &self.palette) {
+            Some(look) => sheets::Look::desk(look, self.palette.popup_look(if look.dark { 1.0 } else { 0.0 })),
+            None => sheets::Look::desk(self.palette, self.palette),
+        })
+    }
+
+    /// Whether what is drawn is kept as the desk's own, apart from the
+    /// gallery's previews.
+    pub fn as_the_desk(&self) -> bool {
+        if crate::nevoa::on() { !self.preview } else { self.material().is_some() }
     }
 
     /// What a widget of `kind` and `span` shows, and nothing else: a tick
@@ -219,6 +243,8 @@ thread_local! {
     /// The cards drawn, one a size and look: a few, never let go. On the
     /// material, one a size and its last tone (a turn replaces it).
     static CARDS: RefCell<HashMap<(u32, u32, bool), svg::Handle>> = RefCell::new(HashMap::new());
+    /// In `nevoa`, the desk's and the gallery's (`Data::preview`).
+    static SHEETS: RefCell<HashMap<(u32, u32, bool), (sheets::Look, svg::Handle)>> = RefCell::new(HashMap::new());
     static MATERIAL_CARDS: RefCell<HashMap<(u32, u32), (glass::Material, svg::Handle)>> = RefCell::new(HashMap::new());
     /// Each kind, size and look's content as last drawn (on the material or
     /// not: the gallery's previews are not, the desk's may be, and each
@@ -246,6 +272,7 @@ pub fn keep_only(in_use: &[(Kind, Span, bool)]) {
     CONTENT.with_borrow_mut(|m| m.retain(|k, _| in_use.contains(k)));
     CARDS.with_borrow_mut(|m| m.retain(|(w, h, _), _| sized(false, *w, *h)));
     MATERIAL_CARDS.with_borrow_mut(|m| m.retain(|(w, h), _| sized(true, *w, *h)));
+    SHEETS.with_borrow_mut(|m| m.retain(|(w, h, preview), _| sized(!*preview, *w, *h)));
 }
 
 fn card(w: f64, h: f64, dark: bool, material: Option<glass::Material>) -> svg::Handle {
@@ -266,6 +293,31 @@ fn card(w: f64, h: f64, dark: bool, material: Option<glass::Material>) -> svg::H
     })
 }
 
+/// [`card`] of a sheet of `nevoa`.
+fn sheet_card(w: f32, h: f32, preview: bool, look: &sheets::Look) -> svg::Handle {
+    SHEETS.with_borrow_mut(|m| match m.get(&(w as u32, h as u32, preview)) {
+        Some((was, handle)) if was == look => handle.clone(),
+        _ => {
+            let handle = svg::Handle::from_memory(sheets::card(f64::from(w), f64::from(h), look).into_bytes());
+            m.insert((w as u32, h as u32, preview), (*look, handle.clone()));
+            handle
+        }
+    })
+}
+
+/// [`content`] on a sheet of `nevoa`.
+fn sheet_content(kind: Kind, span: Span, d: &Data, look: &sheets::Look) -> (svg::Handle, Vec<(Rectangle, svg::Handle)>) {
+    let (size, shown) = (span.size(), d.shown(kind, span));
+    let key = key_of(&(look.written(), d.lang, &shown));
+    kept((kind, span, !d.preview), key, || sheets::parts(what(kind), f64::from(size.width), f64::from(size.height), look, &shown, d.lang))
+}
+
+fn key_of(what: &impl Hash) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn content(kind: Kind, span: Span, d: &Data, material: Option<glass::Material>) -> (svg::Handle, Vec<(Rectangle, svg::Handle)>) {
     let size = span.size();
     let (w, h) = (f64::from(size.width), f64::from(size.height));
@@ -275,17 +327,19 @@ fn content(kind: Kind, span: Span, d: &Data, material: Option<glass::Material>) 
         None => (d.palette.dark, &glass::A),
     };
     let shown = d.shown(kind, span);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (dark, look.material, d.lang, &shown).hash(&mut hasher);
-    let key = hasher.finish();
-    let slot = (kind, span, material.is_some());
+    let key = key_of(&(dark, look.material, d.lang, &shown));
+    kept((kind, span, material.is_some()), key, || glass::parts(what(kind), w, h, look, &shown, dark, d.lang))
+}
+
+/// What was drawn last in `slot`, if it was of `key`; else what is drawn now.
+fn kept(slot: (Kind, Span, bool), key: u64, draw: impl FnOnce() -> glass::Parts) -> (svg::Handle, Vec<(Rectangle, svg::Handle)>) {
     CONTENT.with_borrow_mut(|m| {
         if let Some(x) = m.get(&slot)
             && x.key == key
         {
             return (x.base.clone(), x.pieces.clone());
         }
-        let parts = glass::parts(what(kind), w, h, look, &shown, dark, d.lang);
+        let parts = draw();
         let pieces: Vec<(Rectangle, svg::Handle)> = parts
             .pieces
             .into_iter()
@@ -317,14 +371,16 @@ pub fn view<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data) -> Element
 /// the card rises, not in that first frame.
 pub fn lifted<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data, lift: Option<f32>) -> Element<'a, M> {
     let size = span.size();
-    let material = d.material();
-    let card = card(f64::from(size.width), f64::from(size.height), d.palette.dark, material);
-    let (base, pieces) = content(kind, span, d, material);
+    let (sheet, material) = (d.sheet(), d.material());
+    let (card, (base, pieces)) = match &sheet {
+        Some(look) => (sheet_card(size.width, size.height, d.preview, look), sheet_content(kind, span, d, look)),
+        None => (card(f64::from(size.width), f64::from(size.height), d.palette.dark, material), content(kind, span, d, material)),
+    };
     let (vw, vh) = (size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
     let mut layers: Vec<Element<'a, M>> = Vec::with_capacity(3 + pieces.len());
     if let Some(lift) = lift {
-        let dark = material.map_or(d.palette.dark, |m| m.dark());
-        let look = if material.is_some() { &glass::M } else { &glass::A };
+        let dark = sheet.map(|l| l.dark).or(material.map(|m| m.dark())).unwrap_or(d.palette.dark);
+        let look = if sheet.is_some() || material.is_some() { &glass::M } else { &glass::A };
         let key = (size.width as u32, size.height as u32, dark, look.material);
         let shadow = LIFTS.with_borrow_mut(|m| {
             m.entry(key)
@@ -379,6 +435,7 @@ mod tests {
             batteries,
             palette: Palette::new(false, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), 0.83),
             solid: false,
+            preview: false,
             lang: glass::Lang { words_pt: false, dates_pt: true },
         }
     }
