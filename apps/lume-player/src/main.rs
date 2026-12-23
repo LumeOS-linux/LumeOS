@@ -130,6 +130,7 @@ pub enum Message {
     Fullscreen(bool),
     ToggleFullscreen,
     Menu(Option<Menu>),
+    PointerEntered,
     PointerMoved(f32),
     HideControls,
     ControlsHover(bool),
@@ -429,6 +430,8 @@ impl Application for App {
         // The header is ours (view), with the window's frame in it: the
         // compositor leaves `org.lumeos.*` windows to the app.
         core.window.show_headerbar = false;
+        // F11 is full screen here.
+        core.set_f11_maximizes(false);
         let mut app = App {
             core,
             media: None,
@@ -491,23 +494,7 @@ impl Application for App {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            event::listen_with(|event, status, _| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { modifiers, key, .. })
-                    if status == event::Status::Ignored =>
-                {
-                    Some(Message::Key(modifiers, key))
-                }
-                Event::Mouse(MouseEvent::CursorMoved { position }) => Some(Message::PointerMoved(position.x)),
-                Event::Mouse(MouseEvent::CursorLeft) => Some(Message::PreviewExit),
-                // Files dropped on the window become the queue.
-                Event::Window(window::Event::FileDropped(paths)) => {
-                    Some(Message::Open(paths.into_iter().filter_map(|p| url::Url::from_file_path(p).ok()).collect()))
-                }
-                Event::Mouse(MouseEvent::WheelScrolled { delta }) if status == event::Status::Ignored => {
-                    Some(Message::Scrolled(delta))
-                }
-                _ => None,
-            }),
+            event::listen_with(|event, status, _| heard(event, status)),
             dbus::subscription().map(Message::Dbus),
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
@@ -713,6 +700,7 @@ impl App {
                 }
                 return Task::batch([self.show_controls(), nevoa::show_chosen(self)]);
             }
+            Message::PointerEntered => return self.show_controls(),
             Message::PointerMoved(x) => {
                 self.cursor_x = x;
                 self.preview.set_pointer_x(x);
@@ -829,6 +817,29 @@ impl App {
 
 }
 
+/// What an event of the window is to the player.
+fn heard(event: Event, status: event::Status) -> Option<Message> {
+    match event {
+        Event::Keyboard(KeyEvent::KeyPressed { modifiers, key, .. })
+            if status == event::Status::Ignored =>
+        {
+            Some(Message::Key(modifiers, key))
+        }
+        Event::Mouse(MouseEvent::CursorMoved { position }) => Some(Message::PointerMoved(position.x)),
+        // Come in and still: no move is told, and the controls are wanted.
+        Event::Mouse(MouseEvent::CursorEntered) => Some(Message::PointerEntered),
+        Event::Mouse(MouseEvent::CursorLeft) => Some(Message::PreviewExit),
+        // Files dropped on the window become the queue.
+        Event::Window(window::Event::FileDropped(paths)) => {
+            Some(Message::Open(paths.into_iter().filter_map(|p| url::Url::from_file_path(p).ok()).collect()))
+        }
+        Event::Mouse(MouseEvent::WheelScrolled { delta }) if status == event::Status::Ignored => {
+            Some(Message::Scrolled(delta))
+        }
+        _ => None,
+    }
+}
+
 fn hide_after(delay: Duration) -> Task<Message> {
     cosmic::task::future(async move {
         tokio::time::sleep(delay).await;
@@ -885,5 +896,16 @@ mod tests {
         let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
         let _ = app.update(Message::PlaybackError("gst-stream-error-quark: Internal data stream error. (1)".into()));
         assert_eq!(app.error.as_deref(), Some(CANNOT_PLAY));
+    }
+
+    /// The pointer may come over the window in one step, and be still: the
+    /// first press is on a control that is seen.
+    #[test]
+    fn a_pointer_that_comes_in_shows_the_controls() {
+        let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
+        app.controls = false;
+        let message = heard(Event::Mouse(MouseEvent::CursorEntered), event::Status::Ignored).expect("it is heard");
+        let _ = app.update(message);
+        assert!(app.controls);
     }
 }
