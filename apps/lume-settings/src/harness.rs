@@ -1603,7 +1603,7 @@ fn a_secret_is_only_drawn_under_the_private_title() {
     };
     // The network asks for its password, and one is typed.
     let typed = |b: &mut Bench| {
-        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ok: false }));
+        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ended: Err(None) }));
         tell(b, w(wifi::Msg::PasswordInput("hunter2-f98".into())));
         std::thread::sleep(Duration::from_millis(260));
     };
@@ -1989,7 +1989,11 @@ fn sheets_snapshot() {
         (Section::Shortcuts, "conflito"),
         (Section::Wifi, "senha"),
         (Section::Wifi, "senha-erro"),
+        (Section::Wifi, "senha-permissao"),
+        (Section::Wifi, "senha-falha"),
         (Section::Wifi, "senha-longa"),
+        (Section::Wifi, "linha-permissao"),
+        (Section::Wifi, "linha-falha"),
         (Section::Wifi, "rede"),
         (Section::Wifi, "rede-aberta"),
         (Section::Bluetooth, "esquecer"),
@@ -2025,7 +2029,7 @@ fn sheets_snapshot() {
                 };
                 let _ = b.app.update(Message::Page(open));
             }
-            assert!(b.app.pages.has_modal(section), "{which}");
+            assert_eq!(b.app.pages.has_modal(section), !which.starts_with("linha"), "{which}");
             let px = b.screenshot();
             std::fs::write(format!("{out}/{}-{which}-{look}-{}x{}.rgba", section.info().id, size.0, size.1), px).unwrap();
         }
