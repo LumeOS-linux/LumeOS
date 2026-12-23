@@ -6,6 +6,8 @@
 
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::core::widget::Tree;
+use cosmic::iced::core::{Layout, Rectangle, Widget, layout, mouse, renderer};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container, text};
@@ -218,11 +220,61 @@ pub fn icon_plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, side: f32, fill
         .into()
 }
 
-/// The cards behind a group's: the first whole, the second fainter.
-pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool) -> Element<'a, M> {
+/// The cards behind a group's: the first whole, the second fainter. Each
+/// shows `peek` of its foot, and no more is drawn: through the glass of the
+/// card before it, all of it would be seen.
+pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool, peek: f32) -> Element<'a, M> {
     let space = widget::Space::new().width(Length::Fill).height(height);
     let blade = card(look, space, tokens::now().menu.card_radius, Length::Fill, false);
-    if second { widget::motion(blade).opacity(0.75).into() } else { blade }
+    let blade = if second { widget::motion(blade).opacity(0.75).into() } else { blade };
+    Element::new(Foot { content: blade, shown: peek + FOOT_UNDER })
+}
+
+/// How far under the card before it a foot begins: as much as that one's
+/// corners leave open where the foot's side comes down.
+pub const FOOT_UNDER: f32 = 3.0;
+
+/// The last `shown` of `content`, which only looks: nothing in it is pressed.
+struct Foot<'a, M> {
+    content: Element<'a, M>,
+    shown: f32,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Foot<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> cosmic::iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::core::Renderer as _;
+        let b = layout.bounds();
+        let top = (b.y + b.height - self.shown).max(viewport.y);
+        let clip = Rectangle { y: top, height: (viewport.y + viewport.height - top).max(0.0), ..*viewport };
+        renderer.with_layer(clip, |renderer| {
+            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, &clip);
+        });
+    }
 }
 
 #[cfg(test)]

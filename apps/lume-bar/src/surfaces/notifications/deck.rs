@@ -674,7 +674,8 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             // Behind the lead card, only the band its rounded foot leaves
             // open is drawn: through the lead card's glass, the older card's
             // opaque frame would show.
-            let behind = (card0_bounds.y + card0_bounds.height - pill::corner()).max(card0_visual_top);
+            let under = if kit::nevoa() { super::nevoa::FOOT_UNDER } else { pill::corner() };
+            let behind = (card0_bounds.y + card0_bounds.height - under).max(card0_visual_top);
             let layer_clip = if visual_top < behind && pi_clamped < 0.95 {
                 let top = behind.max(viewport.y);
                 let bottom = viewport.y + viewport.height;
