@@ -94,7 +94,7 @@ fn main_rows(app: &App) -> Vec<Row> {
         Row::Sep,
         item("New Tab", "Ctrl+T", Message::NewTab),
         item("Open…", "Ctrl+O", Message::OpenDialog),
-        item("Save As…", "Shift+Ctrl+S", Message::SaveAsDialog),
+        item("Save As…", "Ctrl+Shift+S", Message::SaveAsDialog),
         Row::Sep,
         Row::Check { label: "Wrap Text", on: app.config.word_wrap, toggle: Toggle::WordWrap },
         Row::Check { label: "Show Line Numbers", on: numbers, toggle: Toggle::LineNumbers },
@@ -111,7 +111,7 @@ fn context_rows(has_selection: bool) -> Vec<Row> {
     };
     vec![
         item("Undo", "Ctrl+Z", Edit::Undo, true),
-        item("Redo", "Shift+Ctrl+Z", Edit::Redo, true),
+        item("Redo", "Ctrl+Shift+Z", Edit::Redo, true),
         Row::Sep,
         item("Cut", "Ctrl+X", Edit::Cut, has_selection),
         item("Copy", "Ctrl+C", Edit::Copy, has_selection),

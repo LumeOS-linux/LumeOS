@@ -129,7 +129,7 @@ impl App {
             lume_ui::separator(),
             item("New Tab", "Ctrl+T", Message::NewTab),
             item("Open…", "Ctrl+O", Message::OpenDialog),
-            item("Save As…", "Shift+Ctrl+S", Message::SaveAsDialog),
+            item("Save As…", "Ctrl+Shift+S", Message::SaveAsDialog),
             lume_ui::separator(),
             check("Wrap Text", self.config.word_wrap, Toggle::WordWrap),
             check("Show Line Numbers", numbers, Toggle::LineNumbers),
