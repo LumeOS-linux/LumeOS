@@ -1298,7 +1298,7 @@ focus_w = 2.0
 [nevoa.window]
 bar_h = 40.0
 page_radius = 0.0
-side_gray = { dark = 42.0, light = 235.0 }
+side_gray = { dark = 36.0, light = 235.0 }
 
 [nevoa.tab]
 height = 26.0
