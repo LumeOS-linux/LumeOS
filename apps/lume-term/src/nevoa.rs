@@ -684,7 +684,7 @@ pub(crate) fn menu_wider(config: &shortcuts::ShortcutsConfig) -> u16 {
 pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: Palette) -> Menu<'a, Message> {
     let item = |kind: MenuItem, glyph: icon::Handle| -> Line<'a, Message> {
         let (label, action) = said(kind, more.maximized);
-        let item = menu::item(label, kind.message()).icon(icon::icon(glyph).size(MENU_GLYPH as u16)).lit(more.focused == Some(kind));
+        let item = menu::item(label, kind.message()).icon(icon::icon(glyph).size(MENU_GLYPH as u16));
         match key_of(config, action) {
             Some(keys) => item.key(keys).into(),
             None => item.into(),
@@ -715,7 +715,20 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
         item(MenuItem::Prefs, icons::prefs()),
         item(MenuItem::Shortcuts, crate::menu::icon_keyboard()),
     ]);
-    menu(lines, p).width(MENU_W + f32::from(more.shape.wider))
+    let rows = rows(more.shape);
+    let lit = rows.iter().position(|row| row.is_some() && *row == more.focused);
+    menu(lines, p).width(MENU_W + f32::from(more.shape.wider)).lit(lit).on_pointer(move |i| Message::MenuPoint(rows.get(i).copied().flatten()))
+}
+
+/// What each line of [`more_menu`] is, where it is a row.
+fn rows(shape: Shape) -> Vec<Option<MenuItem>> {
+    use MenuItem::{Find, PaneClose, PaneToggleMaximized, Prefs, Shortcuts, SplitHorizontal, SplitVertical, TabClose, TabNew};
+    let mut rows = vec![Some(TabNew), Some(SplitVertical), Some(SplitHorizontal), Some(Find)];
+    rows.extend(shape.panes.then_some(Some(PaneToggleMaximized)));
+    rows.extend(shape.tabs.then_some(Some(TabClose)));
+    rows.extend(shape.panes.then_some(Some(PaneClose)));
+    rows.extend([None, None, None, None, Some(Prefs), Some(Shortcuts)]);
+    rows
 }
 
 fn menu_theme<'a>(more: More, p: &Palette) -> Element<'a, Message> {
@@ -1117,6 +1130,38 @@ mod tests {
             for (name, ground) in &grounds {
                 let seen = contrast(seen_on(mark, *ground), *ground);
                 assert!(seen >= SEEN, "{name}, dark {dark}, {accent:?}: {seen:.2}");
+            }
+        }
+    }
+
+    /// Whichever has the keyboard: a line that is one takes the pointer's move,
+    /// and says the row it draws.
+    #[test]
+    fn the_menu_says_the_row_the_pointer_is_on() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::advanced::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let config = shortcuts::ShortcutsConfig::new(Default::default());
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = iced::futures::executor::block_on(new).expect("tiny-skia");
+        for (panes, tabs) in [(false, false), (true, false), (false, true), (true, true)] {
+            let shape = Shape { panes, tabs, wider: 0 };
+            let of = |focused| more_menu(&config, More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused }, Palette::current());
+            let rows = rows(shape);
+            let height = of(None).height();
+            for (i, row) in rows.iter().enumerate() {
+                let middle = |menu: &Menu<'_, Message>| (menu.line_y(i) + if i + 1 < rows.len() { menu.line_y(i + 1) } else { height - tokens::now().menu.card_pad }) / 2.0;
+                for lit in [None, *row] {
+                    let menu = of(lit);
+                    let at = iced::Point::new(MENU_W / 2.0, middle(&menu));
+                    let mut ui = UserInterface::build(menu.view(), Size::new(MENU_W, height), Cache::default(), &mut renderer);
+                    let mut said = Vec::new();
+                    let _ = ui.update(&[Event::Mouse(mouse::Event::CursorMoved { position: at })], mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut said);
+                    let said: Vec<_> = said.iter().filter_map(|m| if let Message::MenuPoint(row) = m { Some(*row) } else { None }).collect();
+                    let want = if row.is_some() && lit.is_none() { vec![*row] } else { vec![] };
+                    assert_eq!(said, want, "{shape:?}, line {i}, lit {lit:?}");
+                }
             }
         }
     }

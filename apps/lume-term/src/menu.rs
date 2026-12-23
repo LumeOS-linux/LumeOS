@@ -924,6 +924,17 @@ impl App {
         Task::none()
     }
 
+    /// The pointer went to `item`, or left the rows: the one lit is where the
+    /// pointer or the keyboard went last, and it is the one Enter presses.
+    pub(crate) fn menu_point(&mut self, item: Option<MenuItem>) {
+        let at = item.and_then(|item| menu_items(self.menu_shape()).iter().position(|of| *of == item));
+        let same = !self.menu_active() || at == self.menu_focus;
+        if !same {
+            self.menu_focus = at;
+        }
+        cosmic::iced::runtime::window::changed(if same { None } else { self.menu_popup });
+    }
+
     pub(crate) fn menu_popup_view(&self, chrome: lume::TermChrome) -> Element<'_, Message> {
         let config = shortcuts::ShortcutsConfig::new(self.config.shortcuts_custom.clone());
         let shape = self.menu_shape();
@@ -937,7 +948,8 @@ impl App {
                 zoom: self.zoom_percent(),
                 focused: focused_item,
             };
-            nevoa::more_menu(&config, more, self.look.popup_look(self.look.popup_tone())).view()
+            let menu = nevoa::more_menu(&config, more, self.look.popup_look(self.look.popup_tone())).view();
+            widget::mouse_area(menu).on_exit(Message::MenuPoint(None)).into()
         } else {
             build_menu_card(
                 &config,
