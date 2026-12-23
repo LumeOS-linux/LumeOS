@@ -28,6 +28,7 @@ impl Look {
             ("ink-3", paint(c.ink_3)),
             ("line", paint(c.line)),
             ("accent", accent),
+            ("accent-text", to_read(accent, page, dark)),
             ("accent-top", paint(if own_accent { c.own_top } else { c.accent_top })),
             ("accent-hover", paint(if own_accent { c.own_hover } else { c.accent_hover })),
             ("accent-pressed", paint(c.accent_pressed)),
@@ -192,6 +193,15 @@ pub fn contrast(a: Color, b: Color) -> f64 {
     };
     let (a, b) = (y(a), y(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `color` as text on `ground`: as it is where it reads, else as little
+/// lighter (on dark; darker, on light) as makes it.
+fn to_read(color: Color, ground: Color, dark: bool) -> Color {
+    let end = if dark { 1.0 } else { 0.0 };
+    let end = Color::new(end, end, end, color.a);
+    // Over the 4.5 asked for, by what 8 bits may round off.
+    (0..=100).map(|step| mix(color, end, step as f32 / 100.0)).find(|c| contrast(*c, ground) >= 4.55).unwrap_or(end)
 }
 
 /// What is written on the accent, as lume-ui's `written_on`: the token while

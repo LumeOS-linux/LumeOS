@@ -311,7 +311,7 @@ fn dressed(mut theme: Theme, look: &look::Look) -> Theme {
     for b in [&mut theme.icon_button, &mut theme.text_button, &mut theme.list_button, &mut theme.link_button] {
         veiled(b);
     }
-    theme.link_button.on = accent;
+    theme.link_button.on = c("accent-text");
     theme.text_button.on = ink;
     for b in [&mut theme.accent, &mut theme.accent_button] {
         solid(b, ["accent", "accent-hover", "accent-pressed", "on-accent"]);

@@ -84,7 +84,7 @@ button.flat:hover {
   background: var(--lume-fill-2);
 }
 button:link, button:link > label, button:visited > label, link, label > link {
-  color: var(--lume-accent);
+  color: var(--lume-accent-text);
 }
 switch, check, radio, scale > trough, scale > trough > highlight, scale > trough > slider,
 progressbar > trough, progressbar > trough > progress, levelbar > trough, levelbar > trough > block {

@@ -22,7 +22,7 @@
 @define-color error_color @lume_danger;
 @define-color success_color @lume_success;
 @define-color warning_color @lume_warn;
-@define-color accent_color @lume_accent;
+@define-color accent_color @lume_accent_text;
 @define-color accent_bg_color @lume_accent;
 @define-color accent_fg_color @lume_on_accent;
 @define-color content_view_bg @lume_page;
@@ -207,7 +207,7 @@ button.destructive-action:disabled, button.destructive-action:backdrop:disabled 
 }
 button:link, button:visited, button:link > label, button:visited > label, *:link, *:visited,
 button:link > label:hover, *:link:hover {
-  color: @lume_accent;
+  color: @lume_accent_text;
 }
 
 /* What is typed in. */

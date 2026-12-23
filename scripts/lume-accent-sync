@@ -5,7 +5,9 @@
 #
 #   lume-accent-sync         write what changed
 #   lume-accent-sync --undo  take the new look out of GTK and Qt: every file and
-#                            theme name as they were before its first write
+#                            theme name as they were before its first write.
+#                            It is written again at the next change of the
+#                            settings, while the build has it
 #
 # While lume-cosmic-theme has a look of its own for them (`--files`; none in
 # `hoje`), it is that look that is written, whole, and not only the accent.
@@ -22,10 +24,14 @@ XSETTINGS="$HOME/.config/xsettingsd/xsettingsd.conf"
 # was before. What stays running (Nautilus) is started without the lock.
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/lume-accent-sync.$UID.lock" && flock -w 20 9 || true
 
+# Whether what is at $1 was written here: a drawing of Kvantum's has no mark,
+# and is only ever in a folder of its own.
+ours() { [[ "$1" == */Kvantum/LumeOS/*.svg ]] || grep -qs 'lume-accent-sync' "$1"; }
+
 # Without a choice in LumeOS, only what LumeOS wrote is written again: these
 # files may hold one made elsewhere.
 may_write() {
-    (( chosen )) || [[ ! -e "$1" && ! -L "$1" ]] || grep -qs 'lume-accent-sync' "$1" && return 0
+    (( chosen )) || [[ ! -e "$1" && ! -L "$1" ]] || ours "$1" && return 0
     echo "lume-accent-sync: $1 is not ours and no accent was chosen: left alone"
     return 1
 }
@@ -38,7 +44,7 @@ put() {
     to=$(readlink -m -- "$1")
     shift
     mkdir -p "$(dirname "$to")" 2>/dev/null || true
-    if ! tmp=$(mktemp "$to.XXXXXX" 2>/dev/null); then
+    if ! tmp=$(mktemp "$to.lume-XXXXXX" 2>/dev/null); then
         echo "lume-accent-sync: $to cannot be written: left alone" >&2
         return 1
     fi
@@ -51,6 +57,14 @@ put() {
     rm -f "$tmp"
     echo "lume-accent-sync: $to could not be written whole: left as it was" >&2
     return 1
+}
+
+# What a run that was killed left beside $1. Not one of now, which another may
+# be writing.
+sweep() {
+    local to
+    to=$(readlink -m -- "$1")
+    [[ ! -d "$(dirname "$to")" ]] || find "$(dirname "$to")" -maxdepth 1 -type f -name "$(basename "$to").lume-??????" -mmin +1 -delete 2>/dev/null || true
 }
 
 write_if_changed() {
@@ -69,6 +83,22 @@ with_import() {
 }
 
 # ----------------------------------------------------------- the new look ----
+
+# libadwaita reads gtk.css alone, and what comes last in it counts: the look is
+# asked for by one line of ours at the end, over whatever is written by hand or
+# by an older LumeOS above. That file is its owner's: the line is all that is
+# ever put in it, and all that is taken out.
+GTK4_CSS=.config/gtk-4.0/gtk.css
+LOOK_IMPORT='@import url("accent.css"); /* lume-accent-sync: LumeOS'"'"'s look, last so that it counts */'
+
+# Whether gtk.css already asks for accent.css after all its rules.
+import_is_last() { awk '/^[[:space:]]*@import.*accent\.css/ { last = 1; next } /[{]/ { last = 0 } END { exit !last }' "$1" 2>/dev/null; }
+# $1 with the line at the end, once; and without it.
+with_look() {
+    without_look "$1" || return 1
+    printf '%s\n' "$LOOK_IMPORT"
+}
+without_look() { [[ ! -f "$1" ]] || LINE=$LOOK_IMPORT awk '$0 != ENVIRON["LINE"]' "$1"; }
 
 # The theme's name in each place that has one: gsettings, GTK's two
 # settings.ini, xsettingsd and Kvantum. Nothing where there is none.
@@ -115,29 +145,47 @@ pick_names() {
     return 1
 }
 
-# Whether what is at $1 was written by the look: a drawing has no mark, and is
-# only ever in a folder of its own.
-of_the_look() { [[ "$1" == */Kvantum/LumeOS/*.svg ]] || grep -qs 'lume-accent-sync' "$1"; }
+# Whether $BEFORE already says what there was at $1.
+kept() { [[ -e "$BEFORE/files/$1" ]] || grep -qsxF -- "$1" "$BEFORE/absent"; }
 
-# Keeps what is about to be written over, once: `files/` with each as it was,
-# `absent` with those there were none of, `names` with the themes' names. All
-# of it or none, and before anything is written.
+# keep_one <folder> <path>: a copy in its files/, or a line in its `absent`.
+# The copy takes its name only when it is whole.
+keep_one() {
+    local into=$1 path=$2
+    if [[ -e "$HOME/$path" ]]; then
+        mkdir -p "$into/files/$(dirname "$path")" \
+            && cp -pLf -- "$HOME/$path" "$into/copying" \
+            && cmp -s -- "$HOME/$path" "$into/copying" \
+            && mv -T -- "$into/copying" "$into/files/$path"
+    else
+        put "$into/absent" and_line "$into/absent" "$path"
+    fi
+}
+and_line() { cat "$1" && printf '%s\n' "$2"; }
+
+# Keeps what is about to be written over, each path once: `files/` with each as
+# it was, `absent` with those there were none of, `names` with the themes'
+# names. The first time all of it or none; later, what is written over for the
+# first time then (a file left alone until an accent was chosen, one that a
+# newer build adds). Before anything is written.
 keep_before() {
-    [[ ! -d "$BEFORE" ]] || return 0
     local tmp path place
+    if [[ -d "$BEFORE" ]]; then
+        for path in "$@"; do
+            kept "$path" || keep_one "$BEFORE" "$path" || return 1
+        done
+        return 0
+    fi
+    find "$(dirname "$BEFORE")" -maxdepth 1 -type d -name "$(basename "$BEFORE").??????" -mmin +1 -exec rm -rf {} + 2>/dev/null || true
     mkdir -p "$(dirname "$BEFORE")" && tmp=$(mktemp -d "$BEFORE.XXXXXX") || return 1
     # Each step by hand, as in put.
     if (
         mkdir "$tmp/files" && : > "$tmp/absent" && : > "$tmp/names" || exit 1
-        for path in "$@" .config/gtk-4.0/gtk.css; do
-            if [[ -e "$HOME/$path" ]]; then
-                mkdir -p "$tmp/files/$(dirname "$path")" \
-                    && cp -pL -- "$HOME/$path" "$tmp/files/$path" \
-                    && cmp -s -- "$HOME/$path" "$tmp/files/$path" || exit 1
-            else
-                printf '%s\n' "$path" >> "$tmp/absent" || exit 1
-            fi
+        for path in "$@"; do
+            keep_one "$tmp" "$path" || exit 1
         done
+        # Of this one, only whether it was there.
+        [[ -e "$HOME/$GTK4_CSS" ]] || keep_one "$tmp" "$GTK4_CSS" || exit 1
         for place in gsettings "${INIS[@]}" "$XSETTINGS" "$KVANTUM"; do
             printf '%s\t%s\n' "$place" "$(name_in "$place")" >> "$tmp/names" || exit 1
         done
@@ -148,34 +196,64 @@ keep_before() {
 }
 
 # Everything as it was. A file that somebody else wrote since is theirs, and
-# stays. What cannot be put back keeps the copy, for the next time.
+# stays; the copy of what was there before it stays too, and is said. What
+# cannot be put back keeps the copy, for the next time.
 undo() {
     [[ -d "$BEFORE" ]] || return 0
-    local path to failed=0 place name
+    local path to failed=0 left=0 place name css="$HOME/$GTK4_CSS" aside
+    local looks=()
+    if grep -qsxF -- "$LOOK_IMPORT" "$css"; then
+        put "$css" without_look "$css" || failed=1
+        # Ours alone: there was no file.
+        [[ -s "$css" ]] || ! grep -qxF -- "$GTK4_CSS" "$BEFORE/absent" || rm -f -- "$css" || failed=1
+    fi
     while IFS= read -r path; do
-        [[ -n "$path" ]] || continue
+        [[ -n "$path" && "$path" != "$GTK4_CSS" ]] || continue
         to="$HOME/$path"
+        sweep "$to"
         [[ -e "$to" ]] || continue
-        if of_the_look "$to"; then rm -f -- "$to" || failed=1; fi
+        if ours "$to"; then rm -f -- "$to" || failed=1; fi
     done < "$BEFORE/absent"
     while IFS= read -r -d '' path; do
         path=${path#"$BEFORE/files/"}
         to="$HOME/$path"
-        if [[ -e "$to" ]] && ! of_the_look "$to"; then continue; fi
-        cmp -s -- "$BEFORE/files/$path" "$to" || put "$to" cat "$BEFORE/files/$path" || failed=1
+        sweep "$to"
+        cmp -s -- "$BEFORE/files/$path" "$to" && continue
+        if [[ -e "$to" ]] && ! ours "$to"; then
+            echo "lume-accent-sync: $to was written since by somebody else: it stays"
+            left=1
+            continue
+        fi
+        put "$to" cat "$BEFORE/files/$path" || failed=1
     done < <(find "$BEFORE/files" -type f -print0)
     rmdir "$HOME"/.local/share/themes/LumeOS/{gtk-3.0,gtk-4.0,} "$HOME/.config/Kvantum/LumeOS" 2>/dev/null || true
     # By the mode of now, which may not be the one of then; and whatever still
     # has the look's name, by the one kept.
+    while IFS=$'\t' read -r place name; do
+        [[ "$(name_in "$place")" != LumeOS* ]] || looks+=("$place")
+    done < "$BEFORE/names"
     pick_names || true
     while IFS=$'\t' read -r place name; do
-        [[ "$(name_in "$place")" == LumeOS* ]] || continue
-        [[ "$name" != LumeOS* ]] || name=
+        [[ " ${looks[*]} " == *" $place "* ]] || continue
+        # toggle-theme named today's, on the side of now. Another that it takes
+        # for one of them goes back by its name, and no name as none.
+        case "$name" in
+            LumeOS*) [[ "$(name_in "$place")" == LumeOS* ]] || continue; name= ;;
+            Adwaita|KvLibadwaita*) [[ "$(name_in "$place")" == LumeOS* ]] || continue ;;
+        esac
         rename_in "$place" "$name"
         [[ "$(name_in "$place")" != LumeOS* ]] || failed=1
     done < "$BEFORE/names"
     if (( failed )); then
         echo "lume-accent-sync: not everything could be put back; what there was is in $BEFORE" >&2
+        return 1
+    fi
+    if (( left )); then
+        aside="$BEFORE-$(date +%Y%m%d-%H%M%S)"
+        if mv -T -- "$BEFORE" "$aside"; then
+            echo "lume-accent-sync: GTK and Qt are as they were before the look, but for that; what there was then is in $aside"
+            return 0
+        fi
         return 1
     fi
     rm -rf -- "$BEFORE"
@@ -193,7 +271,8 @@ write_look() {
         paths+=("$path")
         to=$(readlink -m -- "$HOME/$path")
         mkdir -p "$(dirname "$to")" 2>/dev/null || true
-        if ! tmp=$(mktemp "$to.XXXXXX" 2>/dev/null); then ok=0; break; fi
+        sweep "$to"
+        if ! tmp=$(mktemp "$to.lume-XXXXXX" 2>/dev/null); then ok=0; break; fi
         tos+=("$to"); tmps+=("$tmp")
         if ! "$tool" --file "$name" > "$tmp" || [[ ! -s "$tmp" ]]; then ok=0; break; fi
         if [[ -f "$to" ]]; then chmod --reference="$to" "$tmp" || ok=0; else chmod 644 "$tmp" || ok=0; fi
@@ -219,9 +298,8 @@ write_look() {
         undo || true
         return 1
     fi
-    # libadwaita reads gtk.css alone: it has to ask for the file.
-    local css="$HOME/.config/gtk-4.0/gtk.css"
-    if ! grep -qs 'accent.css' "$css" && may_write "$css"; then put "$css" with_import "$css" || true; fi
+    local css="$HOME/$GTK4_CSS"
+    if ! import_is_last "$css" && may_write "$css"; then put "$css" with_look "$css" || true; fi
     pick_names || true
 }
 

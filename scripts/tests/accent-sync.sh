@@ -106,7 +106,7 @@ for i in $(seq 400); do echo "k$i=1"; done >> "$kv"
 before=$(md5sum "$css" "$kv"); run_full 1
 [[ "$before" == "$(md5sum "$css" "$kv")" ]] || fail "a full disk halfway: a file was cut"
 grep -qs -- '--accent-bg-color: #006ece;' "$gtk4" || fail "a full disk halfway: what fits is written"
-[[ -z "$(find "$home/.config" -type f -name '*.??????')" ]] || fail "a full disk halfway: something was left behind"
+[[ -z "$(find "$home/.config" -type f -name '*.lume-??????')" ]] || fail "a full disk halfway: something was left behind"
 ok "a full disk halfway: gtk.css and Kvantum's whole, nothing left behind"
 run; grep -q 'a400 ' "$css" && grep -q 'accent.css' "$css" && grep -qx 'highlight.color=#006ece' "$kv" || fail "room again"; ok "room again: written"
 
@@ -215,6 +215,58 @@ done
 again; look gtk3-dark; settings '{"accent":"#0f8"}'; before=$(picture); run; untouched "gtk3-dark cannot be made over the look: the look as it was"
 desktop; look; settings '{"accent":"#006ECE"}'; before=$(picture); run_full 0; untouched "a full disk: everything as it was"
 again; look; settings '{"accent":"#0f8"}'; before=$(picture); run_full 0; untouched "a full disk over the look: the look as it was"
+
+# gtk.css is its owner's: what is written in it while the look is there stays
+# when the look goes, marked as LumeOS's (the one it comes with is) or not, and
+# whether or not there was one before.
+css4="$home/.config/gtk-4.0/gtk.css"
+last_rule() { grep -v '^[[:space:]]*$' "$css4" | tail -1; }
+for back in undo older; do
+    go_back() { if [[ $back == undo ]]; then undo || fail "undo ended in error"; else tool "$tmp/bin" '#4DA7F5'; run; fi; }
+    desktop; look; settings '{"accent":"#006ECE"}'
+    printf '/* lume-accent-sync writes accent.css */\nwindow { color: red; }\n@import url("accent.css");\nbox { color: green; }\n' > "$css4"
+    cp "$css4" "$tmp/css4"; run
+    [[ "$(last_rule)" == '@import url("accent.css");'* ]] || fail "$back: the look is not asked for last"
+    grep -q 'color: green' "$css4" || fail "$back: a rule is lost"
+    written=$(picture); run; [[ "$written" == "$(picture)" ]] || fail "$back: gtk.css written twice"
+    cp -a "$home" "$tmp/later"; go_back; cmp -s "$css4" "$tmp/css4" || fail "$back: gtk.css is not as it was"
+    rm -rf "$home"; mv "$tmp/later" "$home"; look; echo "'LumeOS'" > "$gsettings_file"
+    echo 'label { color: blue; }' | tee -a "$css4" >> "$tmp/css4"; run
+    [[ "$(last_rule)" == '@import url("accent.css");'* && $(grep -c 'accent.css");' "$css4") == 2 ]] || fail "$back: after an edit the look is not last, once"
+    go_back; cmp -s "$css4" "$tmp/css4" || fail "$back: what was written in gtk.css since is lost"
+    desktop; look; settings '{"accent":"#006ECE"}'; rm "$css4"; run; cp -a "$home" "$tmp/later"; go_back
+    [[ ! -e "$css4" ]] || fail "$back: a gtk.css nobody wrote is left"
+    rm -rf "$home"; mv "$tmp/later" "$home"; look; echo 'label { color: blue; }' >> "$css4"; go_back
+    [[ "$(cat "$css4")" == 'label { color: blue; }' ]] || fail "$back: a gtk.css written since is lost"
+    ok "$back: gtk.css keeps what its owner wrote, and only that"
+done
+
+# A file left alone until an accent was chosen: kept then, and put back.
+desktop; look; settings '{}'; echo ':root { --accent-bg-color: #111111; }' > "$gtk4"; before=$(picture); run
+grep -q '#111111' "$gtk4" || fail "without a choice, another's accent.css was written over"
+settings '{"accent":"#006ECE"}'; run; grep -q 'lume-accent-sync' "$gtk4" || fail "with a choice, accent.css is not the look's"
+settings '{}'; undo || fail "undo ended in error"; untouched "undo: a file first written over later comes back too"
+
+# Without a choice the drawings follow the look as the rest does.
+desktop; look; settings '{}'; run; svg="$home/.config/Kvantum/LumeOS/LumeOS.svg"; drawn=$(cat "$svg")
+echo old > "$svg"; run; [[ "$(cat "$svg")" == "$drawn" ]] || fail "without a choice, a drawing is left behind"
+ok "without a choice, Kvantum's drawings are written again"
+
+# A theme that toggle-theme takes for LumeOS's goes back by its own name.
+desktop; look; settings '{"accent":"#006ECE"}'; echo "'adw-gtk3'" > "$gsettings_file"
+sed -i 's/^gtk-theme-name=.*/gtk-theme-name=adw-gtk3/' "$home/.config/gtk-3.0/settings.ini"; sed -i '/^gtk-theme-name/d' "$home/.config/gtk-4.0/settings.ini"
+before=$(picture); run; undo || fail "undo ended in error"; [[ "$(tr -d "'" < "$gsettings_file")" == adw-gtk3 ]] || fail "undo: gsettings is $(cat "$gsettings_file")"
+untouched "undo: adw-gtk3 comes back, and no name where there was none"
+
+# Somebody's file over one that was there: theirs stays, and so does the copy.
+desktop; look; settings '{"accent":"#006ECE"}'; echo ':root { --accent-bg-color: #111111; }' > "$gtk4"; run
+echo 'window { color: blue; }' > "$gtk4"; undo || fail "undo ended in error"
+grep -qx 'window { color: blue; }' "$gtk4" && grep -q '#111111' "$state"-*/files/.config/gtk-4.0/accent.css && [[ ! -e "$state" ]] && grep -q "$state-" "$tmp/out" || fail "undo: the copy under somebody's file"
+ok "undo: what was under somebody's file is kept, and it is said where"
+
+# What a killed run left beside a file goes, and a file of one's own does not.
+again; look; touch -d '1 hour ago' "$gtk4.lume-abc123" "$gtk4.backup"; run
+[[ ! -e "$gtk4.lume-abc123" && -e "$gtk4.backup" ]] || fail "what a killed run left"; ok "what a killed run left is swept, and nothing else"
 
 # A link of the user's stays one, both ways.
 desktop; look; settings '{"accent":"#006ECE"}'; mkdir -p "$home/dots"

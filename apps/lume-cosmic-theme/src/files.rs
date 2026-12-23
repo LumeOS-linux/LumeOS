@@ -275,6 +275,7 @@ mod tests {
                 line("window.color", "page");
                 line("highlight.color", "accent");
                 line("highlight.text.color", "on-accent");
+                line("link.color", "accent-text");
                 line("text.color", "ink");
                 assert!(conf.lines().filter(|l| l.contains("translucent_windows") || l.starts_with("blurring")).all(|l| l.ends_with("false")), "glass");
             }
@@ -306,6 +307,7 @@ mod tests {
                     ("warn", "page", 4.5),
                     ("success", "page", 4.5),
                     ("ink", "sheet", 4.5),
+                    ("accent-text", "page", 4.5),
                     ("on-danger", "danger-solid", 4.5),
                     ("on-danger", "danger-hover", 4.5),
                     ("on-accent", "accent", if chosen.is_none() { 4.5 } else { 2.5 }),
