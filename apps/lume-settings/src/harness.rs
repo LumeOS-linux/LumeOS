@@ -1702,3 +1702,25 @@ fn the_rows_of_a_card_are_46_tall_in_the_new_look() {
         assert!(lay(1) > 46.0);
     }
 }
+
+/// The ring around what is chosen is seen on the page and on a card, in both
+/// themes, whatever the accent is: the page's own list, the drawing's two and
+/// the one the user has.
+#[test]
+fn the_ring_of_the_chosen_is_seen_in_every_accent() {
+    if !crate::widgets::nevoa() {
+        return;
+    }
+    let accents = pages::appearance::SWATCHES.into_iter().chain(["#006ECE", "#4149BE", "#ABB1FF", "#FFFFFF", "#000000"]);
+    for hex in accents {
+        let accent = crate::look::parse_hex(hex).expect("a colour");
+        for dark in [false, true] {
+            let look = Look::new(dark, accent);
+            let ring = crate::widgets::chosen_ink(&look);
+            for under in [look.card_bg, look.content_bg] {
+                let seen = lume_ui::palette::contrast(ring, under);
+                assert!(seen >= 3.0, "{hex}, dark {dark}: {seen:.2} on {under:?}");
+            }
+        }
+    }
+}

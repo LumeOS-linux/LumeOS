@@ -226,6 +226,8 @@ fn unpremultiply(rgba: &mut [u8]) {
 pub struct Palette {
     pub dark: bool,
     pub accent: Color,
+    /// The ring around the chosen screen.
+    pub ring: Color,
     /// The accent as an ink on the card: a dark one is lost on a dark card.
     pub accent_ink: Color,
     pub fg: Color,
@@ -243,6 +245,7 @@ impl Palette {
         Self {
             dark: look.dark,
             accent: look.accent,
+            ring: crate::widgets::chosen_ink(look),
             accent_ink: look.palette.on_soft(look.accent, look.card_bg),
             fg: look.fg,
             fg_subtle: look.fg_subtle,
@@ -687,7 +690,7 @@ pub fn screen(
                 r.height + 7.0,
                 radius + 3.5,
             ),
-            Stroke::default().with_color(pal.accent).with_width(2.4),
+            Stroke::default().with_color(pal.ring).with_width(2.4),
         );
     }
     if s.state == ScreenState::Off {

@@ -29,7 +29,7 @@ fn accent_hex(store: &lume_settings_core::store::Store, dark: bool) -> String {
 }
 
 /// The accent swatches (the QML's list, in its order).
-const SWATCHES: [&str; 9] =
+pub(crate) const SWATCHES: [&str; 9] =
     ["#0088FF", "#3E86BE", "#009688", "#4CAF50", "#FF7043", "#E53935", "#E91E63", "#7E57C2", "#607D8B"];
 /// The new look's swatch, and a theme's picture: its height, and how wide the
 /// screen in it is.

@@ -180,8 +180,9 @@ pub struct Page {
     hover_action: Option<(usize, QuickAction)>,
     /// The sample windows' icons, looked up the first time they are shown.
     icons: OnceCell<Vec<Option<AppIcon>>>,
-    /// The wallpaper under the new look's stage.
-    wall: Option<widget::image::Handle>,
+    /// The wallpapers under the new look's stage, the light theme's and the
+    /// dark one's.
+    walls: [Option<widget::image::Handle>; 2],
     super_action_labels: Vec<String>,
     scope_labels: Vec<String>,
     monitor_labels: Vec<String>,
@@ -191,7 +192,7 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Wall(Option<widget::image::Handle>),
+    Walls([Option<widget::image::Handle>; 2]),
     SelectSlot(SwitcherSlot),
     SetSuperTabAction(usize),
     TestOpen,
@@ -237,7 +238,7 @@ impl Page {
             hovered: None,
             hover_action: None,
             icons: OnceCell::new(),
-            wall: None,
+            walls: [None, None],
             super_action_labels: SuperTabAction::LABELS.iter().map(|s| (*s).to_string()).collect(),
             scope_labels: SwitcherScope::LABELS.iter().map(|s| (*s).to_string()).collect(),
             monitor_labels: SwitcherMonitor::LABELS.iter().map(|s| (*s).to_string()).collect(),
@@ -245,11 +246,11 @@ impl Page {
             anim_curve_labels: SwitcherAnimCurve::LABELS.iter().map(|s| (*s).to_string()).collect(),
         };
         page.trigger_open_anim();
-        (page, load_wall(ctx.look.dark))
+        (page, load_walls())
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
-        let wall = load_wall(ctx.look.dark);
+        let walls = load_walls();
         self.cfg = SwitcherConfig::from_store(&ctx.store);
         self.clamp_selected();
         self.slide = None;
@@ -257,7 +258,7 @@ impl Page {
         self.hovered = None;
         self.hover_action = None;
         self.trigger_open_anim();
-        wall
+        walls
     }
 
     fn active_profile(&self) -> &SwitcherProfile {
@@ -324,7 +325,7 @@ impl Page {
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
-            Msg::Wall(wall) => self.wall = wall,
+            Msg::Walls(walls) => self.walls = walls,
             Msg::SelectSlot(slot) => {
                 self.slot = slot;
                 self.clamp_selected();
@@ -662,7 +663,7 @@ impl Page {
                 look: &look.palette,
                 entrance: self.entrance,
                 slide: self.slide.map(|s| (s.from, s.run)),
-                desktop: new.then(|| crate::mini::desktop(self.wall.clone(), *look, crate::mini::Shows::Bar, STAGE_SCREEN, Length::Fill, STAGE_H)),
+                desktop: new.then(|| crate::mini::desktop(self.walls[usize::from(look.dark)].clone(), *look, crate::mini::Shows::Bar, STAGE_SCREEN, Length::Fill, STAGE_H)),
             },
             STAGE_H,
         )
@@ -1017,16 +1018,15 @@ impl Page {
 // scale, nothing tessellated).
 // =============================================================================
 
-/// The wallpaper of the theme in use, twice as fine as the stage shows it.
+/// The two themes' wallpapers, twice as fine as the stage shows them.
 /// Today's stage has its own.
-fn load_wall(dark: bool) -> Task<Msg> {
+fn load_walls() -> Task<Msg> {
     if !widgets::nevoa() {
         return Task::none();
     }
-    Task::future(async move {
+    Task::future(async {
         let walls = tokio::task::spawn_blocking(|| crate::mini::walls(1240, 592)).await.unwrap_or_default();
-        let [(_, light), (_, night)] = walls;
-        Msg::Wall(if dark { night } else { light })
+        Msg::Walls(walls.map(|(_, wall)| wall))
     })
 }
 
@@ -1053,7 +1053,7 @@ fn new_style_card<'a>(style: SwitcherStyle, active: bool, look: &Look) -> Elemen
     ])
     .spacing(3)
     .width(Length::Fill);
-    let (radius, ring) = (set.group.radius, look.accent);
+    let (radius, ring) = (set.group.radius, widgets::chosen_ink(look));
     let face = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(Background::Color);

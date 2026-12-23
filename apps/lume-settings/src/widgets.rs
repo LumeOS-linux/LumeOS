@@ -259,10 +259,16 @@ const CHOSEN_GAP: f32 = 2.0;
 /// The room that ring needs around it.
 pub const CHOSEN_ROOM: f32 = CHOSEN_GAP + 2.5;
 
+/// The colour of the ring around what is chosen: the accent, or as near to it
+/// as is seen (3:1) on the page and on a card, whatever the user picked.
+pub fn chosen_ink(look: &Look) -> Color {
+    look.palette.on_row(look.accent, lume_ui::palette::SEEN)
+}
+
 /// `content`, of corners `radius`, with the accent's ring around it when it is
 /// the one chosen. The ring takes no room: [`CHOSEN_ROOM`] is the page's to leave.
 pub fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, on: bool, radius: f32, look: &Look) -> Element<'a, M> {
-    let ring = if on { look.accent } else { Color::TRANSPARENT };
+    let ring = if on { chosen_ink(look) } else { Color::TRANSPARENT };
     let radius = radius + CHOSEN_ROOM;
     let mark = plain(
         widget::Space::new(),

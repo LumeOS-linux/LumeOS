@@ -97,12 +97,15 @@ impl Pen<'_> {
         let r = radius.into();
         let k = self.k;
         let bounds = Rectangle { x: self.at.x + x * k, y: self.at.y + y * k, width: w * k, height: h * k };
-        let Some(bounds) = bounds.intersection(&self.at) else { return };
+        let whole = bounds;
+        let Some(bounds) = whole.intersection(&self.at) else { return };
+        // Cut at the foot, it has no corners there.
+        let foot = if bounds.height < whole.height - 0.01 { 0.0 } else { k };
         let radius = Radius {
             top_left: r.top_left * k,
             top_right: r.top_right * k,
-            bottom_right: r.bottom_right * k,
-            bottom_left: r.bottom_left * k,
+            bottom_right: r.bottom_right * foot,
+            bottom_left: r.bottom_left * foot,
         };
         let shadow = Shadow { offset: shadow.offset * k, blur_radius: shadow.blur_radius * k, ..shadow };
         self.renderer.fill_quad(
@@ -128,7 +131,7 @@ impl<M> Desktop<'_, M> {
         let ink = Color::WHITE;
         let radius = self.radius / pen.k;
         let veil = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI))
-            .add_stop(0.0, Color { a: 0.25, ..Color::BLACK })
+            .add_stop(0.0, Color { a: tokens::now().bar.veil_opacity, ..Color::BLACK })
             .add_stop(1.0, Color::TRANSPARENT);
         let top = Radius { top_left: radius, top_right: radius, ..Radius::default() };
         pen.quad([0.0, 0.0, screen, 88.0], top, Background::Gradient(veil.into()), Shadow::default());
@@ -194,28 +197,36 @@ impl<M> Desktop<'_, M> {
         }
         let (cx, cw) = (page[0] + 28.0, page[2] - 56.0);
         let mut top = page[1] + 24.0;
+        let set = tokens::now();
+        let (row_h, (sw, sh), knob) = (set.group.row_min_h, set.switch.size, set.switch.knob.0);
         for on in [false, true] {
             pen.words(cx + 6.0, top, 60.0, l.fg_subtle);
             top += 16.0;
             pen.quad(
-                [cx, top, cw, 92.0],
-                tokens::now().group.radius,
+                [cx, top, cw, 2.0 * row_h],
+                set.group.radius,
                 sheet.card_solid,
-                Shadow { color: sheet.card_shadow, offset: cosmic::iced::Vector::new(0.0, 3.0), blur_radius: 9.0 },
+                Shadow {
+                    color: sheet.card_shadow,
+                    offset: cosmic::iced::Vector::new(0.0, set.sheet.card_shadow_y),
+                    blur_radius: set.sheet.card_shadow_blur,
+                },
             );
-            pen.flat([cx + 15.0, top + 45.5, cw - 30.0, 1.0], 0.0, control.line);
-            for (row, words) in [(0.0, 86.0), (46.0, 108.0)] {
-                let mid = top + row + 23.0;
+            pen.flat([cx + 15.0, top + row_h - 0.5, cw - 30.0, 1.0], 0.0, control.line);
+            for (row, words) in [(0.0, 86.0), (row_h, 108.0)] {
+                let mid = top + row + row_h / 2.0;
                 pen.words(cx + 15.0, mid, words, l.fg);
                 if on {
-                    pen.flat([cx + cw - 53.0, mid - 11.0, 38.0, 22.0], 11.0, l.accent);
-                    pen.flat([cx + cw - 34.0, mid - 8.0, 16.0, 16.0], 8.0, control.on_accent);
+                    let end = cx + cw - 15.0;
+                    pen.flat([end - sw, mid - sh / 2.0, sw, sh], sh / 2.0, l.accent);
+                    let gap = (sh - knob) / 2.0;
+                    pen.flat([end - gap - knob, mid - knob / 2.0, knob, knob], knob / 2.0, control.on_accent);
                 } else {
                     pen.flat([cx + cw - 133.0, mid - 15.0, 118.0, 30.0], 12.0, control.hover);
                     pen.words(cx + cw - 121.0, mid, 76.0, l.fg_subtle);
                 }
             }
-            top += 92.0 + 30.0;
+            top += 2.0 * row_h + 30.0;
         }
     }
 }
