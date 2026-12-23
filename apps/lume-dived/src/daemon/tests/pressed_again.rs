@@ -396,46 +396,79 @@ fn a_speech_is_no_message() {
     }
 }
 
-/// B1: lume-comp gives a window that was dragged another id, and it has the button that was pressed all the same. The next
-/// page of an assistant takes the place of the one before too, and has a button of its own.
+/// B1: lume-comp gives a window that was dragged another id, and it has the button that was pressed all the same: in another
+/// size when it was let go at the edge, after however long, and once more with the next drag. The next page of an assistant
+/// takes the place of the one before too, and has a button of its own.
 #[tokio::test]
 async fn a_window_that_got_another_id_has_the_same_buttons() {
-    for (name, title, dragged_there, times) in [("moved-same", "Pedido", true, 1), ("moved-news", "(1) Pedido", true, 1), ("moved-at-once", "Pedido", false, 1), ("moved-next", "Pagamento", false, 2)] {
-        let [mut held, out, mut dropped] = dragged("behind");
-        held.windows[0].title = "Pedido".into();
-        dropped.windows[0].title = title.into();
+    const HERE: (i32, i32, i32, i32) = (500, 300, 200, 200);
+    const HALF: (i32, i32, i32, i32) = (0, 0, 400, 600);
+    const WHOLE: (i32, i32, i32, i32) = (0, 0, 800, 600);
+    // what the window is called, and then for every time it comes back how long it was away, where it is and what it is
+    // called by then; whether the model goes to it first, and how many clicks go out
+    for (name, first, back, goes, times) in [
+        ("moved-same", "Pedido", vec![(1, HERE, "Pedido")], false, 1),
+        ("moved-at-once", "Pedido", vec![(0, HERE, "Pedido")], false, 1),
+        ("moved-news", "Pedido", vec![(1, HERE, "(1) Pedido")], true, 1),
+        ("moved-half", "Pedido", vec![(1, HALF, "Pedido")], true, 1),
+        ("moved-whole", "Pedido", vec![(1, WHOLE, "Pedido")], true, 1),
+        ("moved-late", "Pedido", vec![(11, HERE, "Pedido")], true, 1),
+        ("moved-late-news", "Pedido 10:01", vec![(11, HALF, "Pedido 10:02")], true, 1),
+        ("moved-twice", "Pedido", vec![(1, HERE, "Pedido"), (1, HALF, "Pedido")], true, 1),
+        ("moved-other", "Pedido 12", vec![(1, HERE, "Pedido 13")], true, 2),
+        ("moved-next", "Pedido", vec![(0, HERE, "Pagamento")], false, 2),
+        ("moved-next-goes", "Pedido", vec![(1, HERE, "Pagamento")], true, 2),
+    ] {
+        let [mut held, out, dropped] = dragged("behind");
+        held.windows[0].title = first.into();
         let shop = |wm: &WmState, (x, y): (f64, f64), more: &[&str]| {
             let mut scene = Scene::empty(1, Some(&wm.windows[0]), "");
             let parts = ["Comprar"].iter().chain(more).zip(0u8..);
             scene.elements = parts.map(|(name, i)| Element { id: u32::from(i) + 1, ..element(name, x, y + 40.0 * f64::from(i), false) }).collect();
             scene
         };
+        let again: Vec<(u64, WmState)> = back.iter().zip(1..).map(|((away, rect, title), i)| {
+            let mut wm = dropped.clone();
+            let window = &mut wm.windows[0];
+            (window.id, window.title) = (format!("dropped-{i}"), (*title).into());
+            (window.x, window.y, window.width, window.height) = *rect;
+            wm.focused_window = Some(window.id.clone());
+            (*away, wm)
+        }).collect();
+        let last = again.last().unwrap().1.clone();
         let (sock, seen) = fake_comp_showing(&format!("again-{name}"), "ok", vec![Some(held.clone())]);
         let shared = acting(&sock);
         shared.lock().await.wm_state = held.clone();
         describe_screen(Some(shop(&held, (150.0, 150.0), &[])));
-        if !dragged_there {
-            after_inputs(&sock, 1, dropped.clone());
+        let at_once = back[0].0 == 0;
+        if at_once {
+            after_inputs(&sock, 1, last.clone());
         }
         let (log, there, comp) = (Arc::clone(&seen), Arc::clone(&shared), sock.clone());
         // another screen, or what is the same on it would hold the step back
-        let then = shop(&dropped, (550.0, 350.0), &["Ajuda"]);
+        let then = shop(&last, (f64::from(last.windows[0].x) + 50.0, 350.0), &["Ajuda"]);
         let moves = tokio::spawn(async move {
             while presses(&log).is_empty() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            if dragged_there {
+            for (away, wm) in again.into_iter().filter(|_| !at_once) {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 after_inputs(&comp, 1, out.clone());
-                update_wm_state(&mut *there.lock().await, out);
-                after_inputs(&comp, 1, dropped.clone());
-                update_wm_state(&mut *there.lock().await, dropped);
+                update_wm_state(&mut *there.lock().await, out.clone());
+                later(&mut *there.lock().await, Duration::from_secs(away - 1));
+                after_inputs(&comp, 1, wm.clone());
+                update_wm_state(&mut *there.lock().await, wm);
             }
             describe_screen(Some(then));
         });
         let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
-        let buys = line(json!({ "ops": [target("Comprar")], "continue_loop": true }));
-        let claude = FakeCli::saying(&format!("again-{name}"), &format!("read -r l\n{buys}read -r l\nsleep 1.5\n{buys}while read -r l; do\n{}done", line(json!({ "say": "Parei.", "done": true }))));
+        let mut buys = json!({ "ops": [target("Comprar")], "continue_loop": true });
+        let first = line(buys.clone());
+        if goes {
+            buys["window"] = json!({ "type": "focus_window", "id": last.windows[0].id });
+        }
+        let end = line(json!({ "say": "Parei.", "done": true }));
+        let claude = FakeCli::saying(&format!("again-{name}"), &format!("read -r l\n{first}read -r l\nsleep 2.5\n{}while read -r l; do\n{end}done", line(buys)));
         let mut events = {
             let mut st = shared.lock().await;
             st.config.claude_bin = Some(claude.bin.clone());

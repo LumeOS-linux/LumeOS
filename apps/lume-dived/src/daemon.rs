@@ -192,7 +192,8 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
-    /// The windows that got another id in this request, and that id, as it came.
+    /// The windows that went away in this request, and those that came back with another id, and that id, as it came.
+    gone: Vec<lume_wm::WmWindow>,
     other_ids: Vec<(String, String)>,
     /// The user asked for something that is not undone: see [`asks_for_a_deed`].
     sends: bool,
@@ -340,6 +341,7 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
+            gone: Vec::new(),
             other_ids: Vec::new(),
             sends: false,
             unsure_text: false,
@@ -749,6 +751,28 @@ impl SharedState {
         Some(left.max(Duration::from_millis(10)))
     }
 
+    /// lume-comp forgets a window while it is dragged, and where it is let go it has another id: with the buttons that were
+    /// pressed in it, whatever its size there, however long it took and whatever is in front. This only keeps a click from
+    /// going out twice. Whether the Dive may act there is for [`Front::left`] to say. The next page of an assistant has
+    /// another title, and buttons of its own.
+    fn finds_again(&mut self, wm: &WmState) {
+        let new_in = |wm: &WmState, other: &WmState| -> Vec<lume_wm::WmWindow> {
+            wm.windows.iter().filter(|w| !other.windows.iter().any(|o| o.id == w.id)).cloned().collect()
+        };
+        self.gone.extend(new_in(&self.wm_state, wm));
+        for now in new_in(wm, &self.wm_state) {
+            let same = |old: &&lume_wm::WmWindow| {
+                let program = if old.pid == 0 { now.pid == 0 && old.app_id == now.app_id } else { old.pid == now.pid };
+                program && same_title(&old.title, &now.title, false)
+            };
+            self.other_ids.extend(self.gone.iter().filter(same).map(|old| (old.id.clone(), now.id.clone())));
+        }
+        // What runs now is kept later, with the id that the window had as it was clicked.
+        for once in &mut self.ran_once {
+            once.is_of_now(&self.other_ids);
+        }
+    }
+
     /// Ends the request once the window in front of `wm` is another one because the user went there.
     fn follow_the_front(&mut self, wm: &WmState) {
         if let Some(front) = in_front(wm) {
@@ -759,15 +783,8 @@ impl SharedState {
             return;
         }
         let busy = self.lent().is_some();
-        let why = self.front.left(&self.wm_state, wm, busy);
-        if let Some(renamed) = self.front.renamed.take() {
-            // What runs now is kept later, with the id that the window had as it was clicked.
-            self.other_ids.push(renamed);
-            for once in &mut self.ran_once {
-                once.is_of_now(&self.other_ids);
-            }
-        }
-        if let Some(why) = why {
+        self.finds_again(wm);
+        if let Some(why) = self.front.left(&self.wm_state, wm, busy) {
             self.leave(why);
         }
     }
@@ -1418,9 +1435,6 @@ struct Front {
     put_away: bool,
     /// What came to the front because the one over it closed.
     uncovered: Option<String>,
-    /// A window that got another id, and that id: with the same title it has the buttons that were pressed already. The
-    /// next page of an assistant takes the place of the one before too, and has its own.
-    renamed: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -1530,8 +1544,8 @@ struct Doubt {
 
 /// Whether `now` is the window `held`, let go somewhere else.
 fn is_the_same(held: &lume_wm::WmWindow, now: &lume_wm::WmWindow) -> bool {
-    let of = |w: &lume_wm::WmWindow| (w.pid, w.app_id.clone(), w.width, w.height, w.floating);
-    held.floating && held.pid != 0 && of(held) == of(now) && same_title(&held.title, &now.title, false)
+    let of = |w: &lume_wm::WmWindow| (w.pid, w.app_id.clone(), w.title.clone(), w.width, w.height, w.floating);
+    held.floating && held.pid != 0 && of(held) == of(now)
 }
 
 fn names(wm: &WmState) -> HashMap<String, String> {
@@ -1689,10 +1703,6 @@ impl Front {
                 held.id == before && at.elapsed() < Self::DRAGGED && back == 1 && is_the_same(&held, now)
             });
             let swapped = gone && same && (there(then, &before) || dropped);
-            let title = |w: &lume_wm::WmWindow| w.id == before && same_title(&w.title, &now.title, false);
-            if swapped && (dropped || then.windows.iter().any(title)) {
-                self.renamed = Some((before.clone(), now.id.clone()));
-            }
             let asked = self.acted.is_some() && recent && (is_portal(now) || same && self.asks);
             if opened || asked || swapped && self.has(&before) {
                 if swapped {
@@ -3475,6 +3485,7 @@ async fn start_prompt_turn(
         st.proof = Proof::from(st.sent());
         st.given = None;
         st.ran_once.clear();
+        st.gone.clear();
         st.other_ids.clear();
         st.sends = asks_for_a_deed(&prompt);
         st.unsure_text = false;
@@ -4647,10 +4658,11 @@ impl Once {
             let beside = on.menu && next.menu && close();
             // With a menu open a click on what is beside it may still press that: not a second time what it is no way back from.
             let shown = || !on.menu && here.iter().any(|name| asks_for_a_deed(name)) && (close() || area.zip(*spot).is_some_and(|(area, (x, y))| area.contains(x, y)));
-            // "Exportar" and "Exportar…", with the shortcut or without. "Exportar como PDF" and "como PNG" are two.
+            // "Exportar" and "Exportar…", with the shortcut or without. "Exportar como PDF" and "como PNG" are two. The "Excluir"
+            // that a box asks for after "Excluir…" is another button.
             let plain = |names: &[String]| names.iter().map(|name| crate::router::normalize_pt(&crate::scene::entry_name(name))).filter(|name| !name.is_empty()).collect::<Vec<_>>();
             let (old, new) = (plain(here), plain(now));
-            return if named { here.iter().any(|name| now.contains(name)) || old.iter().any(|name| new.contains(name)) } else { beside || shown() };
+            return if named { here.iter().any(|name| now.contains(name)) || on.menu && next.menu && old.iter().any(|name| new.contains(name)) } else { beside || shown() };
         }
         // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
         // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one

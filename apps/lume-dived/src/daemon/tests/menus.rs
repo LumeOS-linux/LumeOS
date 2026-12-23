@@ -959,6 +959,7 @@ fn an_entry_is_known_by_its_name_and_its_place() {
         (click("Exportar", here, true, false), click("Exportar…", beside, true, false), true), (click("Exportar", here, true, false), click("Exportar tudo", far, true, false), false),
         (click("Exportar", here, true, false), click("Renomear", beside, true, false), false),
         (click("Exportar", here, true, false), click("Exportar… Ctrl+E", far, true, false), true), (click("Exportar como PDF", here, true, false), click("Exportar como PNG", beside, true, false), false),
+        (click("Excluir…", here, true, false), click("Excluir", far, false, false), false), (click("Renomear…", here, true, false), click("Renomear", beside, false, false), false),
         (click("Exportar", here, true, false), click("Exportar como PDF", beside, true, false), false), (click("Exportar", here, true, false), click("exportar", far, true, false), true),
         // without a name the place tells
         (click("", here, true, false), click("", beside, true, false), true), (click("Exportar", here, true, false), click("", beside, true, false), true), (click("", here, true, false), click("", far, true, false), false),
@@ -983,10 +984,10 @@ async fn a_window_without_the_keyboard_is_no_menu() {
     let plan = |op: Value| json!({ "ops": [op], "continue_loop": true }).to_string();
     let (first, again) = (plan(json!({ "type": "click", "target": "OK" })), plan(json!({ "type": "click", "x": x, "y": y })));
     let away = || WmState { popup_window: Some(None), ..in_a_menu() };
-    for (name, windows, clicks) in [("no-menu", away(), 1), ("gtk", gtk(), 2)] {
+    for (name, windows, clicks) in [("no-menu", away(), 1), ("listed", away(), 1), ("gtk", gtk(), 2)] {
         let says = [&first[..], &again[..], r#"{"say":"","done":true}"#];
-        // the button is still listed, for nothing is over it
-        let then = if clicks == 1 { ok() } else { hidden() };
+        // with the button still listed its place tells already
+        let then = if name == "listed" { ok() } else { hidden() };
         let (_, answer, _, clicked) = loop_seen(&format!("menu-away-{name}"), "fecha o aviso", &says, ok(), vec![(1, then)], Some((1, windows))).await;
         assert_eq!(clicked.len(), clicks, "{name}: {answer} {clicked:?}");
     }
@@ -1027,6 +1028,25 @@ async fn an_entry_is_not_what_is_behind_its_menu() {
         let says: Vec<&str> = says.iter().map(String::as_str).collect();
         let (_, answer, _, clicked) = loop_seen(&format!("menu-behind-{name}"), prompt, &says, first, later, turns).await;
         assert_eq!(clicked.len(), clicks, "{name}: {answer} {clicked:?}");
+    }
+}
+
+/// An entry that ends in "…" opens a box, whose button does what was asked for.
+#[tokio::test]
+async fn the_button_of_a_box_is_not_the_entry_that_opened_it() {
+    let plan = |target: &str| json!({ "ops": [{ "type": "click", "target": target }], "continue_loop": true }).to_string();
+    for (name, prompt) in [("Excluir", "exclui este arquivo"), ("Renomear", "renomeia este arquivo"), ("Imprimir", "imprime este arquivo")] {
+        let bar = || Element { role: "menu", ..element("Arquivo", 20.0, 10.0, false) };
+        let asks = format!("{name}…");
+        let says = [plan("Arquivo"), plan(&asks), json!({ "found": true, "x": 200, "y": 240 }).to_string(), plan(name), r#"{"say":"","done":true}"#.into()];
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let later = vec![
+            (1, listed(vec![bar(), entry("Abrir", 24.0, 88.0), entry(&asks, 24.0, 148.0)])),
+            (2, listed(vec![bar(), element(name, 500.0, 400.0, false)])),
+            (3, listed(vec![bar(), element("Feito", 500.0, 500.0, false)])),
+        ];
+        let (_, answer, _, clicked) = loop_seen(&format!("menu-box-{name}"), prompt, &says, listed(vec![bar()]), later, None).await;
+        assert_eq!(clicked.len(), 3, "{name}: {answer} {clicked:?}");
     }
 }
 
