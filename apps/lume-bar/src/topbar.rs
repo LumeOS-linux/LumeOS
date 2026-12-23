@@ -1070,6 +1070,7 @@ impl Topbar {
             // The island is the pill now; when it is gone, the pill is as it is.
             *self.pill_shift.borrow_mut() = PillShift::default();
             if s.config.island_max_orbs == 0 {
+                surfaces::island::glass::bar_pill_is(None);
                 return widget::Space::new().width(0).height(0).into();
             }
         }

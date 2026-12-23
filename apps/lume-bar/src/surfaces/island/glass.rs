@@ -495,6 +495,22 @@ thread_local! {
     static HANDOVER: std::cell::Cell<Handover> = const { std::cell::Cell::new(Handover::Over) };
 }
 
+thread_local! {
+    static BAR_PILL_W: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bar laid out its pill `w` wide, as it does under the open island too, or
+/// none at all.
+pub(crate) fn bar_pill_is(w: Option<f32>) {
+    BAR_PILL_W.with(|b| b.set(w));
+}
+
+/// How wide the bar's pill is now, whatever it shows: what the island goes back
+/// to, and is to be as wide as while the bar's takes its place.
+pub(crate) fn bar_pill_w() -> Option<f32> {
+    BAR_PILL_W.with(std::cell::Cell::get)
+}
+
 /// How far into the fade the bar is, `since` its first frame of it, that was at
 /// `was`.
 fn faded(since: Instant, now: Instant, was: f32) -> f32 {
@@ -585,7 +601,11 @@ pub(crate) fn handed_over() -> bool {
 /// The `share` (0 to 1) of a layer of opacity `a` cut in two, one over the
 /// other: what both let through is what the whole one does, whatever the cut.
 pub(crate) fn part(a: f32, share: f32) -> f32 {
-    if share <= 0.0 { 0.0 } else { 1.0 - (1.0 - a.clamp(0.0, 1.0)).powf(share.min(1.0)) }
+    match a.clamp(0.0, 1.0) {
+        _ if share <= 0.0 => 0.0,
+        a if share >= 1.0 => a,
+        a => 1.0 - (1.0 - a).powf(share),
+    }
 }
 
 /// `color`, the `share` of it.

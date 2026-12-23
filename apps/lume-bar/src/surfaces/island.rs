@@ -1481,9 +1481,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let open = layout.bounds();
         let mut morph = self.morph.get();
         let frame = if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let pill_w = layout.children().nth(1).map_or(0.0, |pill| pill.bounds().width);
-            if self.coat.live && pill_w >= 40.0 {
-                morph.back_to_width(pill_w);
+            let pill_w = glass::bar_pill_w().filter(|_| self.coat.live);
+            if let Some(w) = pill_w {
+                morph.back_to_width(w);
             }
             let told = morph.advance(*now, open.height);
             self.morph.set(morph);
@@ -1514,7 +1514,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             // place: the two are no longer the same, and it is the bar's.
             if self.coat.glass && morph.is_closed() {
                 let shape = morph.shape(open.height);
-                let other = if self.coat.live { pill_w >= 40.0 && (pill_w - shape.w).abs() > 1.5 } else { shape.h >= 16.0 };
+                let other = if self.coat.live { pill_w.is_some_and(|w| (w - shape.w).abs() > 1.5) } else { shape.h >= 16.0 };
                 if other {
                     glass::opened();
                 }
@@ -1595,7 +1595,12 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let bounds = self.capsule(open, &shape);
         // What of the pill is still this window's, once back in it.
         let share = if self.coat.glass && morph.is_closed() { glass::island_share() } else { 1.0 };
-        let pill_shown = pill_shown * glass::ink_part_over(self.coat.bg.a, share);
+        // On its way back it says what the bar's pill does, or nothing: a tab
+        // the wheel chose or an activity is the bar's to say, and two texts are
+        // not to be read one over the other.
+        let said_w = layout.children().nth(1).map_or(0.0, |pill| pill.bounds().width);
+        let another = !morph.is_open() && self.coat.live && glass::bar_pill_w().is_some_and(|w| (w - said_w).abs() > 2.0);
+        let pill_shown = if another { 0.0 } else { pill_shown * glass::ink_part_over(self.coat.bg.a, share) };
         if self.coat.glass {
             // This window is above the bar's: its lens would blur the bar's
             // pill under it, and two cards would be twice as opaque. This one
@@ -1612,10 +1617,10 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             }
         }
         let px = lume_ui::frame::physical_px(style.scale_factor as f32);
-        let (bg, border, shadow) = self.coat.at(&shape, island_shown, px);
+        let (bg, border, mut shadow) = self.coat.at(&shape, island_shown, px);
         let bg = glass::part_of(bg, share);
         let border = Border { color: glass::part_of(border.color, share), ..border };
-        let shadow = Shadow { color: glass::part_of(shadow.color, share), ..shadow };
+        shadow.color = glass::part_of(shadow.color, share);
         let rest = renderer::Quad::default();
         renderer.fill_quad(
             // On its way its edges fall between pixels: snapped, each would
@@ -1958,11 +1963,13 @@ impl Island {
             red
         };
 
+        // The bar's: a dot and what is said beside it.
+        let (dot_side, dot_gap) = if kit::nevoa() { (6.0, 8.0) } else { (7.0, 6.0) };
         let rec_since = shared.sys.screenrec.or(shared.sys.voice);
         let inner: Element<'a, Msg> = if let Some(since) = rec_since {
             let label = if shared.sys.screenrec.is_some() { "REC" } else { "Whisper" };
             row![
-                dot(7.0, red),
+                dot(dot_side, red),
                 ui_text::emphasized(label, TextStyle::Subheadline)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1970,19 +1977,21 @@ impl Island {
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into()
         } else if shared.sys.transcribing {
+            // The accent written with: on the glass, its variant for the glass's tone
+            // (a black accent would be lost on the dark glass).
+            let ink = glass.map_or(shared.look.accent, |g| g.accent_text(shared.look.accent));
+            let lead = if kit::nevoa() { kit::icon("mic_fill", 11.0, fg) } else { dot(dot_side, ink) };
             row![
-                // The accent written with: on the glass, its variant for the glass's tone
-                // (a black accent would be lost on the dark glass).
-                dot(7.0, glass.map_or(shared.look.accent, |g| g.accent_text(shared.look.accent))),
+                lead,
                 ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into()
         } else if let Some(p) = shared.media.current() {
@@ -2026,7 +2035,7 @@ impl Island {
                 .into()
         } else if self.pomo_running {
             row![
-                dot(7.0, amber),
+                dot(dot_side, amber),
                 ui_text::emphasized("Focus", TextStyle::Subheadline)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -2034,7 +2043,7 @@ impl Island {
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(6)
+            .spacing(dot_gap)
             .align_y(Alignment::Center)
             .into()
         } else if self.opened_from_idle_hover && self.morph.get().is_open() {

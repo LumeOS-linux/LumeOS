@@ -123,6 +123,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         let content = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        super::glass::bar_pill_is((!self.leaving).then_some(content.size().width));
         layout::Node::with_children(content.size(), vec![content])
     }
 
@@ -204,11 +205,12 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         let bg = super::glass::part_of(bg, share);
         let border = Border { color: super::glass::part_of(border.color, share), ..border };
         // The handle has no shadow; the pill's comes with it.
-        let shadow = Shadow {
-            color: super::glass::part_of(Color { a: coat.shadow.color.a * p, ..coat.shadow.color }, share),
+        let mut shadow = Shadow {
+            color: Color { a: coat.shadow.color.a * p, ..coat.shadow.color },
             offset: coat.shadow.offset * p,
             blur_radius: coat.shadow.blur_radius * p,
         };
+        shadow.color = super::glass::part_of(shadow.color, share);
         let rest = renderer::Quad::default();
         renderer.fill_quad(renderer::Quad { bounds, border, shadow, snap: rest.snap && !moving }, Background::Color(bg));
         if self.lens {
