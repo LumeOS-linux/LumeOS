@@ -327,6 +327,12 @@ struct Launcher {
     /// The windows told to close from here, and when the last one was.
     closings: u64,
     closed_at: Option<Instant>,
+    /// The last of them, and where the list was left, while the person did nothing else here.
+    closing: Option<(String, f32)>,
+    /// The id of the query that says if it is still there.
+    asking_query: Option<u64>,
+    /// Enter is under a finger.
+    enter_down: bool,
     row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
     hovered: Option<usize>,
@@ -361,6 +367,10 @@ struct Launcher {
 const BAR_WARM_TIMEOUT: Duration = Duration::from_secs(2);
 /// A window told to close is gone by then, or stays.
 const CLOSING_TIME: Duration = Duration::from_secs(1);
+/// One still there by then is not slow: it asks something, or does not answer.
+const ASKING_TIME: Duration = Duration::from_secs(2);
+/// How often a key that is still down is looked at again.
+const HELD_TIME: Duration = Duration::from_millis(100);
 /// After one is closed another row is where it was. The next press or click is
 /// not for that one until the person had the time to see it.
 const SEEING_TIME: Duration = Duration::from_millis(400);
@@ -1753,6 +1763,9 @@ enum Message {
     CloseWindowRow(usize),
     /// A window was told to close a while ago: see whether it did.
     ClosedWindowDue(u64),
+    /// The same later on: if it is still there, the person goes to it.
+    AskingWindowDue(u64),
+    EnterUp,
     Hover(usize),
     Unhover(usize),
     Activate(usize),
@@ -1809,6 +1822,9 @@ impl Application for Launcher {
                 quiet_query: None,
                 closings: 0,
                 closed_at: None,
+                closing: None,
+                asking_query: None,
+                enter_down: false,
                 row_bespoke_icons: Vec::new(),
                 selected: 0,
                 hovered: None,
@@ -1886,6 +1902,10 @@ impl Application for Launcher {
                     Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) => {
                         heard(key, modifiers, repeat, status)
                     }
+                    Event::Keyboard(keyboard::Event::KeyReleased {
+                        key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                        ..
+                    }) => Some(Message::EnterUp),
                     Event::Window(window::Event::Focused) => Some(Message::SurfaceFocused(id)),
                     Event::Window(window::Event::Unfocused) => Some(Message::SurfaceUnfocused(id)),
                     Event::PlatformSpecific(event::PlatformSpecific::Wayland(
@@ -2004,14 +2024,25 @@ impl Application for Launcher {
                 let mut selected = 0;
                 let mut stay = None;
                 if self.quiet_query.take() == Some(resp.id) {
+                    // What it asks is under this card, or in another workspace. To
+                    // it, unless the person went on here.
+                    if self.asking_query.take() == Some(resp.id)
+                        && let Some((id, _)) = self.closing.take()
+                        && resp.rows.iter().any(|r| r.address.as_ref() == Some(&id))
+                    {
+                        focus_window(id);
+                        return self.hide();
+                    }
                     let is = |a: &Row, b: &Row| a.address == b.address && a.name == b.name;
                     let had = &self.rows.rows;
                     if had.len() == resp.rows.len() && had.iter().zip(&resp.rows).all(|(a, b)| is(a, b)) {
                         return Task::none();
                     }
                     let at = had.get(self.selected).and_then(|r| r.address.as_ref());
-                    selected = resp.rows.iter().position(|r| at.is_some() && r.address.as_ref() == at).unwrap_or(0);
-                    stay = Some(self.scroll_anim.target());
+                    // Gone too: the one that is in its place.
+                    let there = self.selected.min(resp.rows.len().saturating_sub(1));
+                    selected = resp.rows.iter().position(|r| at.is_some() && r.address.as_ref() == at).unwrap_or(there);
+                    stay = Some(self.place());
                 }
                 self.row_bespoke_icons = resp
                     .rows
@@ -2033,7 +2064,7 @@ impl Application for Launcher {
                 self.selected = selected;
                 self.hovered = None;
                 match stay {
-                    Some(scroll) => self.stay_at(scroll),
+                    Some(place) => self.stay_at(place),
                     None => self.reset_scroll(),
                 }
                 self.prune_icons();
@@ -2066,6 +2097,7 @@ impl Application for Launcher {
                 Task::none()
             }
             Message::Input(q) => {
+                self.closing = None;
                 self.typed = Some((self.query.clone(), q.clone()));
                 if q == self.query {
                     return Task::none();
@@ -2115,6 +2147,7 @@ impl Application for Launcher {
                 self.hide()
             }
             Message::SetMode(mode) => {
+                self.closing = None;
                 self.open_anim.settle();
                 self.popover = Popover::None;
                 self.mode = mode;
@@ -2126,6 +2159,7 @@ impl Application for Launcher {
                 widget::text_input::focus(INPUT_ID.clone())
             }
             Message::TogglePopover(pop) => {
+                self.closing = None;
                 if self.popover == pop || (pop == Popover::Actions && !self.has_target()) {
                     self.popover = Popover::None;
                 } else {
@@ -2151,9 +2185,26 @@ impl Application for Launcher {
             Message::CloseWindowRow(i) => self.close_window_row(i),
             // Of the last one only: the one before it may still be going.
             Message::ClosedWindowDue(n) => {
-                if n == self.closings && self.window.is_some() && self.mode == Mode::Running {
-                    self.quiet_query = Some(self.next_id);
-                    self.send_query();
+                if n == self.closings {
+                    self.look_again();
+                }
+                Task::none()
+            }
+            Message::EnterUp => {
+                self.enter_down = false;
+                Task::none()
+            }
+            // Not with the key that closed it still down: it would be pressed on
+            // what the window asks.
+            Message::AskingWindowDue(n) if n == self.closings && self.enter_down => {
+                after(HELD_TIME, Message::AskingWindowDue(n))
+            }
+            Message::AskingWindowDue(n) => {
+                // `ViewportMoved` is not only of the wheel: where the list is tells it.
+                let here = |at: f32| (self.scroll_anim.cur() - at).abs() <= ANIM_EPS;
+                if n == self.closings && self.closing.as_ref().is_some_and(|(_, at)| here(*at)) {
+                    self.asking_query = Some(self.next_id);
+                    self.look_again();
                 }
                 Task::none()
             }
@@ -2161,7 +2212,9 @@ impl Application for Launcher {
                 if self.window.is_none() {
                     return Task::none();
                 }
+                self.closing = None;
                 use keyboard::key::Named;
+                self.enter_down |= matches!(key, keyboard::Key::Named(Named::Enter));
 
                 // Cmd/Ctrl+K toggles Raycast Action Panel.
                 if (mods.control() || mods.logo())
@@ -3201,6 +3254,13 @@ impl Launcher {
         match kind {
             ActionKind::OpenPrimary => self.activate(self.selected),
             ActionKind::RevealInFolder => self.reveal_row(self.selected),
+            // Chosen before the wheel left it behind: first it is seen.
+            ActionKind::CloseWindow if !self.place().1 => {
+                let scroll = self.scroll_showing(self.scroll_anim.target());
+                self.list_expanded = scroll > 0.0;
+                self.scroll_anim.set_target(scroll);
+                self.decode_missing_icons()
+            }
             ActionKind::CloseWindow => self.close_window_row(self.selected),
             ActionKind::CopyValue(v) => {
                 copy_clipboard(&v);
@@ -3475,9 +3535,10 @@ impl Launcher {
         self.window_drawn = false;
         self.focused = false;
         self.surface_focused = false;
-        let should_refresh = std::mem::take(&mut self.needs_default_refresh)
-            || !self.query.is_empty()
-            || self.mode != Mode::Apps;
+        self.closing = None;
+        self.enter_down = false;
+        let should_refresh =
+            std::mem::take(&mut self.needs_default_refresh) || !self.query.is_empty() || self.mode != Mode::Apps;
         self.set_query(String::new());
         self.mode = Mode::Apps;
         self.selected = 0;
@@ -3515,12 +3576,25 @@ impl Launcher {
         }
     }
 
+    /// Where the list is, and if the selected row is in it.
+    fn place(&self) -> (f32, bool) {
+        let scroll = self.scroll_anim.target();
+        (scroll, (self.scroll_showing(scroll) - scroll).abs() <= ANIM_EPS)
+    }
+
     /// Other rows under the same eyes: the list stays where it was, as far as it goes.
-    fn stay_at(&mut self, scroll: f32) {
-        let scroll = self.scroll_showing(scroll.clamp(0.0, self.max_scroll()));
+    /// Its chosen row is brought in only if it was there: the wheel may have left it behind.
+    fn stay_at(&mut self, (scroll, shown): (f32, bool)) {
+        let was = self.scroll_anim.cur();
+        let mut scroll = scroll.clamp(0.0, self.max_scroll());
+        if shown {
+            scroll = self.scroll_showing(scroll);
+        }
         self.list_expanded = scroll > 0.0;
         self.scroll_anim.snap_to(scroll);
         self.plate_anim.snap_to(self.target_plate_y());
+        // Scrolled since: that is something else done here.
+        self.closing = self.closing.take().filter(|(_, at)| (was - at).abs() <= ANIM_EPS).map(|(id, _)| (id, scroll));
     }
 
     fn target_plate_y(&self) -> f32 {
@@ -3545,10 +3619,7 @@ impl Launcher {
             "running" if self.just_closed() => return Task::none(),
             "running" => {
                 if let Some(addr) = row.address.clone() {
-                    dispatch_wm_action_async(
-                        lume_wm::WmAction::FocusWindow { id: addr.clone() },
-                        format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"),
-                    );
+                    focus_window(addr);
                 }
             }
             "file" => {
@@ -3576,6 +3647,14 @@ impl Launcher {
         self.hide()
     }
 
+    /// The open windows again, by nobody's hand.
+    fn look_again(&mut self) {
+        if self.window.is_some() && self.mode == Mode::Running {
+            self.quiet_query = Some(self.next_id);
+            self.send_query();
+        }
+    }
+
     fn just_closed(&self) -> bool {
         self.closed_at.is_some_and(|t| t.elapsed() < SEEING_TIME)
     }
@@ -3592,13 +3671,14 @@ impl Launcher {
             );
             self.drop_row(index);
             self.closed_at = Some(Instant::now());
+            self.closing = Some((addr, self.scroll_anim.cur()));
         }
         self.closings += 1;
         let n = self.closings;
-        let due = cosmic::task::future(async move {
-            tokio::time::sleep(CLOSING_TIME).await;
-            Message::ClosedWindowDue(n)
-        });
+        let due = Task::batch([
+            after(CLOSING_TIME, Message::ClosedWindowDue(n)),
+            after(ASKING_TIME, Message::AskingWindowDue(n)),
+        ]);
         if self.window.is_some() {
             Task::batch([widget::text_input::focus(INPUT_ID.clone()), due])
         } else {
@@ -3609,6 +3689,7 @@ impl Launcher {
     /// Its program takes a while to go, or asks first and stays: the row goes
     /// now, and comes back if the window is there after that.
     fn drop_row(&mut self, index: usize) {
+        let place = self.place();
         let mut rows = Response::clone(&self.rows);
         rows.rows.remove(index);
         let left = rows.rows.len();
@@ -3620,7 +3701,7 @@ impl Launcher {
             self.selected = self.selected.saturating_sub(1);
         }
         self.hovered = self.hovered.filter(|h| *h < left);
-        self.stay_at(self.scroll_anim.target());
+        self.stay_at(place);
         if self.popover == Popover::Actions {
             self.popover = Popover::None;
         }
@@ -4206,6 +4287,18 @@ thread_local!(static TOLD: std::cell::RefCell<Vec<lume_wm::WmAction>> = const { 
 fn tell_the_test(action: &lume_wm::WmAction) -> bool {
     TOLD.with(|t| t.borrow_mut().push(action.clone()));
     true
+}
+
+fn after(time: Duration, then: Message) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(time).await;
+        then
+    })
+}
+
+fn focus_window(addr: String) {
+    let hypr = format!("hl.dsp.focus({{ window = \"address:{addr}\" }})");
+    dispatch_wm_action_async(lume_wm::WmAction::FocusWindow { id: addr }, hypr);
 }
 
 fn dispatch_wm_action_async(lume_action: lume_wm::WmAction, hypr_args: String) {
@@ -4837,6 +4930,7 @@ mod tests {
             for _ in 0..5 {
                 press(&mut app, mods, true);
             }
+            assert!(app.enter_down);
             assert_eq!(told(), [closed(2)], "actions open: {actions}, {mods:?}");
             assert_eq!(app.rows.rows.len(), 5);
         }
@@ -4868,6 +4962,101 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_asks_before_it_closes_is_shown() {
+        let window = |n: usize| Row { address: Some(n.to_string()), ..row_of("running", &format!("window {n}"), None) };
+        let told = || TOLD.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        let close = |n: usize| lume_wm::WmAction::CloseWindow { id: n.to_string() };
+        let focus = |n: usize| lume_wm::WmAction::FocusWindow { id: n.to_string() };
+        let at = |app: &mut Launcher, due: fn(u64) -> Message, left: &[usize]| {
+            let before = app.next_id;
+            let _ = app.update(due(app.closings));
+            if app.next_id == before {
+                return false;
+            }
+            let (id, rows) = (before, left.iter().map(|n| window(*n)).collect());
+            let _ = app.update(Message::Results(Arc::new(Response { id, rows, ..Response::default() })));
+            true
+        };
+        let (soon, late): (fn(u64) -> Message, fn(u64) -> Message) =
+            (Message::ClosedWindowDue, Message::AskingWindowDue);
+        let closed = || {
+            let mut app = launcher_of(Mode::Running, vec![window(1), window(2), window(3)]);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            std::mem::forget(rx);
+            let _ = app.update(Message::BackendReady(BackendTx(tx)));
+            let _ = app.close_window_row(1);
+            app
+        };
+        told();
+
+        // It asks: the row comes back, and then the search makes way for it.
+        let mut app = closed();
+        assert!(at(&mut app, soon, &[1, 2, 3]));
+        assert_eq!((told(), app.window.is_some(), app.rows.rows.len()), (vec![close(2)], true, 3));
+        assert!(at(&mut app, late, &[1, 2, 3]));
+        assert_eq!((told(), app.window.is_none()), (vec![focus(2)], true));
+
+        // It was only slow: the person goes nowhere.
+        let mut app = closed();
+        assert!(at(&mut app, soon, &[1, 2, 3]));
+        assert!(at(&mut app, late, &[1, 3]));
+        assert_eq!((told(), app.window.is_some(), app.rows.rows.len()), (vec![close(2)], true, 2));
+
+        // It asks, and the person is at something else here, before or after the row is back.
+        let down = Message::Key(
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            keyboard::Modifiers::empty(),
+            event::Status::Ignored,
+        );
+        for since in [down, Message::Input("win".into()), Message::TogglePopover(Popover::Modes)] {
+            for first in [true, false] {
+                let mut app = closed();
+                if first {
+                    let _ = app.update(since.clone());
+                }
+                assert!(at(&mut app, soon, &[1, 2, 3]));
+                if !first {
+                    let _ = app.update(since.clone());
+                }
+                assert!(!at(&mut app, late, &[1, 2, 3]));
+                assert_eq!((told(), app.window.is_some(), app.rows.rows.len()), (vec![close(2)], true, 3));
+            }
+        }
+
+        // The wheel is something else too, and a list that is redrawn is not.
+        for (before, after, goes) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let mut app = closed();
+            if before {
+                app.scroll_anim.snap_to(40.0);
+            }
+            assert!(at(&mut app, soon, &[1, 2, 3]));
+            let _ = app.update(Message::ViewportMoved);
+            if after {
+                app.scroll_anim.snap_to(40.0);
+            }
+            assert_eq!(at(&mut app, late, &[1, 2, 3]), goes);
+            assert_eq!(told().len(), if goes { 2 } else { 1 });
+        }
+
+        // With the key still down it waits: it would answer what the window asks.
+        let mut app = closed();
+        app.enter_down = true;
+        assert!(at(&mut app, soon, &[1, 2, 3]));
+        assert!(!at(&mut app, late, &[1, 2, 3]));
+        assert_eq!((told(), app.window.is_some()), (vec![close(2)], true));
+        let _ = app.update(Message::EnterUp);
+        assert!(at(&mut app, late, &[1, 2, 3]));
+        assert_eq!((told(), app.window.is_none()), (vec![focus(2)], true));
+        assert!(!app.enter_down);
+
+        // Shut and opened again in between: that was another time.
+        let mut app = closed();
+        let _ = app.hide();
+        assert!(!at(&mut app, late, &[1, 2, 3]));
+        assert_eq!(told(), [close(2)]);
+    }
+
+    #[test]
     fn a_long_list_stays_where_it_was_when_a_window_leaves_it() {
         let window = |n: usize| Row { address: Some(n.to_string()), ..row_of("running", &format!("window {n}"), None) };
         let mut app = launcher_of(Mode::Running, (0..40).map(window).collect());
@@ -4891,6 +5080,38 @@ mod tests {
         app.closed_at = None;
         let _ = app.close_window_row(39);
         assert_eq!(app.selected, 38);
+        shows(&app);
+
+        // The wheel went down from the one chosen, and the button of another one is pressed there.
+        let mut app = launcher_of(Mode::Running, (0..40).map(window).collect());
+        app.scroll_anim.snap_to(30.0 * ROW_H);
+        let _ = app.close_window_row(32);
+        assert_eq!((app.selected, app.scroll_anim.target()), (0, 30.0 * ROW_H));
+        // The same when the row is back.
+        app.next_id += 1;
+        app.quiet_query = Some(app.next_id - 1);
+        let rows = (0..40).map(window).collect();
+        let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
+        assert_eq!((app.selected, app.scroll_anim.target()), (0, 30.0 * ROW_H));
+
+        // By the keyboard the one chosen is shown first, and another press closes it.
+        TOLD.with(|t| t.borrow_mut().clear());
+        app.closed_at = None;
+        let shift_enter = |app: &mut Launcher| press(app, keyboard::key::Named::Enter, keyboard::Modifiers::SHIFT);
+        shift_enter(&mut app);
+        assert_eq!((app.rows.rows.len(), app.scroll_anim.target()), (40, 0.0));
+        assert!(TOLD.with(|t| t.borrow().is_empty()));
+        shift_enter(&mut app);
+        assert_eq!(TOLD.with(|t| t.borrow().clone()), [lume_wm::WmAction::CloseWindow { id: "0".into() }]);
+
+        // The one chosen went by itself: the next is in its place, and not the first of all.
+        let mut app = launcher_of(Mode::Running, (0..40).map(window).collect());
+        let _ = app.select(30);
+        app.next_id += 1;
+        app.quiet_query = Some(app.next_id - 1);
+        let rows = (0..40).filter(|n| *n != 30).map(window).collect();
+        let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
+        assert_eq!((app.selected, app.rows.rows[30].address.as_deref()), (30, Some("31")));
         shows(&app);
     }
 
