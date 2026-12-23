@@ -20,6 +20,7 @@
 mod decoder;
 mod input;
 mod link;
+mod nevoa;
 mod once;
 mod pad;
 mod phone;
@@ -303,6 +304,8 @@ impl App {
     /// window only then. With the frame that is drawn now.
     fn declare_glass(&self) {
         let Some(id) = self.core.main_window_id() else { return };
+        // For what the new look draws on it to be as clear.
+        sidebar::declare_bar(id, self.focused);
         let clear = (self.phase != Phase::Live || self.before.is_some()) && sidebar::alpha(self.focused) < 1.0;
         // Past any size it gets: it ends where the window does.
         let all = Rectangle { x: 0.0, y: 0.0, width: 32767.0, height: 32767.0 };
@@ -358,16 +361,27 @@ impl App {
         self.over = None;
         let size = window_size(self.shape, self.zoom);
         let width = size.width.max(BAR_MIN_W);
+        // The new look's surface has the capsules' shadow on it too.
+        let (all, over, zone) = if nevoa::on() {
+            let (all, zone) = nevoa::bar_surface(width);
+            (all, BAR_GAP - nevoa::room().bottom, Some(vec![zone]))
+        } else {
+            (Size::new(width, BAR_H), BAR_GAP, None)
+        };
         let settings = SctkPopupSettings {
             parent,
             id,
             positioner: SctkPositioner {
-                size: Some((width as u32, BAR_H as u32)),
-                size_limits: Limits::NONE.min_width(width).max_width(width).min_height(BAR_H).max_height(BAR_H),
+                size: Some((all.width as u32, all.height as u32)),
+                size_limits: Limits::NONE
+                    .min_width(all.width)
+                    .max_width(all.width)
+                    .min_height(all.height)
+                    .max_height(all.height),
                 anchor_rect: Rectangle { x: 0, y: 0, width: size.width as i32, height: size.height as i32 },
                 anchor: Anchor::Top,
                 gravity: Gravity::Top,
-                offset: (0, -BAR_GAP as i32),
+                offset: (0, -over as i32),
                 // Slides, and never flips: at the top of the screen it is over
                 // the phone's own.
                 constraint_adjustment: 3,
@@ -376,7 +390,7 @@ impl App {
             parent_size: None,
             grab: false,
             close_with_children: false,
-            input_zone: None,
+            input_zone: zone,
         };
         let mut tasks = vec![get_popup(settings)];
         if motion::is_supported() {
@@ -725,7 +739,7 @@ impl cosmic::Application for App {
             _ => 1.0,
         };
         if plate > 0.0 {
-            layers.insert(0, view::plate(&self.look, opacity * plate));
+            layers.insert(0, view::plate(&self.look, opacity, plate));
         }
         if plate < 1.0 {
             layers.insert(0, view::border());

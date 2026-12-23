@@ -13,6 +13,7 @@ use lume_ui::lights::{self, Light};
 use lume_ui::palette::{Palette, PopupGlass};
 use lume_ui::relief::{Lens, Relief, relief};
 
+use crate::nevoa;
 use crate::phone::There;
 
 /// The border around the screen, and the corners outside of it.
@@ -29,7 +30,7 @@ pub const BAR_MIN_W: f32 = 240.0;
 /// A turn of the arc while it connects.
 const TURN: Duration = Duration::from_millis(1000);
 
-const ICON: f32 = 92.0;
+pub const ICON: f32 = 92.0;
 const BUTTON_H: f32 = 44.0;
 /// Icon, title, text and two buttons: always as much, so that nothing moves
 /// from one state to the next.
@@ -41,6 +42,7 @@ macro_rules! icon {
         include_bytes!(concat!("../assets/icons/", $name, ".svg"))
     };
 }
+pub(crate) use icon;
 
 /// What stands in for the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +84,7 @@ pub struct Who<'a> {
 }
 
 impl Notice {
-    fn words(self, who: Who) -> (&'static str, String) {
+    pub fn words(self, who: Who) -> (&'static str, String) {
         let phone = keep(who.name);
         match self {
             Notice::Off(why) => (
@@ -102,7 +104,7 @@ impl Notice {
         }
     }
 
-    fn buttons(self, who: Who) -> Vec<(String, bool, Press)> {
+    pub fn buttons(self, who: Who) -> Vec<(String, bool, Press)> {
         let button = |label: &str, main, press| (label.to_string(), main, press);
         match self {
             Notice::Off(_) => {
@@ -145,7 +147,7 @@ fn faded(c: Color, alpha: f32) -> Color {
     Color { a: c.a * alpha, ..c }
 }
 
-fn svg<'a, M: 'a>(bytes: &'static [u8], size: f32, color: Color, turned: f32) -> Element<'a, M> {
+pub fn svg<'a, M: 'a>(bytes: &'static [u8], size: f32, color: Color, turned: f32) -> Element<'a, M> {
     widget::svg(widget::svg::Handle::from_memory(bytes))
         .width(size)
         .height(size)
@@ -189,8 +191,13 @@ fn glass_of(look: &Palette) -> PopupGlass {
     PopupGlass::new(look.popup_opacity.unwrap_or(1.0), look.popup_tone())
 }
 
+/// How far round the arc is after `time`.
+pub fn turned(time: Duration) -> f32 {
+    time.as_secs_f32() / TURN.as_secs_f32() % 1.0 * std::f32::consts::TAU
+}
+
 /// `notice`, `alpha` opaque. `time` turns the arc.
-pub fn notice<'a, M: Clone + 'a>(
+pub fn notice<'a, M: Clone + 'static>(
     notice: Notice,
     who: Who<'a>,
     look: &Palette,
@@ -198,6 +205,9 @@ pub fn notice<'a, M: Clone + 'a>(
     time: Duration,
     on: impl Fn(Press) -> M,
 ) -> Element<'a, M> {
+    if nevoa::on() {
+        return nevoa::notice(notice, who, look, alpha, time, on);
+    }
     let glass = glass_of(look);
     let ink = |a: f32| faded(glass.fg, a * alpha);
     let icon: Element<'a, M> = match notice {
@@ -209,15 +219,12 @@ pub fn notice<'a, M: Clone + 'a>(
         ]
         .into(),
         Notice::Locked => svg(icon!("lock"), ICON, ink(0.64), 0.0),
-        Notice::Connecting => {
-            let turn = time.as_secs_f32() / TURN.as_secs_f32() % 1.0 * std::f32::consts::TAU;
-            cosmic::iced::widget::stack![
-                svg(icon!("ring"), ICON, ink(0.20), 0.0),
-                svg(icon!("phone"), ICON, ink(0.64), 0.0),
-                svg(icon!("arc"), ICON, ink(0.64), turn),
-            ]
-            .into()
-        }
+        Notice::Connecting => cosmic::iced::widget::stack![
+            svg(icon!("ring"), ICON, ink(0.20), 0.0),
+            svg(icon!("phone"), ICON, ink(0.64), 0.0),
+            svg(icon!("arc"), ICON, ink(0.64), turned(time)),
+        ]
+        .into(),
     };
     let (title, text) = notice.words(who);
     let buttons = notice.buttons(who);
@@ -251,9 +258,13 @@ pub fn notice<'a, M: Clone + 'a>(
     .into()
 }
 
-/// The glass the notices are on, `opacity` opaque: the compositor blurs what
-/// is behind, this only tints it.
-pub fn plate<'a, M: 'a>(look: &Palette, opacity: f32) -> Element<'a, M> {
+/// The glass the notices are on, `opacity` opaque and `share` of itself: the
+/// compositor blurs what is behind, this only tints it.
+pub fn plate<'a, M: 'a>(look: &Palette, opacity: f32, share: f32) -> Element<'a, M> {
+    if nevoa::on() {
+        return nevoa::plate(look, share);
+    }
+    let opacity = opacity * share;
     let color = faded(Color { a: 1.0, ..glass_of(look).card }, opacity);
     let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.16) } else { Color::from_rgba(1.0, 1.0, 1.0, 0.55) };
     fill(Some(color), Border { radius: RADIUS.into(), width: 0.625, color: faded(edge, opacity.min(1.0)) })
@@ -296,13 +307,16 @@ pub enum Tool {
 
 /// The capsules. `live`: the phone's screen shows, and has something to do
 /// with its keys.
-pub fn bar<'a, M: Clone + 'a>(
+pub fn bar<'a, M: Clone + 'static>(
     look: &Palette,
     lights: lights::State,
     over: Option<u8>,
     live: bool,
     on: impl Fn(Tool) -> M + Copy + 'a,
 ) -> Element<'a, M> {
+    if nevoa::on() {
+        return nevoa::bar(look, live, on);
+    }
     let glass = glass_of(look);
     let capsule = |content: Element<'a, M>| -> Element<'a, M> {
         let card = Relief {
