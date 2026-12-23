@@ -18,6 +18,7 @@
 mod dbus;
 mod media;
 mod music;
+mod nevoa;
 mod preview;
 mod queue;
 mod view;
@@ -60,6 +61,9 @@ fn main() -> cosmic::iced::Result {
     }
     let settings = Settings::default().size_limits(Limits::NONE.min_width(360.0).min_height(240.0));
     let settings = lume_ui::settings(settings);
+    if nevoa::on() {
+        lume_ui::sidebar::init(App::APP_ID);
+    }
     cosmic::app::run::<App>(settings, Flags { urls })
 }
 
@@ -771,7 +775,10 @@ impl App {
                 }
             }
             Message::Dbus(event) => return self.on_dbus(event),
-            Message::Look(look) => self.look = look,
+            Message::Look(look) => {
+                self.look = look;
+                lume_ui::sidebar::reload();
+            }
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
                 Some(lume_ui::lights::Light::Close) => return self.handle(Message::Close),
@@ -791,6 +798,7 @@ impl App {
             Message::WindowMode(mode) => {
                 if mode.fullscreen != self.fullscreen {
                     self.fullscreen = mode.fullscreen;
+                    lume_ui::sidebar::set_fullscreen(mode.fullscreen);
                     self.publish();
                     return self.show_controls();
                 }

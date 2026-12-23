@@ -17,7 +17,7 @@ use crate::{App, Menu, Message, VOLUME_MAX};
 use lume_ui::framed::TITLE_BALANCE;
 
 /// Speeds offered in the menu ([ and ] reach any other).
-const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+pub const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 /// The controls float this far from the window's edges.
 const BAR_MARGIN: u16 = 12;
 /// Floating popovers (menus, seek preview) sit this far from the bottom, above the bar.
@@ -72,6 +72,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .content_fit(ContentFit::Contain)
                 .width(Length::Fill)
                 .height(Length::Fill);
+            if crate::nevoa::on() {
+                return crate::nevoa::view(app, Some(player.into()));
+            }
             video(app, player.into())
         }
         // Audio only: the widget stays (zero size) for the bus: EOS, tags.
@@ -83,8 +86,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_tags(Message::Tags)
                 .width(Length::Fixed(0.0))
                 .height(Length::Fixed(0.0));
+            if crate::nevoa::on() {
+                return crate::nevoa::view(app, Some(hidden.into()));
+            }
             crate::music::view(app, hidden.into())
         }
+        None if crate::nevoa::on() => return crate::nevoa::view(app, None),
         None => empty(app),
     };
 
@@ -319,7 +326,7 @@ pub fn seek_bar(app: &App) -> Element<'_, Message> {
 }
 
 /// 1.0 → "1", 1.25 → "1.25", 1.1 → "1.1".
-fn trim(speed: f64) -> String {
+pub fn trim(speed: f64) -> String {
     let s = format!("{speed:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
