@@ -14,13 +14,19 @@ use cosmic::Element;
 
 use crate::palette::{self, Palette};
 use crate::relief::{Relief, relief};
-use crate::shell::button;
+use crate::shell::fit::at_least;
+use crate::shell::{button, focus};
 use crate::text::{self, Style};
 use crate::tokens::{self, Set, color};
 
 // `SettingsStepper.qml`: 10×2 px rounded bars so − and + share identical stroke weight.
 const MINUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x="0" y="4" width="10" height="2" rx="1" fill="#2e3436"/></svg>"##;
 const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x="0" y="4" width="10" height="2" rx="1" fill="#2e3436"/><rect x="4" y="0" width="2" height="10" rx="1" fill="#2e3436"/></svg>"##;
+
+/// `nevoa`'s, as drawn: lines of 1 px and round ends at a sign of 12.
+/// Their colour is given where they are drawn.
+const MINUS_THIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="2" rx="1"/></svg>"##;
+const PLUS_THIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="2" rx="1"/><rect x="11" y="5" width="2" height="14" rx="1"/></svg>"##;
 
 /// The colours of the control.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -176,16 +182,11 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
             .size(Pixels(text::px(t.text)))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.ink));
-        // At least as wide as the token says: an unseen strut under it.
-        let value = widget::column::with_children(vec![
-            widget::Space::new().width(t.value_min_w).height(0).into(),
-            container(value).center_y(t.button).into(),
-        ])
-        .align_x(Alignment::Center);
-        let value = container(value).padding([0.0, t.value_pad_x]);
+        let value = container(at_least(t.value_min_w, value)).center_y(t.button).padding([0.0, t.value_pad_x]);
 
+        let (minus, plus) = if nevoa { (MINUS_THIN_SVG, PLUS_THIN_SVG) } else { (MINUS_SVG, PLUS_SVG) };
         let mut parts: Vec<Element<'a, M>> =
-            vec![step_button(MINUS_SVG, dec_msg, look, p, set), value.into(), step_button(PLUS_SVG, inc_msg, look, p, set)];
+            vec![step_button(minus, "Decrease", dec_msg, look, p, set), value.into(), step_button(plus, "Increase", inc_msg, look, p, set)];
         if !nevoa {
             for at in [2, 1] {
                 parts.insert(at, container(widget::Space::new().width(1).height(t.divider_h)).class(filled(look.divider)).into());
@@ -226,6 +227,7 @@ fn value_font(set: &Set) -> cosmic::iced::Font {
 
 fn step_button<'a, M: Clone + 'static>(
     glyph: &'static [u8],
+    name: &'static str,
     on_press: Option<M>,
     look: Look,
     p: Palette,
@@ -234,15 +236,12 @@ fn step_button<'a, M: Clone + 'static>(
     let t = &set.stepper;
     let ink = if on_press.is_some() { look.sign } else { look.sign_off };
 
-    let make_style = move |bg: Option<Color>, focused: bool| {
+    let make_style = move |bg: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
         s.border_radius = t.button_radius.into();
         s.icon_color = Some(ink);
         s.text_color = Some(ink);
-        if focused && set.nevoa() {
-            button::ring(&mut s, set, &p);
-        }
         s
     };
 
@@ -251,18 +250,18 @@ fn step_button<'a, M: Clone + 'static>(
         .height(t.sign)
         .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(ink) })));
 
-    widget::button::custom(container(icon).center_x(Length::Fill).center_y(Length::Fill))
+    let button = widget::button::custom(container(icon).center_x(Length::Fill).center_y(Length::Fill))
         .width(t.button)
         .height(t.button)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| make_style(None, focused)),
-            disabled: Box::new(move |_| make_style(None, false)),
-            hovered: Box::new(move |focused, _| make_style(Some(look.hover), focused)),
-            pressed: Box::new(move |focused, _| make_style(Some(look.pressed), focused)),
+            active: Box::new(move |_, _| make_style(None)),
+            disabled: Box::new(move |_| make_style(None)),
+            hovered: Box::new(move |_, _| make_style(Some(look.hover))),
+            pressed: Box::new(move |_, _| make_style(Some(look.pressed))),
         })
-        .on_press_maybe(on_press)
-        .into()
+        .on_press_maybe(on_press);
+    focus::ring(focus::called(button, name.into()), t.button_radius, &p).inside().into()
 }
 
 fn quantize(v: f32, decimals: usize) -> f32 {

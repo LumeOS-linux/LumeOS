@@ -346,7 +346,7 @@ impl App {
             let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { over.fg } else { over.fg_subtle }));
             bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 3.0 * set.button + set.gap, ..Padding::ZERO }))
         };
-        let more = window::control(icons::more(), self.menu_active(), *p, Message::MenuToggle);
+        let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), *p, Message::MenuToggle);
         bar.end(crate::pressed_at_once(more, Message::MenuToggle, self.menu_prewarms())).view()
     }
 
@@ -788,7 +788,7 @@ impl App {
             // As wide as the button at the other end.
             widget::Space::new().width(set.button).into(),
             container(pages).center_x(Length::Fill).into(),
-            window::control(icons::close(), false, p, send(PrefsMsg::Close)),
+            window::control(icons::close(), "Close", false, p, send(PrefsMsg::Close)),
         ])
         .align_y(Alignment::Center);
         let head = container(head).center_y(PREFS_HEAD - 1.0).padding([0.0, set.pad_x]);

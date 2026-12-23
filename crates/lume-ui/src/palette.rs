@@ -1415,7 +1415,9 @@ impl Palette {
     /// is over what is behind it. How clear that is was chosen by the user: here
     /// the inks go as near the whole one as it takes to read on the worst there
     /// can be, and a plate under them is weakened where even the whole ink would
-    /// not. Itself where nothing shows through, and in `hoje`.
+    /// not. Under some 64 % in the dark theme, and 54 % in the light one, the
+    /// whole ink is under [`READS`] too: there it is what is written with.
+    /// Itself where nothing shows through, and in `hoje`.
     #[must_use]
     pub(crate) fn on_window(mut self, tint: Color) -> Palette {
         if !self.nevoa || tint.a >= 1.0 || self.place == Place::Window {
@@ -1518,6 +1520,12 @@ impl Palette {
         if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN, true) }
     }
 
+    /// The accent as the ring of the keyboard's focus is seen (3:1), on a page
+    /// and on a card.
+    pub fn focus_ink(&self) -> Color {
+        self.on_plates(self.accent, &[Color::TRANSPARENT], SEEN, true)
+    }
+
     /// `color` as it reads (`least`) on every one of `plates`, at rest and, if
     /// it is `pointed` at, under the pointer, where this palette writes.
     pub(crate) fn on_plates(&self, color: Color, plates: &[Color], least: f64, pointed: bool) -> Color {
@@ -1579,6 +1587,15 @@ impl Palette {
     /// the card. Faded on its own, the ink would let the plate through too.
     pub fn off(&self, ink: Color, share: f32) -> Color {
         over(Color { a: 1.0, ..self.card.bg }, ink, ink.a * share)
+    }
+
+    /// The lines lume-hints lays over the whole screen, whatever is there.
+    pub fn hint_line(&self) -> Color {
+        if !self.nevoa {
+            return self.pill_edge;
+        }
+        let t = &tokens::now().hint;
+        Color { a: t.grid_alpha, ..over(self.sheet.solid, self.fg, t.grid_ink) }
     }
 
     /// The accent of an edge: of what has the focus, or takes what is dropped.
@@ -1807,6 +1824,20 @@ mod popup_material {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_hints_lines_are_the_drawing_s_and_today_s_are_the_pill_s_edge() {
+        let set = tokens::now();
+        for (dark, drawn) in [(true, [92, 93, 95]), (false, [181, 182, 181])] {
+            let p = Palette::of(set, dark, plain(set.palette.accent.get(dark)), 1.0, false);
+            if !set.nevoa() {
+                assert_eq!(p.hint_line(), p.pill_edge);
+                continue;
+            }
+            let [r, g, b, a] = p.hint_line().into_rgba8();
+            assert_eq!(([r, g, b], a), (drawn, 140), "dark {dark}");
         }
     }
 
