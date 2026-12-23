@@ -91,17 +91,15 @@ pub fn buds_view<'a>(
             "Not connected".into()
         };
         let color = if show_err { look.danger } else { look.fg_subtle };
-        col.push(
-            container(
-                text(line)
-                    .size(lume_ui::text::px(12.0))
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(color)),
-            )
-            .padding(Padding { top: 4.0, right: PAD, bottom: 0.0, left: PAD })
-            .height(22)
-            .into(),
-        );
+        let said = container(
+            text(line)
+                .size(lume_ui::text::px(12.0))
+                .wrapping(Wrapping::Word)
+                .class(cosmic::style::Text::Color(color)),
+        )
+        .padding(Padding { top: 4.0, right: PAD, bottom: 0.0, left: PAD })
+        .width(Length::Fill);
+        col.push(widget::row::with_children(vec![strut(22.0), said.into()]).into());
     }
 
     col.push(kit::gap(10.0));
@@ -116,6 +114,7 @@ pub fn buds_view<'a>(
         col.push(
             container(
                 widget::row::with_children(vec![
+                    strut(70.0),
                     bud_battery_col(
                         look,
                         BudPart::Left,
@@ -144,7 +143,6 @@ pub fn buds_view<'a>(
                 .width(Length::Fill),
             )
             .padding([0, PAD as u16])
-            .height(70)
             .into(),
         );
 
@@ -285,6 +283,11 @@ pub fn buds_view<'a>(
         .into()
 }
 
+/// Keeps a row `height` tall where what is in it needs less, and lets it grow where a text takes another line.
+fn strut<'a>(height: f32) -> Element<'a, Msg> {
+    widget::Space::new().height(height).into()
+}
+
 #[derive(Clone, Copy)]
 enum BudPart {
     Left,
@@ -350,7 +353,8 @@ fn bud_battery_col<'a>(
         container(
             text(sub)
                 .size(lume_ui::text::px(10.0))
-                .wrapping(Wrapping::None)
+                .wrapping(Wrapping::Word)
+                .align_x(Alignment::Center)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
         .padding(Padding { top: 2.0, right: 2.0, bottom: 0.0, left: 2.0 })

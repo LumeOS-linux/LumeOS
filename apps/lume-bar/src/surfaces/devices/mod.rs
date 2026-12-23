@@ -93,6 +93,9 @@ struct LayoutSig {
     tablet_bt_err: bool,
     tablet_can_send: bool,
     buds_connected: bool,
+    /// Without a reading of the case its caption takes two lines, and an error as many as it needs.
+    buds_case_known: bool,
+    buds_error: String,
     buds_has_sink: bool,
     buds_expanded: bool,
     buds_others: usize,
@@ -477,6 +480,8 @@ impl Devices {
             tablet_bt_err: !t.bt_error.is_empty(),
             tablet_can_send: t.can_send(),
             buds_connected: b.connected,
+            buds_case_known: b.case_level >= 0,
+            buds_error: b.bring_error.clone(),
             buds_has_sink: buds_sink_name(shared).is_some(),
             buds_expanded: self.buds_expanded,
             buds_others,
