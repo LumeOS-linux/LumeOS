@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Unified header `⋯` action menu in authentic macOS Tahoe (`NSMenu`) style:
 //! compact 26 px rows with aligned symbolic SF icons, native accent blue hover,
-//! compact symbolic shortcuts (`⌃⇧T`), recessed Appearance segmented control
+//! shortcuts spelled out (`Ctrl+Shift+T`), recessed Appearance segmented control
 //! (`Auto | Claro | Escuro`), inline Zoom pill (`− | 100% | +` with reset), and
 //! top-right anchored macOS open/dissolve motion.
 
@@ -471,9 +471,7 @@ fn build_menu_card<'a>(
     };
 
     let item = |kind: MenuItem, glyph: icon::Handle, label: &'static str, action: Option<KeyBindAction>| {
-        let raw = action.map(|a| prefs::accel(config, a)).unwrap_or_default();
-        let first = raw.split(", ").next().unwrap_or("");
-        let accel = compact_accel(first);
+        let accel = action.and_then(|a| prefs::keys(config, a).into_iter().next()).unwrap_or_default();
         mac_row(glyph, label, accel, fg, fg_icon, accent, focused_item == Some(kind), kind.message())
     };
 
@@ -969,25 +967,6 @@ impl App {
             .map(cosmic::iced::platform_specific::shell::commands::popup::destroy_popup)
             .unwrap_or_else(Task::none)
     }
-}
-
-/// Converts verbose shortcut text like `"Ctrl + Shift + T"` into compact macOS symbols `"⌃⇧T"`.
-fn compact_accel(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len());
-    for part in raw.split('+') {
-        let tok = part.trim();
-        match tok {
-            "Ctrl" | "Control" => out.push('⌃'),
-            "Shift" => out.push('⇧'),
-            "Alt" | "Option" => out.push('⌥'),
-            "Super" | "Meta" | "Cmd" => out.push('⌘'),
-            other => out.push_str(other),
-        }
-    }
-    out
 }
 
 fn mac_divider<'a>(is_dark: bool) -> Element<'a, Message> {

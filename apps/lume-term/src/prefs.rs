@@ -810,7 +810,7 @@ impl App {
                     .iter()
                     .copied()
                     .map(|action| {
-                        let keys = accel(&config, action);
+                        let keys = keys(&config, action).join(", ");
                         let keys = if keys.is_empty() { "Disabled".to_string() } else { keys };
                         lume_ui::row(
                             shortcuts::action_label(action),
@@ -856,15 +856,14 @@ fn lume_switch_row<'a>(
     widget::mouse_area(row).on_press(flip).into()
 }
 
-/// The keys bound to `action`, as "Ctrl + Shift + T, …".
-pub(crate) fn accel(config: &shortcuts::ShortcutsConfig, action: KeyBindAction) -> String {
-    config
-        .bindings_for_action(action)
-        .0
-        .iter()
-        .map(|b| shortcuts::binding_display(&b.binding))
-        .collect::<Vec<_>>()
-        .join(", ")
+/// The keys bound to `action`, each spelled out as "Ctrl+Shift+T".
+pub(crate) fn keys(config: &shortcuts::ShortcutsConfig, action: KeyBindAction) -> Vec<String> {
+    config.bindings_for_action(action).0.iter().map(|b| spelled(&shortcuts::binding_display(&b.binding))).collect()
+}
+
+/// libcosmic's "Ctrl + Shift + ArrowLeft" as "Ctrl+Shift+Left".
+fn spelled(binding: &str) -> String {
+    binding.replace(" + ", "+").replace("Arrow", "")
 }
 
 fn hex(c: Option<hex_color::HexColor>) -> Color {
@@ -996,6 +995,24 @@ fn new_palette_card<'a>() -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcut_is_spelled_out() {
+        for (from, to) in [
+            ("Ctrl + Shift + T", "Ctrl+Shift+T"),
+            ("Ctrl + +", "Ctrl++"),
+            ("Ctrl + ,", "Ctrl+,"),
+            ("Ctrl + Shift + ArrowLeft", "Ctrl+Shift+Left"),
+        ] {
+            assert_eq!(spelled(from), to);
+        }
+        let config = shortcuts::ShortcutsConfig::new(Default::default());
+        for action in SHORTCUT_GROUPS.iter().flat_map(|(_, actions)| actions.iter().copied()) {
+            for keys in keys(&config, action) {
+                assert!(keys.is_ascii() && !keys.contains(' '), "{keys}");
+            }
+        }
+    }
 
     #[test]
     fn ensure_monospace_families_loads_once_on_first_open() {
