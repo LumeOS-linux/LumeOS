@@ -14,6 +14,7 @@ use cosmic::iced::widget::{stack, svg};
 use cosmic::iced::{Alignment, Background, Border, Color, Event, Length, Padding, Rectangle, Size, Vector, mouse};
 use cosmic::widget::{self, container, text};
 use lume_ui::palette;
+use lume_ui::shell::level::{Kind, level};
 use lume_ui::text::Style;
 
 use crate::Look;
@@ -188,11 +189,12 @@ pub fn level_strip<'a>(look: &Look, tabs: &[TabInfo], current: Option<&TabId>, c
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .class(cosmic::style::Text::Color(ink));
         let bolt = tab.charging.then(|| kit::icon("bolt_fill", 11.0, look.success));
+        let full = if look::is_low(tab.level, tab.charging) { Kind::Stop } else { Kind::Good };
         let symbol = kit::icon(tab.icon, if tab.icon == "airpods" { 26.0 } else { 22.0 }, ink);
         let content = widget::column::with_children(vec![
             container(symbol).center_y(28).into(),
             container(widget::row::with_capacity(2).push(said).push_maybe(bolt).spacing(2).align_y(Alignment::Center)).center_y(16).into(),
-            look::level_bar(look, tab.level, tab.charging, (tab_w - 8.0).min(40.0)),
+            container(level(tab.level.max(0) as f32 / 100.0, full, *look)).width((tab_w - 8.0).min(40.0)).into(),
         ]);
         let content = content.spacing(5).align_x(Alignment::Center);
         let plate = move |fill: Option<Color>| {
