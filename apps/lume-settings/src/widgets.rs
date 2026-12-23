@@ -254,6 +254,111 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HeadAndTail<'a, M> {
     }
 }
 
+/// How far around what is chosen its ring is.
+const CHOSEN_GAP: f32 = 2.0;
+/// The room that ring needs around it.
+pub const CHOSEN_ROOM: f32 = CHOSEN_GAP + 2.5;
+
+/// `content`, of corners `radius`, with the accent's ring around it when it is
+/// the one chosen. The ring takes no room: [`CHOSEN_ROOM`] is the page's to leave.
+pub fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, on: bool, radius: f32, look: &Look) -> Element<'a, M> {
+    let ring = if on { look.accent } else { Color::TRANSPARENT };
+    let radius = radius + CHOSEN_ROOM;
+    let mark = plain(
+        widget::Space::new(),
+        Color::TRANSPARENT,
+        Border { radius: radius.into(), width: if on { CHOSEN_ROOM - CHOSEN_GAP } else { 0.0 }, color: ring },
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+    Element::new(Around { content: content.into(), mark: mark.into() })
+}
+
+/// `mark` [`CHOSEN_ROOM`] around `content`, under it; the events are the content's.
+struct Around<'a, M> {
+    content: Element<'a, M>,
+    mark: Element<'a, M>,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for Around<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content), Tree::new(&self.mark)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut [&mut self.content, &mut self.mark]);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let content = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let size = content.size();
+        let around = Size::new(size.width + 2.0 * CHOSEN_ROOM, size.height + 2.0 * CHOSEN_ROOM);
+        let mark = self.mark.as_widget_mut().layout(&mut tree.children[1], renderer, &layout::Limits::new(around, around));
+        layout::Node::with_children(size, vec![content, mark.move_to((-CHOSEN_ROOM, -CHOSEN_ROOM))])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let mut at = layout.children();
+        let (Some(content), Some(mark)) = (at.next(), at.next()) else { return };
+        self.mark.as_widget().draw(&tree.children[1], renderer, theme, style, mark, cursor, viewport);
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        if let Some(content) = layout.children().next() {
+            self.content.as_widget_mut().operate(&mut tree.children[0], content, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(content) = layout.children().next() {
+            self.content.as_widget_mut().update(&mut tree.children[0], event, content, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        layout.children().next().map_or_else(Default::default, |content| {
+            self.content.as_widget().mouse_interaction(&tree.children[0], content, cursor, viewport, renderer)
+        })
+    }
+}
+
 /// Words that are others in the new look.
 pub fn said(today: &'static str, new: &'static str) -> &'static str {
     if nevoa() { new } else { today }
@@ -1151,7 +1256,7 @@ pub fn color_field<'a, M: Clone + 'static>(
     look: &Look,
 ) -> Element<'a, M> {
     let (swatch_radius, swatch_edge) = if nevoa() {
-        (tokens::now().control.radius_tiny, look.palette.control.line)
+        (tokens::now().control.radius, look.palette.control.line)
     } else {
         (RADIUS_CTL, if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.20) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.14) })
     };
@@ -1165,8 +1270,8 @@ pub fn color_field<'a, M: Clone + 'static>(
                 color: swatch_edge,
             },
         )
-        .width(22)
-        .height(22),
+        .width(if nevoa() { 30 } else { 22 })
+        .height(if nevoa() { 30 } else { 22 }),
     )
     .interaction(cosmic::iced::mouse::Interaction::Pointer)
     .on_press(on_pick);

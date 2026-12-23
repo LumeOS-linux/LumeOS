@@ -17,6 +17,7 @@ use serde_json::json;
 use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
+use crate::mini;
 use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card, page, row, slider, switch_row};
 use lume_shell_core::{dock, hypr, island_glass, popup_glass};
 use lume_shell_core::monitors::lume_wm;
@@ -30,6 +31,11 @@ fn accent_hex(store: &lume_settings_core::store::Store, dark: bool) -> String {
 /// The accent swatches (the QML's list, in its order).
 const SWATCHES: [&str; 9] =
     ["#0088FF", "#3E86BE", "#009688", "#4CAF50", "#FF7043", "#E53935", "#E91E63", "#7E57C2", "#607D8B"];
+/// The new look's swatch, and a theme's picture: its height, and how wide the
+/// screen in it is.
+const SWATCH: f32 = 24.0;
+const THEME_H: f32 = 132.0;
+const THEME_SCREEN: f32 = 1060.0;
 const CURSOR_SIZES: [u32; 4] = [24, 32, 48, 64];
 const TEXT_SIZE_MIN: f32 = 10.5;
 const TEXT_SIZE_MAX: f32 = 18.0;
@@ -73,11 +79,15 @@ pub struct Page {
     spotlight_blur: Option<f32>,
     cursor_sizes: Vec<String>,
     picker: Option<PickerState>,
+    /// The wallpapers in the two themes' pictures, light and dark, and the
+    /// files they are of.
+    walls: [(String, Option<widget::image::Handle>); 2],
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Read(Box<System>),
+    Walls([(String, Option<widget::image::Handle>); 2]),
     Dark(bool),
     Accent(&'static str),
     HexInput(String),
@@ -471,14 +481,15 @@ impl Page {
             spotlight_blur: None,
             cursor_sizes: CURSOR_SIZES.iter().map(u32::to_string).collect(),
             picker: None,
+            walls: Default::default(),
         };
-        (page, read())
+        (page, Task::batch([read(), walls()]))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.hex = accent_hex(&ctx.store, ctx.look.dark);
         self.picker = None;
-        read()
+        Task::batch([read(), walls()])
     }
 
     pub fn picker_open(&self) -> bool {
@@ -492,6 +503,7 @@ impl Page {
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
             Msg::Read(sys) => self.sys = *sys,
+            Msg::Walls(walls) => self.walls = walls,
             Msg::Dark(on) => {
                 toggle_theme(on);
                 self.sys.dark = on;
@@ -751,15 +763,17 @@ impl Page {
         let look = &ctx.look;
         let store = &ctx.store;
         let accent = accent_hex(store, look.dark);
+        let new = crate::widgets::nevoa();
 
         // Theme visual cards (Light / Dark) + Accent color (matches docs/settings-lume.html).
         let theme_cards = widget::row::with_children(vec![
-            theme_card("Light", false, !look.dark, look),
-            theme_card("Dark", true, look.dark, look),
+            theme_card("Light", false, !look.dark, &self.walls, look),
+            theme_card("Dark", true, look.dark, &self.walls, look),
         ])
-        .spacing(12)
+        .spacing(if new { 16 } else { 12 })
         .width(Length::Fill);
-        let theme_block = widget::container(theme_cards).padding([6, 0]);
+        // The room of the ring around the chosen one, and the drawing's.
+        let theme_block = widget::container(theme_cards).padding(if new { [7, 2] } else { [6, 0] });
 
         let swatches: Vec<Element<'a, Msg>> = SWATCHES
             .iter()
@@ -777,7 +791,7 @@ impl Page {
             widget::row::with_children(swatches).spacing(7).align_y(Alignment::Center).into(),
             hex_field,
         ])
-        .spacing(10)
+        .spacing(if new { 12 } else { 10 })
         .align_y(Alignment::Center);
         let accent_row = row(
             "Accent color",
@@ -1119,8 +1133,41 @@ impl Page {
     }
 }
 
+/// The two themes' wallpapers, twice as fine as they are shown. Today's
+/// pictures have none.
+fn walls() -> Task<Msg> {
+    if !crate::widgets::nevoa() {
+        return Task::none();
+    }
+    Task::future(async {
+        Msg::Walls(tokio::task::spawn_blocking(|| mini::walls(640, 264)).await.unwrap_or_default())
+    })
+}
+
 /// Visual Light/Dark theme thumbnail card matching `docs/settings-lume.html` `.theme-opt`.
-fn theme_card<'a>(label: &'a str, dark_opt: bool, active: bool, look: &Look) -> Element<'a, Msg> {
+fn theme_card<'a>(
+    label: &'a str,
+    dark_opt: bool,
+    active: bool,
+    walls: &[(String, Option<widget::image::Handle>); 2],
+    look: &Look,
+) -> Element<'a, Msg> {
+    if crate::widgets::nevoa() {
+        let wall = walls[usize::from(dark_opt)].1.clone();
+        let shown = mini::desktop(wall, Look::new(dark_opt, look.accent), mini::Shows::Window, THEME_SCREEN, Length::Fill, THEME_H);
+        let (ink, weight) = if active { (look.fg, Weight::Semibold) } else { (look.fg_subtle, Weight::Medium) };
+        let col = widget::column::with_children(vec![
+            crate::widgets::chosen(shown, active, lume_ui::tokens::now().control.radius, look),
+            crate::widgets::text::<Msg>(label, FONT_ROW, ink, weight).into(),
+        ])
+        .spacing(8)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
+        return widget::mouse_area(col)
+            .interaction(cosmic::iced::mouse::Interaction::Pointer)
+            .on_press(Msg::Dark(dark_opt))
+            .into();
+    }
     use cosmic::iced::gradient::Linear;
     let (bg_a, bg_b, win_bg, win_edge) = if dark_opt {
         (
@@ -1189,6 +1236,14 @@ fn theme_card<'a>(label: &'a str, dark_opt: bool, active: bool, look: &Look) -> 
 /// A round accent swatch (22 px) with an outer accent selection ring (matches `.swatch.active`).
 fn swatch<'a>(hex: &'static str, current: bool, look: &Look) -> Element<'a, Msg> {
     let fill = parse_hex(hex).unwrap_or(Color::BLACK);
+    if crate::widgets::nevoa() {
+        let line = Border { radius: (SWATCH / 2.0).into(), width: 1.0, color: look.palette.control.line };
+        let dot = crate::widgets::plain(widget::Space::new(), fill, line).width(SWATCH).height(SWATCH);
+        return widget::mouse_area(crate::widgets::chosen(dot, current, SWATCH / 2.0, look))
+            .interaction(cosmic::iced::mouse::Interaction::Pointer)
+            .on_press(Msg::Accent(hex))
+            .into();
+    }
     let accent = look.accent;
     let dot = widget::container(widget::Space::new()).width(20).height(20).class(cosmic::style::Container::Custom(Box::new(
         move |_| cosmic::iced::widget::container::Style {
@@ -1229,7 +1284,8 @@ fn slider_row<'a>(
     slider: impl Into<Element<'a, Msg>>,
     look: &Look,
 ) -> Element<'a, Msg> {
-    crate::widgets::slider_row(title, subtitle.map(Into::into), value, slider, 4.0, look)
+    let foot = if crate::widgets::nevoa() { 0.0 } else { 4.0 };
+    crate::widgets::slider_row(title, subtitle.map(Into::into), value, slider, foot, look)
 }
 
 fn ron_quote(s: &str) -> String {
