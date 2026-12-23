@@ -3024,9 +3024,11 @@ pub fn draw<'a, Message>(
         };
         // lume: what is typed is drawn as it is measured, with the size's own
         // tracking, which `fill_text` has not: the caret and the selection are
-        // where its letters are.
+        // where its letters are. Only while that is the text to show: a password's
+        // is the mask, never what else may have been measured.
+        let measured = !dnd_icon && state.value.content() == text.content;
         let fill = |renderer: &mut crate::Renderer, color, clip| {
-            if !text.content.is_empty() && !value.is_empty() && !dnd_icon {
+            if measured {
                 let middle = (text_bounds.height - state.value.raw().min_height()) / 2.0;
                 let at = Point::new(bounds.x, text_bounds.y + middle);
                 renderer.fill_paragraph(state.value.raw(), at, color, clip);
