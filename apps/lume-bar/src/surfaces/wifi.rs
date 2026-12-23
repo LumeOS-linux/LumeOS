@@ -577,8 +577,8 @@ fn section_divider<'a>(look: &Look) -> Element<'a, Msg> {
 }
 
 /// One Wi-Fi network row (`WifiNetworkRow.qml`): signal gauge inside a 26 px
-/// disc (accent when connected), SSID, and trailing lock / checkmark or
-/// spinner + "Connecting…".
+/// disc (accent when connected), SSID with its state under it, and trailing
+/// lock / checkmark or spinner.
 fn network_row<'a>(
     look: &Look,
     ap: &net::Ap,
@@ -639,13 +639,6 @@ fn network_row<'a>(
     let mut trail: Vec<Element<'a, Msg>> = Vec::new();
     if connecting {
         trail.push(spinner_svg(13.0, look.fg_subtle, spin_phase));
-        trail.push(
-            text("Connecting…")
-                .size(lume_ui::text::px(11.0))
-                .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
-                .into(),
-        );
     } else {
         if ap.secure {
             trail.push(kit::icon("lock_fill", 13.0, look.fg_subtle));
