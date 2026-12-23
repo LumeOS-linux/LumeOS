@@ -129,7 +129,7 @@ impl FrameGeometry {
             return self;
         }
         let px = self.inner.x - self.outer.x;
-        Self { card: self.outer, line_width: self.line_width.min(px), inner: self.outer, inner_radius: self.outer_radius, rim_width: 0.0, ..self }
+        Self { line_width: self.line_width.min(px), inner: self.outer, inner_radius: self.outer_radius, rim_width: 0.0, ..self }
     }
 }
 
