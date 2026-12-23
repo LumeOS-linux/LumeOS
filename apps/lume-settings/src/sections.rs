@@ -70,6 +70,13 @@ pub struct Info {
     pub tint: u32,
 }
 
+impl Info {
+    /// [`Info::tint`], as a colour.
+    pub fn color(&self) -> cosmic::iced::Color {
+        crate::look::rgb(self.tint)
+    }
+}
+
 use Group::*;
 use Section::*;
 

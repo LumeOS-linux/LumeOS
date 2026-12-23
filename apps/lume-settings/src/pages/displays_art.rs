@@ -619,9 +619,7 @@ fn small_dock(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, pal: &Palet
     let (x, y) = (inner.x + (inner.width - w) / 2.0, inner.y + inner.height - h - icon * 0.5);
     frame.fill(&rr(x, y, w, h, h * 0.3), pal.card);
     for (i, info) in crate::sections::ALL.iter().take(8).enumerate() {
-        let c = info.tint;
-        let c = Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8);
-        frame.fill(&rr(x + pad + pitch * i as f32, y + pad, icon, icon, icon * 0.27), c);
+        frame.fill(&rr(x + pad + pitch * i as f32, y + pad, icon, icon, icon * 0.27), info.color());
     }
 }
 

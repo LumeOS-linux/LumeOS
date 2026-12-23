@@ -853,7 +853,7 @@ impl Page {
             let dots: Vec<Element<'a, Msg>> = colors
                 .into_iter()
                 .map(|c| {
-                    let col = Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8);
+                    let col = crate::look::rgb(c);
                     widget::container(widget::Space::new())
                         .width(Length::Fixed(dot_sz))
                         .height(Length::Fixed(dot_sz))

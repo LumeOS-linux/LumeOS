@@ -184,25 +184,26 @@ impl Scene {
     }
 
     fn bar(&self, pen: &mut Pen<'_>, screen: f32) {
-        let ink = Color::WHITE;
+        // White on the wallpaper in both themes, as the bar's.
+        let bar = self.look.palette.bar.dark;
         let radius = self.radius / pen.k;
         let veil = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI))
-            .add_stop(0.0, Color { a: tokens::now().bar.veil_opacity, ..Color::BLACK })
+            .add_stop(0.0, Color { a: tokens::now().bar.veil_opacity, ..bar.veil })
             .add_stop(1.0, Color::TRANSPARENT);
         let top = Radius { top_left: radius, top_right: radius, ..Radius::default() };
         pen.quad([0.0, 0.0, screen, 88.0], top, Background::Gradient(veil.into()), Shadow::default());
         let mid = BAR_H / 2.0;
-        pen.words(46.0, mid, 58.0, ink);
+        pen.words(46.0, mid, 58.0, bar.ink);
         for i in 0..3 {
-            pen.flat([124.0 + 26.0 * i as f32, mid - 8.0, 16.0, 16.0], 5.0, Color { a: 0.55, ..ink });
+            pen.flat([124.0 + 26.0 * i as f32, mid - 8.0, 16.0, 16.0], 5.0, bar.ink_2);
         }
         let island = self.look.palette.sheet.solid;
         pen.flat([screen / 2.0 - 108.0, 4.0, 216.0, 30.0], 15.0, island);
         pen.words(screen / 2.0 - 60.0, mid, 120.0, self.look.fg);
         for i in 0..5 {
-            pen.flat([screen - 250.0 + 28.0 * i as f32, mid - 6.0, 14.0, 12.0], 4.0, Color { a: 0.75, ..ink });
+            pen.flat([screen - 250.0 + 28.0 * i as f32, mid - 6.0, 14.0, 12.0], 4.0, bar.ink_2);
         }
-        pen.words(screen - 90.0, mid, 60.0, ink);
+        pen.words(screen - 90.0, mid, 60.0, bar.ink);
     }
 
     fn dock(&self, pen: &mut Pen<'_>, screen: f32, foot: f32) {
@@ -221,7 +222,7 @@ impl Scene {
         let (edge, set) = (self.look.palette.sheet, &tokens::now().sheet);
         pen.quad([x, y, w, 66.0], 20.0, edge.solid, cast(edge.contact, set.contact_y, set.contact_blur));
         for (i, s) in tiles.into_iter().enumerate() {
-            pen.flat([x + 14.0 + 56.0 * i as f32, y + 11.0, 44.0, 44.0], 12.0, tint(s));
+            pen.flat([x + 14.0 + 56.0 * i as f32, y + 11.0, 44.0, 44.0], 12.0, s.info().color());
         }
     }
 
@@ -247,7 +248,7 @@ impl Scene {
         pen.words(x + 42.0, y + 63.0, 90.0, l.fg_subtle);
         let mut top = y + 92.0;
         for (i, info) in sections::ALL.iter().take(8).enumerate() {
-            pen.flat([x + 18.0, top + 5.0, 24.0, 24.0], 7.0, tint(info.section));
+            pen.flat([x + 18.0, top + 5.0, 24.0, 24.0], 7.0, info.color());
             pen.words(x + 52.0, top + 17.0, [54.0, 74.0, 66.0, 132.0, 48.0, 62.0, 116.0, 90.0][i], l.fg);
             top += 34.0;
         }
@@ -286,12 +287,6 @@ impl Scene {
 /// A shadow straight under what casts it.
 fn cast(color: Color, y: f32, blur: f32) -> Shadow {
     Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
-}
-
-/// The colour of a page's tile.
-fn tint(s: sections::Section) -> Color {
-    let c = s.info().tint;
-    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Desktop<'_, M> {

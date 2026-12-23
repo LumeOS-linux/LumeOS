@@ -2130,7 +2130,7 @@ pub fn tile<'a, M: 'a>(info: &crate::sections::Info, size: f32, radius: f32, dar
 }
 
 pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f32, dark: bool, active: bool) -> Element<'a, M> {
-    let tint = Color::from_rgb8((info.tint >> 16) as u8, (info.tint >> 8) as u8, info.tint as u8);
+    let tint = info.color();
     let top = crate::look::mix(Color::WHITE, tint, 0.14);
     let top_rgb = (((top.r * 255.0).round() as u32) << 16)
         | (((top.g * 255.0).round() as u32) << 8)
