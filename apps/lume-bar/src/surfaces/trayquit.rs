@@ -15,12 +15,13 @@ use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{
-    Background, Color, ContentFit, Event as IcedEvent, Length, Padding, Subscription, event, keyboard,
+    Background, Border, Color, ContentFit, Event as IcedEvent, Length, Padding, Subscription, event, keyboard,
 };
 use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::tray;
 use crate::icon_cache;
 use lume_ui::palette::over;
+use lume_ui::shell::button::{Kind, button};
 
 use super::kit;
 use super::traymenu;
@@ -31,6 +32,8 @@ use crate::{Look, Message, trayglyphs};
 const PAD: f32 = 14.0;
 const TOP_PAD: f32 = PAD + 2.0;
 const ICON_SIZE: f32 = 44.0;
+/// The card's width in the new look.
+const NEVOA_W: f32 = 260.0;
 const BUTTON_H: f32 = 28.0;
 /// The bold 13 px title's line, and the box it is centred in. At iced's 1.2
 /// and in 18 px the leg of «g» in «Log Out?» was cut (seen on the VM): the
@@ -150,6 +153,15 @@ impl Surface for TrayQuit {
     const NAMESPACE: &'static str = "lume_tray_quit";
     const WIDTH: f32 = 240.0;
     const SERVICES: &'static [&'static str] = &["tray"];
+
+    fn width(&self, _shared: &Shared, _screen: &Screen) -> f32 {
+        match &self.fallback {
+            // The menu takes the card's place.
+            Some(_) => traymenu::card_w(),
+            None if kit::nevoa() => NEVOA_W,
+            None => Self::WIDTH,
+        }
+    }
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
         self.screen = Some(screen.clone());
@@ -345,8 +357,26 @@ pub fn open_for(s: &Ctx<'_>, index: usize) -> Task<Message> {
     open_task(target, anchor_id(index))
 }
 
+/// How tall an alert's buttons are.
+pub(super) fn button_h() -> f32 {
+    if kit::nevoa() { lume_ui::tokens::now().control.height } else { BUTTON_H }
+}
+
+/// The new look's button that Enter presses: its ring is on its edge, and takes no room.
+fn ringed<'a, M: 'a>(look: &Look, button: Element<'a, M>) -> Element<'a, M> {
+    let t = &lume_ui::tokens::now().control;
+    let border = Border { radius: t.radius.into(), width: t.focus_w, color: look.accent };
+    let ring = container(widget::Space::new().width(Length::Fill).height(t.height))
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style { border, ..Default::default() })));
+    cosmic::iced::widget::stack![button, ring].into()
+}
+
 /// An alert's Cancel, ringed in the accent when it is the one Enter presses (`default`).
-pub(super) fn cancel_button<'a, M: Clone + 'a>(look: &Look, on_press: M, default: bool) -> Element<'a, M> {
+pub(super) fn cancel_button<'a, M: Clone + 'static>(look: &Look, on_press: M, default: bool) -> Element<'a, M> {
+    if kit::nevoa() {
+        let cancel = button("Cancel", *look).strong().width(Length::Fill).on_press(on_press).view();
+        return if default { ringed(look, cancel) } else { cancel };
+    }
     let (ink, a_rest, a_hover, a_press) =
         if look.dark { (Color::WHITE, 0.11, 0.16, 0.22) } else { (Color::BLACK, 0.06, 0.09, 0.14) };
     let bg_rest = over(look.card.bg, ink, a_rest);
@@ -392,11 +422,14 @@ pub(super) fn cancel_button<'a, M: Clone + 'a>(look: &Look, on_press: M, default
 }
 
 /// An alert's button that does what cannot be undone (Quit, Log Out); inactive without `on_press`.
-pub(super) fn destructive_button<'a, M: Clone + 'a>(
+pub(super) fn destructive_button<'a, M: Clone + 'static>(
     look: &Look,
     label: &'static str,
     on_press: Option<M>,
 ) -> Element<'a, M> {
+    if kit::nevoa() {
+        return button(label, *look).kind(Kind::Danger).strong().width(Length::Fill).on_press_maybe(on_press).view();
+    }
     let bg_rest = DESTRUCTIVE;
     let bg_hover = scale_rgb(DESTRUCTIVE, 1.06);
     let bg_press = scale_rgb(DESTRUCTIVE, 1.0 / 1.15);
