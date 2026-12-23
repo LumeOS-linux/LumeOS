@@ -241,7 +241,9 @@ impl PickerState {
             .align_y(Alignment::Center)
             .width(SV_W);
 
-        // 4. Quick preset swatches
+        // 4. Quick preset swatches, round.
+        let side = 20.0_f32;
+        let round = side / 2.0;
         let presets: Vec<Element<'a, M>> = PRESETS
             .iter()
             .map(|&hex| {
@@ -251,7 +253,7 @@ impl PickerState {
                     widget::Space::new(),
                     c,
                     Border {
-                        radius: 10.0.into(),
+                        radius: round.into(),
                         width: if active { 2.0 } else { 1.0 },
                         color: if active {
                             Color::WHITE
@@ -262,8 +264,8 @@ impl PickerState {
                         },
                     },
                 )
-                .width(20)
-                .height(20);
+                .width(side)
+                .height(side);
                 mouse_area(dot)
                     .interaction(mouse::Interaction::Pointer)
                     .on_press(map(PickerMsg::Preset(hex)))
@@ -274,8 +276,8 @@ impl PickerState {
         let presets = if widgets::nevoa() {
             let dot = |hex: &'static str| {
                 let c = parse_hex(hex).unwrap_or(look.accent);
-                let line = Border { radius: 10.0.into(), width: 1.0, color: look.palette.control.line };
-                let dot = widgets::chosen(plain(widget::Space::new(), c, line).width(20).height(20), self.hex().eq_ignore_ascii_case(hex), 10.0, look);
+                let line = Border { radius: round.into(), width: 1.0, color: look.palette.control.line };
+                let dot = widgets::chosen(plain(widget::Space::new(), c, line).width(side).height(side), self.hex().eq_ignore_ascii_case(hex), round, look);
                 mouse_area(dot).interaction(mouse::Interaction::Pointer).on_press(map(PickerMsg::Preset(hex))).into()
             };
             PRESETS.into_iter().map(dot).collect()
