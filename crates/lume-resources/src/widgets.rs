@@ -1729,7 +1729,6 @@ pub fn footer<'a>(
     snap: &Snapshot,
     status: &'a str,
     status_bad: bool,
-    monitor_app: &'a str,
     colors: Colors,
 ) -> Element<'a, Msg> {
     let icon_name = if !status.is_empty() {
@@ -1773,9 +1772,7 @@ pub fn footer<'a>(
         .into(),
     ];
 
-    if !monitor_app.is_empty() {
-        row_items.push(monitor_app_button(monitor_app, colors));
-    }
+    row_items.push(monitor_app_button(colors));
 
     let hairline = container(widget::Space::new())
         .width(Length::Fill)
@@ -1799,7 +1796,7 @@ pub fn footer<'a>(
 }
 
 /// Settings-styled footer button (`Comp.TextButton { settingsStyle: true }`, 24 px tall, radius 7).
-fn monitor_app_button<'a>(monitor_app: &'a str, colors: Colors) -> Element<'a, Msg> {
+fn monitor_app_button<'a>(colors: Colors) -> Element<'a, Msg> {
     let (rest, hover, press, border_c) = if colors.dark {
         let r = Colors::lighter(colors.surface_high, 1.40);
         let h = Colors::lighter(colors.surface_high, 1.70);
@@ -1828,7 +1825,7 @@ fn monitor_app_button<'a>(monitor_app: &'a str, colors: Colors) -> Element<'a, M
     };
 
     let content = widget::row::with_children(vec![
-        text(format!("Open {monitor_app}"))
+        text("Open Monitor")
             .size(11)
             .line_height(line(11.0))
             .font(cosmic::font::semibold())
