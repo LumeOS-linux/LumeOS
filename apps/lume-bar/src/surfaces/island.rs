@@ -853,6 +853,16 @@ impl Tokens {
         palette::toward(self.sec, self.fg, &[on(Color::BLACK), on(Color::WHITE)].concat(), WORDS)
     }
 
+    /// What an empty scratchpad says, on its field: as near the faint ink as it
+    /// reads there.
+    fn hint_ink(&self) -> Color {
+        if !self.drawn_anew {
+            return self.ter;
+        }
+        let under = [Color::BLACK, Color::WHITE].map(|behind| palette::atop(self.ctl_bg, palette::atop(self.card_bg, palette::atop(self.shell_bg, behind))));
+        palette::toward(self.ter, self.fg, &under, WORDS)
+    }
+
     /// Behind the mark of an activity.
     fn mark_well(&self) -> Color {
         if self.drawn_anew { self.card_hover } else { self.accent_soft }
@@ -3042,7 +3052,7 @@ impl Island {
             .style(move |_, _| text_editor::Style {
                 background: Background::Color(t.ctl_bg),
                 border: line(t.corners.note, t.divider),
-                placeholder: t.ter,
+                placeholder: t.hint_ink(),
                 value: t.fg,
                 selection,
             });
@@ -4560,6 +4570,9 @@ mod tests {
                         reads(t.mark_on(t.row_on()[2]), palette::atop(row, card), 3.0, "an output's check");
                         reads(t.fg, palette::atop(row, card), 4.5, "an output's name");
                     }
+                    let field = palette::atop(t.ctl_bg, card);
+                    reads(t.hint_ink(), field, 4.6, "what an empty scratchpad says");
+                    reads(t.fg, field, 4.6, "what is written in it");
                     // The tabs: the chosen one, its number too, and one pointed at.
                     let track = palette::atop(t.well, sheet);
                     for plate in t.row_on().into_iter().chain([t.veil_hover, t.veil_pressed]) {
