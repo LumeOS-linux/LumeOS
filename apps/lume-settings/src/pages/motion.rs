@@ -48,6 +48,7 @@ use super::Ctx;
 use super::decorations::{Unread, shown};
 use crate::demo::{Drawn, Playhead, Run};
 use crate::look::Look;
+use crate::mini;
 use crate::widgets::{
     self, RADIUS_GROUP, RADIUS_TOOLBAR, card, card_flush, group_title, page, slider, slider_row,
     small_button, switch_row, text, text_button,
@@ -184,6 +185,8 @@ pub struct Page {
     runs: u64,
     anim_dir: bool,
     curve_names: Vec<String>,
+    /// The two themes' wallpapers, for the stage (the new look's).
+    walls: [(String, Option<widget::image::Handle>); 2],
     apply_gen: u64,
     show_lua: bool,
     copied_lua: bool,
@@ -191,6 +194,7 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    Walls([(String, Option<widget::image::Handle>); 2]),
     SelectScene(Scene),
     ToggleSlowMo,
     ToggleLoop,
@@ -218,6 +222,18 @@ pub enum Msg {
     CopyLua,
     ClearCopied,
     Done,
+}
+
+/// The user's wallpapers, twice as fine as the stage shows them. Today's
+/// stage has none.
+fn walls() -> Task<Msg> {
+    if !widgets::nevoa() {
+        return Task::none();
+    }
+    Task::future(async {
+        let (w, h) = (2.0 * widgets::PAGE_MAX_W, 2.0 * STAGE_H);
+        Msg::Walls(tokio::task::spawn_blocking(move || mini::walls(w as u32, h as u32)).await.unwrap_or_default())
+    })
 }
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -282,18 +298,19 @@ impl Page {
             runs: 0,
             anim_dir: true,
             curve_names,
+            walls: Default::default(),
             apply_gen: 0,
             show_lua: false,
             copied_lua: false,
         };
         page.replay();
-        (page, Task::none())
+        (page, walls())
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.cfg = MotionConfig::load(&ctx.store);
         self.replay();
-        Task::none()
+        walls()
     }
 
     pub fn left(&mut self) {
@@ -447,6 +464,7 @@ impl Page {
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
+            Msg::Walls(walls) => self.walls = walls,
             Msg::SelectScene(scene) => {
                 self.scene = scene;
                 // Start Genie by minimizing first, Move left->right first.
@@ -641,7 +659,11 @@ impl Page {
             look,
         );
 
+        // The style lume-comp makes of the one stored.
+        let style = &self.active_bezier().style;
+        let shown_style = if by_effect() { EFFECTS[effect_of(style)].1.to_string() } else { style.clone() };
         let stage_prog = StageCanvas {
+            sheet: widgets::nevoa().then(|| Sheet::of(look)),
             scene: self.scene,
             enabled: self.cfg.enabled,
             t: 1.0,
@@ -650,7 +672,7 @@ impl Page {
             dark: look.dark,
             accent: look.accent,
             bezier_pts: self.active_bezier().pts,
-            bezier_style: self.active_bezier().style.clone(),
+            bezier_style: shown_style,
             spring_settle_ms: self.cfg.spring.settle_ms,
             spring_solve: self.cfg.spring.solve(),
             minimize_style: self.cfg.genie.style,
@@ -663,26 +685,10 @@ impl Page {
             .height(Length::Fixed(STAGE_H))
             .into();
 
-        let stage_edge = if widgets::nevoa() {
-            look.palette.control.line
-        } else if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.14)
-        };
-        let stage_radius = if widgets::nevoa() { tokens::now().control.radius } else { 12.0 };
-        let stage_frame = container(stage_canvas)
-            .width(Length::Fill)
-            .height(Length::Fixed(STAGE_H))
-            .clip(true)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                cosmic::iced::widget::container::Style {
-                    border: Border { radius: stage_radius.into(), width: 1.0, color: stage_edge },
-                    ..Default::default()
-                }
-            })));
-
         if widgets::nevoa() {
+            let wall = self.walls[usize::from(look.dark)].1.clone();
+            let desktop = mini::desktop(wall, *look, mini::Shows::Dock, STAGE_SCREEN, Length::Fill, STAGE_H);
+            let stage = cosmic::iced::widget::Stack::with_children(vec![desktop, stage_canvas]).width(Length::Fill);
             let small = |says, icon: Option<&str>, on: bool, msg| {
                 let kind = if on { Kind::Chosen } else { Kind::Neutral };
                 let new = button(says, look.palette).kind(kind).size(ButtonSize::Small).on_press(msg);
@@ -700,9 +706,25 @@ impl Page {
             ])
             .spacing(6)
             .align_y(Alignment::Center);
-            let body = widget::column::with_children(vec![scene_bar, stage_frame.into(), foot.into()]).spacing(10).width(Length::Fill);
+            let body = widget::column::with_children(vec![scene_bar, stage.into(), foot.into()]).spacing(10).width(Length::Fill);
             return card_flush(container(body).padding(12).width(Length::Fill), look);
         }
+
+        let stage_edge = if look.dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.14)
+        };
+        let stage_frame = container(stage_canvas)
+            .width(Length::Fill)
+            .height(Length::Fixed(STAGE_H))
+            .clip(true)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                cosmic::iced::widget::container::Style {
+                    border: Border { radius: 12.0.into(), width: 1.0, color: stage_edge },
+                    ..Default::default()
+                }
+            })));
 
         // Playback controls sit cleanly in the stage footer so tabs never crowd them.
         let loop_btn = widgets::toolbar_button("↻ Loop")
@@ -1552,8 +1574,42 @@ fn rounded_rect_radii(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32,
 // Canvas 1: Live Desktop Preview Stage (height 210 px)
 // =============================================================================
 
+/// The new look's window on the stage, which is over the user's own desktop
+/// ([`mini::desktop`]).
+#[derive(Clone, Copy, PartialEq)]
+struct Sheet {
+    body: Color,
+    head: Color,
+    ink: Color,
+    faint: Color,
+    line: Color,
+    shadow: Color,
+    radius: f32,
+}
+
+impl Sheet {
+    fn of(look: &Look) -> Sheet {
+        let (p, set) = (&look.palette, tokens::now());
+        Sheet {
+            body: p.sheet.solid,
+            head: lume_ui::palette::atop(p.control.fill, p.sheet.solid),
+            ink: look.fg,
+            faint: look.fg_subtle,
+            line: p.control.fill_2,
+            shadow: p.sheet.shadow,
+            radius: set.sheet.radius * STAGE_K,
+        }
+    }
+}
+
+/// The stage's scale: it is a screen this wide, on a page this wide.
+const STAGE_SCREEN: f32 = 1500.0;
+const STAGE_K: f32 = widgets::PAGE_MAX_W / STAGE_SCREEN;
+
 #[derive(Clone, PartialEq)]
 struct StageCanvas {
+    /// `None`: today's stage, which draws a desktop of its own.
+    sheet: Option<Sheet>,
     scene: Scene,
     enabled: bool,
     /// Where the playback is: set at drawing from the canvas's playhead.
@@ -1691,6 +1747,9 @@ impl StageCanvas {
         if a <= 0.01 || w <= 4.0 || h <= 4.0 {
             return;
         }
+        if let Some(sheet) = self.sheet {
+            return self.draw_sheet(frame, sheet, Rectangle { x, y, width: w, height: h }, a, is_popup);
+        }
         let r = if is_popup { 12.0 } else { 10.0 };
 
         // Soft drop shadow
@@ -1807,6 +1866,55 @@ impl StageCanvas {
     }
 }
 
+impl StageCanvas {
+    /// A window of the new look, or the Control Center, words as bars.
+    fn draw_sheet(&self, frame: &mut Frame<cosmic::Renderer>, sheet: Sheet, at: Rectangle, alpha: f32, is_popup: bool) {
+        let Rectangle { x, y, width: w, height: h } = at;
+        let of = |c: Color| Color { a: c.a * alpha, ..c };
+        let radius = sheet.radius.min(w / 2.0).min(h / 2.0);
+        frame.fill(&rounded_rect(x, y + 4.0, w, h, radius), of(sheet.shadow));
+        frame.fill(&rounded_rect(x, y, w, h, radius), of(sheet.body));
+        // At what is left of its size when it shrinks, each as far in.
+        let k = (h / 110.0).min(1.0);
+        let mut bar = |left: f32, top: f32, share: f32, tall: f32, color: Color| {
+            let (tall, wide) = (tall * k, (w - 24.0 * k) * share);
+            if (top * k + tall) < h && wide > tall {
+                frame.fill(&rounded_rect(x + left * k, y + top * k, wide, tall, tall / 2.0), of(color));
+            }
+        };
+        if is_popup {
+            bar(12.0, 12.0, 0.4, 5.0, sheet.ink);
+            bar(12.0, 26.0, 0.47, 26.0, self.accent);
+            bar(w / k * 0.5 + 2.0, 26.0, 0.47, 26.0, sheet.line);
+            for (top, share) in [(64.0, 0.68), (82.0, 0.45)] {
+                bar(12.0, top, 1.0, 9.0, sheet.line);
+                bar(12.0, top, share, 9.0, self.accent);
+            }
+            return;
+        }
+        bar(12.0, 10.0, 0.24, 5.0, sheet.ink);
+        for (top, share) in [(30.0, 0.62), (43.0, 0.84), (56.0, 0.48), (69.0, 0.72)] {
+            bar(12.0, top, share, 6.0, sheet.line);
+        }
+        for i in 0..3 {
+            let at = Point::new(x + w - (14.0 + 10.0 * i as f32) * k, y + 12.5 * k);
+            frame.fill(&Path::circle(at, 2.2 * k), of(sheet.faint));
+        }
+    }
+
+    /// A strip of the window the Genie bends: of its bar, or of its page.
+    fn strip(&self, is_header: bool) -> Color {
+        match (self.sheet, is_header, self.dark) {
+            (Some(sheet), true, _) => sheet.head,
+            (Some(sheet), false, _) => sheet.body,
+            (None, true, true) => Color::from_rgba8(54, 62, 80, 0.96),
+            (None, true, false) => Color::from_rgba8(230, 236, 246, 0.97),
+            (None, false, true) => Color::from_rgba8(30, 33, 43, 0.95),
+            (None, false, false) => Color::from_rgba8(248, 250, 253, 0.96),
+        }
+    }
+}
+
 /// The stage's playhead, and its two layers: the desktop behind (kept until
 /// the look or the workspace shown changes) and what moves over it (kept
 /// while the playback is at rest).
@@ -1842,6 +1950,9 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
             return Vec::new();
         }
         let now = StageCanvas { t: state.head.t(self.run), run: Run::REST, ..self.clone() };
+        if now.sheet.is_some() {
+            return vec![state.front.draw(renderer, bounds.size(), now.clone(), |frame| now.draw_moving(frame, w, h))];
+        }
         let active_ws = if now.scene == Scene::Workspace && now.t > 0.5 { 1 } else { 0 };
         let back = state.back.draw(renderer, bounds.size(), (now.dark, now.accent, active_ws), |frame| {
             now.draw_wallpaper(frame, w, h);
@@ -1941,18 +2052,7 @@ impl StageCanvas {
                                 b.close();
                             });
                             let is_header = i * 5 < strips;
-                            let col = if is_header {
-                                if self.dark {
-                                    Color::from_rgba8(54, 62, 80, 0.96)
-                                } else {
-                                    Color::from_rgba8(230, 236, 246, 0.97)
-                                }
-                            } else if self.dark {
-                                Color::from_rgba8(30, 33, 43, 0.95)
-                            } else {
-                                Color::from_rgba8(248, 250, 253, 0.96)
-                            };
-                            frame.fill(&strip_path, col);
+                            frame.fill(&strip_path, self.strip(is_header));
                         }
                     }
                     MinimizeStyle::Scale => {
@@ -2016,18 +2116,7 @@ impl StageCanvas {
                                 b.close();
                             });
                             let is_header = i * 5 < strips;
-                            let col = if is_header {
-                                if self.dark {
-                                    Color::from_rgba8(54, 62, 80, 0.96)
-                                } else {
-                                    Color::from_rgba8(230, 236, 246, 0.97)
-                                }
-                            } else if self.dark {
-                                Color::from_rgba8(30, 33, 43, 0.95)
-                            } else {
-                                Color::from_rgba8(248, 250, 253, 0.96)
-                            };
-                            frame.fill(&strip_path, col);
+                            frame.fill(&strip_path, self.strip(is_header));
                         }
                     }
                     MinimizeStyle::Slide => {
