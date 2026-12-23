@@ -185,6 +185,9 @@ pub struct Island {
     handover: u32,
     /// When it was the bar's pill again.
     folded_at: Option<Instant>,
+    /// Closing without folding back (no animations): the bar draws its pill
+    /// under it as it is, and then the window goes.
+    going: bool,
     // Media art cache & PipeWire output menu
     art_cache: HashMap<String, Option<PathBuf>>,
     art_inflight: Option<String>,
@@ -222,6 +225,7 @@ impl Default for Island {
             covers: false,
             handover: 0,
             folded_at: None,
+            going: false,
             art_cache: HashMap::new(),
             art_inflight: None,
             out_menu_open: false,
@@ -291,7 +295,8 @@ impl Island {
     fn head_open(&mut self, shared: &Shared<'_>) {
         self.handover = self.handover.wrapping_add(1);
         let width = self.target_width();
-        if self.morph.get().is_closed() {
+        if self.going || self.morph.get().is_closed() {
+            self.going = false;
             // Open again before its window went: the pill is all its again.
             self.covers = true;
             glass::opened();
@@ -1321,6 +1326,10 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let open = layout.bounds();
         let mut morph = self.morph.get();
         let frame = if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let pill_w = layout.children().nth(1).map_or(0.0, |pill| pill.bounds().width);
+            if self.coat.live && pill_w >= 40.0 {
+                morph.back_to_width(pill_w);
+            }
             let told = morph.advance(*now, open.height);
             self.morph.set(morph);
             if trace::on() {
@@ -1345,6 +1354,15 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
                     glass::collapsed();
                 }
                 shell.publish(Msg::Morph(told));
+            }
+            // What the pill shows changed or is gone while the bar's takes its
+            // place: the two are no longer the same, and it is the bar's.
+            if self.coat.glass && morph.is_closed() {
+                let shape = morph.shape(open.height);
+                let other = if self.coat.live { (pill_w - shape.w).abs() > 1.5 } else { shape.h >= 16.0 };
+                if other {
+                    glass::opened();
+                }
             }
             // Back in the bar's pill, it stays on screen until the bar's has
             // taken its place.
@@ -3175,6 +3193,7 @@ impl Surface for Island {
         };
         self.opened_from_idle_hover = !live && self.pill.h >= 16.0;
         self.covers = false;
+        self.going = false;
         self.handover = self.handover.wrapping_add(1);
         glass::opened();
         self.morph.set(Morph::open(
@@ -3197,7 +3216,7 @@ impl Surface for Island {
 
     /// Folding back into its pill: it closes only once there (`HandedOver`).
     fn leaving(&self) -> bool {
-        !self.morph.get().is_open()
+        self.going || !self.morph.get().is_open()
     }
 
     fn on_close(&mut self) {
@@ -3205,6 +3224,7 @@ impl Surface for Island {
         // window is gone.
         self.out_menu_open = false;
         self.covers = false;
+        self.going = false;
         self.handover = self.handover.wrapping_add(1);
         // Gone, whatever was handed over: the pill is the bar's.
         glass::opened();
@@ -3313,8 +3333,13 @@ impl Surface for Island {
                 let pill = self.pill_to_return_to(cx.shared);
                 let morph = self.morph.get_mut();
                 let reduced = cx.shared.config.island_physics == IslandPhysics::Reduced;
-                if !cx.shared.animations || reduced || !morph.is_open() {
-                    cx.close();
+                if morph.is_closed() {
+                    // The bar's pill is taking its place already.
+                } else if !cx.shared.animations || reduced || !morph.is_open() {
+                    // The window gone first, there was a frame of no pill.
+                    self.going = true;
+                    self.covers = false;
+                    return hand_over(self.handover);
                 } else {
                     morph.set_feel(Feel::now(cx.shared.config.island_physics));
                     morph.close(pill);
@@ -3335,7 +3360,9 @@ impl Surface for Island {
                 return hand_over(self.handover);
             }
             Msg::HandedOver(which) => {
-                if which == self.handover && self.morph.get().is_closed() {
+                if which == self.handover && self.going {
+                    cx.close();
+                } else if which == self.handover && self.morph.get().is_closed() {
                     // The dormant handle is opaque: the bar's under it is the same.
                     let config = cx.shared.config.island_glass;
                     let on_glass = glass::IslandGlass::now(config, glass::ISLAND_LENS, cx.shared.look.dark).is_some();
@@ -4546,7 +4573,6 @@ mod tests {
         use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
 
         const SIZE: Size = Size::new(504.0, 60.0);
-        const OPACITY: f32 = 0.74;
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let mut r = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
         // How much a frame of a window hides at the place of the card alone,
@@ -4571,9 +4597,10 @@ mod tests {
             })));
             container(ink).width(220).height(30).align_x(Alignment::Center).align_y(Alignment::Center).into()
         };
-        let glass = glass::IslandGlass { opacity: OPACITY, tone: 0.0 };
         let none = Shadow::default();
-        for island_first in [true, false] {
+        let cases = [0.2, 0.74, 1.0].into_iter().flat_map(|opacity| [(opacity, true), (opacity, false)]);
+        for (opacity, island_first) in cases {
+            let glass = glass::IslandGlass { opacity, tone: 0.0 };
             let live = Pill::live(false);
             let physics = IslandPhysics::Ios;
             let mut now = Instant::now();
@@ -4632,12 +4659,12 @@ mod tests {
             let folded = folded.expect("it folded back");
             assert!(island_seen.last().unwrap()[0] < 0.01, "nothing is left of the island's");
             for (late_island, late_bar) in [(0, 0), (1, 0), (0, 1)] {
-                let mut last = [OPACITY, 1.0];
+                let mut last = [opacity, 1.0];
                 for n in folded..90 {
                     let (island, bar) = (island_seen[n - late_island], bar_seen[n - late_bar]);
                     let seen = [0, 1].map(|at| 1.0 - (1.0 - island[at]) * (1.0 - bar[at]));
-                    let told = format!("island first {island_first}, late {late_island} {late_bar}, frame {}: {last:?} {seen:?}", n - folded);
-                    assert!((seen[0] - OPACITY).abs() < 0.06, "the card: {told}");
+                    let told = format!("{opacity}, island first {island_first}, late {late_island} {late_bar}, frame {}: {last:?} {seen:?}", n - folded);
+                    assert!((seen[0] - opacity).abs() < 0.06, "the card: {told}");
                     assert!((seen[0] - last[0]).abs() < 0.06, "the card steps: {told}");
                     assert!(seen[1] > 0.93, "what is written: {told}");
                     last = seen;
