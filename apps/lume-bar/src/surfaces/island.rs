@@ -542,7 +542,7 @@ impl Tokens {
             card_bg: if glass.is_some() { p.sheet.card } else { p.sheet.card_solid },
             card_hover: c.fill_2,
             ctl_bg: c.fill,
-            ctl_hover: c.fill_2,
+            ctl_hover: c.hover,
             well: c.fill,
             edge: clear,
             edge_soft: clear,
@@ -556,7 +556,7 @@ impl Tokens {
             ter: if dark { c.ink_3 } else { p.fg_subtle },
             track: c.fill_2,
             fill: p.fg,
-            play_bg: clear,
+            play_bg: p.accent,
             play_fg: c.on_accent,
             accent: p.accent,
             ink,
@@ -569,7 +569,7 @@ impl Tokens {
             red_soft: c.danger_soft,
             red_edge: clear,
             veil_hover: c.fill,
-            veil_pressed: c.fill_2,
+            veil_pressed: c.pressed,
             quiet: if dark { c.ink_3 } else { p.fg_subtle },
             parked: Parked { bg: c.fill, top: c.top, base: c.base, hover: c.hover, pressed: c.pressed },
             corners: Corners {
@@ -809,6 +809,23 @@ impl Tokens {
         t.toned(look, g)
     }
 
+    /// A control that is held: in today's look, as under the pointer.
+    fn ctl_pressed(&self) -> Color {
+        if self.drawn_anew { self.p.control.pressed } else { self.ctl_hover }
+    }
+
+    /// The plate of what is chosen among others, at rest, under the pointer
+    /// and held, in the new look.
+    fn row_on(&self) -> [Color; 3] {
+        let c = &self.p.control;
+        [c.row_on, c.row_on_hover, c.row_on_pressed]
+    }
+
+    /// Behind the mark of an activity.
+    fn mark_well(&self) -> Color {
+        if self.drawn_anew { self.card_hover } else { self.accent_soft }
+    }
+
     /// The palette of what is on a tab. On the dark island's chosen one the
     /// accent does not read, lit as its plate is: as on the glass, the ink does.
     fn on_tab(&self, chosen: bool) -> Look {
@@ -903,10 +920,8 @@ fn line(radius: f32, color: Color) -> Border {
     Border { radius: radius.into(), width: if color.a > 0.0 { 1.0 } else { 0.0 }, color }
 }
 
-/// `content` on a raised plate, from `top` to `base`.
-fn raised<'a>(p: &Look, plate: [Color; 2], content: Element<'a, Msg>, radius: f32) -> Element<'a, Msg> {
-    lume_ui::relief::relief(content, lume_ui::shell::button::raised(lume_ui::tokens::now(), p, plate), radius).into()
-}
+/// The lengths of a focus session, in minutes.
+const POMO_PRESETS: [u32; 3] = [5, 15, 25];
 
 /// The Mirror tab's card: how tall it is, its camera's width, what is between
 /// its buttons, and the two under the microphone's, each with its share of
@@ -927,9 +942,12 @@ fn mirror_room(scale: f32) -> (bool, f32) {
     let c = &set.control;
     let letters = c.text_tight * scale;
     let line = |style: TextStyle| (style.token(set).line * scale).round();
-    let fits = |(says, share): (&str, u16)| ui_text::width(says, TextStyle::Control.font(), letters) + 2.0 * MIRROR_AIR <= f32::from(share);
+    let mark = f32::from(c.icon) + c.gap;
+    let fits = |((says, share), mark): ((&str, u16), f32)| {
+        mark + ui_text::width(says, TextStyle::Control.font(), letters) + 2.0 * MIRROR_AIR <= f32::from(share)
+    };
     // At the size they are drawn for they have their symbols too.
-    let abreast = scale <= 1.0 || MIRROR_BUTTONS.into_iter().zip(MIRROR_SHARES).all(fits);
+    let abreast = scale <= 1.0 || MIRROR_BUTTONS.into_iter().zip(MIRROR_SHARES).zip([mark, 0.0]).all(fits);
     let rows = if abreast { 2.0 } else { 3.0 };
     let text = line(TextStyle::Headline) + 4.0 + 3.0 * line(TextStyle::Subheadline);
     let need = text + MIRROR_AIR + rows * c.height + (rows - 1.0) * MIRROR_GAP;
@@ -1101,11 +1119,12 @@ fn lume_btn<'a>(t: Tokens, kind: BtnKind, small: bool, face: Face, on_press: Msg
 }
 
 fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_press: Msg) -> Element<'a, Msg> {
-    let (side, r, bg, hover, edge, edge_h, fg, sh) = if play {
-        let hover = if t.drawn_anew { t.p.control.accent_hover } else { t.play_bg };
-        (42.0, 21.0, t.play_bg, hover, Color::TRANSPARENT, Color::TRANSPARENT, t.play_fg, t.sh_play)
+    let c = &t.p.control;
+    let (side, r, bg, [hover, held], edge, edge_h, fg, sh) = if play {
+        let lit = if t.drawn_anew { [c.accent_hover, c.accent_pressed] } else { [t.play_bg; 2] };
+        (42.0, 21.0, t.play_bg, lit, Color::TRANSPARENT, Color::TRANSPARENT, t.play_fg, t.sh_play)
     } else {
-        (34.0, 17.0, Color::TRANSPARENT, t.ctl_hover, Color::TRANSPARENT, t.edge_soft, t.fg, Shadow::default())
+        (34.0, 17.0, Color::TRANSPARENT, [t.ctl_hover, t.ctl_pressed()], Color::TRANSPARENT, t.edge_soft, t.fg, Shadow::default())
     };
     let mk = move |c: Color, e: Color| {
         let mut s = widget::button::Style::new();
@@ -1129,12 +1148,9 @@ fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_
         active: Box::new(move |_, _| mk(bg, edge)),
         disabled: Box::new(move |_| mk(bg, edge)),
         hovered: Box::new(move |_, _| mk(hover, edge_h)),
-        pressed: Box::new(move |_, _| mk(hover, edge_h)),
+        pressed: Box::new(move |_, _| mk(held, edge_h)),
     })
     .on_press(on_press);
-    if play && t.drawn_anew {
-        return raised(&t.p, [t.p.control.accent_top, t.accent], button.into(), r);
-    }
     container(button)
     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         border: Border { radius: r.into(), ..Default::default() },
@@ -1891,9 +1907,10 @@ impl Island {
             .map(|(tab, name, show_dot, badge)| {
                 let active = active_tab == tab;
                 let ink = if active { t.fg } else { t.sec };
-                // Drawn anew, its plate is under the button.
-                let bg = if active && !t.drawn_anew {
-                    if t.obsidian {
+                let bg = if active {
+                    if t.drawn_anew {
+                        t.row_on()[0]
+                    } else if t.obsidian {
                         Color::from_rgba(1.0, 1.0, 1.0, 0.16 * t.fg.a)
                     } else {
                         t.card_bg
@@ -1934,15 +1951,18 @@ impl Island {
                         .into(),
                     );
                 }
-                let mk = move |is_hover: bool| {
+                let [_, on_hover, on_pressed] = t.row_on();
+                let mk = move |is_hover: bool, held: bool| {
                     let mut s = widget::button::Style::new();
                     s.border_radius = 999.0.into();
                     s.border_width = if tab_edge.a > 0.0 { 1.0 } else { 0.0 };
                     s.border_color = tab_edge;
-                    s.background = if bg.a > 0.0 {
+                    s.background = if active && is_hover && t.drawn_anew {
+                        Some(Background::Color(if held { on_pressed } else { on_hover }))
+                    } else if bg.a > 0.0 {
                         Some(Background::Color(bg))
                     } else if is_hover && !active {
-                        Some(Background::Color(t.well))
+                        Some(Background::Color(if held && t.drawn_anew { t.ctl_pressed() } else { t.well }))
                     } else {
                         None
                     };
@@ -1957,15 +1977,12 @@ impl Island {
                 )
                 .padding(0)
                 .class(cosmic::style::Button::Custom {
-                    active: Box::new(move |_, _| mk(false)),
-                    disabled: Box::new(move |_| mk(false)),
-                    hovered: Box::new(move |_, _| mk(true)),
-                    pressed: Box::new(move |_, _| mk(true)),
+                    active: Box::new(move |_, _| mk(false, false)),
+                    disabled: Box::new(move |_| mk(false, false)),
+                    hovered: Box::new(move |_, _| mk(true, false)),
+                    pressed: Box::new(move |_, _| mk(true, true)),
                 })
                 .on_press(Msg::SelectTab(tab));
-                if active && t.drawn_anew {
-                    return raised(&t.p, [t.p.control.top, t.p.control.base], button.into(), 13.0);
-                }
                 button.into()
             })
             .collect();
@@ -1999,7 +2016,7 @@ impl Island {
                 active: Box::new(move |_, _| mk(t.well, t.sec)),
                 disabled: Box::new(move |_| mk(t.well, t.sec)),
                 hovered: Box::new(move |_, _| mk(t.ctl_hover, t.fg)),
-                pressed: Box::new(move |_, _| mk(t.ctl_hover, t.fg)),
+                pressed: Box::new(move |_, _| mk(t.ctl_pressed(), t.fg)),
             })
             .on_press(Msg::Close)
         };
@@ -2252,10 +2269,21 @@ impl Island {
                     .spacing(6)
                     .align_y(Alignment::Center);
 
-                    let mk = move |is_hover: bool| {
+                    let [on, on_hover, on_pressed] = t.row_on();
+                    let mk = move |is_hover: bool, held: bool| {
                         let mut s = widget::button::Style::new();
                         s.border_radius = t.corners.row.into();
-                        s.background = if is_hover {
+                        s.background = if t.drawn_anew {
+                            match (selected, is_hover, held) {
+                                (true, _, true) => Some(on_pressed),
+                                (true, true, _) => Some(on_hover),
+                                (true, ..) => Some(on),
+                                (_, _, true) => Some(t.veil_pressed),
+                                (_, true, _) => Some(t.veil_hover),
+                                _ => None,
+                            }
+                            .map(Background::Color)
+                        } else if is_hover {
                             Some(Background::Color(t.ctl_hover))
                         } else if selected {
                             Some(Background::Color(t.accent_soft))
@@ -2269,10 +2297,10 @@ impl Island {
                             .width(Length::Fill)
                             .padding(0)
                             .class(cosmic::style::Button::Custom {
-                                active: Box::new(move |_, _| mk(false)),
-                                disabled: Box::new(move |_| mk(false)),
-                                hovered: Box::new(move |_, _| mk(true)),
-                                pressed: Box::new(move |_, _| mk(true)),
+                                active: Box::new(move |_, _| mk(false, false)),
+                                disabled: Box::new(move |_| mk(false, false)),
+                                hovered: Box::new(move |_, _| mk(true, false)),
+                                pressed: Box::new(move |_, _| mk(true, true)),
                             })
                             .on_press(Msg::SelectSink(sink.name.clone()))
                             .into(),
@@ -2382,7 +2410,7 @@ impl Island {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(t.accent_soft.into()),
+                    background: Some(t.mark_well().into()),
                     border: line(8.0, t.accent_edge),
                     ..Default::default()
                 })));
@@ -2850,31 +2878,7 @@ impl Island {
                 )
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
-                row![
-                    lume_btn(
-                        t,
-                        if self.pomo_preset == 5 * 60 { BtnKind::Active } else { BtnKind::Normal },
-                        true,
-                        Face::new("5m", TextStyle::Footnote),
-                        Msg::PomoPreset(5 * 60),
-                    ),
-                    lume_btn(
-                        t,
-                        if self.pomo_preset == 15 * 60 { BtnKind::Active } else { BtnKind::Normal },
-                        true,
-                        Face::new("15m", TextStyle::Footnote),
-                        Msg::PomoPreset(15 * 60),
-                    ),
-                    lume_btn(
-                        t,
-                        if self.pomo_preset == 25 * 60 { BtnKind::Active } else { BtnKind::Normal },
-                        true,
-                        Face::new("25m", TextStyle::Footnote),
-                        Msg::PomoPreset(25 * 60),
-                    ),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
+                self.pomo_presets(t),
                 row![
                     lume_btn(
                         t,
@@ -2945,6 +2949,19 @@ impl Island {
         );
 
         column![top_cols, note_card].spacing(10).width(Length::Fill).into()
+    }
+
+    /// How long the next session is, of three.
+    fn pomo_presets<'a>(&self, t: Tokens) -> Element<'a, Msg> {
+        let of = POMO_PRESETS.map(|min| (format!("{min}m"), self.pomo_preset == min * 60, Msg::PomoPreset(min * 60)));
+        if t.drawn_anew {
+            let items = of.into_iter().map(|(says, on, msg)| (says.into(), on, msg)).collect();
+            return lume_ui::shell::segmented::segmented(items, t.p.on_card()).small().fill().view();
+        }
+        let button = |(says, on, msg): (String, bool, Msg)| {
+            lume_btn(t, if on { BtnKind::Active } else { BtnKind::Normal }, true, Face::new(says, TextStyle::Footnote), msg)
+        };
+        row(of.map(button)).spacing(5).align_y(Alignment::Center).into()
     }
 
     fn mirror_tab<'a>(&'a self, t: Tokens) -> Element<'a, Msg> {
@@ -3063,7 +3080,8 @@ impl Island {
             Msg::ToggleMicMute,
         );
 
-        // Two in a narrow place: larger letters take the room of the symbols.
+        // Two in a narrow place: larger letters take the room of the camera's
+        // symbol. The light's stays: it is what tells it on from off.
         let bare = |face: Face| if t.drawn_anew && ui_text::scale() > 1.0 { Face { mark: None, ..face } } else { face };
         // One line each: the room goes by the length of what they say.
         let (ring_w, camera_w) = if t.drawn_anew {
@@ -3075,7 +3093,7 @@ impl Island {
             t,
             if self.ring_light { BtnKind::Active } else { BtnKind::Normal },
             false,
-            bare(Face { tight: true, ..Face::new(MIRROR_BUTTONS[0], TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) }),
+            Face { tight: true, ..Face::new(MIRROR_BUTTONS[0], TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) },
             Msg::ToggleRingLight,
         ))
         .width(if abreast { ring_w } else { Length::Fill });
@@ -4311,6 +4329,39 @@ mod tests {
                 assert_eq!((t.fg, t.sec), (look.fg, look.fg_subtle));
                 assert_eq!(media_ink(&look, skin, None), t.ink);
                 assert_eq!(glass::Handle::of(None, t.dark).fill, t.shell_bg);
+            }
+        }
+    }
+
+    /// In the set `nevoa` what is on is told from what is off at rest, under the
+    /// pointer and held: a tab by its plate, a length of the focus session by
+    /// its thumb, and the camera's light, whose held plates are one gray, by its
+    /// symbol, which reads on each.
+    #[test]
+    fn in_nevoa_what_is_on_is_told_from_what_is_off() {
+        use lume_ui::shell::button::{Kind, Look as Plate};
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            let g = glass::IslandGlass { opacity: 0.92, tone: if dark { 1.0 } else { 0.0 } };
+            for t in [Tokens::of(&look, IslandSkin::Obsidian, None), Tokens::of(&look, IslandSkin::Obsidian, Some(g))] {
+                let track = palette::atop(t.well, t.shell_bg);
+                let [on, on_hover, on_pressed] = t.row_on().map(|c| palette::atop(c, track));
+                assert!(on != track && on_hover != palette::atop(t.well, track) && on != on_pressed, "dark {dark}: a tab");
+                let p = t.p.on_card();
+                let c = &p.control;
+                assert!(c.track != c.thumb && c.line.a > 0.0, "dark {dark}: a length");
+                let (lit, dull) = (Plate::new(Kind::Chosen, &p), Plate::new(Kind::Neutral, &p));
+                assert_ne!(lit.icon, dull.icon, "dark {dark}: the light's symbol");
+                let card = palette::atop(t.card_bg, Color { a: 1.0, ..t.shell_bg });
+                let c = palette::contrast(t.ink, palette::atop(t.mark_well(), card));
+                assert!(c >= 2.98, "dark {dark}: an activity's symbol: {c:.2}");
+                for plate in [lit.rest, lit.hover, lit.pressed].concat() {
+                    let c = palette::contrast(lit.icon, palette::atop(plate, card));
+                    assert!(c >= 2.98, "dark {dark}: the light's symbol: {c:.2}");
+                }
             }
         }
     }
