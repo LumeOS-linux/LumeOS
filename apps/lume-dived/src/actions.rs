@@ -5476,6 +5476,40 @@ pub(crate) mod tests {
                     why
                 };
 
+                // What a model plans is read whole before it runs: the shortcuts of the app in front pass, and no others.
+                let mut app = open("lume-files", "Downloads", "cria a pasta Viagem").await;
+                let front = shared.lock().await.wm_state.windows[0].clone();
+                let other = WmWindow { pid: crate::daemon::tests::installed_app(), ..front.clone() };
+                let wm = fresh_wm(&shared).await;
+                let scene = read_scene(&shared, &wm).await;
+                for (keys, front, goes) in [(["ctrl", "shift", "n"], &front, true), (["ctrl", "shift", "n"], &other, false), (["ctrl", "alt", "t"], &front, false)] {
+                    let plan = crate::worker_pool::parse_fast_vision_plan(&json!({ "ops": [{ "type": "key", "keys": keys }] }).to_string());
+                    let read = crate::daemon::check_plan(&plan, &scene, "", Some(front));
+                    assert_eq!(read.is_ok(), goes, "{keys:?}: {read:?}");
+                }
+                // What closes, erases or leaves passes in none of them, and what goes on as one key is judged as ever.
+                shared.lock().await.asked = "arruma isso".into();
+                for keys in ["Delete", "ctrl+w"] {
+                    assert!(refused(&[combo(keys)]).await.starts_with("refused"), "{keys}");
+                }
+                let _ = (app.kill(), app.wait());
+                for name in ["lume-files", "lume-edit", "lume-settings", "lume-calc", "lume-player", "lume-viewer"] {
+                    let mut app = open(name, "x", "").await;
+                    let front = shared.lock().await.wm_state.windows[0].clone();
+                    for keys in [&["ctrl", "w"][..], &["ctrl", "q"], &["alt", "F4"], &["shift", "Delete"], &["ctrl", "Delete"], &["ctrl", "shift", "w"], &["super", "q"]] {
+                        let plan = crate::worker_pool::parse_fast_vision_plan(&json!({ "ops": [{ "type": "key", "keys": keys }] }).to_string());
+                        let read = crate::daemon::check_plan(&plan, &scene, "", Some(&front));
+                        // Ctrl+W closes a tab of Files when the user asked for it, and asks otherwise.
+                        assert_eq!(read.is_ok(), name == "lume-files" && keys == ["ctrl", "w"], "{name} {keys:?}");
+                    }
+                    let _ = (app.kill(), app.wait());
+                }
+                let mut app = open("lume-files", "Downloads", "").await;
+                let front = shared.lock().await.wm_state.windows[0].clone();
+                assert!(crate::lumeos_apps::hint(&front).is_some_and(|hint| hint.contains("makes a folder") && hint.contains("`name`")));
+                assert_eq!(crate::lumeos_apps::hint(&other), None);
+                let _ = (app.kill(), app.wait());
+
                 // Which of them get clicks and keys without a tree: five, and neither the viewer nor the terminal.
                 for (name, one) in [
                     ("lume-files", true),

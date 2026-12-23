@@ -136,6 +136,26 @@ pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String]) -> bool {
     }
 }
 
+/// What the model is told of the app in front: it sees no list of its buttons, and would not guess these.
+pub(crate) fn hint(front: &WmWindow) -> Option<String> {
+    const FILES: &str = "FILES APP: {\"type\":\"key\",\"keys\":[\"ctrl\",\"shift\",\"n\"]} makes a folder; then type_text with its name, and key Enter. \
+         Key F2, type_text and key Enter rename the selected item. To open a file or a folder, give its name as `open.app`.\n";
+    const EDITOR: &str = "TEXT EDITOR: type_text needs no click and writes at the cursor. Allowed shortcuts: \"keys\":[\"ctrl\",\"End\"] goes to the end, [\"ctrl\",\"Home\"] to the start, \
+         [\"ctrl\",\"a\"] selects all, [\"ctrl\",\"s\"] saves, only when the user asked to save.\n";
+    const PLAYER: &str = "PLAYER APP: use keys, not clicks: space plays and pauses, Left and Right skip, \"keys\":[\"alt\",\"Return\"] is full screen.\n";
+    const CALCULATOR: &str = "CALCULATOR: type_text the whole sum needs no click, then key Enter.\n";
+    const CLICKS: &str = "This app lists no buttons: a click needs `x`,`y` and also `name`, with what is written or drawn there.\n";
+    let own = match App::of(front)? {
+        App::Files => FILES,
+        App::Editor => EDITOR,
+        App::Player => PLAYER,
+        App::Calculator => CALCULATOR,
+        App::Settings => "",
+        App::Viewer | App::Chooser => return None,
+    };
+    Some(format!("{own}{CLICKS}"))
+}
+
 /// Whether `front` is an app of LumeOS that the Dive may click and type in although it describes nothing of itself.
 /// Never the viewer: a click there may be on what erases the picture.
 pub(crate) fn is_one(front: &WmWindow) -> bool {

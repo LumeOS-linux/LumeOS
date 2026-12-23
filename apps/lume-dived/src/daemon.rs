@@ -3302,7 +3302,7 @@ fn open_words(open: &FastOpenSpec, prompt: &str) -> String {
 
 /// Reads the whole plan before anything of it runs: half of a plan is not what was asked. Gives back
 /// its window action, or the error and what it is about.
-fn check_plan(plan: &FastVisionPlan, scene: &Scene, prompt: &str) -> Result<Option<lume_wm::WmAction>, (String, String)> {
+pub(crate) fn check_plan(plan: &FastVisionPlan, scene: &Scene, prompt: &str, front: Option<&lume_wm::WmWindow>) -> Result<Option<lume_wm::WmAction>, (String, String)> {
     if let Some(open) = plan.open.as_ref().filter(|open| open.asks_for_more()) {
         return Err((OPEN_OPTIONS.into(), open_words(open, prompt)));
     }
@@ -3321,7 +3321,9 @@ fn check_plan(plan: &FastVisionPlan, scene: &Scene, prompt: &str) -> Result<Opti
     }
     for raw in &plan.ops {
         let step = parse_step(raw).map_err(|err| (err, "seguir com o passo".to_string()))?;
+        // The few that an app of LumeOS takes are judged by its rules as they go out.
         if let Step::Keys { keys } = &step
+            && !front.is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys))
             && let Some(err) = shortcut(keys)
         {
             return Err((err, step_words(&step, scene, prompt)));
@@ -3955,7 +3957,8 @@ async fn run_plan(
     log: &mut TurnLog,
 ) -> Result<Outcome, Halted> {
     // Everything is checked before anything runs.
-    let action = match check_plan(plan, scene, prompt) {
+    let front = { in_front(&shared.lock().await.wm_state).cloned() };
+    let action = match check_plan(plan, scene, prompt, front.as_ref()) {
         Ok(action) => action,
         Err((error, what)) if error == BROKEN_PLAN || proof::fate_of_failure(&error, false) == Fate::Nothing => {
             turned_down(shared, Kind::Steps, what, &error).await;

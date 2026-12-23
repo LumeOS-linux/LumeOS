@@ -491,7 +491,10 @@ fn build_claude_fast_vision_prompt(
         .map(|a| format!("{} -> {}", a.spoken, a.command))
         .collect();
 
-    let elements = scene.to_prompt();
+    let mut elements = scene.to_prompt();
+    if let Some(hint) = crate::daemon::in_front(wm).and_then(crate::lumeos_apps::hint) {
+        elements.push_str(&hint);
+    }
     // This process has the schema already, from the first question of the session.
     if continuing {
         return format!(
