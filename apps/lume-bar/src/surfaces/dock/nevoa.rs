@@ -6,7 +6,7 @@
 use cosmic::iced::{Alignment, Padding};
 use cosmic::iced::advanced::text::EllipsizeHeightLimit;
 use cosmic::iced::widget::text::{Ellipsize, Wrapping};
-use lume_ui::palette::{Place, atop};
+use lume_ui::palette::{Place, SEEN, atop};
 use lume_ui::shell::button::{self, button};
 use lume_ui::shell::label::{self, label};
 use lume_ui::shell::sheet::{card, sheet};
@@ -38,6 +38,20 @@ pub(super) const SHAPE: Shape = Shape {
 pub(super) fn no_icon(look: &Look) -> (Color, Color) {
     let plate = atop(look.control.fill_2, look.sheet.solid);
     (plate, atop(look.fg_subtle, plate))
+}
+
+/// `ink`, the secondary or the accent, for a window's dot on a plate of
+/// `alpha`, the opacity in use: itself, or as near to it as is seen (3 to 1)
+/// over the worst there can be behind; the whole ink where nothing is. How
+/// clear the plate is was chosen by the user and stays.
+pub(super) fn dot(ink: Color, look: &Look, alpha: f32) -> Color {
+    let mut p = *look;
+    // As `plate` draws it.
+    p.card.bg = if look.popup_opacity.is_some() { Color { a: alpha, ..look.card.bg } } else { look.sheet.solid };
+    p.place = Place::Window;
+    // A dot has no veil under the pointer.
+    p.control.fill = Color::TRANSPARENT;
+    p.on_row(ink, SEEN)
 }
 
 /// The room beside the windows' card, which its shadow takes.

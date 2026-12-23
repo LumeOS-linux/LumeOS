@@ -2826,6 +2826,8 @@ impl Dock {
         }
         let hovered = self.under(up).filter(|_| up.magnify);
         let mut held = None;
+        let [dot, dot_in_use] = [look.fg_subtle, look.accent]
+            .map(|ink| if nevoa::on() { nevoa::dot(ink, look, self.cfg.transparency) } else { ink });
         for (place, &i) in shown.iter().enumerate() {
             let (app, slot) = (&self.apps[i], l.slots[place]);
             let dragged = up.drag.as_ref().is_some_and(|d| d.from == i);
@@ -2864,9 +2866,9 @@ impl Dock {
                         core::DockPosition::Right => (layer_w - BOTTOM - dot_room() + shape().dot_off, main_pos),
                     };
                     if core::minimized(w) {
-                        layers.push(ring(dot_x, dot_y, DOT, look.fg_subtle));
+                        layers.push(ring(dot_x, dot_y, DOT, dot));
                     } else {
-                        let ink = if core::focused(w) { look.accent } else { look.fg_subtle };
+                        let ink = if core::focused(w) { dot_in_use } else { dot };
                         let (dot_w, dot_h) = if pos.is_vertical() { (DOT, long(w)) } else { (long(w), DOT) };
                         layers.push(fill(dot_x, dot_y, dot_w, dot_h, DOT / 2.0, ink));
                     }
@@ -4490,6 +4492,42 @@ mod tests {
             let bottom = |r: Rectangle| dock.layer_h() - r.y - r.height;
             let (menu, card) = (dock.menu_rect(&up.output, &dock.apps[0], 600.0), dock.peek(&up).expect("it runs").3);
             assert!((bottom(menu) - off).abs() < 1e-3 && (bottom(card) - off).abs() < 1e-3, "{scale}: {menu:?} {card:?}, not {off}");
+        }
+    }
+
+    /// The dots under the icons are seen over the worst behind the plate, as
+    /// clear as the user made it (F94): the secondary as drawn at 0.86, and
+    /// at 0.5 nearer the whole ink, which over white is all there is (2.97).
+    #[test]
+    fn the_dots_are_seen_on_a_clear_plate() {
+        use lume_ui::palette::{contrast, over};
+        if !nevoa::on() {
+            return;
+        }
+        for dark in [false, true] {
+            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE)] {
+                let look = Look::new_with_blur(dark, accent, 1.0, true).with_popup_material(Some(0.86));
+                let far = if dark { Color::WHITE } else { Color::BLACK };
+                for alpha in [0.86, 0.5] {
+                    let plate = over(far, look.card.bg, alpha);
+                    for ink in [look.fg_subtle, look.accent] {
+                        let at = format!("dark {dark}, accent {accent:?}, {alpha}, {ink:?}");
+                        let dot = nevoa::dot(ink, &look, alpha);
+                        let seen = contrast(dot, plate);
+                        assert!(dot.a == 1.0 && (seen >= 3.0 || dot == look.fg && seen > 2.95), "{at}: {dot:?} is {seen}");
+                        if contrast(ink, plate) >= 3.0 {
+                            assert_eq!(dot, ink, "{at}: seen already");
+                        }
+                    }
+                    if alpha == 0.86 {
+                        assert_eq!(nevoa::dot(look.fg_subtle, &look, alpha), look.fg_subtle, "as drawn");
+                    }
+                }
+                // With no glass the plate is solid, and they are as drawn.
+                let solid = look.with_popup_material(None);
+                assert_eq!(nevoa::dot(solid.fg_subtle, &solid, 0.5), solid.fg_subtle);
+            }
         }
     }
 
