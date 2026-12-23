@@ -2069,7 +2069,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         Some('c')
                     }
                     keyboard::Key::Named(keyboard::key::Named::Delete) if modifiers.shift() => {
-                        selected.then_some('x')
+                        Some('x')
                     }
                     _ if modifiers.command() => key.to_latin(*physical_key),
                     _ => None,
@@ -2090,7 +2090,8 @@ pub fn update<'a, Message: Clone + 'static>(
                         }
                         // XXX if we want to allow cutting of secure text, we need to
                         // update the cache and decide which value to cut
-                        Some('x') => {
+                        // lume: with nothing selected, a cut took the next letter.
+                        Some('x') if selected => {
                             if !is_secure {
                                 if let Some((start, end)) = state.cursor.selection(value) {
                                     let text = value.select(start, end).to_string();

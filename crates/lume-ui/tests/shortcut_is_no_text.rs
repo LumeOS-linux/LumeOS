@@ -216,6 +216,16 @@ fn shift_delete_cuts_the_selection_as_ctrl_x_does() {
         }
     }
     assert_eq!(delete(true, Named::Home, Code::Home, Modifiers::SHIFT), (String::new(), None));
+    // Nor does Ctrl+X, which leaves what was copied before, and a hidden
+    // text's selection where it is.
+    for password in [false, true] {
+        for (key, code) in [(Named::Home, Code::Home), (Named::ArrowLeft, Code::ArrowLeft), (Named::End, Code::End)] {
+            let mut field = Field::new("one two", password);
+            field.copied.0 = Some("before".into());
+            field.named(key, code, NONE).letter("x", CTRL, "\u{18}");
+            assert_eq!((field.value.as_str(), field.copied.0.as_deref()), ("one two", Some("before")), "{key:?}, password: {password}");
+        }
+    }
     // Delete alone still takes the next letter, and Ctrl the next word, with Shift or not.
     let after = |held| Field::new("one two", false).named(Named::Home, Code::Home, NONE).named(Named::Delete, Code::Delete, held).value.clone();
     assert_eq!(after(NONE), "ne two");
