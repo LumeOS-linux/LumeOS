@@ -491,7 +491,8 @@ pub mod tahoe {
         use super::*;
 
         fn pal() -> Palette {
-            Palette::new(false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0)
+            let set = lume_tokens::live::tried("[tokens]\nvisual = \"hoje\"\n").unwrap().set;
+            Palette::of(&set, false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false)
         }
 
         #[test]

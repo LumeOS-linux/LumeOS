@@ -27,4 +27,5 @@ pub mod updates;
 pub mod wallpapers;
 pub mod watch;
 pub mod wifi;
+pub mod wifi_connect;
 pub mod workspaces;

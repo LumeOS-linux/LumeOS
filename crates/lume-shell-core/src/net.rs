@@ -804,15 +804,15 @@ pub async fn is_known_ssid(ssid: &str) -> bool {
     false
 }
 
-/// Connects to a Wi-Fi network via `nmcli device wifi connect`. Forks only on
-/// an explicit user action; never logs or returns the password.
+/// Connects to a Wi-Fi network, on an explicit user action only: with a
+/// password over D-Bus, never in the arguments of a process; an open or a
+/// saved one via `nmcli device wifi connect`.
 pub async fn connect(ssid: String, password: Option<String>) -> Result<(), String> {
-    let mut cmd = Command::new("nmcli");
-    cmd.args(["device", "wifi", "connect", &ssid]);
     if let Some(pw) = password {
-        cmd.args(["password", &pw]);
+        return lume_settings_core::wifi_connect::connect(&ssid, &pw).await;
     }
-    let out = cmd
+    let out = Command::new("nmcli")
+        .args(["device", "wifi", "connect", &ssid])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

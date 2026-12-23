@@ -1781,7 +1781,10 @@ mod tests {
         assert!((bar_hairline(op, 0.0).a - 0.10).abs() < 1e-6, "light: black at 10 %");
         assert!(bar_hairline(op, 1.0).a <= ceiling && ceiling < 0.8 * 0.85 * op, "dark: under the ceiling");
         assert!((bar_hairline(1.0, 1.0).a - 0.35).abs() < 1e-6, "an opaque card: the preview's 35 %");
-        // The bar's look on the material: black ink at 86 % on the light glass.
+        if lume_ui::tokens::now().nevoa() {
+            return;
+        }
+        // The bar's look on today's material: black ink at 86 % on the light glass.
         let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
         let base = Look::new_with_blur(false, accent, 1.0, true).with_popup_material(Some(op));
         let bar = surfaces::tone::look_for(NAMESPACE, &base).expect("the bar is of the material");

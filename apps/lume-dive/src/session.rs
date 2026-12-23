@@ -81,7 +81,12 @@ mod tests {
 
     #[test]
     fn the_session_is_reached_only_from_here() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Asked for when it runs, never `env!`: worktrees that share a target directory share this test
+        // too, and it would read the one it was compiled in.
+        let here = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo");
+        let src = std::path::Path::new(&here).join("src");
+        // Straight to the log, past what the test runner keeps to itself.
+        drop(std::io::Write::write_all(&mut std::io::stderr(), format!("sources read in {}\n", src.display()).as_bytes()));
         let mut read = 0;
         for entry in std::fs::read_dir(src).unwrap() {
             let path = entry.unwrap().path();

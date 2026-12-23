@@ -20,6 +20,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
+use crate::refusal::{self, NO_ACCOUNT};
+use crate::keyper::{self, Key};
 use crate::switch::Switch;
 use crate::capture::CapturedFrame;
 use crate::model_cli::{Reach, claude, claude_bin};
@@ -69,17 +71,20 @@ fn parse_answer(text: &str, width: u32, height: u32) -> Result<Option<(f64, f64)
     }
 }
 
+/// The program, the model and the key a worker starts with. A new key is for the next question already.
+type Start = (String, String, Option<Key>);
+
 struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     shots: u32,
-    key: (String, String),
+    key: Start,
 }
 
 impl Worker {
-    fn spawn(key: &(String, String), instructions: &str) -> Result<Self, String> {
-        let (bin, model) = key;
+    fn spawn(key: &Start, instructions: &str) -> Result<Self, String> {
+        let (bin, model, _) = key;
         let mut child = claude(bin, Reach::Nothing)?
             .args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
             .args(["--system-prompt", instructions])
@@ -155,14 +160,14 @@ impl VisionAimer {
         }
     }
 
-    fn key(config: &DiveConfig, careful: bool) -> (String, String) {
+    fn key(config: &DiveConfig, careful: bool) -> Start {
         let fast = config.claude_model.clone().filter(|m| !m.trim().is_empty());
         let model = if careful {
             config.claude_smart_model.clone().filter(|m| !m.trim().is_empty()).or(fast)
         } else {
             fast
         };
-        (claude_bin(config), model.unwrap_or_else(|| "haiku".into()))
+        (claude_bin(config), model.unwrap_or_else(|| "haiku".into()), crate::session::keyper_key().ok())
     }
 
     /// Tops the pool up so the next question never pays the CLI boot.
@@ -193,6 +198,17 @@ impl VisionAimer {
         question: &str,
         careful: bool,
     ) -> Result<String, String> {
+        keyper::is_there().await?;
+        match self.ask_once(config, frame, question, careful).await {
+            Err(err) if refusal::may_pass(&err) => {
+                keyper::is_there_again().await?;
+                self.ask_once(config, frame, question, careful).await
+            }
+            other => other,
+        }
+    }
+
+    async fn ask_once(&self, config: &DiveConfig, frame: &CapturedFrame, question: &str, careful: bool) -> Result<String, String> {
         let key = Self::key(config, careful);
         let taken = {
             let mut ready = self.ready.lock().await;
@@ -226,7 +242,9 @@ impl VisionAimer {
         let done = |point, model| Aim { point, model, ms: started.elapsed().as_millis() as u64 };
 
         let race = async {
-            let answer = self.ask(config, frame, &question, false).await?;
+            let answer = self.ask(config, frame, &question, false).await.map_err(|said| {
+                if refusal::of_the_account(&said).is_some() { format!("{NO_ACCOUNT}{said}") } else { said }
+            })?;
             Ok(done(parse_answer(&answer, w, h)?, "haiku"))
         };
         let outcome = tokio::time::timeout(GIVE_UP_AFTER, race)
