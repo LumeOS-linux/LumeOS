@@ -402,7 +402,7 @@ impl Skin {
                 Over::Min(_) | Over::Minimized => Kind::Warn,
                 Over::Count => Kind::Solid,
             };
-            return label(say, kind, *p).solid().view();
+            return label(say, kind, *p).solid().strong().view();
         }
         let (fill, ink) = match what {
             Over::Place => (Color::from_rgba(0.07, 0.08, 0.11, 0.72), at(0.94, Color::WHITE)),
@@ -433,7 +433,7 @@ impl Skin {
     pub fn chip<'a, M: 'a>(&self, symbol: Option<&'static str>, say: String) -> Element<'a, M> {
         let p = &self.look;
         if self.drawn {
-            let l = label(say, Kind::Neutral, *p);
+            let l = label(say, Kind::Neutral, *p).strong();
             return match symbol {
                 Some(name) => l.icon(crate::view::icon(name, 11.0, p.fg)).view(),
                 None => l.view(),
@@ -455,7 +455,7 @@ impl Skin {
     pub fn tag<'a, M: 'a>(&self, say: &'static str) -> Element<'a, M> {
         let p = &self.look;
         if self.drawn {
-            return label(say, Kind::Accent, *p).view();
+            return label(say, Kind::Accent, *p).strong().view();
         }
         Chip { face: Face::plain(p.accent_soft, p.accent_outline, 1.0), radius: 8.0, pad: [3.0, 8.0] }
             .around(self.letters.tag.say(say, p.accent))
