@@ -303,8 +303,6 @@ pub struct NotificationDeck<'a, M> {
     hover_lift: f32,
     row_spacing: f32,
     dark: bool,
-    /// The new look's shade over a card behind another.
-    shade: Color,
     card_alpha: f32,
     on_expand: Option<M>,
 }
@@ -318,7 +316,6 @@ impl<'a, M> NotificationDeck<'a, M> {
         spring: &GroupSpring,
         row_spacing: f32,
         dark: bool,
-        shade: Color,
         card_alpha: f32,
         on_expand: Option<M>,
     ) -> Self {
@@ -340,7 +337,6 @@ impl<'a, M> NotificationDeck<'a, M> {
             hover_lift: spring.hover_lift.pos,
             row_spacing,
             dark,
-            shade,
             card_alpha,
             on_expand,
         }
@@ -794,8 +790,9 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
 
             let child_cursor = if self.expanded { cursor } else { mouse::Cursor::Unavailable };
 
+            // The new look's cards are of one colour, each told by its line.
             let rest_shade = if kit::nevoa() {
-                super::nevoa::depth_shade(self.shade, i)
+                Color::TRANSPARENT
             } else if self.dark {
                 Color::from_rgba(0.0, 0.0, 0.0, match i { 1 => 0.22, 2 => 0.38, _ => 0.44 })
             } else {
@@ -1060,7 +1057,7 @@ mod tests {
                     let mut children: Vec<Element<'_, ()>> = Vec::new();
                     children.resize_with(n + 1, || cosmic::widget::Space::new().into());
                     let hdr = children.remove(0);
-                    let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, Color::BLACK, 0.86, None);
+                    let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, 0.86, None);
                     let (_, open) = deck.card_y_range(0, 26.0, h_cards, false);
                     let lead = open * deck.p_lead + h_cards[0];
                     let feet: Vec<f32> = (1..n).map(|i| deck.card_foot(i, 26.0, h_cards)).collect();
@@ -1123,7 +1120,7 @@ mod tests {
                 let mut children: Vec<Element<'_, ()>> = Vec::new();
                 children.resize_with(6, || cosmic::widget::Space::new().into());
                 let hdr = children.remove(0);
-                let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, Color::BLACK, 0.86, None);
+                let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, 0.86, None);
                 let (_, open) = deck.card_y_range(0, 26.0, &h_cards, false);
                 let mut before = open * deck.p_lead + h_cards[0];
                 for i in 1..5 {

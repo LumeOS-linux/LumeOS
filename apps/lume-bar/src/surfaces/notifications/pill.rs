@@ -866,7 +866,7 @@ pub fn with_deck<'a, M: 'a>(
     if count >= 3 {
         let color2 = glass_card.unwrap_or(Color { a: (t.peek.a * 0.72).clamp(0.32, 0.85), ..t.peek });
         layers.push(
-            container(if new_look { nevoa::behind(look, card_inner_h, true, (PEEK_H2 - PEEK_H) * f) } else { blade(color2, corner - 2.0) })
+            container(if new_look { nevoa::behind(look, card_inner_h, (PEEK_H2 - PEEK_H) * f) } else { blade(color2, corner - 2.0) })
                 .padding(Padding {
                     top: CLOSE_OVERHANG + PEEK_H2 * f,
                     left: CLOSE_OVERHANG + PEEK_INSET2,
@@ -878,7 +878,7 @@ pub fn with_deck<'a, M: 'a>(
         );
     }
     layers.push(
-        container(if new_look { nevoa::behind(look, card_inner_h, false, PEEK_H * f) } else { blade(color1, corner - 1.0) })
+        container(if new_look { nevoa::behind(look, card_inner_h, PEEK_H * f) } else { blade(color1, corner - 1.0) })
             .padding(Padding {
                 top: CLOSE_OVERHANG + PEEK_H * f,
                 left: CLOSE_OVERHANG + PEEK_INSET,

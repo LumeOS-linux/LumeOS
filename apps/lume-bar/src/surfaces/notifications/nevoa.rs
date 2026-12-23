@@ -233,20 +233,12 @@ pub fn icon_plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, side: f32, fill
         .into()
 }
 
-/// What the `depth`-th card behind another is shaded with, a third of the
-/// `shadow` of a sheet for each step, two at most: as opaque as the front
-/// one, it is told from it by its line, its own shadow and this.
-pub fn depth_shade(shadow: Color, depth: usize) -> Color {
-    Color { a: shadow.a * depth.min(2) as f32 / 3.0, ..shadow }
-}
-
-/// The cards behind a group's, each a step deeper than the one before. Each
+/// The cards behind a group's, of its own colour and told by their line. Each
 /// shows `peek` of its foot, and no more is drawn: through the glass of the
 /// card before it, all of it would be seen.
-pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool, peek: f32) -> Element<'a, M> {
+pub fn behind<'a, M: 'a>(look: &Look, height: f32, peek: f32) -> Element<'a, M> {
     let space = widget::Space::new().width(Length::Fill).height(height);
-    let deep = grounded(look, atop(depth_shade(look.sheet.shadow, if second { 2 } else { 1 }), ground(look)));
-    let blade = card(&deep, space, tokens::now().menu.card_radius, Length::Fill, false);
+    let blade = card(look, space, tokens::now().menu.card_radius, Length::Fill, false);
     Element::new(Foot { content: blade, shown: peek + FOOT_UNDER })
 }
 
