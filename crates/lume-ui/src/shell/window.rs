@@ -203,7 +203,7 @@ impl<'a, M: Clone + 'static> From<Bar<'a, M>> for Element<'a, M> {
 /// The window's buttons from left to right, whatever the order asked: the one
 /// that closes in the corner.
 fn in_order(of: &[Light]) -> impl Iterator<Item = Light> + '_ {
-    [Light::Minimize, Light::Zoom, Light::Close].into_iter().filter(|l| of.contains(l))
+    [Light::Minimize, Light::Zoom, Light::Close].into_iter().filter(move |l| of.contains(l))
 }
 
 /// A button's disc under the pointer and pressed, and its glyph then.
