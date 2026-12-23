@@ -155,6 +155,7 @@ const ASK_TIMEOUT: Duration = Duration::from_millis(300);
 /// `popup_default` of the same answer. Whether that changed what was known of
 /// the material.
 pub fn confirm(has: bool, popup_default: Option<f32>) -> bool {
+    FOLLOWED.store(true, Ordering::Relaxed);
     told_default(popup_default);
     known(has)
 }
@@ -165,28 +166,36 @@ fn known(has: bool) -> bool {
     was != if has { HAS } else { HAS_NOT }
 }
 
-/// Whether the lume-comp running has the popups' material. Asked once over
-/// its socket (`popup_tones`, 300 ms at most) when nobody told it yet, and
-/// again at most every 10 s while it has not.
+/// Whether a client told it ([`confirm`]), which hears of every change.
+static FOLLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the lume-comp running has the popups' material. Asked over its
+/// socket (`popup_tones`, 300 ms at most) when nobody told it yet, and again
+/// at most every 10 s while it has not, or while no client follows it: it may
+/// stop blurring, and start again.
 pub fn material_confirmed() -> bool {
-    match COMP.load(Ordering::Relaxed) {
-        HAS => return true,
-        HAS_NOT if ASKED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at.elapsed() < ASK_AGAIN) => {
-            return false;
-        }
-        _ => {}
+    let known_now = COMP.load(Ordering::Relaxed);
+    let lately = ASKED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at.elapsed() < ASK_AGAIN);
+    if !to_ask(known_now, lately, FOLLOWED.load(Ordering::Relaxed)) {
+        return known_now == HAS;
     }
-    let has = ask_comp();
+    // One too busy to answer is still what it was.
+    let has = ask_comp().unwrap_or(known_now == HAS);
     known(has);
     has
 }
 
-fn ask_comp() -> bool {
-    let Some(line) = ask_tones() else { return false };
+fn to_ask(known: u8, lately: bool, followed: bool) -> bool {
+    known == UNKNOWN || (!lately && !(known == HAS && followed))
+}
+
+/// What it answers now; None: nothing.
+fn ask_comp() -> Option<bool> {
+    let line = ask_tones()?;
     WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
     told_default(popup_default(&line));
-    lume_tokens::glass_heard(hash(&line).as_deref());
-    has_material(&line)
+    lume_tokens::glass_heard(hash(&line).as_deref(), blurring(&line));
+    Some(has_material(&line))
 }
 
 /// How opaque lume-comp takes a popup's card for while settings.json does not
@@ -227,7 +236,8 @@ static SOLID: AtomicBool = AtomicBool::new(false);
 /// Whether the popups are solid, with no glass asked under them: the material
 /// is not on them, and what lume-comp would put there is of other values than
 /// this program's. In `nevoa` that is whenever it is off (another hash, none,
-/// a refusal or no answer); in `hoje`, only where it told another hash.
+/// a refusal, no answer, or a word that it blurs nothing); in `hoje`, only
+/// where it told another hash, or that.
 ///
 /// Popups, and the layers of [`crate::palette::is_solid_namespace`], open
 /// without it by themselves. Who asks for a region itself asks this.
@@ -298,10 +308,17 @@ fn ask_tones() -> Option<String> {
 /// And that it is this one's: `popup_glass` is the hash of the values its
 /// glass was built with (`lume_tokens::values::popup_glass::STAMP`). With
 /// other values the card and the glass under it would not agree, so there is
-/// none and the popups are solid.
+/// none and the popups are solid. So they are while it blurs nothing
+/// (`blurring`): a clear card would leave what is behind it sharp.
 pub fn has_material(answer: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(answer.trim()) else { return false };
-    v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) && lume_tokens::glass_agrees(hash(answer).as_deref())
+    v.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+        && lume_tokens::glass_agrees(hash(answer).as_deref())
+        && lume_tokens::glass_blurs(blurring(answer))
+}
+
+fn blurring(answer: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(answer.trim()).ok()?.get("blurring")?.as_bool()
 }
 
 /// The hash in lume-comp's answer. Something that is no hash is not this one's.
@@ -324,10 +341,14 @@ mod tests {
         let stamp = lume_tokens::values::popup_glass::STAMP;
         let nevoa = lume_tokens::values::VISUAL == "nevoa";
         for (answer, window, popup) in [
+            (format!(r#"{{"ok":true,"window_glass":true,"blurring":true,"popup_glass":"{stamp}"}}"#), true, true),
+            // It blurs no popup now: a window's is its own.
+            (format!(r#"{{"ok":true,"window_glass":true,"blurring":false,"popup_glass":"{stamp}"}}"#), true, false),
+            // Of before it said so.
             (format!(r#"{{"ok":true,"window_glass":true,"popup_glass":"{stamp}"}}"#), true, true),
             (r#"{"ok":true,"window_glass":true,"popup_glass":"0123456789abcdef"}"#.into(), true, false),
             ("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n".into(), true, !nevoa),
-            (format!(r#"{{"ok":true,"popup_glass":"{stamp}"}}"#), false, true),
+            (format!(r#"{{"ok":true,"blurring":true,"popup_glass":"{stamp}"}}"#), false, true),
             (r#"{"ok":true,"tones":[]}"#.into(), false, !nevoa),
             (r#"{"ok":true,"window_glass":false}"#.into(), false, !nevoa),
             (r#"{"ok":false,"window_glass":true}"#.into(), false, false),
@@ -397,7 +418,7 @@ mod tests {
     #[test]
     fn only_a_lume_comp_that_answers_ok_has_the_material() {
         let stamp = lume_tokens::values::popup_glass::STAMP;
-        assert!(has_material(&format!(r#"{{"ok":true,"popup_glass":"{stamp}","tones":[]}}"#)));
+        assert!(has_material(&format!(r#"{{"ok":true,"popup_glass":"{stamp}","blurring":true,"tones":[]}}"#)));
         assert_eq!(has_material(r#"{"ok":true,"tones":[]}"#), lume_tokens::glass_agrees(None), "from before the hash");
         assert!(!has_material(r#"{"ok":true,"popup_glass":"0123456789abcdef"}"#), "other values");
         assert!(!has_material(r#"{"ok":true,"popup_glass":7}"#));
@@ -445,13 +466,15 @@ mod tests {
         let own = lume_tokens::values::popup_glass::STAMP;
         let nevoa = lume_tokens::values::VISUAL == "nevoa";
         for (answer, solid_now) in [
+            (format!(r#"{{"ok":true,"blurring":true,"popup_glass":"{own}"}}"#), false),
+            (format!(r#"{{"ok":true,"blurring":false,"popup_glass":"{own}"}}"#), true),
             (format!(r#"{{"ok":true,"popup_glass":"{own}"}}"#), false),
             (r#"{"ok":true,"popup_glass":"0123456789abcdef"}"#.to_string(), true),
             (r#"{"ok":true,"tones":[]}"#.to_string(), nevoa),
             (r#"{"ok":false,"error":"unknown op"}"#.to_string(), nevoa),
             (String::new(), nevoa),
         ] {
-            let foreign = hash(&answer).is_some_and(|h| h != own);
+            let foreign = hash(&answer).is_some_and(|h| h != own) || blurring(&answer) == Some(false);
             assert_eq!(solid(nevoa, foreign, has_material(&answer)), solid_now, "{answer}");
             let without = solid_now.then_some(crate::palette::is_solid_namespace as fn(&str) -> bool);
             let empty = solid_now.then(Vec::new);
@@ -477,6 +500,15 @@ mod tests {
                 assert_eq!(at_open(without, None, Some(its_own)), None, "{its_own}: {answer}");
             }
         }
+    }
+
+    /// A yes lasts only where a client hears of its end.
+    #[test]
+    fn it_is_asked_again_where_nobody_follows_it() {
+        assert!(to_ask(UNKNOWN, true, true));
+        assert!(!to_ask(HAS, true, false) && to_ask(HAS, false, false), "a program that only asks");
+        assert!(!to_ask(HAS, false, true), "one that is told");
+        assert!(!to_ask(HAS_NOT, true, true) && to_ask(HAS_NOT, false, true));
     }
 
     #[test]

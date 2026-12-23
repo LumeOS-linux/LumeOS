@@ -42,7 +42,7 @@ fn an_empty_settings_file_means_the_tokens() {
     // A program nobody told yet asks, once, and has the material and what a
     // popup is by default from the same answer.
     *answer.lock().unwrap() = format!(
-        r#"{{"ok":true,"window_glass":true,"popup_default":0.55,"popup_glass":"{}","tones":[]}}"#,
+        r#"{{"ok":true,"window_glass":true,"popup_default":0.55,"popup_glass":"{}","blurring":true,"tones":[]}}"#,
         lume_tokens::values::popup_glass::STAMP
     );
     std::fs::write(&file, r#"{"blur_enabled":true}"#).unwrap();

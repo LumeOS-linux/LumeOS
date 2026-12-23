@@ -924,8 +924,8 @@ async fn exchange(
 pub enum ToneNews {
     /// Whether the running `lume-comp` has the material: its `popup_tones` answered `ok` (an
     /// older one refuses the request) and its glass is of this build's values
-    /// (`lume_tokens::glass_agrees`), or it went away. Told on every connection, the same or
-    /// not: what the client knew of the tones is to be forgotten then. With it, from the same
+    /// (`lume_tokens::glass_agrees`) and blurs, or it went away. Told on every connection and
+    /// whenever `lume-comp` says it is another (`popup_material`), the same or not: what the client knew of the tones is to be forgotten then. With it, from the same
     /// answer, how opaque it takes a popup's card for while settings.json does not say.
     Material { has: bool, popup_default: Option<f32> },
     /// A surface's tone. Those of `popup_tones` (where every surface is now) come with no fade.
@@ -946,6 +946,12 @@ fn is_popup_tone_line(line: &str) -> bool {
     line.trim_start().starts_with(r#"{"event":"popup_tone""#)
 }
 
+/// Whether a line is the event that says the glass of the popups is another: on, off or of other
+/// values.
+fn is_popup_material_line(line: &str) -> bool {
+    line.trim_start().starts_with(r#"{"event":"popup_material""#)
+}
+
 /// [`subscribe_popup_tones`] from `path`.
 pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedReceiver<ToneNews> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -959,7 +965,7 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
         // cannot be reached, once.
         let mut told: Option<bool> = None;
         let mut tell = move |tx: &tokio::sync::mpsc::UnboundedSender<ToneNews>, reply: Option<&PopupTonesReply>, connected: bool| {
-            let has = reply.is_some_and(|r| lume_tokens::glass_heard(r.popup_glass.as_deref()));
+            let has = reply.is_some_and(|r| lume_tokens::glass_heard(r.popup_glass.as_deref(), r.blurring));
             if !connected && told == Some(has) {
                 return true;
             }
@@ -992,33 +998,40 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
                 }
             }
             let _ = write_half.flush().await;
-            match popup_tones_at(&path).await {
-                Ok(reply) => {
-                    if !tell(&tx, Some(&reply), true) {
-                        return;
-                    }
-                    for mut tone in reply.tones {
-                        tone.fade_ms = 0;
-                        if tx.send(ToneNews::Tone(tone)).is_err() {
-                            return;
+            let mut lines = BufReader::new(read_half).lines();
+            let mut ask = true;
+            loop {
+                if std::mem::take(&mut ask) {
+                    match popup_tones_at(&path).await {
+                        Ok(reply) => {
+                            if !tell(&tx, Some(&reply), true) {
+                                return;
+                            }
+                            for mut tone in reply.tones {
+                                tone.fade_ms = 0;
+                                if tx.send(ToneNews::Tone(tone)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        // An older lume-comp: no material, the popups as before.
+                        Err(err) => {
+                            log::debug!("lume-comp popup_tones: {err}");
+                            if !tell(&tx, None, true) {
+                                return;
+                            }
                         }
                     }
                 }
-                // An older lume-comp: no material, the popups as before.
-                Err(err) => {
-                    log::debug!("lume-comp popup_tones: {err}");
-                    if !tell(&tx, None, true) {
-                        return;
-                    }
-                }
-            }
-            let mut lines = BufReader::new(read_half).lines();
-            loop {
                 let next = tokio::select! {
                     _ = tx.closed() => return,
                     line = lines.next_line() => line,
                 };
                 let Ok(Some(line)) = next else { break };
+                if is_popup_material_line(&line) {
+                    ask = true;
+                    continue;
+                }
                 if !is_popup_tone_line(&line) {
                     continue;
                 }
@@ -1473,6 +1486,30 @@ mod tests {
         assert_eq!((first.namespace.as_str(), first.dark, first.luma, first.fade_ms), ("lume_bar", true, None, 0));
         let ToneNews::Tone(second) = next_news(&mut rx).await else { panic!("a tone") };
         assert_eq!((second.namespace.as_str(), second.dark, second.fade_ms), ("lume_desktop_widget", true, 150));
+        drop(rx);
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// The glass went off, or came back: asked again, and the tones with it.
+    #[tokio::test]
+    async fn the_material_is_asked_again_when_lume_comp_says_it_is_another() {
+        let (sock, srv) = fake_comp(
+            "material",
+            concat!(
+                r#"{"ok":true,"blurring":false,"tones":["#,
+                r#"{"namespace":"lume_bar","dark":true,"target":1.0,"luma":null,"fade_ms":150}]}"#
+            ),
+            vec![r#"{"event":"popup_material"}"#.to_string(), TONE_EVENT.to_string()],
+        );
+        let mut rx = subscribe_popup_tones_at(sock.clone());
+        for _ in 0..2 {
+            assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: false, popup_default: None }, "it blurs nothing");
+            let ToneNews::Tone(tone) = next_news(&mut rx).await else { panic!("a tone") };
+            assert_eq!((tone.namespace.as_str(), tone.fade_ms), ("lume_bar", 0));
+        }
+        let ToneNews::Tone(tone) = next_news(&mut rx).await else { panic!("what comes after") };
+        assert_eq!((tone.namespace.as_str(), tone.fade_ms), ("lume_desktop_widget", 150));
         drop(rx);
         srv.abort();
         let _ = std::fs::remove_file(&sock);

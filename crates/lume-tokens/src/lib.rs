@@ -48,15 +48,23 @@ pub fn glass_agrees(theirs: Option<&str>) -> bool {
     agrees(theirs, values::popup_glass::STAMP, values::VISUAL == "hoje")
 }
 
-/// [`glass_agrees`], from the compositor running, which is remembered: only
-/// for the answer of the one this program is drawn by.
-pub fn glass_heard(theirs: Option<&str>) -> bool {
-    let agrees = glass_agrees(theirs);
-    FOREIGN.store(theirs.is_some() && !agrees, std::sync::atomic::Ordering::Relaxed);
-    agrees
+/// Whether the compositor blurs what is under its glass, by what it tells
+/// (`blurring` in the same answer). None: it is of before it, and the hash is
+/// all there is to go by.
+pub fn glass_blurs(theirs: Option<bool>) -> bool {
+    theirs != Some(false)
 }
 
-/// Whether the compositor running told that its glass is of other values.
+/// [`glass_agrees`] and [`glass_blurs`], from the compositor running, which is
+/// remembered: only for the answer of the one this program is drawn by.
+pub fn glass_heard(theirs: Option<&str>, blurring: Option<bool>) -> bool {
+    let agrees = glass_agrees(theirs);
+    FOREIGN.store((theirs.is_some() && !agrees) || blurring == Some(false), std::sync::atomic::Ordering::Relaxed);
+    agrees && glass_blurs(blurring)
+}
+
+/// Whether the compositor running told that its glass is of other values, or
+/// that it blurs nothing under it.
 pub fn glass_foreign() -> bool {
     FOREIGN.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -73,11 +81,16 @@ mod tests {
 
     #[test]
     fn a_glass_of_other_values_is_remembered() {
-        assert!(!glass_heard(Some("0123456789abcdef")) && glass_foreign());
-        assert_eq!(glass_heard(None), glass_agrees(None));
+        let (own, on) = (Some(values::popup_glass::STAMP), Some(true));
+        assert!(!glass_heard(Some("0123456789abcdef"), on) && glass_foreign());
+        assert_eq!(glass_heard(None, None), glass_agrees(None));
         assert!(!glass_foreign(), "it told none");
-        glass_heard(Some("0123456789abcdef"));
-        assert!(glass_heard(Some(values::popup_glass::STAMP)) && !glass_foreign());
+        glass_heard(Some("0123456789abcdef"), on);
+        assert!(glass_heard(own, on) && !glass_foreign());
+        // The same values, and nothing blurred: solid, in both.
+        assert!(!glass_heard(own, Some(false)) && glass_foreign());
+        assert!(glass_heard(own, None), "it does not say");
+        assert!(!glass_foreign());
     }
 
     #[test]

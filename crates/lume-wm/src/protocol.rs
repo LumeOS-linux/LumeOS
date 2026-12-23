@@ -6,6 +6,7 @@
 //! - `{"op":"subscribe"}` -> streams `{"event":"state","state":<WmState>}` and
 //!   `{"event":"touch_gesture","gesture":<TouchGesture>}`, and
 //!   `{"event":"popup_tone",...}` when a popup of the shell changes glass (see [`PopupTone`])
+//!   and `{"event":"popup_material"}` when what `popup_tones` says of the glass is to be asked again
 //! - `{"op":"popup_tones"}` -> `{"ok":true,"tones":[<PopupTone>...]}`
 //! - `{"op":"action","action":<WmAction>}` -> `{"ok":true}` or `{"ok":false,"error":"..."}`
 
@@ -158,6 +159,10 @@ pub struct PopupTonesReply {
     /// before it does not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popup_glass: Option<String>,
+    /// Whether it blurs what is under its glass now (`lume_tokens::glass_blurs`); told again by
+    /// `{"event":"popup_material"}`, on which it is to be asked. One from before it does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blurring: Option<bool>,
     #[serde(default)]
     pub tones: Vec<PopupTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
