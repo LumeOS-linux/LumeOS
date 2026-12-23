@@ -170,12 +170,14 @@ pub fn capsule<M: Clone + 'static>(look: &Look, symbol: &'static str, size: f32,
 
 /// The title over the list, on a small sheet: it reads on any wallpaper.
 pub fn title<'a, M: 'a>(look: &Look, label: &'a str) -> Element<'a, M> {
+    const H: f32 = 30.0;
     let label = text(label)
         .size(lume_ui::text::px(15.0))
         .font(cosmic::font::bold())
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(look.fg));
-    card(look, container(label).height(30).padding([0, 13]).align_y(Alignment::Center), 15.0, Length::Shrink, false)
+    let label = container(label).height(H).padding([0, 13]).align_y(Alignment::Center);
+    card(look, label, H / 2.0, Length::Shrink, false)
 }
 
 /// A group's name over its cards, on a small sheet: the centre opens over
