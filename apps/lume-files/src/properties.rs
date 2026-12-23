@@ -28,7 +28,7 @@ use cosmic::{Element, theme};
 use cosmic_files::item::{Item, ItemMetadata, ItemThumbnail};
 use cosmic_files::mime_app::Mime;
 
-use crate::{Message, dates, ops, view};
+use crate::{Message, dates, look, ops, view};
 
 /// Modal width (px), matching the other dialogs in `ops.rs`.
 pub const DIALOG_WIDTH: f32 = 420.0;
@@ -120,7 +120,7 @@ impl Properties {
             "Folder".into()
         });
         let location = path.parent().map(abbreviate_home);
-        let free_space = view::free_space(&path).map(cosmic_files::format_size);
+        let free_space = view::free_space(&path).map(crate::units::size);
         let (modified, accessed, created, owner, group, permissions) = extract_meta(meta.as_ref());
 
         let props = Self {
@@ -160,14 +160,14 @@ impl Properties {
         let existing_dir = trash_files.filter(|p| p.is_dir());
 
         let (size, free_space, meta, task) = if let Some(dir) = existing_dir {
-            let free = view::free_space(&dir).map(cosmic_files::format_size);
+            let free = view::free_space(&dir).map(crate::units::size);
             let meta = fs::metadata(&dir).ok();
             let task = spawn_dir_size(id, vec![dir], false, Arc::clone(&cancel));
             (SizeState::Calculating, free, meta, task)
         } else {
             let free = dirs::data_local_dir()
                 .and_then(|d| view::free_space(&d))
-                .map(cosmic_files::format_size);
+                .map(crate::units::size);
             (SizeState::Folder { items: 0, bytes: 0 }, free, None, Task::none())
         };
 
@@ -180,7 +180,7 @@ impl Properties {
             mime_type: Some("Folder".into()),
             size,
             is_multi: false,
-            location: Some("trash:///".into()),
+            location: Some("Trash".into()),
             original_location: None,
             symlink_target: None,
             free_space,
@@ -271,7 +271,7 @@ impl Properties {
             path_opt.as_deref().and_then(Path::parent).map(abbreviate_home)
         };
         let free_space = if is_dir && !broken_link {
-            path_opt.as_deref().and_then(view::free_space).map(cosmic_files::format_size)
+            path_opt.as_deref().and_then(view::free_space).map(crate::units::size)
         } else {
             None
         };
@@ -519,10 +519,7 @@ impl Properties {
     fn footer_view(&self) -> Element<'_, Message> {
         widget::row::with_capacity(2)
             .push(widget::space::horizontal())
-            .push(
-                widget::button::standard("Close")
-                    .on_press(Message::Op(ops::Event::DialogCancel)),
-            )
+            .push(look::button("Close", look::Act::Plain, Some(Message::Op(ops::Event::DialogCancel))))
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .into()
@@ -544,6 +541,9 @@ impl Properties {
 /// the labels, the icon, the values and Close (libcosmic's light divider
 /// insets itself 8 px more on each side, so the values seemed to overrun it).
 fn rule<'a>() -> Element<'a, Message> {
+    if look::nevoa() {
+        return look::rule();
+    }
     widget::container(widget::Space::new())
         .width(Length::Fill)
         .height(1)
@@ -562,7 +562,7 @@ fn prop_row<'a>(label: &'static str, value: String) -> Element<'a, Message> {
     widget::row::with_capacity(2)
         .push(
             lume_ui::text::body(label)
-                .class(cosmic::style::Text::Custom(lume_ui::dim))
+                .class(cosmic::style::Text::Custom(crate::look::dim))
                 .width(Length::Fixed(LABEL_W)),
         )
         .push(
@@ -740,21 +740,8 @@ fn format_file_size(bytes: u64) -> String {
     if bytes < 1000 {
         crate::units::size(bytes)
     } else {
-        format!("{} ({} bytes)", crate::units::size(bytes), format_thousands(bytes))
+        format!("{} ({} bytes)", crate::units::size(bytes), crate::units::whole(bytes))
     }
-}
-
-fn format_thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        let rem = s.len() - i;
-        if i > 0 && rem.is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Formats Unix permission bits as `rwxr-xr-x (755)` (or 4-digit octal when
@@ -893,14 +880,6 @@ mod tests {
         assert_eq!(format_permissions(0o104755), "rwsr-xr-x (4755)");
         assert_eq!(format_permissions(0o041777), "rwxrwxrwt (1777)");
         assert_eq!(format_permissions(0o102640), "rw-r-S--- (2640)");
-    }
-
-    #[test]
-    fn thousands_formatting() {
-        assert_eq!(format_thousands(0), "0");
-        assert_eq!(format_thousands(999), "999");
-        assert_eq!(format_thousands(1000), "1,000");
-        assert_eq!(format_thousands(1_423_104), "1,423,104");
     }
 
     #[test]

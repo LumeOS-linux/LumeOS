@@ -6,6 +6,7 @@ use cosmic::iced::{Background, Color};
 use cosmic::{Element, widget};
 
 use crate::Message;
+use crate::look;
 
 /// The path field (Go to Folder), at most.
 pub const PATH_GROUP_MAX_W: f32 = 798.0;
@@ -16,14 +17,40 @@ fn dark(theme: &cosmic::Theme) -> bool {
 
 /// libadwaita's text color: rgb(0 0 6 / 80%) light, white dark.
 pub fn fg(theme: &cosmic::Theme) -> Color {
+    if look::nevoa() {
+        return look::palette().fg;
+    }
     if dark(theme) { Color::WHITE } else { Color::from_rgba8(0, 0, 6, 0.8) }
 }
 
 /// The text color at `alpha` of its own.
 pub fn fg_a(theme: &cosmic::Theme, alpha: f32) -> Color {
+    if look::nevoa() {
+        // The new look has inks, each read on its page, not shares of one.
+        let p = look::palette();
+        return match alpha {
+            a if a >= 0.9 => p.fg,
+            a if a >= DIM => p.fg_subtle,
+            a if a > DISABLED => p.control.ink_3,
+            _ => p.off(p.fg, lume_ui::tokens::now().control.disabled),
+        };
+    }
     let mut c = fg(theme);
     c.a *= alpha;
     c
+}
+
+/// Under a control: `alpha` of the text color.
+pub fn veil(theme: &cosmic::Theme, alpha: f32) -> Color {
+    veil_in(theme, alpha, look::palette)
+}
+
+fn veil_in(theme: &cosmic::Theme, alpha: f32, palette: fn() -> lume_ui::palette::Palette) -> Color {
+    if look::nevoa() {
+        let c = palette().control;
+        return if alpha > 0.12 { c.fill_2 } else { c.fill };
+    }
+    fg_a(theme, alpha)
 }
 
 /// `c` over `bg`, opaque.
@@ -50,24 +77,27 @@ pub fn sidebar_bg(theme: &cosmic::Theme) -> Color {
     if dark(theme) { Color::from_rgb8(0x1E, 0x20, 0x28) } else { Color::from_rgb8(0xEB, 0xF0, 0xF7) }
 }
 
-fn button_style(theme: &cosmic::Theme, bg: f32, icon: f32, radius: f32) -> widget::button::Style {
+fn button_style(theme: &cosmic::Theme, shown: bool, bg: f32, icon: f32, radius: f32) -> widget::button::Style {
     let mut s = widget::button::Style::new();
-    s.background = (bg > 0.0).then(|| Background::Color(fg_a(theme, bg)));
+    s.background = (bg > 0.0).then(|| {
+        let veil = veil_in(theme, bg, look::on_glass);
+        Background::Color(if shown && look::nevoa() { look::veil_on_place(&look::on_glass(), veil) } else { veil })
+    });
     s.border_radius = radius.into();
     s.icon_color = Some(icon_a(theme, icon));
     s.text_color = Some(fg_a(theme, icon));
     s
 }
 
-/// libadwaita's flat button: nothing at rest (`checked`: 10 %), 7 % of the
-/// text color on hover, 16 % pressed.
-pub fn flat(checked: bool, radius: f32) -> cosmic::style::Button {
-    let rest = if checked { 0.10 } else { 0.0 };
+/// A place's button in the sidebar, libadwaita's flat one: nothing at rest,
+/// 7 % of the text color on hover, 16 % pressed. `shown`: it is on the plate
+/// of the place shown.
+pub fn flat(shown: bool, radius: f32) -> cosmic::style::Button {
     cosmic::style::Button::Custom {
-        active: Box::new(move |_, t| button_style(t, rest, 1.0, radius)),
-        disabled: Box::new(move |t| button_style(t, 0.0, DISABLED, radius)),
-        hovered: Box::new(move |_, t| button_style(t, rest + 0.07, 1.0, radius)),
-        pressed: Box::new(move |_, t| button_style(t, rest + 0.16, 1.0, radius)),
+        active: Box::new(move |_, t| button_style(t, shown, 0.0, 1.0, radius)),
+        disabled: Box::new(move |t| button_style(t, shown, 0.0, DISABLED, radius)),
+        hovered: Box::new(move |_, t| button_style(t, shown, 0.07, 1.0, radius)),
+        pressed: Box::new(move |_, t| button_style(t, shown, 0.16, 1.0, radius)),
     }
 }
 

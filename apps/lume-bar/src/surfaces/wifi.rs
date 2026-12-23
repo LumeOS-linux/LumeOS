@@ -36,6 +36,9 @@ const AUTO_SCAN_COOLDOWN: Duration = Duration::from_secs(120);
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Spinner step interval matching `Spinner.qml` (8 spokes × 80 ms = 0.64 s/lap).
 const SPIN_STEP: Duration = Duration::from_millis(80);
+/// How long NetworkManager has to say whether a network is known, while the panel holds the
+/// keyboard: then it is asked for its password, as an unknown one.
+const KNOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const PW_INPUT_ID: &str = "wifi-password-input";
 
 /// A password as typed, which `Debug` does not show.
@@ -68,6 +71,8 @@ pub enum Msg {
     KnownChecked(String, bool),
     /// Password text input changed.
     PasswordChanged(Typed),
+    /// The password's field was clicked: the keyboard is on it.
+    PasswordClicked,
     /// Submit password (Enter or Join button).
     SubmitPassword,
     /// Dismiss password modal (Cancel, backdrop click, or Escape).
@@ -108,6 +113,11 @@ pub struct Wifi {
     scan_wait_epoch: u64,
     /// Password modal target SSID (`None` = modal closed).
     pending_ssid: Option<String>,
+    /// The prompt came up long after the click, and has no keyboard until its field is clicked:
+    /// the field says so, and shows no cursor.
+    unclicked: bool,
+    /// The network clicked, while NetworkManager is asked whether it is known.
+    checking: Option<String>,
     password: String,
     connecting_ssid: Option<String>,
     connect_error: bool,
@@ -129,6 +139,8 @@ impl Default for Wifi {
             scan_wait: false,
             scan_wait_epoch: 0,
             pending_ssid: None,
+            unclicked: false,
+            checking: None,
             password: String::new(),
             connecting_ssid: None,
             connect_error: false,
@@ -190,8 +202,36 @@ impl Wifi {
         !used_password || self.pending_ssid.as_deref() == Some(ssid)
     }
 
+    /// Whether the panel is to have the keyboard: with the prompt, and from the click that may
+    /// bring it up. lume-comp gives it only for a click just made, and the answer in between has
+    /// no time limit.
+    fn wants_keys(&self) -> bool {
+        self.pending_ssid.is_some() || self.checking.is_some()
+    }
+
+    /// The answer about `ssid`: whether it is still the one asked about.
+    fn checked(&mut self, ssid: &str) -> bool {
+        self.checking.take_if(|asked| asked == ssid).is_some()
+    }
+
+    /// The prompt for `ssid` after a failure: the one that is up, or, for a saved network, one
+    /// that nobody clicked for just now.
+    fn ask_again(&mut self, ssid: String, used_password: bool) {
+        self.unclicked = !used_password;
+        self.pending_ssid = Some(ssid);
+        self.connect_error = used_password;
+    }
+
+    /// What the empty field says. Today's look has no word of the click: there it says so until
+    /// something is typed.
+    fn field_hint(&self) -> &'static str {
+        if self.unclicked { "Click to type the password" } else { "Password" }
+    }
+
     fn cancel_password(&mut self) {
         self.pending_ssid = None;
+        self.unclicked = false;
+        self.checking = None;
         self.password.clear();
         self.connect_error = false;
     }
@@ -243,13 +283,13 @@ impl Surface for Wifi {
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
-        // The keyboard only while the password prompt shows (WifiIsland.qml
-        // switches keyboardFocus to OnDemand on `pendingSsid`), so an open
-        // island never takes typing away from the window under it.
-        let prompt = self.pending_ssid.is_some();
+        // The keyboard only for the password prompt (WifiIsland.qml switches
+        // keyboardFocus to OnDemand on `pendingSsid`), so an open island
+        // never takes typing away from the window under it.
+        let had = self.wants_keys();
         let task = self.handle(msg, cx);
-        if self.pending_ssid.is_some() != prompt {
-            cx.keyboard(self.pending_ssid.is_some());
+        if self.wants_keys() != had {
+            cx.keyboard(self.wants_keys());
         }
         task
     }
@@ -514,10 +554,11 @@ impl Wifi {
         let line = |s: &'a str, style, strong, color| -> Element<'a, Msg> {
             styled(s, style, strong).class(cosmic::style::Text::Color(color)).into()
         };
-        let input = widget::text_input::text_input("Password", self.password.as_str())
+        let input = widget::text_input::text_input(self.field_hint(), self.password.as_str())
             .id(WidgetId::new(PW_INPUT_ID))
             .password()
             .on_input(|s| Msg::PasswordChanged(Typed(s)))
+            .on_focus(Msg::PasswordClicked)
             .on_submit(|_| Msg::SubmitPassword)
             .width(Length::Fill);
         let name = styled(ssid.as_str(), TextStyle::Title3, true).wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg));
@@ -567,7 +608,7 @@ impl Wifi {
         // the pill is a light veil, white once opaque: there the card's own gray, opaque.
         let modal_bg = if look.glass.is_some() { Color { a: 1.0, ..look.card.bg } } else { Color { a: 1.0, ..look.pill } };
 
-        let pw_input = text_input("Password", &self.password)
+        let pw_input = text_input(self.field_hint(), &self.password)
             .id(WidgetId::new(PW_INPUT_ID))
             .secure(true)
             .on_input(|s| Msg::PasswordChanged(Typed(s)))
@@ -955,15 +996,18 @@ impl Wifi {
                     return Task::none();
                 }
                 if !secure {
+                    self.checking = None;
                     return self.start_connect(ssid, None);
                 }
+                self.checking = Some(ssid.clone());
                 return cosmic::task::future(async move {
-                    let known = net::is_known_ssid(&ssid).await;
+                    let known = tokio::time::timeout(KNOWN_TIMEOUT, net::is_known_ssid(&ssid)).await.unwrap_or(false);
                     Msg::KnownChecked(ssid, known)
                 });
             }
             Msg::KnownChecked(ssid, known) => {
-                if self.connecting_ssid.is_some() || self.pending_ssid.is_some() {
+                // Closed, turned off or another one clicked meanwhile.
+                if !self.checked(&ssid) || self.connecting_ssid.is_some() || self.pending_ssid.is_some() {
                     return Task::none();
                 }
                 if known {
@@ -976,8 +1020,10 @@ impl Wifi {
                 return focus_password();
             }
             Msg::PasswordChanged(pw) => {
+                self.unclicked = false;
                 self.password = pw.0;
             }
+            Msg::PasswordClicked => self.unclicked = false,
             Msg::SubmitPassword => {
                 if self.password.is_empty() || self.connecting_ssid.is_some() {
                     return Task::none();
@@ -1007,10 +1053,9 @@ impl Wifi {
                         if !self.asks_again(&ssid, used_password) {
                             return Task::none();
                         }
-                        self.pending_ssid = Some(ssid);
-                        self.connect_error = used_password;
+                        self.ask_again(ssid, used_password);
                         cx.remeasure();
-                        return focus_password();
+                        return if self.unclicked { Task::none() } else { focus_password() };
                     }
                 }
             }
@@ -1055,6 +1100,39 @@ mod tests {
         assert!(!wifi.asks_again("Home", true));
         // A saved network whose password no longer works asks for one.
         assert!(wifi.asks_again("Home", false));
+    }
+
+    #[test]
+    fn the_keyboard_is_asked_for_from_the_click_on_a_network() {
+        let mut wifi = Wifi::default();
+        assert!(!wifi.wants_keys());
+        wifi.checking = Some("Home".into());
+        assert!(wifi.wants_keys(), "before the answer, which may be slow");
+        // An answer about another network is late: this one's is still to come.
+        assert!(!wifi.checked("Cafe") && wifi.wants_keys());
+        // Known: it connects, and the keyboard goes back.
+        assert!(wifi.checked("Home") && !wifi.wants_keys());
+        // Closed before the answer: it brings nothing up.
+        wifi.checking = Some("Home".into());
+        wifi.on_close();
+        assert!(!wifi.wants_keys() && !wifi.checked("Home"));
+    }
+
+    #[test]
+    fn a_prompt_nobody_clicked_for_asks_for_the_click() {
+        // A saved network whose password no longer works: seconds after the click.
+        let mut wifi = Wifi::default();
+        wifi.ask_again("Home".into(), false);
+        assert!(wifi.unclicked && !wifi.connect_error && wifi.wants_keys());
+        assert_eq!(wifi.field_hint(), "Click to type the password");
+        // A wrong password typed in the prompt that is up: it has the keyboard already.
+        wifi.ask_again("Home".into(), true);
+        assert!(!wifi.unclicked && wifi.connect_error);
+        assert_eq!(wifi.field_hint(), "Password");
+        // Closed, the next one starts anew.
+        wifi.ask_again("Home".into(), false);
+        wifi.on_close();
+        assert!(!wifi.unclicked);
     }
 
     #[test]
