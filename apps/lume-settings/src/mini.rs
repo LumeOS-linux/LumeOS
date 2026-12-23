@@ -270,7 +270,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Desktop<'_, M> {
         if let Some(wall) = layout.children().next() {
             self.wall.as_widget().draw(&tree.children[0], renderer, theme, style, wall, cursor, viewport);
         }
-        renderer.with_layer(seen, |renderer| {
+        // Over the wallpaper, so in a layer after it: as wide as what is seen,
+        // for the pictures of one row to share a single one. Nothing drawn
+        // reaches the sides of the picture; its foot is where the layer ends.
+        let over = Rectangle { x: viewport.x, width: viewport.width, ..seen };
+        renderer.with_layer(over, |renderer| {
             let k = at.width / self.screen;
             let mut pen = Pen { renderer, at, k };
             match self.shows {
