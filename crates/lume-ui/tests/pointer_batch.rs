@@ -112,11 +112,25 @@ fn a_press_let_go_on_the_next_button_is_of_neither() {
 
 /// `0`, with a menu over its top left corner until something is pressed: a row
 /// of it, or, closing it, anything else.
-struct Menu(Element<'static, Said>);
+/// What else it does is `1`.
+struct Menu(Element<'static, Said>, Then);
+
+/// What a menu does at a move, after as many.
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    Stays,
+    Goes(u32),
+    /// Over all of the window, as with another menu open beside it.
+    Grows(u32),
+}
 
 const MENU: Rectangle = Rectangle { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
 
-struct Open(bool);
+struct Open {
+    open: bool,
+    all: bool,
+    then: Then,
+}
 
 impl Widget<Said, cosmic::Theme, Renderer> for Menu {
     fn tag(&self) -> tree::Tag {
@@ -124,7 +138,7 @@ impl Widget<Said, cosmic::Theme, Renderer> for Menu {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Open(true))
+        tree::State::new(Open { open: true, all: false, then: self.1 })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -168,7 +182,7 @@ impl Widget<Said, cosmic::Theme, Renderer> for Menu {
         _: Vector,
     ) -> Option<overlay::Element<'b, Said, cosmic::Theme, Renderer>> {
         let open = tree.state.downcast_mut::<Open>();
-        open.0.then(|| overlay::Element::new(Box::new(Rows(open))))
+        open.open.then(|| overlay::Element::new(Box::new(Rows(open))))
     }
 }
 
@@ -176,15 +190,30 @@ struct Rows<'a>(&'a mut Open);
 
 impl overlay::Overlay<Said, cosmic::Theme, Renderer> for Rows<'_> {
     fn layout(&mut self, _: &Renderer, _: Size) -> layout::Node {
-        layout::Node::new(MENU.size())
+        layout::Node::new(if self.0.all { WINDOW } else { MENU.size() })
     }
 
     fn update(&mut self, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Said>) {
-        if self.0.0 && *event == PRESS {
+        if self.0.open && *event == PRESS {
             shell.publish(if cursor.is_over(layout.bounds()) { Said::Row("first") } else { Said::Closed });
-            self.0.0 = false;
+            self.0.open = false;
             shell.invalidate_layout();
             shell.capture_event();
+        }
+        if self.0.open && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) {
+            match &mut self.0.then {
+                Then::Goes(0) => {
+                    shell.publish(Said::Closed);
+                    self.0.open = false;
+                    shell.invalidate_layout();
+                }
+                Then::Grows(0) if !self.0.all => {
+                    self.0.all = true;
+                    shell.invalidate_layout();
+                }
+                Then::Goes(n @ 1..) | Then::Grows(n @ 1..) => *n -= 1,
+                _ => {}
+            }
         }
     }
 
@@ -196,7 +225,7 @@ impl overlay::Overlay<Said, cosmic::Theme, Renderer> for Rows<'_> {
 }
 
 fn menu(under: Element<'static, Said>) -> Element<'static, Said> {
-    Element::new(Menu(under))
+    Element::new(Menu(under, Then::Stays))
 }
 
 #[test]
@@ -212,6 +241,18 @@ fn a_click_after_the_one_that_closes_a_menu_is_not_lost() {
     for acts_on_press in [true, false] {
         let events = [to(THERE), PRESS, RELEASE, to(HERE), PRESS, RELEASE, to(THERE)];
         assert_eq!(said(|| menu(pair(acts_on_press)), &events), [Said::Closed, Said::Pressed("here")], "acts on press: {acts_on_press}");
+    }
+}
+
+/// It goes at the third of five moves that end in the same place: the click
+/// after them is of what was beneath it, there.
+#[test]
+fn a_click_after_a_menu_gone_in_the_middle_of_a_move_is_of_what_is_there() {
+    for acts_on_press in [true, false] {
+        let way = [moved(5.0, 5.0), moved(20.0, 30.0), moved(250.0, 40.0), moved(80.0, 80.0), to(HERE)];
+        let events = [&way[..], &[PRESS, RELEASE, to(THERE)]].concat();
+        let view = || Element::new(Menu(pair(acts_on_press), Then::Goes(2)));
+        assert_eq!(said(view, &events), [Said::Closed, Said::Pressed("here")], "acts on press: {acts_on_press}");
     }
 }
 
@@ -280,6 +321,38 @@ fn each_finger_presses_what_is_under_it() {
     assert_eq!(said(|| pair(false), &events), [Said::Pressed("here"), Said::Pressed("there")]);
 }
 
+/// What is beneath a menu that opens another in the middle of a move is told
+/// of the pointer as the menus are then, not as they were.
+#[test]
+fn what_a_menu_grows_over_in_the_middle_of_a_move_is_not_entered() {
+    let way = [moved(5.0, 5.0), moved(20.0, 30.0), moved(140.0, 90.0), moved(145.0, 100.0), area(1)];
+    let over = |then| once(said(|| Element::new(Menu(all(), then)), &way));
+    assert_eq!(over(Then::Stays), [Said::In("b")]);
+    assert_eq!(over(Then::Grows(2)), []);
+    assert_eq!(over(Then::Grows(4)), [], "at the last of them");
+}
+
+/// One that opens at a click hears of what comes after the batch it opened
+/// in, as before: until then all of it is what is beneath's.
+#[test]
+fn a_menu_opened_by_a_click_takes_the_next_batch() {
+    let (mut renderer, mut messages) = (software(), Vec::new());
+    let names = ["One", "Two", "Three"];
+    let list = cosmic::widget::dropdown(&names, None, |_| Said::Row("chosen"));
+    let view = cosmic::widget::column::with_children(vec![list.width(Length::Fixed(200.0)).into(), pair(false)]);
+    let mut ui = UserInterface::build(Element::from(view), WINDOW, Cache::default(), &mut renderer);
+    let mut tell = |events: &[Event]| {
+        messages.clear();
+        let cursors = instants(events);
+        let last = cursors.last().copied().unwrap_or_default();
+        let _ = ui.update_at(events, cursors, last, &mut renderer, &mut clipboard::Null, &mut messages);
+        messages.clone()
+    };
+    let (on, below) = (moved(20.0, 12.0), moved(60.0, 60.0));
+    assert_eq!(tell(&[on, PRESS, RELEASE, below.clone()]), [], "opened, and nothing else heard");
+    assert_eq!(tell(&[below, PRESS, RELEASE, to(Point::new(300.0, 300.0))]), [Said::Row("chosen")]);
+}
+
 /// Where the pointer is for each event, as a program is told: that of the last
 /// of the moves with nothing else between them.
 fn settled(events: &[Event]) -> Vec<mouse::Cursor> {
@@ -308,7 +381,8 @@ fn said_one_by_one(view: impl Fn() -> Element<'static, Said>, events: &[Event]) 
 }
 
 /// Found all at once or one by one, what is said is the same. (Not in which
-/// order: a menu hears of all of them before what is beneath it does.)
+/// order: a menu hears of all of them before what is beneath it does. Nor for
+/// one that grows in the middle of a move, which one by one is entered first.)
 #[test]
 fn all_at_once_is_as_one_by_one() {
     let mut seed = 0x2545_F491_u32;
@@ -344,11 +418,11 @@ fn all_at_once_is_as_one_by_one() {
                 }
             })
             .collect();
-        for with_menu in [false, true] {
-            let view = || if with_menu { menu(all()) } else { all() };
+        for with_menu in [None, Some(Then::Stays), Some(Then::Goes(2))] {
+            let view = || with_menu.map_or_else(all, |then| Element::new(Menu(all(), then)));
             let (at_once, by_one) = (said(view, &events), said_one_by_one(view, &events));
             clicks += at_once.iter().filter(|s| matches!(s, Said::Pressed(_) | Said::Row(_))).count();
-            assert_eq!(sorted(at_once), sorted(by_one), "round {round}, menu: {with_menu}: {events:?}");
+            assert_eq!(sorted(at_once), sorted(by_one), "round {round}, menu: {with_menu:?}: {events:?}");
         }
     }
     assert!(clicks > 100, "it is of something: {clicks}");
