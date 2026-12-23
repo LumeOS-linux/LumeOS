@@ -2311,17 +2311,22 @@ fn tile_subtitle(id: TileId, shared: &Shared<'_>) -> String {
                 "Not Connected".into()
             }
         }
-        TileId::PowerMode => capitalize_profile(&shared.sv.power.profile),
+        TileId::PowerMode => profile_name(&shared.sv.power.profile),
         _ => String::new(),
     }
 }
 
-fn capitalize_profile(profile: &str) -> String {
-    let p = if profile.is_empty() { "balanced" } else { profile };
-    let mut chars = p.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
+/// The power profile in words: the system's own names are ids ("power-saver").
+/// One we do not know is shown as it came, with a capital.
+fn profile_name(profile: &str) -> String {
+    match profile {
+        "power-saver" => "Power Saver".into(),
+        "" | "balanced" => "Balanced".into(),
+        "performance" => "Performance".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+        }
     }
 }
 
@@ -2780,6 +2785,19 @@ mod tests {
         assert_eq!(hit_test_grid(Point::new(242.0, 27.0), &slots), Some(GridHit::Resize(TileId::PowerMode, 2, 1)));
         // Empty column 3.
         assert_eq!(hit_test_grid(Point::new(275.0, 27.0), &slots), None);
+    }
+
+    #[test]
+    fn the_power_profile_is_said_in_words() {
+        for (id, words) in [
+            ("power-saver", "Power Saver"),
+            ("balanced", "Balanced"),
+            ("performance", "Performance"),
+            ("", "Balanced"),
+            ("custom", "Custom"),
+        ] {
+            assert_eq!(profile_name(id), words);
+        }
     }
 
     #[test]
