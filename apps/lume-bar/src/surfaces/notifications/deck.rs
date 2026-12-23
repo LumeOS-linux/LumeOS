@@ -240,6 +240,40 @@ fn card_scale(card_idx: usize, p: f32) -> f32 {
     closed + (1.0 - closed) * ease_out_quad(p.clamp(0.0, 1.0))
 }
 
+/// How much narrower than a card `w` wide it is then, on each side.
+fn card_side(card_idx: usize, p: f32, w: f32) -> f32 {
+    w * (1.0 - card_scale(card_idx, p)) * 0.5
+}
+
+/// Where the columns of [`NotificationDeck::drawn_columns`] begin, in radii
+/// of a card: by the last, a corner leaves open no more than a foot shows.
+const CORNER_STEPS: [f32; 4] = [0.0, 0.1, 0.25, 0.5];
+
+/// `area` cut in the columns `(x, top)`, mirrored about the middle of a card
+/// from `left`, `w` wide. The outer ones hold what is beside the card.
+fn column_clips(columns: &[(f32, f32)], area: Rectangle, left: f32, w: f32) -> Vec<Rectangle> {
+    let (end, bottom) = (area.x + area.width, area.y + area.height);
+    let mut clips = Vec::with_capacity(columns.len() * 2);
+    let mut clip = |from: f32, to: f32, top: f32| {
+        let (from, to, top) = (from.max(area.x), to.min(end), top.max(area.y));
+        if to > from && bottom > top {
+            clips.push(Rectangle { x: from, y: top, width: to - from, height: bottom - top });
+        }
+    };
+    for (k, &(x, top)) in columns.iter().enumerate() {
+        let from = if k == 0 { f32::NEG_INFINITY } else { left + x };
+        let mirrored = if k == 0 { f32::INFINITY } else { left + w - x };
+        match columns.get(k + 1) {
+            Some(&(next, _)) => {
+                clip(from, left + next, top);
+                clip(left + w - next, mirrored, top);
+            }
+            None => clip(from, mirrored, top),
+        }
+    }
+    clips
+}
+
 fn card_spring_params(older_idx: usize, expanded: bool) -> (f32, f32) {
     let c = older_idx.min(5) as f32;
     if expanded {
@@ -264,6 +298,8 @@ pub struct NotificationDeck<'a, M> {
     hover_lift: f32,
     row_spacing: f32,
     dark: bool,
+    /// The new look's shade over a card behind another.
+    shade: Color,
     card_alpha: f32,
     on_expand: Option<M>,
 }
@@ -277,6 +313,7 @@ impl<'a, M> NotificationDeck<'a, M> {
         spring: &GroupSpring,
         row_spacing: f32,
         dark: bool,
+        shade: Color,
         card_alpha: f32,
         on_expand: Option<M>,
     ) -> Self {
@@ -298,6 +335,7 @@ impl<'a, M> NotificationDeck<'a, M> {
             hover_lift: spring.hover_lift.pos,
             row_spacing,
             dark,
+            shade,
             card_alpha,
             on_expand,
         }
@@ -330,14 +368,31 @@ impl<'a, M> NotificationDeck<'a, M> {
 
     /// Where older card `i` starts to be drawn, from the group's top: at the
     /// lowest foot of the cards before it, under its round corners. `lead` is
-    /// the front card's foot, `w` a card's width.
-    fn drawn_from(&self, card_idx: usize, lead: f32, w: f32, h_hdr: f32, h_cards: &[f32]) -> f32 {
-        let side = |i: usize| w * (1.0 - card_scale(i, self.card_progress(i))) * 0.5;
-        let own = side(card_idx);
+    /// the front card's foot, `w` a card's width, `x` how far in from a
+    /// card's full side: the round corners leave less open the further in.
+    fn drawn_from(&self, card_idx: usize, x: f32, lead: f32, w: f32, h_hdr: f32, h_cards: &[f32]) -> f32 {
         let under = super::nevoa::foot_under;
         (1..card_idx)
-            .map(|i| self.card_foot(i, h_hdr, h_cards) - under(own - side(i)))
-            .fold(lead - under(own), f32::max)
+            .map(|i| self.card_foot(i, h_hdr, h_cards) - under(x - card_side(i, self.card_progress(i), w)))
+            .fold(lead - under(x), f32::max)
+    }
+
+    /// What is drawn of older card `i`, as columns `(x, top)` from its side to
+    /// its middle, the same on both sides: they follow the round corners of
+    /// the cards before it, so that no more of it than that lies under their
+    /// glass. One column where nothing of those corners is open.
+    fn drawn_columns(&self, card_idx: usize, lead: f32, w: f32, h_hdr: f32, h_cards: &[f32]) -> Vec<(f32, f32)> {
+        let own = card_side(card_idx, self.card_progress(card_idx), w);
+        let r = super::nevoa::card_radius();
+        let mut columns: Vec<(f32, f32)> = Vec::with_capacity(CORNER_STEPS.len());
+        for step in CORNER_STEPS {
+            let x = own + r * step;
+            let top = self.drawn_from(card_idx, x, lead, w, h_hdr, h_cards);
+            if columns.last().is_none_or(|&(_, before)| top - before > 0.5) {
+                columns.push((x, top));
+            }
+        }
+        columns
     }
 
     /// Computes collapsed and expanded Y positions for card `i` (`0..n`).
@@ -662,22 +717,20 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             let pi = self.card_progress(i);
             let pi_clamped = pi.clamp(0.0, 1.0);
 
-            let opacity = match i {
-                1 => {
-                    if opaque_cards {
-                        1.0
-                    } else {
-                        0.76 + 0.24 * pi_clamped
-                    }
+            let opacity = if kit::nevoa() {
+                // As opaque as the front one all the way: any fainter, and
+                // lume-comp takes it for a shadow and does not blur the
+                // window behind it. The third on lie under the second's foot
+                // until they move.
+                if i > 2 && pi <= 0.001 { 0.0 } else { 1.0 }
+            } else {
+                match i {
+                    1 if opaque_cards => 1.0,
+                    1 => 0.76 + 0.24 * pi_clamped,
+                    2 if opaque_cards => 1.0,
+                    2 => 0.54 + 0.46 * pi_clamped,
+                    _ => smoothstep(0.04, 0.36, pi),
                 }
-                2 => {
-                    if opaque_cards {
-                        1.0
-                    } else {
-                        0.54 + 0.46 * pi_clamped
-                    }
-                }
-                _ => smoothstep(0.04, 0.36, pi),
             };
             if opacity <= 0.003 {
                 continue;
@@ -704,21 +757,29 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             // through that card's glass, the older card's opaque frame would
             // show. Today's look minds the lead card alone.
             let foot = card0_bounds.y + card0_bounds.height;
-            let (behind, clipped) = if kit::nevoa() {
+            let clips = if kit::nevoa() {
                 // Every card before it is glass: this one's words would show
                 // among theirs.
                 let origin = hdr_layout.bounds().y;
-                (origin + self.drawn_from(i, foot - origin, b.width - CLOSE_OVERHANG, h_hdr, &h_cards), true)
+                let w = b.width - CLOSE_OVERHANG;
+                let mut columns = self.drawn_columns(i, foot - origin, w, h_hdr, &h_cards);
+                for (_, top) in &mut columns {
+                    *top = (*top + origin).max(card0_visual_top);
+                }
+                if columns.iter().all(|&(_, top)| visual_top >= top) {
+                    vec![*viewport]
+                } else {
+                    column_clips(&columns, *viewport, b.x + CLOSE_OVERHANG, w)
+                }
             } else {
-                (foot - pill::corner(), pi_clamped < 0.95)
-            };
-            let behind = behind.max(card0_visual_top);
-            let layer_clip = if visual_top < behind && clipped {
-                let top = behind.max(viewport.y);
-                let bottom = viewport.y + viewport.height;
-                Rectangle { y: top, height: (bottom - top).max(0.0), ..*viewport }
-            } else {
-                *viewport
+                let behind = (foot - pill::corner()).max(card0_visual_top);
+                if visual_top < behind && pi_clamped < 0.95 {
+                    let top = behind.max(viewport.y);
+                    let bottom = viewport.y + viewport.height;
+                    vec![Rectangle { y: top, height: (bottom - top).max(0.0), ..*viewport }]
+                } else {
+                    vec![*viewport]
+                }
             };
 
             let need_xform = (s - 1.0).abs() > 0.0005 || dy.abs() > 0.01;
@@ -728,19 +789,41 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
 
             let child_cursor = if self.expanded { cursor } else { mouse::Cursor::Unavailable };
 
-            let rest_dim = match i {
-                1 => if self.dark { 0.22 } else { 0.07 },
-                2 => if self.dark { 0.38 } else { 0.13 },
-                _ => if self.dark { 0.44 } else { 0.16 },
+            let rest_shade = if kit::nevoa() {
+                super::nevoa::depth_shade(self.shade, i)
+            } else if self.dark {
+                Color::from_rgba(0.0, 0.0, 0.0, match i { 1 => 0.22, 2 => 0.38, _ => 0.44 })
+            } else {
+                Color::from_rgba(0.06, 0.09, 0.16, match i { 1 => 0.07, 2 => 0.13, _ => 0.16 })
             };
-            // The new look's are only fainter, not shaded.
-            let rest_dim = if kit::nevoa() { 0.0 } else { rest_dim };
-            let depth_dim = rest_dim * (1.0 - pi_clamped).powf(1.25);
+            let depth_dim = rest_shade.a * (1.0 - pi_clamped).powf(1.25);
 
-            renderer.with_layer(layer_clip, |renderer| {
-                let draw_card = |renderer: &mut cosmic::Renderer| {
-                    if need_xform {
-                        renderer.with_transformation(transform, |renderer| {
+            // Cut in columns, each asks the card only for what is in it.
+            let in_columns = clips.len() > 1;
+            let seen = |clip: &Rectangle| Rectangle {
+                x: cx + (clip.x - cx) / s,
+                y: cy + (clip.y - cy - dy) / s,
+                width: clip.width / s,
+                height: clip.height / s,
+            };
+
+            for clip in &clips {
+                renderer.with_layer(*clip, |renderer| {
+                    let card_vp = if in_columns { seen(clip) } else if need_xform { expanded_vp } else { *viewport };
+                    let draw_card = |renderer: &mut cosmic::Renderer| {
+                        if need_xform {
+                            renderer.with_transformation(transform, |renderer| {
+                                self.children[1 + i].as_widget().draw(
+                                    &tree.children[1 + i],
+                                    renderer,
+                                    theme,
+                                    style,
+                                    card_layouts[i],
+                                    child_cursor,
+                                    &card_vp,
+                                );
+                            });
+                        } else {
                             self.children[1 + i].as_widget().draw(
                                 &tree.children[1 + i],
                                 renderer,
@@ -748,59 +831,47 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
                                 style,
                                 card_layouts[i],
                                 child_cursor,
-                                &expanded_vp,
+                                &card_vp,
                             );
-                        });
+                        }
+                    };
+                    if opacity < 0.999 {
+                        renderer.with_opacity(opacity, draw_card);
                     } else {
-                        self.children[1 + i].as_widget().draw(
-                            &tree.children[1 + i],
-                            renderer,
-                            theme,
-                            style,
-                            card_layouts[i],
-                            child_cursor,
-                            viewport,
-                        );
+                        draw_card(renderer);
                     }
-                };
-                if opacity < 0.999 {
-                    renderer.with_opacity(opacity, draw_card);
-                } else {
-                    draw_card(renderer);
-                }
-            });
+                });
+            }
 
             // Recessed ambient-occlusion shade cast by the cards in front;
             // lifts smoothly to 0 as this card fans out into full light.
             if depth_dim > 0.004 {
-                let shade = if self.dark {
-                    Color::from_rgba(0.0, 0.0, 0.0, depth_dim * opacity)
-                } else {
-                    Color::from_rgba(0.06, 0.09, 0.16, depth_dim * opacity)
-                };
+                let shade = Color { a: depth_dim * opacity, ..rest_shade };
                 let quad_bounds = Rectangle {
                     x: b.x + CLOSE_OVERHANG,
                     y: b.y + CLOSE_OVERHANG,
                     width: (b.width - CLOSE_OVERHANG).max(0.0),
                     height: (b.height - CLOSE_OVERHANG).max(0.0),
                 };
-                renderer.with_layer(layer_clip, |renderer| {
-                    let paint = |renderer: &mut cosmic::Renderer| {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: quad_bounds,
-                                border: Border { radius: pill::corner().into(), ..Default::default() },
-                                ..Default::default()
-                            },
-                            Background::Color(shade),
-                        );
-                    };
-                    if need_xform {
-                        renderer.with_transformation(transform, paint);
-                    } else {
-                        paint(renderer);
-                    }
-                });
+                for clip in &clips {
+                    renderer.with_layer(*clip, |renderer| {
+                        let paint = |renderer: &mut cosmic::Renderer| {
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: quad_bounds,
+                                    border: Border { radius: pill::corner().into(), ..Default::default() },
+                                    ..Default::default()
+                                },
+                                Background::Color(shade),
+                            );
+                        };
+                        if need_xform {
+                            renderer.with_transformation(transform, paint);
+                        } else {
+                            paint(renderer);
+                        }
+                    });
+                }
             }
         }
 
@@ -984,20 +1055,43 @@ mod tests {
                     let mut children: Vec<Element<'_, ()>> = Vec::new();
                     children.resize_with(n + 1, || cosmic::widget::Space::new().into());
                     let hdr = children.remove(0);
-                    let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, 0.86, None);
+                    let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, Color::BLACK, 0.86, None);
                     let (_, open) = deck.card_y_range(0, 26.0, h_cards, false);
                     let lead = open * deck.p_lead + h_cards[0];
                     let feet: Vec<f32> = (1..n).map(|i| deck.card_foot(i, 26.0, h_cards)).collect();
                     for i in 1..n {
-                        let from = deck.drawn_from(i, lead, 394.0, 26.0, h_cards);
+                        let columns = deck.drawn_columns(i, lead, 394.0, 26.0, h_cards);
                         let lowest = feet[..i - 1].iter().copied().fold(lead, f32::max);
-                        assert!(from >= lowest - super::super::nevoa::card_radius(), "{n} cards, {i}: {from} over {lowest}");
+                        let (_, side) = columns[0];
+                        let (_, middle) = columns[columns.len() - 1];
+                        assert!(side >= lowest - super::super::nevoa::card_radius(), "{n} cards, {i}: {side} over {lowest}");
+                        assert!(middle >= lowest - super::super::nevoa::FOOT_UNDER - 0.51, "{n} cards, {i}: {middle} over {lowest}");
                         if n <= 5 && i > 1 && deck.card_progress(i) > 0.04 {
                             assert!(feet[i - 1] >= feet[i - 2], "{n} cards, {expanded}: {feet:?}");
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The columns cover the area below them once: glass drawn twice would
+    /// show as a line.
+    #[test]
+    fn the_columns_of_a_card_neither_overlap_nor_leave_a_gap() {
+        let area = Rectangle { x: 0.0, y: 10.0, width: 440.0, height: 500.0 };
+        for columns in [vec![(23.0, 80.0)], vec![(4.0, 80.0), (6.0, 88.0), (9.0, 92.0), (14.0, 97.0)]] {
+            let mut clips = column_clips(&columns, area, 26.0, 394.0);
+            clips.sort_by(|a, b| a.x.total_cmp(&b.x));
+            assert_eq!(clips.len(), columns.len() * 2 - 1);
+            let mut x = area.x;
+            for c in &clips {
+                assert!((c.x - x).abs() < 0.001, "{} after {x}", c.x);
+                assert_eq!(c.y + c.height, area.y + area.height);
+                x = c.x + c.width;
+            }
+            assert!((x - area.width).abs() < 0.001);
+            assert_eq!((clips[0].y, clips[clips.len() - 1].y), (80.0, 80.0));
         }
     }
 
