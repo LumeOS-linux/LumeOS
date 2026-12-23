@@ -675,14 +675,20 @@ mod tests {
     fn what_is_written_for_the_glass_reads_on_the_page() {
         let set = set("nevoa");
         for (dark, alpha) in [(true, 0.5), (true, 0.7), (false, 0.5), (false, 0.7)] {
-            let p = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
-            let over_it = p.on_window(Color { a: alpha, ..p.sheet.solid });
-            let page = p.window.page;
-            for (what, ink) in [("fg", over_it.fg), ("fg_subtle", over_it.fg_subtle)] {
-                for veil in [Color::TRANSPARENT, over_it.control.fill, over_it.control.fill_2] {
+            let p = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, true);
+            let gray = set.popup_glass.gray.get(dark) / 255.0;
+            let (made, page) = (p.on_window(Color { r: gray, g: gray, b: gray, a: alpha }), p.window.page);
+            let (fill, lit) = (made.control.fill, made.control.fill_2);
+            // The search is on the first, a button under the pointer on the other.
+            for (what, ink, on) in [("fg", made.fg, vec![Color::TRANSPARENT, fill, lit]), ("fg_subtle", made.fg_subtle, vec![Color::TRANSPARENT])] {
+                for veil in on {
                     let c = contrast(ink, over(page, veil, veil.a));
-                    assert!(c >= 4.5, "dark {dark} at {alpha}, {what}: {c:.2}");
+                    assert!(c >= crate::palette::READS, "dark {dark} at {alpha}, {what}: {c:.2}");
                 }
+            }
+            for (what, sign) in [("mark", made.mark()), ("ink_3", made.control.ink_3)] {
+                let c = contrast(sign, page);
+                assert!(c >= crate::palette::SEEN, "dark {dark} at {alpha}, {what}: {c:.2}");
             }
         }
     }
