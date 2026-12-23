@@ -693,6 +693,9 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
         ("gone-commas", &["bom", "", "dia", "", "a todos"], 1), ("gone-sends", &["bom dia a tod", "", ""], 1),
         // the tree shows all of it before the page has done anything with it
         ("gone-after-all", &["bom dia a todos", ""], 1), ("gone-after-more", &["bom dia a todos", "bom dia a todos", ""], 1),
+        // or it says something of its own by then, longer than the text; or the page is slow, and shows it for a moment only
+        ("gone-part-other", &["bom dia a todos", "uma coisa bem mais comprida que o texto"], 1),
+        ("gone-late", &["", "", "", "", "", "", "", "", "", "", "bom dia a todos", ""], 1),
         // what was there before, or a mask: once more, as ever
         ("other-rest", &["antigo"], 2),
         // it lost letters in the middle, and does so again; or they come so slowly that nobody saw all of them

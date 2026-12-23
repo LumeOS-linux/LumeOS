@@ -282,6 +282,12 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
             assert_eq!(texts(&seen).len(), 1, "{name}: {said}");
         }
     }
+    // a key between the click and the text goes on to the next field, which nobody knows when it is planned
+    let tab = json!({ "type": "key", "key": "Tab" });
+    let batch = json!([target("Buscar"), tab, write(true)]);
+    let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
+    let (seen, said, _) = follows("back-tab", "manda bom dia", pages, &[batch.clone(), batch]).await;
+    assert_eq!(texts(&seen).len(), 1, "{said}");
     // another field is still another one
     let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &[]), page("entry", "text", &[])];
     let steps = [json!([target("Mensagem"), write(true)]), json!([target("Buscar"), write(true)])];
@@ -294,7 +300,7 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
 async fn a_button_that_added_is_not_another_one_for_its_new_name() {
     let page = |title, name| (title, vec![("button", name, 200.0, 300.0)]);
     let listed = |name: &str| json!({ "type": "click", "element": 1, "name": name });
-    for (i, name) in ["Adicionar mais um", "Adicionado", "Adicionado ao carrinho", "Added"].into_iter().enumerate() {
+    for (i, name) in ["Adicionar mais um", "Adicionado", "Adicionado ao carrinho", "Added", "✓ Adicionado"].into_iter().enumerate() {
         for (how, step) in [("place", point(220.0, 310.0)), ("listed", listed(name))] {
             let pages = vec![page("Feijão", "Adicionar ao carrinho"), page("Feijão adicionado", name)];
             let (pressed, said) = clicks(&format!("more-{how}-{i}"), "põe o feijão no carrinho", pages, &[target("Adicionar ao carrinho"), step]).await;
