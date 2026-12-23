@@ -1659,11 +1659,17 @@ impl Registry {
                 let Some(slot) = self.slot_mut(name) else { return Task::none() };
                 if let Some(b) = bounds {
                     let host = slot.host_mut();
+                    // As it was: nothing to draw again.
+                    let same = host.card_h == b.height && host.card_at.is_none_or(|at| at.height == b.height);
                     host.card_h = b.height;
                     if let Some(at) = host.card_at.as_mut() {
                         at.height = b.height;
                     }
+                    if same {
+                        self.reach = Reach::Nothing;
+                    }
                 }
+                let Some(slot) = self.slot(name) else { return Task::none() };
                 match (slot.host().id(), bounds) {
                     (Some(window), Some(b)) if slot.host().is_open() && !slot.leaving() => {
                         // Room for the slide.

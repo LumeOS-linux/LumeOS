@@ -330,9 +330,6 @@ struct Bar {
     wallpaper_key: Option<WallpaperKey>,
     /// How light the top 4% band of the current wallpaper is (luminance, 0 to 1).
     wallpaper_top: Option<f64>,
-    /// How light lume-comp sees what is behind the bar, for when there is no
-    /// wallpaper to read.
-    behind_bar: Option<f32>,
     /// Tracks the last `fg` built into the topbar's SVG glyphs so we rebuild on ink flip.
     last_bar_fg: Color,
     /// True once the bar's own layer surface has seen its first `RedrawRequested`.
@@ -443,7 +440,7 @@ impl Bar {
         match self.config.topbar_tahoe_ink {
             topbar::TahoeInk::Light => true,
             topbar::TahoeInk::Dark => false,
-            topbar::TahoeInk::Auto => ink_is_light(self.wallpaper_top, self.behind_bar, self.look.dark),
+            topbar::TahoeInk::Auto => ink_is_light(self.wallpaper_top, self.look.dark),
         }
     }
 
@@ -786,7 +783,8 @@ pub struct WallpaperKey {
 struct WallpaperCacheEntry {
     #[serde(flatten)]
     key: WallpaperKey,
-    /// What a bar of before reads; this one, `luminance`.
+    /// What a bar of before reads; this one, `luminance`, or this as a guess
+    /// until it has read the picture again.
     dark_top: bool,
     /// None in an entry of before: read again.
     #[serde(default)]
@@ -798,12 +796,11 @@ fn dark_to() -> f64 {
     f64::from(lume_ui::tokens::now().bar.wall_dark_to)
 }
 
-/// Whether the bar writes in light ink straight on the wallpaper. What is
-/// behind it says so, never the theme: the wallpaper's own luminance, else
-/// how light lume-comp sees it there (a gray, 0 to 1). The theme is only for
-/// when neither is known.
-fn ink_is_light(wallpaper: Option<f64>, behind: Option<f32>, theme_dark: bool) -> bool {
-    wallpaper.or(behind.map(|gray| f64::from(gray).powf(2.2))).map_or(theme_dark, |y| y < dark_to())
+/// Whether the bar writes in light ink straight on the wallpaper: as the
+/// wallpaper is, whatever the theme, which only says when there is none to
+/// read.
+fn ink_is_light(wallpaper: Option<f64>, theme_dark: bool) -> bool {
+    wallpaper.map_or(theme_dark, |y| y < dark_to())
 }
 
 const WALLPAPER_CACHE_CAP: usize = 16;
@@ -889,11 +886,24 @@ fn save_wallpaper_cache(cache_path: &Path, entries: &[WallpaperCacheEntry]) {
     }
 }
 
-/// Fast on-disk lookup of the cached top band's luminance, without decoding.
-fn lookup_cached_wallpaper_top(is_dark_theme: bool) -> Option<(WallpaperKey, f64)> {
-    let key = wallpaper_file_key(&resolve_active_wallpaper(is_dark_theme)?);
-    let top = lookup_wallpaper_cache(&wallpaper_cache_path(), &key)?;
-    Some((key, top))
+/// What an entry of before says of `key`'s top band, dark or light: enough
+/// for the first frame, so that the ink does not turn on screen once the
+/// picture is read.
+fn guess_wallpaper_top(cache_path: &Path, key: &WallpaperKey) -> Option<f64> {
+    let e = load_wallpaper_cache(cache_path).into_iter().find(|e| e.key == *key)?;
+    Some(e.luminance.unwrap_or(if e.dark_top { 0.0 } else { 1.0 }))
+}
+
+/// What the disk has of the active wallpaper's top band, without decoding:
+/// its key too when it is its luminance, none when only a guess, so that the
+/// picture is read.
+fn cached_wallpaper_top(is_dark_theme: bool) -> (Option<WallpaperKey>, Option<f64>) {
+    let Some(path) = resolve_active_wallpaper(is_dark_theme) else { return (None, None) };
+    let (cache, key) = (wallpaper_cache_path(), wallpaper_file_key(&path));
+    match lookup_wallpaper_cache(&cache, &key) {
+        Some(top) => (Some(key), Some(top)),
+        None => (None, guess_wallpaper_top(&cache, &key)),
+    }
 }
 
 fn wallpaper_top_luminance(path: &Path) -> Option<f64> {
@@ -1009,10 +1019,7 @@ impl Application for Bar {
         let config = topbar::TopbarConfig::read();
         let (wallpaper_key, wallpaper_top) =
             if config.topbar_style == topbar::TopbarStyle::Transparent && config.topbar_tahoe_ink == topbar::TahoeInk::Auto {
-                match lookup_cached_wallpaper_top(look.dark) {
-                    Some((k, top)) => (Some(k), Some(top)),
-                    None => (None, None),
-                }
+                cached_wallpaper_top(look.dark)
             } else {
                 (None, None)
             };
@@ -1027,7 +1034,6 @@ impl Application for Bar {
             config,
             wallpaper_key,
             wallpaper_top,
-            behind_bar: None,
             last_bar_fg: look.fg,
             first_frame_seen: false,
             boot_ready: false,
@@ -1263,8 +1269,8 @@ impl Application for Bar {
                 let was = self.tahoe_white_ink();
                 self.wallpaper_key = key;
                 self.wallpaper_top = top;
-                if top.is_none() && self.behind_bar.is_none() {
-                    log::warn!("no wallpaper to read and nothing told of what is behind the bar: its ink follows the theme");
+                if top.is_none() {
+                    log::warn!("no wallpaper to read: the bar's ink follows the theme");
                 }
                 let changed = self.tahoe_white_ink() != was;
                 let glyphs_changed = self.sync_bar_glyphs();
@@ -1396,9 +1402,6 @@ impl Application for Bar {
             }
             Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
                 surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
-                if tone.namespace == NAMESPACE {
-                    self.behind_bar = tone.luma.or(self.behind_bar);
-                }
                 self.sync_bar_glyphs();
             }
             Message::ToneNews(lume_wm::ToneNews::Material { has, popup_default }) => {
@@ -1866,23 +1869,21 @@ mod tests {
         assert!(can_place_output(&[Some("eDP-1")], &["eDP-1"], Some("HDMI-A-1")));
     }
 
-    /// What is behind the bar says its ink, whatever the theme: the wallpaper,
-    /// else what lume-comp sees there. The theme is asked only without both.
+    /// The wallpaper says the bar's ink, whatever the theme, which is asked
+    /// only without one.
     #[test]
-    fn the_ink_follows_what_is_behind_the_bar_and_not_the_theme() {
+    fn the_ink_follows_the_wallpaper_and_not_the_theme() {
         for theme_dark in [false, true] {
-            assert!(ink_is_light(Some(0.02), None, theme_dark), "a dark wallpaper");
-            assert!(!ink_is_light(Some(0.9), None, theme_dark), "a light one");
-            assert!(ink_is_light(None, Some(0.2), theme_dark), "dark, told by lume-comp");
-            assert!(!ink_is_light(None, Some(0.95), theme_dark), "light, told by lume-comp");
-            assert!(!ink_is_light(Some(0.9), Some(0.2), theme_dark), "the wallpaper before what is told");
-            assert_eq!(ink_is_light(None, None, theme_dark), theme_dark);
-            assert!(ink_is_light(Some(dark_to() - 0.001), None, theme_dark) && !ink_is_light(Some(dark_to()), None, theme_dark));
+            assert!(ink_is_light(Some(0.02), theme_dark), "a dark wallpaper");
+            assert!(!ink_is_light(Some(0.9), theme_dark), "a light one");
+            assert_eq!(ink_is_light(None, theme_dark), theme_dark);
+            assert!(ink_is_light(Some(dark_to() - 0.001), theme_dark) && !ink_is_light(Some(dark_to()), theme_dark));
         }
     }
 
-    /// With the veil it comes with, both inks read on any gray at 4.5:1 in
-    /// the new look. Today's do not: 3.1:1 at the worst, kept as it is.
+    /// With the veil on, as strong as it comes, both inks read on any gray at
+    /// 4.5:1 in the new look. Today's do not: 3.1:1 at the worst, kept as it
+    /// is. Off, as the settings have it until picked, neither does.
     #[test]
     fn both_inks_read_on_every_wallpaper() {
         let look = Look::new(false, Color::BLACK, 1.0);
@@ -1892,7 +1893,7 @@ mod tests {
             let y = f64::from(step) / 1000.0;
             // The gray of that luminance.
             let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 } as f32;
-            let light = ink_is_light(Some(y), None, false);
+            let light = ink_is_light(Some(y), false);
             let bar = look.bar.get(light);
             let read = lume_ui::palette::contrast(bar.ink, mix(Color::from_rgb(v, v, v), bar.veil, veil));
             assert!(read >= least, "luminance {y}: {read:.2}");
@@ -1900,7 +1901,7 @@ mod tests {
     }
 
     /// No file, an empty one, one that names nothing or a picture that does
-    /// not open: there is no wallpaper, so that what is behind is asked.
+    /// not open: there is no wallpaper, so that the theme is asked.
     #[test]
     fn a_wallpaper_that_is_not_there_is_none() {
         assert_eq!(wallpaper_named("", true), None);
@@ -1916,7 +1917,8 @@ mod tests {
         assert!(!cache.exists(), "what was not read is not kept");
     }
 
-    /// An entry of a bar of before has no luminance: read again, not guessed.
+    /// An entry of a bar of before has no luminance: read again, and only a
+    /// guess meanwhile.
     #[test]
     fn an_old_cache_entry_is_read_again() {
         let cache = std::env::temp_dir().join(format!("lume-bar-old-wall-{}.json", std::process::id()));
@@ -1924,6 +1926,8 @@ mod tests {
         let key = WallpaperKey { path: "/a.png".into(), mtime_secs: 1, mtime_nanos: 2, size: 3 };
         assert_eq!(load_wallpaper_cache(&cache).len(), 1);
         assert_eq!(lookup_wallpaper_cache(&cache, &key), None);
+        assert_eq!(guess_wallpaper_top(&cache, &key).map(|y| ink_is_light(Some(y), false)), Some(true));
+        assert_eq!(guess_wallpaper_top(&cache, &WallpaperKey { size: 4, ..key }), None, "another picture's");
         let _ = std::fs::remove_file(&cache);
     }
 
