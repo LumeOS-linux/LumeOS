@@ -58,6 +58,8 @@ use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
 use crate::titles::same_title;
+use crate::keyper;
+use crate::refusal::NO_ACCOUNT;
 use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
@@ -193,6 +195,10 @@ pub(crate) struct SharedState {
     /// The request, when it is to tell somebody something, and every text that was typed for it.
     message: Option<String>,
     texts: Vec<String>,
+    /// The windows that went away in this request and may come back.
+    gone: Vec<Gone>,
+    /// Those that came back with another id, and that id, as it came.
+    other_ids: Vec<(String, String)>,
     /// The user asked for something that is not undone: see [`asks_for_a_deed`].
     sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
@@ -341,6 +347,8 @@ impl SharedState {
             ran_once: Vec::new(),
             message: None,
             texts: Vec::new(),
+            gone: Vec::new(),
+            other_ids: Vec::new(),
             sends: false,
             unsure_text: false,
             unsettled: None,
@@ -781,6 +789,35 @@ impl SharedState {
         Some(left.max(Duration::from_millis(10)))
     }
 
+    /// lume-comp forgets a window while it is dragged, and where it is let go it has another id: with the buttons that were
+    /// pressed in it, whatever its size there and however long it took. This only keeps a click from going out twice. Whether
+    /// the Dive may act there is for [`Front::left`] to say. The next page of an assistant has another title, and buttons of
+    /// its own.
+    ///
+    /// Once its program shows a window in front that was there before, it did close: one like it that opens later is another, as
+    /// the second "Salvar como" of a request. Another program may come to the front with the window still in the hand.
+    fn finds_again(&mut self, wm: &WmState) {
+        let new_in = |wm: &WmState, other: &WmState| -> Vec<lume_wm::WmWindow> {
+            wm.windows.iter().filter(|w| !other.windows.iter().any(|o| o.id == w.id)).cloned().collect()
+        };
+        let same_program = |a: &lume_wm::WmWindow, b: &lume_wm::WmWindow| if a.pid == 0 { b.pid == 0 && a.app_id == b.app_id } else { a.pid == b.pid };
+        let new = new_in(wm, &self.wm_state);
+        let others: HashSet<String> = wm.windows.iter().filter(|w| !new.iter().any(|n| n.id == w.id)).map(|w| w.id.clone()).collect();
+        self.gone.extend(new_in(&self.wm_state, wm).into_iter().map(|window| Gone { portal: is_portal(&window), window, others: others.clone() }));
+        for now in &new {
+            let same = |old: &&Gone| same_program(&old.window, now) && same_title(&old.window.title, &now.title, false);
+            self.other_ids.extend(self.gone.iter().filter(same).map(|old| (old.window.id.clone(), now.id.clone())));
+        }
+        // What runs now is kept later, with the id that the window had as it was clicked.
+        for once in &mut self.ran_once {
+            once.is_in_these_too(&self.other_ids);
+        }
+        if let Some(front) = in_front(wm) {
+            // A box of the portal is of a process of its own.
+            self.gone.retain(|old| !(old.others.contains(&front.id) && (old.portal || same_program(&old.window, front))));
+        }
+    }
+
     /// Ends the request once the window in front of `wm` is another one because the user went there.
     fn follow_the_front(&mut self, wm: &WmState) {
         if let Some(front) = in_front(wm) {
@@ -791,6 +828,7 @@ impl SharedState {
             return;
         }
         let busy = self.lent().is_some();
+        self.finds_again(wm);
         if let Some(why) = self.front.left(&self.wm_state, wm, busy) {
             self.leave(why);
         }
@@ -1547,6 +1585,14 @@ struct Doubt {
     /// That was asked for, and what came of it.
     asked: bool,
     dialog: Option<bool>,
+}
+
+/// A window that is no longer listed, and those that were as it went away.
+#[derive(Debug)]
+struct Gone {
+    window: lume_wm::WmWindow,
+    others: HashSet<String>,
+    portal: bool,
 }
 
 /// Whether `now` is the window `held`, let go somewhere else.
@@ -3337,6 +3383,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
             Some((what, false)) => format!("{why} {what} Confira na tela e peça só o que falta, com o nome da janela."),
             None => format!("{why} Diga o pedido de novo, com o nome da janela."),
         }),
+        // A long request, whose actions are not in the record: only that something went out is known.
+        LOST if st.proof.acts().is_empty() => st.proof.what_went(st.sent()).map(|(what, _)| format!("{why} {what} Confira na tela antes de pedir de novo.")),
         _ => None,
     });
     let front = in_front(&st.wm_state).map(|w| w.id.clone());
@@ -3492,6 +3540,8 @@ async fn start_prompt_turn(
         st.proof = Proof::from(st.sent());
         st.given = None;
         st.ran_once.clear();
+        st.gone.clear();
+        st.other_ids.clear();
         st.sends = asks_for_a_deed(&prompt);
         st.message = asks_to_send(&prompt).then(|| crate::router::normalize_pt(&prompt));
         st.texts.clear();
@@ -3800,7 +3850,7 @@ async fn start_prompt_turn(
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
         let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
-        tokio::spawn(switch.while_on(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
+        tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -3829,7 +3879,7 @@ async fn start_prompt_turn(
                         summary
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
-                        model_failure(&summary)
+                        long_failure(&summary, st.proof.what_went(st.sent()).is_some())
                     } else {
                         not_done(STOPPED, None)
                     };
@@ -3844,6 +3894,27 @@ async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// A request the model carries out with Dive's tools. The tunnel is waited for before it, and never after: a tool
+/// may have acted by then, and a second model would do it again.
+async fn long_request(
+    config: DiveConfig,
+    mode: DiveMode,
+    wm_state: WmState,
+    prompt: String,
+    mut cancel_rx: watch::Receiver<bool>,
+    epoch: u64,
+    tx: mpsc::Sender<TurnEvent>,
+) {
+    let there = tokio::select! {
+        there = keyper::is_there() => there,
+        () = async { _ = cancel_rx.wait_for(|stop| *stop).await } => Err("Cancelled by user.".into()),
+    };
+    match there {
+        Ok(()) => run_subscription_turn(config, mode, ExecutionTier::Deep, wm_state, prompt, cancel_rx, epoch, tx).await,
+        Err(summary) => _ = tx.send(TurnEvent::Finished { ok: false, summary }).await,
+    }
 }
 
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
@@ -3922,6 +3993,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("screen capture ", "não consegui ver a tela"),
     // `TurnGuard::admit`, for a text that its field no longer holds.
     ("already done: the text was typed, and its field ", "o texto já foi digitado, e não sei se foi enviado"),
+    ("failed to spawn grim: No such file", "falta o programa grim, que tira a foto da tela"),
     ("already done: ", "o Dive já tinha feito isso, e nada mudou"),
     ("NOT done: ", "o Dive já tinha tentado isso, sem sucesso"),
     ("stopped: ", "foram tentativas demais"),
@@ -3945,7 +4017,10 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
+    (NO_ACCOUNT, CLAUDE_FAILED),
 ];
+/// For an error that nobody thought of. See [`without_words`].
+const NO_WORDS: &str = "algo não saiu como o esperado";
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
@@ -3954,6 +4029,7 @@ const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu pa
 /// What is told of a step that another one of the request may have done already.
 const LIKE_BEFORE: &str = "o passo seguinte parecia repetir o que já foi feito; se é outro, peça só ele";
 const ON_SCREEN: &str = "Marquei na tela.";
+const CLAUDE_FAILED: &str = "o Claude não conseguiu responder";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
 const OPEN_OPTIONS: &str = "refused: the Dive opens an app without options, so nothing of the plan ran";
@@ -4020,7 +4096,34 @@ fn in_plain_words(error: &str) -> &'static str {
     } else if error.starts_with('\'') && error.ends_with("or an alias the user saved") {
         "o Dive não tem permissão para abrir esse app"
     } else {
-        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or("algo não saiu como o esperado", |(_, words)| words)
+        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or(NO_WORDS, |(_, words)| words)
+    }
+}
+
+/// The line for the log when `part` of a request failed with an error the user reads as [`NO_WORDS`]: without it
+/// nobody could tell why. What stands in quotes may be of a page, and stays out with all between the first quote and
+/// the last: a name may have quotes in it too.
+fn without_words(part: &str, error: &str) -> Option<String> {
+    const MOST: usize = 200;
+    if in_plain_words(error) != NO_WORDS {
+        return None;
+    }
+    let quote = |c: char| "\"'`“”‘’«»".contains(c);
+    let clean = match (error.find(quote), error.char_indices().rfind(|(_, c)| quote(*c))) {
+        (Some(from), Some((to, last))) => {
+            // One alone may have lost its other end.
+            let rest = if from == to { "" } else { &error[to + last.len_utf8()..] };
+            format!("{}«…»{rest}", &error[..from])
+        }
+        _ => error.to_string(),
+    };
+    let clean: String = clean.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MOST).collect();
+    Some(format!("lume-dived: the Fast {part} failed: {clean}"))
+}
+
+fn log_without_words(part: &str, error: &str) {
+    if let Some(line) = without_words(part, error) {
+        log::warn!("{line}");
     }
 }
 
@@ -4044,6 +4147,9 @@ fn is_for_the_user(error: &str) -> bool {
 
 /// What the user reads when `what` was not done.
 fn not_done(error: &str, what: Option<&str>) -> String {
+    if let Some(said) = error.strip_prefix(NO_ACCOUNT) {
+        return model_failure(said);
+    }
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
@@ -4238,21 +4344,28 @@ fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
 }
 
 /// Why the model's own process failed, in the user's words. What it wrote goes to the log.
-fn why_no_answer(error: &str) -> &'static str {
-    let lower = error.to_lowercase();
+fn why_no_answer(error: &str) -> String {
     if error == crate::engine::NO_ANSWER {
-        in_plain_words(error)
-    } else if lower.contains("limit") {
-        "o limite de uso do Claude acabou por enquanto"
-    } else if lower.contains("login") || lower.contains("api key") || lower.contains("authentic") {
-        "o Claude pede para entrar na conta de novo"
-    } else {
-        "o Claude não conseguiu responder"
+        return in_plain_words(error).into();
     }
+    crate::refusal::of_the_account(error).unwrap_or_else(|| CLAUDE_FAILED.into())
 }
 
 fn model_failure(error: &str) -> String {
     if error == crate::engine::NO_ANSWER { error.into() } else { format!("Não consegui: {}.", why_no_answer(error)) }
+}
+
+const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+
+/// The same for a long request. What its tools did stays done, so asking again may do it twice.
+fn long_failure(error: &str, sent: bool) -> String {
+    if crate::refusal::is_cut(error) {
+        format!("A ligação com o Claude caiu no meio. {MAYBE_DONE}")
+    } else if sent {
+        format!("{} {MAYBE_DONE}", model_failure(error))
+    } else {
+        model_failure(error)
+    }
 }
 
 /// Failed steps the Fast loop goes on after: in one request, and one after the other. Every look at
@@ -4342,6 +4455,8 @@ struct Page {
     /// The window and its title, empty when nobody knows.
     window: String,
     title: String,
+    /// The ids that the window got since.
+    later: Vec<String>,
     /// What the tree says that is there, which a model may call otherwise.
     presses: Option<Presses>,
     /// The window says nothing of what it shows.
@@ -4359,9 +4474,16 @@ struct Page {
     /// It only opens a menu, and the one it was in has closed since.
     opener: bool,
     reopened: bool,
+    /// By the right button, which does nothing but bring a menu up.
+    right: bool,
 }
 
 impl Page {
+    /// Whether `window` is another one. One that nobody knows may be any.
+    fn is_not_in(&self, window: &str) -> bool {
+        !self.window.is_empty() && !window.is_empty() && self.window != window && !self.later.iter().any(|id| id == window)
+    }
+
     /// Whether the same text belongs here too: on another site, or in another field of the same name beside this one. Another
     /// address of the site may be the doing of the text itself: a conversation gets its own with the first message.
     /// Where nobody knows, it is the same place.
@@ -4465,7 +4587,13 @@ impl Once {
     fn of(step: &Step, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
         let focused = || scene.focused_field().map(|e| known_as(&e.name));
         match step {
-            Step::Click { at, .. } => Self::click(at, scene, capture),
+            Step::Click { at, button, .. } => {
+                let mut once = Self::click(at, scene, capture);
+                if let Some(Self::Click { on, .. }) = &mut once {
+                    on.right = *button == lume_wm::DiveMouseButton::Right;
+                }
+                once
+            }
             Step::Type { at, text, submit } => {
                 Some(Self::text(at, text, *submit, scene))
             }
@@ -4489,6 +4617,18 @@ impl Once {
         let among = field.and_then(|e| scene.among(e.role, &e.name, e.rect.center()));
         let on = Page { window: scene.window_id.clone(), title: scene.title.clone(), among, ..Page::default() };
         Self::Text { text: text.into(), field: field.map(|e| known_as(&e.name)), sent, on }
+    }
+
+    /// A window that was dragged comes back with another id, and once more with the next drag. One like it that opened
+    /// meanwhile may be it as well as the one that is let go.
+    fn is_in_these_too(&mut self, other_ids: &[(String, String)]) {
+        if let Self::Click { on, .. } = self {
+            for (old, new) in other_ids {
+                if (on.window == *old || on.later.contains(old)) && !on.later.contains(new) {
+                    on.later.push(new.clone());
+                }
+            }
+        }
     }
 
     /// A click or another text of the same batch gives the keyboard to `field` first, whatever had it before. For a text one that
@@ -4561,6 +4701,7 @@ impl Once {
             about: Some(aim.about.clone().unwrap_or_default()),
             among: aim.among,
             menu: aim.menu.is_some(),
+            right: aim.right,
             opener: on.opener || known.is_some_and(|(role, ..)| role == "menu"),
             ..Page::default()
         };
@@ -4590,7 +4731,12 @@ impl Once {
             return self.is_again(next) && !on.is_another_place_for_text(next_on, *sent);
         }
         let Self::Click { at, area, on, .. } = self else { return self.is_again(next) };
-        if is_other_window(&on.window, window) {
+        if on.is_not_in(window) {
+            return false;
+        }
+        // On an entry of a menu it may choose that one.
+        let menu_only = |on: &Page| on.right && !on.menu;
+        if matches!(next, Self::Click { on: next, .. } if menu_only(on) || menu_only(next)) {
             return false;
         }
         let another_page = !on.title.is_empty() && !title.is_empty() && is_another_title(&on.title, title);
@@ -4612,7 +4758,14 @@ impl Once {
         {
             let named = !here.is_empty() && !now.is_empty();
             let close = || at.zip(*spot).is_some_and(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) < 24.0);
-            return if named { here.iter().any(|name| now.contains(name)) } else { on.menu && next.menu && close() };
+            let beside = on.menu && next.menu && close();
+            // With a menu open a click on what is beside it may still press that: not a second time what it is no way back from.
+            let shown = || !on.menu && here.iter().any(|name| asks_for_a_deed(name)) && (close() || area.zip(*spot).is_some_and(|(area, (x, y))| area.contains(x, y)));
+            // "Exportar" and "Exportar…", with the shortcut or without. "Exportar como PDF" and "como PNG" are two. The "Excluir"
+            // that a box asks for after "Excluir…" is another button.
+            let plain = |names: &[String]| names.iter().map(|name| crate::router::normalize_pt(&crate::scene::entry_name(name))).filter(|name| !name.is_empty()).collect::<Vec<_>>();
+            let (old, new) = (plain(here), plain(now));
+            return if named { here.iter().any(|name| now.contains(name)) || on.menu && next.menu && old.iter().any(|name| new.contains(name)) } else { beside || shown() };
         }
         // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
         // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one
@@ -4684,11 +4837,6 @@ impl Once {
             _ => self == next,
         }
     }
-}
-
-/// One that nobody knows may be any.
-fn is_other_window(a: &str, b: &str) -> bool {
-    !a.is_empty() && !b.is_empty() && a != b
 }
 
 fn known_as(name: &str) -> String {
@@ -5025,6 +5173,8 @@ impl TurnLog {
     }
 
     fn failed(&self, why: &str) -> String {
+        let but = not_from_the_start(why).filter(|_| !self.done.is_empty());
+        let (why, but) = but.as_deref().map_or((why, ""), |why| (why, ONLY_THE_REST));
         let mut out = if self.done.is_empty() {
             format!("Não consegui: {why}. Nenhum passo foi concluído.")
         } else {
@@ -5038,7 +5188,7 @@ impl TurnLog {
         if !self.left.is_empty() {
             out.push_str(&format!(" O que faltou: {}.", self.left.join("; ")));
         }
-        out
+        out + but
     }
 
     /// The answer to a failure that ends the request: `left` begins with the step it is about, which
@@ -5048,13 +5198,17 @@ impl TurnLog {
             return self.interrupted();
         }
         let mut out = proof.in_doubt().unwrap_or_else(|| not_done(error, self.left.first().map(String::as_str)));
+        let but = not_from_the_start(&out).filter(|_| !self.done.is_empty());
+        if let Some(said) = &but {
+            out = format!("{said}.");
+        }
         if !self.done.is_empty() {
             out.push_str(&format!(" O que já fiz: {}.", self.did()));
         }
         if self.left.len() > 1 {
             out.push_str(&format!(" O que ficou depois disso: {}.", self.left[1..].join("; ")));
         }
-        out
+        out + if but.is_some() { ONLY_THE_REST } else { "" }
     }
 
     fn looks_done(&self) -> String {
@@ -5121,6 +5275,14 @@ impl TurnLog {
             format!("O pedido foi interrompido. O que já tinha feito: {}.", self.did())
         }
     }
+}
+
+const ONLY_THE_REST: &str = " Confira na tela e peça só o que falta.";
+
+/// What a failure of the way to Claude says, without telling the user to ask again: that is for a request of which nothing
+/// went out. `None` for any other.
+fn not_from_the_start(said: &str) -> Option<String> {
+    [". Peça de novo", " e peça de novo"].iter().find_map(|again| said.find(again)).map(|end| said[..end].to_string())
 }
 
 fn first_up(text: &str) -> String {
@@ -5548,6 +5710,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     for mut once in ran {
+        once.is_in_these_too(&st.other_ids);
         if let Once::Click { unsure, .. } = &mut once {
             *unsure = doubtful;
         }
@@ -5557,10 +5720,10 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         if let Once::Click { on: here, .. } = &once {
             for old in &mut st.ran_once {
                 if let Once::Click { on, .. } = old {
-                    on.reopened |= on.menu && !here.menu && !is_other_window(&on.window, &here.window);
+                    on.reopened |= on.menu && !here.menu && !on.is_not_in(&here.window);
                 }
                 if let Once::Click { on, .. } = old
-                    && on.window == here.window
+                    && (on.window == here.window || on.later.contains(&here.window))
                     && !on.title.is_empty()
                     && !here.title.is_empty()
                 {
@@ -6007,6 +6170,7 @@ async fn run_claude_skydive_loop(
                 f
             }
             Err(err) => {
+                log_without_words("picture", &err);
                 end = Some((false, log.ended_by(&err, &shared.lock().await.proof)));
                 break;
             }
@@ -6054,7 +6218,7 @@ async fn run_claude_skydive_loop(
             Ok(p) => p,
             Err(err) => {
                 log::warn!("lume-dived: the Fast worker failed: {err}");
-                end = Some((false, log.failed(why_no_answer(&err))));
+                end = Some((false, log.failed(&why_no_answer(&err))));
                 break;
             }
         };
@@ -6210,7 +6374,16 @@ async fn run_claude_skydive_loop(
             let window = log.slow_window.take().filter(|_| kind == Kind::Window);
             Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect(), in_menu: log.in_menu }
         });
+        if let Err(Halted::End(error) | Halted::Retry { error, .. }) = &result {
+            let kind = shared.lock().await.proof.acts().last().map(|act| act.kind);
+            log_without_words(&kind.map_or("plan".into(), |kind| format!("{kind:?} step")), error);
+        }
         match result {
+            Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
+                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
+                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
+                break;
+            }
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
@@ -11216,7 +11389,8 @@ pub(crate) mod tests {
         assert_eq!(in_task(epoch, dispatch_ops(shared, &key())).await, Err(STOPPED.into()), "{how}");
         let _ = in_task(epoch, arm_kill_switch(shared)).await;
         let end = tokio::time::timeout(Duration::from_secs(2), finished(events)).await;
-        assert_eq!(end.expect(how), (false, LOST.to_string()), "{how}");
+        let maybe = if sent > 0 { " Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo." } else { "" };
+        assert_eq!(end.expect(how), (false, format!("{LOST}{maybe}")), "{how}");
         assert_eq!((acquired(seen), inputs(seen)), (1, sent), "{how}: no other lease in silence");
         let st = shared.lock().await;
         assert!(st.lease.is_none() && st.lent().is_none() && !st.status.lease_active && !st.turn_open, "{how}");
@@ -12496,6 +12670,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_click_refused_in_one_window_is_not_looked_for_in_another() {
+        use crate::actions::tests::{WHILE_READING, describe_screen};
+        /// Once the click was refused the window of the request is in front again, with a button of the same name.
+        fn goes_back(shared: Arc<Mutex<SharedState>>, sock: std::path::PathBuf, back: WmState) {
+            WHILE_READING.set(Some(Box::new(move || {
+                let refused = shared.try_lock().is_ok_and(|st| st.front.refuses.is_some());
+                if !refused {
+                    return goes_back(shared, sock, back);
+                }
+                after_inputs(&sock, 0, back.clone());
+                describe_screen(Some(buttons(&back, &[("Salvar", 380.0, 390.0)])));
+            })));
+        }
+        let (own, other) = (|| showing(&["1", "2"], Some("1")), || showing(&["1", "2"], Some("2")));
+        let (sock, seen) = fake_comp_showing("not-elsewhere", "ok", vec![Some(own())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("not-elsewhere").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        after_inputs(&sock, 0, other());
+        {
+            // the Dive put 1 away, and 2 was behind it
+            let mut st = shared.lock().await;
+            st.puts_away("1");
+            st.acts(Brings::Any);
+            update_wm_state(&mut st, other());
+        }
+        let mut screen = buttons(&other(), &[("Salvar", 180.0, 190.0)]);
+        screen.elements[0].id = 7;
+        describe_screen(Some(screen));
+        goes_back(Arc::clone(&shared), sock.clone(), own());
+        let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "element": 7 })], reason: None, coord_space: None };
+        let reply = in_task(epoch, dispatch_request(click, &shared)).await;
+        WHILE_READING.set(None);
+        describe_screen(None);
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(GO_FIRST), 0));
+    }
+
+    #[tokio::test]
     async fn the_fast_way_does_the_same_click_once_it_went_there() {
         use crate::actions::tests::describe_screen;
         let only_2 = || showing(&["2"], Some("2"));
@@ -12549,6 +12762,38 @@ pub(crate) mod tests {
         assert!(shared.lock().await.active_cancel.is_some() && inputs(&seen) == 0);
         // and the model of the request is told for itself
         assert_eq!(in_task(epoch, async { shared.lock().await.keeps_off("2") }).await, Err(GO_FIRST));
+        // which is no reason either to end it for what a program outside does there next
+        in_task(epoch, async { shared.lock().await.was_told(Some(GO_FIRST)) }).await;
+        let act = async { shared.lock().await.keeps_off("2") };
+        assert_eq!(OUTSIDE.scope(Arc::new(AtomicBool::new(false)), act).await, Err(GO_FIRST));
+        assert!(shared.lock().await.active_cancel.is_some());
+        // the model that insists does end it
+        assert_eq!(in_task(epoch, async { shared.lock().await.keeps_off("2") }).await, Err(STOPPED));
+        assert!(shared.lock().await.active_cancel.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_whole_window_that_is_not_of_the_request_is_put_away_or_closed_without_going_there() {
+        use lume_wm::WmAction as A;
+        let id = || "2".to_string();
+        for (name, action) in [
+            ("close", A::CloseWindow { id: id() }),
+            ("minimize", A::MinimizeWindow { id: id() }),
+            ("move", A::MoveWindowToWorkspace { id: id(), workspace: 2 }),
+            ("float", A::ToggleFloat { id: id() }),
+            ("fullscreen", A::ToggleFullscreen { id: id() }),
+        ] {
+            let name = format!("beside-{name}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            let reply = in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action }, &shared)).await;
+            assert!(reply.ok, "{name}: {reply:?}");
+            let st = shared.lock().await;
+            assert!(st.active_cancel.is_some() && !st.may_act_on("2"), "{name}: and that is no leave to act in it");
+        }
     }
 
     #[test]
@@ -12843,10 +13088,11 @@ pub(crate) mod tests {
         let behind = || those(&[("1", "Rascunho", "notas"), ("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "2");
         const DID: &str = " Antes disso, escrevi o texto. A última coisa que fiz foi clicar em \"Salvar\".";
         for (name, sent, now, id, why) in [
-            ("closed", true, without_1(), "2", CLOSED),
-            ("put-away", true, behind(), "2", PUT_AWAY),
-            ("beside", true, all(), "3", ELSEWHERE),
-            ("closed-first", false, without_1(), "2", CLOSED),
+            ("closed", Some(Fate::Seen), without_1(), "2", CLOSED),
+            ("put-away", Some(Fate::Seen), behind(), "2", PUT_AWAY),
+            ("beside", Some(Fate::Seen), all(), "3", ELSEWHERE),
+            ("closed-first", None, without_1(), "2", CLOSED),
+            ("closed-unsure", Some(Fate::Unknown), without_1(), "2", CLOSED),
         ] {
             let name = format!("reads-{name}");
             let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(all())]);
@@ -12858,9 +13104,9 @@ pub(crate) mod tests {
                 let mut st = shared.lock().await;
                 update_wm_state(&mut st, all());
                 st.begins_in_front();
-                if sent {
+                if sent.is_some() {
                     st.proof.add(Act::new(Kind::Type, "escrever o texto".into(), Some(Fate::Ran)));
-                    st.proof.add(Act::new(Kind::Click, "clicar em \"Salvar\"".into(), Some(Fate::Seen)));
+                    st.proof.add(Act::new(Kind::Click, "clicar em \"Salvar\"".into(), sent));
                 }
                 st.acts(Brings::Any);
                 if why == PUT_AWAY {
@@ -12872,7 +13118,12 @@ pub(crate) mod tests {
                 assert_eq!(st.keeps_off(id), Err(STOPPED), "{name}");
             }
             // what went out is not to be asked for again
-            let ask = if sent { format!("{} Peça só o que falta, com o nome da janela.", DID.trim_start()) } else { "Diga o pedido de novo, com o nome da janela.".into() };
+            if sent == Some(Fate::Unknown) {
+                let (ok, said) = finished(&mut events).await;
+                assert!(!ok && said.starts_with(why) && said.ends_with(" Confira na tela e peça só o que falta, com o nome da janela."), "{name}: {said}");
+                continue;
+            }
+            let ask = if sent.is_some() { format!("{} Peça só o que falta, com o nome da janela.", DID.trim_start()) } else { "Diga o pedido de novo, com o nome da janela.".into() };
             assert_eq!(finished(&mut events).await, (false, format!("{why} {ask}")), "{name}");
         }
     }
@@ -14738,6 +14989,180 @@ sys.stdin.read()
     }
 
     #[tokio::test]
+    async fn both_models_and_the_aim_say_when_the_limit_is_over_and_what_to_do_without_an_account() {
+        let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+        let cases = [
+            ("limit", limit, "o limite de uso do Claude acabou; volta em 28/12, à 1h."),
+            ("key", "API Error: 403 Local Claude transport only.", "o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."),
+            ("room", "API Error: Request rejected (429) · No account in the pool can serve this model right now", "nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde."),
+        ];
+        for (name, said, told) in cases {
+            let refusal = json!({ "type": "result", "subtype": "success", "is_error": true, "result": said });
+            let claude = FakeCli::saying(&format!("account-{name}"), &format!("read -r line; cat <<'SAID'\n{refusal}\nSAID"));
+            for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+                let (sock, _) = fake_comp(&format!("account-{name}-{path}"), "ok");
+                let shared = acting(&sock);
+                let mut events = {
+                    let mut st = shared.lock().await;
+                    st.config.claude_bin = Some(claude.bin.clone());
+                    st.events_tx.subscribe()
+                };
+                assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+                let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+                assert!(!ok && summary.starts_with(&format!("Não consegui: {told}")), "{path}: {summary}");
+                assert!(!summary.contains("resets") && !summary.contains("API Error"), "{path}: {summary}");
+            }
+            let config = DiveConfig { claude_bin: Some(claude.bin.clone()), ..DiveConfig::default() };
+            let aimer = VisionAimer::new(Switch::new(true));
+            let picture = CapturedFrame { width: 800, height: 600, ..CapturedFrame::default() };
+            let error = tokio::time::timeout(Duration::from_secs(20), aimer.locate(&config, &picture, "o botão azul")).await.unwrap().unwrap_err();
+            assert!(not_done(&error, None).starts_with(&format!("Não consegui: {told}")), "aim: {error}");
+        }
+    }
+
+    /// A long request to a `claude` that says these lines and ends. Before that `acts` go out.
+    async fn long_request_that_ends(name: &str, acts: Vec<Value>, lines: &[Value]) -> (usize, bool, String) {
+        let said: String = lines.iter().map(|line| format!("echo '{line}'; ")).collect();
+        let mark = std::env::temp_dir().join(format!("lume-dived-long-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&mark);
+        let claude = FakeCli::saying(name, &format!("read -r l; while [ ! -e '{}' ]; do sleep 0.02; done; {said}", mark.display()));
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        let many = acts.len();
+        if many > 0 {
+            let request = ClientRequest::McpSteps { steps: acts, reason: None, coord_space: Some("global".into()) };
+            let reply = dispatch_request(request, &shared).await;
+            assert!(reply.ok, "{reply:?}");
+        }
+        assert_eq!(inputs(&seen), many, "what went out");
+        fs::write(&mark, "").unwrap();
+        let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+        let _ = fs::remove_file(&mark);
+        (claude.count(), ok, summary)
+    }
+
+    #[tokio::test]
+    async fn a_long_request_never_begins_again_and_says_that_a_part_may_be_done() {
+        let click = || vec![json!({ "type": "click", "x": 50, "y": 50 })];
+        let tool = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "mcp__lume-dive__dive_see", "input": {} }] } });
+        let failed = |said: &str| json!({ "type": "result", "is_error": true, "result": said });
+        let cut = "A ligação com o Claude caiu no meio. Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        for (at, said) in ["API Error: Connection closed mid-response.", "Unable to connect to API (ConnectionRefused)"].into_iter().enumerate() {
+            for (used, acts) in [("click", click()), ("none", vec![])] {
+                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), acts, &[failed(said)]).await, (1, false, cut.into()), "{said}");
+            }
+        }
+        let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
+        let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
+        let part = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        assert_eq!(long_request_that_ends("long-room", vec![], &[tool, failed(no_room)]).await, (1, false, told.into()), "it only looked");
+        assert_eq!(long_request_that_ends("long-room-click", click(), &[failed(no_room)]).await, (1, false, format!("{told} {part}")));
+        // words that nobody here knows, as another version of `claude` may use
+        let (asked, ok, summary) = long_request_that_ends("long-unknown-click", click(), &[failed("Zebra: the quasar left the building")]).await;
+        assert_eq!((asked, ok), (1, false));
+        assert!(summary.ends_with(part) && !summary.contains("Zebra"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_that_lost_the_screen_says_that_a_part_may_be_done() {
+        let (sock, _) = fake_comp("long-lost", "ok");
+        for (sent, told) in [(false, LOST.to_string()), (true, format!("{LOST} Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo."))] {
+            let shared = acting(&sock);
+            let mut st = shared.lock().await;
+            st.proof = Proof::from(st.sent());
+            (st.turn_open, st.stopped_by) = (true, Some(LOST));
+            if sent {
+                st.went_out();
+            }
+            let turn = st.turns;
+            assert_eq!(end_turn(&mut st, turn, false, "x"), Some(false));
+            assert_eq!(st.status.last_message.as_deref(), Some(told.as_str()));
+        }
+    }
+
+    #[test]
+    fn an_error_without_words_goes_to_the_log_without_what_was_on_the_screen() {
+        for (error, line) in [
+            ("failed to spawn grim: Permission denied (os error 13)", "failed to spawn grim: Permission denied (os error 13)"),
+            ("element is odd: \"Saldo de \"Zebra\" 9\" after it", "element is odd: «…» after it"),
+            ("the user's page 'Zebra' broke", "the user«…» broke"),
+            ("cut in “Zebra", "cut in «…»"),
+            ("one\ntwo", "one two"),
+        ] {
+            let error = format!("odd: {error}");
+            assert_eq!(without_words("Click step", &error), Some(format!("lume-dived: the Fast Click step failed: odd: {line}")));
+        }
+        let long = without_words("picture", &format!("odd {}", "ç".repeat(900))).unwrap();
+        assert!(long.chars().count() < 250, "{long}");
+        for known in ["failed to spawn grim: No such file or directory (os error 2)", STOPPED, "capture blocked: the private window 'Zebra' is in the picture"] {
+            assert_eq!(without_words("picture", known), None, "{known}");
+        }
+        assert_eq!(not_done("failed to spawn grim: No such file or directory (os error 2)", None), "Não consegui: falta o programa grim, que tira a foto da tela.");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_that_waits_for_the_tunnel_stops_when_asked_to() {
+        crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+        let (stop, stopped) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let began = Instant::now();
+        let request = long_request(DiveConfig::default(), DiveMode::Act, WmState::default(), "oi".into(), stopped, 1, tx);
+        let ((), ()) = tokio::join!(request, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        });
+        crate::session::KEYPER_MISSES.with(|left| left.set(0));
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Finished { ok: false, .. })));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test]
+    async fn without_the_tunnel_both_models_say_so_and_none_starts() {
+        let claude = FakeCli::new("no-tunnel");
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+            let (sock, _) = fake_comp(&format!("no-tunnel-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            let began = Instant::now();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: o Keyper não respondeu"), "{path}: {summary}");
+            assert!(began.elapsed() < Duration::from_secs(4), "{path}: {:?}", began.elapsed());
+        }
+        assert_eq!(claude.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn without_the_key_of_keyper_both_models_refuse_at_once() {
+        let claude = FakeCli::new("no-key");
+        crate::session::KEYPER.with(|key| *key.borrow_mut() = Err(crate::keyper::NoKey::Missing));
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            let (sock, _) = fake_comp(&format!("no-key-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: falta a chave do Keyper. Para gravar a chave, rode no terminal: lume-dive-key."), "{path}: {summary}");
+        }
+        assert_eq!(claude.count(), 0);
+    }
+
+    #[tokio::test]
     async fn a_turn_that_runs_out_of_time_stops_its_step_and_keeps_no_lease() {
         let (sock, seen) = fake_comp("late", "ok");
         let shared = acting(&sock);
@@ -16600,6 +17025,40 @@ sys.stdin.read()
             // what the user decided is not handed back
             let turn = run("said-no", &[plan, plan], vec![failed("refused: the user did not allow it on the HUD. It was not done")]).await;
             assert!(turn.answer.contains("você não autorizou") && !turn.answer.contains("faça você mesmo"), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_refusal_for_the_account_ends_the_request_and_says_when_or_what_to_do() {
+            let refused = |said: &str| format!("{NO_ACCOUNT}{said}");
+            let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+            // while it aims: the model is asked no second time
+            let turn = run("aim-limit", &[CLICK; 3], vec![failed(&refused(limit))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h."), "{}", turn.answer);
+            assert!(!turn.answer.contains("Dec") && !turn.answer.contains("resets"), "{}", turn.answer);
+            let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
+        }
+
+        /// Something went out already: asked for again from the start, it would go out twice.
+        #[tokio::test]
+        async fn what_was_done_is_not_asked_for_again_when_claude_goes_away() {
+            const REST: &str = "Confira na tela e peça só o que falta.";
+            let (more, next) = (r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#, r#"{"ops":[{"type":"click","x":90,"y":90}]}"#);
+            let done = |why: &str| TurnLog { done: vec!["digitei o texto, e o campo está vazio agora; confira se foi enviado".into()], ..TurnLog::default() }.failed(why);
+            for error in [crate::keyper::NOT_THERE, "API Error: Connection closed mid-response"] {
+                let why = why_no_answer(error);
+                assert!(why.contains("eça de novo"), "{error}: {why}");
+                assert!(!done(&why).contains("eça de novo") && done(&why).ends_with(REST) && done(&why).starts_with("Não terminei: "), "{}", done(&why));
+                // nothing did yet
+                assert!(TurnLog::default().failed(&why).contains("eça de novo"));
+                let refused = failed(&format!("{NO_ACCOUNT}{error}"));
+                let turn = run("gone-after", &[more, next], vec![worked("clicked \"A\"", NOTHING, ""), refused]).await;
+                assert!(!turn.answer.contains("eça de novo") && turn.answer.ends_with(REST), "{}", turn.answer);
+                let turn = run("gone-before", &[CLICK], vec![failed(&format!("{NO_ACCOUNT}{error}"))]).await;
+                assert!(turn.answer.contains("eça de novo") && !turn.answer.contains(REST), "{}", turn.answer);
+            }
         }
 
         #[tokio::test]

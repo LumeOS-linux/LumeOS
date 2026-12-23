@@ -6,7 +6,7 @@ use super::*;
 use crate::actions::{BUTTON_HELD, MENU_OF_ANOTHER, MENU_OPEN, MENU_OPENED};
 use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
 use crate::scene::tests::{element, entry};
-use crate::scene::{Element, Scene, WindowMapping};
+use crate::scene::{About, Element, Rect, Scene, WindowMapping};
 
 fn here() -> WmState {
     alone("1", "chromium", PLACE)
@@ -945,6 +945,54 @@ async fn loop_seen(name: &str, prompt: &str, says: &[&str], first: Scene, later:
     (ok, answer, asked, clicked)
 }
 
+/// What an entry of a menu is known by, and what is beside the menu.
+#[test]
+fn an_entry_is_known_by_its_name_and_its_place() {
+    let click = |name: &str, at: (f64, f64), menu: bool, right: bool| Once::Click {
+        names: Some(known_as(name)).filter(|name| !name.is_empty()).into_iter().collect(), at: Some(at),
+        area: Some(Rect { x: at.0 - 40.0, y: at.1 - 10.0, w: 80.0, h: 20.0 }).filter(|_| !menu), unsure: false, to_type: false,
+        on: Page { window: "1".into(), title: "Notas".into(), about: Some(About::default()), menu, right, ..Page::default() },
+    };
+    let (here, beside, far) = ((100.0, 100.0), (110.0, 104.0), (100.0, 200.0));
+    for (old, next, kept) in [
+        // U1: written otherwise, in the same place
+        (click("Exportar", here, true, false), click("Exportar…", beside, true, false), true), (click("Exportar", here, true, false), click("Exportar tudo", far, true, false), false),
+        (click("Exportar", here, true, false), click("Renomear", beside, true, false), false),
+        (click("Exportar", here, true, false), click("Exportar… Ctrl+E", far, true, false), true), (click("Exportar como PDF", here, true, false), click("Exportar como PNG", beside, true, false), false),
+        (click("Excluir…", here, true, false), click("Excluir", far, false, false), false), (click("Renomear…", here, true, false), click("Renomear", beside, false, false), false),
+        (click("Exportar", here, true, false), click("Exportar como PDF", beside, true, false), false), (click("Exportar", here, true, false), click("exportar", far, true, false), true),
+        // without a name the place tells
+        (click("", here, true, false), click("", beside, true, false), true), (click("Exportar", here, true, false), click("", beside, true, false), true), (click("", here, true, false), click("", far, true, false), false),
+        // a button beside the open menu, which was pressed before
+        (click("Enviar", here, false, false), click("", beside, true, false), true), (click("Enviar", here, false, false), click("", (130.0, 100.0), true, false), true),
+        (click("Enviar", here, false, false), click("", far, true, false), false), (click("relatório.pdf", here, false, false), click("", beside, true, false), false),
+        // the right button on an entry may choose it
+        (click("Excluir", here, true, true), click("Excluir", here, true, false), true), (click("Excluir", here, true, false), click("Excluir", here, true, true), true),
+        // U2
+        (click("Enviar", here, false, true), click("Enviar", here, false, true), false), (click("Enviar", here, false, true), click("Enviar", here, false, false), false), (click("Enviar", here, false, false), click("Enviar", here, false, false), true),
+    ] {
+        assert_eq!(old.keeps(&next, "1", "Notas", true), kept, "{old:?} {next:?}");
+    }
+}
+
+/// The window lost the keyboard, and lume-comp says that no menu is open: what is at that place is the button that was
+/// pressed. With a menu of GTK over it, it is an entry.
+#[tokio::test]
+async fn a_window_without_the_keyboard_is_no_menu() {
+    let ok = || listed(vec![element("OK", 100.0, 200.0, false)]);
+    let (x, y) = ok().elements[0].rect.center();
+    let plan = |op: Value| json!({ "ops": [op], "continue_loop": true }).to_string();
+    let (first, again) = (plan(json!({ "type": "click", "target": "OK" })), plan(json!({ "type": "click", "x": x, "y": y })));
+    let away = || WmState { popup_window: Some(None), ..in_a_menu() };
+    for (name, windows, clicks) in [("no-menu", away(), 1), ("listed", away(), 1), ("gtk", gtk(), 2)] {
+        let says = [&first[..], &again[..], r#"{"say":"","done":true}"#];
+        // with the button still listed its place tells already
+        let then = if name == "listed" { ok() } else { hidden() };
+        let (_, answer, _, clicked) = loop_seen(&format!("menu-away-{name}"), "fecha o aviso", &says, ok(), vec![(1, then)], Some((1, windows))).await;
+        assert_eq!(clicked.len(), clicks, "{name}: {answer} {clicked:?}");
+    }
+}
+
 /// J1: what a menu covers, or what is beside its opener, is not the entry. The name is, wherever the menu came up.
 #[tokio::test]
 async fn an_entry_is_not_what_is_behind_its_menu() {
@@ -964,17 +1012,41 @@ async fn an_entry_is_not_what_is_behind_its_menu() {
     let after = |y: f64| listed(vec![bar(), wide(y), element("Feito", 500.0, 500.0, false)]);
     for (name, prompt, says, first, later, turns, clicks) in [
         // the first entry of a submenu, as high as the one that opened it, in a menu that nobody lists
-        ("submenu-gtk", "compartilha o relatório por e-mail", vec![right.clone(), point(100.0, 200.0), point(300.0, 200.0), end()], page(400.0), vec![(1, hidden())], Some((1, gtk())), 3),
+        ("submenu-gtk", "envia este arquivo pelo menu", vec![right.clone(), point(100.0, 200.0), point(300.0, 200.0), end()], page(400.0), vec![(1, hidden())], Some((1, gtk())), 3),
         // the entry came up over the row that got the right button
-        ("over-its-row", "renomeia o relatório", vec![right.clone(), by_name("Renomear"), found(200, 215), end()], page(200.0), vec![(1, open(200.0)), (2, after(200.0))], None, 2),
+        ("over-its-row", "renomeia o arquivo", vec![right.clone(), by_name("Renomear"), found(200, 215), end()], page(200.0), vec![(1, open(200.0)), (2, after(200.0))], None, 2),
         // the same one once more is, and its menu opens again
-        ("same-entry", "exporta o relatório", vec![by_name("Arquivo"), by_name("Exportar"), found(200, 300), by_name("Arquivo"), by_name("Exportar"), found(200, 300), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, open(400.0))], None, 3),
+        ("same-entry", "exporta o arquivo", vec![by_name("Arquivo"), by_name("Exportar"), found(200, 300), by_name("Arquivo"), by_name("Exportar"), found(200, 300), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, open(400.0))], None, 3),
+        // the same place of a menu that nobody lists, twice
+        ("same-place", "exporta o arquivo", vec![right.clone(), point(100.0, 200.0), point(104.0, 206.0), end()], page(400.0), vec![(1, hidden())], Some((1, gtk())), 2),
+        // the right button brings the menu up as often as it takes, and holds no click of the left one back
+        ("right-twice", "renomeia e exporta o arquivo", vec![right.clone(), by_name("Renomear"), found(200, 240), right.clone(), by_name("Exportar"), found(200, 300), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, open(400.0)), (4, page(400.0))], None, 4),
+        ("right-then-left", "renomeia e abre o arquivo", vec![right.clone(), by_name("Renomear"), found(200, 240), by_name("relatório.pdf"), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, page(400.0))], None, 3),
         // two entries of one menu, each with its own trip
-        ("two-entries", "renomeia e exporta o relatório", vec![by_name("Arquivo"), by_name("Renomear"), found(200, 240), by_name("Arquivo"), by_name("Exportar"), found(200, 300), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, open(400.0)), (4, page(400.0))], None, 4),
+        ("two-entries", "renomeia e exporta o arquivo", vec![by_name("Arquivo"), by_name("Renomear"), found(200, 240), by_name("Arquivo"), by_name("Exportar"), found(200, 300), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, open(400.0)), (4, page(400.0))], None, 4),
     ] {
         let says: Vec<&str> = says.iter().map(String::as_str).collect();
         let (_, answer, _, clicked) = loop_seen(&format!("menu-behind-{name}"), prompt, &says, first, later, turns).await;
         assert_eq!(clicked.len(), clicks, "{name}: {answer} {clicked:?}");
+    }
+}
+
+/// An entry that ends in "…" opens a box, whose button does what was asked for.
+#[tokio::test]
+async fn the_button_of_a_box_is_not_the_entry_that_opened_it() {
+    let plan = |target: &str| json!({ "ops": [{ "type": "click", "target": target }], "continue_loop": true }).to_string();
+    for (name, prompt) in [("Excluir", "exclui este arquivo"), ("Renomear", "renomeia este arquivo"), ("Imprimir", "imprime este arquivo")] {
+        let bar = || Element { role: "menu", ..element("Arquivo", 20.0, 10.0, false) };
+        let asks = format!("{name}…");
+        let says = [plan("Arquivo"), plan(&asks), json!({ "found": true, "x": 200, "y": 240 }).to_string(), plan(name), r#"{"say":"","done":true}"#.into()];
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let later = vec![
+            (1, listed(vec![bar(), entry("Abrir", 24.0, 88.0), entry(&asks, 24.0, 148.0)])),
+            (2, listed(vec![bar(), element(name, 500.0, 400.0, false)])),
+            (3, listed(vec![bar(), element("Feito", 500.0, 500.0, false)])),
+        ];
+        let (_, answer, _, clicked) = loop_seen(&format!("menu-box-{name}"), prompt, &says, listed(vec![bar()]), later, None).await;
+        assert_eq!(clicked.len(), 3, "{name}: {answer} {clicked:?}");
     }
 }
 

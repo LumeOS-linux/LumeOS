@@ -395,3 +395,175 @@ fn a_speech_is_no_message() {
         assert!(asks_to_send(prompt), "{prompt}");
     }
 }
+
+/// The Dive clicks `button` in the first window of `held`, then the windows change as in `news`, each so many seconds after the
+/// one before, and the model asks for the button again in the window `goes`, which it goes to first if it is told to. How often it
+/// was pressed, and the last word. What comes at once comes with the click.
+async fn pressed_in(name: &str, prompt: &str, button: &'static str, held: WmState, news: Vec<(u64, WmState)>, goes: &str, asks: bool) -> (usize, String) {
+    let shop = |wm: &WmState, id: &str, y: f64, more: &[&str]| {
+        let on = wm.windows.iter().find(|w| w.id == id).unwrap();
+        let mut scene = Scene::empty(1, Some(on), "");
+        let parts = std::iter::once(&button).chain(more).zip(0u8..);
+        scene.elements = parts.map(|(name, i)| Element { id: u32::from(i) + 1, ..element(name, f64::from(on.x) + 50.0, y + 40.0 * f64::from(i), false) }).collect();
+        scene
+    };
+    let (sock, seen) = fake_comp_showing(&format!("again-{name}"), "ok", vec![Some(held.clone())]);
+    let shared = acting(&sock);
+    shared.lock().await.wm_state = held.clone();
+    describe_screen(Some(shop(&held, &held.windows[0].id, 150.0, &[])));
+    let at_once = news[0].0 == 0;
+    if at_once {
+        after_inputs(&sock, 1, news[0].1.clone());
+    }
+    let (log, there, comp) = (Arc::clone(&seen), Arc::clone(&shared), sock.clone());
+    // another screen, or what is the same on it would hold the step back
+    let then = shop(&news.last().unwrap().1, goes, 350.0, &["Ajuda"]);
+    let moves = tokio::spawn(async move {
+        while presses(&log).is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (after, wm) in news.into_iter().filter(|_| !at_once) {
+            later(&mut *there.lock().await, Duration::from_secs(after - 1));
+            after_inputs(&comp, 1, wm.clone());
+            update_wm_state(&mut *there.lock().await, wm);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        describe_screen(Some(then));
+    });
+    let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
+    let mut again = json!({ "ops": [target(button)], "continue_loop": true });
+    let first = line(again.clone());
+    if asks {
+        again["window"] = json!({ "type": "focus_window", "id": goes });
+    }
+    let end = line(json!({ "say": "Parei.", "done": true }));
+    let claude = FakeCli::saying(&format!("again-{name}"), &format!("read -r l\n{first}read -r l\nsleep 2.5\n{}while read -r l; do\n{end}done", line(again)));
+    let mut events = {
+        let mut st = shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx.subscribe()
+    };
+    picture_taken(&shared).await;
+    assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+    let (_, said) = finished(&mut events).await;
+    moves.abort();
+    describe_screen(None);
+    (presses(&seen).len(), said)
+}
+
+/// `wm` with `id` in front, or nobody.
+fn led_by(wm: &WmState, id: Option<&str>) -> WmState {
+    let mut wm = wm.clone();
+    wm.windows.iter_mut().for_each(|w| w.focused = Some(w.id.as_str()) == id);
+    wm.focused_window = id.map(String::from);
+    wm
+}
+
+/// B1: lume-comp gives a window that was dragged another id, and it has the button that was pressed all the same: in another
+/// size when it was let go at the edge, after however long, and once more with the next drag. The next page of an assistant
+/// takes the place of the one before too, and has a button of its own.
+#[tokio::test]
+async fn a_window_that_got_another_id_has_the_same_buttons() {
+    const HERE: (i32, i32, i32, i32) = (500, 300, 200, 200);
+    const HALF: (i32, i32, i32, i32) = (0, 0, 400, 600);
+    const WHOLE: (i32, i32, i32, i32) = (0, 0, 800, 600);
+    // what the window is called, and then for every time it comes back how long it was away, where it is and what it is
+    // called by then; whether the model goes to it first, and how many clicks go out
+    for (name, first, back, goes, times) in [
+        ("moved-same", "Pedido", vec![(1, HERE, "Pedido")], false, 1),
+        ("moved-at-once", "Pedido", vec![(0, HERE, "Pedido")], false, 1),
+        ("moved-news", "Pedido", vec![(1, HERE, "(1) Pedido")], true, 1),
+        ("moved-half", "Pedido", vec![(1, HALF, "Pedido")], true, 1),
+        ("moved-whole", "Pedido", vec![(1, WHOLE, "Pedido")], true, 1),
+        ("moved-late", "Pedido", vec![(11, HERE, "Pedido")], true, 1),
+        ("moved-late-news", "Pedido 10:01", vec![(11, HALF, "Pedido 10:02")], true, 1),
+        ("moved-twice", "Pedido", vec![(1, HERE, "Pedido"), (1, HALF, "Pedido")], true, 1),
+        ("moved-other", "Pedido 12", vec![(1, HERE, "Pedido 13")], true, 2),
+        ("moved-next", "Pedido", vec![(0, HERE, "Pagamento")], false, 2),
+        ("moved-next-goes", "Pedido", vec![(1, HERE, "Pagamento")], true, 2),
+    ] {
+        let [mut held, out, dropped] = dragged("behind");
+        held.windows[0].title = first.into();
+        let mut news = Vec::new();
+        for ((away, rect, title), i) in back.into_iter().zip(1..) {
+            let mut wm = dropped.clone();
+            let window = &mut wm.windows[0];
+            (window.id, window.title) = (format!("dropped-{i}"), title.into());
+            (window.x, window.y, window.width, window.height) = rect;
+            wm.focused_window = Some(window.id.clone());
+            if away > 0 {
+                news.push((1, out.clone()));
+            }
+            news.push((away, wm));
+        }
+        let last = news.last().unwrap().1.windows[0].id.clone();
+        let (pressed, said) = pressed_in(name, "compra o livro", "Comprar", held, news, &last, goes).await;
+        assert_eq!((pressed, said.contains("parecia repetir")), (times, times == 1), "{name}: {said}");
+    }
+}
+
+/// What comes to the front while a window is in the hand, or once it was let go, makes the button no other one. `None`: the
+/// request may end first, for the user went to another window.
+#[tokio::test]
+async fn a_button_is_the_same_whatever_comes_to_the_front_meanwhile() {
+    let mut other = start(Path::new("/usr/bin/cat"), &[]);
+    let pid = other.id();
+    let [held, out, dropped] = dragged("behind");
+    let of_another = |wm: &WmState| {
+        let mut wm = wm.clone();
+        wm.windows.iter_mut().filter(|w| w.id == "behind").for_each(|w| w.pid = pid);
+        wm
+    };
+    let with = |wm: &WmState, id: &str, title: &str| {
+        let mut wm = wm.clone();
+        wm.windows.push(WmWindow { title: title.into(), floating: true, ..window(id, "gimp", (100, 100, 200, 200), false) });
+        wm
+    };
+    let front = |wm: &WmState| led_by(wm, Some("dropped"));
+    let twin = held.windows[0].title.clone();
+    for (name, held, news, times, repeats) in [
+        ("front-after", held.clone(), vec![(1, out.clone()), (1, dropped.clone()), (1, led_by(&dropped, Some("behind")))], 1, None),
+        ("front-with", held.clone(), vec![(1, out.clone()), (1, led_by(&dropped, Some("behind")))], 1, None),
+        ("front-in-hand", of_another(&held), vec![(1, out.clone()), (1, led_by(&out, Some("behind"))), (1, dropped.clone())].into_iter().map(|(s, wm)| (s, of_another(&wm))).collect(), 1, Some(true)),
+        // one that opens meanwhile, and stays, also with the name of the one in the hand
+        ("front-new", held.clone(), vec![(1, out.clone()), (1, led_by(&with(&out, "new", "Aviso"), Some("new"))), (1, led_by(&with(&out, "new", "Aviso 2"), Some("new"))), (1, front(&with(&dropped, "new", "Aviso 2")))], 1, Some(true)),
+        ("front-twin", held.clone(), vec![(1, out.clone()), (1, led_by(&with(&out, "twin", &twin), Some("twin"))), (1, front(&with(&dropped, "twin", &twin)))], 1, Some(true)),
+        // What is left: another window of the same program came to the front, as when a box closes.
+        ("front-its-own", held.clone(), vec![(1, out.clone()), (1, led_by(&out, Some("behind"))), (1, dropped.clone())], 2, Some(false)),
+    ] {
+        let (pressed, said) = pressed_in(name, "compra o livro", "Comprar", held, news, "dropped", true).await;
+        assert_eq!(pressed, times, "{name}: {said}");
+        assert!(repeats.is_none_or(|repeats| said.contains("parecia repetir") == repeats), "{name}: {said}");
+    }
+    let _ = (other.kill(), other.wait());
+}
+
+/// B2: a box closes, its program is in front, and another one like it opens. Swapped for the first in one go nobody can tell it
+/// from a window that was dragged.
+#[tokio::test]
+async fn the_button_of_the_next_box_is_another_one() {
+    let mut portal = start(Path::new("/usr/bin/cat"), &[]);
+    for (name, prompt, button, of_portal, between, times) in [
+        ("box-save", "salva os dois gráficos", "Salvar", false, true, 2),
+        ("box-ok", "fecha os dois avisos", "OK", false, true, 2),
+        ("box-delete", "exclui os dois arquivos", "Excluir", false, true, 2),
+        ("box-portal", "salva os dois gráficos", "Salvar", true, true, 2),
+        ("box-swapped", "salva os dois gráficos", "Salvar", false, false, 1),
+    ] {
+        let with = |id: &str| {
+            let mut own = WmWindow { title: "Caixa".into(), floating: true, ..window(id, "gimp", (100, 100, 200, 200), true) };
+            if of_portal {
+                own.pid = portal.id();
+            }
+            WmState { windows: vec![own, window("program", "gimp", PLACE, false)], focused_window: Some(id.into()), ..WmState::default() }
+        };
+        PORTAL.set(of_portal.then(|| fs::canonicalize("/usr/bin/cat").unwrap()));
+        let program = WmState { windows: vec![window("program", "gimp", PLACE, true)], focused_window: Some("program".into()), ..WmState::default() };
+        let news = if between { vec![(1, program), (1, with("second"))] } else { vec![(1, with("second"))] };
+        let (pressed, said) = pressed_in(name, prompt, button, with("first"), news, "second", true).await;
+        PORTAL.set(None);
+        assert_eq!(pressed, times, "{name}: {said}");
+    }
+    let _ = (portal.kill(), portal.wait());
+}

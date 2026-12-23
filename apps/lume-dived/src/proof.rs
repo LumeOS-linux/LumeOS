@@ -100,6 +100,7 @@ impl Act {
         match (self.kind, self.fate) {
             (Kind::TypeAndEnter, _) if known => ("Antes disso, digitei o texto e apertei Enter.".into(), true),
             (Kind::TypeAndEnter, _) => ("Talvez o texto já tenha ido.".into(), false),
+            (Kind::Type, _) if self.why.is_some_and(|why| TAKEN.contains(&why)) => (format!("Antes disso, {}.", self.why.unwrap_or_default()), false),
             (Kind::Type, _) if known => ("Antes disso, escrevi o texto.".into(), true),
             (Kind::Type, _) => ("Antes disso, escrevi o texto, ou só parte dele.".into(), false),
             (Kind::Steps, _) if !known => (SOME.into(), false),
@@ -722,6 +723,12 @@ mod tests {
         ] {
             let told = of(&[(first.0, Some(first.1)), (second.0, Some(second.1))]).how_to_go_on(5);
             assert!(told.starts_with(says), "{first:?} {second:?}: {told}");
+        }
+        // M1: a text that its field no longer holds is in doubt, whatever came after it
+        for (why, says) in [(TAKEN[0], "Antes disso, digitei o texto, e o campo está vazio agora; confira se foi enviado. Para continuar, confira"), (TAKEN[1], "Antes disso, digitei o texto, e o campo só mostra uma parte dele agora; confira se foi enviado. Para continuar, confira")] {
+            let mut proof = of(&[(Kind::Type, Some(Fate::Ran))]);
+            proof.acts[0].why = Some(why);
+            assert!(proof.how_to_go_on(5).starts_with(says), "{}", proof.how_to_go_on(5));
         }
         // nothing went out, or only looks
         const AGAIN: &str = "Para continuar, peça de novo na janela certa.";

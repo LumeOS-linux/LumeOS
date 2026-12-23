@@ -669,7 +669,7 @@ fn normalize(s: &str) -> String {
 }
 
 /// The name of a menu entry as people say it: "Save as… Ctrl+S" is "save as".
-fn entry_name(name: &str) -> String {
+pub(crate) fn entry_name(name: &str) -> String {
     let name = normalize(name);
     let said = shortcut_at(&name).map_or(name.as_str(), |at| &name[..at]);
     let plain = said.trim_end_matches(['…', '.']).trim_end();
