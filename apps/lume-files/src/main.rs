@@ -1796,7 +1796,15 @@ impl App {
                 if open {
                     let tab = self.tab();
                     let place = view::place_of(tab);
-                    let folder = (place == viewprefs::Place::Folder).then(|| tab.location.path_opt().cloned()).flatten();
+                    // A search in a folder with columns of its own shows them:
+                    // what is chosen there is that folder's too, or closing
+                    // the dialog would make them every folder's.
+                    let folder = match place {
+                        viewprefs::Place::Folder => true,
+                        viewprefs::Place::Search => tab.folder_columns.is_some(),
+                        viewprefs::Place::Trash | viewprefs::Place::Recent => false,
+                    };
+                    let folder = folder.then(|| tab.location.path_opt().cloned()).flatten();
                     self.columns_dialog = Some(columns_dialog::ColumnsDialog::new(
                         self.columns_for(tab),
                         place,
@@ -5368,6 +5376,21 @@ impl Application for ChooserApp {
 #[cfg(test)]
 mod args_tests {
     use super::*;
+
+    #[test]
+    fn a_search_does_not_make_a_folder_s_columns_every_folder_s() {
+        let mut app = make_test_app();
+        let dir = PathBuf::from("/tmp/own-columns");
+        let mut own = app.prefs.columns;
+        own.set(Column::Type, true);
+        *app.tab_mut() = Tab::new(9, Location::Path(dir.clone()), View::List);
+        app.tab_mut().folder_columns = Some(own);
+        assert!(app.tab_mut().start_search("a".into(), IconSizes::default()));
+        let _ = app.handle(Message::ColumnsDialog(true));
+        let dialog = app.columns_dialog.as_mut().expect("the dialog is open");
+        let outcome = dialog.update(columns_dialog::Event::Close, ViewPrefs::default().columns);
+        assert!(matches!(outcome, Some(columns_dialog::Outcome::Folder(d, c)) if d == dir && c.get(Column::Type)));
+    }
 
     #[test]
     fn file_uris_and_paths_as_percent_u_passes_them() {

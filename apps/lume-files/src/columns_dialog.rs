@@ -558,3 +558,20 @@ fn primary_pill<'a>(label: &'static str, msg: Message, accent: Color) -> Element
     .on_press(msg)
     .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewprefs::ViewPrefs;
+
+    #[test]
+    fn what_is_chosen_in_the_trash_is_the_trash_s_alone() {
+        let prefs = ViewPrefs::default();
+        for (place, cols) in [(Place::Trash, prefs.trash_columns), (Place::Recent, prefs.recent_columns)] {
+            let mut dialog = ColumnsDialog::new(cols, place, None, false);
+            assert!(dialog.update(Event::Toggle(Column::Type, true), prefs.columns).is_none());
+            let outcome = dialog.update(Event::Close, prefs.columns);
+            assert!(matches!(outcome, Some(Outcome::Place(p, c)) if p == place && c.get(Column::Type)));
+        }
+    }
+}
