@@ -403,6 +403,8 @@ pub struct Switcher {
     hover_armed: bool,
     /// The screen's scale: captures are taken at the preview's real pixel size.
     scale: f32,
+    /// With "All", the logical size and the scale of every monitor.
+    copies: Vec<((f32, f32), f32)>,
     thumbs: HashMap<String, Thumb>,
     /// This pass: the windows done, and the failures of the others.
     grabbed: HashMap<String, Grab>,
@@ -437,6 +439,7 @@ impl Default for Switcher {
             hover_origin: None,
             hover_armed: false,
             scale: 1.0,
+            copies: Vec::new(),
             thumbs: HashMap::new(),
             grabbed: HashMap::new(),
             list: 0,
@@ -625,6 +628,11 @@ fn build_entries(
     }
 }
 
+/// A monitor's logical size, and its scale.
+fn sized(m: &hypr::Monitor) -> ((f32, f32), f32) {
+    (m.logical_size(), (m.scale as f32).max(1.0))
+}
+
 impl Switcher {
     fn active_style(&self) -> SwitcherStyle {
         match self.mode {
@@ -645,28 +653,28 @@ impl Switcher {
         IconsGeo::new(self.entries.len(), self.screen.0, self.screen.1)
     }
 
-    fn spotlight_geo(&self) -> SpotlightGeo {
-        SpotlightGeo::new(self.entries.len(), self.screen.0, self.screen.1)
-    }
-
-    fn cover_geo(&self) -> CoverGeo {
-        CoverGeo::new(self.entries.len(), self.screen.0, self.screen.1)
-    }
-
     /// The card's size on `screen`: with "All", each monitor has its own.
     fn card_size(&self, screen: (f32, f32)) -> (f32, f32) {
         lume_switcher::card_size(self.active_style(), self.entries.len(), screen)
     }
 
-    /// Capture width in physical pixels appropriate for the active style.
+    /// Capture width in physical pixels appropriate for the active style: what
+    /// the monitor that draws it the biggest needs.
     fn capture_width(&self) -> u32 {
-        let logical = match self.active_style() {
-            SwitcherStyle::TahoeCards => self.tahoe_geo().thumb_w,
-            SwitcherStyle::MacosIcons => return 0,
-            SwitcherStyle::SpotlightList => self.spotlight_geo().preview_w,
-            SwitcherStyle::CoverStrip => self.cover_geo().hero_w,
+        let count = self.entries.len();
+        let on = |((w, h), scale): ((f32, f32), f32)| {
+            let logical = match self.active_style() {
+                SwitcherStyle::TahoeCards => TahoeGeo::new(count, w, h).thumb_w,
+                SwitcherStyle::MacosIcons => 0.0,
+                SwitcherStyle::SpotlightList => SpotlightGeo::new(count, w, h).preview_w,
+                SwitcherStyle::CoverStrip => CoverGeo::new(count, w, h).hero_w,
+            };
+            (logical * scale).ceil() as u32
         };
-        ((logical * self.scale).ceil() as u32).clamp(160, CAPTURE_MAX_PX)
+        if self.active_style() == SwitcherStyle::MacosIcons {
+            return 0;
+        }
+        self.copies.iter().copied().map(on).fold(on((self.screen, self.scale)), u32::max).clamp(160, CAPTURE_MAX_PX)
     }
 
     /// The workspace shown on the focused monitor, that monitor's id, and its name.
@@ -715,7 +723,7 @@ impl Switcher {
         .or_else(|| hypr.monitors.iter().find(|m| m.focused))
         .or_else(|| hypr.monitors.first());
         match mon {
-            Some(m) => (m.logical_size(), (m.scale as f32).max(1.0)),
+            Some(m) => sized(m),
             None => ((1920.0, 1080.0), 1.0),
         }
     }
@@ -799,6 +807,10 @@ impl Switcher {
         self.epoch = self.epoch.wrapping_add(1);
         (self.target_ws, self.target_monitor, self.target_monitor_name) = Self::target(&shared.sv.hypr);
         (self.screen, self.scale) = self.target_screen(&shared.sv.hypr);
+        self.copies = match self.profile.monitor {
+            SwitcherMonitor::All => shared.sv.hypr.monitors.iter().map(sized).collect(),
+            SwitcherMonitor::Active | SwitcherMonitor::Primary => Vec::new(),
+        };
         self.grabbed.clear();
         // The closed windows' captures go.
         let mut evicted = Vec::new();
@@ -1897,10 +1909,37 @@ pub(super) mod tests {
         for screen in [big, small] {
             assert_eq!(s.ring_on(screen), s.tahoe_geo_on(screen).cell(5), "at rest");
         }
-        s.slide = Some((vec![(0, 0.25), (5, 0.25), (2, 0.5)], Instant::now()));
+        // On its way from the first to the third, sent on to the sixth: it sets
+        // off from where it was, on both.
+        let midway = vec![(0, 0.25), (2, 0.75)];
+        s.slide = Some((midway.clone(), Instant::now() + Duration::from_secs(60)));
+        for screen in [big, small] {
+            let (from, to) = (s.tahoe_geo_on(screen).cell(0), s.tahoe_geo_on(screen).cell(2));
+            let (at, ring) = (Point::new(from.x + (to.x - from.x) * 0.75, from.y + (to.y - from.y) * 0.75), s.ring_on(screen));
+            assert!((ring.x - at.x).abs() < 0.1 && (ring.y - at.y).abs() < 0.1, "{ring:?} for {at:?}");
+        }
+        // Back to one it is partly on already: one part a cell, all of it there.
+        s.selected = 0;
+        s.slide = Some((midway, Instant::now()));
         let parts = s.ring();
         assert!((parts.iter().map(|p| p.1).sum::<f32>() - 1.0).abs() < 1e-4, "{parts:?}");
-        assert_eq!(parts.iter().filter(|p| p.0 == 5).count(), 1, "one part a cell: it never grows past the list");
+        assert_eq!(parts.len(), 2, "{parts:?}");
+    }
+
+    /// With "All", the captures are as sharp as the monitor that draws them the
+    /// biggest needs, not only the one in use; alone, as this one does.
+    #[test]
+    fn the_captures_are_for_the_biggest_card() {
+        let mut s = Switcher { entries: vec![an_entry(); 6], screen: (1280.0, 800.0), scale: 1.0, ..Default::default() };
+        for style in [SwitcherStyle::TahoeCards, SwitcherStyle::SpotlightList, SwitcherStyle::CoverStrip] {
+            s.profile.style = style;
+            s.copies.clear();
+            let alone = s.capture_width();
+            s.copies = vec![((1280.0, 800.0), 1.0), ((2560.0, 1440.0), 1.5)];
+            assert!(s.capture_width() > alone, "{style:?}");
+            s.copies.truncate(1);
+            assert_eq!(s.capture_width(), alone, "{style:?}");
+        }
     }
 
     /// Up and Down go by the grid of the monitor in use, whatever the columns
