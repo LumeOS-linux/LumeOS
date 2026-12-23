@@ -9,8 +9,7 @@ use cosmic::Element;
 use cosmic::iced::core::text::LineHeight;
 use cosmic::iced::{Background, Color, Font, Pixels, Shadow, Vector};
 use cosmic::widget::{container, text};
-use lume_ui::palette::{self, Palette, Place};
-use lume_ui::relief::Relief;
+use lume_ui::palette::{self, Palette};
 use lume_ui::shell::key;
 use lume_ui::shell::label::{Kind, label};
 use lume_ui::text::Style;
@@ -183,32 +182,6 @@ pub struct Skin {
 /// An ink at an opacity.
 fn at(a: f32, c: Color) -> Color {
     Color { a, ..c }
-}
-
-/// The two shadows of a card, without its fill: under a tile that draws its
-/// own, for the pointer over it.
-pub fn card_shadows(p: &Palette) -> Relief {
-    let (t, c) = (&tokens::now().sheet, &p.sheet);
-    let shadow = |y, blur_radius, color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
-    let clear = Color::TRANSPARENT;
-    Relief {
-        fill: [clear; 3],
-        mid: 0.5,
-        ring: clear,
-        top: clear,
-        bottom: clear,
-        wire: clear,
-        shadows: [
-            shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
-            shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
-        ],
-        lens: None,
-    }
-}
-
-/// A card's fill, where `p` writes.
-pub fn card_fill(p: &Palette) -> Color {
-    if p.place == Place::Solid { p.sheet.card_solid } else { p.sheet.card }
 }
 
 impl Skin {
@@ -524,6 +497,7 @@ impl Skin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lume_ui::palette::Place;
 
     fn skins(visual: &str) -> [Skin; 2] {
         let set = tokens::now();

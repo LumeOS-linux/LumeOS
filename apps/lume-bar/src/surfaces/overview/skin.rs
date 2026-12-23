@@ -4,7 +4,6 @@
 
 use cosmic::iced::Color;
 use lume_shell_core::overview as ov;
-use lume_switcher::skin::card_fill;
 use lume_ui::palette::Place;
 use lume_ui::text::Style;
 use lume_ui::tokens;
@@ -132,11 +131,10 @@ impl Skin {
     pub fn fill(&self, what: Plot, lit: bool) -> Color {
         let p = &self.look;
         match (what, lit) {
-            (_, true) if self.drawn => p.control.fill_2,
+            (_, true) if self.drawn => p.control.hover,
             (_, true) => p.button_hover,
             (Plot::Add, _) => Color::TRANSPARENT,
-            (Plot::Busy, _) if self.drawn => card_fill(p),
-            (Plot::Free, _) if self.drawn => p.control.fill,
+            (Plot::Busy | Plot::Free, _) if self.drawn => p.control.fill,
             (Plot::Busy, _) => self.veil(0.045),
             (Plot::Free, _) => p.button,
         }
@@ -180,7 +178,7 @@ impl Skin {
         let ink = if linked { p.accent } else { self.faint() };
         let fills = if self.drawn {
             let c = &p.control;
-            [if linked { c.fill_2 } else { Color::TRANSPARENT }, c.fill_2, c.fill]
+            [if linked { c.row_on } else { Color::TRANSPARENT }, if linked { c.row_on_hover } else { c.hover }, if linked { c.row_on_pressed } else { c.pressed }]
         } else if linked {
             [self.veil(0.16), self.veil(0.24), self.veil(0.17)]
         } else {
