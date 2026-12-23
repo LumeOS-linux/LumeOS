@@ -10,6 +10,7 @@ use cosmic::widget::{container, text};
 use lume_ui::text::{Style, Text};
 use lume_ui::{palette, tokens};
 
+use super::kit;
 use crate::Look;
 
 /// What a text says.
@@ -94,13 +95,12 @@ const TODAY_DARK: Color = Color::from_rgb(0x2e as f32 / 255.0, 0x2e as f32 / 255
 
 impl Skin {
     pub fn of(look: &Look) -> Skin {
-        Skin { look: *look, drawn: tokens::now().nevoa() }
+        Skin { look: *look, drawn: kit::nevoa() }
     }
 
     fn solid(&self) -> Color {
         match (self.drawn, self.look.dark) {
-            // The solid sheet comes with 3b (F95).
-            (true, _) => at(1.0, self.look.card.bg),
+            (true, _) => self.look.sheet.solid,
             (_, true) => TODAY_DARK,
             _ => Color::WHITE,
         }
@@ -141,19 +141,19 @@ impl Skin {
     fn surface(&self, radius: f32) -> Plate {
         let p = &self.look;
         let fill = self.solid();
-        let (line, shade) = if self.drawn {
-            (p.control.line, p.card.shadow)
+        let shadow = |y, blur_radius, color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
+        let (line, shadow) = if self.drawn {
+            let t = &tokens::now().sheet;
+            (palette::atop(p.sheet.line, fill), shadow(t.shadow_y, t.shadow_blur, p.sheet.shadow))
         } else {
             let ink = if p.dark { p.fg_on_accent } else { Color::BLACK };
-            (palette::over(fill, ink, 0.16), at(p.card.shadow.a * 0.4, p.card.shadow))
+            (palette::over(fill, ink, 0.16), shadow(2.0, 10.0, at(p.card.shadow.a * 0.4, p.card.shadow)))
         };
-        let shadow = Shadow { color: shade, offset: Vector::new(0.0, 2.0), blur_radius: 10.0 };
         Plate { fill, line, line_w: 1.0, radius, shadow }
     }
 
     /// The toolbar's card.
     pub fn bar(&self) -> Plate {
-        // The menu's corners come with 3b (F95).
         self.surface(if self.drawn { tokens::now().menu.card_radius } else { tokens::RADIUS_GROUP })
     }
 
@@ -229,7 +229,7 @@ impl Skin {
     pub fn key(&self, on_accent: bool) -> (Plate, Color, u16) {
         let p = &self.look;
         if self.drawn {
-            return (Plate::flat(p.control.top, tokens::now().control.radius_tiny), p.fg, 5);
+            return (Plate::flat(p.control.top, tokens::now().key.radius), p.fg, 5);
         }
         let (line, ink) = if on_accent { (at(0.32, p.fg_on_accent), at(0.72, p.fg_on_accent)) } else { (self.veil(0.32), p.fg_subtle) };
         (Plate { line, line_w: 0.5, ..Plate::flat(Color::TRANSPARENT, 4.0) }, ink, 4)
@@ -255,8 +255,7 @@ impl Skin {
         if self.drawn {
             return Ink {
                 accent: p.accent,
-                // `scrim_capture` comes with 3b (F95).
-                dim: at(0.50, Color::BLACK),
+                dim: p.sheet.scrim_capture,
                 halo: at(0.55, self.solid()),
                 handle: p.accent,
                 handle_line: p.control.on_accent,
@@ -310,7 +309,7 @@ mod tests {
     fn drawn_the_handles_are_the_accent_with_a_ring_outside() {
         for skin in skins(true) {
             let ink = skin.ink();
-            assert_eq!((ink.handle, ink.dim.a, ink.handle_out), (skin.look.accent, 0.50, ink.handle_line_w));
+            assert_eq!((ink.handle, ink.dim.a, ink.handle_out), (skin.look.accent, skin.look.sheet.scrim_capture.a, ink.handle_line_w));
         }
     }
 }
