@@ -109,9 +109,11 @@ const THUMB_RADIUS: f32 = 8.5;
 
 /// The Dock's measures that are not the same in the two looks.
 struct Shape {
-    /// A running dot's top, off the icon's bottom; and how long the focused window's is.
+    /// A running dot's top, off the icon's bottom; how long the focused window's
+    /// is, and how wide a minimized one's ring, both on the dots' middle.
     dot_off: f32,
     dot_focused: f32,
+    dot_minimized: f32,
     /// A separator's ends, off the plate's sides, of its height.
     separator_inset: f32,
     /// Off the icon at its fullest: the name's bubble (the tip of its arrow), the
@@ -129,6 +131,7 @@ struct Shape {
 const TODAY: Shape = Shape {
     dot_off: 6.0,
     dot_focused: DOT,
+    dot_minimized: DOT,
     separator_inset: 0.12,
     tip_air: 25.0,
     menu_air: 14.0,
@@ -2811,9 +2814,9 @@ impl Dock {
         for &sep in &l.separators {
             let across = plate_h - 2.0 * inset;
             layers.push(match pos {
-                core::DockPosition::Bottom => fill(sep, plate_top + inset, 1.0, across, 0.0, divider),
-                core::DockPosition::Left => fill(BOTTOM + inset, sep, across, 1.0, 0.0, divider),
-                core::DockPosition::Right => fill(plate_left_right + inset, sep, across, 1.0, 0.0, divider),
+                core::DockPosition::Bottom => fill(sep, plate_top + inset, 1.0, across, 0.0, divider, None),
+                core::DockPosition::Left => fill(BOTTOM + inset, sep, across, 1.0, 0.0, divider, None),
+                core::DockPosition::Right => fill(plate_left_right + inset, sep, across, 1.0, 0.0, divider, None),
             });
         }
 
@@ -2826,8 +2829,20 @@ impl Dock {
         }
         let hovered = self.under(up).filter(|_| up.magnify);
         let mut held = None;
-        let [dot, dot_in_use] = [look.fg_subtle, look.accent]
-            .map(|ink| if nevoa::on() { nevoa::dot(ink, look, self.cfg.transparency) } else { ink });
+        let (dot, (in_use, outline)) = if nevoa::on() {
+            (nevoa::dot(look.fg_subtle, look, self.cfg.transparency), nevoa::in_use(look, self.cfg.transparency))
+        } else {
+            (look.fg_subtle, (look.accent, None))
+        };
+        // A window's mark, along the edge and across it, with its line.
+        let mark = |w: &hypr::Client| {
+            let line = if outline.is_some() { 2.0 } else { 0.0 };
+            match (core::minimized(w), core::focused(w)) {
+                (true, _) => (shape().dot_minimized, shape().dot_minimized),
+                (_, true) => (shape().dot_focused + line, DOT + line),
+                _ => (DOT, DOT),
+            }
+        };
         for (place, &i) in shown.iter().enumerate() {
             let (app, slot) = (&self.apps[i], l.slots[place]);
             let dragged = up.drag.as_ref().is_some_and(|d| d.from == i);
@@ -2852,25 +2867,25 @@ impl Dock {
                 // One indicator dot per open window (capped at MAX_DOTS):
                 // focused = accent solid, visible = subtle solid, minimized = hollow ring.
                 let count = app.windows.len().min(MAX_DOTS);
-                // The focused window's may be longer than the others.
-                let long = |w: &hypr::Client| if !core::minimized(w) && core::focused(w) { shape().dot_focused } else { DOT };
-                let dots: f32 = app.windows.iter().take(MAX_DOTS).map(long).sum();
+                let dots: f32 = app.windows.iter().take(MAX_DOTS).map(|w| mark(w).0).sum();
                 let total_span = dots + count.saturating_sub(1) as f32 * DOT_GAP;
                 let mut next = slot.x + (slot.size - total_span) / 2.0;
                 for w in app.windows.iter().take(MAX_DOTS) {
-                    let main_pos = next;
-                    next += long(w) + DOT_GAP;
+                    let (main_pos, (long, deep)) = (next, mark(w));
+                    next += long + DOT_GAP;
+                    // The deeper ones are on the middle of the others.
+                    let past = (deep - DOT) / 2.0;
                     let (dot_x, dot_y) = match pos {
-                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - dot_room() + shape().dot_off),
-                        core::DockPosition::Left => (BOTTOM + dot_room() - shape().dot_off - DOT, main_pos),
-                        core::DockPosition::Right => (layer_w - BOTTOM - dot_room() + shape().dot_off, main_pos),
+                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - dot_room() + shape().dot_off - past),
+                        core::DockPosition::Left => (BOTTOM + dot_room() - shape().dot_off - DOT - past, main_pos),
+                        core::DockPosition::Right => (layer_w - BOTTOM - dot_room() + shape().dot_off - past, main_pos),
                     };
                     if core::minimized(w) {
-                        layers.push(ring(dot_x, dot_y, DOT, dot));
+                        layers.push(ring(dot_x, dot_y, long, dot));
                     } else {
-                        let ink = if core::focused(w) { dot_in_use } else { dot };
-                        let (dot_w, dot_h) = if pos.is_vertical() { (DOT, long(w)) } else { (long(w), DOT) };
-                        layers.push(fill(dot_x, dot_y, dot_w, dot_h, DOT / 2.0, ink));
+                        let (ink, line) = if core::focused(w) { (in_use, outline) } else { (dot, None) };
+                        let (dot_w, dot_h) = if pos.is_vertical() { (deep, long) } else { (long, deep) };
+                        layers.push(fill(dot_x, dot_y, dot_w, dot_h, deep / 2.0, ink, line));
                     }
                 }
             }
@@ -3791,11 +3806,11 @@ fn ring<'a>(x: f32, y: f32, d: f32, color: Color) -> Element<'a, Msg> {
 }
 
 /// A plain filled rectangle at a place of the layer.
-fn fill<'a>(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) -> Element<'a, Msg> {
+fn fill<'a>(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color, line: Option<Color>) -> Element<'a, Msg> {
     pin(container(widget::Space::new().width(w).height(h)).class(cosmic::style::Container::Custom(Box::new(move |_| {
         container::Style {
             background: Some(color.into()),
-            border: Border { radius: radius.into(), ..Default::default() },
+            border: Border { radius: radius.into(), width: line.map_or(0.0, |_| 1.0), color: line.unwrap_or(Color::TRANSPARENT) },
             ..Default::default()
         }
     }))))
@@ -4482,7 +4497,7 @@ mod tests {
         up.glass = dock.glass_to(&up);
         // Two pixels around the bubble are the glass's.
         near(bottom(dock.name_rect(&up, 0)) + 2.0, 85.0, "the name");
-        assert_eq!((dot_room(), shape().dot_off, shape().dot_focused), (13.0, 4.0, 12.0));
+        assert_eq!((dot_room(), shape().dot_off, shape().dot_focused, shape().dot_minimized), (13.0, 4.0, 12.0, 5.0));
         // As drawn: 9.5 over the icon under the pointer, whose top is 68.5 off the edge there, and
         // 7 over the plate; an icon that grows more takes them up with it, one that does not grow no lower.
         drop(drawn);
@@ -4530,6 +4545,32 @@ mod tests {
                 let solid = look.with_popup_material(None);
                 assert_eq!(nevoa::dot(solid.fg_subtle, &solid, 0.5), solid.fg_subtle);
             }
+        }
+    }
+
+    /// The window in use keeps the accent where the accent alone is not seen: in
+    /// a line that is, and only in the dark (F94).
+    #[test]
+    fn the_mark_in_use_keeps_the_accent_in_a_line() {
+        use lume_ui::palette::{contrast, over};
+        if !nevoa::on() {
+            return;
+        }
+        let (blue, yellow) = (Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xD6, 0x0A));
+        let look = |dark, accent| Look::new_with_blur(dark, accent, 1.0, true).with_popup_material(Some(0.86));
+        for (accent, alpha) in [(blue, 0.5), (blue, 0.86), (yellow, 0.5), (Color::from_rgb8(0xAB, 0xB1, 0xFF), 0.5)] {
+            let look = look(true, accent);
+            let (ink, line) = nevoa::in_use(&look, alpha);
+            assert_eq!(ink, look.accent, "{accent:?} at {alpha}");
+            let line = line.unwrap_or_else(|| panic!("{accent:?} at {alpha}: no line"));
+            assert_eq!(line, look.fg, "one ink, and opaque");
+            let seen = contrast(line, over(Color::WHITE, look.card.bg, alpha));
+            assert!(seen > 2.95, "{accent:?} at {alpha}: {seen}");
+        }
+        // Seen alone: no line. In the light, never one.
+        for (dark, accent, alpha) in [(true, yellow, 0.86), (true, Color::from_rgb8(0xAB, 0xB1, 0xFF), 0.86), (false, blue, 0.5), (false, yellow, 0.5)] {
+            let look = look(dark, accent);
+            assert_eq!(nevoa::in_use(&look, alpha), (nevoa::dot(look.accent, &look, alpha), None), "{dark} {accent:?} {alpha}");
         }
     }
 

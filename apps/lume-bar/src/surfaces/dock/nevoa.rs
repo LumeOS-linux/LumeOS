@@ -24,6 +24,7 @@ pub(in crate::surfaces) fn on() -> bool {
 pub(super) const SHAPE: Shape = Shape {
     dot_off: 4.0,
     dot_focused: 12.0,
+    dot_minimized: 5.0,
     separator_inset: 0.18,
     tip_air: 16.5,
     menu_air: 9.5,
@@ -58,6 +59,15 @@ pub(super) fn dot(ink: Color, look: &Look, alpha: f32) -> Color {
     // A dot has no veil under the pointer.
     p.control.fill = Color::TRANSPARENT;
     p.on_row(ink, SEEN)
+}
+
+/// The mark of the window in use, and the line around it: the accent on its own
+/// where it is seen, else, in the dark, the accent as it is in a line of the
+/// ink it would have neared, so that its colour is not lost (F94). By the worst
+/// behind the plate and not by what is there now: the mark has one shape.
+pub(super) fn in_use(look: &Look, alpha: f32) -> (Color, Option<Color>) {
+    let seen = dot(look.accent, look, alpha);
+    if look.dark && seen != look.accent { (look.accent, Some(dot(look.fg, look, alpha))) } else { (seen, None) }
 }
 
 /// The room beside the windows' card, which its shadow takes.
