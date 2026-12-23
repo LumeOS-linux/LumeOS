@@ -48,6 +48,9 @@ pub struct TileGeometry {
     pub radius: f32,
     /// Between the icon and the label.
     pub gap: f32,
+    /// A line of the label, when the icon keeps its place whatever the label
+    /// takes. Without it the two are centered as one block.
+    pub line: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +62,7 @@ pub struct TilePaint {
     pub icon_shadow: Option<Color>,
     /// The ring of a merge target.
     pub ring: Color,
+    pub ring_edge: Color,
 }
 
 /// What the tile has to do with a folder that is open.
@@ -80,6 +84,7 @@ pub struct Tile<'a> {
     paint: TilePaint,
     selected: bool,
     merging: bool,
+    held: bool,
     animate: bool,
     role: Role,
     entrance: Option<Rc<Entrance>>,
@@ -103,6 +108,7 @@ impl<'a> Tile<'a> {
             paint,
             selected: false,
             merging: false,
+            held: false,
             animate: true,
             role: Role::Plain,
             entrance: None,
@@ -120,6 +126,12 @@ impl<'a> Tile<'a> {
     /// An icon held over it would make (or join) a folder.
     pub fn merging(mut self, merging: bool) -> Self {
         self.merging = merging;
+        self
+    }
+
+    /// Its menu is open: lit as under the pointer, wherever that is.
+    pub fn held(mut self, held: bool) -> Self {
+        self.held = held;
         self
     }
 
@@ -187,9 +199,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
         Size::new(Length::Fixed(self.geometry.cell.width), Length::Fixed(self.geometry.cell.height))
     }
 
-    /// The icon over the label, centered as one block.
+    /// The icon over the label.
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, _limits: &layout::Limits) -> layout::Node {
-        let TileGeometry { cell, inset, gap, .. } = self.geometry;
+        let TileGeometry { cell, inset, gap, line, .. } = self.geometry;
         let room = Size::new((cell.width - 2.0 * inset - 8.0).max(0.0), (cell.height - 2.0 * inset - 16.0).max(0.0));
         let icon = self.icon.as_widget_mut().layout(
             &mut tree.children[0],
@@ -203,7 +215,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
             &layout::Limits::new(Size::ZERO, below),
         );
         let (i, l) = (icon.size(), label.size());
-        let top = ((cell.height - i.height - gap - l.height) / 2.0).max(0.0);
+        let top = match line {
+            Some(line) => ((cell.height - i.height - gap - line) / 2.0).round().max(inset),
+            None => ((cell.height - i.height - gap - l.height) / 2.0).max(0.0),
+        };
         layout::Node::with_children(
             cell,
             vec![
@@ -234,7 +249,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                 state.now = now;
                 // Sensed here too: a page or a card can slide under a pointer
                 // that does not move.
-                state.hover.set(over, self.animate);
+                state.hover.set(over || self.held, self.animate);
                 if state.hover.moving() {
                     state.hover.tick(now, &hover::now());
                 }
@@ -249,7 +264,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
             }
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
             | Event::Touch(touch::Event::FingerMoved { .. }) => {
-                if state.hover.set(over, self.animate) {
+                if state.hover.set(over || self.held, self.animate) {
                     shell.request_redraw();
                 }
             }
@@ -395,7 +410,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                             border: Border {
                                 radius: (corner + RING_OUTSET * 0.5).into(),
                                 width: 2.0,
-                                color: Color::WHITE.scale_alpha(0.85 * merge),
+                                color: self.paint.ring_edge.scale_alpha(merge),
                             },
                             ..Default::default()
                         },
