@@ -225,6 +225,24 @@ fn ink(color: Color) -> cosmic::style::Text {
     cosmic::style::Text::Color(color)
 }
 
+/// How far a graph's tip is from the pointer, beside it.
+const AWAY: f32 = 12.0;
+
+/// How wide a tip of these lines may be, with letters `scale` times the
+/// usual: never less than it is.
+fn tip_width(lines: &[(Color, String)], note: Option<&str>, scale: f32) -> f32 {
+    // Of the widest there is, "CPU + GPU  17.5 W", a letter takes 6.2.
+    let letters = |s: &str| s.chars().count() as f32 * 7.0 * scale;
+    let lines = lines.iter().map(|(_, words)| letters(words) + 13.5).fold(0.0, f32::max);
+    lines.max(note.map_or(0.0, letters)) + 2.0 * nevoa::TIP_PAD[1]
+}
+
+/// Whether a tip `wide` goes at the right of the pointer at `x`, in a window
+/// `width` wide; else it goes at the left, and is never over what is pointed.
+fn is_at_right(x: f32, wide: f32, width: f32) -> bool {
+    x + AWAY + wide <= width - 8.0
+}
+
 /// A graph's tip, over and right of the pointer, inside a window `width` wide.
 pub fn tip<'a, M: 'a>(
     at: Point,
@@ -234,6 +252,7 @@ pub fn tip<'a, M: 'a>(
     look: &Look,
 ) -> Element<'a, M> {
     const LINE: f32 = 15.0;
+    let wide = tip_width(&lines, note.as_deref(), lume_ui::text::scale());
     let many = lines.len() + usize::from(note.is_some());
     let mut items: Vec<Element<'a, M>> = lines
         .into_iter()
@@ -257,15 +276,48 @@ pub fn tip<'a, M: 'a>(
         let floating = lume_ui::relief::Relief { shadows: look.card().shadows, ..look.floating() };
         relief(container(lines).padding([5.0, 8.0]), floating, 8.0).into()
     };
-    // The widest tip there is stays inside.
-    let x = (at.x + 12.0).min(width - 160.0).max(8.0);
     let y = (at.y - height - 8.0).max(8.0);
+    if look.nevoa && !is_at_right(at.x, wide, width) {
+        // Its right side is what is known: laid out from there.
+        let card = container(card).width((at.x - AWAY).round()).align_x(Alignment::End);
+        return cosmic::iced::widget::pin(card).y(y.round()).into();
+    }
+    // The widest tip there is stays inside.
+    let last = if look.nevoa { f32::INFINITY } else { width - 160.0 };
+    let x = (at.x + AWAY).min(last).max(8.0);
     cosmic::iced::widget::pin(card).x(x.round()).y(y.round()).into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tip_is_beside_the_pointer_and_inside_the_window() {
+        let line = |s: &str| (Color::WHITE, s.to_string());
+        let tips = [
+            (vec![line("CPU  70 °C"), line("GPU  57 °C")], Some("33 s ago")),
+            (vec![line("CPU + GPU  17.5 W")], Some("48 s ago")),
+            (vec![line("Written  99.9 MB/s"), line("Read  99.9 MB/s")], Some("120 s ago")),
+            (vec![], Some("Core 16: 100.0 %")),
+        ];
+        for scale in [1.0, 15.0 / 13.0] {
+            for width in [crate::MIN_SIZE.width, crate::SIZE.width, 2560.0] {
+                for (lines, note) in &tips {
+                    let wide = tip_width(lines, *note, scale);
+                    let sides = [10.0, 90.0, 200.0].map(|from_edge| {
+                        let x = width - from_edge;
+                        let right = is_at_right(x, wide, width);
+                        let (left, end) = if right { (x + AWAY, x + AWAY + wide) } else { (x - AWAY - wide, x - AWAY) };
+                        assert!(left >= 8.0 && end <= width - 8.0, "{from_edge}: {left} to {end} of {width}");
+                        assert!(left > x || end < x, "over the pointer");
+                        right
+                    });
+                    assert_eq!(sides, [false, false, true], "{lines:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_long_list_says_how_many_more() {

@@ -29,7 +29,7 @@ const ACTIONS_GAP: f32 = 2.0;
 const TABS_GAP: f32 = 12.0;
 const SEARCH_W: f32 = 150.0;
 const DIALOG_PAD: f32 = 20.0;
-const TIP_PAD: [f32; 2] = [5.0, 9.0];
+pub const TIP_PAD: [f32; 2] = [5.0, 9.0];
 const NOTE_PAD: [f32; 2] = [6.0, 10.0];
 
 pub fn on() -> bool {

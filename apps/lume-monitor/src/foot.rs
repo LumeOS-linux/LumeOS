@@ -201,14 +201,17 @@ pub fn tip(tab: Tab, h: &History, s: &System, look: &Look, hover: Hover) -> Opti
         }
         Hover::Moment(_, at) | Hover::Heat(_, at) => {
             let shown = if matches!(hover, Hover::Heat(..)) { heat(h, look)? } else { shown(tab, h, s, look) };
-            let lines: Vec<_> = shown
+            let mut lines: Vec<_> = shown
                 .series
                 .iter()
-                .rev()
                 .filter_map(|l| Some((l.color, format!("{}  {}", l.name, (shown.show)(l.line.at(at)?)))))
                 .collect();
             if lines.is_empty() {
                 return None;
+            }
+            // As they are one over the other; the temperatures, as by their title.
+            if !matches!(hover, Hover::Heat(..)) {
+                lines.reverse();
             }
             let ago = (h.now - at).round().max(0.0) as u32;
             Some((lines, Some(if ago == 0 { "Now".into() } else { format!("{ago} s ago") })))
@@ -622,6 +625,9 @@ mod tests {
         assert_eq!(warm(&h).unwrap().iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["CPU  62 °C"]);
         h.push(&System { gpu_temperature: Some(54.0), ..system(106.0) });
         assert_eq!(heat(&h, &look).unwrap().series.iter().map(|s| s.name).collect::<Vec<_>>(), ["CPU", "GPU"]);
+        h.push(&System { cpu_temperature: Some(70.0), gpu_temperature: Some(57.0), ..system(108.0) });
+        let both = tip(Tab::Energy, &h, &s, &look, Hover::Heat(Point::ORIGIN, 108.0)).unwrap().0;
+        assert_eq!(both.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["CPU  70 °C", "GPU  57 °C"]);
         assert_eq!([0, 2400].map(fan), ["Fan off", "Fan 2,400 rpm"]);
         let core = tip(Tab::Cpu, &h, &s, &look, Hover::Core(Point::ORIGIN, 1)).unwrap();
         assert_eq!(core.1.as_deref(), Some("Core 2: 2.0 %"));
