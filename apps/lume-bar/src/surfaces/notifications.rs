@@ -877,7 +877,7 @@ impl NotificationCenter {
             DOW.iter()
                 .map(|&d| {
                     container(
-                        text(d)
+                        lined(text(d), 16.0)
                             .size(lume_ui::text::px(10.0))
                             .font(if kit::nevoa() { cosmic::font::semibold() } else { cosmic::font::bold() })
                             .class(cosmic::style::Text::Color(look.fg_subtle)),

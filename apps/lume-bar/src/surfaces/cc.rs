@@ -1356,7 +1356,7 @@ impl ControlCenter {
             let glass = as_glass(look);
             let out_btn = mouse_area(
                 container(kit::icon("speaker_3_fill", if glass { 18.0 } else { 13.0 }, look.fg))
-                    .width(24)
+                    .width(if kit::nevoa() { 18 } else { 24 })
                     .height(24)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
@@ -1873,7 +1873,7 @@ impl ControlCenter {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let section = container(text("Output").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
+        let section = container(nevoa::lined(text("Output"), 16.0).size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
             .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 5.0 });
 
         // Pin the default sink at the top of the list (AudioView.qml).
@@ -2275,7 +2275,10 @@ fn cc_slider<'a>(
         // The approved preview's slider: [icon] [track] [icon], both icons
         // off the track in slots alike, centred on it; the left one's click
         // still mutes. Only the track takes the drag, 24 tall.
-        let slot = |icon: Element<'a, Msg>| -> Element<'a, Msg> { container(icon).width(24).center_x(24).into() };
+        // The new look's track starts 10 from the glyph itself.
+        let slot = |icon: Element<'a, Msg>| -> Element<'a, Msg> {
+            if kit::nevoa() { icon } else { container(icon).width(24).center_x(24).into() }
+        };
         return widget::row::with_children(vec![slot(left), container(s).width(Length::Fill).into(), slot(right_icon)])
             .spacing(10)
             .height(shell_slider::tahoe::GLASS_TOUCH_H)
