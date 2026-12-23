@@ -169,8 +169,16 @@ pub fn all(config: &Config) -> Vec<Palette> {
     let mut out = Vec::from(lume());
     out.extend(adwaita());
     for ((name, kind), colors) in terminal_theme::terminal_themes() {
+        let mut scheme = ColorScheme::from((name.as_str(), &colors));
+        // COSMIC Terminal leaves its own without a background, to be its
+        // window's. Here it is the one the palette was made for: the black of
+        // the dark one, the bright white of the light one.
+        scheme.background = scheme.background.or(match kind {
+            ColorSchemeKind::Dark => scheme.normal.black,
+            ColorSchemeKind::Light => scheme.bright.white,
+        });
         out.push(Palette {
-            scheme: ColorScheme::from((name.as_str(), &colors)),
+            scheme,
             name,
             kind,
             origin: Origin::Cosmic,
@@ -375,6 +383,18 @@ mod tests {
         assert!(gnome.iter().all(|p| p.origin == Origin::Primary));
         let s = &all[0].scheme;
         assert_eq!(from_hex(&s.name, &to_hex(s)).as_ref(), Some(s));
+    }
+
+    #[test]
+    fn every_palette_has_a_background_of_its_own() {
+        let list = all(&Config::default());
+        assert!(list.iter().all(|p| p.scheme.background.is_some()));
+        let cosmic = |kind| {
+            let p = list.iter().find(|p| p.origin == Origin::Cosmic && p.kind == kind).expect("COSMIC's");
+            to_hex(&p.scheme)[0].clone()
+        };
+        assert_eq!(cosmic(ColorSchemeKind::Dark), "#1B1B1B");
+        assert_eq!(cosmic(ColorSchemeKind::Light), "#E8E8E8");
     }
 
     #[test]
