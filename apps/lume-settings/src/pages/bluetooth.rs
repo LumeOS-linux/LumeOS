@@ -229,7 +229,7 @@ fn device_glyph(icon: &str) -> &'static str {
 fn mono_font(weight: Weight) -> Font {
     // In the new look the theme's, digits all of one width; today's as it was.
     if widgets::nevoa() {
-        return Font { weight, ..cosmic::font::mono() };
+        return lume_ui::text::code_font(weight);
     }
     Font { family: Family::Monospace, weight, ..cosmic::font::default() }
 }

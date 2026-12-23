@@ -964,8 +964,8 @@ impl Page {
         if !self.details_loading && !open {
             let shown = self.draws_secret();
             let words = if shown { self.details_password.as_str().to_string() } else { self.details_password.masked_bullets() };
-            let words = widgets::styled::<Msg>(words, Style::Body, false, if shown { look.fg } else { look.fg_subtle })
-                .font(cosmic::font::mono())
+            let words = lume_ui::text::code(words, Style::Body, Weight::Normal)
+                .class(cosmic::style::Text::Color(if shown { look.fg } else { look.fg_subtle }))
                 .wrapping(Wrapping::None);
             let words = widget::container(words).width(Length::Fill).clip(true).into();
             col = col.push(with_reveal(words, self.details_show_pw, Msg::ToggleRevealPassword, look));
