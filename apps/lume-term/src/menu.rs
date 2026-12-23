@@ -261,7 +261,7 @@ pub struct Shape {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MenuItem {
+pub enum MenuItem {
     TabNew,
     TabClose,
     SplitVertical,
