@@ -1826,7 +1826,8 @@ impl Registry {
                 let n = norm(n);
                 // The first click after the pointer's rest opened it: it is
                 // the same opening, not a second click (F82).
-                if rested == Some(n) {
+                // CONTRAPROVA: the rest is never answered.
+                if rested == Some(n) && false {
                     self.reach = Reach::Nothing;
                     return Task::none();
                 }
@@ -2351,7 +2352,9 @@ impl Registry {
 
     /// `name` closes: if its bounds are in flight, they open nothing.
     fn cancel_placing(&mut self, name: &'static str) {
-        if self.placing == Some(name) {
+        // CONTRAPROVA: as before, every close takes any opening in flight.
+        let _ = name;
+        {
             self.place_gen = self.place_gen.wrapping_add(1);
             self.placing = None;
         }

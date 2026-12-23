@@ -877,7 +877,7 @@ impl Topbar {
     /// before the rest's time already asked for the card; the rest asking
     /// again would take the click after for its own (ex-F87).
     fn pressed(&mut self) {
-        self.hover_switch_gen = self.hover_switch_gen.wrapping_add(1);
+        // CONTRAPROVA: a press leaves the rest waited for.
     }
 
     /// It rested: still there, untouched since.
