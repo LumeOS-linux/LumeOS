@@ -19,7 +19,7 @@
 //! captures go as it hides. It is
 //! on the Top layer, so a fullscreen window covers it, strip included.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -338,6 +338,9 @@ struct Up {
     hiding: bool,
     /// 0 below the edge, 1 in place.
     slide: Glide,
+    /// Where `slide` was for the glass of the frame being made: its view is
+    /// drawn there too, not where the time has it by then.
+    along: Cell<Option<f32>>,
     /// The magnifying glass is wanted (the pointer is on it, no drag)...
     magnify: bool,
     /// ...and how open it is over each icon, on its way, since the last frame.
@@ -378,6 +381,7 @@ impl Up {
             output,
             hiding: false,
             slide,
+            along: Cell::new(None),
             magnify: false,
             glass: Vec::new(),
             glass_clock: FrameClock::default(),
@@ -859,7 +863,7 @@ impl Dock {
 
     /// How far from its place the Dock is drawn while it slides.
     fn slide_off(&self, up: &Up) -> Vector {
-        let travel = (1.0 - up.slide.value()) * self.travel();
+        let travel = (1.0 - up.along.get().unwrap_or_else(|| up.slide.value())) * self.travel();
         match self.position(&up.output) {
             core::DockPosition::Bottom => Vector::new(0.0, travel),
             core::DockPosition::Left => Vector::new(-travel, 0.0),
@@ -1864,6 +1868,7 @@ impl Overlay for Dock {
     const NAMESPACE: &'static str = "lume_dock";
     const LAYER: Layer = Layer::Top;
     const PIECE: Option<&'static str> = Some("dock");
+    const GLASS_WITH_FRAME: bool = true;
     const SERVICES: &'static [&'static str] = &["hypr"];
 
     fn view_affected_by(&self, changed: &'static str) -> bool {
@@ -1924,8 +1929,11 @@ impl Overlay for Dock {
         self.zones(up)
     }
 
-    fn frame_glass(&self, output: &str) -> Option<Vec<Rectangle>> {
-        Some(self.up.as_ref().filter(|u| u.output == output).map(|up| self.moving_glass(up)).unwrap_or_default())
+    /// Asked for right before the view, which is then drawn as far along.
+    fn frame_glass(&self, output: &str) -> Vec<Rectangle> {
+        let Some(up) = self.up.as_ref().filter(|u| u.output == output) else { return Vec::new() };
+        up.along.set(Some(up.slide.value()));
+        self.moving_glass(up)
     }
 
     fn blur_key(&self, output: &str) -> Option<u64> {
@@ -3085,7 +3093,9 @@ impl Dock {
                 container(stack(layers).width(Length::Fill).height(Length::Fill)).width(layer_w).height(Length::Fill)
             }
         };
-        widget::motion(root).offset(self.slide_off(up)).moving(self.lively(up)).into()
+        let slide_off = self.slide_off(up);
+        up.along.set(None);
+        widget::motion(root).offset(slide_off).moving(self.lively(up)).into()
     }
 
     /// An app's windows:
@@ -4801,9 +4811,6 @@ mod tests {
             let rest = dock.glass_region(&up);
             assert!(!rest.is_empty());
             assert_eq!(dock.moving_glass(&up), rest, "{position:?}: in its place");
-            // Nobody asks for the same surface's glass in another way.
-            let at = Geometry { anchor: Anchor::BOTTOM, margin: (0, 0, 0, 0), size: (1920, 400) };
-            assert!(Overlay::blur_region(&dock, "DP-1", at).is_none());
             let layer = match position {
                 core::DockPosition::Bottom => Size::new(dock.width("DP-1"), dock.layer_h()),
                 _ => Size::new(dock.sidebar_layer_w("DP-1"), dock.height("DP-1")),
@@ -4829,12 +4836,29 @@ mod tests {
                 assert!(dock.moving_glass(&up).is_empty(), "{position:?}: gone before the last frame, which may not come");
                 last = area(&rest);
             }
+            // On its way, the glass and the view after it are one place, whatever the time between.
+            up.slide = Glide { from: 1.0, to: 0.0, start: Instant::now(), ms: 400, curve: ease::linear };
             dock.up = Some(up);
-            assert_eq!(dock.frame_glass("DP-1"), Some(Vec::new()));
-            assert_eq!(dock.frame_glass("DP-2"), Some(Vec::new()), "the strip of another display");
+            let glass = dock.frame_glass("DP-1");
+            std::thread::sleep(Duration::from_millis(60));
+            let up = dock.up.as_ref().unwrap();
+            assert_eq!(dock.moving_glass(up), glass, "{position:?}: the same frame");
+            up.along.set(None);
+            assert_ne!(dock.moving_glass(up), glass, "{position:?}: the next one is further");
+            assert!(dock.frame_glass("DP-2").is_empty(), "the strip of another display");
             dock.up = None;
-            assert_eq!(dock.frame_glass("DP-1"), Some(Vec::new()));
+            assert!(dock.frame_glass("DP-1").is_empty());
         }
+    }
+
+    /// Its layer has one effect, that of its frames: a second ends the bar.
+    #[test]
+    fn nothing_else_asks_for_the_docks_glass() {
+        use lume_ui::palette::{is_popup_namespace, is_solid_namespace};
+        const { assert!(<Dock as Overlay>::GLASS_WITH_FRAME) };
+        assert!(!is_popup_namespace(Dock::NAMESPACE) && !is_solid_namespace(Dock::NAMESPACE));
+        let at = Geometry { anchor: Anchor::BOTTOM, margin: (0, 0, 0, 0), size: (1920, 400) };
+        assert!(Overlay::blur_region(&Dock::up_for_test(&["DP-1"]), "DP-1", at).is_none());
     }
 
     /// With the popups' material (F70) the cards over the plate are a part

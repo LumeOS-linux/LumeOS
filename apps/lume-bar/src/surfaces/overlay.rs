@@ -78,6 +78,10 @@ pub trait Overlay: Default + 'static {
     /// The shell piece it is (docs/pieces.md): no layers, subscription or
     /// IPC unless settings.json `rust_owns` lists it. None = always on.
     const PIECE: Option<&'static str> = None;
+    /// Its glass is [`Overlay::frame_glass`], and nothing else is ever asked
+    /// for it: a surface has one such effect, and a second is a protocol error,
+    /// which ends the bar.
+    const GLASS_WITH_FRAME: bool = false;
     /// Global shortcuts it answers, as `Surface::SHORTCUTS`: (name,
     /// description, verb, arg); a press reaches `ipc(verb, arg)`.
     const SHORTCUTS: &'static [(&'static str, &'static str, &'static str, &'static str)] = &[];
@@ -98,12 +102,10 @@ pub trait Overlay: Default + 'static {
     }
     /// Its glass on `output` where it moves with what is drawn: said as the
     /// view is made, it goes to the compositor in the commit of the very frame
-    /// that shows it, and one without the other is never on screen. An overlay
-    /// that has this leaves [`Overlay::blur_region`] at `None`: a surface has
-    /// one such effect, and asking for another is a protocol error. `None`:
-    /// its glass is that region.
-    fn frame_glass(&self, _output: &str) -> Option<Vec<Rectangle>> {
-        None
+    /// that shows it, and one without the other is never on screen. Only with
+    /// [`Overlay::GLASS_WITH_FRAME`].
+    fn frame_glass(&self, _output: &str) -> Vec<Rectangle> {
+        Vec::new()
     }
     /// A summary of [`Overlay::blur_region`] and [`Overlay::material_region`]
     /// on `output`: while it stays the same, the regions are neither asked
@@ -294,7 +296,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             // A key of its own: the material may come or go while it is up.
             let blur_key = self.overlay.blur_key(name).map(|key| (key, hidden || solid, bare));
             let known = blur_key.is_some() && self.windows.iter().any(|w| w.output == *name && w.blur_key == blur_key);
-            let blur = if known {
+            let blur = if known || O::GLASS_WITH_FRAME {
                 None
             } else if bare {
                 Some(Vec::new())

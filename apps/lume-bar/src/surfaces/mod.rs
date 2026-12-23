@@ -3221,8 +3221,9 @@ macro_rules! overlays {
             #[allow(unused_variables)]
             fn view<'a>(&'a self, id: window::Id, shared: &Shared<'a>) -> Option<Element<'a, Message>> {
                 $(if let Some(w) = self.$name.windows.iter().find(|w| w.id == id) {
-                    if let Some(glass) = self.$name.overlay.frame_glass(&w.output) {
-                        overlay::glass_with_frame(id, if w.hidden { Vec::new() } else { glass });
+                    if <$name::$ty as Overlay>::GLASS_WITH_FRAME {
+                        let glass = if w.hidden { Vec::new() } else { self.$name.overlay.frame_glass(&w.output) };
+                        overlay::glass_with_frame(id, glass);
                     }
                     if w.hidden {
                         return Some(widget::Space::new().into());
@@ -3359,7 +3360,7 @@ mod popover_tests {
         let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
         assert_eq!((glass(a), glass(b)), (None, None));
         let _ = (reg.overlays.view(a, &shared), reg.overlays.view(b, &shared));
-        let up = reg.overlays.dock.overlay.frame_glass("DP-1").expect("the Dock's glass is its frames'");
+        let up = reg.overlays.dock.overlay.frame_glass("DP-1");
         assert!(!up.is_empty() && glass(a).is_some_and(|g| g.blur == up && g.opaque.is_empty()));
         assert!(glass(b).is_some_and(|g| g.blur.is_empty()), "the strip has none, and says so");
         reg.overlays.dock.overlay.gone_for_test();
