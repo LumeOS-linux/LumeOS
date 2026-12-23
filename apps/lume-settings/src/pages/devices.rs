@@ -2103,9 +2103,12 @@ fn padded<'a>(content: impl Into<Element<'a, Msg>>, pad: f32) -> Element<'a, Msg
     widget::container(content).padding([pad, 0.0]).width(Length::Fill).into()
 }
 
-/// The first row of a part, a little taller than the others.
+/// The first row of a part, a little taller than the others, and as tall as its
+/// words in a large letter.
 fn tall<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
-    widget::container(content).center_y(54.0 - 2.0 * row_pad()).width(Length::Fill).into()
+    let strut = widget::Space::new().width(Length::Shrink).height(54.0 - 2.0 * row_pad());
+    let content = widget::container(widgets::words(content)).width(Length::Fill);
+    widget::row::with_children(vec![strut.into(), content.into()]).align_y(Alignment::Center).width(Length::Fill).into()
 }
 
 /// A card of what a part is, and what is chosen of it.
