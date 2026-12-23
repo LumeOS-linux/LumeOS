@@ -7,7 +7,8 @@ use cosmic::iced::{Alignment, Length, Subscription, Task};
 use cosmic::widget;
 
 use super::Ctx;
-use crate::widgets::{group, page, text, value_row};
+use crate::look::Look;
+use crate::widgets::{self, group, page, text, value_row};
 use lume_settings_core::sysinfo::SysInfo;
 
 pub struct Page {
@@ -56,7 +57,7 @@ impl Page {
         let dash = |s: &'a str| if s.is_empty() { "—" } else { s };
 
         let heading = |icon: &'static str, title: &'a str, caption: &'a str| -> Element<'a, Msg> {
-            widget::row::with_children(vec![
+            let row = widget::row::with_children(vec![
                 crate::icons::glyph(icon, 26.0, look.accent),
                 widget::column::with_children(vec![
                     text::<Msg>(title, 15.0, look.fg, Weight::Semibold).into(),
@@ -66,22 +67,28 @@ impl Page {
                 .into(),
             ])
             .spacing(12)
-            .align_y(Alignment::Center)
-            .height(33)
-            .into()
+            .align_y(Alignment::Center);
+            // In the new look its line grows with the letter.
+            if widgets::nevoa() { row.into() } else { row.height(33).into() }
+        };
+        // The heading and the facts under it: lines of their own heights in the new look.
+        let card = |rows: Vec<Element<'a, Msg>>, look: &Look| {
+            if !widgets::nevoa() {
+                return widgets::card_ruled(rows, 14.0, 10.0, look);
+            }
+            let line = |(i, row): (usize, Element<'a, Msg>)| widgets::line_least(row, if i == 0 { 56.0 } else { 36.0 });
+            widgets::card_lines(rows.into_iter().enumerate().map(line).collect(), look)
         };
 
         // AboutPage: both cards are padded 14 with explicit hairlines between
         // rows 10 px apart (not the auto-divided SettingsCard rows).
-        let system = crate::widgets::card_ruled(
+        let system = card(
             vec![
                 heading("computer", dash(&i.os_name), "Operating System"),
                 value_row("Kernel", dash(&i.kernel), look),
                 value_row("Window Manager", dash(&i.wm_version), look),
                 value_row("Uptime", dash(&i.uptime), look),
             ],
-            14.0,
-            10.0,
             look,
         );
 
@@ -104,7 +111,7 @@ impl Page {
 
         page(vec![
             crate::widgets::group_flush("System", system, look),
-            group("Hardware", crate::widgets::card_ruled(hw, 14.0, 10.0, look), look),
+            group("Hardware", card(hw, look), look),
             crate::widgets::wide_accent_button("Copy system info", "doc_on_doc", self.info.as_ref().map(|_| Msg::Copy), look),
             widget::Space::new().height(Length::Fixed(8.0)).into(),
         ])
