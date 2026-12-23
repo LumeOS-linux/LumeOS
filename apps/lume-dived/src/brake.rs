@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 
 use crate::actions::{MENU_OPEN, MENU_STAYED, lists_a_menu};
 use crate::daemon::{
-    Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -186,6 +186,7 @@ impl Brake {
             // `null`: this lume-comp does not tell.
             let menu = now.popup_window.as_ref().map(Option::is_some);
             update_wm_state(&mut st, now);
+            ask_what_opened(shared, &mut st);
             // Whether the user went to another window is known a moment later, and then this may go on or it is over.
             if may_go(&st, epoch).is_ok() && st.doubts_the_front().is_some() {
                 drop(st);
@@ -280,6 +281,9 @@ impl Brake {
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
+        if let Some((id, false)) = acts_on(action) {
+            st.keeps_off(id)?;
+        }
         if matches!(action, Action::Input { .. }) && st.looks_first() {
             // It was decided on a window that closed since.
             return Err(LOOK_AGAIN.into());
@@ -291,13 +295,31 @@ impl Brake {
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
+        if let Action::Input { ops, .. } = action {
+            let keys = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys) } else { None });
+            // Whoever clicks says so before, with the name of what it clicks.
+            let points = |op: &DiveInputOp| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. });
+            if !ops.iter().any(points) {
+                st.asks_for_a_window(keys.is_some_and(|keys| asks_for_a_window(keys)));
+            }
+        }
+        if matches!(action, Action::Window(_) | Action::Shortcut(_) | Action::Open) {
+            st.asks_for_a_window(false);
+        }
+        if let Some((id, true)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }))) {
+            st.puts_away(id);
+        }
         match action {
             Action::Lease => {}
             Action::Input { only, .. } => st.acts(Brings::This(only.id.clone())),
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
-            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Brings::This(id.clone())),
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
+                st.goes_to(id);
+                st.acts(Brings::This(id.clone()));
+            }
+            Action::Window(WmAction::FocusWorkspace { id }) => st.acts(Brings::Desktop(*id)),
             Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
-            Action::Open => st.acts(Brings::Opened(Vec::new())),
+            Action::Open => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
         let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
         Ok(Admitted { brake: self.clone(), ops, closes_menu })
@@ -326,6 +348,47 @@ impl Brake {
         self.check()?;
         cmd.spawn().map_err(|err| err.to_string())
     }
+}
+
+/// The window that `action` does something to, and whether to the whole of it. To go to a window does nothing to it.
+fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
+    match action {
+        Action::Input { only, .. } => Some((only.id.as_str(), false)),
+        Action::Element { on, .. } => Some((*on, false)),
+        Action::Window(
+            WmAction::CloseWindow { id }
+            | WmAction::MinimizeWindow { id }
+            | WmAction::MoveWindowToWorkspace { id, .. }
+            | WmAction::ToggleFloat { id }
+            | WmAction::ToggleFullscreen { id },
+        ) => Some((id.as_str(), true)),
+        // No `_`: an action that comes later has to say here which window it is on.
+        Action::Window(
+            WmAction::FocusWindow { .. }
+            | WmAction::RestoreWindow { .. }
+            | WmAction::FocusWorkspace { .. }
+            | WmAction::Exec { .. }
+            | WmAction::SetTheme { .. }
+            | WmAction::SetBlur { .. }
+            | WmAction::SetAnimations { .. }
+            | WmAction::SetOutputs { .. }
+            | WmAction::SetInput { .. }
+            | WmAction::SetDecorations { .. }
+            | WmAction::SetEdgeBarrier { .. }
+            | WmAction::MoveLayer { .. }
+            | WmAction::SetLayerCaptureHidden { .. },
+        )
+        | Action::Shortcut(_)
+        | Action::Lease
+        | Action::Open => None,
+    }
+}
+
+/// Whether these keys ask for another window of the program: Ctrl+N, and Ctrl+Shift+N.
+fn asks_for_a_window(keys: &[String]) -> bool {
+    let keys: Vec<String> = keys.iter().map(|key| key.trim().to_lowercase()).collect();
+    let ctrl = keys.iter().any(|key| ["ctrl", "control"].contains(&key.as_str()));
+    ctrl && keys.last().is_some_and(|key| key == "n") && keys.iter().all(|key| ["ctrl", "control", "shift", "n"].contains(&key.as_str()))
 }
 
 /// Whether a task of `epoch` may do anything at all.
