@@ -275,7 +275,16 @@ where
             viewport,
         );
 
-        if shell.is_event_captured() {
+        // lume: the area the pointer comes into takes the move for itself. The
+        // one it left hears of it all the same, or stays lit until the next
+        // move, and there may be none.
+        let left = matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+        ) && cursor.position().is_some()
+            && !cursor.is_over(layout.bounds());
+
+        if shell.is_event_captured() && !left {
             return;
         }
 
