@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The notifications in the new look (`nevoa`), as the approved screens
+//! `avisos` and `aviso-solto`: each card a sheet of its own on the wallpaper.
+//! What they say and do is `pill.rs`'s and `notifications.rs`'s, in both
+//! looks, which ask there which of the two to draw.
+
+use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::core::widget::Tree;
+use cosmic::iced::core::{Layout, Rectangle, Widget, layout, mouse, renderer};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
+use cosmic::widget::{self, container, text};
+use lume_ui::palette::{CardColors, Place, SheetColors, atop};
+use lume_ui::shell::button::{self as control, Kind, Size};
+use lume_ui::shell::sheet;
+use lume_ui::tokens;
+
+use super::pill::glyph;
+use crate::Look;
+use crate::surfaces::cc::nevoa::{Plate, pressable, square, veiled};
+
+/// A notification's corners.
+pub fn card_radius() -> f32 {
+    tokens::now().toast.radius
+}
+
+/// The day's and the calendar's.
+pub fn widget_radius() -> f32 {
+    tokens::now().glance.radius
+}
+
+/// Those of what is on a card: an icon's plate, a picture.
+pub fn icon_radius() -> f32 {
+    tokens::now().control.radius_small
+}
+
+/// The day that is today.
+pub fn today(look: &Look) -> (Color, Color) {
+    (look.mark.today, look.picture.ink)
+}
+
+/// What Focus is lit in while it is on.
+fn focus(look: &Look) -> (Color, Color) {
+    (look.mark.dnd, look.picture.ink)
+}
+
+/// The plate of a screenshot's icon.
+pub fn capture(look: &Look, failed: bool) -> (Color, Color) {
+    if failed { (look.window.close_hover, look.window.on_close) } else { (look.mark.capture, look.picture.ink) }
+}
+
+/// The colour of a sheet here.
+pub fn ground(look: &Look) -> Color {
+    if look.place == Place::Solid { look.sheet.solid } else { look.card.bg }
+}
+
+/// `look` with its sheets in `bg`, as opaque as they were: lume-comp reads it.
+fn grounded(look: &Look, bg: Color) -> Look {
+    let bg = Color { a: ground(look).a, ..bg };
+    Look { card: CardColors { bg, ..look.card }, sheet: SheetColors { solid: bg, ..look.sheet }, ..*look }
+}
+
+/// `content` on a sheet with corners of `radius`; `hot`, under the pointer.
+/// It casts a card's short shadows: the centre's stand one under another, and
+/// a sheet's wide ones would add up between them.
+pub fn card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> Element<'a, M> {
+    placed(look, content, radius, width, hot).low().into()
+}
+
+/// A [`card`] over the desktop by itself, with a sheet's shadows.
+pub fn loose<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> Element<'a, M> {
+    placed(look, content, radius, width, hot).into()
+}
+
+fn placed<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> sheet::Sheet<'a, M> {
+    let look = if hot { grounded(look, atop(look.row_veil, ground(look))) } else { *look };
+    sheet::sheet(look, |_| content).corners(radius).width(width)
+}
+
+/// The height of the row of actions, and its line.
+pub const FOOTER_H: f32 = 40.0;
+const FOOTER_SIDE: f32 = 8.0;
+const FOOTER_GAP: f32 = 6.0;
+
+/// The actions, under a line.
+pub fn footer<'a, M: 'static>(look: &Look, buttons: Vec<Element<'a, M>>) -> Element<'a, M> {
+    let row = widget::row::with_children(buttons).spacing(FOOTER_GAP).align_y(Alignment::Center).width(Length::Fill);
+    let row = container(row).padding(Padding { top: 5.0, right: FOOTER_SIDE, bottom: 8.0, left: FOOTER_SIDE }).width(Length::Fill);
+    widget::column::with_children(vec![rule(look), row.into()]).width(Length::Fill).into()
+}
+
+/// A line across a card.
+pub fn rule<'a, M: 'a>(look: &Look) -> Element<'a, M> {
+    let line = look.sheet.line;
+    container(widget::Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(line.into()),
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// `label` as much as an action holds of it, `count` of them on a card
+/// `card_w` wide: lume-ui's button does not shorten its own.
+pub fn short(label: &str, card_w: f32, count: usize) -> String {
+    let n = count.max(1) as f32;
+    let m = Size::Small.measures(tokens::now());
+    let room = (card_w - 2.0 * FOOTER_SIDE - (n - 1.0) * FOOTER_GAP) / n - 2.0 * m.pad_x;
+    let fits = |s: &str| lume_ui::text::width(s, cosmic::font::semibold(), lume_ui::text::px(m.text)) <= room;
+    if fits(label) {
+        return label.to_string();
+    }
+    let ends: Vec<usize> = label.char_indices().map(|(at, _)| at).collect();
+    let cut = |chars: usize| format!("{}\u{2026}", label[..ends[chars]].trim_end());
+    let most = (1..ends.len()).collect::<Vec<_>>().partition_point(|&chars| fits(&cut(chars)));
+    cut(most)
+}
+
+/// One of a card's actions.
+pub fn action<M: Clone + 'static>(look: &Look, label: String, kind: Kind, msg: Option<M>) -> Element<'static, M> {
+    control::button(label, look.on_sheet()).kind(kind).size(Size::Small).strong().width(Length::Fill).on_press_maybe(msg).into()
+}
+
+/// The chevron of a long body.
+pub fn chevron<M: Clone + 'static>(look: &Look, expanded: bool, msg: M) -> Element<'static, M> {
+    let name = if expanded { "chevron_up" } else { "chevron_down" };
+    let symbol = square(glyph(name, 10.0, look.fg_subtle), 16.0, 16.0);
+    veiled(look, symbol, None, look.fg_subtle, [tokens::now().control.radius_tiny; 4], msg).into()
+}
+
+/// The "×" over a card's corner.
+pub fn close<M: Clone + 'static>(look: &Look, side: f32, msg: M) -> Element<'static, M> {
+    let plate = Plate::raised(look).over(ground(look));
+    pressable(look, square(glyph("xmark", 9.0, plate.ink), side, side), plate, side / 2.0, msg)
+}
+
+/// A small sheet that is pressed: a symbol, a word, or both.
+pub fn capsule<M: Clone + 'static>(look: &Look, symbol: &'static str, size: f32, label: Option<&'static str>, on: bool, msg: M) -> Element<'static, M> {
+    const H: f32 = 24.0;
+    let (fill, ink) = if on { focus(look) } else { (ground(look), look.fg) };
+    let mut row = widget::row::with_capacity(2).spacing(5).align_y(Alignment::Center).push(glyph(symbol, size, ink));
+    if let Some(label) = label {
+        row = row.push(
+            text(label)
+                .size(lume_ui::text::px(11.0))
+                .font(cosmic::font::semibold())
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(ink)),
+        );
+    }
+    let content = if label.is_some() { container(row).height(H).padding([0, 10]).align_y(Alignment::Center) } else { square(row, H, H) };
+    let button = veiled(look, content, None, ink, [H / 2.0; 4], msg);
+    let look = if on { grounded(look, fill) } else { *look };
+    card(&look, button, H / 2.0, Length::Shrink, false)
+}
+
+/// The title over the list, on a small sheet: it reads on any wallpaper.
+pub fn title<'a, M: 'a>(look: &Look, label: &'a str) -> Element<'a, M> {
+    let label = text(label)
+        .size(lume_ui::text::px(15.0))
+        .font(cosmic::font::bold())
+        .wrapping(Wrapping::None)
+        .class(cosmic::style::Text::Color(look.fg));
+    card(look, container(label).height(30).padding([0, 13]).align_y(Alignment::Center), 15.0, Length::Shrink, false)
+}
+
+/// A group's name over its cards, on a small sheet: the centre opens over
+/// windows too, where the wallpaper says nothing of what is behind.
+pub fn group_name<'a, M: 'a>(look: &Look, name: String) -> Element<'a, M> {
+    const H: f32 = 24.0;
+    let label = lume_ui::text::emphasized(name, lume_ui::text::Style::Callout)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .class(cosmic::style::Text::Color(look.fg));
+    let label = container(label).height(H).padding([0, 10]).align_y(Alignment::Center);
+    card(look, label, H / 2.0, Length::Shrink, false)
+}
+
+/// The calendar's arrows and its Today.
+pub fn step<M: Clone + 'static>(look: &Look, symbol: &'static str, msg: M) -> Element<'static, M> {
+    let m = Size::Small.measures(tokens::now());
+    let content = container(glyph(symbol, 10.0, look.fg)).height(m.height).padding([0.0, m.pad_x]).align_y(Alignment::Center);
+    pressable(look, content, Plate::raised(look), m.radius, msg)
+}
+
+pub fn word<M: Clone + 'static>(look: &Look, label: &'static str, msg: M) -> Element<'static, M> {
+    control::button(label, look.on_sheet()).size(Size::Small).strong().on_press(msg).into()
+}
+
+/// A day of the calendar.
+pub fn day<M: Clone + 'static>(look: &Look, day: u32, is_today: bool, chosen: bool, msg: M) -> Element<'static, M> {
+    let (fill, ink) = if is_today {
+        let (fill, ink) = today(look);
+        (Some(fill), ink)
+    } else if chosen {
+        (Some(look.accent), look.control.on_accent)
+    } else {
+        (None, look.fg)
+    };
+    let font = if fill.is_some() {
+        cosmic::font::bold()
+    } else {
+        cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() }
+    };
+    let label = text(day.to_string()).size(lume_ui::text::px(12.0)).font(font).class(cosmic::style::Text::Color(ink));
+    veiled(look, square(label, 26.0, 26.0), fill, ink, [tokens::now().control.radius_tiny; 4], msg).into()
+}
+
+/// `content` on a plate of a card's icon.
+pub fn icon_plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, side: f32, fill: Color, radius: f32) -> Element<'a, M> {
+    square(content, side, side)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border { radius: radius.into(), ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// The cards behind a group's: the first whole, the second fainter. Each
+/// shows `peek` of its foot, and no more is drawn: through the glass of the
+/// card before it, all of it would be seen.
+pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool, peek: f32) -> Element<'a, M> {
+    let space = widget::Space::new().width(Length::Fill).height(height);
+    let blade = card(look, space, tokens::now().menu.card_radius, Length::Fill, false);
+    let blade = if second { widget::motion(blade).opacity(0.75).into() } else { blade };
+    Element::new(Foot { content: blade, shown: peek + FOOT_UNDER })
+}
+
+/// How far under the card before it a foot begins: as much as that one's
+/// corners leave open where the foot's side comes down.
+pub const FOOT_UNDER: f32 = 3.0;
+
+/// The last `shown` of `content`, which only looks: nothing in it is pressed.
+struct Foot<'a, M> {
+    content: Element<'a, M>,
+    shown: f32,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Foot<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> cosmic::iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::core::Renderer as _;
+        let b = layout.bounds();
+        let top = (b.y + b.height - self.shown).max(viewport.y);
+        let clip = Rectangle { y: top, height: (viewport.y + viewport.height - top).max(0.0), ..*viewport };
+        renderer.with_layer(clip, |renderer| {
+            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, &clip);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_action_is_cut_where_its_button_ends() {
+        assert_eq!(short("Snooze", 400.0, 2), "Snooze");
+        let long = "Remind me again tomorrow morning at nine o'clock";
+        let two = short(long, 400.0, 2);
+        let three = short(long, 400.0, 3);
+        assert!(two.ends_with('\u{2026}') && three.ends_with('\u{2026}'));
+        assert!(three.chars().count() < two.chars().count() && two.chars().count() < long.chars().count());
+        // Not in the middle of a letter, and never nothing.
+        assert!(short("Éé\u{1F600}ñ", 10.0, 3).ends_with('\u{2026}'));
+    }
+}

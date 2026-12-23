@@ -28,12 +28,12 @@ use lume_shell_core::notifications::{self, Command, Id, Notification, State};
 use lume_ui::anim::{self, ease};
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
+use super::notifications::nevoa;
 use super::notifications::pill::{self, CLOSE_OVERHANG, Msgs, Opts, PILL_H, Tokens};
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
 
 const DEFAULT_WIDTH: f32 = pill::CARD_W + CLOSE_OVERHANG;
 const SIDE: f32 = 10.0;
-const BLEED: f32 = 32.0;
 /// Between two groups; inside each box, so it collapses with the toast.
 const GAP: f32 = 4.0;
 /// Between the cards of an expanded group.
@@ -44,6 +44,11 @@ const TOAST_IN_MS: u64 = 290;
 const TOAST_OUT_MS: u64 = 200;
 const TOAST_EXPAND_MS: u64 = 240;
 const TOAST_SLIDE_X: f32 = 48.0;
+
+/// Room at the cards' left for their shadow.
+fn bleed() -> f32 {
+    super::bleed().0
+}
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -144,7 +149,7 @@ impl Overlay for Toasts {
         Geometry {
             anchor: Anchor::TOP | Anchor::RIGHT,
             margin: (top_margin, 0, 0, 0),
-            size: ((width + SIDE + BLEED) as u32, (screen.height * 0.85).round().max(PILL_H) as u32),
+            size: ((width + SIDE + bleed()) as u32, (screen.height * 0.85).round().max(PILL_H) as u32),
         }
     }
 
@@ -162,14 +167,14 @@ impl Overlay for Toasts {
                 let total = self.total_count(&keys);
                 let body = pill::card_height(latest) + pill::deck_peek_height(total);
                 if reveal > 0.01 {
-                    out.push(Rectangle::new(Point::new(BLEED, y), Size::new(width, body * reveal)));
+                    out.push(Rectangle::new(Point::new(bleed(), y), Size::new(width, body * reveal)));
                 }
             }
             return out;
         }
         if keys.len() > 1 && self.deck_expanded {
             // "Show less" pill header above expanded stack.
-            out.push(Rectangle::new(Point::new(BLEED, y), Size::new(width, 26.0)));
+            out.push(Rectangle::new(Point::new(bleed(), y), Size::new(width, 26.0)));
             y += 26.0 + 6.0;
         }
         for key in keys {
@@ -177,7 +182,7 @@ impl Overlay for Toasts {
             let reveal = self.reveal(t, now);
             let body = self.body_h(&key, t, now);
             if reveal > 0.01 {
-                out.push(Rectangle::new(Point::new(BLEED, y), Size::new(width, body * reveal)));
+                out.push(Rectangle::new(Point::new(bleed(), y), Size::new(width, body * reveal)));
             }
             y += (body + 2.0 + GAP) * reveal;
         }
@@ -192,7 +197,7 @@ impl Overlay for Toasts {
         let keys = self.keys_on(output);
         let mut y = self.top(output);
         let mut out = Vec::new();
-        let card_x = BLEED + CLOSE_OVERHANG;
+        let card_x = bleed() + CLOSE_OVERHANG;
         let card_w = self.card_w;
         if keys.len() > 1 && !self.deck_expanded {
             if let Some(key) = keys.first()
@@ -202,7 +207,7 @@ impl Overlay for Toasts {
                 if reveal > 0.15 {
                     let inner_h = pill::card_inner_height(latest) * reveal;
                     let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
-                    out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+                    out.extend(super::overlay::rounded_blur_rects(rect, pill::corner()));
                 }
             }
             return Some(out);
@@ -217,7 +222,7 @@ impl Overlay for Toasts {
             if reveal > 0.15 {
                 let inner_h = (body - CLOSE_OVERHANG).max(0.0) * reveal;
                 let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
-                out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+                out.extend(super::overlay::rounded_blur_rects(rect, pill::corner()));
             }
             y += (body + 2.0 + GAP) * reveal;
         }
@@ -314,6 +319,8 @@ impl Overlay for Toasts {
                     look,
                     &t,
                     Opts {
+                        card_w: self.card_w,
+                        loose: true,
                         count: total,
                         expanded: false,
                         can_expand: false,
@@ -351,7 +358,7 @@ impl Overlay for Toasts {
                 );
             }
             return container(widget::column::with_children(col).width(width))
-                .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
+                .padding(Padding { top: self.top(output), right: SIDE, left: bleed(), bottom: 0.0 })
                 .width(Length::Fill)
                 .align_x(Alignment::End)
                 .into();
@@ -375,6 +382,11 @@ impl Overlay for Toasts {
             )
             .interaction(cosmic::iced::mouse::Interaction::Pointer)
             .on_press(Msg::ToggleDeck);
+            let collapse_btn: Element<'a, Msg> = if super::kit::nevoa() {
+                nevoa::capsule(look, "chevron_up", 11.0, Some("Show less"), false, Msg::ToggleDeck)
+            } else {
+                collapse_btn.into()
+            };
             col.push(
                 container(collapse_btn)
                     .width(Length::Fill)
@@ -389,6 +401,8 @@ impl Overlay for Toasts {
         let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
         let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
         let mut busy = false;
+        // One under another, they cast what the centre's do.
+        let alone = keys.len() == 1;
         for key in keys {
             let Some((toast, latest)) = self.toast_of(&key) else { continue };
             let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { continue };
@@ -410,6 +424,8 @@ impl Overlay for Toasts {
                 look,
                 &t,
                 Opts {
+                    card_w: self.card_w,
+                    loose: alone,
                     count,
                     expanded: false,
                     can_expand: false,
@@ -439,6 +455,8 @@ impl Overlay for Toasts {
                         look,
                         &t,
                         Opts {
+                            card_w: self.card_w,
+                            loose: false,
                             count: 1,
                             expanded: false,
                             can_expand: false,
@@ -489,7 +507,7 @@ impl Overlay for Toasts {
             );
         }
         let body = container(widget::column::with_children(col).width(width))
-            .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
+            .padding(Padding { top: self.top(output), right: SIDE, left: bleed(), bottom: 0.0 })
             .width(Length::Fill)
             .align_x(Alignment::End);
         lume_ui::pace::paced(body, busy, |_| Msg::Tick)
@@ -505,7 +523,12 @@ impl Overlay for Toasts {
         } else {
             Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::Nothing)
         };
-        Subscription::batch([state, tick, thumbs])
+        let turns = if self.toasts.is_empty() || !super::kit::nevoa() {
+            Subscription::none()
+        } else {
+            Subscription::run(pill::turns).map(|()| Msg::Nothing)
+        };
+        Subscription::batch([state, tick, thumbs, turns])
     }
 }
 
@@ -591,7 +614,7 @@ impl Toasts {
             header + keys.iter().map(body).sum::<f32>()
         };
         let bottom = ((self.top(output) + cards) / STEP).ceil() * STEP;
-        vec![Rectangle::new(Point::ORIGIN, Size::new(self.toast_width() + SIDE + BLEED, bottom))]
+        vec![Rectangle::new(Point::ORIGIN, Size::new(self.toast_width() + SIDE + bleed(), bottom))]
     }
 
     fn top(&self, _output: &str) -> f32 {
@@ -1018,7 +1041,7 @@ mod tests {
         t.card_w = 520.0;
         assert_eq!(t.toast_width(), 520.0 + CLOSE_OVERHANG);
         let screen = Screen { name: "DP-1".into(), width: 1920.0, height: 1080.0, bar: true, focused: true };
-        assert_eq!(t.geometry(&screen).size.0, (520.0 + CLOSE_OVERHANG + SIDE + BLEED) as u32);
+        assert_eq!(t.geometry(&screen).size.0, (520.0 + CLOSE_OVERHANG + SIDE + bleed()) as u32);
         let h = t.body_h("cal", &t.toasts["cal"], now);
         assert_eq!(h, pill::card_height(&action_n));
 

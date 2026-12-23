@@ -6,7 +6,7 @@
 //! ```
 
 use cosmic::Element;
-use cosmic::iced::{Background, Border, Color, Length, Padding};
+use cosmic::iced::{Background, Border, Color, Length, Padding, Shadow};
 use cosmic::widget::container;
 use lume_tokens::Set;
 
@@ -20,7 +20,7 @@ use crate::tokens;
 /// its surface draws with ([`crate::tone::look_for`]).
 pub fn sheet<'a, M: 'a, E: Into<Element<'a, M>>>(palette: Palette, content: impl FnOnce(Palette) -> E) -> Sheet<'a, M> {
     let palette = palette.on_sheet();
-    Sheet { content: content(palette).into(), palette, padding: Padding::ZERO, width: Length::Shrink, corners: None }
+    Sheet { content: content(palette).into(), palette, padding: Padding::ZERO, width: Length::Shrink, corners: None, low: false }
 }
 
 /// See [`sheet`].
@@ -31,6 +31,7 @@ pub struct Sheet<'a, M> {
     padding: Padding,
     width: Length,
     corners: Option<f32>,
+    low: bool,
 }
 
 impl<'a, M: 'a> Sheet<'a, M> {
@@ -59,11 +60,19 @@ impl<'a, M: 'a> Sheet<'a, M> {
         self
     }
 
+    /// Casting only what a card does, for sheets one under the other, whose
+    /// own shadows would add up between them. In `hoje` it is as any other.
+    #[must_use]
+    pub fn low(mut self) -> Self {
+        self.low = true;
+        self
+    }
+
     pub fn view(self) -> Element<'a, M> {
         let (set, p) = (tokens::now(), self.palette);
         let content = inked(self.content, self.padding, self.width, &p);
         let bg = if p.nevoa && p.place == Place::Solid { p.sheet.solid } else { p.card.bg };
-        drawn(set, &p, content, self.corners.unwrap_or(set.sheet.radius), bg)
+        framed_as(set, &p, content, self.corners.unwrap_or(set.sheet.radius), bg, self.low)
     }
 }
 
@@ -83,6 +92,10 @@ fn inked<'a, M: 'a>(content: Element<'a, M>, padding: Padding, width: Length, p:
 
 /// The sheet itself: its panel, its line and its shadows.
 pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius: f32, bg: Color) -> Element<'a, M> {
+    framed_as(set, p, content, radius, bg, false)
+}
+
+fn framed_as<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius: f32, bg: Color, low: bool) -> Element<'a, M> {
     let (t, c) = (&set.sheet, &p.sheet);
     if !p.nevoa {
         // As the popups are framed: by the glass, or by their card.
@@ -94,11 +107,22 @@ pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, 
     // No rim: over the panel it would be a second line, more opaque than the
     // sheet.
     let frame = FrameColors::line(c.line);
-    let k = p.glass.map_or(1.0, |g| shade_share(g.opacity / set.popup_glass.opacity, popup_shadow_ceiling(g.opacity), c.shadow.a, c.contact.a));
+    let [wide, contact] = cast(set, p, low);
+    framed(content, bg, radius, frame, wide).and_shadow(contact).into()
+}
+
+/// The two shadows of a sheet of `nevoa`, or of a `low` one, a card's: on
+/// glass, only as dark as lume-comp takes for shadow.
+fn cast(set: &Set, p: &Palette, low: bool) -> [Shadow; 2] {
+    let (t, c) = (&set.sheet, &p.sheet);
+    let (wide, contact) = if low { (c.card_shadow, c.card_contact) } else { (c.shadow, c.contact) };
+    let k = p.glass.map_or(1.0, |g| shade_share(g.opacity / set.popup_glass.opacity, popup_shadow_ceiling(g.opacity), wide.a, contact.a));
     let shade = |color: Color| Color { a: color.a * k, ..color };
-    framed(content, bg, radius, frame, shadow(t.shadow_y, t.shadow_blur, shade(c.shadow)))
-        .and_shadow(shadow(t.contact_y, t.contact_blur, shade(c.contact)))
-        .into()
+    if low {
+        [shadow(t.card_shadow_y, t.card_shadow_blur, shade(wide)), shadow(t.card_contact_y, t.card_contact_blur, shade(contact))]
+    } else {
+        [shadow(t.shadow_y, t.shadow_blur, shade(wide)), shadow(t.contact_y, t.contact_blur, shade(contact))]
+    }
 }
 
 /// How much of its two shadows a sheet of glass keeps: as much as it is
@@ -257,6 +281,25 @@ mod tests {
                 let a = opacity(x, y);
                 assert!(deep < 0.75 || a >= middle - 0.03, "dark {dark}, {deep:.2} px in: {a:.2}, the sheet {middle:.2}");
                 assert!(deep < 2.0 || (a - middle).abs() <= 0.02, "dark {dark}, {deep:.2} px in: {a:.2}, the sheet {middle:.2}");
+            }
+        }
+    }
+
+    /// The values are the drawing's, of a card and of a sheet.
+    #[test]
+    fn a_low_sheet_casts_what_a_card_does_and_no_more_than_glass_takes() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let solid = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
+            assert_eq!(cast(&set, &solid, true), plate(&set, &solid).shadows, "dark {dark}");
+            let of = |low: bool| cast(&set, &solid, low).map(|s| (s.offset.y, s.blur_radius));
+            assert_eq!((of(false), of(true)), ([(18.0, 44.0), (1.0, 2.0)], [(3.0, 9.0), (1.0, 1.5)]));
+            for opacity in [0.2, 0.55, set.popup_glass.opacity, 1.0] {
+                let glass = solid.with_popup_material(Some(opacity)).popup_look_of(&set, solid.popup_tone());
+                for low in [true, false] {
+                    let [wide, contact] = cast(&set, &glass, low).map(|s| s.color.a);
+                    assert!(at_edge(wide, contact) <= popup_shadow_ceiling(opacity) + 1e-4, "dark {dark}, low {low}, at {opacity}");
+                }
             }
         }
     }

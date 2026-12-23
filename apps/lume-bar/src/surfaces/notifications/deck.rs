@@ -9,7 +9,7 @@
 //!   from inset stacked blades (`0.942` / `0.884` / `0.84`) up to `1.0` around
 //!   the visual card's bottom-center while lifting smoothly out of recessed
 //!   ambient-occlusion shadow.
-//! - The group header (`App   ^ Mostrar menos  ×`) emerges softly from behind
+//! - The group header (`App   ^ Show less  ×`) emerges softly from behind
 //!   the lead card's top edge on expand and tucks cleanly behind it on collapse.
 //! - Mid-flight clicks preserve each spring's exact position and velocity for
 //!   zero-stutter interruption.
@@ -22,7 +22,8 @@ use cosmic::iced::advanced::widget::tree::{self, Tree};
 use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
 use cosmic::iced::{Background, Border, Color, Event, Length, Point, Rectangle, Size, Transformation, Vector};
 
-use super::pill::{CLOSE_OVERHANG, PEEK_H, PEEK_H2, RADIUS};
+use super::pill::{self, CLOSE_OVERHANG, PEEK_H, PEEK_H2};
+use crate::surfaces::kit;
 
 /// Exact analytical damped harmonic oscillator (`0.0` = collapsed, `1.0` = expanded).
 ///
@@ -472,7 +473,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             }
         }
 
-        // 2. Group header ("Mostrar menos" & clear-group ×)
+        // 2. Group header ("Show less" & clear-group ×)
         if self.p_header > 0.25 {
             let hdr_cursor = if occluded { mouse::Cursor::Unavailable } else { cursor };
             let hdr_over = hdr_cursor.is_over(hdr_layout.bounds());
@@ -673,7 +674,8 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             // Behind the lead card, only the band its rounded foot leaves
             // open is drawn: through the lead card's glass, the older card's
             // opaque frame would show.
-            let behind = (card0_bounds.y + card0_bounds.height - RADIUS).max(card0_visual_top);
+            let under = if kit::nevoa() { super::nevoa::FOOT_UNDER } else { pill::corner() };
+            let behind = (card0_bounds.y + card0_bounds.height - under).max(card0_visual_top);
             let layer_clip = if visual_top < behind && pi_clamped < 0.95 {
                 let top = behind.max(viewport.y);
                 let bottom = viewport.y + viewport.height;
@@ -694,6 +696,8 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
                 2 => if self.dark { 0.38 } else { 0.13 },
                 _ => if self.dark { 0.44 } else { 0.16 },
             };
+            // The new look's are only fainter, not shaded.
+            let rest_dim = if kit::nevoa() { 0.0 } else { rest_dim };
             let depth_dim = rest_dim * (1.0 - pi_clamped).powf(1.25);
 
             renderer.with_layer(layer_clip, |renderer| {
@@ -748,7 +752,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: quad_bounds,
-                                border: Border { radius: RADIUS.into(), ..Default::default() },
+                                border: Border { radius: pill::corner().into(), ..Default::default() },
                                 ..Default::default()
                             },
                             Background::Color(shade),
