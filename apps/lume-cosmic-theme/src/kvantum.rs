@@ -20,7 +20,10 @@ pub fn settings(set: &Set, look: &Look) -> Result<String, String> {
 }
 
 pub fn drawing(look: &Look) -> Result<String, String> {
-    if look.dark { recolour(look, SVG_DARK, &DARK) } else { recolour(look, SVG_LIGHT, &LIGHT) }
+    let drawn = if look.dark { recolour(look, SVG_DARK, &DARK) } else { recolour(look, SVG_LIGHT, &LIGHT) }?;
+    // Whose it is goes in a <desc>: the mark has a -- in it, which no comment may.
+    let root = drawn.find("<svg").and_then(|at| drawn[at..].find('>').map(|end| at + end + 1)).ok_or("a drawing without its <svg>")?;
+    Ok(format!("{}\n  <desc>{MARK}</desc>{}", &drawn[..root], &drawn[root..]))
 }
 
 /// Not a colour that shows (a hint, a shadow of black): as it is.

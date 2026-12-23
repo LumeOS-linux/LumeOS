@@ -24,13 +24,12 @@ XSETTINGS="$HOME/.config/xsettingsd/xsettingsd.conf"
 # was before. What stays running (Nautilus) is started without the lock.
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/lume-accent-sync.$UID.lock" && flock -w 20 9 || true
 
-# Whether what is at $1 was written here: a drawing of Kvantum's has no mark,
-# and is only ever in a folder of its own.
-ours() { [[ "$1" == */Kvantum/LumeOS/*.svg ]] || grep -qs 'lume-accent-sync' "$1"; }
+# Whether what is at $1 was written here.
+ours() { grep -qs 'lume-accent-sync' "$1"; }
 
 # Whether it was written by the look, which says so in words of its own: the
 # accent alone, of today's builds, is ours and is not the look's.
-of_the_look() { [[ "$1" == */Kvantum/LumeOS/*.svg ]] || grep -qsF 'lume-cosmic-theme --file' "$1"; }
+of_the_look() { grep -qsF 'lume-cosmic-theme --file' "$1"; }
 
 # Without a choice in LumeOS, only what LumeOS wrote is written again: these
 # files may hold one made elsewhere.
@@ -89,11 +88,12 @@ with_import() {
 
 # ----------------------------------------------------------- the new look ----
 
-# libadwaita reads gtk.css alone, and what comes last in it counts: the look is
+# GTK reads gtk.css alone, and what comes last in it counts: the look is
 # asked for by one line of ours at the end, over whatever is written by hand or
 # by an older LumeOS above. That file is its owner's: the line is all that is
 # ever put in it, and all that is taken out.
-GTK4_CSS=.config/gtk-4.0/gtk.css
+GTK_CSS=(.config/gtk-4.0/gtk.css .config/gtk-3.0/gtk.css)
+is_gtk_css() { [[ " ${GTK_CSS[*]} " == *" $1 "* ]]; }
 LOOK_IMPORT='@import url("accent.css"); /* lume-accent-sync: LumeOS'"'"'s look, last so that it counts */'
 
 # Whether gtk.css already asks for accent.css after all its rules.
@@ -189,8 +189,10 @@ keep_before() {
         for path in "$@"; do
             keep_one "$tmp" "$path" || exit 1
         done
-        # Of this one, only whether it was there.
-        [[ -e "$HOME/$GTK4_CSS" ]] || keep_one "$tmp" "$GTK4_CSS" || exit 1
+        # Of these, only whether they were there.
+        for path in "${GTK_CSS[@]}"; do
+            [[ -e "$HOME/$path" ]] || keep_one "$tmp" "$path" || exit 1
+        done
         for place in gsettings "${INIS[@]}" "$XSETTINGS" "$KVANTUM"; do
             printf '%s\t%s\n' "$place" "$(name_in "$place")" >> "$tmp/names" || exit 1
         done
@@ -219,16 +221,18 @@ through_link() { at_home "$1" || echo "lume-accent-sync: $HOME/$1 is a link: it 
 # cannot be put back keeps the copy, for the next time.
 undo() {
     [[ -d "$BEFORE" ]] || return 0
-    local path to failed=0 left=0 place name css="$HOME/$GTK4_CSS" aside
+    local path to failed=0 left=0 place name css aside
     local looks=()
-    if grep -qsxF -- "$LOOK_IMPORT" "$css"; then
-        through_link "$GTK4_CSS"
+    for path in "${GTK_CSS[@]}"; do
+        css="$HOME/$path"
+        grep -qsxF -- "$LOOK_IMPORT" "$css" || continue
+        through_link "$path"
         put "$css" without_look "$css" || failed=1
         # Ours alone: there was no file.
-        [[ -s "$css" ]] || ! grep -qxF -- "$GTK4_CSS" "$BEFORE/absent" || rm -f -- "$css" || failed=1
-    fi
+        [[ -s "$css" ]] || ! grep -qxF -- "$path" "$BEFORE/absent" || rm -f -- "$css" || failed=1
+    done
     while IFS= read -r path; do
-        [[ -n "$path" && "$path" != "$GTK4_CSS" ]] || continue
+        [[ -n "$path" ]] && ! is_gtk_css "$path" || continue
         to="$HOME/$path"
         sweep "$to"
         [[ -e "$to" ]] || continue
@@ -293,7 +297,8 @@ stays_home() {
         echo "lume-accent-sync: $HOME/$path is a link to $(readlink -m -- "$HOME/$path"), outside your own settings: the look is not written, there or anywhere. For it, make $(dirname "$HOME/$path") a folder of its own" >&2
         return 1
     done <<< "$files
-gtk.css $GTK4_CSS"
+gtk.css ${GTK_CSS[0]}
+gtk.css ${GTK_CSS[1]}"
 }
 
 # write_look <tool>: the look's files, all of them or none. Each is made in
@@ -335,9 +340,10 @@ write_look() {
         undo || true
         return 1
     fi
-    local css="$HOME/$GTK4_CSS"
-    if ! import_is_last "$css" && may_write "$css"; then put "$css" with_look "$css" || true; fi
-    pick_names || true
+    local css
+    for css in "${GTK_CSS[@]/#/$HOME/}"; do
+        if ! import_is_last "$css" && may_write "$css"; then put "$css" with_look "$css" || true; fi
+    done
 }
 
 if [[ "${1:-}" == --undo ]]; then
