@@ -10,7 +10,8 @@ use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
 use crate::relief::{Relief, relief};
-use crate::shell::{button, sheet};
+use crate::shell::fit::tall;
+use crate::shell::{button, focus, sheet};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -88,10 +89,8 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
         if let Some(detail) = self.detail {
             words = words.push(text::subheadline(detail).class(cosmic::style::Text::Color(shown(p.fg_subtle))));
         }
-        // At least as tall as the token says: an unseen strut beside it.
-        let strut = widget::Space::new().width(0).height(t.row_min_h - 2.0 * t.row_pad[0]);
         let row = widget::row::with_capacity(4).push_maybe(self.leading).push(words).push_maybe(self.trailing);
-        let row = widget::row::with_capacity(2).push(strut).push(row.spacing(t.row_gap).align_y(Alignment::Center)).align_y(Alignment::Center);
+        let row = tall(set.nevoa(), t.row_min_h - 2.0 * t.row_pad[0], row.spacing(t.row_gap).align_y(Alignment::Center));
         let content = container(row).padding(t.row_pad).width(Length::Fill);
         let Some(message) = self.on_press.filter(|_| self.enabled) else { return content.into() };
         let (hover, pressed) = (p.control.fill, p.control.fill_2);
@@ -105,7 +104,7 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
             }
             s
         };
-        widget::button::custom(content)
+        let row = widget::button::custom(content)
             .padding(0)
             .width(Length::Fill)
             .class(cosmic::style::Button::Custom {
@@ -114,8 +113,8 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
                 hovered: Box::new(move |focused, _| style(Some(hover), focused)),
                 pressed: Box::new(move |focused, _| style(Some(pressed), focused)),
             })
-            .on_press(message)
-            .into()
+            .on_press(message);
+        focus::ring(row, corners, &p).inside().into()
     }
 }
 
@@ -166,5 +165,27 @@ impl<'a, M: Clone + 'static> Group<'a, M> {
 impl<'a, M: Clone + 'static> From<Group<'a, M>> for Element<'a, M> {
     fn from(g: Group<'a, M>) -> Self {
         g.view()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::fit::tests::laid;
+
+    #[test]
+    fn in_nevoa_a_row_is_at_least_as_tall_as_the_token_says() {
+        let set = tokens::now();
+        let t = &set.group;
+        let p = Palette::of(set, false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+        let of = |high: f32| row::<()>("Wi").trailing(widget::Space::new().width(20).height(high));
+        let low = laid(of(4.0).view(&p, Radius::default()), 300.0).size();
+        assert_eq!(low.width, 300.0);
+        if set.nevoa() {
+            assert_eq!(low.height, t.row_min_h);
+        } else {
+            assert!(low.height < t.row_min_h, "as it is seen: {}", low.height);
+        }
+        assert_eq!(laid(of(60.0).view(&p, Radius::default()), 300.0).size().height, 60.0 + 2.0 * t.row_pad[0]);
     }
 }

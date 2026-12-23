@@ -662,7 +662,23 @@ cleanup_tmp() {
     rm -rf "$WORK_TMP"
   fi
 }
-trap cleanup_tmp EXIT
+
+# Its installer failed, and could not undo itself either (its exit code 70).
+LOGIN_BROKEN=0
+LOGIN_BROKEN_SAYS="The login screen is only half installed: do NOT restart before asking for help"
+
+# However it ends, also by a later step that fails: the last thing said, so
+# that nothing above it hides it, and never a success.
+at_exit() {
+  local rc=$?
+  cleanup_tmp || true
+  if [[ "$LOGIN_BROKEN" -eq 1 ]]; then
+    err "$LOGIN_BROKEN_SAYS"
+    [[ "$rc" -ne 0 ]] || rc=1
+  fi
+  exit "$rc"
+}
+trap at_exit EXIT
 
 BIN_SRC_DIR=""
 ASSETS_ROOT="${SCRIPT_DIR}"
@@ -1255,13 +1271,34 @@ install_greeter() {
   if [[ -x "${BIN_DIR}/lume-greeter" ]]; then
     greeter_bin="${BIN_DIR}/lume-greeter"
   fi
-  if [[ $EUID -eq 0 ]]; then
-    LUME_COMP_BIN="$comp_bin" LUME_GREETER_BIN="$greeter_bin" "$greeter_script"
-  elif has_cmd sudo; then
-    sudo env "LUME_COMP_BIN=$comp_bin" "LUME_GREETER_BIN=$greeter_bin" "$greeter_script"
-  else
-    warn "Root privileges required to install greetd/lume-greeter; run: sudo env LUME_COMP_BIN=\"${comp_bin}\" LUME_GREETER_BIN=\"${greeter_bin}\" ${greeter_script}"
+  [[ -x "$comp_bin" && -x "$greeter_bin" ]] || { warn "Greeter skipped: lume-comp or lume-greeter is not built"; return 0; }
+  has_cmd patchelf || { warn "Greeter skipped: patchelf is not installed"; return 0; }
+  # The library lume-comp was built with goes along with it.
+  local display_info
+  display_info="$(ldd "$comp_bin" 2>/dev/null | sed -n 's/^[[:space:]]*libdisplay-info[^ ]* => \(\/[^ ]*\) .*/\1/p' || true)"
+  [[ -f "$display_info" ]] || { warn "Greeter skipped: the libdisplay-info of ${comp_bin} is not installed"; return 0; }
+  # The installer only takes binaries from a package directory with MD5SUMS.
+  local pkg
+  pkg="$(mktemp -d)"
+  if ! "${ASSETS_ROOT}/scripts/greeter/make-package.sh" "$pkg" "$comp_bin" "$greeter_bin" "$display_info"; then
+    rm -rf "$pkg"
+    warn "Greeter skipped: its package could not be made"
+    return 0
   fi
+  local as_root=()
+  if [[ $EUID -ne 0 ]]; then
+    has_cmd sudo || { warn "Root privileges required to install greetd/lume-greeter; run: sudo ${pkg}/install-greeter.sh"; return 0; }
+    as_root=(sudo)
+  fi
+  # It undoes what it did when it fails, and says why.
+  local rc=0
+  "${as_root[@]}" "${pkg}/install-greeter.sh" || rc=$?
+  case $rc in
+    0) ;;
+    70) LOGIN_BROKEN=1; err "$LOGIN_BROKEN_SAYS" ;;
+    *) warn "The login screen was not installed; the one in use stays" ;;
+  esac
+  rm -rf "$pkg"
 }
 
 # --- Optional components ----------------------------------------------------

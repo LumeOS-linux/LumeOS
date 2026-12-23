@@ -117,11 +117,19 @@ impl Sim {
     }
 
     fn event(&mut self, event: Event) {
+        self.event_read(event, None);
+    }
+
+    /// `read` looks at the widgets once they have the event.
+    fn event_read(&mut self, event: Event, read: Option<&mut Reader>) {
         let mut messages = Vec::new();
         let mut ui =
             UserInterface::build(Application::view(&self.app), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
         let cursor = mouse::Cursor::Available(Point::new(500.0, 400.0));
         let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
+        if let Some(read) = read {
+            ui.operate(&self.renderer, read);
+        }
         self.cache = ui.into_cache();
         for message in messages {
             self.send(message);
@@ -148,11 +156,12 @@ impl Sim {
         self.event(Event::Mouse(mouse::Event::WheelScrolled { delta }));
         self.now = self.now.max(Instant::now());
         let (mut was, mut still) = (f32::NAN, 0);
-        // The end of the glide goes a pixel in some frames.
+        // The end of the glide goes a pixel in some frames. No longer than it
+        // takes: the app is told soon after.
         while still < 4 {
-            self.frame(Duration::from_millis(16));
+            self.now += Duration::from_millis(16);
             let mut reader = Reader::default();
-            self.operate(&mut reader);
+            self.event_read(Event::Window(core_window::Event::RedrawRequested(self.now)), Some(&mut reader));
             let at = reader.items.expect("the listing");
             still = if at == was { still + 1 } else { 0 };
             was = at;
@@ -162,6 +171,16 @@ impl Sim {
 
     fn key(&mut self, key: Named) -> f32 {
         self.send(Message::Key(Modifiers::empty(), Key::Named(key)));
+        self.at()
+    }
+
+    /// A key pressed `times` over, each one drawn: where the listing gets to.
+    fn keys(&mut self, key: Named, times: usize) -> f32 {
+        for _ in 0..times {
+            self.send(Message::Key(Modifiers::empty(), Key::Named(key)));
+            self.now = self.now.max(Instant::now());
+            self.frame(Duration::from_millis(70));
+        }
         self.at()
     }
 
@@ -202,10 +221,8 @@ fn the_keys_scroll_every_tab() {
             }
             assert!(sim.key(Named::End) > 5000.0, "{view:?}, tab {tab}: End");
             assert!(sim.key(Named::Home) < 60.0, "{view:?}, tab {tab}: Home");
-            for _ in 0..30 {
-                sim.key(Named::ArrowDown);
-            }
-            assert!(sim.at() > 300.0, "{view:?}, tab {tab}: the arrows went to {}", sim.at());
+            let at = sim.keys(Named::ArrowDown, 30);
+            assert!(at > 300.0, "{view:?}, tab {tab}: the arrows went to {at}");
         }
     }
 }
@@ -231,10 +248,7 @@ fn a_tab_is_where_it_was_left() {
         let first = sim.key(Named::End);
         sim.open(view, 400);
         assert_eq!(sim.at(), 0.0, "{view:?}: a new tab");
-        for _ in 0..30 {
-            sim.key(Named::ArrowDown);
-        }
-        let second = sim.at();
+        let second = sim.keys(Named::ArrowDown, 30);
         assert!(second > 300.0 && second < first);
         for (tab, at) in [(0, first), (1, second), (0, first), (1, second)] {
             sim.send(Message::TabActivate(tab));
@@ -409,7 +423,7 @@ fn the_keys_and_the_rubber_band_ask_for_the_thumbnails_they_get_to() {
             let mut sim = open(view);
             let far = (0..600).find(|&pos| !asked(&sim, pos)).unwrap();
             while sim.app.tab().cursor.unwrap() < far {
-                sim.key(Named::ArrowDown);
+                sim.keys(Named::ArrowDown, 5);
             }
             assert!(asked(&sim, far), "{view:?}: the arrows");
         }

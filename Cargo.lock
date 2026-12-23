@@ -5739,6 +5739,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-greeter"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "image",
+ "libc",
+ "libcosmic",
+ "lume-tokens",
+ "lume-ui",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zbus 5.19.0",
+ "zeroize",
+]
+
+[[package]]
 name = "lume-hints"
 version = "0.1.0"
 dependencies = [
@@ -5816,6 +5833,7 @@ dependencies = [
  "libc",
  "libcosmic",
  "log",
+ "lume-tokens",
  "lume-ui",
  "serde_json",
  "tokio",

@@ -1094,6 +1094,9 @@ impl Page {
             .width(Length::Fill)
             .into()
         } else {
+            let asks = widget::row::with_children(vec![segmented.into(), expand_btn]).spacing(8).align_y(Alignment::Center);
+            // With large letters the button goes under, not out of the card.
+            let asks: Element<'a, Msg> = if crate::widgets::nevoa() { asks.wrap().vertical_spacing(8.0).into() } else { asks.into() };
             let meta = widget::container(
                 widget::column::with_children(vec![
                     text::<Msg>(name, 14.5, look.fg, Weight::Semibold)
@@ -1105,10 +1108,7 @@ impl Page {
                         .width(Length::Fill)
                         .into(),
                     widget::Space::new().height(Length::Fixed(8.0)).into(),
-                    widget::row::with_children(vec![segmented.into(), expand_btn])
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into(),
+                    asks,
                 ])
                 .spacing(3)
                 .width(Length::Fill),

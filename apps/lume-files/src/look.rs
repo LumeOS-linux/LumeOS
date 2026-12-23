@@ -183,13 +183,16 @@ fn quiet(text: widget::Text<'_, cosmic::Theme, cosmic::Renderer>) -> Element<'_,
 pub fn tick<'a>(checked: bool, label: impl Into<Cow<'a, str>>, message: impl Fn(bool) -> Message + 'static) -> Element<'a, Message> {
     let label = label.into();
     if nevoa() {
-        let mut tick = lume_ui::shell::checkbox::checkbox(checked, palette()).on_toggle(message(!checked));
-        if !label.is_empty() {
-            tick = tick.label(label);
-        }
-        return tick.view();
+        let bare = label.is_empty();
+        let tick = lume_ui::shell::checkbox::checkbox(checked, label, palette()).on_toggle(message(!checked));
+        return if bare { tick.bare().view() } else { tick.view() };
     }
     widget::checkbox(checked).label(label).on_toggle(message).into()
+}
+
+/// The new look's box alone, where `name` is written by it already.
+pub fn bare_tick<'a>(checked: bool, name: impl Into<Cow<'a, str>>, message: impl Fn(bool) -> Message + 'static) -> Element<'a, Message> {
+    lume_ui::shell::checkbox::checkbox(checked, name, palette()).bare().on_toggle(message(!checked)).view()
 }
 
 /// How far along something is, 0 to 1.

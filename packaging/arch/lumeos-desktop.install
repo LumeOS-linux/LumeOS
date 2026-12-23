@@ -45,38 +45,41 @@ _disable_user_units() {
   fi
 }
 
-_print_greeter_hint() {
+_print_hint() {
   cat <<'EOF'
 ==> LumeOS desktop installed.
 ==> Default systemd user units were applied via /usr/lib/systemd/user-preset/90-lumeos.preset.
-==> Greeter cache permissions (/var/cache/lume-greeter) are managed by tmpfiles.d.
 ==>
-==> To enable the LumeOS login screen (greetd + lume-greeter) without overwriting
-==> an existing display manager automatically:
-==>   sudo install -Dm644 /usr/share/lumeos/greeter/greetd.config.toml /etc/greetd/config.toml && sudo systemctl enable greetd.service
-==>
-==> If another display manager (e.g. sddm, gdm, lightdm) is already enabled, either
-==> select "LumeOS (lume-comp)" from it or disable it first:
-==>   sudo systemctl disable <display-manager>.service
+==> Select "LumeOS (lume-comp)" in your display manager (sddm, gdm, lightdm, greetd).
 ==>
 ==> Run `lume-doctor` inside your session to verify portals, fonts, and GPU/Vulkan.
 EOF
 }
 
+# greetd still set to start the login screen, which this package does not
+# have: the next boot would only show a text console.
+_warn_greetd() {
+  local script
+  script="$(grep -Eo '/usr/(local/)?bin/lume-greeter-session' /etc/greetd/config.toml 2>/dev/null | head -n1)"
+  if [[ -n "$script" && ! -e "$script" ]]; then
+    cat <<'EOF'
+==> WARNING: /etc/greetd/config.toml references lume-greeter-session, which is not there.
+==> Before rebooting, switch greetd back to agreety (or disable greetd and enable another DM):
+==>   sudo sed -i 's|command = ".*lume-greeter-session"|command = "agreety --cmd /bin/sh"|' /etc/greetd/config.toml
+==>   # or: sudo systemctl disable greetd.service && sudo systemctl enable <display-manager>.service
+EOF
+  fi
+}
+
 post_install() {
   _preset_user_units
-  _print_greeter_hint
+  _print_hint
 }
 
 post_upgrade() {
   # Do not re-run `systemctl --global preset/enable` on upgrade so admin
   # overrides (`systemctl --global disable ...`) are preserved.
-  if [[ -f /etc/greetd/config.toml ]] && grep -q '/usr/local/bin/lume-greeter-session' /etc/greetd/config.toml 2>/dev/null; then
-    cat <<'EOF'
-==> Note: /etc/greetd/config.toml still references /usr/local/bin/lume-greeter-session.
-==> Update it to /usr/bin/lume-greeter-session (or install /usr/share/lumeos/greeter/greetd.config.toml).
-EOF
-  fi
+  _warn_greetd
 }
 
 pre_remove() {
@@ -84,14 +87,7 @@ pre_remove() {
 }
 
 post_remove() {
-  if [[ -f /etc/greetd/config.toml ]] && grep -q 'lume-greeter-session' /etc/greetd/config.toml 2>/dev/null; then
-    cat <<'EOF'
-==> WARNING: /etc/greetd/config.toml still references lume-greeter-session, which was removed.
-==> Before rebooting, switch greetd back to agreety (or disable greetd and enable another DM):
-==>   sudo sed -i 's|command = ".*lume-greeter-session"|command = "agreety --cmd /bin/sh"|' /etc/greetd/config.toml
-==>   # or: sudo systemctl disable greetd.service && sudo systemctl enable <display-manager>.service
-EOF
-  fi
+  _warn_greetd
 
   if [[ -d /var/cache/lume-greeter || -d /etc/lumeos ]]; then
     cat <<'EOF'

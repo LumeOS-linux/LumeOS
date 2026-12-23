@@ -24,6 +24,7 @@ pub(in crate::surfaces) fn on() -> bool {
 pub(super) const SHAPE: Shape = Shape {
     dot_off: 4.0,
     dot_focused: 12.0,
+    dot_minimized: 5.0,
     separator_inset: 0.18,
     tip_air: 16.5,
     menu_air: 9.5,
@@ -34,10 +35,12 @@ pub(super) const SHAPE: Shape = Shape {
 };
 
 /// The plate of an app with no icon and the sign on it, both opaque: the
-/// Dock's glass takes the colour of anything, and an app's icon does not.
-pub(super) fn no_icon(look: &Look) -> (Color, Color) {
+/// Dock's glass takes the colour of anything, and an app's icon does not. The
+/// line around it is the sheets', and opaque too: the glass may come to the
+/// plate's own colour (F94).
+pub(super) fn no_icon(look: &Look) -> (Color, Color, Color) {
     let plate = atop(look.control.fill_2, look.sheet.solid);
-    (plate, atop(look.fg_subtle, plate))
+    (plate, atop(look.fg_subtle, plate), atop(look.sheet.line, plate))
 }
 
 /// `ink`, the secondary or the accent, for a window's dot on a plate of
@@ -56,6 +59,32 @@ pub(super) fn dot(ink: Color, look: &Look, alpha: f32) -> Color {
     // A dot has no veil under the pointer.
     p.control.fill = Color::TRANSPARENT;
     p.on_row(ink, SEEN)
+}
+
+/// The mark of the window in use, and the line around it: the accent on its own
+/// where it is seen, else, in the dark, the accent as it is in a line of the
+/// ink it would have neared, so that its colour is not lost (F94). By the worst
+/// behind the plate and not by what is there now: the mark has one shape.
+pub(super) fn in_use(look: &Look, alpha: f32) -> (Color, Option<Color>) {
+    let seen = dot(look.accent, look, alpha);
+    if look.dark && seen != look.accent { (look.accent, Some(dot(look.fg, look, alpha))) } else { (seen, None) }
+}
+
+/// A mark with a line, drawn at `x`, `y` and `w` by `h`, and how wide the line
+/// is, on an output of `px` pixels per logical one: all on whole pixels, about
+/// the same middle. A line of 1 that is half on a pixel is half its ink.
+pub(super) fn on_grid(x: f32, y: f32, w: f32, h: f32, px: f32) -> (Rectangle, f32) {
+    let side = |v: f32| (v * px).round();
+    let at = |v: f32, long: f32| ((v + long / 2.0) * px - side(long) / 2.0).round() / px;
+    (Rectangle { x: at(x, w), y: at(y, h), width: side(w) / px, height: side(h) / px }, px.round().max(1.0) / px)
+}
+
+/// The middle, across the edge, of a row whose dots of `dot` start at `at`:
+/// where the marks with a line have theirs once [`on_grid`], so that the dots
+/// between them are on it too.
+pub(super) fn row_middle(at: f32, dot: f32, px: f32) -> f32 {
+    let deep = SHAPE.dot_minimized;
+    on_grid(0.0, at + (dot - deep) / 2.0, deep, deep, px).0.center_y()
 }
 
 /// The room beside the windows' card, which its shadow takes.

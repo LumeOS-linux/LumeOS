@@ -1,0 +1,33 @@
+#!/bin/sh
+# lume-login-session CMD [ARG...]: runs a desktop session as SDDM's
+# wayland-session script does, so changing login screens changes nothing in
+# the session: the user's own login shell (their profile, PATH and exports),
+# and the output in a log instead of the text console.
+[ "$#" -gt 0 ] || { echo "usage: lume-login-session CMD [ARG...]" >&2; exit 2; }
+# greetd sets TERM for text logins; SDDM's sessions have none.
+unset TERM
+
+log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/lumeos"
+if mkdir -p "$log_dir" 2>/dev/null && : > "$log_dir/login-session.log" 2>/dev/null; then
+    chmod 600 "$log_dir/login-session.log" 2>/dev/null
+    exec > "$log_dir/login-session.log" 2>&1
+fi
+
+# The login screen's copy of this user's wallpaper, in the background.
+pub="/var/lib/lume-greeter/$(id -un)"
+if [ -O "$pub" ] && [ -x /usr/local/lib/lumeos/lume-greeter ]; then
+    (nice -n 19 /usr/local/lib/lumeos/lume-greeter --sync "$pub" >/dev/null 2>&1 &)
+fi
+
+case "$SHELL" in
+    */bash|*/zsh)
+        exec "$SHELL" --login -c 'exec "$@"' - "$@" ;;
+    */fish)
+        [ -f /etc/profile ] && . /etc/profile
+        [ -f "$HOME/.profile" ] && . "$HOME/.profile"
+        exec "$SHELL" --login -c 'exec $argv' "$@" ;;
+    *)
+        [ -f /etc/profile ] && . /etc/profile
+        [ -f "$HOME/.profile" ] && . "$HOME/.profile"
+        exec "$@" ;;
+esac

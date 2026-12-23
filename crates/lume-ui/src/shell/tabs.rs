@@ -17,6 +17,7 @@ use lume_tokens::Set;
 use crate::HeaderTab;
 use crate::palette::{Palette, READS};
 use crate::relief::relief;
+use crate::shell::focus;
 use crate::shell::{button, window};
 use crate::text::{self, Style};
 use crate::tokens;
@@ -181,7 +182,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     if !look.raised {
         lift.shadows = Default::default();
     }
-    let pill: Element<'a, M> = relief(pill, lift, t.radius).into();
+    let pill: Element<'a, M> = focus::ring(relief(pill, lift, t.radius), t.radius, &p).in_bar().into();
     if !closable {
         return pill;
     }
@@ -218,12 +219,7 @@ pub(crate) fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink:
         .width(t.close)
         .height(t.close)
         .class(cosmic::style::Svg::Custom(std::rc::Rc::new(move |_| svg::Style { color: Some(ink) })));
-    let button = widget::button::custom(widget::container(glyph).center(t.close_button));
-    #[cfg(feature = "a11y")]
-    let button = button.name(name);
-    #[cfg(not(feature = "a11y"))]
-    drop(name);
-    button
+    let button = widget::button::custom(widget::container(glyph).center(t.close_button))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(None)),
@@ -231,8 +227,8 @@ pub(crate) fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink:
             hovered: Box::new(move |_, _| style(Some(hover))),
             pressed: Box::new(move |_, _| style(Some(pressed))),
         })
-        .on_press(on_press)
-        .into()
+        .on_press(on_press);
+    focus::named(button, name, t.close_button / 2.0, p).inside().no_tip().into()
 }
 
 /// A tab as wide as its name, and wider by its × while it has one: the one in
@@ -376,6 +372,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Grown<'_, M> {
             self.parts[0].as_widget().drag_destinations(&tree.children[0], pill, renderer, dnd_rectangles);
         }
     }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let of = self.parts.iter().zip(layout.children()).zip(&tree.children);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
 }
 
 /// How wide each tab is: all the same where they share `room`; else as wide
@@ -435,18 +437,24 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Line<'_, M> {
             child.as_widget_mut().layout(&mut tree.children[i], renderer, &limits)
         };
         // Their own width is asked for only where it counts.
-        let asked: Vec<f32> = if self.shared {
-            vec![0.0; self.children.len()]
+        let mut asked: Vec<Option<layout::Node>> = if self.shared {
+            self.children.iter().map(|_| None).collect()
         } else {
             let max = self.max.min(limits.max().width);
-            self.children.iter_mut().enumerate().map(|(i, c)| lay(i, c, 0.0, max).size().width).collect()
+            self.children.iter_mut().enumerate().map(|(i, c)| Some(lay(i, c, 0.0, max))).collect()
         };
-        let widths = widths(&asked, room, self.max, self.shared);
+        let own: Vec<f32> = asked.iter().map(|node| node.as_ref().map_or(0.0, |node| node.size().width)).collect();
+        let widths = widths(&own, room, self.max, self.shared);
         let mut x = 0.0;
         let nodes = self.children.iter_mut().enumerate().map(|(i, c)| {
-            let node = lay(i, c, if self.shared { widths[i] } else { 0.0 }, widths[i]).move_to(Point::new(x, 0.0));
+            // One that has all it asked for stays as it was laid. Laid again
+            // in that very width, what is taken off for the × and the sides
+            // may leave its name a last bit less than it had, and cut it.
+            let node = asked[i].take().filter(|_| widths[i] >= own[i]);
+            let node = node.unwrap_or_else(|| lay(i, c, if self.shared { widths[i] } else { 0.0 }, widths[i]));
+            let at = Point::new(x, 0.0);
             x += widths[i] + self.gap;
-            node
+            node.move_to(at)
         });
         let nodes: Vec<_> = nodes.collect();
         let width = if self.shared { limits.max().width } else { (x - self.gap).max(0.0) };
@@ -536,6 +544,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Line<'_, M> {
             child.as_widget().drag_destinations(tree, at, renderer, dnd_rectangles);
         }
     }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let of = self.children.iter().zip(layout.children()).zip(&tree.children);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
 }
 
 #[cfg(test)]
@@ -610,5 +624,116 @@ mod tests {
             let around = (t.close_button - t.close) / 2.0;
             assert!(t.pad_x >= around && t.close_edge >= around && t.close_gap >= around, "{visual}");
         }
+    }
+
+    /// A name that is `0` wide, cut to what it is given, as a text is.
+    struct Name(f32);
+
+    impl Widget<(), cosmic::Theme, cosmic::Renderer> for Name {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::new(self.0.min(limits.max().width), 10.0))
+        }
+
+        fn draw(&self, _: &Tree, _: &mut cosmic::Renderer, _: &cosmic::Theme, _: &renderer::Style, _: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {}
+    }
+
+    fn software() -> cosmic::Renderer {
+        use cosmic::iced::advanced::renderer::Headless;
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        cosmic::iced::futures::executor::block_on(new).expect("tiny-skia")
+    }
+
+    fn nevoa() -> &'static Set {
+        static SET: std::sync::OnceLock<Set> = std::sync::OnceLock::new();
+        SET.get_or_init(|| lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set)
+    }
+
+    /// How wide the last thing in the first of all things in it is: a tab's
+    /// name.
+    fn name_w(node: &layout::Node) -> f32 {
+        node.children().first().map_or(node.size().width, name_w)
+    }
+
+    fn laid(children: Vec<Element<'_, ()>>, shared: bool, room: f32, renderer: &cosmic::Renderer) -> Vec<f32> {
+        let t = &nevoa().tab;
+        let mut line = Line { children, gap: t.bar_gap, height: t.height, max: f32::INFINITY, shared };
+        let mut tree = Tree::empty();
+        tree.children = Widget::<(), _, _>::children(&line);
+        let node = line.layout(&mut tree, renderer, &layout::Limits::new(Size::ZERO, Size::new(room, t.height)));
+        node.children().iter().map(name_w).collect()
+    }
+
+    /// Whatever the letter, its weight and the scale make a name's width: the
+    /// tab in use, with its ×, and one that is not.
+    #[test]
+    fn a_name_with_room_to_spare_is_given_all_it_asked_for() {
+        let (t, renderer) = (&nevoa().tab, software());
+        let room = t.close_gap + t.close;
+        let tab = |w: f32, active: bool| -> Element<'_, ()> {
+            let name = widget::container(Element::new(Name(w))).padding([0.0, t.pad_x]);
+            let close = widget::Space::new().into();
+            Element::new(Grown { parts: [name.into(), close], active, room, edge: 0.0, height: t.height })
+        };
+        let (mut cut, mut all) = (Vec::new(), 0);
+        for i in 0..4000 {
+            let w = 14.0 + i as f32 * 0.037_31;
+            for (name, active) in laid(vec![tab(w, true), tab(w, false)], false, 1000.0, &renderer).into_iter().zip([true, false]) {
+                all += 1;
+                if name < w {
+                    cut.push((w, name, active));
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{} of {all} are cut: {:?}", cut.len(), &cut[..cut.len().min(4)]);
+    }
+
+    /// The same with real names in the letter that is here, in a bar and in a
+    /// strip where the tabs share the room.
+    #[test]
+    fn a_short_name_is_never_written_with_an_ellipsis() {
+        let renderer = software();
+        let p = Palette::of(nevoa(), false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+        let names = [
+            "Notes", "Garden", "Build", "Server", "Music", "Home", "Photos", "Downloads", "Terminal", "Logs", "Tests", "Mail", "src", "lume-ui", "~", "Recipes",
+            "Kitchen", "Travel", "Invoices", "Reading List", "a", "WWW", "illi", "Projects", "Backup", "Taxes 2026", "vim", "htop", "ssh", "main.rs", "Jardim", "Notícias",
+        ];
+        let mut cut = Vec::new();
+        for text in [11.0, 12.0, 12.5, 12.8, 13.0, 13.8667, 14.0, 16.0] {
+            let mut set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+            set.tab.text = text;
+            let set: &'static Set = Box::leak(Box::new(set));
+            for (active, shared) in [(true, false), (false, false), (true, true), (false, true)] {
+                let tabs = |alone: bool| {
+                    let tab = |name: &'static str| {
+                        let item = HeaderTab { label: name.into(), active, glow: if active { 1.0 } else { 0.0 }, on_select: (), on_close: () };
+                        one(set, &p, item, true, shared, false)
+                    };
+                    if alone { names.iter().map(|n| vec![tab(n)]).collect::<Vec<_>>() } else { vec![names.iter().map(|n| tab(n)).collect()] }
+                };
+                let limits = layout::Limits::new(Size::ZERO, Size::new(9000.0, 100.0));
+                let asked = tabs(true).into_iter().flatten().map(|mut tab| {
+                    let mut tree = Tree::new(&tab);
+                    name_w(&tab.as_widget_mut().layout(&mut tree, &renderer, &limits))
+                });
+                let asked: Vec<f32> = asked.collect();
+                let got = laid(tabs(false).remove(0), shared, 9000.0, &renderer);
+                cut.extend(names.iter().zip(asked).zip(got).filter(|((_, a), g)| g < a).map(|((n, a), g)| (*n, text, active, shared, a, g)));
+            }
+        }
+        assert!(cut.is_empty(), "{} are cut: {:?}", cut.len(), &cut[..cut.len().min(8)]);
+    }
+
+    /// Where they do not fit, the widest is still the one that is cut.
+    #[test]
+    fn without_room_a_long_name_gives_way_and_a_short_one_does_not() {
+        let renderer = software();
+        let tab = |w: f32| -> Element<'_, ()> { Element::new(Name(w)) };
+        let got = laid(vec![tab(40.3), tab(400.7)], false, 200.0, &renderer);
+        assert_eq!(got[0], 40.3);
+        assert!(got[1] < 160.0 && got[1] > 100.0, "{got:?}");
     }
 }

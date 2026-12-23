@@ -33,7 +33,7 @@ use lume_ui::shell::select::select;
 use lume_ui::shell::slider::tahoe::slider;
 use lume_ui::shell::stepper::stepper;
 use lume_ui::shell::switch::switch;
-use lume_ui::shell::{dialog, field, sheet, side, tabs, window};
+use lume_ui::shell::{dialog, field, focus, sheet, side, stop, tabs, window};
 use lume_ui::sidebar;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
@@ -137,59 +137,51 @@ fn dot<'a, M: 'a>(color: Color) -> Element<'a, M> {
     container(widget::Space::new().width(DOT).height(DOT)).class(filled(color, DOT / 2.0)).into()
 }
 
-/// The keyboard's ring on what this module draws itself.
-fn ringed(s: &mut widget::button::Style, p: &Palette) {
-    let t = &tokens::now().control;
-    s.border_width = t.focus_gap;
-    s.border_color = Color::TRANSPARENT;
-    s.outline_width = t.focus_w;
-    s.outline_color = p.accent;
-}
-
 /// How one of [`flat`] is.
 #[derive(Debug, Default, Clone, Copy)]
 struct Is {
     /// What it turns on is on.
     on: bool,
-    /// The keyboard is on it, where the program moves it itself.
-    marked: bool,
+    /// Where the program moves the keyboard itself, whether it is on it.
+    marked: Option<bool>,
 }
 
 /// A button with nothing under it until the pointer is there, or until it is
 /// on. Every one of the program that is only an icon is made here, with its
-/// name: `shell::focus::named` takes it when the tokens' 3g is in.
+/// `name`.
 fn flat<'a>(content: impl Into<Element<'a, Message>>, name: &'static str, (width, height): (f32, f32), is: Is, press: Message, p: &Palette) -> Element<'a, Message> {
-    let _ = name;
     let (set, p) = (tokens::now(), *p);
     let chosen = button::Look::new(Kind::Chosen, &p);
     let over = if is.on { chosen.ink } else { p.fg };
-    let style = move |veil: Option<Color>, focused: bool| {
+    let style = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = if is.on { Some(Background::Color(chosen.rest[0])) } else { veil.map(Background::Color) };
         s.border_radius = set.control.radius_small.into();
         s.text_color = Some(over);
         s.icon_color = Some(over);
-        if focused || is.marked {
-            ringed(&mut s, &p);
-        }
         s
     };
-    widget::button::custom(container(content).center(Length::Fill))
+    let button = widget::button::custom(container(content).center(Length::Fill))
         .width(width)
         .height(height)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(None, focused)),
-            disabled: Box::new(move |_| style(None, false)),
-            hovered: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
-            pressed: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
+            active: Box::new(move |_, _| style(None)),
+            disabled: Box::new(move |_| style(None)),
+            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
+            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
         })
-        .on_press(press)
-        .into()
+        .on_press(press);
+    let radius = set.control.radius_small;
+    let named = focus::named(button, name, radius, &p);
+    match is.marked {
+        Some(marked) => focus::ring(named.no_tip(), radius, &p).marked(marked).into(),
+        None => named.into(),
+    }
 }
 
 fn small<'a>(glyph: icon::Handle, name: &'static str, (side, size): (f32, f32), on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
-    flat(icon::icon(glyph).size(size as u16), name, (side, side), Is { on, marked: false }, press, p)
+    flat(icon::icon(glyph).size(size as u16), name, (side, side), Is { on, marked: None }, press, p)
 }
 
 fn framed(event: window::Event) -> Message {
@@ -346,7 +338,7 @@ impl App {
             let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { over.fg } else { over.fg_subtle }));
             bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 3.0 * set.button + set.gap, ..Padding::ZERO }))
         };
-        let more = window::control(icons::more(), self.menu_active(), *p, Message::MenuToggle);
+        let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), *p, Message::MenuToggle);
         bar.end(crate::pressed_at_once(more, Message::MenuToggle, self.menu_prewarms())).view()
     }
 
@@ -403,7 +395,7 @@ impl App {
             .class(cosmic::style::iced::Scrollable::Minimal)
             .height(Length::Fill);
         let new = button("New Session", over).strong().icon(icons::add()).width(Length::Fill).on_press(Message::TabNew);
-        container(widget::column::with_children(vec![head.into(), list.into(), new.view()]).spacing(set.side.between))
+        container(widget::column::with_children(vec![head.into(), stop::stop(list, p), new.view()]).spacing(set.side.between))
             .width(SIDE_W)
             .height(Length::Fill)
             .padding(Padding { top: 2.0, right: 8.0, bottom: 8.0, left: 8.0 })
@@ -685,7 +677,7 @@ fn menu_zoom<'a>(more: More, p: &Palette) -> Element<'a, Message> {
     let set = tokens::now();
     let t = &set.stepper;
     let part = |content: Element<'a, Message>, name, width: f32, step: i8| {
-        let is = Is { on: false, marked: more.focused == Some(MenuItem::Zoom(step)) };
+        let is = Is { on: false, marked: Some(more.focused == Some(MenuItem::Zoom(step))) };
         flat(content, name, (width, t.height), is, MenuItem::Zoom(step).message(), p)
     };
     let sign = |glyph: icon::Handle| Element::from(icon::icon(glyph).size(PANE_GLYPH as u16));
@@ -733,15 +725,12 @@ fn slid<'a>(control: Element<'a, Message>, value: String, p: &Palette) -> Elemen
 fn tile<'a>(content: Element<'a, Message>, selected: bool, press: Option<Message>, p: &Palette) -> Element<'a, Message> {
     let set = tokens::now();
     let (radius, mark) = (set.sheet.card_radius, set.side.drop_w);
-    sheet::card(*p, |p| {
-        let style = move |veil: Option<Color>, focused: bool| {
+    let card = sheet::card(*p, |p| {
+        let style = move |veil: Option<Color>| {
             let mut s = widget::button::Style::new();
             s.background = if selected { Some(Background::Color(p.control.chosen)) } else { veil.map(Background::Color) };
             s.border_radius = radius.into();
             (s.text_color, s.icon_color) = (Some(p.fg), Some(p.fg));
-            if focused {
-                ringed(&mut s, &p);
-            }
             if selected {
                 (s.border_width, s.border_color) = (mark, p.accent);
             }
@@ -751,15 +740,14 @@ fn tile<'a>(content: Element<'a, Message>, selected: bool, press: Option<Message
             .padding(0)
             .width(Length::Fill)
             .class(cosmic::style::Button::Custom {
-                active: Box::new(move |focused, _| style(None, focused)),
-                disabled: Box::new(move |_| style(None, false)),
-                hovered: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
-                pressed: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
+                active: Box::new(move |_, _| style(None)),
+                disabled: Box::new(move |_| style(None)),
+                hovered: Box::new(move |_, _| style(Some(p.control.fill))),
+                pressed: Box::new(move |_, _| style(Some(p.control.fill_2))),
             })
             .on_press_maybe(press)
-    })
-    .width(Length::Fill)
-    .view()
+    });
+    focus::ring(card.width(Length::Fill).view(), radius, p).into()
 }
 
 /// The preferences' `card` in the middle of the window. It comes from a little
@@ -788,7 +776,7 @@ impl App {
             // As wide as the button at the other end.
             widget::Space::new().width(set.button).into(),
             container(pages).center_x(Length::Fill).into(),
-            window::control(icons::close(), false, p, send(PrefsMsg::Close)),
+            window::control(icons::close(), "Close", false, p, send(PrefsMsg::Close)),
         ])
         .align_y(Alignment::Center);
         let head = container(head).center_y(PREFS_HEAD - 1.0).padding([0.0, set.pad_x]);

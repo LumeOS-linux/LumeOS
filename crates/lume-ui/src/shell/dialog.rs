@@ -8,18 +8,20 @@ use cosmic::iced::{Alignment, Background, Border, Length};
 use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
+use crate::shell::fit::tall;
 use crate::shell::sheet;
 use crate::text::{self, Style};
 use crate::tokens;
 
 /// The dialog that asks `title`.
 pub fn dialog<'a, M: Clone + 'static>(title: impl Into<Cow<'a, str>>, palette: Palette) -> Dialog<'a, M> {
-    Dialog { title: title.into(), icon: None, body: None, leading: None, actions: Vec::new(), width: tokens::now().dialog.width, palette }
+    Dialog { over: None, title: title.into(), icon: None, body: None, leading: None, actions: Vec::new(), width: tokens::now().dialog.width, palette }
 }
 
 /// See [`dialog`].
 #[allow(missing_debug_implementations)]
 pub struct Dialog<'a, M> {
+    over: Option<Cow<'a, str>>,
     title: Cow<'a, str>,
     icon: Option<Element<'a, M>>,
     body: Option<Element<'a, M>>,
@@ -30,6 +32,14 @@ pub struct Dialog<'a, M> {
 }
 
 impl<'a, M: Clone + 'static> Dialog<'a, M> {
+    /// A quiet line over the title, which goes on from it: "Connect to" over
+    /// a network's name.
+    #[must_use]
+    pub fn over(mut self, words: impl Into<Cow<'a, str>>) -> Self {
+        self.over = Some(words.into());
+        self
+    }
+
     #[must_use]
     pub fn icon(mut self, icon: impl Into<Element<'a, M>>) -> Self {
         self.icon = Some(icon.into());
@@ -66,8 +76,11 @@ impl<'a, M: Clone + 'static> Dialog<'a, M> {
     pub fn view(self) -> Element<'a, M> {
         let (set, p) = (tokens::now(), self.palette);
         let t = &set.dialog;
-        let mut said = widget::column::with_capacity(2).spacing(t.gap).width(Length::Fill);
-        said = said.push(text::emphasized(self.title, Style::Title3).class(cosmic::style::Text::Color(p.fg)));
+        let mut said = widget::column::with_capacity(3).spacing(t.gap).width(Length::Fill);
+        said = said.push_maybe(self.over.map(|w| text::callout(w).class(cosmic::style::Text::Color(p.fg_subtle))));
+        // A name without a space goes on in a second line, not out of the card.
+        let title = text::emphasized(self.title, Style::Title3).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph);
+        said = said.push(title.class(cosmic::style::Text::Color(p.fg)));
         said = said.push_maybe(self.body);
         let mut head = widget::row::with_capacity(2).spacing(t.icon_gap);
         head = head.push_maybe(self.icon).push(said);
@@ -149,10 +162,9 @@ impl<'a, M: Clone + 'static> Notice<'a, M> {
     pub fn view(self) -> Element<'a, M> {
         let (t, p) = (&tokens::now().dialog, self.palette);
         let said = text::text(self.text, Style::Body).class(cosmic::style::Text::Color(p.fg)).width(Length::Fill);
-        let row = widget::row::with_capacity(3 + self.actions.len()).spacing(t.button_gap).align_y(Alignment::Center);
-        // At least as tall as the token says: an unseen strut beside it.
-        let strut = widget::Space::new().width(0).height(t.notice_min_h - 2.0 * t.notice_pad[0]);
-        let row = row.push_maybe(self.icon).push(said).extend(self.actions).push(strut);
+        let row = widget::row::with_capacity(2 + self.actions.len()).spacing(t.button_gap).align_y(Alignment::Center);
+        let row = row.push_maybe(self.icon).push(said).extend(self.actions);
+        let row = tall(tokens::now().nevoa(), t.notice_min_h - 2.0 * t.notice_pad[0], row);
         let (plate, line, ink) = if self.danger { (p.sheet.solid, t.notice_line_w, p.fg) } else { (p.control.fill, 0.0, p.fg) };
         let red = p.danger;
         container(row)

@@ -1,0 +1,9 @@
+#%PAM-1.0
+# The login screen itself, as the user `greeter`: no authentication, a
+# session on the seat and nothing else (as /etc/pam.d/sddm-greeter).
+auth        required    pam_permit.so
+account     required    pam_permit.so
+password    required    pam_deny.so
+session     required    pam_unix.so
+session     required    pam_env.so
+session     required    pam_systemd.so

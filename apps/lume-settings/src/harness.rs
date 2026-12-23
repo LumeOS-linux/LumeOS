@@ -181,6 +181,7 @@ impl Bench {
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
+            sheet_opener: None,
             ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
             pages: Pages::default(),
             section,
@@ -286,7 +287,13 @@ impl Bench {
     }
 
     fn focus_next(&mut self) {
-        use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+        use cosmic::iced::core::widget::operation::focusable::focus_next;
+        self.operate(focus_next::<()>());
+    }
+
+    /// Runs `op` on the window as it is, to its end.
+    fn operate<T: 'static>(&mut self, op: impl cosmic::iced::core::widget::Operation<T> + 'static) -> Option<T> {
+        use cosmic::iced::core::widget::operation::{Operation, Outcome};
         let id = self.app.win.expect("window id");
         let mut ui = UserInterface::build(
             self.app.view_window(id),
@@ -294,15 +301,19 @@ impl Bench {
             std::mem::take(&mut self.cache),
             &mut self.renderer,
         );
-        let mut op: Box<dyn Operation<()>> = Box::new(operation::focusable::focus_next());
-        loop {
-            ui.operate(&self.renderer, op.as_mut());
+        let mut op: Box<dyn Operation<T>> = Box::new(op);
+        let out = loop {
+            // The user interface is asked with no answer in it: this one is
+            // read at the end.
+            ui.operate(&self.renderer, &mut cosmic::iced::core::widget::operation::black_box(op.as_mut()));
             match op.finish() {
                 Outcome::Chain(next) => op = next,
-                Outcome::None | Outcome::Some(()) => break,
+                Outcome::None => break None,
+                Outcome::Some(said) => break Some(said),
             }
-        }
+        };
         self.cache = ui.into_cache();
+        out
     }
 
     fn send(&mut self, event: Event) -> (Vec<Message>, RedrawRequest) {
@@ -734,13 +745,6 @@ fn libcosmic_button_layers_for_borderless_bordered_and_full_image() {
     assert_eq!(l5[1].quads, 1);
 }
 
-/// The focus's stops before the sidebar's search: the bar of the new look has
-/// the window's menu and its three buttons. To be none: they are to leave
-/// Tab in every program (`shell::window`).
-fn stops_of_the_frame() -> usize {
-    if widgets::nevoa() { 4 } else { 0 }
-}
-
 #[test]
 fn tab_and_enter_activates_button_in_settings() {
     let mut b = Bench::new(Section::Shortcuts);
@@ -757,7 +761,7 @@ fn tab_and_enter_activates_button_in_settings() {
     //   5..10. category pills (`All`, `Windows`, ...)
     // Tab 3 times to land directly on `+ New Shortcut` (without hitting Enter
     // on the sidebar search field, which triggers `Message::SearchSubmit`).
-    for _ in 0..stops_of_the_frame() + 3 {
+    for _ in 0..3 {
         b.focus_next();
     }
     let enter = || {
@@ -1000,7 +1004,7 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
 
     // 2. Tab + Enter reaches and activates the first virtualized application row.
     // Focus order: 1. sidebar search, 2. page search, 3. first app button.
-    for _ in 0..stops_of_the_frame() + 3 {
+    for _ in 0..3 {
         b.focus_next();
     }
     let enter = Event::Keyboard(keyboard::Event::KeyPressed {
@@ -1111,7 +1115,7 @@ fn shortcuts_virtual_list_scroll_search_tab_enter_and_return() {
     };
     // Skip sidebar search (1), page search (2), + New Shortcut (3), Reset All (4),
     // and the 6 category pills (5..10) -> focus 11 lands on the first shortcut row pill!
-    for _ in 0..stops_of_the_frame() + 11 {
+    for _ in 0..11 {
         b.focus_next();
     }
     let (msgs, _) = b.send(enter());
@@ -1723,4 +1727,131 @@ fn the_ring_of_the_chosen_is_seen_in_every_accent() {
             }
         }
     }
+}
+
+/// The two handles of the edge two screens share, dragged: the Dock's page in
+/// the new look has two canvases one over the other, and only one hears it.
+#[test]
+fn the_edges_handles_are_dragged_once() {
+    use pages::displays::{DisplaysTab, Msg};
+    if !crate::widgets::nevoa() {
+        return;
+    }
+    let screen = |name: &str, x, y, width, height, scale| lume_shell_core::hypr::Monitor { name: name.into(), x, y, width, height, scale, ..Default::default() };
+    let mut b = Bench::new(Section::Displays);
+    let d = |m: Msg| Message::Page(PageMsg::Displays(m));
+    let _ = b.app.update(d(Msg::Read(Vec::new(), Some(vec![screen("A", 0, 0, 2560, 1440, 1.0), screen("B", 380, 1440, 2880, 1800, 1.6)]))));
+    let _ = b.app.update(d(Msg::SelectTab(DisplaysTab::DockAndEdges)));
+    let _ = b.draw();
+    // Where the handles are, seen in an image of this page at this size; the
+    // edge is 243 wide, so 24 are 10 in a hundred.
+    for (which, x, to, wants) in [(0, 529.0, -24.0, 20.0), (1, 627.0, 24.0, 80.0)] {
+        let at = |dx: f32| Point::new(x + dx, 335.0);
+        b.cursor = mouse::Cursor::Available(at(0.0));
+        let drags = |msgs: &[Message]| -> Vec<(u8, f32)> {
+            msgs.iter()
+                .filter_map(|m| match m {
+                    Message::Page(PageMsg::Displays(Msg::DockEdgeDrag(which, pct))) => Some((*which, *pct)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (msgs, _) = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+        assert_eq!(drags(&msgs).iter().map(|d| d.0).collect::<Vec<_>>(), [which], "taken once");
+        b.cursor = mouse::Cursor::Available(at(to));
+        let (msgs, _) = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at(to) }));
+        let got = drags(&msgs);
+        assert!(got.len() == 1 && got[0].0 == which && (got[0].1 - wants).abs() < 3.0, "{got:?}, wanted {wants}");
+        let (msgs, _) = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        let done = msgs.iter().filter(|m| matches!(m, Message::Page(PageMsg::Displays(Msg::DockEdgeDragDone)))).count();
+        assert_eq!(done, 1, "left once");
+        let (msgs, _) = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at(0.0) }));
+        assert!(drags(&msgs).is_empty(), "nothing is held any more");
+    }
+    let kept = lume_shell_core::dock::DockConfig::from_store(&b.app.ctx.store);
+    assert!((kept.edge_handle_a - 20.0).abs() < 3.0 && (kept.edge_handle_b - 80.0).abs() < 3.0, "{} {}", kept.edge_handle_a, kept.edge_handle_b);
+}
+
+/// The keyboard is again on the button that opened a sheet, once a field of it
+/// had it and it closed.
+#[test]
+fn a_sheet_gives_the_keyboard_back() {
+    use cosmic::iced::core::widget::operation::focusable::count;
+    if !widgets::nevoa() {
+        return;
+    }
+    let mut b = Bench::new(Section::Shortcuts);
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()))));
+    let _ = b.draw();
+    // One of the page's own, wherever the frame's end.
+    let last = b.operate(count()).unwrap().total - 1;
+    let _ = b.operate::<()>(crate::sheet_focus::Nth { at: last, seen: 0 });
+    let was = b.operate(count()).unwrap().focused;
+    assert!(was.is_some());
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::OpenNewModal)));
+    let _ = b.draw();
+    let open = b.operate(count()).unwrap();
+    assert_eq!(open.focused, was, "the sheet is after the page");
+    let _ = b.operate::<()>(crate::sheet_focus::Nth { at: open.total - 1, seen: 0 });
+    assert_eq!(b.operate(count()).unwrap().focused, Some(open.total - 1));
+
+    b.app.pages = Default::default();
+    let _ = b.app.update(Message::Select(Section::About));
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()))));
+    let _ = b.draw();
+    assert!(!b.app.pages.has_modal(Section::Shortcuts));
+    let _ = b.operate::<()>(crate::sheet_focus::Nth { at: was.unwrap(), seen: 0 });
+    assert_eq!(b.operate(count()).unwrap().focused, was);
+}
+
+/// Every sheet drawn off screen, light, dark and with large letters. Raw RGBA
+/// in `/tmp/lume-settings-folhas/<page>-<sheet>-<look>-<w>x<h>.rgba`.
+#[test]
+#[ignore = "writes images for a person to look at"]
+fn sheets_snapshot() {
+    let out = "/tmp/lume-settings-folhas";
+    let _ = std::fs::create_dir_all(out);
+    let shown = [
+        (Section::Displays, "telas"),
+        (Section::Shortcuts, "novo"),
+        (Section::Shortcuts, "gravando"),
+        (Section::Shortcuts, "conflito"),
+        (Section::Wifi, "senha"),
+        (Section::Wifi, "senha-erro"),
+        (Section::Wifi, "senha-longa"),
+        (Section::Wifi, "rede"),
+        (Section::Wifi, "rede-aberta"),
+        (Section::Bluetooth, "esquecer"),
+        (Section::Bluetooth, "parear-pin"),
+        (Section::Bluetooth, "parear-mostra"),
+        (Section::Bluetooth, "parear-confirma"),
+        (Section::Updates, "reiniciar"),
+        (Section::Devices, "parear"),
+        (Section::Devices, "pasta"),
+        (Section::Appearance, "cor"),
+        (Section::Decorations, "cor"),
+    ];
+    let was = lume_ui::text::scale();
+    for (look, dark, letters, size) in
+        [("claro", false, 1.0, (1100, 760)), ("escuro", true, 1.0, (1100, 760)), ("grande", false, 1.4, (1100, 760)), ("minima", true, 1.4, (900, 600))]
+    {
+        lume_ui::text::set_scale(letters);
+        for (section, which) in shown {
+            let mut b = Bench::with_look(section, dark);
+            b.size = Size::new(size.0 as f32, size.1 as f32);
+            b.app.pages.stage(section, which);
+            if which == "cor" {
+                let open = match section {
+                    Section::Appearance => PageMsg::Appearance(pages::appearance::Msg::OpenPicker),
+                    _ => PageMsg::Decorations(pages::decorations::Msg::BorderPick(0)),
+                };
+                let _ = b.app.update(Message::Page(open));
+            }
+            assert!(b.app.pages.has_modal(section), "{which}");
+            let px = b.screenshot();
+            std::fs::write(format!("{out}/{}-{which}-{look}-{}x{}.rgba", section.info().id, size.0, size.1), px).unwrap();
+        }
+    }
+    lume_ui::text::set_scale(was);
 }

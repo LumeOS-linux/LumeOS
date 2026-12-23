@@ -49,7 +49,9 @@ mod files;
 mod glass;
 mod launch;
 mod layout;
+mod nevoa;
 mod prefs;
+mod sheets;
 mod shortcut;
 mod store;
 mod widgets;
@@ -155,6 +157,15 @@ fn over(ms: u64) -> Duration {
     if animated() { Duration::from_millis(ms) } else { Duration::ZERO }
 }
 const MENU_W: f32 = 230.0;
+
+/// How wide a menu is, or the submenu that opens out of it.
+fn menu_w(sub: bool) -> f32 {
+    match (nevoa::on(), sub) {
+        (false, _) => MENU_W,
+        (true, false) => nevoa::MENU_W,
+        (true, true) => nevoa::SUBMENU_W,
+    }
+}
 /// The menus' layers: of the popups' material (lume-comp's `_menu`).
 const MENU_NAMESPACE: &str = "lume_desktop_menu";
 /// The gallery's: a popover of the material.
@@ -530,9 +541,10 @@ impl Menu {
         let top = self.rect.y + tm::CARD_PAD + Menu::height(&self.rows[..at]) - 2.0 * tm::CARD_PAD;
         let h = Menu::height(rows);
         let right = self.rect.x + self.rect.width - SUBMENU_OVERLAP;
-        let x = if right + MENU_W <= screen.width - 4.0 { right } else { (self.rect.x - MENU_W + SUBMENU_OVERLAP).max(4.0) };
+        let w = menu_w(true);
+        let x = if right + w <= screen.width - 4.0 { right } else { (self.rect.x - w + SUBMENU_OVERLAP).max(4.0) };
         let y = (top - tm::CARD_PAD).min(screen.height - h - 4.0).max(4.0);
-        Some((rows, Rectangle::new(Point::new(x, y), Size::new(MENU_W, h))))
+        Some((rows, Rectangle::new(Point::new(x, y), Size::new(w, h))))
     }
 }
 
@@ -1930,6 +1942,7 @@ impl Desktop {
         self.prune_icons();
         self.keep_cells();
         let shown: HashSet<(&PathBuf, Option<SystemTime>)> = self.entries.iter().map(|e| (&e.path, e.modified)).collect();
+        nevoa::keep_names(self.entries.iter().map(|e| e.label.as_str()));
         self.thumbs.retain(|p, _| self.entries.iter().any(|e| &e.path == p));
         // What was asked of files gone or changed is forgotten with them.
         self.asked.retain(|(p, m)| shown.contains(&(p, *m)));
@@ -2583,7 +2596,7 @@ impl Desktop {
         self.gallery_query.clear();
         lume_ui::tone::forget(GALLERY_NAMESPACE);
         // On the material or not as the desk draws them (`widgets::view`).
-        let material = self.widget_data(&[]).material().is_some();
+        let material = self.widget_data(&[]).as_the_desk();
         let in_use: Vec<(Kind, Span, bool)> = (0..self.screens.len())
             .filter(|i| self.screens[*i].base.is_some())
             .filter_map(|i| self.store.monitors.get(&self.key(i)))
@@ -3142,8 +3155,8 @@ impl Desktop {
     fn outline_view(&self, o: &Outline) -> Element<'_, Message> {
         let pad = glass::OUTLINE_PAD as f32;
         let at = Point::new(o.at.x - o.area.x - pad, o.at.y - o.area.y - pad);
-        let material = self.on_card();
-        stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(widgets::outline(o.span, material)).position(at)]
+        let outline = widgets::outline(o.span, self.on_card(), &self.palette);
+        stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(outline).position(at)]
             .width(o.area.width)
             .height(o.area.height)
             .into()
@@ -3301,10 +3314,7 @@ impl Desktop {
             return;
         }
         let (Some(size), Some(surface)) = (self.size(i), self.base_id(i)) else { return };
-        let h = Menu::height(&rows);
-        let x = at.x.min(size.width - MENU_W - 4.0).max(4.0);
-        let y = if at.y + h > size.height - 4.0 { (at.y - h).max(4.0) } else { at.y };
-        self.menu = Some(Menu::new(surface, Rectangle::new(Point::new(x, y), Size::new(MENU_W, h)), rows, at));
+        self.menu = Some(Menu::new(surface, menu_rect(size, at, &rows), rows, at));
         self.menus += 1;
     }
 
@@ -3606,7 +3616,9 @@ impl Desktop {
                 ..Default::default()
             }));
             // Asked before the layer exists: set when it is made, once.
-            tasks.push(set_blur_region(id, Some(card_glass(self.solid, inner))).discard());
+            // A notice of `nevoa` is a sheet nothing shows through.
+            let solid = self.solid || (nevoa::on() && kind == Over::Notice);
+            tasks.push(set_blur_region(id, Some(card_glass(solid, inner))).discard());
             if kind == Over::Ghost {
                 tasks.push(lens(id, material));
             }
@@ -3638,6 +3650,10 @@ impl Desktop {
                 None => widget::Space::new().into(),
             },
             Over::Notice => match &self.notice {
+                Some((_, text, _)) if nevoa::on() => {
+                    let undo = o.input.then(|| (tr("Desfazer", "Undo"), Message::Undo));
+                    nevoa::notice(text, undo, o.card.size(), p)
+                }
                 Some((_, text, _)) => {
                     let r = o.card;
                     let mut row: Vec<Element<'_, Message>> =
@@ -3683,7 +3699,8 @@ impl Desktop {
                 }
             }
         }
-        let lift_glass: Vec<Rectangle> = self.target().map(|(_, r)| r).into_iter().collect();
+        // In `nevoa` the target is a sheet nothing shows through.
+        let lift_glass: Vec<Rectangle> = self.target().filter(|_| !nevoa::on()).map(|(_, r)| r).into_iter().collect();
         if let Some(l) = self.lift.as_mut()
             && l.glass.as_ref() != Some(&lift_glass)
         {
@@ -3761,6 +3778,7 @@ impl Desktop {
             batteries: &self.batteries,
             palette: self.palette,
             solid: self.solid,
+            preview: false,
             lang: glass::Lang { words_pt: *PT, dates_pt: *TIME_PT },
         }
     }
@@ -3823,6 +3841,9 @@ impl Desktop {
             Some((_, Thumb::Svg(h))) => widget::svg(h.clone()).width(px).height(px).into(),
             None => widget::icon(e.icon.clone()).size(files::ICON).into(),
         };
+        if nevoa::on() {
+            return self.icon_nevoa(e, picture, selected);
+        }
         let plate_fill = selected.then_some(p.accent_soft);
         let picture = container(picture).padding(ICON_PLATE).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: plate_fill.map(Background::Color),
@@ -3859,9 +3880,31 @@ impl Desktop {
             .into()
     }
 
+    /// The same in `nevoa`: as wide, as tall and in the same place.
+    fn icon_nevoa<'a>(&'a self, e: &'a Entry, picture: Element<'a, Message>, selected: bool) -> Element<'a, Message> {
+        let (p, set) = (self.palette, lume_ui::tokens::now());
+        let lines = nevoa::name_lines(lume_ui::text::Style::Callout.line_height());
+        let picture = nevoa::plate(picture, selected.then_some(p.control.chosen), set.control.radius, [ICON_PLATE; 2]);
+        let name = if selected {
+            nevoa::plate(nevoa::name(&e.label, lines, p.control.on_accent), Some(p.accent), set.bar.badge_radius, [1.0, 4.0])
+        } else {
+            nevoa::over_wallpaper(&e.label, lines, &p)
+        };
+        widget::column::with_children(vec![picture, name])
+            .spacing(nevoa::NAME_GAP)
+            .align_x(Alignment::Center)
+            .width(CELL.width)
+            .height(CELL.height)
+            .padding(Padding { top: ICON_TOP, ..Padding::ZERO })
+            .into()
+    }
+
     /// Edit mode's «−»: a disc of dark glass with a white dash (light), or
     /// of light glass (dark), and a soft shadow.
     fn badge(&self) -> Element<'_, Message> {
+        if nevoa::on() {
+            return nevoa::minus(self.palette);
+        }
         let fill = if self.palette.dark { BADGE_FILL_DARK } else { BADGE_FILL_LIGHT };
         let dash = container(widget::Space::new()).width(BADGE_DASH.width).height(BADGE_DASH.height).class(cosmic::style::Container::Custom(
             Box::new(|_| container::Style {
@@ -3890,15 +3933,20 @@ impl Desktop {
         let p = self.palette;
         let many = self.selected.len() > 1;
         let label = if many { tr("Remover atalhos", "Remove shortcuts") } else { tr("Remover atalho", "Remove shortcut") };
-        let ink = if lit { Color::WHITE } else { p.fg };
-        let row = widget::row::with_children(vec![
-            lume_ui::symbol::symbol(lume_ui::symbol::sym::TRASH, 15.0, lume_ui::text::Style::Body.emphasized_weight())
-                .class(cosmic::style::Text::Color(ink))
-                .into(),
-            lume_ui::text::emphasized(label, lume_ui::text::Style::Body).class(cosmic::style::Text::Color(ink)).into(),
-        ])
-        .spacing(8.0)
-        .align_y(Alignment::Center);
+        let row = |ink: Color| {
+            widget::row::with_children(vec![
+                lume_ui::symbol::symbol(lume_ui::symbol::sym::TRASH, 15.0, lume_ui::text::Style::Body.emphasized_weight())
+                    .class(cosmic::style::Text::Color(ink))
+                    .into(),
+                lume_ui::text::emphasized(label, lume_ui::text::Style::Body).class(cosmic::style::Text::Color(ink)).into(),
+            ])
+            .spacing(8.0)
+            .align_y(Alignment::Center)
+        };
+        if nevoa::on() {
+            return nevoa::target(|ink| row(ink).into(), lit, [TARGET.width, TARGET.height], p);
+        }
+        let row = row(if lit { Color::WHITE } else { p.fg });
         let fill = if lit { Color { a: 0.92, ..p.danger } } else { p.card.bg };
         let edge = if lit { Color { a: 0.0, ..p.danger } } else { p.card.edge };
         let shadow = p.card.shadow;
@@ -3922,6 +3970,9 @@ impl Desktop {
     /// under the pointer (see `menu_drag`).
     fn menu_view<'a>(&'a self, rect: Rectangle, rows: &'a [Row], open: Option<usize>, lit: Option<usize>) -> Element<'a, Message> {
         let p = lume_ui::tone::look_for(MENU_NAMESPACE, &self.palette).unwrap_or(self.palette);
+        if nevoa::on() {
+            return nevoa::menu(rows, rect.width, |i| open == Some(i) || lit == Some(i), Message::Noop, p);
+        }
         // A submenu's rows have the room of a check mark.
         let checks = rows.iter().any(|r| matches!(r, Row::Check(..)));
         let row = |i: usize, label: &'a str, check: bool, sub: bool| {
@@ -3985,22 +4036,31 @@ impl Desktop {
     fn gallery_view(&self, r: Rectangle) -> Element<'_, Message> {
         let p = lume_ui::tone::look_for(GALLERY_NAMESPACE, &self.palette).unwrap_or(self.palette);
         let ink = |c: Color| cosmic::style::Text::Color(c);
+        let nevoa = nevoa::on();
         // --- The list on the left.
-        let mut side: Vec<Element<'_, Message>> = vec![
-            widget::text_input::search_input(tr("Buscar widgets", "Search Widgets"), &self.gallery_query)
+        let search = tr("Buscar widgets", "Search Widgets");
+        let search = if nevoa {
+            nevoa::search(search, &self.gallery_query, Message::GallerySearch, p)
+        } else {
+            widget::text_input::search_input(search, &self.gallery_query)
                 .on_input(Message::GallerySearch)
                 .on_clear(Message::GallerySearch(String::new()))
-                .into(),
-            widget::Space::new().height(12.0).into(),
-        ];
+                .into()
+        };
+        let mut side: Vec<Element<'_, Message>> = vec![search, widget::Space::new().height(if nevoa { 8.0 } else { 12.0 }).into()];
         for kind in std::iter::once(None).chain(gallery_kinds(None, "").into_iter().map(Some)) {
             let on = self.gallery_kind == kind;
             let label = match kind {
                 Some(k) => k.name(*PT),
                 None => tr("Todos os widgets", "All Widgets"),
             };
+            let tile = app_tile(kind, chrono::Datelike::day(&self.now));
+            if nevoa {
+                side.push(lume_ui::shell::side::item(label, Message::GalleryKind(kind)).icon(tile).chosen(on).view(p));
+                continue;
+            }
             let text = if on { lume_ui::text::emphasized(label, lume_ui::text::Style::Body) } else { lume_ui::text::body(label) };
-            let entry = widget::row::with_children(vec![app_tile(kind, chrono::Datelike::day(&self.now)), text.class(ink(p.fg)).into()])
+            let entry = widget::row::with_children(vec![tile, text.class(ink(p.fg)).into()])
                 .spacing(9.0)
                 .align_y(Alignment::Center);
             side.push(
@@ -4017,8 +4077,13 @@ impl Desktop {
         let shown = self.gallery_kinds();
         // The previews in the look widgets have without the material: a card
         // of their own over the gallery's glass.
+        // (In `nevoa`, a card of the shell's on its sheet.)
         let mut look = self.palette;
         look.popup_opacity = None;
+        if nevoa {
+            look = p;
+        }
+        let caption = if nevoa { lume_ui::text::Style::Subheadline } else { lume_ui::text::Style::Caption };
         let mut sections: Vec<Element<'_, Message>> = Vec::new();
         for kind in &shown {
             // One stack a row: each widget's view is its card with the room
@@ -4035,13 +4100,13 @@ impl Desktop {
             for span in spans {
                 let history = self.history_for(*kind, *span);
                 let mut data = self.widget_data(&history);
-                (data.palette, data.solid) = (look, false);
+                (data.palette, data.solid, data.preview) = (look, false, nevoa);
                 let size = span.size();
                 // Its card where the row has it, its shadow's room around.
                 layers.push(pin(widgets::view(*kind, *span, &data)).position(Point::new(x - m, -m)).overflow(true).into());
                 let card = Rectangle::new(Point::new(x, 0.0), size);
                 layers.push(
-                    pin(container(lume_ui::text::caption(span.name(*PT)).class(ink(p.fg_subtle))).width(size.width).center_x(size.width))
+                    pin(container(lume_ui::text::text(span.name(*PT), caption).class(ink(p.fg_subtle))).width(size.width).center_x(size.width))
                         .position(Point::new(card.x, card.y + size.height + 10.0))
                         .into(),
                 );
@@ -4055,7 +4120,7 @@ impl Desktop {
                 );
                 if self.gallery_hover == Some((*kind, *span)) {
                     let at = badge_center(card);
-                    layers.push(pin(plus_badge()).position(Point::new(at.x - BADGE / 2.0, at.y - BADGE / 2.0)).into());
+                    layers.push(pin(if nevoa { nevoa::plus(p) } else { plus_badge() }).position(Point::new(at.x - BADGE / 2.0, at.y - BADGE / 2.0)).into());
                 }
                 x += size.width + GALLERY_PREVIEW_GAP;
             }
@@ -4081,12 +4146,18 @@ impl Desktop {
             cosmic::iced::widget::scrollable::Scrollbar::new().width(0.0).scroller_width(0.0),
         ))
         .height(Length::Fill);
-        let done = widget::button::custom(
-            container(lume_ui::text::emphasized(tr("Concluído", "Done"), lume_ui::text::Style::Body)).padding([0.0, 18.0]).height(28.0).center_y(28.0),
-        )
-        .padding(0)
-        .class(accent_class(p))
-        .on_press(Message::CloseGallery);
+        let done = tr("Concluído", "Done");
+        let done: Element<'_, Message> = if nevoa {
+            lume_ui::shell::button::button(done, p).kind(lume_ui::shell::button::Kind::Primary).on_press(Message::CloseGallery).view()
+        } else {
+            widget::button::custom(
+                container(lume_ui::text::emphasized(done, lume_ui::text::Style::Body)).padding([0.0, 18.0]).height(28.0).center_y(28.0),
+            )
+            .padding(0)
+            .class(accent_class(p))
+            .on_press(Message::CloseGallery)
+            .into()
+        };
         let foot = container(
             widget::row::with_children(vec![
                 lume_ui::text::callout(tr(
@@ -4096,7 +4167,7 @@ impl Desktop {
                 .class(ink(p.fg_subtle))
                 .width(Length::Fill)
                 .into(),
-                done.into(),
+                done,
             ])
             .align_y(Alignment::Center),
         )
@@ -4106,6 +4177,9 @@ impl Desktop {
         .width(Length::Fill);
         let main = widget::column::with_children(vec![body.into(), hairline(p, false), foot.into()]).width(Length::Fill);
         let all = widget::row::with_children(vec![side.into(), hairline(p, true), main.into()]).width(r.width).height(r.height);
+        if nevoa {
+            return lume_ui::shell::sheet::sheet(p, |_| container(all).clip(true)).view();
+        }
         material_card(all, p, r.width, GALLERY_RADIUS)
     }
 }
@@ -4242,7 +4316,8 @@ fn gallery_rect(screen: Size, floor: f32) -> Rectangle {
 
 /// The notice, at the top.
 fn notice_rect(screen: Size) -> Rectangle {
-    Rectangle::new(Point::new(((screen.width - NOTICE.width) / 2.0).round(), MARGIN), NOTICE)
+    let size = if nevoa::on() { Size::new(NOTICE.width, nevoa::NOTICE_H) } else { NOTICE };
+    Rectangle::new(Point::new(((screen.width - size.width) / 2.0).round(), MARGIN), size)
 }
 
 /// The kinds the gallery lists, by name: `only` one, or all, those whose
@@ -4321,7 +4396,7 @@ fn plus_badge<'a>() -> Element<'a, Message> {
 
 /// A hairline of the card's divider: across (`down` false) or down.
 fn hairline<'a>(p: Palette, down: bool) -> Element<'a, Message> {
-    let line = p.card.divider;
+    let line = if nevoa::on() { p.control.line } else { p.card.divider };
     let c = container(widget::Space::new()).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         background: Some(Background::Color(line)),
         ..Default::default()
@@ -4375,6 +4450,14 @@ fn accent_class(p: Palette) -> cosmic::style::Button {
         hovered: Box::new(move |_, _| style(true)),
         pressed: Box::new(move |_, _| style(true)),
     }
+}
+
+/// Where a menu of `rows` opens, asked for at `at`.
+fn menu_rect(screen: Size, at: Point, rows: &[Row]) -> Rectangle {
+    let (w, h) = (menu_w(false), Menu::height(rows));
+    let x = at.x.min(screen.width - w - 4.0).max(4.0);
+    let y = if at.y + h > screen.height - 4.0 { (at.y - h).max(4.0) } else { at.y };
+    Rectangle::new(Point::new(x, y), Size::new(w, h))
 }
 
 fn target_rect(screen: Size) -> Rectangle {
@@ -4472,7 +4555,8 @@ fn aim_wait(seq: u64, wait: Duration) -> Task<Message> {
 }
 
 fn overlay_area(card: Rectangle, screen: Size) -> Rectangle {
-    let pad = lume_ui::tokens::card::SHADOW_BLUR + lume_ui::tokens::card::SHADOW_Y;
+    let sheet = &lume_ui::tokens::now().sheet;
+    let pad = if nevoa::on() { sheet.shadow_blur + sheet.shadow_y } else { lume_ui::tokens::card::SHADOW_BLUR + lume_ui::tokens::card::SHADOW_Y };
     let x0 = (card.x - pad).max(0.0).floor();
     let y0 = (card.y - pad).max(0.0).floor();
     let x1 = (card.x + card.width + pad).min(screen.width).ceil();
@@ -5190,22 +5274,67 @@ mod tests {
         ];
         let screen = Size::new(1280.0, 762.0);
         let h = Menu::height(&rows);
-        let mut m = Menu::new(window::Id::unique(), Rectangle::new(Point::new(100.0, 200.0), Size::new(MENU_W, h)), rows, Point::ORIGIN);
+        let mut m = Menu::new(window::Id::unique(), Rectangle::new(Point::new(100.0, 200.0), Size::new(menu_w(false), h)), rows, Point::ORIGIN);
         assert!(m.submenu(screen).is_none(), "closed");
         m.sub = Some(2);
         let (sub, r) = m.submenu(screen).expect("open");
         assert_eq!(sub.len(), 1);
-        assert_eq!(r.x, 100.0 + MENU_W - SUBMENU_OVERLAP, "to the right");
+        assert_eq!(r.x, 100.0 + menu_w(false) - SUBMENU_OVERLAP, "to the right");
         // Its first row level with the row that opened it.
         let row_top = 200.0 + tm::CARD_PAD + tm::ROW_H + 2.0 * tm::SEP_GAP + tm::SEP_H;
         assert_eq!(r.y + tm::CARD_PAD, row_top);
         // Near the right edge: to the left.
-        m.rect.x = screen.width - MENU_W - 4.0;
+        m.rect.x = screen.width - menu_w(false) - 4.0;
         let (_, r) = m.submenu(screen).expect("open");
         assert!(r.x + r.width <= m.rect.x + SUBMENU_OVERLAP);
         // A row with no submenu opens none.
         m.sub = Some(0);
         assert!(m.submenu(screen).is_none());
+    }
+
+    /// The pointer is followed here, by [`Menu::row_at`], and the rows drawn by
+    /// the shell's menu: they are at the same places.
+    #[test]
+    fn a_menu_of_nevoa_has_its_rows_where_the_pointer_finds_them() {
+        let rows = vec![
+            Row::Item("a".into(), MenuAction::Wallpaper),
+            Row::Sep,
+            Row::Check("b".into(), MenuAction::Sort(store::Sort::Name), true),
+            Row::Sub("c".into(), Vec::new()),
+        ];
+        let menu = nevoa::rows(&rows, |_| false, (), Palette::new(false, Color::BLACK, 1.0));
+        assert_eq!(menu.height(), Menu::height(&rows));
+        let rect = Rectangle::new(Point::new(10.0, 20.0), Size::new(nevoa::MENU_W, Menu::height(&rows)));
+        for i in [0, 2, 3] {
+            let top = rect.y + menu.line_y(i);
+            for y in [top, top + tm::ROW_H - 0.5] {
+                assert_eq!(Menu::row_at(&rows, rect, Point::new(rect.center_x(), y)), Some(i));
+            }
+        }
+    }
+
+    /// On the smallest screen, wherever it is opened, a menu and the one out
+    /// of it are whole on the screen, and that one covers no more of the first
+    /// than its edge.
+    #[test]
+    fn a_menu_and_its_submenu_stay_on_the_screen_and_off_each_other() {
+        let screen = Size::new(1280.0, 762.0);
+        let sub: Vec<Row> = (0..6).map(|_| Row::Item("a".into(), MenuAction::Arrange)).collect();
+        for x in (0..=1280).step_by(40) {
+            for y in (0..758).step_by(40) {
+                let rows = vec![Row::Item("a".into(), MenuAction::Wallpaper), Row::Sub("b".into(), sub.clone())];
+                let (x, y) = (x as f32, y as f32);
+                let rect = menu_rect(screen, Point::new(x, y), &rows);
+                let mut m = Menu::new(window::Id::unique(), rect, rows, Point::ORIGIN);
+                m.sub = Some(1);
+                let (_, r) = m.submenu(screen).expect("open");
+                for r in [rect, r] {
+                    assert!(r.x >= 4.0 && r.y >= 0.0 && r.x + r.width <= 1276.0 && r.y + r.height <= 758.0, "{r:?} from {x},{y}");
+                }
+                let over = (r.x + r.width).min(rect.x + rect.width) - r.x.max(rect.x);
+                assert!(over <= SUBMENU_OVERLAP, "{over} px over the menu from {x},{y}");
+            }
+        }
     }
 
     #[test]

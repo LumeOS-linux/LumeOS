@@ -45,12 +45,97 @@ pub async fn execute_power_action(action: PowerAction) -> Result<(), String> {
     .await
     .map_err(|e| format!("Failed to bind login1 manager proxy: {e}"))?;
 
-    proxy
-        .call_method(action.login1_method(), &(true,))
-        .await
-        .map_err(|e| format!("Failed to trigger {}: {e}", action.label()))?;
+    let Err(err) = proxy.call_method(action.login1_method(), &(true,)).await else {
+        return Ok(());
+    };
+    let err = format!("Failed to trigger {}: {err}", action.label());
+    if !err.contains("nhibit") {
+        return Err(err);
+    }
+    // logind may not say who is in the way; without an answer soon, its own words.
+    let held = tokio::time::timeout(std::time::Duration::from_secs(1), proxy.call("ListInhibitors", &())).await;
+    let held: Vec<Inhibitor> = held.ok().and_then(Result::ok).unwrap_or_default();
+    Err(held_up_by(action, &held).unwrap_or(err))
+}
 
-    Ok(())
+/// What, who, why, mode, user and process.
+type Inhibitor = (String, String, String, String, u32, u32);
+
+/// Who does not let `action` happen, of what logind lists. The names are the
+/// programs' own: a short line of plain text here, whatever they hold.
+fn held_up_by(action: PowerAction, held: &[Inhibitor]) -> Option<String> {
+    const LONGEST: usize = 40;
+    let what = if action == PowerAction::Sleep { "sleep" } else { "shutdown" };
+    let mut names: Vec<String> = Vec::new();
+    for (whats, who, _, mode, ..) in held {
+        if !mode.starts_with("block") || !whats.split(':').any(|w| w == what) {
+            continue;
+        }
+        // No control nor direction marks, which would write over the rest.
+        let plain = |c: &char| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+        let clean: String = who.chars().filter(plain).collect();
+        let clean = clean.trim();
+        let mut name: String = clean.chars().take(LONGEST).collect();
+        if clean.chars().count() > LONGEST {
+            name.push('…');
+        }
+        if name.is_empty() {
+            name = "A program without a name".to_string();
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let first = names.first()?;
+    let who = match names.len() - 1 {
+        0 => format!("{first} is"),
+        n => format!("{first} and {n} more are"),
+    };
+    let held = match action {
+        PowerAction::Sleep => "sleep",
+        PowerAction::Restart => "a restart",
+        PowerAction::ShutDown => "a shutdown",
+    };
+    Some(format!("{who} preventing {held} right now"))
+}
+
+/// Who has a desktop or a text login open: the full name is the caller's to
+/// find. The login screen's own session, and what the system keeps of somebody
+/// who is gone, are nobody's.
+pub async fn signed_in() -> Result<Vec<String>, String> {
+    const LOGIN1: &str = "org.freedesktop.login1";
+    type Session = (String, u32, String, String, zbus::zvariant::OwnedObjectPath);
+    let all = async {
+        let conn = zbus::Connection::system().await?;
+        let manager = zbus::Proxy::new(&conn, LOGIN1, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await?;
+        let sessions: Vec<Session> = manager.call("ListSessions", &()).await?;
+        let mut found = Vec::new();
+        for (_, _, user, _, path) in sessions {
+            let session = zbus::Proxy::new(&conn, LOGIN1, path, "org.freedesktop.login1.Session").await?;
+            // What cannot be read counts as somebody: it only asks once more.
+            let class = session.get_property::<String>("Class").await.unwrap_or_else(|_| "user".to_string());
+            let state = session.get_property::<String>("State").await.unwrap_or_default();
+            found.push((user, class, state));
+        }
+        Ok::<_, zbus::Error>(people(found))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), all).await {
+        Ok(found) => found.map_err(|e| e.to_string()),
+        Err(_) => Err("logind did not answer".to_string()),
+    }
+}
+
+/// Of the sessions (user, class, state), whose are open: each of them once.
+fn people(sessions: Vec<(String, String, String)>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (user, class, state) in sessions {
+        // "user", and those logind adds to it: "user-early", "user-light"…
+        let is_person = class == "user" || class.starts_with("user-");
+        if is_person && state != "closing" && !out.contains(&user) {
+            out.push(user);
+        }
+    }
+    out
 }
 
 /// Battery telemetry read from `/sys/class/power_supply/BAT*`.
@@ -180,6 +265,35 @@ mod tests {
         assert_eq!(PowerAction::Sleep.login1_method(), "Suspend");
         assert_eq!(PowerAction::Restart.login1_method(), "Reboot");
         assert_eq!(PowerAction::ShutDown.login1_method(), "PowerOff");
+    }
+
+    #[test]
+    fn who_is_in_the_way_is_said_in_a_short_line() {
+        let held = |what: &str, who: &str, mode: &str| (what.to_string(), who.to_string(), "why".to_string(), mode.to_string(), 0, 1);
+        let say = |action, held: &[Inhibitor]| held_up_by(action, held);
+        let updating = held("shutdown:sleep", "Package manager", "block");
+        assert_eq!(say(PowerAction::ShutDown, &[updating.clone()]).unwrap(), "Package manager is preventing a shutdown right now");
+        assert_eq!(say(PowerAction::Sleep, &[updating.clone()]).unwrap(), "Package manager is preventing sleep right now");
+        let two = [updating.clone(), updating, held("shutdown", "backup", "block")];
+        assert_eq!(say(PowerAction::Restart, &two).unwrap(), "Package manager and 1 more are preventing a restart right now");
+        // Those that only delay it, or hold something else, are not in the way.
+        let others = [held("sleep:shutdown", "NetworkManager", "delay"), held("handle-lid-switch", "desktop", "block")];
+        assert_eq!(say(PowerAction::ShutDown, &others), None);
+        assert_eq!(say(PowerAction::ShutDown, &[]), None);
+        // What a program calls itself is its own affair.
+        let odd = say(PowerAction::ShutDown, &[held("shutdown", &format!("a\n\u{202E}{}", "b".repeat(5000)), "block")]).unwrap();
+        assert!(odd.starts_with("abbb") && odd.chars().count() < 80 && !odd.contains(['\n', '\u{202E}']), "{odd}");
+        assert!(say(PowerAction::ShutDown, &[held("shutdown", "\u{200B} ", "block")]).unwrap().starts_with("A program without a name"));
+    }
+
+    #[test]
+    fn who_is_signed_in_is_neither_the_login_screen_nor_who_left() {
+        let s = |user: &str, class: &str, state: &str| (user.to_string(), class.to_string(), state.to_string());
+        assert!(people(vec![]).is_empty());
+        assert!(people(vec![s("greeter", "greeter", "active"), s("greeter", "manager", "active")]).is_empty());
+        assert!(people(vec![s("ana", "user", "closing"), s("ana", "manager", "active")]).is_empty());
+        let open = vec![s("greeter", "greeter", "active"), s("ana", "user", "online"), s("rui", "user-early", "active"), s("ana", "user", "active"), s("eva", "user", "")];
+        assert_eq!(people(open), ["ana", "rui", "eva"]);
     }
 
     #[test]

@@ -170,6 +170,9 @@ margin = 3.0
 padding = 8.0
 # `fast_wheel`: the scroller never shorter than this.
 min_scroller = 16.0
+# How much of the third ink (`palette.control.ink_3`) the scroller has, at rest
+# and held; 0.0, and it is of the theme's own colours.
+ink = 0.0
 
 # Boxed lists, action rows, flat buttons, popovers (libadwaita).
 [list]
@@ -616,6 +619,15 @@ line_w = 2.0
 # While what is in it is looked at.
 busy = 0.7
 
+# What an icon does, under the pointer after a while (`shell::focus::tip`).
+[tip]
+height = 24.0
+pad_x = 10.0
+radius = 9.0
+text = 12.0
+gap = 6.0
+delay_ms = 500
+
 # A person, by their first letter (`shell::avatar`).
 [avatar]
 size = 28.0
@@ -655,6 +667,33 @@ radius = 8.0
 # Narrower than tall, it is as wide as it is tall.
 text = 11.5
 text_small = 11.5
+
+# What lume-hints writes over the screen: the label of a target, its outline,
+# the grid's keys and the line at the foot. The corners of the grid's keys are
+# `[key]`'s in `nevoa`, and those of the line's mode `[label]`'s.
+[hint]
+height = 17.0
+min_w = 24.0
+pad_x = 0.0
+radius = 5.0
+text = 10.5
+# The outline of a target and of its label, of a cell of the row picked, of
+# the cell in nine, and of the keys in them.
+line_w = 1.5
+cell_line_w = 1.25
+parts_line_w = 2.0
+key_line_w = 1.25
+grid_size = { w = 34.0, h = 22.0 }
+grid_text = 12.5
+# The grid's lines, 1 px (`Palette::hint_line`): so much of the ink in the
+# sheet's solid colour, and its opacity. In `hoje` they are the pill's edge.
+grid_ink = 0.0
+grid_alpha = 1.0
+part_size = { w = 22.0, h = 20.0 }
+part_text = 11.5
+bar_h = 34.0
+bar_text = 11.5
+mode_text = 11.0
 
 # The bar's items (lume-bar). `wall_dark_to`: up to this lightness, the
 # wallpaper under it is a dark one.
@@ -1153,7 +1192,12 @@ tahoe_height = 24.0
 tahoe_tick_drop = 11.0
 tahoe_knob_edge_w = 1.0
 
+[nevoa.scrollbar]
+# 0.7 as drawn; on the light page that is 2.96, and a scroller is seen at 3.
+ink = 0.72
+
 [nevoa.stepper]
+sign = 12.0
 height = 30.0
 pad = [0.0, 0.0]
 button = 30.0
@@ -1216,6 +1260,18 @@ ws_idle = 0.84
 
 [nevoa.menu]
 highlight_radius = 12.0
+
+[nevoa.hint]
+grid_ink = 0.30
+grid_alpha = 0.55
+cell_line_w = 1.5
+key_line_w = 1.0
+height = 18.0
+min_w = 26.0
+pad_x = 4.0
+radius = 6.0
+grid_size = { w = 36.0, h = 24.0 }
+bar_h = 38.0
 
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
