@@ -328,16 +328,12 @@ impl<'a, M> NotificationDeck<'a, M> {
         y_col + (y_exp - y_col) * self.card_progress(card_idx) + h_cards[card_idx]
     }
 
-    /// Where older card `i` starts to be drawn, from the group's top: at the
-    /// lowest foot of the cards before it, under its round corners. `lead` is
-    /// the front card's foot, `w` a card's width.
-    fn drawn_from(&self, card_idx: usize, lead: f32, w: f32, h_hdr: f32, h_cards: &[f32]) -> f32 {
-        let side = |i: usize| w * (1.0 - card_scale(i, self.card_progress(i))) * 0.5;
-        let own = side(card_idx);
-        let under = super::nevoa::foot_under;
-        (1..card_idx)
-            .map(|i| self.card_foot(i, h_hdr, h_cards) - under(own - side(i)))
-            .fold(lead - under(own), f32::max)
+    /// Where older card `i` starts to be drawn, from the group's top: just
+    /// above the lowest foot of the cards before it. `lead` is the front
+    /// card's foot.
+    fn drawn_from(&self, card_idx: usize, lead: f32, h_hdr: f32, h_cards: &[f32]) -> f32 {
+        let lowest = (1..card_idx).map(|i| self.card_foot(i, h_hdr, h_cards)).fold(lead, f32::max);
+        lowest - super::nevoa::FOOT_UNDER
     }
 
     /// Computes collapsed and expanded Y positions for card `i` (`0..n`).
@@ -708,7 +704,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
                 // Every card before it is glass: this one's words would show
                 // among theirs.
                 let origin = hdr_layout.bounds().y;
-                (origin + self.drawn_from(i, foot - origin, b.width - CLOSE_OVERHANG, h_hdr, &h_cards), true)
+                (origin + self.drawn_from(i, foot - origin, h_hdr, &h_cards), true)
             } else {
                 (foot - pill::corner(), pi_clamped < 0.95)
             };
@@ -969,7 +965,7 @@ mod tests {
     }
 
     /// Opening, closing, and turned back on the way: no card is drawn over
-    /// one before it but under its round corners, and with up to five every
+    /// one before it but a hair, and with up to five every
     /// card's foot is seen below the last one's.
     #[test]
     fn every_card_is_drawn_from_the_lowest_foot_before_it() {
@@ -989,9 +985,9 @@ mod tests {
                     let lead = open * deck.p_lead + h_cards[0];
                     let feet: Vec<f32> = (1..n).map(|i| deck.card_foot(i, 26.0, h_cards)).collect();
                     for i in 1..n {
-                        let from = deck.drawn_from(i, lead, 394.0, 26.0, h_cards);
+                        let from = deck.drawn_from(i, lead, 26.0, h_cards);
                         let lowest = feet[..i - 1].iter().copied().fold(lead, f32::max);
-                        assert!(from >= lowest - super::super::nevoa::card_radius(), "{n} cards, {i}: {from} over {lowest}");
+                        assert!(from >= lowest - super::super::nevoa::FOOT_UNDER, "{n} cards, {i}: {from} over {lowest}");
                         if n <= 5 && i > 1 && deck.card_progress(i) > 0.04 {
                             assert!(feet[i - 1] >= feet[i - 2], "{n} cards, {expanded}: {feet:?}");
                         }
