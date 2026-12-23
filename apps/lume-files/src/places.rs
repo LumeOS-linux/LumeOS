@@ -490,6 +490,8 @@ pub fn view<'a>(
             .class(cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| {
                 cosmic::iced::widget::container::Style {
                     background: Some(Background::Color(lume_ui::sidebar::sheet(&look::palette(), focused))),
+                    // On whole pixels, as the bar over it ends.
+                    snap: true,
                     ..Default::default()
                 }
             })))
