@@ -7,6 +7,7 @@
 #   toggle-theme light      force light
 #   toggle-theme apply      re-apply the current mode (e.g. at login)
 #   toggle-theme borders    re-apply only the Hyprland border colors
+#   toggle-theme themes     name the GTK and Kvantum themes again (lume-accent-sync)
 #   toggle-theme status     print "dark" or "light"
 #
 #   -q, --quiet             no stdout
@@ -36,6 +37,11 @@ readonly ICONS_LIGHT="lume-tahoe-light"
 readonly GTK_DARK="Adwaita"
 readonly GTK_LIGHT="Adwaita"
 readonly GTK4_USER_CSS=0
+
+# The new look's own, for both, while lume-accent-sync has it written.
+readonly LOOK="LumeOS"
+readonly LOOK_GTK="$HOME/.local/share/themes/$LOOK/gtk-3.0"
+readonly LOOK_KVANTUM="$HOME/.config/Kvantum/$LOOK"
 
 readonly KVANTUM_CONF="$HOME/.config/Kvantum/kvantum.kvconfig"
 readonly KVANTUM_DARK="KvLibadwaitaDark"
@@ -74,7 +80,7 @@ module() {
     "$@" || warn "module '$name' failed (exit $?)"
 }
 
-usage() { sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ----------------------------------------------------------- mode plumbing --
 
@@ -101,12 +107,22 @@ gtk_theme_exists() {
 
 pick_gtk_theme() {
     local c
+    # Whole: with its light or its dark side missing GTK would show another.
+    [[ -s "$LOOK_GTK/gtk.css" && -s "$LOOK_GTK/gtk-dark.css" ]] && { echo "$LOOK"; return; }
     if [[ $MODE == dark ]]; then
         for c in "$GTK_DARK" adw-gtk3-dark Adwaita-dark; do gtk_theme_exists "$c" && { echo "$c"; return; }; done
     else
         for c in "$GTK_LIGHT" adw-gtk3 Adwaita; do gtk_theme_exists "$c" && { echo "$c"; return; }; done
     fi
     echo Adwaita
+}
+
+pick_kvantum_theme() {
+    if [[ -s "$LOOK_KVANTUM/$LOOK.kvconfig" && -s "$LOOK_KVANTUM/$LOOK.svg" && -s "$LOOK_KVANTUM/${LOOK}Dark.kvconfig" && -s "$LOOK_KVANTUM/${LOOK}Dark.svg" ]]; then
+        [[ $MODE == dark ]] && echo "${LOOK}Dark" || echo "$LOOK"
+    else
+        [[ $MODE == dark ]] && echo "$KVANTUM_DARK" || echo "$KVANTUM_LIGHT"
+    fi
 }
 
 icon_theme_exists() {
@@ -317,8 +333,37 @@ apply_kvantum() {
     local rest=""
     [[ -f $KVANTUM_CONF ]] && rest=$(awk '/^\[/{keep=($0!="[General]")} keep' "$KVANTUM_CONF")
     { printf '[General]\ntheme=%s\n' \
-        "$([[ $MODE == dark ]] && echo "$KVANTUM_DARK" || echo "$KVANTUM_LIGHT")"
+        "$(pick_kvantum_theme)"
       if [[ -n $rest ]]; then printf '\n%s\n' "$rest"; fi; } > "$KVANTUM_CONF.tmp" && mv -- "$KVANTUM_CONF.tmp" "$KVANTUM_CONF"
+}
+
+# ------------------------------------------------ module: theme names ----
+# Only the names, and only over one of ours: this runs by itself, and a theme
+# chosen elsewhere is somebody's.
+
+ours() { [[ -z $1 || $1 == Adwaita || $1 == Adwaita-dark || $1 == adw-gtk3* || $1 == KvLibadwaita* || $1 == "$LOOK"* ]]; }
+
+apply_names() {
+    local gtk now f rc=0
+    gtk=$(pick_gtk_theme)
+    if command -v gsettings >/dev/null; then
+        now=$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null | tr -d "'")
+        [[ $now == "$gtk" ]] || ! ours "$now" || gsettings set org.gnome.desktop.interface gtk-theme "$gtk" || rc=1
+    fi
+    for f in "$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini"; do
+        now=$(sed -n 's/^[[:space:]]*gtk-theme-name[[:space:]]*=[[:space:]]*//p' "$f" 2>/dev/null | head -1)
+        [[ $now == "$gtk" ]] || ! ours "$now" || [[ ! -f $f ]] || ini_set "$f" gtk-theme-name "$gtk" || rc=1
+    done
+    f="$HOME/.config/xsettingsd/xsettingsd.conf"
+    now=$(sed -n 's/^Net\/ThemeName "\(.*\)"$/\1/p' "$f" 2>/dev/null | head -1)
+    if [[ -n $now && $now != "$gtk" ]] && ours "$now"; then
+        sed "s/^Net\/ThemeName \".*\"$/Net\/ThemeName \"$gtk\"/" "$f" > "$f.tmp" && mv -f -- "$f.tmp" "$f" || rc=1
+    fi
+    now=$(sed -n 's/^theme=//p' "$KVANTUM_CONF" 2>/dev/null | head -1)
+    # The side it is on now, when it says one: gsettings may not.
+    if [[ -n $now ]]; then [[ $now == *Dark ]] && MODE=dark || MODE=light; fi
+    [[ $now == "$(pick_kvantum_theme)" ]] || ! ours "$now" || apply_kvantum || rc=1
+    return $rc
 }
 
 # -------------------------------------------------------- module: VS Code ----
@@ -383,7 +428,7 @@ shell_border() {
 ACTION=""
 for arg in "$@"; do
     case "$arg" in
-        dark|light|toggle|apply|status|borders) ACTION=$arg ;;
+        dark|light|toggle|apply|status|borders|themes) ACTION=$arg ;;
         -q|--quiet)   QUIET=1 ;;
         --no-notify)  NOTIFY=0 ;;
         -h|--help|help) usage; exit 0 ;;
@@ -396,10 +441,10 @@ if [[ $ACTION == status ]]; then current_mode; exit 0; fi
 
 case "$ACTION" in
     dark|light)    MODE=$ACTION ;;
-    apply|borders) MODE=$(current_mode) ;;
+    apply|borders|themes) MODE=$(current_mode) ;;
     toggle)        [[ $(current_mode) == dark ]] && MODE=light || MODE=dark ;;
 esac
-readonly MODE
+[[ $ACTION == themes ]] || readonly MODE
 
 LOCKFILE="${XDG_RUNTIME_DIR:-/tmp}/toggle-theme.lock"
 exec 9>"$LOCKFILE" || true
@@ -414,6 +459,11 @@ fi
 _u=$(shell_border "$MODE" active1);  [[ -n $_u ]] && A1=$_u
 _u=$(shell_border "$MODE" active2);  [[ -n $_u ]] && A2=$_u
 _u=$(shell_border "$MODE" inactive); [[ -n $_u ]] && INACT=$_u
+
+if [[ $ACTION == themes ]]; then
+    module names apply_names
+    (( ${#WARNINGS[@]} == 0 )); exit
+fi
 
 if [[ $ACTION == borders ]]; then
     module hyprland apply_hyprland
