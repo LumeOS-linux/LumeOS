@@ -4522,6 +4522,65 @@ mod tests {
         }
     }
 
+    /// With the letter at 18 too: its scale is the whole process's, and that one runs in its own.
+    #[test]
+    fn a_long_name_gives_way_to_the_button_that_opens_another() {
+        const BIG: &str = "LUME_TEST_LETTER_18";
+        if !nevoa::on() {
+            return;
+        }
+        let big = std::env::var_os(BIG).is_some();
+        if big {
+            lume_ui::text::set_scale(18.0 / 13.0);
+        }
+        let new = <cosmic::Renderer as cosmic::iced::core::renderer::Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let look = Look::current();
+        // What the head says and then "+ New", each from where to where across.
+        let head = |name: &str, windows: i32, wide: f32| {
+            let window = |i: i32| hypr::Client { address: format!("0x{i}"), mapped: true, ..Default::default() };
+            let app = App {
+                key: "app0".into(),
+                class: "app0".into(),
+                name: name.into(),
+                entry: None,
+                windows: (0..windows).map(window).collect(),
+                pinned: true,
+            };
+            let dock = Dock { part: true, ..Default::default() };
+            let mut drawn = dock.head(&app, &look);
+            let mut tree = Tree::new(&drawn);
+            let node = drawn.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(wide, 473.0)));
+            let all = WidgetLayout::new(&node);
+            let row = all.child(0);
+            let said = row.child(0).child(0);
+            said.children().chain([row.child(1)]).map(|part| part.bounds()).collect::<Vec<_>>()
+        };
+        // In the narrowest card, in a wide window's and in the narrowest of two windows.
+        for (windows, wide) in [(1, 224.0), (1, 254.0), (2, 294.0)] {
+            for name in ["GNU Image Manipulation Program", "Files"] {
+                let (free, got) = (head(name, windows, 2000.0), head(name, windows, wide));
+                let at = format!("{name}, {windows} in {wide}, big {big}: {got:?}, free {free:?}");
+                assert_eq!(got.len(), if windows == 1 { 3 } else { 4 }, "one window is not counted: {at}");
+                for (i, (got, free)) in got.iter().zip(&free).enumerate() {
+                    let cut = i == 1 && name != "Files";
+                    assert!(if cut { got.width < free.width } else { got.width == free.width }, "part {i}: {at}");
+                    assert_eq!(got.height, free.height, "part {i} is in one line: {at}");
+                }
+                assert!(got.windows(2).all(|two| two[1].x - two[0].x - two[0].width >= 7.99), "apart: {at}");
+                assert!(got.last().is_some_and(|new| new.x + new.width <= wide - 3.99), "inside: {at}");
+                assert!(got[1].width >= 24.0, "some of the name is left: {at}");
+            }
+        }
+        if !big {
+            let module = module_path!().split_once("::").expect("the crate's name first").1;
+            let here = format!("{module}::a_long_name_gives_way_to_the_button_that_opens_another");
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &here]).env(BIG, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && said.contains("1 passed"), "{said}");
+        }
+    }
+
     /// The dots under the icons are seen over the worst behind the plate, as
     /// clear as the user made it (F94): the secondary as drawn at 0.86, and
     /// at 0.5 nearer the whole ink, which over white is all there is (2.97).
