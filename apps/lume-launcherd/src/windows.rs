@@ -17,9 +17,16 @@ const PATIENCE: Duration = Duration::from_millis(500);
 
 /// The open windows, as the compositor tells them.
 pub fn clients() -> Option<Vec<Value>> {
-    match lume_wm::detect_compositor() {
-        CompositorKind::LumeComp => of_lume_comp(lume_wm::lume_comp::socket_path(), PATIENCE),
-        _ => of_hyprland(),
+    let lume_comp = || of_lume_comp(lume_wm::lume_comp::socket_path(), PATIENCE);
+    first_of(lume_wm::detect_compositor(), lume_comp, of_hyprland)
+}
+
+/// This program may outlive the session it was started in, with the variables of
+/// that one: a compositor that does not answer is not the last word.
+fn first_of<T>(kind: CompositorKind, lume_comp: impl FnOnce() -> Option<T>, hyprland: impl FnOnce() -> Option<T>) -> Option<T> {
+    match kind {
+        CompositorKind::LumeComp => lume_comp().or_else(hyprland),
+        _ => hyprland().or_else(lume_comp),
     }
 }
 
@@ -148,6 +155,18 @@ mod tests {
         assert!(since.elapsed() < Duration::from_secs(1), "{:?}", since.elapsed());
         drop(comp.join().unwrap());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_other_compositor_is_asked_when_the_first_is_gone() {
+        use CompositorKind::{Hyprland, LumeComp, Unknown};
+        let ask = |kind, lume: Option<&'static str>, hypr| first_of(kind, || lume, || hypr);
+        assert_eq!(ask(LumeComp, Some("lume"), Some("hypr")), Some("lume"));
+        assert_eq!(ask(LumeComp, None, Some("hypr")), Some("hypr"));
+        assert_eq!(ask(Hyprland, Some("lume"), Some("hypr")), Some("hypr"));
+        assert_eq!(ask(Hyprland, Some("lume"), None), Some("lume"), "left from a session of Hyprland");
+        assert_eq!(ask(Unknown, Some("lume"), None), Some("lume"));
+        assert_eq!(ask(Unknown, None, None), None);
     }
 
     #[test]
