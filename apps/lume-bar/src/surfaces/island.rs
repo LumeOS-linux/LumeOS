@@ -2270,7 +2270,7 @@ impl Island {
                             .class(cosmic::style::Text::Color(if selected && !t.drawn_anew { t.ink } else { t.fg })),
                         widget::Space::new().width(Length::Fill),
                         ui_text::footnote(if selected { "Active" } else { "" })
-                            .class(cosmic::style::Text::Color(t.sec)),
+                            .class(cosmic::style::Text::Color(if t.drawn_anew { t.fg } else { t.sec })),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center);
