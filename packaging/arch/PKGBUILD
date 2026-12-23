@@ -114,6 +114,10 @@ package() {
   for bin in "${_binaries[@]}"; do
     install -Dm755 "target/release/$bin" "$pkgdir/usr/bin/$bin"
   done
+  if grep -q LUME_DEMO_ICON "$pkgdir/usr/bin/lume-polkit-agent"; then
+    echo "lume-polkit-agent was built with its demo: it asks for a password nobody checks" >&2
+    return 1
+  fi
 
   # PAM service of the screen locker
   install -Dm644 packaging/pam/lume-lock "$pkgdir/etc/pam.d/lume-lock"

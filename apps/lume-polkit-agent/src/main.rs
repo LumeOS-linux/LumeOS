@@ -342,13 +342,14 @@ impl App {
             Msg::ToggleDetails => d.details_open = !d.details_open,
             Msg::ToggleUsers => {
                 d.users_open = !d.users_open;
-                d.marked = d.picked;
+                d.marked = None;
                 return view::to_marked(d);
             }
+            Msg::Mark(i) => d.marked = Some(i),
             Msg::Pick(i) => {
                 if i < d.shown.identities.len() && !d.busy {
                     d.picked = i;
-                    d.marked = i;
+                    d.marked = None;
                     d.users_open = false;
                     d.password.wipe();
                     d.note = None;
@@ -455,13 +456,14 @@ impl Application for App {
                 }
                 match key {
                     // In the list it takes the row the arrows went to.
-                    dialog::Key::Submit => match &self.dialog {
-                        Some(d) if d.users_open && d.marked != d.picked => {
-                            let to = d.marked;
-                            self.on_dialog(Msg::Pick(to))
-                        }
-                        _ => self.on_dialog(Msg::Submit),
-                    },
+                    dialog::Key::Submit => {
+                        let msg = match self.dialog.as_ref().map(Dialog::enter) {
+                            Some(dialog::Enter::Pick(to)) => Msg::Pick(to),
+                            Some(dialog::Enter::CloseUsers) => Msg::ToggleUsers,
+                            _ => Msg::Submit,
+                        };
+                        self.on_dialog(msg)
+                    }
                     dialog::Key::Up | dialog::Key::Down => {
                         let Some(d) = self.dialog.as_mut() else {
                             return Task::none();
@@ -488,8 +490,12 @@ impl Application for App {
                         }
                     }
                     key => {
-                        if let Some(d) = self.dialog.as_mut() {
-                            d.edit(&key);
+                        let edited = self.dialog.as_mut().is_some_and(|d| d.edit(&key));
+                        // Typing is in the field: a button that Tab went to lets
+                        // go of the focus, and Enter sends again.
+                        if edited && lume_ui::tokens::now().nevoa() {
+                            use cosmic::iced::advanced::widget::{operate, operation::focusable};
+                            return operate(focusable::unfocus());
                         }
                         Task::none()
                     }

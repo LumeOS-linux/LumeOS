@@ -194,7 +194,7 @@ pub fn to_marked<M: Send + 'static>(d: &Dialog) -> cosmic::app::Task<M> {
     if !d.users_open || users <= USERS_SEEN {
         return cosmic::app::Task::none();
     }
-    let y = d.marked as f32 / (users - 1) as f32;
+    let y = d.marked.unwrap_or(d.picked) as f32 / (users - 1) as f32;
     let at = cosmic::iced::widget::scrollable::RelativeOffset { x: 0.0, y };
     cosmic::iced::widget::scrollable::snap_to(USERS.clone(), at.into())
 }
@@ -238,27 +238,20 @@ fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a,
         .width(Length::Fill);
     // A long name grows its row; none is less than the drawing's.
     let row = if named { row } else { row.height(USER_ROW) };
-    let (ink, hover, pressed) = (p.fg, p.card.row_hover, p.card.row_pressed);
-    // Where the arrows are, once they have left the user in use.
-    let rest = if at == d.marked && d.marked != d.picked { hover } else { Color::TRANSPARENT };
-    let style = move |veil: Color| {
-        let mut s = button::Style::new();
-        s.background = Some(veil.into());
-        s.border_radius = lume_ui::tokens::now().control.radius.into();
-        s.text_color = Some(ink);
-        s
-    };
-    button::custom(row)
-        .padding(0)
-        .width(Length::Fill)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(rest)),
-            disabled: Box::new(move |_| style(Color::TRANSPARENT)),
-            hovered: Box::new(move |_, _| style(hover)),
-            pressed: Box::new(move |_, _| style(pressed)),
-        })
-        .on_press(Msg::Pick(at))
-        .into()
+    // Not a button: Tab passes by, or the row with the focus and the one marked
+    // could be two.
+    let veil = (d.marked == Some(at)).then(|| p.card.row_hover.into());
+    let row = row.class(cosmic::style::Container::custom(move |_| container::Style {
+        background: veil,
+        border: cosmic::iced::Border {
+            radius: lume_ui::tokens::now().control.radius.into(),
+            ..Default::default()
+        },
+        ..container::Style::default()
+    }));
+    // The one in use is not picked again, which would take what is typed.
+    let press = if at == d.picked { Msg::ToggleUsers } else { Msg::Pick(at) };
+    mouse_area(row).on_enter(Msg::Mark(at)).on_press(press).into()
 }
 
 fn note<'a>(n: &'a Note, p: &Palette) -> Element<'a, Msg> {
@@ -394,14 +387,82 @@ mod tests {
             return;
         }
         assert!(d.step(true) && d.users_open);
-        assert_eq!(d.marked, 1);
-        let went: Vec<usize> = [true, true, false, false].map(|down| { d.step(down); d.marked }).into();
+        assert_eq!(d.marked, Some(1));
+        let went = [true, true, false, false].map(|down| {
+            d.step(down);
+            d.marked.unwrap()
+        });
         assert_eq!(went, [2, 0, 2, 1]);
         assert_eq!(d.picked, 1);
         d.busy = true;
         assert!(!d.step(true));
         let mut alone = Dialog::new(1, Arc::new(crate::manager::tests::shown(1)), 0);
         assert!(!alone.step(true) && !alone.users_open);
+    }
+
+    /// The dialog with an app's tree, for keys that go through it.
+    fn enter_after_tabs(d: &Dialog, tabs: usize) -> (Vec<Msg>, bool) {
+        use cosmic::iced::core::keyboard::{self, Key, Modifiers, key};
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::core::widget::operation::{Outcome, focusable};
+        use cosmic::iced::core::{Size, event, mouse, widget::Operation};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 13.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
+        let look = lume_ui::palette::Palette::new(true, cosmic::iced::Color::from_rgb8(1, 2, 3), 1.0);
+        let size = Size::new(SURFACE.0 as f32, SURFACE.1 as f32);
+        let mut ui = UserInterface::build(view(d, &look, 0.0), size, Cache::default(), &mut renderer);
+        for _ in 0..tabs {
+            let mut step: Box<dyn Operation<()>> = Box::new(focusable::focus_next());
+            loop {
+                ui.operate(&renderer, step.as_mut());
+                match step.finish() {
+                    Outcome::Chain(next) => step = next,
+                    _ => break,
+                }
+            }
+        }
+        let enter = cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(key::Named::Enter),
+            modified_key: Key::Named(key::Named::Enter),
+            physical_key: key::Physical::Code(key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let mut said = Vec::new();
+        let (_, statuses) = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer, &mut cosmic::iced::core::clipboard::Null, &mut said);
+        (said, statuses[0] == event::Status::Captured)
+    }
+
+    #[test]
+    fn enter_takes_the_marked_user_whatever_tab_did() {
+        if !lume_ui::tokens::now().nevoa() {
+            return;
+        }
+        use crate::dialog::{Enter, Key};
+        use crate::secret::Secret;
+        let mut d = Dialog::new(1, Arc::new(crate::manager::tests::shown(3)), 0);
+        assert!(d.edit(&Key::Text(Secret::new("typed".into()))));
+        d.step(true);
+        // On the user in use: the list closes, what is typed stays, nothing is sent.
+        assert_eq!(d.enter(), Enter::CloseUsers);
+        d.step(true);
+        d.step(true);
+        assert_eq!(d.enter(), Enter::Pick(2));
+        assert_eq!(d.password.chars(), 5);
+        // Tab goes to Details, Cancel and Authenticate, and round: never to a user.
+        for tabs in 1..=4 {
+            let (said, taken) = enter_after_tabs(&d, tabs);
+            assert!(taken, "{tabs}");
+            assert!(matches!(said[..], [Msg::ToggleDetails | Msg::Cancel | Msg::Submit]), "{tabs}: {said:?}");
+        }
+        // With no button in focus nobody takes it: it is the list's.
+        let (said, taken) = enter_after_tabs(&d, 0);
+        assert!(said.is_empty() && !taken);
+        d.users_open = false;
+        assert_eq!(d.enter(), Enter::Submit);
     }
 
     #[test]

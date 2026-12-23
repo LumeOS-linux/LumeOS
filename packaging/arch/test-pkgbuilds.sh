@@ -175,7 +175,8 @@ assert_not_grep '/etc/systemd/user' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop ne
 assert_grep '/usr/lib/systemd/user' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop targets /usr/lib/systemd/user"
 # `--show` of lume-polkit-agent asks for a password nobody checks: pictures only.
 for f in "${SCRIPT_DIR}/PKGBUILD" "${SCRIPT_DIR}/PKGBUILD.bin" "${PKG_DESKTOP}"; do
-  assert_not_grep '--all-features|demo' "$f" "$(basename "$f") builds no demo"
+  assert_not_grep '--all-features|--features[= ].*demo' "$f" "$(basename "$f") builds no demo"
+  assert_grep 'grep -q LUME_DEMO_ICON' "$f" "$(basename "$f") refuses a demo that got in"
 done
 assert_not_grep '^default *=' "${REPO_ROOT}/apps/lume-polkit-agent/Cargo.toml" "lume-polkit-agent has no default feature"
 assert_not_grep 'install-greeter\.sh' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop does not ship broken install-greeter.sh"

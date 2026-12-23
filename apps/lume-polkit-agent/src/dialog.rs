@@ -55,6 +55,17 @@ pub enum Msg {
     ToggleDetails,
     ToggleUsers,
     Pick(usize),
+    /// The pointer is on this row of the list of users.
+    Mark(usize),
+}
+
+/// What Enter does, when no button took it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enter {
+    Submit,
+    /// Of the open list, the user in use: the list closes, and what is typed stays.
+    CloseUsers,
+    Pick(usize),
 }
 
 /// A key for the field. The field is drawn here and fed from the keyboard
@@ -91,8 +102,9 @@ pub struct Dialog {
     pub shown: Arc<Shown>,
     pub picked: usize,
     pub users_open: bool,
-    /// The row the arrows are on, in the open list of users.
-    pub marked: usize,
+    /// The row the arrows or the pointer went to, in the open list of users.
+    /// The rows are not on Tab's way: there is this one mark, and Enter takes it.
+    pub marked: Option<usize>,
     pub details_open: bool,
     /// What is typed: a fixed buffer, wiped on every way out.
     pub password: Secret,
@@ -122,7 +134,7 @@ impl Dialog {
             shown,
             picked,
             users_open: false,
-            marked: picked,
+            marked: None,
             details_open: false,
             password: Secret::field(),
             checking: 0,
@@ -151,14 +163,22 @@ impl Dialog {
         if self.busy || users < 2 || !lume_ui::tokens::now().nevoa() {
             return false;
         }
-        if self.users_open {
+        self.marked = Some(if self.users_open {
             let by = if down { 1 } else { users - 1 };
-            self.marked = (self.marked + by) % users;
+            (self.marked.unwrap_or(self.picked) + by) % users
         } else {
-            self.users_open = true;
-            self.marked = self.picked;
-        }
+            self.picked
+        });
+        self.users_open = true;
         true
+    }
+
+    pub fn enter(&self) -> Enter {
+        match self.marked.filter(|_| self.users_open) {
+            None => Enter::Submit,
+            Some(at) if at == self.picked => Enter::CloseUsers,
+            Some(at) => Enter::Pick(at),
+        }
     }
 
     pub fn view<'a>(&'a self, look: &Palette, offset_x: f32) -> Element<'a, Msg> {
