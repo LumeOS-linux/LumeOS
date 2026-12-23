@@ -15,6 +15,7 @@
 
 mod lume;
 mod menu;
+mod nevoa;
 mod palettes;
 mod prefs;
 mod tab_dnd;
@@ -29,6 +30,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::{event::Event as TermEvent, term, tty};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::cosmic_config::{self, ConfigGet, ConfigSet, CosmicConfigEntry};
+use cosmic::iced::advanced::graphics::text::cosmic_text::Color as TextColor;
 use cosmic::iced::advanced::graphics::text::font_system;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Physical};
@@ -91,6 +93,9 @@ fn main() -> cosmic::iced::Result {
     }
     // Text the size of GNOME's, interface at its own size.
     let settings = apply_lume_settings(settings, lume_settings.text_scale);
+    if nevoa::on() {
+        lume_ui::sidebar::init(<App as Application>::APP_ID);
+    }
     let flags = Flags {
         config,
         config_handler,
@@ -336,7 +341,8 @@ pub enum Message {
     TabDragEnd,
     /// Dropped on the tab at this place.
     TabDrop(usize, Option<tab_dnd::TabTransfer>),
-    TabDropHover(bool),
+    /// Something dragged came over the tab at this place, or left it.
+    TabDropHover(usize, bool),
     PaneSplit(pane_grid::Axis),
     PaneSplitTarget(pane_grid::Pane, pane_grid::Axis),
     PaneFind(pane_grid::Pane),
@@ -376,6 +382,8 @@ pub enum Message {
     Drag,
     Lights(lume_ui::lights::Event),
     WindowMenu,
+    ToggleMaximize,
+    WindowMode(lume_ui::window_state::Mode),
     WindowClose,
     Find(bool),
     FindValue(String),
@@ -438,6 +446,8 @@ pub struct App {
     prefs: Option<prefs::Page>,
     prefs_anim: Option<lume_ui::Anim>,
     prefs_close_hover: bool,
+    /// The preferences' list of fonts is open (`nevoa`).
+    fonts_open: bool,
     /// The terminal font, for previews (palette cards).
     term_font: iced::Font,
     find_anim: Option<lume_ui::Anim>,
@@ -450,8 +460,8 @@ pub struct App {
     applied_blur: Option<Vec<(i32, i32, i32, i32)>>,
     /// Active outgoing tab drag `(pane, entity)` started from this window.
     tab_dragging: Option<(pane_grid::Pane, segmented_button::Entity)>,
-    /// A tab dragged is over another one, whose place it can take.
-    tab_drop_hover: bool,
+    /// The place of the tab that one dragged is over, which it can take.
+    tab_drop: Option<usize>,
 }
 
 /// Counting stops here ("1000+"): the scrollback holds up to 100 000 lines.
@@ -527,6 +537,34 @@ impl App {
             })
             .unwrap_or((fallback_bg, fallback_fg));
         TermChrome::from_surface(bg, fg, self.lume.opacity_ratio(), self.look.accent)
+    }
+
+    /// What is written on the selection, and its ground.
+    fn selection(&self) -> (TextColor, TextColor) {
+        let rgb = |(r, g, b): (u8, u8, u8)| TextColor::rgb(r, g, b);
+        if !nevoa::on() {
+            return (rgb(SELECTION_FG), rgb(SELECTION_BG));
+        }
+        let of = |c: Color| {
+            let [r, g, b, _] = c.into_rgba8();
+            TextColor::rgb(r, g, b)
+        };
+        let look = self.window_look();
+        (of(look.control.on_accent), of(look.accent))
+    }
+
+    /// Gives the terminals open the selection's colours as they are now.
+    fn paint_selection(&self) {
+        let colors = Some(self.selection());
+        for (_, tabs) in self.pane_model.panes.iter() {
+            for terminal in tabs.iter().filter_map(|tab| tabs.data::<Mutex<Terminal>>(tab)) {
+                let mut terminal = terminal.lock().unwrap();
+                if terminal.selection_colors != colors {
+                    terminal.selection_colors = colors;
+                    terminal.needs_update = true;
+                }
+            }
+        }
     }
 
     /// Keyboard to the find field while it is open, else to the focused terminal.
@@ -640,6 +678,7 @@ impl App {
             log::error!("no terminal color scheme found");
             return Task::none();
         };
+        let selection = self.selection();
         let mut options = self.startup_options.take().unwrap_or_default();
         if options.working_directory.is_none() {
             options.working_directory = inherited_dir;
@@ -663,9 +702,7 @@ impl App {
             initial_size,
         ) {
             Ok(mut terminal) => {
-                use cosmic::iced::advanced::graphics::text::cosmic_text::Color as TextColor;
-                let rgb = |(r, g, b): (u8, u8, u8)| TextColor::rgb(r, g, b);
-                terminal.selection_colors = Some((rgb(SELECTION_FG), rgb(SELECTION_BG)));
+                terminal.selection_colors = Some(selection);
                 terminal.set_config(&self.config, kind, &self.themes);
                 let initial_cwd = terminal.working_directory();
                 tabs.data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
@@ -832,6 +869,36 @@ impl App {
         (full, short)
     }
 
+    /// The bar's tabs, and where the active one's plate is.
+    pub(crate) fn tab_items<'a>(
+        &self,
+        tabs: &'a segmented_button::Model<segmented_button::SingleSelect>,
+        now: std::time::Instant,
+    ) -> (Vec<lume_ui::HeaderTab<'a, Message>>, (f32, f32)) {
+        let active = tabs.active();
+        let moves = self.lume.chrome_mode == ChromeMode::Tabs && self.pane_model.panes.panes.len() == 1;
+        let edges = if moves {
+            self.tab_motion.edges(now)
+        } else {
+            let idx = tabs.iter().position(|e| e == active).unwrap_or(0) as f32;
+            (idx, idx + 1.0)
+        };
+        let items = tabs.iter().enumerate().map(|(i, entity)| lume_ui::HeaderTab {
+            label: tabs.text(entity).unwrap_or(NEW_TAB_TITLE),
+            active: entity == active,
+            glow: if moves { self.tab_motion.name(i, now) } else { f32::from(entity == active) },
+            on_select: Message::TabActivate(entity),
+            on_close: Message::TabClose(Some(entity)),
+        });
+        (items.collect(), edges)
+    }
+
+    /// The message of the pointer over the `⋯` button: its menu gets ready.
+    pub(crate) fn menu_prewarms(&self) -> Option<Message> {
+        (self.menu_popup.is_none() && cosmic::iced::platform_specific::shell::commands::motion::is_supported())
+            .then_some(Message::MenuPrewarm)
+    }
+
     /// Single unified 46 px LumeOS header (approved `term-unified-header.html` spec):
     /// - Left: macOS traffic lights (`58 px` slot)
     /// - Center: Segmented Pill Track (`Trilho Segmentado`, `1 Tab: Pill`)
@@ -846,7 +913,6 @@ impl App {
         const SIDE_SLOT_W: f32 = 58.0;
         const MAX_TAB_W: f32 = 200.0;
 
-        let active = tabs.active();
         let tab_count = tabs.iter().count();
         let mode = self.lume.chrome_mode;
         let bar_bg = lume::glass_bar_bg(chrome.is_dark);
@@ -866,30 +932,11 @@ impl App {
             .collect();
 
         let center: Element<'a, Message> = if mode == ChromeMode::Tabs || (mode == ChromeMode::Minimal && tab_count > 1) {
-            let edges = if mode == ChromeMode::Tabs && self.pane_model.panes.panes.len() == 1 {
-                self.tab_motion.edges(now)
-            } else {
-                let idx = tabs.iter().position(|e| e == active).unwrap_or(0) as f32;
-                (idx, idx + 1.0)
-            };
+            let (items, edges) = self.tab_items(tabs, now);
             let tab_meta = tab_entities.clone();
+            let look = tab_dnd::Look::Of(chrome.is_dark);
             lume_ui::header_tabs_translucent_wrapped(
-                tabs.iter()
-                    .enumerate()
-                    .map(|(i, entity)| lume_ui::HeaderTab {
-                        label: tabs.text(entity).unwrap_or(NEW_TAB_TITLE),
-                        active: entity == active,
-                        glow: if mode == ChromeMode::Tabs && self.pane_model.panes.panes.len() == 1 {
-                            self.tab_motion.name(i, now)
-                        } else if entity == active {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                        on_select: Message::TabActivate(entity),
-                        on_close: Message::TabClose(Some(entity)),
-                    })
-                    .collect(),
+                items,
                 edges,
                 MAX_TAB_W,
                 chrome.is_dark,
@@ -897,7 +944,7 @@ impl App {
                     let Some((entity, title)) = tab_meta.get(i).cloned() else {
                         return tab_el;
                     };
-                    let src = tab_dnd::drag_source(tab_el, focused_pane, entity, i, title, chrome.is_dark);
+                    let src = tab_dnd::drag_source(tab_el, focused_pane, entity, i, title, look);
                     tab_dnd::drop_zone(src, 1000 + i as u64, i)
                 },
             )
@@ -918,15 +965,12 @@ impl App {
             .into()
         };
 
-        let prewarm = (self.menu_popup.is_none()
-            && cosmic::iced::platform_specific::shell::commands::motion::is_supported())
-        .then_some(Message::MenuPrewarm);
         let more_btn = header_icon_btn_with_enter(
             lume::icons::more(),
             self.menu_active(),
             chrome,
             Message::MenuToggle,
-            prewarm,
+            self.menu_prewarms(),
         );
         let win_menu = lume_ui::lights::window_menu_button(chrome.is_dark, Message::WindowMenu);
         let right = widget::container(
@@ -948,7 +992,7 @@ impl App {
         .width(Length::Fill)
         .height(lume::HEADER_UNIFIED_H - 1.0);
 
-        let header_drop_lit = self.tab_drop_hover;
+        let header_drop_lit = self.tab_drop.is_some();
         let div_color = if header_drop_lit { chrome.accent } else { chrome.div };
         let bar = widget::column::with_children(vec![
             widget::mouse_area(bar_row).on_press(Message::Drag).into(),
@@ -1062,7 +1106,7 @@ impl App {
                     entity,
                     i,
                     title.to_string(),
-                    chrome.is_dark,
+                    tab_dnd::Look::Of(chrome.is_dark),
                 );
                 tab_dnd::drop_zone(src, 1500 + i as u64, i)
             })
@@ -1111,9 +1155,9 @@ impl App {
         widget::container(panel).padding([8, 4, 8, 8]).height(Length::Fill).into()
     }
 
-    /// Subtle 24 px bottom status bar matching `term-unified-header.html`:
-    /// left: green dot + shell · full cwd; right: tab/pane counts + font & grid.
-    fn status_bar_view(&self, chrome: TermChrome) -> Element<'_, Message> {
+    /// What the status bar says: the shell and where it is; the tabs and
+    /// panes, the font, the grid.
+    pub(crate) fn status_words(&self) -> (String, [String; 3]) {
         let (full_dir, _) = self.active_location();
         let pane_count = self.pane_model.panes.panes.len();
         let tab_count = self.pane_model.active().map(|t| t.iter().count()).unwrap_or(1);
@@ -1138,9 +1182,23 @@ impl App {
         let tabs_lbl = if tab_count == 1 { "1 tab".to_string() } else { format!("{tab_count} tabs") };
         let panes_lbl = if pane_count == 1 { "1 pane".to_string() } else { format!("{pane_count} panes") };
 
+        (
+            format!("{shell_name} · {full_dir}"),
+            [
+                format!("{tabs_lbl} · {panes_lbl}"),
+                format!("{} {}pt", self.config.font_name, effective_pt),
+                format!("{cols} × {rows}"),
+            ],
+        )
+    }
+
+    /// Subtle 24 px bottom status bar matching `term-unified-header.html`:
+    /// left: green dot + shell · full cwd; right: tab/pane counts + font & grid.
+    fn status_bar_view(&self, chrome: TermChrome) -> Element<'_, Message> {
+        let (place, [counts, font, grid]) = self.status_words();
         let left = widget::row::with_children(vec![
             status_dot(chrome.status_green),
-            lume_ui::text::mono(format!("{shell_name} · {full_dir}"), lume_ui::text::Style::Subheadline)
+            lume_ui::text::mono(place, lume_ui::text::Style::Subheadline)
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(chrome.fg_sec))
@@ -1150,13 +1208,13 @@ impl App {
         .align_y(Alignment::Center);
 
         let right: Vec<Element<'_, Message>> = vec![
-            lume_ui::text::mono(format!("{tabs_lbl} · {panes_lbl}"), lume_ui::text::Style::Subheadline)
+            lume_ui::text::mono(counts, lume_ui::text::Style::Subheadline)
                 .class(cosmic::style::Text::Color(chrome.fg_sec))
                 .into(),
-            lume_ui::text::mono(format!("{} {}pt", self.config.font_name, effective_pt), lume_ui::text::Style::Subheadline)
+            lume_ui::text::mono(font, lume_ui::text::Style::Subheadline)
                 .class(cosmic::style::Text::Color(chrome.fg_ter))
                 .into(),
-            lume_ui::text::mono(format!("{cols} × {rows}"), lume_ui::text::Style::Subheadline)
+            lume_ui::text::mono(grid, lume_ui::text::Style::Subheadline)
                 .class(cosmic::style::Text::Color(chrome.fg_ter))
                 .into(),
         ];
@@ -1190,18 +1248,11 @@ impl App {
     /// top-right card, 12 px radius, 1 px hairline edge, clean shadow, match counter,
     /// `↑` / `↓` / `×`.
     fn find_bar(&self, chrome: TermChrome) -> Element<'_, Message> {
-        let shift = self.modifiers.contains(Modifiers::SHIFT);
-        let input = widget::text_input::text_input("Find in scrollback…", &self.find_value)
-            .id(self.find_id.clone())
-            .on_input(Message::FindValue)
-            .on_submit(move |_| if shift { Message::FindNext } else { Message::FindPrevious })
-            .width(Length::Fill);
-
-        let count = match self.find_count {
-            Some((i, n)) if n >= FIND_COUNT_MAX => format!("{i}/{n}+"),
-            Some((i, n)) => format!("{i}/{n}"),
-            None => "0/0".to_string(),
-        };
+        if nevoa::on() {
+            return self.find_at(self.nevoa_find());
+        }
+        let input = self.find_input();
+        let count = self.find_words();
 
         let row = widget::row::with_children(vec![
             widget::container(widget::icon::icon(lume::icons::find()).size(13))
@@ -1240,6 +1291,29 @@ impl App {
                 },
                 ..Default::default()
             })));
+        self.find_at(card.into())
+    }
+
+    pub(crate) fn find_input(&self) -> widget::TextInput<'_, Message> {
+        let shift = self.modifiers.contains(Modifiers::SHIFT);
+        widget::text_input::text_input("Find in scrollback…", &self.find_value)
+            .id(self.find_id.clone())
+            .on_input(Message::FindValue)
+            .on_submit(move |_| if shift { Message::FindNext } else { Message::FindPrevious })
+            .width(Length::Fill)
+    }
+
+    /// Which match it is on, of how many.
+    pub(crate) fn find_words(&self) -> String {
+        match self.find_count {
+            Some((i, n)) if n >= FIND_COUNT_MAX => format!("{i}/{n}+"),
+            Some((i, n)) => format!("{i}/{n}"),
+            None => "0/0".to_string(),
+        }
+    }
+
+    /// The find bar's `card` in its corner, as it comes.
+    fn find_at<'a>(&self, card: Element<'a, Message>) -> Element<'a, Message> {
         let card = widget::mouse_area(card).interaction(iced::mouse::Interaction::Idle).on_press(Message::FindFocus);
         let p = self.find_anim.map(|a| a.value()).unwrap_or(1.0);
         widget::container(lume_ui::appear(card, p, -6.0, 0.97))
@@ -1247,6 +1321,69 @@ impl App {
             .width(Length::Fill)
             .align_x(Alignment::End)
             .into()
+    }
+
+    /// The header of `pane`: what runs in it, and its buttons.
+    fn pane_bar<'a>(
+        &self,
+        pane: pane_grid::Pane,
+        name: String,
+        maximized: bool,
+        chrome: TermChrome,
+    ) -> pane_grid::TitleBar<'a, Message, cosmic::Theme, cosmic::Renderer> {
+        let focused = pane == self.pane_model.focused();
+        let find_active = self.find && self.find_pane == Some(pane);
+        let dot_color = if focused { chrome.status_green } else { chrome.fg_ter };
+        let title_el = widget::row::with_children(vec![
+            status_dot(dot_color),
+            lume_ui::text::mono(name, lume_ui::text::Style::Footnote)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .class(cosmic::style::Text::Color(if focused { chrome.fg } else { chrome.fg_sec }))
+                .into(),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let controls = widget::row::with_children(vec![
+            pane_mini_btn(lume::icons::find(), find_active, chrome, Message::PaneFind(pane)),
+            pane_mini_btn(lume::icons::split(), false, chrome, Message::PaneSplitTarget(pane, pane_grid::Axis::Vertical)),
+            pane_mini_btn(lume::icons::split_h(), false, chrome, Message::PaneSplitTarget(pane, pane_grid::Axis::Horizontal)),
+            pane_mini_btn(
+                if maximized { lume::icons::restore() } else { lume::icons::maximize() },
+                maximized,
+                chrome,
+                Message::PaneMaximizeTarget(pane),
+            ),
+            pane_mini_btn(lume::icons::close(), false, chrome, Message::PaneCloseTarget(pane)),
+        ])
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        let bar_bg = if focused {
+            lume::glass_bar_bg(chrome.is_dark)
+        } else {
+            chrome.chrome_bg
+        };
+        let bar_border = chrome.div;
+        pane_grid::TitleBar::new(
+            widget::container(title_el)
+                .height(lume::PANE_HEADER_H)
+                .align_y(Alignment::Center)
+                .clip(true),
+        )
+        .controls(pane_grid::Controls::new(
+            widget::container(controls)
+                .height(lume::PANE_HEADER_H)
+                .align_y(Alignment::Center),
+        ))
+        .always_show_controls()
+        .padding([0.0, 8.0])
+        .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(bar_bg)),
+            border: Border { width: 1.0, color: bar_border, radius: 0.0.into() },
+            ..Default::default()
+        })))
     }
 
     fn panes_view(&self, chrome: TermChrome, now: std::time::Instant) -> Element<'_, Message> {
@@ -1257,7 +1394,9 @@ impl App {
         // when translucent (< 100%), root container paints `chrome.bg` at the
         // target alpha and terminal_box keeps its default quad at 0.0 to avoid
         // double-alpha stacking while preserving cell backgrounds & borders.
-        let box_opacity = if self.lume.opacity >= lume::MAX_OPACITY { 1.0 } else { 0.0 };
+        // In `nevoa` the page is under it, round where the sessions are beside it.
+        let own_ground = self.lume.opacity >= lume::MAX_OPACITY && !(nevoa::on() && self.round_ground());
+        let box_opacity = if own_ground { 1.0 } else { 0.0 };
 
         let stage: Element<'_, Message> = if pane_count == 1 {
             let body: Element<'_, Message> = if let Some(tabs) = self.pane_model.active()
@@ -1304,68 +1443,19 @@ impl App {
                     pane_title.to_string()
                 };
 
-                let dot_color = if is_focused { chrome.status_green } else { chrome.fg_ter };
-                let title_el = widget::row::with_children(vec![
-                    status_dot(dot_color),
-                    lume_ui::text::mono(header_label, lume_ui::text::Style::Footnote)
-                        .wrapping(Wrapping::None)
-                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                        .class(cosmic::style::Text::Color(if is_focused { chrome.fg } else { chrome.fg_sec }))
-                        .into(),
-                ])
-                .spacing(6)
-                .align_y(Alignment::Center);
-
                 let find_active = self.find && self.find_pane == Some(pane);
-                let controls = widget::row::with_children(vec![
-                    pane_mini_btn(lume::icons::find(), find_active, chrome, Message::PaneFind(pane)),
-                    pane_mini_btn(lume::icons::split(), false, chrome, Message::PaneSplitTarget(pane, pane_grid::Axis::Vertical)),
-                    pane_mini_btn(lume::icons::split_h(), false, chrome, Message::PaneSplitTarget(pane, pane_grid::Axis::Horizontal)),
-                    pane_mini_btn(
-                        if is_maximized { lume::icons::restore() } else { lume::icons::maximize() },
-                        is_maximized,
-                        chrome,
-                        Message::PaneMaximizeTarget(pane),
-                    ),
-                    pane_mini_btn(lume::icons::close(), false, chrome, Message::PaneCloseTarget(pane)),
-                ])
-                .spacing(2)
-                .align_y(Alignment::Center);
-
-                let bar_bg = if is_focused {
-                    lume::glass_bar_bg(chrome.is_dark)
+                let title_bar = if nevoa::on() {
+                    self.nevoa_pane_bar(pane, header_label, is_maximized)
                 } else {
-                    chrome.chrome_bg
+                    self.pane_bar(pane, header_label, is_maximized, chrome)
                 };
-                let bar_border = chrome.div;
-                let title_bar = pane_grid::TitleBar::new(
-                    widget::container(title_el)
-                        .height(lume::PANE_HEADER_H)
-                        .align_y(Alignment::Center)
-                        .clip(true),
-                )
-                .controls(pane_grid::Controls::new(
-                    widget::container(controls)
-                        .height(lume::PANE_HEADER_H)
-                        .align_y(Alignment::Center),
-                ))
-                .always_show_controls()
-                .padding([0.0, 8.0])
-                .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
-                    background: Some(Background::Color(bar_bg)),
-                    border: Border { width: 1.0, color: bar_border, radius: 0.0.into() },
-                    ..Default::default()
-                })));
 
                 let raw_term: Element<'_, Message> = if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
-                    let pane_border = Border {
-                        width: 1.0,
-                        color: if is_focused {
-                            Color { a: 0.42, ..chrome.accent }
-                        } else {
-                            chrome.div
-                        },
-                        radius: 0.0.into(),
+                    let pane_border = if nevoa::on() {
+                        self.nevoa_pane_line(is_focused)
+                    } else {
+                        let color = if is_focused { Color { a: 0.42, ..chrome.accent } } else { chrome.div };
+                        Border { width: 1.0, color, radius: 0.0.into() }
                     };
                     terminal_box(terminal, &self.key_binds)
                         .id(terminal_id)
@@ -1537,12 +1627,13 @@ impl Application for App {
             font_names: Vec::new(),
             prefs_anim: None,
             prefs_close_hover: false,
+            fonts_open: false,
             find_anim: None,
             tab_motion,
             win_size: iced::Size::new(960.0, 640.0),
             applied_blur: None,
             tab_dragging: None,
-            tab_drop_hover: false,
+            tab_drop: None,
         };
         app.adopt_lume_palettes();
         let blur_task = app.sync_blur_region();
@@ -1562,12 +1653,15 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        self.prefs.map(|page| self.prefs_view(page))
+        self.prefs.map(|page| if nevoa::on() { self.nevoa_prefs(page) } else { self.prefs_view(page) })
     }
 
     fn on_escape(&mut self) -> Task<Message> {
         if self.menu_active() {
             return self.menu_set(false);
+        }
+        if self.fonts_open {
+            return self.prefs_update(prefs::PrefsMsg::Fonts(false));
         }
         if self.prefs.is_some() {
             return self.prefs_update(prefs::PrefsMsg::Close);
@@ -1625,45 +1719,12 @@ impl Application for App {
                 .into();
         };
         let now = std::time::Instant::now();
-        let header = self.header_view(tabs, chrome, now);
         let panes = self.panes_view(chrome, now);
-
-        let body: Element<'_, Message> = if self.lume.chrome_mode == ChromeMode::Sidebar {
-            widget::row::with_children(vec![self.sidebar_view(tabs, chrome), panes])
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+        let root = if nevoa::on() {
+            self.nevoa_window(tabs, panes, chrome.bg, now)
         } else {
-            panes
+            self.window_view(tabs, panes, chrome, root_bg, now)
         };
-
-        let content_surface = widget::container(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
-                background: Some(Background::Color(chrome.bg)),
-                text_color: Some(chrome.fg),
-                icon_color: Some(chrome.fg_sec),
-                ..Default::default()
-            })));
-
-        // Root paints `chrome.bg` while opaque (the window's style clears
-        // transparent so the `⋯` menu popup gets transparent corners/shadow),
-        // and stays transparent when translucent so the glass bars show blur.
-        let mut column = widget::column::with_capacity(3).push(header).push(content_surface);
-        if self.lume.show_status_bar {
-            column = column.push(self.status_bar_view(chrome));
-        }
-        let root: Element<'_, Message> = widget::container(column)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
-                background: root_bg,
-                text_color: Some(chrome.fg),
-                icon_color: Some(chrome.fg_sec),
-                ..Default::default()
-            })))
-            .into();
 
         // Frames only while something in the main window animates (the `⋯`
         // menu is paced on its own `xdg_popup` surface).
@@ -1677,7 +1738,7 @@ impl Application for App {
     fn subscription(&self) -> Subscription<Message> {
         struct TermEvents;
         struct ConfigWatch;
-        Subscription::batch([
+        let mut of = vec![
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
             event::listen_with(|event, status, window| subscription_event_message(event, status, window)),
@@ -1693,7 +1754,12 @@ impl Application for App {
             }),
             cosmic_config::config_subscription(TypeId::of::<ConfigWatch>(), COSMIC_TERM_ID.into(), tconfig::CONFIG_VERSION)
                 .map(|update| Message::Config(Box::new(update.config))),
-        ])
+        ];
+        if nevoa::on() {
+            // In full screen the compositor has no glass behind the bar.
+            of.push(lume_ui::window_state::subscription().map(Message::WindowMode));
+        }
+        Subscription::batch(of)
     }
 }
 
@@ -1773,6 +1839,55 @@ fn subscription_event_message(event: Event, status: event::Status, window: iced:
 }
 
 impl App {
+    /// The window as it is but in the set `nevoa`: its header, the sessions'
+    /// sidebar and the panes, the status bar.
+    fn window_view<'a>(
+        &'a self,
+        tabs: &'a segmented_button::Model<segmented_button::SingleSelect>,
+        panes: Element<'a, Message>,
+        chrome: TermChrome,
+        root_bg: Option<Background>,
+        now: std::time::Instant,
+    ) -> Element<'a, Message> {
+        let header = self.header_view(tabs, chrome, now);
+        let body: Element<'a, Message> = if self.lume.chrome_mode == ChromeMode::Sidebar {
+            widget::row::with_children(vec![self.sidebar_view(tabs, chrome), panes])
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            panes
+        };
+
+        let content_surface = widget::container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(chrome.bg)),
+                text_color: Some(chrome.fg),
+                icon_color: Some(chrome.fg_sec),
+                ..Default::default()
+            })));
+
+        // Root paints `chrome.bg` while opaque (the window's style clears
+        // transparent so the `⋯` menu popup gets transparent corners/shadow),
+        // and stays transparent when translucent so the glass bars show blur.
+        let mut column = widget::column::with_capacity(3).push(header).push(content_surface);
+        if self.lume.show_status_bar {
+            column = column.push(self.status_bar_view(chrome));
+        }
+        widget::container(column)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: root_bg,
+                text_color: Some(chrome.fg),
+                icon_color: Some(chrome.fg_sec),
+                ..Default::default()
+            })))
+            .into()
+    }
+
     /// Temporarily a no-op while blur & transparency are locked OFF (window is
     /// opaque with `transparent(false)` and `no_blur = true`).
     fn sync_blur_region(&mut self) -> Task<Message> {
@@ -1823,6 +1938,10 @@ impl App {
             Message::Look(palette) => {
                 let mode_changed = self.look.dark != palette.dark;
                 self.look = palette;
+                if nevoa::on() {
+                    lume_ui::sidebar::reload();
+                    self.paint_selection();
+                }
                 let blur_task = self.sync_blur_region();
                 if mode_changed && self.config.app_theme == AppTheme::System {
                     return Task::batch([
@@ -1850,11 +1969,15 @@ impl App {
             // tab is of this window, so the tab stays.
             Message::TabDragEnd => {
                 self.tab_dragging = None;
-                self.tab_drop_hover = false;
+                self.tab_drop = None;
             }
-            Message::TabDropHover(over) => self.tab_drop_hover = over,
+            // One may be left after the next was come over.
+            Message::TabDropHover(place, true) => self.tab_drop = Some(place),
+            Message::TabDropHover(place, false) => {
+                self.tab_drop = self.tab_drop.filter(|over| *over != place);
+            }
             Message::TabDrop(place, data) => {
-                self.tab_drop_hover = false;
+                self.tab_drop = None;
                 let Some(transfer) = data else { return Task::none() };
                 let focused = self.pane_model.focused();
                 // The end of the drag may be told before the drop.
@@ -2063,6 +2186,12 @@ impl App {
                 None => {}
             },
             Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::ToggleMaximize => {
+                if let Some(id) = self.core.main_window_id() {
+                    return iced::window::toggle_maximize(id);
+                }
+            }
+            Message::WindowMode(mode) => lume_ui::sidebar::set_fullscreen(mode.fullscreen),
             Message::WindowClose => return self.close_window(),
             Message::Find(open) => {
                 if open && !self.find {
@@ -2249,6 +2378,11 @@ fn header_icon_btn_with_enter<'a>(
         // Enter while focused and accessibility's Click: libcosmic ties both
         // to on_press, which a pointer only gets on the release.
         .on_press(on_press.clone());
+    pressed_at_once(button.into(), on_press, on_enter)
+}
+
+/// `button`, which opens a menu, with its message sent by the pointer's press.
+pub(crate) fn pressed_at_once<'a>(button: Element<'a, Message>, on_press: Message, on_enter: Option<Message>) -> Element<'a, Message> {
     // The pointer's press, as menus open (and as the bar's popovers do): on
     // the release the menu would wait the whole click, ~0.1 s, to move. A
     // stack hands each event to its top layer first; this one takes the
@@ -2259,7 +2393,7 @@ fn header_icon_btn_with_enter<'a>(
     if let Some(enter_msg) = on_enter {
         area = area.on_enter(enter_msg);
     }
-    iced::widget::Stack::with_children(vec![button.into(), area.into()]).into()
+    iced::widget::Stack::with_children(vec![button, area.into()]).into()
 }
 
 fn pane_mini_btn<'a>(

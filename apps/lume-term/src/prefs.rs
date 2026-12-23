@@ -45,6 +45,8 @@ pub enum PrefsMsg {
     CursorStyle(CursorKind),
     SaveLume,
     Font(usize),
+    /// The list of fonts opens, or closes.
+    Fonts(bool),
     FontSize(u16),
     BrightBold(bool),
     InheritDir(bool),
@@ -93,6 +95,9 @@ pub(crate) const SHORTCUT_GROUPS: &[(&str, &[KeyBindAction])] = &[
     ("Zoom", &[KeyBindAction::ZoomIn, KeyBindAction::ZoomOut, KeyBindAction::ZoomReset]),
     ("Window", &[KeyBindAction::Settings, KeyBindAction::WindowClose]),
 ];
+
+/// What the status bar shows (`App::status_words`).
+pub(crate) const STATUS_BAR_SHOWS: &str = "Directory, pane count, font, and grid size";
 
 /// Opening and closing times (ms) of the dialog.
 const OPEN_MS: u64 = 220;
@@ -147,8 +152,12 @@ impl App {
 
     pub(crate) fn prefs_update(&mut self, msg: PrefsMsg) -> Task<Message> {
         match msg {
-            PrefsMsg::Page(page) => self.prefs = Some(page),
+            PrefsMsg::Page(page) => {
+                self.prefs = Some(page);
+                self.fonts_open = false;
+            }
             PrefsMsg::Close => {
+                self.fonts_open = false;
                 self.prefs_close_hover = false;
                 self.lume.save();
                 if self.prefs.is_some() && !self.prefs_anim.is_some_and(|a| !a.opening()) {
@@ -192,7 +201,9 @@ impl App {
             PrefsMsg::SaveLume => {
                 self.lume.save();
             }
+            PrefsMsg::Fonts(open) => self.fonts_open = open,
             PrefsMsg::Font(i) => {
+                self.fonts_open = false;
                 if let Some(name) = self.font_names.get(i).cloned() {
                     save!(self, font_name, name);
                     return self.config_applied();
@@ -324,6 +335,9 @@ impl App {
         self.palettes = palettes::all(&self.config);
         self.themes = palettes::themes(&self.palettes);
         self.key_binds = crate::key_binds(&self.config);
+        if crate::nevoa::on() {
+            self.paint_selection();
+        }
         let kind = self.color_scheme_kind();
         for (_, tabs) in self.pane_model.panes.iter() {
             for entity in tabs.iter() {
@@ -456,16 +470,9 @@ impl App {
         .into()
     }
 
-    fn appearance_page(&self) -> Element<'_, Message> {
-        if let Some(draft) = &self.draft {
-            return self.palette_editor(draft);
-        }
-        let kind = self.color_scheme_kind();
-        let current = self.config.syntax_theme(kind, None).0;
-        let palette_look = self.look;
-        let accent = palette_look.accent;
-
-        // LumeOS curated palettes first, then custom, COSMIC, Ptyxis primary, and bundled on demand.
+    /// The palettes of `kind` to choose from: LumeOS' curated ones first, then
+    /// custom, COSMIC's, Ptyxis' primary ones, and the bundled on demand.
+    pub(crate) fn shown_palettes(&self, kind: ColorSchemeKind, current: &str) -> Vec<&Palette> {
         let rank = |p: &Palette| match p.origin {
             Origin::Lume => 0,
             Origin::Custom(_) => 1,
@@ -487,20 +494,24 @@ impl App {
                 }
             })
         });
+        shown
+    }
 
-        let mut cells: Vec<Element<'_, Message>> =
-            shown.iter().map(|p| self.palette_card(p, p.name == current, accent)).collect();
-        cells.push(new_palette_card());
-
-        let mut rows: Vec<Element<'_, Message>> = Vec::new();
-        let mut cells = cells.into_iter().peekable();
-        while cells.peek().is_some() {
-            let mut row: Vec<Element<'_, Message>> = cells.by_ref().take(3).collect();
-            while row.len() < 3 {
-                row.push(widget::Space::new().width(Length::Fill).into());
-            }
-            rows.push(widget::row::with_children(row).spacing(10).into());
+    fn appearance_page(&self) -> Element<'_, Message> {
+        if let Some(draft) = &self.draft {
+            return self.palette_editor(draft);
         }
+        let kind = self.color_scheme_kind();
+        let current = self.config.syntax_theme(kind, None).0;
+        let palette_look = self.look;
+        let accent = palette_look.accent;
+
+        let mut cells: Vec<Element<'_, Message>> = self
+            .shown_palettes(kind, &current)
+            .into_iter()
+            .map(|p| self.palette_card(p, p.name == current, accent))
+            .collect();
+        cells.push(new_palette_card());
 
         let bundled = self.palettes.iter().filter(|p| p.kind == kind && p.origin == Origin::Bundled).count();
         let app_theme = self.config.app_theme;
@@ -524,7 +535,7 @@ impl App {
         ]);
 
         let palettes_section = widget::column::with_children(vec![
-            widget::column::with_children(rows).spacing(10).into(),
+            in_threes(cells),
             theme_row,
         ])
         .spacing(14);
@@ -601,7 +612,7 @@ impl App {
             ),
             lume_switch_row(
                 "Bottom Status Bar",
-                Some(Cow::Borrowed("Directory, pane count, font, and grid size")),
+                Some(Cow::Borrowed(STATUS_BAR_SHOWS)),
                 self.lume.show_status_bar,
                 |v| Message::Prefs(PrefsMsg::ShowStatusBar(v)),
                 palette_look,
@@ -866,21 +877,13 @@ fn spelled(binding: &str) -> String {
     binding.replace(" + ", "+").replace("Arrow", "")
 }
 
-fn hex(c: Option<hex_color::HexColor>) -> Color {
+pub(crate) fn hex(c: Option<hex_color::HexColor>) -> Color {
     c.map(|c| Color::from_rgb8(c.r, c.g, c.b)).unwrap_or(Color::BLACK)
 }
 
-/// Mini-terminal palette card matching `docs/term-lume.html` `.pal-card`:
-/// terminal preview box (`~/lume ❯ ls` / `lume-term  lume-bar`) + subtle ANSI
-/// dots + palette name underneath.
-fn sample_card<'a>(
-    scheme: &cosmic_term::config::ColorScheme,
-    selected: bool,
-    accent: Color,
-    mono: iced::Font,
-    title: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let bg = hex(scheme.background);
+/// What a palette's card shows of it: a prompt, a line under it, and dots of
+/// its ANSI colors.
+pub(crate) fn sample<'a>(scheme: &cosmic_term::config::ColorScheme, mono: iced::Font) -> Element<'a, Message> {
     let fg = hex(scheme.foreground);
     let blue = hex(scheme.normal.blue.or(scheme.foreground));
     let green = hex(scheme.normal.green.or(scheme.foreground));
@@ -915,14 +918,41 @@ fn sample_card<'a>(
         })
         .collect();
 
-    let mini_term = widget::container(
-        widget::column::with_children(vec![
-            line1.into(),
-            line2.into(),
-            widget::row::with_children(dots).spacing(4).padding([2, 0, 0, 0]).into(),
-        ])
-        .spacing(2),
-    )
+    widget::column::with_children(vec![
+        line1.into(),
+        line2.into(),
+        widget::row::with_children(dots).spacing(4).padding([2, 0, 0, 0]).into(),
+    ])
+    .spacing(2)
+    .into()
+}
+
+/// The grid of the palettes' cards, three in a row.
+pub(crate) fn in_threes(cells: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    let mut rows: Vec<Element<'_, Message>> = Vec::new();
+    let mut cells = cells.into_iter().peekable();
+    while cells.peek().is_some() {
+        let mut row: Vec<Element<'_, Message>> = cells.by_ref().take(3).collect();
+        while row.len() < 3 {
+            row.push(widget::Space::new().width(Length::Fill).into());
+        }
+        rows.push(widget::row::with_children(row).spacing(10).into());
+    }
+    widget::column::with_children(rows).spacing(10).into()
+}
+
+/// Mini-terminal palette card matching `docs/term-lume.html` `.pal-card`:
+/// terminal preview box (`~/lume ❯ ls` / `lume-term  lume-bar`) + subtle ANSI
+/// dots + palette name underneath.
+fn sample_card<'a>(
+    scheme: &cosmic_term::config::ColorScheme,
+    selected: bool,
+    accent: Color,
+    mono: iced::Font,
+    title: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let bg = hex(scheme.background);
+    let mini_term = widget::container(sample(scheme, mono))
     .padding([7, 8])
     .width(Length::Fill)
     .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
