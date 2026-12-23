@@ -152,6 +152,12 @@ impl AppMenu {
     }
 }
 
+/// The window with the focus: not merely the last to have it, for what the
+/// menu does (quit it, hide it) is done to this one.
+fn in_focus(clients: &[lume_shell_core::hypr::Client]) -> Option<String> {
+    clients.iter().find(|c| c.focus_history_id == 0 && !c.address.is_empty()).map(|c| c.address.clone())
+}
+
 impl Surface for AppMenu {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_app_menu";
@@ -174,6 +180,9 @@ impl Surface for AppMenu {
         self.open = true;
         self.plate.reset();
         let focused = shared.sv.hypr.clients.iter().min_by_key(|c| c.focus_history_id);
+        // Once the menu has the keyboard no window has the focus: the one it
+        // is for is the one that has it now, or none.
+        let window = in_focus(&shared.sv.hypr.clients);
         self.app_class = focused.map(|c| c.class.clone()).unwrap_or_default();
         self.app_name = focused
             .map(|c| {
@@ -183,7 +192,12 @@ impl Surface for AppMenu {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "LumeOS".to_string());
         self.rows = build_rows(&self.app_name, self.target.as_ref());
-        cosmic::task::future(async move { Msg::Probed(winmenu::probe().await) })
+        cosmic::task::future(async move {
+            Msg::Probed(match window {
+                Some(address) => winmenu::probe_window(&address).await,
+                None => None,
+            })
+        })
     }
 
     fn on_close(&mut self) {
@@ -339,6 +353,21 @@ mod tests {
 
     fn target() -> Target {
         Target { address: "0x1".into(), workspace: 2, ..Default::default() }
+    }
+
+    /// The menu quits and hides the window that had the focus when it opened,
+    /// and none when none had: never the first of the list.
+    #[test]
+    fn the_menu_is_for_the_window_in_focus_as_it_opens() {
+        let window = |address: &str, focus_history_id| lume_shell_core::hypr::Client {
+            address: address.into(),
+            focus_history_id,
+            ..Default::default()
+        };
+        assert_eq!(in_focus(&[window("win-1", 1), window("win-2", 0)]).as_deref(), Some("win-2"));
+        assert_eq!(in_focus(&[window("win-1", 1), window("win-2", 2)]), None);
+        assert_eq!(in_focus(&[]), None);
+        assert!(build_rows("Notes", None).iter().all(|row| !matches!(row, Row::Item { enabled: true, .. })));
     }
 
     #[test]
