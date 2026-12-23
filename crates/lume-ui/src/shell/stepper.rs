@@ -1,4 +1,4 @@
-//! Numeric stepper (`SettingsStepper.qml`): bare value label with round − and + buttons.
+//! Numeric stepper: the value between its − and + on one plate (`[stepper]`).
 //!
 //! Steps snap to the `step` grid (`SettingsStepper.qml`: `step(dir)`). Unlike
 //! the QML version, inline text editing and timer-driven press-and-hold repeat
@@ -8,19 +8,70 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, Length};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Pixels, Shadow};
 use cosmic::widget::{self, container, svg};
 use cosmic::Element;
 
 use crate::palette::{self, Palette};
-use crate::tokens::stepper as t;
-
-/// Round stepper button diameter and control height in px (`SettingsStepper.qml`: `implicitHeight: 30`).
-pub const BUTTON_SIZE: f32 = t::BUTTON_SIZE;
+use crate::relief::{Relief, relief};
+use crate::shell::button;
+use crate::text::{self, Style};
+use crate::tokens::{self, Set, color};
 
 // `SettingsStepper.qml`: 10×2 px rounded bars so − and + share identical stroke weight.
 const MINUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x="0" y="4" width="10" height="2" rx="1" fill="#2e3436"/></svg>"##;
 const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x="0" y="4" width="10" height="2" rx="1" fill="#2e3436"/><rect x="4" y="0" width="2" height="10" rx="1" fill="#2e3436"/></svg>"##;
+
+/// The colours of the control.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    plate: [Color; 2],
+    edge: Color,
+    divider: Color,
+    shadows: [Shadow; 2],
+    ink: Color,
+    /// A button's plate under the pointer and pressed, its sign, and the
+    /// sign of one that is off.
+    hover: Color,
+    pressed: Color,
+    sign: Color,
+    sign_off: Color,
+}
+
+impl Look {
+    fn new(set: &Set, p: &Palette, enabled: bool) -> Look {
+        let (t, c) = (&set.stepper, &p.control);
+        let sign_off = Color { a: t.off, ..p.fg };
+        if set.nevoa() {
+            // What is off fades whole, as any other control.
+            let share = set.control.dimmed;
+            let plate = [c.top, c.base];
+            let ink = if enabled { p.fg } else { p.off(p.fg, share) };
+            return Look {
+                plate: if enabled { plate } else { plate.map(|c| Color { a: c.a * share, ..c }) },
+                edge: Color::TRANSPARENT,
+                divider: Color::TRANSPARENT,
+                shadows: if enabled { button::shadows(set, p) } else { Default::default() },
+                ink,
+                hover: c.fill,
+                pressed: c.fill_2,
+                sign: ink,
+                sign_off: if enabled { sign_off } else { ink },
+            };
+        }
+        Look {
+            plate: [color(t.plate.get(p.dark)); 2],
+            edge: color(t.edge.get(p.dark)),
+            divider: color(t.divider.get(p.dark)),
+            shadows: [palette::shadow(t.shadow_y, t.shadow_blur, color(t.shadow.get(p.dark))), Shadow::default()],
+            ink: if enabled { p.fg } else { palette::over(p.card.bg, p.fg, t.off_text) },
+            hover: color(t.hover.get(p.dark)),
+            pressed: color(t.pressed.get(p.dark)),
+            sign: p.fg,
+            sign_off,
+        }
+    }
+}
 
 /// Creates a numeric stepper (`SettingsStepper.qml`) with − and + buttons.
 pub fn stepper<'a, M: Clone + 'static>(
@@ -116,73 +167,49 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
             self.suffix.as_deref(),
             self.special_text.as_deref(),
         );
-        let fg = if self.enabled { p.fg } else { palette::over(p.card.bg, p.fg, t::DISABLED_TEXT) };
-
-        // LumeOS elevated squircle stepper (matches uniform 28 px / 9 px Settings controls):
-        // `[ − | value | + ]` on a light crisp 28 px squircle plate with soft shadow.
-        let value_view = container(
-            crate::text::styled(label, crate::text::Style::Callout, true)
-                .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(fg)),
-        )
-        .padding([0.0, 7.0])
-        .width(Length::Shrink)
-        .height(22.0)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-
-        let plate_bg = if p.dark {
-            Color::from_rgb8(0x2F, 0x33, 0x3F)
-        } else {
-            Color::from_rgb8(0xFB, 0xFC, 0xFE)
-        };
-        let plate_edge = if p.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.12)
-        };
-        let sep_color = if p.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.09)
-        };
-        let shadow_color = if p.dark {
-            Color::from_rgba(0.0, 0.0, 0.0, 0.20)
-        } else {
-            Color::from_rgba(0.039, 0.078, 0.149, 0.06)
-        };
-        let sep = || {
-            container(widget::Space::new().width(1).height(12)).class(cosmic::style::Container::Custom(Box::new(
-                move |_| container::Style { background: Some(Background::Color(sep_color)), ..Default::default() },
-            )))
-        };
-
-        let inner = widget::row::with_children(vec![
-            step_button(MINUS_SVG, dec_msg, p),
-            sep().into(),
-            container(value_view).width(Length::Shrink).align_x(Alignment::Center).into(),
-            sep().into(),
-            step_button(PLUS_SVG, inc_msg, p),
+        let set = tokens::now();
+        let t = &set.stepper;
+        let nevoa = set.nevoa();
+        let look = Look::new(set, &p, self.enabled);
+        let value = text::text(label, Style::Callout)
+            .font(value_font(set))
+            .size(Pixels(text::px(t.text)))
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.ink));
+        // At least as wide as the token says: an unseen strut under it.
+        let value = widget::column::with_children(vec![
+            widget::Space::new().width(t.value_min_w).height(0).into(),
+            container(value).center_y(t.button).into(),
         ])
-        .spacing(2.0)
-        .align_y(Alignment::Center);
+        .align_x(Alignment::Center);
+        let value = container(value).padding([0.0, t.value_pad_x]);
 
-        container(inner)
-            .height(28.0)
-            .padding([2.0, 3.0])
-            .align_y(Alignment::Center)
+        let mut parts: Vec<Element<'a, M>> =
+            vec![step_button(MINUS_SVG, dec_msg, look, p, set), value.into(), step_button(PLUS_SVG, inc_msg, look, p, set)];
+        if !nevoa {
+            for at in [2, 1] {
+                parts.insert(at, container(widget::Space::new().width(1).height(t.divider_h)).class(filled(look.divider)).into());
+            }
+        }
+        let inner = widget::row::with_children(parts).spacing(t.gap).align_y(Alignment::Center);
+        let plate = container(inner).height(t.height).padding(t.pad).align_y(Alignment::Center);
+        if nevoa {
+            let raised = Relief { shadows: look.shadows, ..button::raised(set, &p, look.plate) };
+            return relief(plate, raised, t.radius).into();
+        }
+        plate
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(plate_bg)),
-                border: Border { radius: 9.0.into(), width: 1.0, color: plate_edge },
-                shadow: cosmic::iced::Shadow {
-                    color: shadow_color,
-                    offset: cosmic::iced::Vector::new(0.0, 1.0),
-                    blur_radius: 4.0,
-                },
+                background: Some(Background::Color(look.plate[0])),
+                border: Border { radius: t.radius.into(), width: t.edge_w, color: look.edge },
+                shadow: look.shadows[0],
                 ..Default::default()
             })))
             .into()
     }
+}
+
+fn filled(c: Color) -> cosmic::style::Container<'static> {
+    cosmic::style::Container::Custom(Box::new(move |_| container::Style { background: Some(Background::Color(c)), ..Default::default() }))
 }
 
 impl<'a, M: Clone + 'static> From<Stepper<'a, M>> for Element<'a, M> {
@@ -191,39 +218,48 @@ impl<'a, M: Clone + 'static> From<Stepper<'a, M>> for Element<'a, M> {
     }
 }
 
+/// The value's face: its figures as wide as each other in `nevoa`, so that it
+/// does not move as it counts.
+fn value_font(set: &Set) -> cosmic::iced::Font {
+    if set.nevoa() { text::tabular(Style::Readout.font()) } else { Style::Callout.font_emphasized() }
+}
+
 fn step_button<'a, M: Clone + 'static>(
     glyph: &'static [u8],
     on_press: Option<M>,
+    look: Look,
     p: Palette,
+    set: &'static Set,
 ) -> Element<'a, M> {
-    let hover = if p.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.08) };
-    let pressed = if p.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.16) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.13) };
-    let enabled = on_press.is_some();
-    let ink = if enabled { p.fg } else { Color { a: 0.30, ..p.fg } };
+    let t = &set.stepper;
+    let ink = if on_press.is_some() { look.sign } else { look.sign_off };
 
-    let make_style = move |bg: Option<Color>| {
+    let make_style = move |bg: Option<Color>, focused: bool| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
-        s.border_radius = 6.5.into();
+        s.border_radius = t.button_radius.into();
         s.icon_color = Some(ink);
         s.text_color = Some(ink);
+        if focused && set.nevoa() {
+            button::ring(&mut s, set, &p);
+        }
         s
     };
 
     let icon = svg(svg::Handle::from_memory(glyph))
-        .width(9.0)
-        .height(9.0)
+        .width(t.sign)
+        .height(t.sign)
         .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(ink) })));
 
     widget::button::custom(container(icon).center_x(Length::Fill).center_y(Length::Fill))
-        .width(22.0)
-        .height(22.0)
+        .width(t.button)
+        .height(t.button)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| make_style(None)),
-            disabled: Box::new(move |_| make_style(None)),
-            hovered: Box::new(move |_, _| make_style(Some(hover))),
-            pressed: Box::new(move |_, _| make_style(Some(pressed))),
+            active: Box::new(move |focused, _| make_style(None, focused)),
+            disabled: Box::new(move |_| make_style(None, false)),
+            hovered: Box::new(move |focused, _| make_style(Some(look.hover), focused)),
+            pressed: Box::new(move |focused, _| make_style(Some(look.pressed), focused)),
         })
         .on_press_maybe(on_press)
         .into()
@@ -273,6 +309,48 @@ fn format_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(c: Color) -> String {
+        let [r, g, b, a] = c.into_rgba8();
+        format!("{r:02X}{g:02X}{b:02X}/{:.2}", f32::from(a) / 255.0)
+    }
+
+    /// The values are written here by hand: what it was drawn with before
+    /// they went to `[stepper]`, and the approved drawing's.
+    #[test]
+    fn it_looks_as_it_did_and_as_the_drawing() {
+        for (visual, dark, want) in [
+            ("hoje", true, ["2F333F/1.00", "2F333F/1.00", "FFFFFF/0.13", "FFFFFF/0.09", "F5F7FC/1.00", "FFFFFF/0.10", "FFFFFF/0.16", "F5F7FC/0.30"]),
+            ("hoje", false, ["FBFCFE/1.00", "FBFCFE/1.00", "0F172A/0.12", "0F172A/0.09", "1D1D1F/1.00", "0F172A/0.08", "0F172A/0.13", "1D1D1F/0.30"]),
+            ("nevoa", true, ["FFFFFF/0.15", "FFFFFF/0.10", "000000/0.00", "000000/0.00", "F4F4F2/1.00", "FFFFFF/0.07", "FFFFFF/0.13", "F4F4F2/0.35"]),
+            ("nevoa", false, ["FFFFFF/1.00", "F3F3F5/1.00", "000000/0.00", "000000/0.00", "1A1B1E/1.00", "14161E/0.06", "14161E/0.11", "1A1B1E/0.35"]),
+        ] {
+            let set = lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set;
+            let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+            let l = Look::new(&set, &p, true);
+            let got = [l.plate[0], l.plate[1], l.edge, l.divider, l.ink, l.hover, l.pressed, l.sign_off].map(hex);
+            assert_eq!(got, want, "{visual} dark {dark}");
+            let off = Look::new(&set, &p, false);
+            if visual == "hoje" {
+                assert_eq!(off.ink, palette::over(p.card.bg, p.fg, 0.4));
+                assert_eq!(off.plate, l.plate);
+                let s = l.shadows[0];
+                assert_eq!((hex(s.color), s.offset.y, s.blur_radius), (if dark { "000000/0.20" } else { "0A1426/0.06" }.into(), 1.0, 4.0));
+            } else {
+                assert!(off.plate[0].a < l.plate[0].a && off.sign_off == off.ink && off.shadows[0].color.a == 0.0);
+            }
+        }
+    }
+
+    /// As approved: 30 + 52 + 30, the 52 with its insets.
+    #[test]
+    fn in_nevoa_it_is_112_wide_with_figures_of_one_width() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let t = &set.stepper;
+        assert_eq!(2.0 * (t.button + t.gap + t.pad[1]) + t.value_min_w + 2.0 * t.value_pad_x, 112.0);
+        let font = value_font(&set);
+        assert_eq!((font, font.weight), (text::tabular(font), cosmic::iced::font::Weight::Medium));
+    }
 
     #[test]
     fn grid_snap_matches_qml() {

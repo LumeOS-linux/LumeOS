@@ -77,7 +77,11 @@ fn accents(settings: &serde_json::Value) -> [lume_tokens::Color; 2] {
 fn read_settings() -> Result<serde_json::Value, String> {
     let path = format!("{}/.config/lumeos/settings.json", home());
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{path}: {e}")),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(settings @ serde_json::Value::Object(_)) => Ok(settings),
+            Ok(_) => Err(format!("{path}: not an object")),
+            Err(e) => Err(format!("{path}: {e}")),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
         Err(e) => Err(format!("{path}: {e}")),
     }

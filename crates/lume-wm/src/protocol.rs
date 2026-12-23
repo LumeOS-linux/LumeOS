@@ -150,6 +150,10 @@ pub struct PopupTone {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PopupTonesReply {
     pub ok: bool,
+    /// How opaque `lume-comp` takes a popup's card for while settings.json does not say; an older
+    /// one does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_default: Option<f32>,
     #[serde(default)]
     pub tones: Vec<PopupTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -865,6 +869,10 @@ mod tests {
         assert!(reply.ok);
         assert_eq!(reply.tones[0].namespace, "lume_bar");
         assert_eq!(reply.tones[0].luma, None);
+        assert_eq!(reply.popup_default, None, "an older one");
+        let reply: PopupTonesReply =
+            serde_json::from_str(r#"{"ok":true,"window_glass":true,"popup_default":0.55,"tones":[]}"#).unwrap();
+        assert_eq!(reply.popup_default, Some(0.55));
     }
 
     #[test]

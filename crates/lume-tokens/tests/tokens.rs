@@ -24,6 +24,12 @@ fn the_constants_are_the_file_s() {
     let rust = generate(FILE, Some(VISUAL)).unwrap();
     assert!(rust.contains(STAMP), "the program was built with other tokens");
     assert!(STAMP.starts_with(&format!("lume-tokens {VISUAL} ")));
+    // The set asked for is the one built in, not the file's own in its place.
+    let asked = std::env::var("LUME_VISUAL").unwrap_or_default();
+    println!("{STAMP}, asked for: {asked:?}");
+    if !asked.is_empty() {
+        assert_eq!(VISUAL, asked);
+    }
 }
 
 /// A small file with `lines` in it.

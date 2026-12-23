@@ -1560,9 +1560,9 @@ impl Launchpad {
             }
             // The material only where lume-comp has it (B3 of R-F70): told, the
             // palette is read again; lume-comp tells every tone again too.
-            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+            Message::ToneNews(lume_wm::ToneNews::Material { has, popup_default }) => {
                 lume_ui::tone::forget_all();
-                lume_ui::tone::confirm(has);
+                lume_ui::tone::confirm(has, popup_default);
                 self.read_palette();
                 Task::none()
             }
