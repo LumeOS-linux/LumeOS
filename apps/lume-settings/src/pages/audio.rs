@@ -24,7 +24,18 @@ use lume_shell_core::audio as shell_audio;
 use super::Ctx;
 use crate::look::Look;
 use crate::icons::glyph;
-use crate::widgets::{card_pad, card_ruled, fill, group, label, page, slider, text};
+use crate::widgets::{card, card_pad, card_ruled, fill, group, label, nevoa, page, slider, styled, text};
+use lume_ui::text::Style;
+
+/// The new look's volume slider, and the gap to the speaker at each end.
+const SLIDER_W: f32 = 207.0;
+const SLIDER_GAP: f32 = 9.0;
+const SPEAKER: f32 = 13.0;
+/// What lights under the pointer around a speaker and around a microphone.
+const MUTE_PLATE: f32 = 22.0;
+const MIC_PLATE: f32 = 26.0;
+/// As wide as the caption under "Notification sounds" gets.
+const CAPTION_W: f32 = 560.0;
 
 #[derive(Debug, Clone, PartialEq)]
 struct AppGroup {
@@ -497,7 +508,8 @@ impl Page {
             11.0,
             look.fg_subtle,
             Weight::Normal,
-        );
+        )
+        .width(if nevoa() { Length::Fixed(CAPTION_W) } else { Length::Shrink });
         let notif_block: Element<'a, Msg> = widget::column::with_children(vec![
             notif_header.into(),
             indented_today(notif_caption),
@@ -506,6 +518,9 @@ impl Page {
         .width(Length::Fill)
         .into();
 
+        if nevoa() {
+            return card(vec![out_block, widget::container(notif_block).padding([4, 0]).into()], look);
+        }
         let divider = widget::container(fill(look.row_divider, Length::Fill, 1)).padding([6, 0]);
         let col = widget::column::with_children(vec![out_block, divider.into(), notif_block]).spacing(4).width(Length::Fill);
         card_pad(col, 14.0, look)
@@ -514,7 +529,7 @@ impl Page {
     fn output_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         if self.audio.sinks.is_empty() {
             let empty = if self.loaded { "No output devices" } else { "Loading…" };
-            return card_pad(centered_empty(empty, look), 14.0, look);
+            return empty_card(empty, look);
         }
 
         let rows = self
@@ -544,14 +559,14 @@ impl Page {
                     look,
                 );
                 widget::row::with_children(vec![
-                    radio_circle(is_default, Msg::SetDefaultSink(sink.name.clone()), look),
+                    radio_circle(is_default, sink.description.as_str(), Msg::SetDefaultSink(sink.name.clone()), look),
                     glyph(sink_glyph(kind), 18.0, look.fg),
                     widget::container(text::<Msg>(sink.description.as_str(), 13.0, look.fg, name_weight).wrapping(Wrapping::None))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
                     sound_slider_bar(s, muted, Some(Msg::ToggleSinkMute(sink.name.clone())), look),
-                    pct_label(format!("{}%", (vol * 100.0).round() as i32), 36.0, look),
+                    device_pct(vol, muted, look),
                 ])
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -559,7 +574,7 @@ impl Page {
                 .into()
             })
             .collect();
-        card_ruled(rows, 14.0, 10.0, look)
+        listed(rows, look)
     }
 
     fn input_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
@@ -588,15 +603,29 @@ impl Page {
                     Some(Msg::SourceVolumeRelease),
                     look,
                 );
-                widget::row::with_children(vec![
-                    radio_circle(is_default, Msg::SetDefaultSource(src.name.clone()), look),
-                    icon_button(mic_icon, 18, Some(Msg::ToggleSourceMute(src.name.clone()))),
-                    widget::container(text::<Msg>(src.description.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
+                let toggle = Some(Msg::ToggleSourceMute(src.name.clone()));
+                let said = src.description.as_str();
+                let (mic, name) = if nevoa() {
+                    (mute_button(mic_icon, MIC_PLATE, muted, toggle, look), styled::<Msg>(said, Style::Body, is_default, look.fg))
+                } else {
+                    let name = text::<Msg>(said, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW);
+                    (icon_button(mic_icon, 18, toggle), name)
+                };
+                let name = widget::row::with_children(vec![
+                    radio_circle(is_default, src.description.as_str(), Msg::SetDefaultSource(src.name.clone()), look),
+                    mic,
+                    widget::container(name.wrapping(Wrapping::None))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
+                ])
+                // The microphone's plate takes half of the gap at each side.
+                .spacing(if nevoa() { 8.0 - (MIC_PLATE - 18.0) / 2.0 } else { 8.0 })
+                .align_y(Alignment::Center);
+                widget::row::with_children(vec![
+                    name.width(Length::Fill).into(),
                     sound_slider_bar(s, muted, Some(Msg::ToggleSourceMute(src.name.clone())), look),
-                    pct_label(format!("{}%", (vol * 100.0).round() as i32), 36.0, look),
+                    device_pct(vol, muted, look),
                 ])
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -604,14 +633,14 @@ impl Page {
                 .into()
             })
             .collect();
-        card_ruled(rows, 14.0, 10.0, look)
+        listed(rows, look)
     }
 
     fn apps_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let groups = group_streams(&self.audio.streams);
         if groups.is_empty() {
             let empty = if self.loaded { "No app is playing sound" } else { "Loading…" };
-            return card_pad(centered_empty(empty, look), 14.0, look);
+            return empty_card(empty, look);
         }
 
         let rows = groups
@@ -675,7 +704,7 @@ impl Page {
                 header.width(Length::Fill).into()
             })
             .collect();
-        card_ruled(rows, 14.0, 10.0, look)
+        listed(rows, look)
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
@@ -692,7 +721,7 @@ fn sound_slider_bar<'a>(
     on_mute: Option<Msg>,
     look: &Look,
 ) -> Element<'a, Msg> {
-    let icon_color = Color { a: if muted { 0.35 } else { 0.62 }, ..look.fg };
+    let icon_color = if nevoa() { look.fg_subtle } else { Color { a: if muted { 0.35 } else { 0.62 }, ..look.fg } };
     let sf = |name: &'static str, fallback: &'static str, sz: f32| -> Element<'a, Msg> {
         match lume_ui::symbol::Symbol::named(name) {
             Some(sym) => lume_ui::symbol::symbol(sym, sz, Weight::Medium)
@@ -701,8 +730,8 @@ fn sound_slider_bar<'a>(
             None => glyph(fallback, sz, icon_color),
         }
     };
-    let low_icon = sf(if muted { "speaker.slash.fill" } else { "speaker.fill" }, volume_glyph(muted), 12.5);
-    let high_icon = sf("speaker.wave.3.fill", "volume_up", 13.0);
+    let low_icon = sf(if muted { "speaker.slash.fill" } else { "speaker.fill" }, volume_glyph(muted), if nevoa() { SPEAKER } else { 12.5 });
+    let high_icon = sf("speaker.wave.3.fill", "volume_up", if nevoa() { 14.0 } else { 13.0 });
 
     // The new look's are nearer the track and darker, as a stepped slider's.
     let new = crate::widgets::nevoa().then(|| &lume_ui::tokens::now().slider);
@@ -739,8 +768,16 @@ fn sound_slider_bar<'a>(
         }
         None => widget::column::with_children(vec![s, ticks.into()]).spacing(2).into(),
     };
-    let track_col = widget::container(track).width(Length::Fixed(204.0));
+    let track_col = widget::container(track).width(Length::Fixed(if new.is_some() { SLIDER_W } else { 204.0 }));
 
+    if new.is_some() {
+        // The plate under the pointer is wider than the speaker, into the gap.
+        let mute = mute_button(low_icon, MUTE_PLATE, muted, on_mute, look);
+        let low = widget::row::with_children(vec![mute, track_col.into()])
+            .spacing(SLIDER_GAP - (MUTE_PLATE - SPEAKER) / 2.0)
+            .align_y(Alignment::Center);
+        return widget::row::with_children(vec![low.into(), high_icon]).spacing(SLIDER_GAP).align_y(Alignment::Center).into();
+    }
     widget::row::with_children(vec![
         icon_button(low_icon, 18, on_mute),
         track_col.into(),
@@ -759,7 +796,16 @@ fn icon_button<'a>(icon: Element<'a, Msg>, width: u16, on_press: Option<Msg>) ->
     }
 }
 
-fn radio_circle<'a>(selected: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
+/// The new look's: it lights under the pointer, `plate` wide, and says what it
+/// does.
+fn mute_button<'a>(icon: Element<'a, Msg>, plate: f32, muted: bool, on_press: Option<Msg>, look: &Look) -> Element<'a, Msg> {
+    crate::widgets::ghost_button(icon, plate, if muted { "Unmute" } else { "Mute" }, on_press, look)
+}
+
+fn radio_circle<'a>(selected: bool, name: &'a str, on_press: Msg, look: &Look) -> Element<'a, Msg> {
+    if nevoa() {
+        return crate::widgets::radio(selected, name, on_press, look);
+    }
     // macOS Tahoe borderless neutral grey radio circle with crisp centered inner dot.
     let well = if look.dark { Color::from_rgb8(0x3A, 0x3A, 0x3E) } else { Color::from_rgb8(0xE5, 0xE5, 0xE7) };
     let dot_color = if look.dark { Color::from_rgb8(0xF5, 0xF5, 0xF7) } else { Color::from_rgb8(0x1D, 0x1D, 0x1F) };
@@ -790,10 +836,36 @@ fn radio_circle<'a>(selected: bool, on_press: Msg, look: &Look) -> Element<'a, M
 }
 
 fn pct_label<'a>(value: String, width: f32, look: &Look) -> Element<'a, Msg> {
+    // As wide as the letters make it, in the new look.
+    let width = if nevoa() { crate::widgets::scaled_px(width).max(width) } else { width };
     widget::container(text::<Msg>(value, 11.0, look.fg_subtle, Weight::Normal).align_x(Horizontal::Right))
         .width(Length::Fixed(width))
         .align_right(Length::Fixed(width))
         .into()
+}
+
+/// A device's level: where it is muted the new look says so, as the volume's
+/// and the apps' always did.
+fn device_pct<'a>(volume: f32, muted: bool, look: &Look) -> Element<'a, Msg> {
+    let level = format!("{}%", (volume * 100.0).round() as i32);
+    if nevoa() {
+        return pct_label(if muted { "Muted".into() } else { level }, 40.0, look);
+    }
+    pct_label(level, 36.0, look)
+}
+
+/// The rows of a list on their card.
+fn listed<'a>(rows: Vec<Element<'a, Msg>>, look: &Look) -> Element<'a, Msg> {
+    if nevoa() { card(rows, look) } else { card_ruled(rows, 14.0, 10.0, look) }
+}
+
+/// A list's card with nothing on it but why.
+fn empty_card<'a>(why: &'a str, look: &Look) -> Element<'a, Msg> {
+    if nevoa() {
+        let why = styled::<Msg>(why, Style::Callout, false, look.fg_subtle).wrapping(Wrapping::None);
+        return card(vec![widget::container(why).center_x(Length::Fill).into()], look);
+    }
+    card_pad(centered_empty(why, look), 14.0, look)
 }
 
 fn indented<'a>(content: impl Into<Element<'a, Msg>>, top: f32) -> Element<'a, Msg> {

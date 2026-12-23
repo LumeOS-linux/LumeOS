@@ -15,6 +15,7 @@ use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
+use super::decorations::{Unread, shown};
 use super::free_pointer::FreeTuning;
 use crate::look::Look;
 use crate::widgets::{
@@ -339,7 +340,7 @@ impl Page {
             ],
             look,
         );
-        blocks.push(group("KEYBOARD POINTER · SUPER+ALT+H", free_card, look));
+        blocks.push(group("Keyboard Pointer · Super+Alt+H", free_card, look));
 
         let focus = FocusConfig::load(&ctx.store);
         let focus_summary = if focus.hover_focus {
@@ -347,7 +348,11 @@ impl Page {
         } else {
             "Hover focus Off · Click to focus".to_string()
         };
-        let chevron = text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal);
+        let chevron: Element<'a, Msg> = if crate::widgets::nevoa() {
+            crate::icons::glyph("chevron_right", 11.0, look.fg_subtle)
+        } else {
+            text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal).into()
+        };
         let focus_row_inner = widget::row::with_children(vec![
             crate::widgets::row_strut(),
             widget::container(row("Window hover focus & raise", Some(focus_summary.into()), chevron, look))
@@ -365,7 +370,10 @@ impl Page {
             .on_press(Msg::OpenWindowFocus),
             look,
         );
-        blocks.push(group("Window Behavior", focus_card, look));
+        // It leads to the tab Focus & Hover and says what is set there.
+        if shown(Unread::Focus) {
+            blocks.push(group("Window Behavior", focus_card, look));
+        }
 
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
         page(blocks)

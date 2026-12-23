@@ -73,7 +73,7 @@ impl Drawn {
         let written = |c: Color| if enabled { c } else { p.off(c, set.control.dimmed) };
         let ink = |a: f32| Color { a, ..p.fg };
         let (track, thumb, edge, shadows) = if set.nevoa() {
-            (c.fill_2, [c.top, c.base], Color::TRANSPARENT, button::shadows(set, p))
+            (c.track, [c.thumb; 2], c.line, button::shadows(set, p))
         } else {
             let thumb = if p.dark { ink(t.thumb_dark) } else { Color::WHITE };
             let shadow = palette::shadow(t.thumb_shadow_y, t.thumb_shadow_blur, Color { a: t.thumb_shadow, ..Color::BLACK });
@@ -216,7 +216,7 @@ mod tests {
                 assert!(m.thumb_radius <= m.radius && m.radius <= m.height / 2.0, "{visual} {small}: {m:?}");
                 assert!(m.text * 1.3 <= m.height - 2.0 * set.segmented.inset);
             }
-            for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))] {
+            for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)] {
                 let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
                 let d = Drawn::new(&set, &p, true);
                 let on = |under: Color, c: Color| Color { a: 1.0, ..over(under, c, c.a) };

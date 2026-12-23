@@ -212,6 +212,8 @@ enum Side {
     Out,
 }
 
+// The sizes in `tokens::now().hint` do not follow the size of letter picked in Settings, on
+// purpose: the labels are over what is to be clicked, and bigger ones would hide it.
 impl Draw<'_> {
     fn hints(&mut self, canvas: &HintsCanvas) {
         let (t, p) = (&tokens::now().hint, self.p);
@@ -395,7 +397,7 @@ impl Draw<'_> {
 
     /// A wire along the line `width` wide around `at` ([`Draw::outlined`]), in what is written on the
     /// accent: over a window as light as the one, or as dark, the other is seen. One pixel of the
-    /// screen, on its grid, next to the last one the line touches.
+    /// screen, on its grid, next to the last one the line covers by half or more.
     fn wire(&mut self, at: Rectangle, radius: f32, width: f32, side: Side) {
         let px = frame::physical_px(self.scale);
         let grid = |v: f32| frame::on_grid(v, self.scale);
@@ -405,7 +407,7 @@ impl Draw<'_> {
         // From the line's outer edge to the wire's.
         let out = match side {
             Side::Out => px,
-            Side::In => -(width * self.scale - 0.001).ceil() * px,
+            Side::In => -(width * self.scale).round().max(1.0) * px,
         };
         let bounds = if out > 0.0 { line.expand(out) } else { line.shrink(-out) };
         let border =

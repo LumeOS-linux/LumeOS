@@ -602,9 +602,7 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
     let body: Element<'a, M> = if count == 0 {
         c.empty("No windows here", geo.card_w, geo.body_h)
     } else {
-        // Windowed slice centered on the selection so keyboard cycling
-        // through large window lists always keeps the active row visible.
-        let win_start = if count <= SPOT_MAX_ROWS { 0 } else { c.selected.saturating_sub(SPOT_MAX_ROWS / 2).min(count - SPOT_MAX_ROWS) };
+        let win_start = SpotlightGeo::first(count, c.selected);
         let win_end = (win_start + SPOT_MAX_ROWS).min(count);
 
         let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(win_end - win_start);

@@ -16,7 +16,7 @@ use crate::palette::{Palette, Place, SEEN};
 use crate::relief::Relief;
 use crate::shell::faint::faint;
 use crate::shell::lift::Lift;
-use crate::shell::{button, row, sheet, stop};
+use crate::shell::{button, hand, row, sheet, stop};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -213,8 +213,7 @@ fn lit(set: &Set, p: &Palette, closes: bool) -> Lit {
         let ink = p.on_still(p.danger, c.danger_soft);
         return Lit { plate: [c.danger_soft; 2], pressed: [c.danger_soft; 2], ink, faint: ink, raised: false };
     }
-    let veil = |a: f32| Color { a, ..p.fg };
-    let (plate, pressed) = (veil(set.menu.lit.get(p.dark)), veil(set.menu.lit_pressed.get(p.dark)));
+    let [plate, pressed] = p.menu_veils(set);
     if plate.a > 0.0 {
         return Lit { plate: [plate; 2], pressed: [pressed; 2], ink: p.fg, faint: p.subtle_on(pressed), raised: false };
     }
@@ -226,8 +225,7 @@ fn lit(set: &Set, p: &Palette, closes: bool) -> Lit {
 /// The check of what is on, in one colour: seen on a line that is lit, and
 /// pressed, too.
 fn mark(set: &Set, p: &Palette) -> Color {
-    let plates = [&set.menu.lit, &set.menu.lit_pressed].map(|a| Color { a: a.get(p.dark), ..p.fg });
-    p.on_plates(p.mark(), &plates, SEEN, false)
+    p.on_plates(p.mark(), &p.menu_veils(set), SEEN, false)
 }
 
 impl<'a, M: Clone + 'static> Menu<'a, M> {
@@ -267,7 +265,9 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
 
     /// The line lit, by its place in the list: where the keyboard is, or the
     /// one whose menu is open. The one under the pointer is lit too, unless
-    /// it is told to the program ([`Menu::on_pointer`]): then no other is.
+    /// it is told to the program ([`Menu::on_pointer`]): then no other is. While
+    /// Tab or an arrow has the keyboard on a line, that one is, and not the
+    /// one under a pointer that is still.
     #[must_use]
     pub fn lit(mut self, line: Option<usize>) -> Self {
         self.lit = line;
@@ -314,6 +314,7 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         let told = on_pointer.is_some();
         let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked)));
         let lines = self.lines;
+        let takes: Vec<bool> = lines.iter().map(Line::takes).collect();
         sheet::sheet(self.palette, |p| {
             let rows = lines.into_iter().enumerate().map(|(i, line)| {
                 let lit = on == Some(i);
@@ -333,6 +334,8 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
                 }
             });
             let rows: Element<'a, M> = widget::column::with_children(rows.collect::<Vec<Element<'a, M>>>()).into();
+            // Where the program says it, it says of the keyboard, too.
+            let rows = if p.nevoa && !told { hand::hand(rows, takes) } else { rows };
             let rows = match most {
                 Some(most) => {
                     let rows = widget::scrollable(rows);
@@ -510,7 +513,7 @@ mod tests {
 
     /// The plate is told from the sheet, and what is written on it reads: on
     /// glass over white and over black, and on the solid sheet. In the dark it
-    /// is as it was, a raised control.
+    /// is a veil too, of the ink.
     #[test]
     fn in_the_light_the_lit_line_is_seen_on_its_sheet() {
         use crate::palette::{contrast, over};
@@ -540,7 +543,8 @@ mod tests {
         }
         let dark = Palette::of(&set, true, accent(true), 1.0, true);
         let l = lit(&set, &dark, false);
-        assert_eq!((l.plate, l.pressed, l.raised), ([dark.control.top, dark.control.base], [dark.control.top, dark.control.base], true));
+        let veil = |a: f32| [Color { a, ..dark.fg }; 2];
+        assert_eq!((l.plate, l.pressed, l.raised), (veil(0.13), veil(0.19), false));
     }
 
     #[test]
