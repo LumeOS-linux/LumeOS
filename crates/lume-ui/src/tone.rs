@@ -263,11 +263,24 @@ fn ask_tones() -> Option<String> {
 
 /// Whether lume-comp's answer to `popup_tones` says it has the material: an
 /// older one refuses the request (`ok` false).
+///
+/// And that it is this one's: `popup_glass` is the hash of the values its
+/// glass was built with (`lume_tokens::values::popup_glass::STAMP`). With
+/// other values the card and the glass under it would not agree, so there is
+/// none and the popups are solid.
 pub fn has_material(answer: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(answer.trim())
-        .ok()
-        .and_then(|v| v.get("ok")?.as_bool())
-        .unwrap_or(false)
+    agrees(answer, lume_tokens::values::popup_glass::STAMP, lume_tokens::values::VISUAL == "hoje")
+}
+
+/// `silent`: whether a lume-comp that tells no hash is one with these values.
+/// Those of before the hash were all built with today's.
+fn agrees(answer: &str, stamp: &str, silent: bool) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(answer.trim()) else { return false };
+    let same = match v.get("popup_glass") {
+        Some(theirs) => theirs.as_str() == Some(stamp),
+        None => silent,
+    };
+    v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) && same
 }
 
 #[cfg(test)]
@@ -342,7 +355,14 @@ mod tests {
 
     #[test]
     fn only_a_lume_comp_that_answers_ok_has_the_material() {
-        assert!(has_material(r#"{"ok":true,"tones":[]}"#));
+        let of_today = |answer| agrees(answer, "00c0ffee00c0ffee", true);
+        assert!(of_today(r#"{"ok":true,"tones":[]}"#), "from before the hash");
+        assert!(!agrees(r#"{"ok":true,"tones":[]}"#, "00c0ffee00c0ffee", false), "and the new values");
+        for silent in [true, false] {
+            assert!(agrees(r#"{"ok":true,"popup_glass":"00c0ffee00c0ffee"}"#, "00c0ffee00c0ffee", silent));
+            assert!(!agrees(r#"{"ok":true,"popup_glass":"0123456789abcdef"}"#, "00c0ffee00c0ffee", silent), "other values");
+            assert!(!agrees(r#"{"ok":true,"popup_glass":7}"#, "00c0ffee00c0ffee", silent));
+        }
         // An older lume-comp: the request is not one it knows.
         assert!(!has_material(r#"{"ok":false,"error":"invalid request: unknown variant `popup_tones`"}"#));
         assert!(!has_material(""));

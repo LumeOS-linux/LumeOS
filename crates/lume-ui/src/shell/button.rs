@@ -11,7 +11,7 @@ use cosmic::iced::{Alignment, Background, Color, Gradient, Length, Pixels, Radia
 use cosmic::widget::{self, icon};
 use lume_tokens::Set;
 
-use crate::palette::{Palette, shadow};
+use crate::palette::{Palette, Place, shadow};
 use crate::relief::Relief;
 use crate::shell::lift::Lift;
 use crate::text::{self, Style};
@@ -82,6 +82,8 @@ pub struct Look {
     pub hover: [Color; 2],
     pub pressed: [Color; 2],
     pub ink: Color,
+    /// The icon's, which keeps the kind's colour where its label may not.
+    pub icon: Color,
     pub raised: bool,
     /// Inside its edge.
     pub line: Color,
@@ -92,11 +94,12 @@ impl Look {
         let c = &p.control;
         // A soft plate takes the veil under the pointer; pressed it is back at
         // rest, as the raised ones: a second veil would cost its label 4.5:1.
-        let soft = |plate: Color, ink: Color| Look {
+        let soft = |plate: Color, icon: Color| Look {
             rest: [plate; 2],
             hover: [crate::palette::atop(c.fill, plate); 2],
             pressed: [plate; 2],
-            ink,
+            ink: p.on_soft(icon),
+            icon,
             raised: false,
             line: Color::TRANSPARENT,
         };
@@ -105,16 +108,17 @@ impl Look {
             hover: [hover; 2],
             pressed: [pressed; 2],
             ink,
+            icon: ink,
             raised: true,
             line: Color::TRANSPARENT,
         };
         match kind {
             Kind::Neutral => raised([c.top, c.base], c.hover, c.pressed, p.fg),
             Kind::Primary => raised([c.accent_top, p.accent], c.accent_hover, c.accent_pressed, c.on_accent),
-            Kind::Chosen => Look { line: c.chosen_line, ..soft(c.chosen, p.on_soft(p.accent)) },
+            Kind::Chosen => Look { line: c.chosen_line, ..soft(c.chosen, p.accent) },
             Kind::Danger => raised([c.danger_solid; 2], c.danger_hover, c.danger_pressed, c.on_danger_solid),
-            Kind::Stop => soft(c.danger_soft, p.on_soft(p.danger)),
-            Kind::Good => soft(c.success_soft, p.on_soft(p.success)),
+            Kind::Stop => soft(c.danger_soft, p.danger),
+            Kind::Good => soft(c.success_soft, p.success),
         }
     }
 
@@ -124,7 +128,8 @@ impl Look {
         let faded = |c: Color| Color { a: c.a * share, ..c };
         let rest = self.rest.map(faded);
         // Of lines it has only that of [`around_off`].
-        Look { rest, hover: rest, pressed: rest, ink: p.off(self.ink, share), raised: false, line: Color::TRANSPARENT }
+        let ink = p.off(self.ink, share);
+        Look { rest, hover: rest, pressed: rest, ink, icon: p.off(self.icon, share), raised: false, line: Color::TRANSPARENT }
     }
 }
 
@@ -300,7 +305,9 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
             content = content.push(widget::icon::icon(icon).size(glyph));
         }
         if let Some(key) = self.key {
-            let ink = if on { p.fg_subtle } else { ink };
+            // On the dark glass only the whole ink reads on a control.
+            let faint = p.place == Place::Solid || !p.dark;
+            let ink = if on && faint && self.kind == Kind::Neutral { p.fg_subtle } else { ink };
             content = content.push(text::text(key, Style::Callout).wrapping(Wrapping::None).class(cosmic::style::Text::Color(ink)));
         }
         let content = widget::container(content).center_y(m.height).padding([0.0, if square { 0.0 } else { m.pad_x }]);
@@ -310,7 +317,7 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
             s.background = Some(plate(plate_of));
             s.border_radius = m.radius.into();
             s.text_color = Some(ink);
-            s.icon_color = Some(ink);
+            s.icon_color = Some(look.icon);
             if focused {
                 ring(&mut s, set, &p);
             } else if look.line.a > 0.0 {
@@ -371,7 +378,7 @@ mod tests {
             let l = Look::new(Kind::Neutral, &p);
             assert_eq!((l.rest, l.hover, l.pressed), ([p.button; 2], [p.button_hover; 2], [p.button_pressed; 2]));
             assert!(matches!(plate(l.rest), Background::Color(_)));
-            assert_eq!(Look::new(Kind::Danger, &p), Look { ink: p.danger, ..l });
+            assert_eq!(Look::new(Kind::Danger, &p), Look { ink: p.danger, icon: p.danger, ..l });
             assert!(shadows(&set, &p).iter().all(|s| s.color.a == 0.0));
         }
     }
@@ -389,6 +396,39 @@ mod tests {
                     let under = Color { a: 1.0, ..over(ground, plate, plate.a) };
                     let c = contrast(l.ink, under);
                     assert!(c >= 4.5, "{kind:?} dark {dark}: {c:.2}");
+                }
+            }
+        }
+    }
+
+    /// Over glass, with the sheet as clear as the drawing has it: the light one
+    /// over a gray of the least lightness lume-comp keeps under it, the dark
+    /// one over the most.
+    #[test]
+    fn in_nevoa_every_label_reads_on_a_sheet_and_on_a_card() {
+        use crate::palette::Place;
+        let set = set("nevoa");
+        let t = &set.popup_glass;
+        for dark in [true, false] {
+            let y = if dark { t.ceiling } else { t.floor };
+            let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(t.opacity));
+            let sheet = p.popup_look_of(&set, p.popup_tone()).on_sheet();
+            assert_eq!(sheet.place, Place::Sheet);
+            let glass = over(Color::from_rgb(v, v, v), sheet.card.bg, sheet.card.bg.a);
+            let card = sheet.on_card();
+            assert_eq!(card.place, Place::Card);
+            for (p, ground) in [(sheet, glass), (card, over(glass, card.sheet.card, card.sheet.card.a))] {
+                for kind in KINDS {
+                    let l = Look::new(kind, &p);
+                    for plate in [l.rest, l.hover, l.pressed].concat() {
+                        let c = contrast(l.ink, over(ground, plate, plate.a));
+                        assert!(c >= 4.5, "{kind:?} dark {dark} {:?}: {c:.2}", p.place);
+                    }
+                }
+                for ink in [p.fg, p.fg_subtle, p.control.ink_3] {
+                    let c = contrast(ink, ground);
+                    assert!(c >= 4.5, "text dark {dark} {:?}: {c:.2}", p.place);
                 }
             }
         }
@@ -434,7 +474,7 @@ mod tests {
         for dark in [true, false] {
             let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(0.55));
             for tone in [0.0, 0.5, 1.0] {
-                let l = Look::new(Kind::Danger, &p.popup_look(tone));
+                let l = Look::new(Kind::Danger, &p.popup_look_of(&set, tone));
                 assert_eq!([l.rest[0], l.hover[0], l.pressed[0], l.ink].map(hex), ["A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]);
                 for plate in [l.rest, l.hover, l.pressed].concat() {
                     assert!(contrast(l.ink, plate) >= 4.5, "tone {tone}");
@@ -448,7 +488,7 @@ mod tests {
         let set = set("hoje");
         for dark in [true, false] {
             let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(0.55));
-            let p = p.popup_look(p.popup_tone());
+            let p = p.popup_look_of(&set, p.popup_tone());
             let (danger, plain) = (Look::new(Kind::Danger, &p), Look::new(Kind::Neutral, &p));
             assert_eq!((danger.rest, danger.hover, danger.pressed), ([p.button; 2], [p.button_hover; 2], [p.button_pressed; 2]));
             assert_eq!(danger.rest, plain.rest);
@@ -472,7 +512,7 @@ mod tests {
             // On a page it has a hairline then, on glass none.
             let line = around_off(&set, &p);
             assert!((line.wire.a - 0.065).abs() < 1e-3 && line.shadows.iter().all(|s| s.color.a == 0.0));
-            let glass = p.with_popup_material(Some(0.55)).popup_look(0.0);
+            let glass = p.with_popup_material(Some(0.55)).popup_look_of(&set, 0.0);
             assert_eq!(around_off(&set, &glass).wire.a, 0.0);
         }
     }

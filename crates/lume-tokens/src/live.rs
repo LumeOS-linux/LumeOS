@@ -72,13 +72,19 @@ const EXCEPT: [(&str, &[&str]); 5] = [
     ("in the apps of COSMIC, GTK and Qt and on the windows' borders", &["palette.accent"]),
 ];
 
+/// The same in the set `nevoa`: a popup there is drawn with all the others,
+/// on a sheet whose gray is agreed with the compositor.
+const ONLY_THE_SHEET: &[&str] = &["palette.card.bg", "palette.frame.line", "palette.frame.rim", "palette.card.shadow"];
+
 /// Where a token, changed live, still shows the value built in: everywhere,
 /// in some places, or (None) nowhere.
 pub fn kept(path: &str) -> Option<String> {
     if !FOLLOWED.iter().any(|f| path.starts_with(f)) {
         return Some(format!("{path} takes a build to show"));
     }
-    let places: Vec<&str> = EXCEPT.iter().filter(|(_, paths)| paths.contains(&path)).map(|(place, _)| *place).collect();
+    let glass = if values::VISUAL == "hoje" { EXCEPT[0].1 } else { ONLY_THE_SHEET };
+    let kept_in = |(i, (_, paths)): &(usize, &(&str, &[&str]))| if *i == 0 { glass.contains(&path) } else { paths.contains(&path) };
+    let places: Vec<&str> = EXCEPT.iter().enumerate().filter(kept_in).map(|(_, (place, _))| *place).collect();
     (!places.is_empty()).then(|| format!("{path} takes a build to show {}", places.join(", and ")))
 }
 
