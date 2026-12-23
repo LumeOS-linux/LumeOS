@@ -709,7 +709,7 @@ impl Page {
         let color = if is_error { look.palette.danger } else { look.fg_subtle };
         let icon = symbol(
             if is_error { sym::EXCLAMATIONMARK_TRIANGLE } else { sym::INFO_CIRCLE },
-            15.0,
+            sign_size(),
             WEIGHT_ROW,
         )
         .class(cosmic::style::Text::Color(color));
@@ -735,7 +735,7 @@ impl Page {
 
     fn apply_feedback_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         if self.applying() {
-            let icon = symbol(sym::ARROW_CLOCKWISE, 15.0, WEIGHT_ROW)
+            let icon = symbol(sym::ARROW_CLOCKWISE, sign_size(), WEIGHT_ROW)
                 .class(cosmic::style::Text::Color(look.accent));
             let sub = if self.last_line.is_empty() {
                 "Waiting for administrator authentication and starting detached upgrade service."
@@ -813,7 +813,7 @@ impl Page {
         );
 
         let parts: Vec<Element<'a, Msg>> = vec![
-            symbol(status_sym, 15.0, WEIGHT_TITLE)
+            symbol(status_sym, sign_size(), WEIGHT_TITLE)
                 .class(cosmic::style::Text::Color(status_color))
                 .into(),
             widget::column::with_children(vec![
@@ -912,6 +912,11 @@ impl Page {
             group("Firmware", content, look)
         }
     }
+}
+
+/// The sign of a card that says what happened.
+fn sign_size() -> f32 {
+    if nevoa() { 16.0 } else { 15.0 }
 }
 
 /// A line of small print under the state, with what it is of before it.
