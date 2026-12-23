@@ -17,15 +17,14 @@ use super::pill::glyph;
 use crate::Look;
 use crate::surfaces::cc::nevoa::{Plate, pressable, square, veiled};
 
-/// A notification's corners. Provisional: it is the Dock's, as round, until
-/// `[toast] radius` is here.
+/// A notification's corners.
 pub fn card_radius() -> f32 {
-    tokens::now().dock.radius
+    tokens::now().toast.radius
 }
 
-/// The day's and the calendar's. Provisional: a sheet's, until `[glance] radius`.
+/// The day's and the calendar's.
 pub fn widget_radius() -> f32 {
-    tokens::now().sheet.radius
+    tokens::now().glance.radius
 }
 
 /// Those of what is on a card: an icon's plate, a picture.
@@ -33,19 +32,19 @@ pub fn icon_radius() -> f32 {
     tokens::now().control.radius_small
 }
 
-/// The day that is today. Provisional, until `mark.today`.
+/// The day that is today.
 pub fn today(look: &Look) -> (Color, Color) {
-    (look.control.danger_solid, look.control.on_danger_solid)
+    (look.mark.today, look.picture.ink)
 }
 
-/// What Focus is lit in while it is on. Provisional, until `mark.dnd`.
+/// What Focus is lit in while it is on.
 fn focus(look: &Look) -> (Color, Color) {
-    (look.accent, look.control.on_accent)
+    (look.mark.dnd, look.picture.ink)
 }
 
-/// The plate of a screenshot's icon. Provisional, until `mark.capture`.
+/// The plate of a screenshot's icon.
 pub fn capture(look: &Look, failed: bool) -> (Color, Color) {
-    if failed { (look.window.close_hover, look.window.on_close) } else { (look.picture.plate, look.picture.ink) }
+    if failed { (look.window.close_hover, look.window.on_close) } else { (look.mark.capture, look.picture.ink) }
 }
 
 /// The colour of a sheet here.

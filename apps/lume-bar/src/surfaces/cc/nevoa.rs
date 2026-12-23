@@ -39,11 +39,12 @@ fn control_radius() -> f32 {
 }
 
 /// What a tile that is on is lit in, and the ink on it.
-///
-/// Provisional: the warm one of Night Light and Always Active and the violet
-/// of Do Not Disturb wait for their tokens (`mark.warm`, `mark.dnd`).
-fn lit(_id: TileId, look: &Look) -> (Color, Color) {
-    (look.accent, look.control.on_accent)
+fn lit(id: TileId, look: &Look) -> (Color, Color) {
+    match id {
+        TileId::NightLight | TileId::Caffeine => (look.mark.warm, look.picture.ink),
+        TileId::Dnd => (look.mark.dnd, look.picture.ink),
+        _ => (look.accent, look.control.on_accent),
+    }
 }
 
 /// Secondary words on a raised plate: over the dark glass only the ink reads.
@@ -401,4 +402,25 @@ pub(super) fn output<'a>(look: &Look, symbol: &'static str, name: String, curren
         .pressed(look.control.pressed)
         .relief(control::raised(tokens::now(), look, [look.control.top, look.control.base]))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only of a build in the new look: today's palette lights them its own way.
+    #[test]
+    fn what_is_on_a_lit_tile_reads() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Look::current().accent, 1.0);
+            for id in [TileId::Wifi, TileId::NightLight, TileId::Caffeine, TileId::Dnd] {
+                let (fill, ink) = lit(id, &look);
+                let c = lume_ui::palette::contrast(ink, fill);
+                assert!(c >= 4.5, "{id:?}, dark {dark}: {c:.2}");
+            }
+        }
+    }
 }
