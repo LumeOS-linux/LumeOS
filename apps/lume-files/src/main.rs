@@ -5327,7 +5327,7 @@ impl Application for App {
             header_col = header_col.push(if new {
                 let strip = lume_ui::shell::tabs::tabs(tabs, edges, look::palette()).shared().focused(self.active_window()).wrap(wrap);
                 // The items go under it as they scroll.
-                widget::container(strip).padding([4, 6]).height(tab_h).width(Length::Fill).class(view::fill(view::content_bg))
+                widget::container(strip).padding([4, 6]).height(tab_h).width(Length::Fill).class(view::fill_rounded(view::content_bg, look::page_corners()))
             } else {
                 widget::container(lume_ui::header_tabs_wrapped(tabs, edges, wrap)).padding([0, 6, 4, 6]).height(tab_h)
             });
@@ -5375,7 +5375,7 @@ impl Application for App {
         let pane = widget::container(main.width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(view::fill(view::content_bg));
+            .class(view::fill_rounded(view::content_bg, look::page_corners()));
         let sidebar_w = self.sidebar_w();
         if self.chooser.is_none()
             && let Some(id) = self.core.main_window_id()

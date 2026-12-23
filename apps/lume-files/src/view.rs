@@ -174,13 +174,14 @@ pub fn fill(color: fn(&cosmic::Theme) -> Color) -> cosmic::style::Container<'sta
 }
 
 /// The same under what has rounded corners.
-pub fn fill_rounded(color: fn(&cosmic::Theme) -> Color, radius: f32) -> cosmic::style::Container<'static> {
+pub fn fill_rounded(color: fn(&cosmic::Theme) -> Color, radius: impl Into<cosmic::iced::border::Radius>) -> cosmic::style::Container<'static> {
+    let radius = radius.into();
     cosmic::style::Container::Custom(Box::new(move |theme: &cosmic::Theme| {
         cosmic::iced::widget::container::Style {
             background: Some(Background::Color(color(theme))),
             text_color: Some(on_bg(theme)),
             icon_color: Some(on_bg(theme)),
-            border: cosmic::iced::Border { radius: radius.into(), ..Default::default() },
+            border: cosmic::iced::Border { radius, ..Default::default() },
             ..Default::default()
         }
     }))
@@ -1325,6 +1326,7 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
             );
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Gradient(grad)),
+                border: cosmic::iced::Border { radius: look::page_corners(), ..Default::default() },
                 ..Default::default()
             }
         })))
