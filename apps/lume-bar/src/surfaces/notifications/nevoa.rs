@@ -245,6 +245,15 @@ pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool, peek: f32) -> E
 /// corners leave open where the foot's side comes down.
 pub const FOOT_UNDER: f32 = 3.0;
 
+/// [`FOOT_UNDER`] for a card `inset` px narrower on each side than the one
+/// before it, as it slides out: it begins where its side meets that one's
+/// round corner, so that its cut top is never seen beside it.
+pub fn foot_under(inset: f32) -> f32 {
+    let r = card_radius();
+    let beside = (r - inset).clamp(0.0, r);
+    (r - (r * r - beside * beside).sqrt()).max(FOOT_UNDER)
+}
+
 /// The last `shown` of `content`, which only looks: nothing in it is pressed.
 struct Foot<'a, M> {
     content: Element<'a, M>,
@@ -291,6 +300,19 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Foot<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cards_cut_top_stays_under_the_round_corner_before_it() {
+        let r = card_radius();
+        assert_eq!(foot_under(super::super::pill::PEEK_INSET), FOOT_UNDER, "at rest");
+        assert_eq!(foot_under(0.0), r);
+        for inset in 0..=r as i32 {
+            let inset = inset as f32;
+            let up = r - foot_under(inset);
+            let corner = r - (r * r - up * up).sqrt();
+            assert!(corner <= inset + 0.01, "{inset}: the corner leaves {corner} open");
+        }
+    }
 
     #[test]
     fn an_apps_name_beside_a_long_title_is_left_out() {

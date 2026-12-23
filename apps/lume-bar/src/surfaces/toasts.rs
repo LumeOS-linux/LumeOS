@@ -658,7 +658,7 @@ impl Toasts {
         let count = popup.map_or(1, |p| (p.count as usize).max(p.members.len()));
         let front_h = popup
             .and_then(|p| p.members.first())
-            .map_or(PILL_H + CLOSE_OVERHANG, |n| pill::card_height(n));
+            .map_or(pill::band_h() + CLOSE_OVERHANG, |n| pill::card_height(n));
         let older_h: f32 = popup.map_or(0.0, |p| {
             p.members
                 .iter()
