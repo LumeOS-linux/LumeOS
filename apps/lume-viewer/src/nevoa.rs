@@ -40,6 +40,8 @@ const ZOOM_W: f32 = 50.0;
 /// among the images, from this one.
 const ZOOM_FROM: f32 = 560.0;
 const COUNT_FROM: f32 = 440.0;
+/// Between the name and the place.
+const PLACE_GAP: f32 = 8.0;
 /// The menu, from the window's corner: under its button, or in full screen.
 const MENU_W: f32 = 272.0;
 const MENU_AT: (f32, f32) = (6.0, 130.0);
@@ -122,6 +124,32 @@ fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, messag
         .into()
 }
 
+/// The image's name and its place in the folder, together in the middle of the
+/// room there is. A name too long is cut; the place never is.
+fn title<'a>(name: String, place: Option<String>, ink: Color, p: Palette) -> Element<'a, Message> {
+    let taken = place.as_deref().map_or(0.0, |place| PLACE_GAP + place_width(place));
+    widget::responsive(move |room| {
+        let name = text::emphasized(name.clone(), Style::Body)
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+            .class(cosmic::theme::Text::Color(ink));
+        let place = place.clone().map(|place| label(place, label::Kind::Neutral, Palette { fg: p.fg_subtle, ..p }));
+        let row = widget::row::with_capacity(2)
+            .push(widget::container(name).max_width((room.width - taken).max(0.0)))
+            .push_maybe(place)
+            .spacing(PLACE_GAP)
+            .align_y(Alignment::Center);
+        widget::container(row).center(Length::Fill).into()
+    })
+    .into()
+}
+
+/// The width of the label with `place`.
+fn place_width(place: &str) -> f32 {
+    let t = &tokens::now().label;
+    (text::width(place, Style::Footnote.font(), text::px(t.text)) + 2.0 * t.pad[1]).ceil()
+}
+
 fn icon<'a>(of: Symbol, size: f32) -> Element<'a, Message> {
     symbol(of, size, text::WEIGHT_ROW).into()
 }
@@ -139,22 +167,12 @@ fn bar(app: &App) -> Element<'_, Message> {
     .spacing(2);
 
     let ink = if app.lights.active { p.fg } else { p.fg_subtle };
-    let name = text::emphasized(app.title(), Style::Body)
-        .wrapping(Wrapping::None)
-        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-        .class(cosmic::theme::Text::Color(ink));
-    let mut title = widget::row::with_capacity(2).push(name).spacing(8).align_y(Alignment::Center);
-    if let Some(i) = at
-        && total > 1
-        && shows(app.window.width, COUNT_FROM)
-    {
-        title = title.push(label(format!("{} / {total}", i + 1), label::Kind::Neutral, Palette { fg: p.fg_subtle, ..p }));
-    }
+    let place = at.filter(|_| total > 1 && shows(app.window.width, COUNT_FROM)).map(|i| format!("{} / {total}", i + 1));
 
     let mut bar = window::bar(app.lights, p, framed)
         .maximized(app.core.window.is_maximized)
         .start(turn)
-        .tabs(widget::container(title).center_x(Length::Fill).center_y(Length::Fill));
+        .tabs(title(app.title(), place, ink, p));
     if shows(app.window.width, ZOOM_FROM) {
         let percent = text::text(format!("{:.0}%", app.percent()), Style::Callout).font(text::tabular(Style::Callout.font()));
         bar = bar.end(widget::row::with_children(vec![
@@ -345,9 +363,49 @@ mod tests {
         };
         for w in [crate::view::MIN_WIDTH, COUNT_FROM - 1.0, COUNT_FROM, ZOOM_FROM - 1.0, ZOOM_FROM, 1100.0] {
             let left = w - fixed(w);
-            // The place takes about 60 with its gap.
-            let name = if shows(w, COUNT_FROM) { left - 60.0 } else { left };
+            let name = if shows(w, COUNT_FROM) { left - PLACE_GAP - place_width("12 / 34") } else { left };
             assert!(name >= 24.0, "at {w}: {name} for the name");
         }
+    }
+
+    /// Where the name and the place are, from the left, in `room`: (x, width).
+    fn laid(name: &str, place: &str, room: f32) -> [(f32, f32); 2] {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout::Limits, renderer::Headless, widget::Tree};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer without a screen");
+        let p = Palette::new_with_blur(false, Color::BLACK, 1.0, false);
+        let mut title = title(name.into(), Some(place.into()), Color::BLACK, p);
+        let mut tree = Tree::new(&title);
+        let node = title.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(room, 52.0)));
+        // The room, what is in its middle, and the row there.
+        let middle = &node.children()[0];
+        let row = &middle.children()[0];
+        let x = middle.bounds().x + row.bounds().x;
+        [0, 1].map(|i| (x + row.children()[i].bounds().x, row.children()[i].bounds().width))
+    }
+
+    /// A name that does not fit is cut, and the place beside it stays whole.
+    #[test]
+    fn a_long_name_leaves_the_place_whole() {
+        let long = "A photograph of the harbour with a very long name ".repeat(6);
+        for place in ["3 / 12", "1204 / 13870"] {
+            let whole = laid("a.png", place, 600.0)[1].1;
+            assert!(whole > 20.0, "{place}: {whole}");
+            for room in [150.0, 220.0, 600.0] {
+                let [name, at] = laid(&long, place, room);
+                assert!((at.1 - whole).abs() < 0.5, "{place} in {room}: {} of {whole}", at.1);
+                assert!(name.1 > 20.0 && at.0 >= name.0 + name.1, "{place} in {room}: {name:?} {at:?}");
+                assert!(at.0 + at.1 <= room + 0.5, "{place} in {room}: ends at {}", at.0 + at.1);
+            }
+        }
+    }
+
+    /// A short name has the place at its side, the two in the middle.
+    #[test]
+    fn a_short_name_has_the_place_beside_it() {
+        let [name, at] = laid("a.png", "3 / 12", 600.0);
+        assert!((at.0 - name.0 - name.1 - PLACE_GAP).abs() < 0.5, "{name:?} {at:?}");
+        assert!((name.0 - (600.0 - at.0 - at.1)).abs() < 1.5, "{name:?} {at:?}");
     }
 }
