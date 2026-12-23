@@ -32,8 +32,7 @@ pub enum Key {
 pub fn key(key: &keyboard::Key) -> Option<Key> {
     match key {
         keyboard::Key::Named(Named::Tab | Named::ArrowLeft | Named::ArrowRight) => Some(Key::Other),
-        keyboard::Key::Named(Named::Enter | Named::Space) => Some(Key::Press),
-        // What the space bar is on Wayland.
+        keyboard::Key::Named(Named::Enter) => Some(Key::Press),
         keyboard::Key::Character(c) if c == " " => Some(Key::Press),
         _ => None,
     }
@@ -108,9 +107,9 @@ mod tests {
         assert_eq!(ask.pressed(press(Named::Tab).unwrap()), None);
         assert_eq!(ask.pressed(press(Named::Enter).unwrap()), Some(true));
         assert_eq!(ask.pressed(press(Named::ArrowLeft).unwrap()), None);
-        assert_eq!(ask.pressed(press(Named::Space).unwrap()), Some(false));
+        let space = key(&keyboard::Key::Character(" ".into()));
+        assert_eq!(ask.pressed(space.unwrap()), Some(false));
         assert_eq!(press(Named::F3), None);
-        assert_eq!(key(&keyboard::Key::Character(" ".into())), Some(Key::Press));
         assert_eq!(key(&keyboard::Key::Character("a".into())), None);
     }
 }

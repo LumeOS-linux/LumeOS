@@ -87,11 +87,11 @@ fn held_up_by(action: PowerAction, held: &[Inhibitor]) -> Option<String> {
         }
     }
     let first = names.first()?;
-    let more = match names.len() - 1 {
-        0 => String::new(),
-        n => format!(" and {n} more"),
+    let who = match names.len() - 1 {
+        0 => format!("{first} does"),
+        n => format!("{first} and {n} more do"),
     };
-    Some(format!("{first}{more} does not allow {} now", action.label()))
+    Some(format!("{who} not allow {} now", action.label()))
 }
 
 /// Who has a desktop or a text login open: the full name is the caller's to
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(say(PowerAction::ShutDown, &[updating.clone()]).unwrap(), "Package manager does not allow Shut Down now");
         assert_eq!(say(PowerAction::Sleep, &[updating.clone()]).unwrap(), "Package manager does not allow Sleep now");
         let two = [updating.clone(), updating, held("shutdown", "backup", "block")];
-        assert_eq!(say(PowerAction::Restart, &two).unwrap(), "Package manager and 1 more does not allow Restart now");
+        assert_eq!(say(PowerAction::Restart, &two).unwrap(), "Package manager and 1 more do not allow Restart now");
         // Those that only delay it, or hold something else, are not in the way.
         let others = [held("sleep:shutdown", "NetworkManager", "delay"), held("handle-lid-switch", "desktop", "block")];
         assert_eq!(say(PowerAction::ShutDown, &others), None);

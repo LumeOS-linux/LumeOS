@@ -97,7 +97,7 @@ pub fn controls(app: &GreeterApp, look: Palette) -> Element<'_, Message> {
     let chooser = select(desktop(app), open, Some(Message::ToggleSessionMenu), Length::Shrink, look);
     let foot = column![widget::Space::new().height(POWER_OVER), power(look), widget::Space::new().height(POWER_UNDER)];
     let around = Around { people, desktop: Some(chooser), foot: foot.into() };
-    let mut layers = vec![nevoa::column(screen(app, look), field, around)];
+    let mut layers = vec![nevoa::screen(screen(app, look), field, around)];
     if open {
         // A press anywhere else closes the menu.
         let away = widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill));
