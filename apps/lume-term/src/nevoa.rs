@@ -14,11 +14,12 @@ use std::time::Instant;
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Tree, Widget};
-use cosmic::iced::advanced::{Renderer as _, mouse, renderer};
+use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, mouse, renderer};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::font::Weight;
+use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{self, Alignment, Background, Border, Color, Length, Padding, Rectangle, Size, Vector};
+use cosmic::iced::{self, Alignment, Background, Border, Color, Event, Length, Padding, Rectangle, Size, Vector};
 use cosmic::widget::popover::{Position, popover};
 use cosmic::widget::{self, container, icon, pane_grid, segmented_button};
 use cosmic_term::config::{AppTheme, ColorScheme, ColorSchemeKind};
@@ -40,7 +41,7 @@ use lume_ui::text::{self, Style};
 use lume_ui::tokens;
 
 use crate::lume::{self, ChromeMode, CursorKind, icons};
-use crate::menu::MenuItem;
+use crate::menu::{MenuItem, Shape};
 use crate::palettes::{self, Origin};
 use crate::prefs::{self, Draft, Page, PrefsMsg};
 use crate::{App, Message, NEW_TAB_TITLE, tab_dnd};
@@ -444,7 +445,7 @@ impl App {
             small(icons::split(), "Split Right", size, false, Message::PaneSplitTarget(pane, pane_grid::Axis::Vertical), p),
             small(icons::split_h(), "Split Down", size, false, Message::PaneSplitTarget(pane, pane_grid::Axis::Horizontal), p),
             small(glyph, grows, size, maximized, Message::PaneMaximizeTarget(pane), p),
-            small(icons::close(), "Close", size, false, Message::PaneCloseTarget(pane), p),
+            small(icons::close(), "Close Pane", size, false, Message::PaneCloseTarget(pane), p),
         ])
         .spacing(2);
         let ground = atop(if focused { p.control.fill_2 } else { p.control.fill }, p.window.page);
@@ -497,6 +498,107 @@ pub fn ghost(name: String, p: Palette) -> Element<'static, ()> {
 }
 
 // ---------------------------------------------------------------------------
+// A pane with several tabs, asked before it closes
+
+/// The pane asked about, and which of the two buttons has the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closing {
+    pub pane: pane_grid::Pane,
+    pub on_close: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosingMsg {
+    Cancel,
+    Close,
+    /// The keyboard goes to the other button.
+    Step,
+    /// The button that has it is pressed.
+    Press,
+}
+
+/// What is asked of a pane with `tabs` tabs: some may end meanwhile.
+fn closing_title(tabs: usize) -> String {
+    if tabs == 1 { "Close this pane and its tab?".to_string() } else { format!("Close this pane and its {tabs} tabs?") }
+}
+
+/// What `key` does while it is asked.
+fn closing_key(key: &Key) -> Option<ClosingMsg> {
+    match key {
+        Key::Named(Named::Escape) => Some(ClosingMsg::Cancel),
+        Key::Named(Named::Enter) => Some(ClosingMsg::Press),
+        Key::Character(c) if c.as_str() == " " => Some(ClosingMsg::Press),
+        Key::Named(Named::Tab | Named::ArrowLeft | Named::ArrowRight) => Some(ClosingMsg::Step),
+        _ => None,
+    }
+}
+
+/// Over the dialog, to hear the keyboard before anything under it: a key held
+/// for it never reaches the terminal, nor a shortcut the tabs.
+struct Keys;
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Keys {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        _: &mut cosmic::Renderer,
+        _: &cosmic::Theme,
+        _: &renderer::Style,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+    }
+
+    fn update(
+        &mut self,
+        _: &mut Tree,
+        event: &Event,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &cosmic::Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        match event {
+            Event::Keyboard(keyboard::Event::KeyPressed { key, repeat, .. }) => {
+                shell.capture_event();
+                // A key held down is no answer.
+                if let Some(message) = closing_key(key).filter(|_| !*repeat) {
+                    shell.publish(Message::Closing(message));
+                }
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased { .. }) => shell.capture_event(),
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    /// The question, over the whole window; none while nothing is asked.
+    pub(crate) fn nevoa_closing(&self) -> Option<Element<'_, Message>> {
+        let Closing { pane, on_close } = self.closing?;
+        let tabs = self.pane_model.panes.get(pane)?.iter().count();
+        let p = self.window_look();
+        let said = dialog::dialog(closing_title(tabs), p)
+            .body(text::body("Anything running in them will stop.").class(ink(p.fg_subtle)))
+            .action(button("Cancel", p).focused(!on_close).on_press(Message::Closing(ClosingMsg::Cancel)))
+            .action(button("Close Pane", p).kind(Kind::Danger).focused(on_close).on_press(Message::Closing(ClosingMsg::Close)));
+        let said = dialog::scrim(said, Some(Message::Closing(ClosingMsg::Cancel)), p);
+        Some(iced::widget::Stack::with_children(vec![said, Element::new(Keys)]).width(Length::Fill).height(Length::Fill).into())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The ⋯ menu
 
 /// From the window's top to the menu.
@@ -508,11 +610,11 @@ fn theme_h() -> f32 {
     Style::Subheadline.line_height() + MENU_LABEL_GAP + tokens::now().segmented.small_height + MENU_THEME_GAP
 }
 
-/// How tall the menu is with `panes` panes: [`Menu::height`] of [`more_menu`],
+/// How tall the menu is in this `shape`: [`Menu::height`] of [`more_menu`],
 /// without making one, for its surface is placed on every frame.
-pub fn menu_height(panes: usize) -> f32 {
+pub fn menu_height(shape: Shape) -> f32 {
     let t = &tokens::now().menu;
-    let rows = if panes > 1 { 8.0 } else { 6.0 };
+    let rows = 6.0 + if shape.panes { 2.0 } else { 0.0 } + if shape.tabs { 1.0 } else { 0.0 };
     2.0 * t.card_pad + rows * t.row_h + 2.0 * (t.sep_h + 2.0 * t.sep_gap) + theme_h() + MENU_ZOOM_H
 }
 
@@ -520,7 +622,7 @@ pub fn menu_height(panes: usize) -> f32 {
 #[derive(Debug, Clone, Copy)]
 pub struct More {
     pub theme: AppTheme,
-    pub panes: usize,
+    pub shape: Shape,
     pub maximized: bool,
     pub zoom: i32,
     /// Where the keyboard is.
@@ -542,9 +644,14 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
         item(MenuItem::SplitHorizontal, icons::split_h(), "Split Down", Some(KeyBindAction::PaneSplitHorizontal)),
         item(MenuItem::Find, icons::find(), "Find in Pane…", Some(KeyBindAction::Find)),
     ];
-    if more.panes > 1 {
+    if more.shape.panes {
         let (glyph, label) = if more.maximized { (icons::restore(), "Restore Layout") } else { (icons::maximize(), "Expand Pane") };
         lines.push(item(MenuItem::PaneToggleMaximized, glyph, label, Some(KeyBindAction::PaneToggleMaximized)));
+    }
+    if more.shape.tabs {
+        lines.push(item(MenuItem::TabClose, icons::close(), "Close Tab", Some(KeyBindAction::TabClose)));
+    }
+    if more.shape.panes {
         lines.push(item(MenuItem::PaneClose, icons::close(), "Close Pane", None));
     }
     let on_sheet = p.on_sheet();
@@ -907,11 +1014,23 @@ mod tests {
     #[test]
     fn the_menu_is_as_tall_as_its_surface_was_made_for() {
         let config = shortcuts::ShortcutsConfig::new(Default::default());
-        for panes in [1, 2, 5] {
-            let more = More { theme: AppTheme::System, panes, maximized: false, zoom: 100, focused: None };
+        for (panes, tabs) in [(false, false), (true, false), (false, true), (true, true)] {
+            let shape = Shape { panes, tabs };
+            let more = More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused: None };
             let menu = more_menu(&config, more, Palette::current());
-            assert!((menu.height() - menu_height(panes)).abs() < 0.01, "{panes} panes: {} and {}", menu.height(), menu_height(panes));
+            assert!((menu.height() - menu_height(shape)).abs() < 0.01, "{shape:?}: {} and {}", menu.height(), menu_height(shape));
         }
+    }
+
+    #[test]
+    fn a_pane_s_question_counts_its_tabs_and_hears_the_keyboard() {
+        assert_eq!(closing_title(3), "Close this pane and its 3 tabs?");
+        assert_eq!(closing_title(1), "Close this pane and its tab?");
+        assert_eq!(closing_key(&Key::Named(Named::Escape)), Some(ClosingMsg::Cancel));
+        assert_eq!(closing_key(&Key::Named(Named::Enter)), Some(ClosingMsg::Press));
+        assert_eq!(closing_key(&Key::Character(" ".into())), Some(ClosingMsg::Press));
+        assert_eq!(closing_key(&Key::Named(Named::Tab)), Some(ClosingMsg::Step));
+        assert_eq!(closing_key(&Key::Character("y".into())), None);
     }
 
     #[test]

@@ -348,6 +348,9 @@ pub enum Message {
     PaneFind(pane_grid::Pane),
     PaneMaximizeTarget(pane_grid::Pane),
     PaneCloseTarget(pane_grid::Pane),
+    /// The pane in use closes, with every tab of it.
+    PaneClose,
+    Closing(nevoa::ClosingMsg),
     PaneClicked(pane_grid::Pane),
     PaneResized(pane_grid::ResizeEvent),
     PaneDragged(pane_grid::DragEvent),
@@ -432,12 +435,14 @@ pub struct App {
     find_id: widget::Id,
     /// (current, total) for the find counter; total stops at FIND_COUNT_MAX.
     find_count: Option<(usize, usize)>,
+    /// The pane asked about before it closes (`nevoa`).
+    closing: Option<nevoa::Closing>,
     /// Unified header `⋯` action menu state, open/close animation, and its own
     /// Wayland `xdg_popup` surface so animating it never redraws the terminal.
     menu: bool,
     menu_anim: Option<lume_ui::Anim>,
     menu_popup: Option<iced::window::Id>,
-    menu_popup_multi_pane: bool,
+    menu_popup_shape: menu::Shape,
     menu_popup_ready: bool,
     menu_popup_maximized: bool,
     menu_focus: Option<usize>,
@@ -489,6 +494,26 @@ fn count_matches(terminal: &Terminal, value: &str) -> Option<(usize, usize)> {
         }
     }
     Some((index, total))
+}
+
+/// What a pane's × does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closes {
+    /// The tab in use closes, and the pane with the last one.
+    Tab,
+    Pane,
+    /// The pane would, with several tabs: it is asked.
+    Asks,
+}
+
+impl Closes {
+    fn of(nevoa: bool, tabs: usize) -> Closes {
+        match (nevoa, tabs) {
+            (false, _) => Closes::Tab,
+            (true, ..=1) => Closes::Pane,
+            (true, _) => Closes::Asks,
+        }
+    }
 }
 
 impl App {
@@ -736,21 +761,44 @@ impl App {
             tabs.iter().next().is_none()
         };
         if empty {
-            if let Some((_state, sibling)) = self.pane_model.panes.close(pane) {
-                self.terminal_ids.remove(&pane);
-                if self.find_pane == Some(pane) {
-                    self.find = false;
-                    self.find_pane = None;
-                    self.find_count = None;
-                }
-                if self.pane_model.focused() == pane {
-                    self.pane_model.set_focus(sibling);
-                }
-            } else {
-                return self.close_window();
-            }
+            return self.drop_pane(pane);
         }
         Task::batch([self.update_title(), self.focus_terminal()])
+    }
+
+    /// `pane` goes, with the tabs it still has; the window with the last one.
+    fn drop_pane(&mut self, pane: pane_grid::Pane) -> Task<Message> {
+        let Some((tabs, sibling)) = self.pane_model.panes.close(pane) else {
+            return self.close_window();
+        };
+        for tab in tabs.iter() {
+            self.tab_cwds.remove(&tab);
+        }
+        self.terminal_ids.remove(&pane);
+        self.closing = self.closing.filter(|asked| asked.pane != pane);
+        if self.find_pane == Some(pane) {
+            self.find = false;
+            self.find_pane = None;
+            self.find_count = None;
+        }
+        if self.pane_model.focused() == pane {
+            self.pane_model.set_focus(sibling);
+        }
+        Task::batch([self.update_title(), self.focus_terminal()])
+    }
+
+    /// What closes a pane was pressed: its header's ×, or its row in the menu.
+    fn close_pane(&mut self, pane: pane_grid::Pane) -> Task<Message> {
+        let Some(tabs) = self.pane_model.panes.get(pane) else { return Task::none() };
+        match Closes::of(nevoa::on(), tabs.iter().count()) {
+            Closes::Tab => self.close_tab_in(pane, None),
+            Closes::Pane => self.drop_pane(pane),
+            Closes::Asks => {
+                self.pane_model.set_focus(pane);
+                self.closing = Some(nevoa::Closing { pane, on_close: false });
+                Task::none()
+            }
+        }
     }
 
     fn close_tab(&mut self, entity: Option<segmented_button::Entity>) -> Task<Message> {
@@ -1405,7 +1453,7 @@ impl App {
                 let terminal_id = self.focused_terminal_id();
                 let tb: Element<'_, Message> = terminal_box(terminal, &self.key_binds)
                     .id(terminal_id)
-                    .disabled(self.prefs.is_some() || self.menu)
+                    .disabled(self.prefs.is_some() || self.menu || self.closing.is_some())
                     .on_context_menu(move |menu| Message::ContextMenu(focused_pane, menu))
                     .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
                     .on_window_focused(|| Message::WindowFocused)
@@ -1460,7 +1508,7 @@ impl App {
                     };
                     terminal_box(terminal, &self.key_binds)
                         .id(terminal_id)
-                        .disabled(self.prefs.is_some() || self.menu)
+                        .disabled(self.prefs.is_some() || self.menu || self.closing.is_some())
                         .on_context_menu(move |menu| Message::ContextMenu(pane, menu))
                         .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
                         .on_window_focused(|| Message::WindowFocused)
@@ -1620,7 +1668,8 @@ impl Application for App {
             menu: false,
             menu_anim: None,
             menu_popup: None,
-            menu_popup_multi_pane: false,
+            menu_popup_shape: menu::Shape::default(),
+            closing: None,
             menu_popup_ready: false,
             menu_popup_maximized: false,
             menu_focus: None,
@@ -1731,7 +1780,7 @@ impl Application for App {
         // Frames only while something in the main window animates (the `⋯`
         // menu is paced on its own `xdg_popup` surface).
         lume_ui::pace::paced(
-            layered(root, self.menu.then(|| menu::menu_backdrop(self.menu_active()))),
+            layered(root, self.nevoa_closing().or_else(|| self.menu.then(|| menu::menu_backdrop(self.menu_active())))),
             self.animating(now),
             |_| Message::Frame,
         )
@@ -1908,7 +1957,7 @@ impl App {
                 }
             }
             Message::TermEvent(pane, entity, event) => return self.on_term_event(pane, entity, event),
-            Message::Key(_, _, _) if self.prefs.is_some() => {}
+            Message::Key(_, _, _) if self.prefs.is_some() || self.closing.is_some() => {}
             Message::Key(modifiers, physical, key) => {
                 if self.menu_active()
                     && let Some(nav) = menu::menu_nav_key(&key, modifiers)
@@ -2013,7 +2062,23 @@ impl App {
                 return self.focus_terminal();
             }
             Message::PaneCloseTarget(pane) => {
-                return self.close_tab_in(pane, None);
+                return self.close_pane(pane);
+            }
+            Message::PaneClose => return self.close_pane(self.pane_model.focused()),
+            Message::Closing(message) => {
+                let Some(asked) = self.closing.as_mut() else { return Task::none() };
+                let closes = match message {
+                    nevoa::ClosingMsg::Step => {
+                        asked.on_close = !asked.on_close;
+                        return Task::none();
+                    }
+                    nevoa::ClosingMsg::Press => asked.on_close,
+                    nevoa::ClosingMsg::Close => true,
+                    nevoa::ClosingMsg::Cancel => false,
+                };
+                let pane = asked.pane;
+                self.closing = None;
+                return if closes { self.drop_pane(pane) } else { self.focus_terminal() };
             }
             Message::MenuToggle => {
                 let open = !self.menu_active();
@@ -2754,6 +2819,16 @@ mod tests {
             text: None,
             repeat: false,
         })
+    }
+
+    /// In `hoje` a pane's × closes the tab in use and asks nothing.
+    #[test]
+    fn a_pane_asks_only_in_nevoa_and_with_several_tabs() {
+        for tabs in [1, 2, 9] {
+            assert_eq!(Closes::of(false, tabs), Closes::Tab);
+        }
+        assert_eq!(Closes::of(true, 1), Closes::Pane);
+        assert_eq!([2, 9].map(|tabs| Closes::of(true, tabs)), [Closes::Asks; 2]);
     }
 
     #[test]
