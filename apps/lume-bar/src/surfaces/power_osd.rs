@@ -17,6 +17,7 @@ use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::power::{self, PowerAction};
 use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::button;
+use lume_ui::text::Style as TextStyle;
 use lume_ui::{anim, palette, tokens};
 
 use super::kit;
@@ -143,7 +144,8 @@ impl PlateOf {
             PlateOf::Rest | PlateOf::Chosen => look.rest,
         };
         let plate = button::raised(set, p, ends);
-        if self == PlateOf::Off { Relief { shadows: Default::default(), ..plate } } else { plate }
+        // Off, it has the button's hairline where there is no glass under it.
+        if self == PlateOf::Off { Relief { fill: plate.fill, ..button::around_off(set, p) } } else { plate }
     }
 }
 
@@ -356,7 +358,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
 
     let header = container(
         text(title)
-            .size(lume_ui::text::px(13.0))
+            .size(TextStyle::Body.size())
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(colors.fg)),
     )
@@ -401,7 +403,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
             container(tile.graphic).width(TILE_W).height(PLATE_H).center_x(TILE_W).center_y(PLATE_H);
         let label_box = container(
             text(tile.label)
-                .size(lume_ui::text::px(11.0))
+                .size(TextStyle::Subheadline.size())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(label_color)),
         )
@@ -601,6 +603,12 @@ mod tests {
         let off = relief(PlateOf::Off);
         assert!((off.fill[0].a - neutral.rest[0].a * set.control.disabled).abs() < 1e-6);
         assert_eq!(off.shadows, <[cosmic::iced::Shadow; 2]>::default());
+        // and has an off button's line, which the new look draws where there is no glass
+        let solid = Look { glass: None, ..p };
+        let bare = PlateOf::Off.relief(set, &solid);
+        assert_eq!(bare.wire, button::around_off(set, &solid).wire);
+        assert_eq!(bare.wire.a > 0.0, set.nevoa());
+        assert_eq!(bare.fill, off.fill);
         assert_eq!(relief(PlateOf::Rest).shadows[0].color, p.control.shadow);
     }
 
