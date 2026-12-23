@@ -366,9 +366,10 @@ fn error_row<'a>(look: &Look, msg: &'a str) -> Element<'a, Msg> {
     container(
         widget::row::with_children(vec![
             inline_svg(ERROR_SVG, 13.0, look.fg_subtle),
+            // Whole: it may be the command that is to be run.
             text(msg)
                 .size(lume_ui::text::px(11.0))
-                .wrapping(Wrapping::None)
+                .wrapping(Wrapping::WordOrGlyph)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .width(Length::Fill)
                 .into(),
