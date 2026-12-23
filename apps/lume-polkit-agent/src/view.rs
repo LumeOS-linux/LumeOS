@@ -269,6 +269,31 @@ fn note<'a>(n: &'a Note, p: &Palette) -> Element<'a, Msg> {
     row.push(line(said, Style::Callout, ink).width(Length::Fill)).into()
 }
 
+/// A button that is only its words: no plate, and the ring of the other
+/// buttons when it has the keyboard's focus. libcosmic's own takes the ring's
+/// colour from its theme, not from the accent in use.
+fn words(accent: Color) -> cosmic::style::Button {
+    use cosmic::widget::button::Style;
+    let style = move |focused: bool| {
+        let t = &lume_ui::tokens::now().control;
+        let mut s = Style::new();
+        s.border_radius = t.radius_tiny.into();
+        if focused {
+            s.border_width = t.focus_gap;
+            s.border_color = Color::TRANSPARENT;
+            s.outline_width = t.focus_w;
+            s.outline_color = accent;
+        }
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |focused, _| style(focused)),
+        disabled: Box::new(move |_| style(false)),
+        hovered: Box::new(move |focused, _| style(focused)),
+        pressed: Box::new(move |focused, _| style(focused)),
+    }
+}
+
 fn details_head<'a>(d: &Dialog, p: &Palette) -> Element<'a, Msg> {
     let open = if d.details_open { CHEVRON_DOWN_SVG } else { CHEVRON_RIGHT_SVG };
     let label = letter::emphasized("Details", Style::Callout)
@@ -280,7 +305,7 @@ fn details_head<'a>(d: &Dialog, p: &Palette) -> Element<'a, Msg> {
         .align_y(Alignment::Center);
     button::custom(head)
         .padding(0)
-        .class(cosmic::style::Button::Text)
+        .class(words(p.accent))
         .on_press(Msg::ToggleDetails)
         .into()
 }
