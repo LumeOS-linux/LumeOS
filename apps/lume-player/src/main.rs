@@ -36,6 +36,9 @@ use crate::queue::{Queue, Repeat};
 
 /// The controls hide after this long without the pointer moving.
 const CONTROLS_TIMEOUT: Duration = Duration::from_secs(2);
+/// What is said of a file that does not open or stops playing. GStreamer's
+/// own words are for the log.
+const CANNOT_PLAY: &str = "This file cannot be played";
 /// Two clicks this close on the video make a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Volume ceiling, linear (2.0 = 200 %, Celluloid's volume-max=200).
@@ -225,7 +228,7 @@ impl App {
                 self.media = Some(media);
             }
             Err(task) => {
-                self.error = Some("This file cannot be played".into());
+                self.error = Some(CANNOT_PLAY.into());
                 tasks.push(task);
             }
         }
@@ -575,7 +578,7 @@ impl App {
             }
             Message::PlaybackError(err) => {
                 log::warn!("playback error: {err}");
-                self.error = Some(err);
+                self.error = Some(CANNOT_PLAY.into());
             }
             Message::Tags(tags) => {
                 if self.meta.merge(&tags) {
@@ -849,5 +852,17 @@ impl App {
             Some(id) => window::minimize(id, false).chain(window::gain_focus(id)),
             None => Task::none(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_playback_error_is_said_in_words() {
+        let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
+        let _ = app.update(Message::PlaybackError("gst-stream-error-quark: Internal data stream error. (1)".into()));
+        assert_eq!(app.error.as_deref(), Some(CANNOT_PLAY));
     }
 }
