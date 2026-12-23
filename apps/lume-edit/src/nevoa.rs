@@ -15,7 +15,6 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container};
 use lume_ui::HeaderTab;
 use lume_ui::palette::Palette;
-use lume_ui::relief::relief;
 use lume_ui::shell::button::{self, Kind as Means, Size, button, icon_button};
 use lume_ui::shell::menu::{self, Line, menu};
 use lume_ui::shell::{dialog, focus, side, tabs, window};
@@ -87,14 +86,16 @@ fn flat<'a, M: Clone + 'static>(
     p: &Palette,
 ) -> focus::Named<'a, M> {
     let (set, p) = (tokens::now(), *p);
-    let chosen = button::Look::new(Means::Chosen, &p);
-    let over = if on { chosen.ink } else { p.fg };
+    let (c, look) = (p.control, button::Look::new(Means::Chosen, &p));
+    let rest = on.then_some(look.rest[0]);
+    let (hover, pressed) = if on { (look.hover[0], look.pressed[0]) } else { (c.fill, c.pressed) };
+    let (over, sign) = if on { (look.ink, look.icon) } else { (p.fg, p.fg) };
     let style = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
-        s.background = if on { Some(Background::Color(chosen.rest[0])) } else { veil.map(Background::Color) };
+        s.background = veil.map(Background::Color);
         s.border_radius = set.control.radius_small.into();
         s.text_color = Some(over);
-        s.icon_color = Some(over);
+        s.icon_color = Some(sign);
         s
     };
     let button = widget::button::custom(container(content).center_x(Length::Fill).center_y(Length::Fill))
@@ -102,19 +103,25 @@ fn flat<'a, M: Clone + 'static>(
         .height(height)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(None)),
-            disabled: Box::new(move |_| style(None)),
-            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
+            hovered: Box::new(move |_, _| style(Some(hover))),
+            pressed: Box::new(move |_, _| style(Some(pressed))),
         })
         .on_press(press);
     focus::named(button, name, set.control.radius_small, &p)
 }
 
+/// A symbol for [`flat`]: it is a letter of a font, and is not to be read as
+/// words are: in the accent while it is `on`.
+pub fn sign<'a, M: 'a>(symbol: text::Text<'a>, on: bool, p: &Palette) -> Element<'a, M> {
+    if on { symbol.class(ink(button::Look::new(Means::Chosen, p).icon)).into() } else { symbol.into() }
+}
+
 /// One of the bar's, its sign as heavy as Files' are there.
 fn tool<'a>(icon: Symbol, name: &'static str, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
     let side = tokens::now().control.height;
-    flat(symbol(icon, size, Style::Body.weight()).into(), name, (side, side), on, press, p).in_bar().into()
+    flat(sign(symbol(icon, size, Style::Body.weight()), on, p), name, (side, side), on, press, p).in_bar().into()
 }
 
 /// A chevron for a button, which takes no character for its icon.
@@ -272,7 +279,14 @@ impl App {
             flat(percent.into(), "Reset Zoom", (middle, t.height), false, Message::ZoomReset, p).no_tip().inside().into(),
             flat(sign(lume_ui::icons::add()), "Zoom In", side, false, Message::ZoomIn, p).no_tip().inside().into(),
         ]);
-        relief(row, button::raised(set, p, [p.control.top, p.control.base]), t.radius).into()
+        let (plate, radius) = (p.control.top, t.radius);
+        container(row)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(plate)),
+                border: Border { radius: radius.into(), ..Default::default() },
+                ..Default::default()
+            })))
+            .into()
     }
 
 }
