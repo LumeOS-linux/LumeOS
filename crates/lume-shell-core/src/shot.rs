@@ -791,6 +791,16 @@ fn monitor_display_name(name: &str, description: &str) -> String {
     src.chars().take(8).collect()
 }
 
+/// Two outputs that would be called the same say their connector too.
+fn tell_apart(outputs: &mut [OutputInfo]) {
+    let said: Vec<String> = outputs.iter().map(|o| o.label.clone()).collect();
+    for o in outputs {
+        if said.iter().filter(|label| **label == o.label).count() > 1 {
+            o.label = format!("{} {}", o.label, o.name);
+        }
+    }
+}
+
 /// Chrome `--app` windows inherit another launcher's `--class` on normal browser
 /// windows; detect normal Chrome windows by their title (`Hypr.qml` `appId`).
 fn resolve_app_id(title: &str, class: &str) -> String {
@@ -911,6 +921,7 @@ pub fn parse_targets(
         targets_map.insert(m.name.clone(), list);
     }
 
+    tell_apart(&mut outputs);
     Ok((outputs, targets_map))
 }
 
@@ -1615,6 +1626,18 @@ mod tests {
         assert_eq!(p1.file_name().unwrap(), "2026-12-11-120000_region-1.png");
         assert_eq!(p2.file_name().unwrap(), "2026-12-11-120000_region-2.png");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_monitors_of_one_maker_are_told_apart() {
+        let monitor = |name: &str, says: &str| format!(r#"{{"name": "{name}", "description": "{says}", "width": 2560, "height": 1440, "scale": 1.0}}"#);
+        let labels = |monitors: &[String]| -> Vec<String> {
+            let (outputs, _) = parse_targets(&format!("[{}]", monitors.join(",")), "[]", 0).unwrap();
+            outputs.into_iter().map(|o| o.label).collect()
+        };
+        let (dell, other, lg) = (monitor("DP-1", "Dell U2723QE"), monitor("DP-2", "Dell P2419H"), monitor("HDMI-A-1", "LG HDR 4K"));
+        assert_eq!(labels(&[dell.clone(), other, lg.clone()]), ["Dell DP-1", "Dell DP-2", "LG"]);
+        assert_eq!(labels(&[dell, lg]), ["Dell", "LG"]);
     }
 
     #[test]
