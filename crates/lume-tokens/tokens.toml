@@ -272,6 +272,10 @@ key_gap = 18.0
 width = 220.0
 # A row that says two things.
 double_row_h = 44.0
+# How much of the ink is in the plate of a line under the pointer or the
+# keyboard, and while it is pressed; 0: it is a raised control.
+lit = { dark = 0.0, light = 0.0 }
+lit_pressed = { dark = 0.0, light = 0.0 }
 
 # The shell's pieces (lumeos's QML, measured)
 
@@ -1260,6 +1264,9 @@ ws_idle = 0.84
 
 [nevoa.menu]
 highlight_radius = 12.0
+# White on a sheet nearly white is not seen.
+lit = { dark = 0.0, light = 0.10 }
+lit_pressed = { dark = 0.0, light = 0.15 }
 
 [nevoa.hint]
 grid_ink = 0.30
