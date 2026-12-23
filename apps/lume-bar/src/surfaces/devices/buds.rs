@@ -116,11 +116,7 @@ pub fn buds_view<'a>(
 
     // Connected: battery strip + Noise Control + PipeWire volume/output.
     if connected {
-        let case_detail = if buds.case_level >= 0 {
-            case_age(buds.case_at, now_ms)
-        } else {
-            "Put buds in case".into()
-        };
+        let case_detail = case_says(buds.case_level, buds.case_at, now_ms);
         col.push(
             container(
                 widget::row::with_children(vec![
@@ -462,6 +458,11 @@ fn place_label(place: i32) -> &'static str {
         3 | 4 => "In case",
         _ => "",
     }
+}
+
+/// What stands under the case: how old its reading is, or how to have one.
+pub(super) fn case_says(level: i32, case_at_ms: i64, now_ms: i64) -> String {
+    if level < 0 { "Put buds in case".into() } else { case_age(case_at_ms, now_ms) }
 }
 
 fn case_age(case_at_ms: i64, now_ms: i64) -> String {
