@@ -608,7 +608,9 @@ impl Page {
     pub(crate) fn stage(&mut self, which: &str) {
         self.connect_error = which == "senha-erro";
         self.password_input = Secret::new(if which == "senha" { String::new() } else { "not a real one".into() });
-        self.pending_ssid = which.starts_with("senha").then(|| "Coffee Shop Guest".to_string());
+        self.pending_ssid = which.starts_with("senha").then(|| {
+            if which == "senha-longa" { "CoffeeShopGuestWithoutASingleSpc".to_string() } else { "Coffee Shop Guest".to_string() }
+        });
         self.details_name = which.starts_with("rede").then(|| "Coffee Shop Guest".to_string());
         self.details_password = Secret::new("not a real one".into());
         self.details_has_pw = which != "rede-aberta";
@@ -928,10 +930,9 @@ impl Page {
     fn password_sheet<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
         let can_connect = !self.password_input.is_empty() && !self.busy;
         let field = lume_ui::shell::field::field(self.password_field(), self.connect_error, look.palette);
-        let mut col = widget::column::with_capacity(4)
+        let mut col = widget::column::with_capacity(3)
             .spacing(10)
             .width(Length::Fill)
-            .push(widgets::styled::<Msg>(ssid, Style::Title3, true, look.fg))
             .push(with_reveal(field.into(), self.connect_show_pw, Msg::ToggleConnectReveal, look));
         if self.connect_error {
             let words = "Wrong password or connection failed. Try again.";
@@ -942,7 +943,8 @@ impl Page {
             col = col.push(widgets::styled::<Msg>(note, Style::Subheadline, false, ink));
         }
         let join = if self.busy { "Joining…" } else { "Join" };
-        let ask = widgets::question(Section::Wifi, "Connect to", col, look)
+        let ask = widgets::question(Section::Wifi, ssid, col, look)
+            .over("Connect to")
             .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CancelPassword), look))
             .action(widgets::sheet_button(join, Kind::Primary, can_connect.then_some(Msg::SubmitPassword), look));
         widgets::sheet(ask, Some(Msg::CancelPassword), self.modal_progress(), look)
@@ -963,7 +965,7 @@ impl Page {
             let shown = self.draws_secret();
             let words = if shown { self.details_password.as_str().to_string() } else { self.details_password.masked_bullets() };
             let words = widgets::styled::<Msg>(words, Style::Body, false, if shown { look.fg } else { look.fg_subtle })
-                .font(Font::MONOSPACE)
+                .font(cosmic::font::mono())
                 .wrapping(Wrapping::None);
             let words = widget::container(words).width(Length::Fill).clip(true).into();
             col = col.push(with_reveal(words, self.details_show_pw, Msg::ToggleRevealPassword, look));

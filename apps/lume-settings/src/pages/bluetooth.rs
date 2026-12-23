@@ -227,6 +227,10 @@ fn device_glyph(icon: &str) -> &'static str {
 }
 
 fn mono_font(weight: Weight) -> Font {
+    // In the new look the theme's, digits all of one width; today's as it was.
+    if widgets::nevoa() {
+        return Font { weight, ..cosmic::font::mono() };
+    }
     Font { family: Family::Monospace, weight, ..cosmic::font::default() }
 }
 
@@ -285,6 +289,7 @@ impl Page {
             "parear-confirma" => Some(PromptKind::Confirm { passkey: "123456".into() }),
             _ => None,
         };
+        self.devices = vec![Known { mac: mac.clone(), name: "Travel Keyboard".into(), icon: "input-keyboard".into(), paired: false, connected: false, battery: None, charging: false, rssi: None }];
         self.pending_prompt = kind.map(|kind| PairPrompt { id: Some(1), device_mac: mac, kind });
     }
 

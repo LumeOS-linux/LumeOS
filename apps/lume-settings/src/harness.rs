@@ -1826,6 +1826,7 @@ fn sheets_snapshot() {
         (Section::Shortcuts, "conflito"),
         (Section::Wifi, "senha"),
         (Section::Wifi, "senha-erro"),
+        (Section::Wifi, "senha-longa"),
         (Section::Wifi, "rede"),
         (Section::Wifi, "rede-aberta"),
         (Section::Bluetooth, "esquecer"),
