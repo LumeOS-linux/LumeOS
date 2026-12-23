@@ -2451,6 +2451,7 @@ impl Application for Launcher {
         // tone (libcosmic's takes the system theme's, and paints a plate
         // under the pointer).
         let input = if look.glass.is_some() || look.kit.is_some() { input.style(glass_input(look)) } else { input };
+        let input = if let Some(p) = look.kit { input.caret_color(p.accent) } else { input };
 
         let right_hint: Element<'_, Message> = if !self.query.is_empty() {
             let sub = look.sub;
@@ -3739,9 +3740,8 @@ impl Launcher {
     fn modes_menu(&self, p: &Palette) -> Element<'_, Message> {
         use lume_ui::shell::menu::{header, item, separator};
         let mode = |mode: Mode, icon: &svg::Handle, name: &'static str, key: &'static str| {
-            let on = mode == self.mode;
-            let icon = kit::tinted(icon.clone(), 14.0, if on { p.accent } else { p.fg_subtle });
-            item(name, Message::SetMode(mode)).icon(icon).key(key).checked(on).into()
+            let icon = kit::tinted(icon.clone(), 14.0, p.fg_subtle);
+            item(name, Message::SetMode(mode)).icon(icon).key(key).checked(mode == self.mode).into()
         };
         let lines = vec![
             header("Launcher Modes"),
@@ -4675,6 +4675,15 @@ mod tests {
                 assert_eq!((app.mode, app.query.as_str()), (mode, typed));
             }
         }
+        // The digit by itself is typed, in any mode.
+        for mode in Mode::ALL {
+            let mut app = launcher_of(mode, Vec::new());
+            let _ = app.update(Message::Input("gar".into()));
+            let _ = app.update(Message::Input("gar3".into()));
+            assert_eq!((app.mode, app.query.as_str()), (mode, "gar3"));
+        }
+        assert!(!should_forward_captured_key(&keyboard::Key::Character("3".into()), keyboard::Modifiers::empty()));
+
         // Not taken by the field: nothing was typed.
         let mut app = launcher_of(Mode::Apps, Vec::new());
         let _ = app.update(Message::Input("gar".into()));
