@@ -180,7 +180,7 @@ impl Properties {
             mime_type: Some("Folder".into()),
             size,
             is_multi: false,
-            location: Some("trash:///".into()),
+            location: Some("Trash".into()),
             original_location: None,
             symlink_target: None,
             free_space,
