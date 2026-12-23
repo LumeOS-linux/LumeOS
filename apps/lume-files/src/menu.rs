@@ -312,15 +312,17 @@ pub fn empty_rows<'a>(tab: &Tab, sub: Option<Sub>, alt: bool) -> Vec<Row<'a>> {
     let Some(dir) = real_dir else {
         return tail();
     };
+    // The new look's is of a line, as the ones beside it.
+    let paste = if look::nevoa() { sym::CLIPBOARD } else { sym::DOC_ON_CLIPBOARD };
     let mut rows = vec![
         Row::action_icon("New Folder", sym::FOLDER_BADGE_PLUS, accel::NEW_FOLDER, Message::NewFolderOpen),
         Row::Separator,
         Row::action_icon("Get Info", sym::INFO_CIRCLE, accel::INFO, Message::PropertiesFolder),
         Row::Separator,
         if alt {
-            Row::action_icon("Move Item Here", sym::DOC_ON_CLIPBOARD, accel::MOVE_HERE, Message::PasteMove)
+            Row::action_icon("Move Item Here", paste, accel::MOVE_HERE, Message::PasteMove)
         } else {
-            Row::action_icon("Paste", sym::DOC_ON_CLIPBOARD, accel::PASTE, Message::Paste)
+            Row::action_icon("Paste", paste, accel::PASTE, Message::Paste)
         },
         Row::Separator,
     ];

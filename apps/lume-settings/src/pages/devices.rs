@@ -17,18 +17,25 @@ use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
 use lume_shell_core::buds;
+use lume_ui::shell::focus;
+use lume_ui::shell::label::{Kind as Tone, label as tag};
+use lume_ui::shell::level::{Kind as Level, level};
 use lume_ui::symbol::{Symbol, sym, symbol};
+use lume_ui::text::Style;
+use lume_ui::tokens;
 
 use super::Ctx;
 use crate::demo::Drawn;
 use crate::look::{Look, mix};
 use crate::widgets::{
-    self, FieldEdge, RADIUS_CTL, button_class, card, card_pad, group, line_px, page, plain, row,
-    select, small_button, stepper, switch_row, text, text_button, text_field,
+    self, FieldEdge, RADIUS_CTL, button_class, card, card_pad, ghost_button, group, line_px, nevoa, page, plain, row,
+    row_pad, said, select, small_button, stepper, styled, switch_row, text, text_button, text_field,
 };
 
 const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
+/// What is read sooner than this is not said to be on its way.
+const CHECKING_AFTER: Duration = Duration::from_millis(200);
 const STATUS_TTL: Duration = Duration::from_secs(5);
 /// As long as the token is on the clipboard.
 const TOKEN_NOTE: Duration = Duration::from_secs(60);
@@ -63,6 +70,16 @@ pub enum Tab {
     Syncthing,
 }
 
+/// Whether a phone can be paired now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pairing {
+    /// Not read yet.
+    Unknown,
+    Stopped,
+    NoToken,
+    Ready,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
     PairDevice,
@@ -91,6 +108,7 @@ pub struct Page {
     /// How the last copy of the token went, said in its own row: the banner is at the top of the
     /// page, out of sight of the button.
     token_note: Option<String>,
+    token_failed: bool,
     token_gen: u64,
 
     // Active modal state + smooth Tahoe sheet animation.
@@ -184,6 +202,7 @@ fn empty_connect() -> LumeConnectState {
         preferred_transport: "tailscale".to_string(),
         devices: Vec::new(),
         pairing_pin: "000000".to_string(),
+        direct_port: devices::DIRECT_PORT,
     }
 }
 
@@ -260,6 +279,7 @@ impl Page {
             status: None,
             status_gen: 0,
             token_note: None,
+            token_failed: false,
             token_gen: 0,
             modal: None,
             secret_allowed: false,
@@ -510,6 +530,7 @@ impl Page {
                     return Task::none();
                 }
                 let failed = ended.is_err();
+                self.token_failed = failed;
                 self.token_note = Some(match ended {
                     Ok(Copied::ForAMinute) => "Copied: it leaves the clipboard in 1 minute".into(),
                     Ok(Copied::UntilTheNextCopy) => "Copied to the clipboard".into(),
@@ -846,8 +867,8 @@ impl Page {
         let hub_header = widget::row::with_children(vec![
             status_dot(dot_color, 9.0),
             widget::column::with_children(vec![
-                text::<Msg>("Desktop Hub (lumed)", 14.0, look.fg, Weight::Semibold).into(),
-                text::<Msg>(hub_status, 11.5, look.fg_subtle, Weight::Normal).into(),
+                name("Desktop Hub (lumed)", 14.0, look),
+                about(hub_status, look),
             ])
             .spacing(2)
             .width(Length::Fill)
@@ -875,44 +896,19 @@ impl Page {
         .spacing(8)
         .width(Length::Fill);
 
-        let hub_card = card_pad(
-            widget::column::with_children(vec![
-                hub_header.into(),
-                widgets::fill(look.row_divider, Length::Fill, 1),
-                transport_section.into(),
-            ])
-            .spacing(12)
-            .width(Length::Fill),
-            14.0,
-            look,
-        );
+        let hub_card = parts(hub_header, padded(transport_section, if nevoa() { 5.0 } else { 0.0 }), look);
         blocks.push(group("Desktop Hub", hub_card, look));
 
         // Paired Devices list
         if self.connect.devices.is_empty() {
-            let empty_card = card_pad(
-                widget::column::with_children(vec![
-                    symbol(sym::LAPTOPCOMPUTER_AND_IPHONE, 28.0, Weight::Normal)
-                        .class(cosmic::style::Text::Color(look.accent))
-                        .into(),
-                    text::<Msg>("No paired devices yet", 14.0, look.fg, Weight::Semibold).into(),
-                    text::<Msg>(
-                        "Pair your phone, tablet, or laptop with Lume Connect to sync clipboards, mirror notifications, and transfer files.",
-                        12.0,
-                        look.fg_subtle,
-                        Weight::Normal,
-                    )
-                    .align_x(cosmic::iced::alignment::Horizontal::Center)
-                    .into(),
-                    widget::Space::new().height(4).into(),
-                    text_button("+ Pair Device")
-                        .filled()
-                        .view(Some(Msg::OpenPairModal), look),
-                ])
-                .spacing(6)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-                20.0,
+            let empty_card = invite(
+                sym::LAPTOPCOMPUTER_AND_IPHONE,
+                "devices",
+                sign(look),
+                "No paired devices yet",
+                "Pair your phone, tablet, or laptop with Lume Connect to sync clipboards, mirror notifications, and transfer files.",
+                vec![text_button("+ Pair Device").filled().view(Some(Msg::OpenPairModal), look)],
+                Invite::Page,
                 look,
             );
             blocks.push(group("Paired Devices", empty_card, look));
@@ -935,15 +931,15 @@ impl Page {
             self.connect.relay_url.clone()
         };
         let token_badge = if self.connect.token_present {
-            pill_badge("Token Present", look.palette.success, look)
+            pill_badge("Token Present", Tone::Good, look)
         } else {
-            pill_badge("No Token", look.fg_subtle, look)
+            pill_badge("No Token", Tone::Neutral, look)
         };
         let relay_rows = vec![
             row(
                 "Relay URL",
                 Some("WSS fallback endpoint for remote peers".into()),
-                mono_label(relay_display, 12.0, look.fg),
+                address(relay_display, look),
                 look,
             ),
             row(
@@ -963,7 +959,7 @@ impl Page {
 
     fn earbuds_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let title = if self.buds.name.is_empty() {
-            "Earbuds Handoff".to_string()
+            said("Earbuds Handoff", "Earbuds Switching").to_string()
         } else {
             self.buds.name.clone()
         };
@@ -997,18 +993,16 @@ impl Page {
         let locate_label = if self.buds.locating { "Locating…" } else { "Locate" };
 
         let header = widget::row::with_children(vec![
-            symbol(sym::AIRPODSPRO, 20.0, Weight::Normal)
-                .class(cosmic::style::Text::Color(if self.buds.connected { look.accent } else { look.fg_subtle }))
-                .into(),
+            mark(sym::AIRPODSPRO, "airpods", 20.0, if self.buds.connected { sign(look) } else { look.fg_subtle }),
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
-                    text::<Msg>(title, 13.5, look.fg, Weight::Semibold).into(),
+                    name(title, 13.5, look),
                     status_dot(status_dot_c, 7.0),
                 ])
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .into(),
-                text::<Msg>(subtitle, 11.5, look.fg_subtle, Weight::Normal).into(),
+                about(subtitle, look),
             ])
             .spacing(2)
             .width(Length::Fill)
@@ -1036,17 +1030,7 @@ impl Page {
             look,
         );
 
-        card_pad(
-            widget::column::with_children(vec![
-                header.into(),
-                widgets::fill(look.row_divider, Length::Fill, 1),
-                anc_row,
-            ])
-            .spacing(12)
-            .width(Length::Fill),
-            14.0,
-            look,
-        )
+        parts(header, anc_row, look)
     }
 
     // ─── Tab 2: Cross-Device ─────────────────────────────────────────────────
@@ -1160,28 +1144,23 @@ impl Page {
         };
 
         let pause_label = if self.syncthing.all_paused { "Resume All" } else { "Pause All" };
-        let banner = card_pad(
-            widget::row::with_children(vec![
-                status_dot(dot_color, 9.0),
-                widget::column::with_children(vec![
-                    text::<Msg>("Syncthing", 14.0, look.fg, Weight::Semibold).into(),
-                    text::<Msg>(sub, 11.5, look.fg_subtle, Weight::Normal).into(),
-                ])
-                .spacing(2)
-                .width(Length::Fill)
-                .into(),
-                small_button(pause_label, self.syncthing.running.then_some(Msg::SyncthingToggleAll), look),
-                small_button("Rescan", self.syncthing.running.then_some(Msg::SyncthingRescanAll), look),
-                text_button("Web UI")
-                    .glyph("arrow_up_right_square")
-                    .view(Some(Msg::SyncthingOpenUi), look),
+        let banner = widget::row::with_children(vec![
+            status_dot(dot_color, 9.0),
+            widget::column::with_children(vec![
+                name("Syncthing", 14.0, look),
+                about(sub, look),
             ])
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-            14.0,
-            look,
-        );
+            .spacing(2)
+            .width(Length::Fill)
+            .into(),
+            small_button(pause_label, self.syncthing.running.then_some(Msg::SyncthingToggleAll), look),
+            small_button("Rescan", self.syncthing.running.then_some(Msg::SyncthingRescanAll), look),
+            web_ui(look),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        let banner = if nevoa() { card(vec![tall(banner)], look) } else { card_pad(banner, 14.0, look) };
         blocks.push(group("Syncthing Status", banner, look));
 
         // Synced Folders header with + Add Folder button
@@ -1199,62 +1178,32 @@ impl Page {
         .width(Length::Fill);
 
         let folders_body: Element<'a, Msg> = if !self.syncthing.running {
-            card_pad(
-                widget::column::with_children(vec![
-                    symbol(sym::FOLDER, 24.0, Weight::Normal)
-                        .class(cosmic::style::Text::Color(look.fg_subtle))
-                        .into(),
-                    text::<Msg>("Syncthing is not running", 13.5, look.fg, Weight::Semibold).into(),
-                    text::<Msg>(
-                        "Start the syncthing user service to view and manage synced folders across your devices.",
-                        12.0,
-                        look.fg_subtle,
-                        Weight::Normal,
-                    )
-                    .align_x(cosmic::iced::alignment::Horizontal::Center)
-                    .into(),
-                    widget::Space::new().height(4).into(),
-                    widget::row::with_children(vec![
-                        small_button("Refresh", Some(Msg::Refresh), look),
-                        text_button("Web UI")
-                            .glyph("arrow_up_right_square")
-                            .view(Some(Msg::SyncthingOpenUi), look),
-                    ])
-                    .spacing(8)
-                    .into(),
-                ])
-                .spacing(6)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-                18.0,
+            invite(
+                sym::FOLDER,
+                "folder_open",
+                look.fg_subtle,
+                "Syncthing is not running",
+                "Start the syncthing user service to view and manage synced folders across your devices.",
+                vec![
+                    small_button("Refresh", Some(Msg::Refresh), look),
+                    web_ui(look),
+                ],
+                Invite::Part,
                 look,
             )
         } else if self.syncthing.folders.is_empty() {
-            card_pad(
-                widget::column::with_children(vec![
-                    symbol(sym::FOLDER_BADGE_PLUS, 24.0, Weight::Normal)
-                        .class(cosmic::style::Text::Color(look.accent))
-                        .into(),
-                    text::<Msg>("No synced folders yet", 13.5, look.fg, Weight::Semibold).into(),
-                    text::<Msg>(
-                        "Add a local folder to start syncing files automatically between your paired devices.",
-                        12.0,
-                        look.fg_subtle,
-                        Weight::Normal,
-                    )
-                    .align_x(cosmic::iced::alignment::Horizontal::Center)
-                    .into(),
-                    widget::Space::new().height(4).into(),
-                    text_button("+ Add Folder")
-                        .filled()
-                        .view(Some(Msg::OpenAddFolderModal), look),
-                ])
-                .spacing(6)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-                18.0,
+            invite(
+                sym::FOLDER_BADGE_PLUS,
+                "folder_open",
+                sign(look),
+                "No synced folders yet",
+                "Add a local folder to start syncing files automatically between your paired devices.",
+                vec![text_button("+ Add Folder").filled().view(Some(Msg::OpenAddFolderModal), look)],
+                Invite::Part,
                 look,
             )
+        } else if nevoa() {
+            card(self.syncthing.folders.iter().map(|folder| folder_row(folder, look)).collect(), look)
         } else {
             let mut rows_col = widget::column::with_capacity(self.syncthing.folders.len() * 2).spacing(0).width(Length::Fill);
             for (i, folder) in self.syncthing.folders.iter().enumerate() {
@@ -1315,7 +1264,40 @@ impl Page {
 
     // ─── Modals ──────────────────────────────────────────────────────────────
 
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.modal = match which {
+            "pasta" => Some(ModalKind::AddFolder),
+            w if w.starts_with("parear") => Some(ModalKind::PairDevice),
+            _ => None,
+        };
+        self.connect.pairing_pin = "123 456".into();
+        self.secret_allowed = true;
+        // Of no computer: there is no token here, only that there would be one.
+        self.loaded = which != "parear-lendo";
+        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou");
+        self.connect.token_present = which != "parear-sem-token";
+        self.connect.relay_url = if which == "parear-sem-relay" { String::new() } else { "wss://relay.example.net".into() };
+        self.busy = which == "parear-reiniciando";
+        self.token_note = (which == "parear-copiado").then(|| "Copied: it leaves the clipboard in 1 minute".into());
+        self.token_failed = false;
+        self.status = (which == "parear-falhou")
+            .then(|| StatusBanner { text: "Restart failed: Failed to restart lumed.service: Unit lumed.service not found.".into(), is_error: true, generation: 0 });
+    }
+
+    fn relay_hint(&self) -> String {
+        if self.connect.relay_url.is_empty() {
+            "Local network / Tailscale discovery active".to_string()
+        } else {
+            format!("Relay: {}", self.connect.relay_url)
+        }
+    }
+
     fn pair_modal<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if nevoa() {
+            return self.pair_sheet(look);
+        }
         let pin = if self.connect.pairing_pin.trim().is_empty() {
             "482910"
         } else {
@@ -1369,11 +1351,7 @@ impl Page {
             }
         })));
 
-        let relay_hint = if self.connect.relay_url.is_empty() {
-            "Local network / Tailscale discovery active".to_string()
-        } else {
-            format!("Relay: {}", self.connect.relay_url)
-        };
+        let relay_hint = self.relay_hint();
 
         let col = widget::column::with_children(vec![
             text::<Msg>("Pair New Device", 16.0, look.fg, Weight::Bold)
@@ -1434,6 +1412,10 @@ impl Page {
             look,
         );
 
+        if widgets::nevoa() {
+            return self.folder_sheet(label_field.into(), path_field.into(), can_submit, look);
+        }
+
         let form = widget::column::with_children(vec![
             widget::column::with_children(vec![
                 text::<Msg>("Label", 12.0, look.fg_subtle, Weight::Medium).into(),
@@ -1493,46 +1475,164 @@ impl Page {
     }
 }
 
+impl Page {
+    /// How a phone is paired, in the new look: with the token, copied here and
+    /// pasted there. The token itself is never on the screen.
+    fn pair_sheet<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        use lume_ui::shell::button::Kind;
+        let mut body = widget::column::with_capacity(4).spacing(14).width(Length::Fill);
+        let state = self.pairing();
+        match (&state, &self.token_note, &self.status) {
+            (Pairing::Ready, Some(note), _) => body = body.push(band(note, self.token_failed, None, look)),
+            (Pairing::Stopped, _, Some(said)) if said.is_error => body = body.push(band(&said.text, true, None, look)),
+            _ => {}
+        }
+        body = match state {
+            // As tall as what most often comes after it, and said only when it takes a while.
+            Pairing::Unknown => {
+                let room = widget::motion(self.pairing_steps(false, look)).opacity(0.0);
+                let words = self.modal_born.is_none_or(|t| t.elapsed() >= CHECKING_AFTER);
+                let words = widgets::sheet_says(if words { "Checking lumed daemon…" } else { "" }, look);
+                body.push(Stack::with_children(vec![room.into(), words]))
+            }
+            Pairing::Stopped => {
+                let label = if self.busy { "Restarting…" } else { "Restart" };
+                let line = widget::row::with_children(vec![
+                    status_dot(look.palette.danger, 8.0),
+                    styled::<Msg>("Lume Connect is not running.", Style::Body, false, look.fg).width(Length::Fill).into(),
+                    small_button(label, (!self.busy).then_some(Msg::RestartLumed), look),
+                ]);
+                body.push(line.spacing(10).align_y(Alignment::Center))
+            }
+            Pairing::NoToken => body.push(
+                widget::column::with_children(vec![
+                    styled::<Msg>("No pairing token on this computer yet.", Style::Body, false, look.fg).into(),
+                    widgets::sheet_says("Create it as the Lume Connect README explains.", look),
+                ])
+                .spacing(4),
+            ),
+            Pairing::Ready => body.push(self.pairing_steps(true, look)),
+        };
+        let ask = widgets::question(crate::sections::Section::Devices, "Pair New Device", body, look)
+            .width(440.0)
+            .action(widgets::sheet_button("Done", Kind::Primary, Some(Msg::CloseModal), look));
+        widgets::sheet(ask, Some(Msg::CloseModal), self.modal_progress(), look)
+    }
+
+    /// What is done to pair, and where; `live`: its button answers.
+    fn pairing_steps<'a>(&'a self, live: bool, look: &Look) -> Element<'a, Msg> {
+        const COPY: &str = "Copy Token";
+        let ways = self.addresses().into_iter().map(|(name, at)| address_row(name, at, look)).collect();
+        let copy = if live {
+            small_button(COPY, Some(Msg::CopyToken), look)
+        } else {
+            // The button's room alone: one that is off takes the keyboard all the same.
+            let m = lume_ui::shell::button::Size::Normal.measures(tokens::now());
+            let label = text::<Msg>(COPY, m.text, look.fg, Weight::Medium).wrapping(Wrapping::None);
+            widget::container(label).padding([0.0, m.pad_x]).height(m.height).into()
+        };
+        widget::column::with_children(vec![
+            step("1.", "Copy the token on this computer.", Some(copy), look),
+            step(
+                "2.",
+                "On your phone, open the settings of Lume Connect, go to connection and identity, and paste it as the pairing token. \
+                 Fill in one of the addresses below, then save and reconnect.",
+                None,
+                look,
+            ),
+            card(ways, look),
+        ])
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn pairing(&self) -> Pairing {
+        if !self.loaded {
+            Pairing::Unknown
+        } else if !self.connect.daemon_running {
+            Pairing::Stopped
+        } else if !self.connect.token_present {
+            Pairing::NoToken
+        } else {
+            Pairing::Ready
+        }
+    }
+
+    /// Where the phone finds this computer, each named as its field there, in English.
+    fn addresses(&self) -> Vec<(&'static str, String)> {
+        let mut ways = Vec::with_capacity(2);
+        if !self.connect.relay_url.is_empty() {
+            ways.push(("Internet address (WSS)", self.connect.relay_url.clone()));
+        }
+        ways.push(("Tailscale address", format!("ws://<this computer's Tailscale name>:{}/ws", self.connect.direct_port)));
+        ways
+    }
+
+    fn folder_sheet<'a>(&'a self, label: Element<'a, Msg>, path: Element<'a, Msg>, can_add: bool, look: &Look) -> Element<'a, Msg> {
+        use lume_ui::shell::button::Kind;
+        let direction = widget::row::with_children(vec![
+            widgets::styled::<Msg>("Sync Direction", lume_ui::text::Style::Body, false, look.fg).width(Length::Fill).into(),
+            select(SYNC_DIRECTION_LABELS, Some(self.folder_mode_idx), Msg::FolderModePick, look),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let form = widget::column::with_children(vec![
+            widgets::sheet_says("Register a local directory in Syncthing and share it with connected peers.", look),
+            widgets::sheet_field("Label", label, look),
+            widgets::sheet_field("Local Path", path, look),
+            direction.into(),
+        ])
+        .spacing(12);
+        let ask = widgets::question(crate::sections::Section::Devices, "Add Synced Folder", form, look)
+            .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CloseModal), look))
+            .action(widgets::sheet_button("Add & Share", Kind::Primary, can_add.then_some(Msg::SubmitAddFolder), look));
+        widgets::sheet(ask, Some(Msg::CloseModal), self.modal_progress(), look)
+    }
+}
+
 // ─── Helper widgets ──────────────────────────────────────────────────────────
 
-fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<'a, Msg> {
-    let icon = device_symbol(&dev.kind);
-    let dot_c = if dev.online { look.palette.success } else { look.fg_subtle };
-    let badge_text = if dev.online {
-        if dev.transport.is_empty() { "Online" } else { dev.transport.as_str() }
-    } else {
-        "Offline"
-    };
-    let badge_color = if dev.online { look.accent } else { look.fg_subtle };
-
-    let mut meta: Vec<String> = Vec::new();
+/// How a device is, in the line under its name.
+fn state_of(dev: &PeerDevice) -> String {
+    if nevoa() && !dev.online {
+        return "Disconnected".into();
+    }
+    let mut parts: Vec<String> = Vec::new();
     if let Some(bat) = dev.battery {
         let bolt = if dev.charging { " ⚡" } else { "" };
-        meta.push(format!("Battery {bat}%{bolt}"));
+        parts.push(format!("Battery {bat}%{bolt}"));
     }
     if !dev.signal.is_empty() {
-        meta.push(dev.signal.clone());
+        parts.push(dev.signal.clone());
     }
-    if meta.is_empty() {
-        meta.push(if dev.online { "Connected".into() } else { "Last seen offline".into() });
+    if parts.is_empty() {
+        parts.push(if dev.online { "Connected".into() } else { "Last seen offline".into() });
     }
+    parts.join(" · ")
+}
+
+fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<'a, Msg> {
+    let dot_c = if dev.online { look.palette.success } else { look.fg_subtle };
+    let badge = if dev.online {
+        Some(pill_badge(if dev.transport.is_empty() { "Online" } else { dev.transport.as_str() }, Tone::Accent, look))
+    } else {
+        // In the new look the line under the name says it.
+        (!nevoa()).then(|| pill_badge("Offline", Tone::Neutral, look))
+    };
 
     let head = widget::row::with_children(vec![
-        symbol(icon, 20.0, Weight::Normal)
-            .class(cosmic::style::Text::Color(if dev.online { look.accent } else { look.fg_subtle }))
-            .into(),
+        device_mark(&dev.kind, 20.0, if dev.online { sign(look) } else { look.fg_subtle }),
         widget::column::with_children(vec![
             widget::row::with_children(vec![
-                text::<Msg>(dev.name.as_str(), 13.5, look.fg, Weight::Semibold)
-                    .wrapping(Wrapping::None)
-                    .into(),
+                name_text(dev.name.as_str(), 13.5, look).wrapping(Wrapping::None).into(),
                 status_dot(dot_c, 7.0),
-                pill_badge(badge_text, badge_color, look),
             ])
+            .push_maybe(badge)
             .spacing(6)
             .align_y(Alignment::Center)
             .into(),
-            text::<Msg>(meta.join(" · "), 11.5, look.fg_subtle, Weight::Normal).into(),
+            about(state_of(dev), look),
         ])
         .spacing(2)
         .width(Length::Fill)
@@ -1561,17 +1661,9 @@ fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let mut col = widget::column::with_capacity(4)
-        .spacing(10)
-        .width(Length::Fill)
-        .push(head)
-        .push(actions);
-
-    if expanded {
-        let id_clip = dev.id.clone();
-        let id_notif = dev.id.clone();
-        let id_radios = dev.id.clone();
-        let drawer = widget::column::with_children(vec![
+    let settings = || {
+        let (id_clip, id_notif, id_radios) = (dev.id.clone(), dev.id.clone(), dev.id.clone());
+        vec![
             switch_row(
                 "Clipboard Sync (ClipSync)",
                 Some("Share clipboard entries with this device".into()),
@@ -1579,7 +1671,6 @@ fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<
                 move |_| Msg::ToggleDeviceClip(id_clip.clone()),
                 look,
             ),
-            widgets::fill(look.row_divider, Length::Fill, 1),
             switch_row(
                 "Notification Mirroring",
                 Some("Forward notifications from this device to the desktop".into()),
@@ -1587,7 +1678,6 @@ fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<
                 move |_| Msg::ToggleDeviceNotif(id_notif.clone()),
                 look,
             ),
-            widgets::fill(look.row_divider, Length::Fill, 1),
             switch_row(
                 "Remote Radios",
                 Some("Allow toggling Wi-Fi, Bluetooth, and Do Not Disturb remotely".into()),
@@ -1595,41 +1685,50 @@ fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<
                 move |_| Msg::ToggleDeviceRadios(id_radios.clone()),
                 look,
             ),
-        ])
-        .spacing(8)
-        .width(Length::Fill);
+        ]
+    };
 
-        col = col
-            .push(widgets::fill(look.row_divider, Length::Fill, 1))
-            .push(drawer);
+    let mut col = widget::column::with_capacity(4).spacing(10).width(Length::Fill).push(head).push(actions);
+    if nevoa() {
+        let mut rows = vec![padded(col, 6.0)];
+        if expanded {
+            rows.extend(settings());
+        }
+        return card(rows, look);
+    }
+    if expanded {
+        let mut drawer = widget::column::with_capacity(5).spacing(8).width(Length::Fill);
+        for (i, r) in settings().into_iter().enumerate() {
+            if i > 0 {
+                drawer = drawer.push(widgets::fill(look.row_divider, Length::Fill, 1));
+            }
+            drawer = drawer.push(r);
+        }
+        col = col.push(widgets::fill(look.row_divider, Length::Fill, 1)).push(drawer);
     }
 
     card_pad(col, 14.0, look)
 }
 
 fn folder_row<'a>(folder: &'a SyncFolder, look: &Look) -> Element<'a, Msg> {
-    let (badge_label, badge_color) = if folder.paused {
-        ("Paused".to_string(), look.fg_subtle)
+    let (badge_label, badge_tone) = if folder.paused {
+        ("Paused".to_string(), Tone::Neutral)
     } else if folder.pct < 100 {
-        (format!("Syncing {}%", folder.pct), look.accent)
+        (format!("Syncing {}%", folder.pct), Tone::Accent)
     } else if !folder.state.is_empty()
         && !folder.state.eq_ignore_ascii_case("idle")
         && !folder.state.eq_ignore_ascii_case("up to date")
     {
-        (folder.state.clone(), look.accent)
+        (folder.state.clone(), Tone::Accent)
     } else {
-        ("Up to date".to_string(), look.palette.success)
+        ("Up to date".to_string(), Tone::Good)
     };
 
     let pause_btn_label = if folder.paused { "Resume" } else { "Pause" };
     let top = widget::row::with_children(vec![
-        symbol(sym::FOLDER, 16.0, Weight::Normal)
-            .class(cosmic::style::Text::Color(if folder.paused { look.fg_subtle } else { look.accent }))
-            .into(),
-        text::<Msg>(folder.label.as_str(), 13.5, look.fg, Weight::Semibold)
-            .wrapping(Wrapping::None)
-            .into(),
-        pill_badge_owned(badge_label, badge_color, look),
+        mark(sym::FOLDER, "folder_fill", 16.0, if folder.paused { look.fg_subtle } else { sign(look) }),
+        name_text(folder.label.as_str(), 13.5, look).wrapping(Wrapping::None).into(),
+        pill_badge(badge_label, badge_tone, look),
         widget::Space::new().width(Length::Fill).into(),
         text_button(pause_btn_label)
             .compact()
@@ -1660,7 +1759,7 @@ fn folder_row<'a>(folder: &'a SyncFolder, look: &Look) -> Element<'a, Msg> {
         .spacing(6)
         .width(Length::Fill)
         .push(top)
-        .push(text::<Msg>(sub_parts.join(" · "), 11.5, look.fg_subtle, Weight::Normal));
+        .push(about(sub_parts.join(" · "), look));
 
     if folder.pct < 100 && !folder.paused {
         col = col.push(progress_bar(folder.pct, look));
@@ -1675,10 +1774,13 @@ fn folder_row<'a>(folder: &'a SyncFolder, look: &Look) -> Element<'a, Msg> {
         col = col.push(widget::row::with_children(chips).spacing(6).align_y(Alignment::Center));
     }
 
-    widget::container(col).padding([10, 0]).width(Length::Fill).into()
+    padded(col, if nevoa() { 5.0 } else { 10.0 })
 }
 
 fn progress_bar<'a>(pct: u8, look: &Look) -> Element<'a, Msg> {
+    if nevoa() {
+        return level(f32::from(pct) / 100.0, Level::Accent, look.palette);
+    }
     let filled = pct.min(100) as u16;
     let empty = 100_u16.saturating_sub(filled);
     let mut parts: Vec<Element<'a, Msg>> = Vec::with_capacity(2);
@@ -1708,6 +1810,9 @@ fn progress_bar<'a>(pct: u8, look: &Look) -> Element<'a, Msg> {
 }
 
 fn peer_chip<'a>(peer: &'a str, look: &Look) -> Element<'a, Msg> {
+    if nevoa() {
+        return tag(peer, Tone::Neutral, look.palette).into();
+    }
     plain(
         text::<Msg>(peer, 10.5, look.fg_subtle, Weight::Medium).wrapping(Wrapping::None),
         look.control_bg,
@@ -1724,6 +1829,9 @@ fn transport_card<'a>(
     on_press: Msg,
     look: &Look,
 ) -> Element<'a, Msg> {
+    if nevoa() {
+        return way(title, subtitle, selected, on_press, look);
+    }
     let accent = look.accent;
     let bg_rest = if selected {
         if look.dark {
@@ -1775,8 +1883,98 @@ fn transport_card<'a>(
         .into()
 }
 
+/// The ink of a sign in the accent: in the new look one that is seen, whatever the user picked.
+fn sign(look: &Look) -> Color {
+    if nevoa() { widgets::chosen_ink(look) } else { look.accent }
+}
+
+/// Opens Syncthing's own page, in the browser: the arrow out is after its name.
+fn web_ui<'a>(look: &Look) -> Element<'a, Msg> {
+    const ARROW: &str = "arrow_up_right_square";
+    if nevoa() {
+        return lume_ui::shell::button::button("Web UI", look.palette)
+            .trailing(crate::icons::glyph_handle(ARROW))
+            .on_press(Msg::SyncthingOpenUi)
+            .into();
+    }
+    text_button("Web UI").glyph(ARROW).view(Some(Msg::SyncthingOpenUi), look)
+}
+
+/// A way of transport, in the new look: the preferred one is on the soft accent.
+fn way<'a>(title: &'a str, subtitle: &'a str, selected: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
+    let (p, t) = (look.palette, &tokens::now().control);
+    let c = p.control;
+    let (rest, lit) = if selected { (c.chosen, c.chosen) } else { (c.fill, c.fill_2) };
+    let plate = move |bg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.border_radius = t.radius.into();
+        s
+    };
+    let ink = if selected { p.on_soft(p.accent, rest) } else { p.fg };
+    let content = widget::column::with_children(vec![
+        styled::<Msg>(title, Style::Callout, true, ink).into(),
+        styled::<Msg>(subtitle, Style::Footnote, false, p.subtle_on(rest)).into(),
+    ])
+    .spacing(3);
+    let button = widget::button::custom(widget::container(content).padding([9, 10]).width(Length::Fill))
+        .padding(0)
+        .width(Length::FillPortion(1))
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| plate(rest)),
+            disabled: Box::new(move |_| plate(rest)),
+            hovered: Box::new(move |_, _| plate(lit)),
+            pressed: Box::new(move |_, _| plate(lit)),
+        })
+        .on_press(on_press);
+    focus::ring(button, t.radius, &p).into()
+}
+
+/// Something said in a line of its own, over what it is about.
+fn band<'a>(words: &'a str, failed: bool, on_close: Option<Msg>, look: &Look) -> Element<'a, Msg> {
+    let (p, c) = (look.palette, look.palette.control);
+    let (tone, plate) = if failed { (p.danger, c.danger_soft) } else { (p.success, c.success_soft) };
+    let close = on_close.map(|m| ghost_button(crate::icons::glyph("xmark", 11.0, look.fg_subtle), 26.0, "Dismiss", Some(m), look));
+    let words = text::<Msg>(words, Style::Callout.token(tokens::now()).size, look.fg, Weight::Medium);
+    let line = widget::row::with_capacity(3)
+        .push(status_dot(tone, 8.0))
+        .push(widget::container(words).center_y(Length::Shrink).width(Length::Fill))
+        .push_maybe(close)
+        .spacing(8)
+        .align_y(Alignment::Center);
+    plain(line, plate, Border { radius: tokens::now().group.radius.into(), ..Default::default() })
+        .padding(cosmic::iced::Padding { top: 6.0, right: 8.0, bottom: 6.0, left: tokens::now().group.row_pad[1] })
+        .width(Length::Fill)
+        .into()
+}
+
+/// A step of the pairing, its number before it and what does it at its end.
+fn step<'a>(number: &'static str, words: &'static str, does: Option<Element<'a, Msg>>, look: &Look) -> Element<'a, Msg> {
+    widget::row::with_capacity(3)
+        .push(styled::<Msg>(number, Style::Callout, true, look.fg).width(14.0))
+        .push(styled::<Msg>(words, Style::Body, false, look.fg).width(Length::Fill))
+        .push_maybe(does)
+        .spacing(12)
+        .align_y(if number == "1." { Alignment::Center } else { Alignment::Start })
+        .into()
+}
+
+fn address_row<'a>(name: &'static str, at: String, look: &Look) -> Element<'a, Msg> {
+    let at = lume_ui::text::code(at, Style::Callout, false).wrapping(Wrapping::WordOrGlyph);
+    widget::column::with_children(vec![
+        styled::<Msg>(name, Style::Subheadline, false, look.fg_subtle).into(),
+        at.class(cosmic::style::Text::Color(look.fg)).into(),
+    ])
+    .spacing(3)
+    .width(Length::Fill)
+    .into()
+}
+
 fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> {
     let tone = if banner.is_error { look.palette.danger } else { look.palette.success };
+    if nevoa() {
+        return band(&banner.text, banner.is_error, Some(Msg::DismissStatus), look);
+    }
     let bg = if look.dark {
         Color { a: 0.16, ..tone }
     } else {
@@ -1811,6 +2009,7 @@ fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> 
 }
 
 fn status_dot<'a>(color: Color, size: f32) -> Element<'a, Msg> {
+    let size = if nevoa() { 8.0 } else { size };
     plain(
         widget::Space::new(),
         color,
@@ -1821,11 +2020,16 @@ fn status_dot<'a>(color: Color, size: f32) -> Element<'a, Msg> {
     .into()
 }
 
-fn pill_badge<'a>(caption: &'a str, tone: Color, look: &Look) -> Element<'a, Msg> {
-    pill_badge_owned(caption.to_string(), tone, look)
-}
-
-fn pill_badge_owned<'a>(caption: String, tone: Color, look: &Look) -> Element<'a, Msg> {
+fn pill_badge<'a>(caption: impl Into<std::borrow::Cow<'a, str>>, tone: Tone, look: &Look) -> Element<'a, Msg> {
+    let caption = caption.into();
+    if nevoa() {
+        return tag(caption, tone, look.palette).strong().into();
+    }
+    let tone = match tone {
+        Tone::Good => look.palette.success,
+        Tone::Accent => look.accent,
+        _ => look.fg_subtle,
+    };
     let bg = if look.dark {
         Color { a: 0.20, ..tone }
     } else {
@@ -1849,6 +2053,106 @@ fn mono_label<'a>(value: String, size: f32, color: Color) -> Element<'a, Msg> {
         .class(cosmic::style::Text::Color(color))
         .wrapping(Wrapping::None)
         .into()
+}
+
+/// The name a part of the page goes by, `px` today.
+fn name_text<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a, px: f32, look: &Look) -> widget::Text<'a, cosmic::Theme> {
+    if nevoa() { styled::<Msg>(s, Style::Headline, false, look.fg) } else { text::<Msg>(s, px, look.fg, Weight::Semibold) }
+}
+
+fn name<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a, px: f32, look: &Look) -> Element<'a, Msg> {
+    name_text(s, px, look).into()
+}
+
+/// What is said under it.
+fn about<'a>(s: String, look: &Look) -> Element<'a, Msg> {
+    if nevoa() {
+        return styled::<Msg>(s, Style::Subheadline, false, look.fg_subtle).into();
+    }
+    text::<Msg>(s, 11.5, look.fg_subtle, Weight::Normal).into()
+}
+
+/// An address, in the letters one tells apart.
+fn address<'a>(s: String, look: &Look) -> Element<'a, Msg> {
+    if nevoa() {
+        let words = lume_ui::text::mono(s, Style::Callout).wrapping(Wrapping::None);
+        return words.class(cosmic::style::Text::Color(look.fg)).into();
+    }
+    mono_label(s, 12.0, look.fg)
+}
+
+/// A symbol: today the font's, and in the new look the program's own `glyph`.
+fn mark<'a>(today: Symbol, glyph: &str, size: f32, color: Color) -> Element<'a, Msg> {
+    if nevoa() {
+        return crate::icons::glyph(glyph, size, color);
+    }
+    symbol(today, size, Weight::Normal).class(cosmic::style::Text::Color(color)).into()
+}
+
+fn device_mark<'a>(kind: &str, size: f32, color: Color) -> Element<'a, Msg> {
+    let today = device_symbol(kind);
+    let glyph = match today {
+        s if s == sym::IPHONE => "device_phone_portrait",
+        s if s == sym::IPAD => "device_tablet_portrait",
+        s if s == sym::LAPTOPCOMPUTER => "laptop",
+        _ => "computer",
+    };
+    mark(today, glyph, size, color)
+}
+
+/// `content`, with `pad` over and under it.
+fn padded<'a>(content: impl Into<Element<'a, Msg>>, pad: f32) -> Element<'a, Msg> {
+    widget::container(content).padding([pad, 0.0]).width(Length::Fill).into()
+}
+
+/// The first row of a part, a little taller than the others.
+fn tall<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
+    widget::container(content).center_y(54.0 - 2.0 * row_pad()).width(Length::Fill).into()
+}
+
+/// A card of what a part is, and what is chosen of it.
+fn parts<'a>(head: impl Into<Element<'a, Msg>>, rest: impl Into<Element<'a, Msg>>, look: &Look) -> Element<'a, Msg> {
+    if nevoa() {
+        return card(vec![tall(head), rest.into()], look);
+    }
+    let col = widget::column::with_children(vec![head.into(), widgets::fill(look.row_divider, Length::Fill, 1), rest.into()]);
+    card_pad(col.spacing(12).width(Length::Fill), 14.0, look)
+}
+
+/// How large an [`invite`] is today: a page's first, or a part's.
+#[derive(Clone, Copy, PartialEq)]
+enum Invite {
+    Page,
+    Part,
+}
+
+/// The card where there is nothing yet: what it would be, and how to start.
+#[allow(clippy::too_many_arguments)]
+fn invite<'a>(
+    today: Symbol,
+    glyph: &str,
+    tint: Color,
+    title: &'static str,
+    body: &'static str,
+    buttons: Vec<Element<'a, Msg>>,
+    size: Invite,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let new = nevoa();
+    let (icon, px, pad) = if size == Invite::Page { (28.0, 14.0, 20.0) } else { (24.0, 13.5, 18.0) };
+    let (icon, pad) = if new { (28.0, 20.0) } else { (icon, pad) };
+    let words = if new { styled::<Msg>(body, Style::Callout, false, look.fg_subtle) } else { text::<Msg>(body, 12.0, look.fg_subtle, Weight::Normal) };
+    let words = words.align_x(cosmic::iced::alignment::Horizontal::Center);
+    let words: Element<'a, Msg> = if new { widget::container(words).max_width(440.0).into() } else { words.into() };
+    let col = widget::column::with_children(vec![
+        mark(today, glyph, icon, tint),
+        name(title, px, look),
+        words,
+        // Of no height, and not zero: the column leaves that one out, and its gap too.
+        widget::Space::new().height(if new { Length::Shrink } else { Length::Fixed(4.0) }).into(),
+        widget::row::with_children(buttons).spacing(8).into(),
+    ]);
+    card_pad(col.spacing(6).align_x(Alignment::Center).width(Length::Fill), pad, look)
 }
 
 fn device_symbol(kind: &str) -> Symbol {
@@ -2104,6 +2408,58 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for QrMatrixProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_is_paired_with_the_token_and_an_address_and_never_with_a_made_up_code() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-pair-{}", std::process::id()));
+        let ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        assert_eq!(page.pairing(), Pairing::Unknown, "nothing is said of what was not read");
+        for (which, state, ways) in [
+            ("parear", Pairing::Ready, 2),
+            ("parear-lendo", Pairing::Unknown, 2),
+            ("parear-copiado", Pairing::Ready, 2),
+            ("parear-sem-relay", Pairing::Ready, 1),
+            ("parear-sem-token", Pairing::NoToken, 2),
+            ("parear-parado", Pairing::Stopped, 2),
+            ("parear-reiniciando", Pairing::Stopped, 2),
+            ("parear-falhou", Pairing::Stopped, 2),
+        ] {
+            page.stage(which);
+            assert_eq!((page.pairing(), page.addresses().len()), (state, ways), "{which}");
+        }
+        page.connect.direct_port = 5000;
+        assert!(page.addresses().last().unwrap().1.ends_with(":5000/ws"));
+    }
+
+    #[test]
+    fn a_device_out_of_reach_is_disconnected_and_nothing_else_is_said_of_it() {
+        let mut dev = PeerDevice {
+            id: "a".into(),
+            name: "Pixel 9".into(),
+            kind: "phone".into(),
+            online: true,
+            transport: String::new(),
+            battery: Some(64),
+            charging: true,
+            signal: "5G".into(),
+            clip_sync: true,
+            notif_mirror: true,
+            radios: false,
+        };
+        assert_eq!(state_of(&dev), "Battery 64% ⚡ · 5G");
+        dev.online = false;
+        assert_eq!(state_of(&dev), said("Battery 64% ⚡ · 5G", "Disconnected"));
+        (dev.battery, dev.signal) = (None, String::new());
+        assert_eq!(state_of(&dev), said("Last seen offline", "Disconnected"));
+        dev.online = true;
+        assert_eq!(state_of(&dev), "Connected");
+    }
 
     #[test]
     fn the_row_of_the_token_says_how_its_copy_went() {

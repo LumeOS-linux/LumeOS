@@ -649,6 +649,7 @@ impl NotificationCenter {
                 spring,
                 ROW_SPACING,
                 look.dark,
+                look.sheet.shadow,
                 look.card.bg.a,
                 Some(Msg::ToggleGroup(g.key.clone())),
             )
@@ -1147,7 +1148,8 @@ fn needs_more_lines(body: &str, card_w: f32) -> bool {
         // Any multi-paragraph body benefits from expanding to reveal full formatted lines.
         return true;
     }
-    let per_line = (body_width(card_w) / 6.3).floor().max(1.0) as usize;
+    let letter = if kit::nevoa() { 6.3 * lume_ui::text::scale() } else { 6.3 };
+    let per_line = (body_width(card_w) / letter).floor().max(1.0) as usize;
     let lines: usize = non_empty_lines.iter().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum();
     lines > 2
 }

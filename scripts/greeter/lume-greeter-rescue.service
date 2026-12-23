@@ -1,0 +1,6 @@
+[Unit]
+Description=Bring SDDM back when the LumeOS login screen fails
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/lumeos/lume-greeter-rescue

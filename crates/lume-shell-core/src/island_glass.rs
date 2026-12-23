@@ -27,7 +27,7 @@ pub const TRANSPARENCY_DEFAULT: f32 = lume_tokens::values::island::OPACITY;
 pub const TRANSPARENCY_MIN: f32 = 0.2;
 /// lume-comp's lightest blur (sigma 2.6), «Forte»'s: the edge's bending reads
 /// through it.
-pub const BLUR_STRENGTH_DEFAULT: u8 = 1;
+pub const BLUR_STRENGTH_DEFAULT: u8 = lume_tokens::values::island::BLUR as u8;
 pub const BLUR_STRENGTH_MAX: u8 = 10;
 
 /// What Settings > Appearance says about the island.
@@ -84,7 +84,8 @@ mod tests {
         assert_eq!(read(json!({"island_transparency": 3, "island_blur_strength": 99})), (1.0, BLUR_STRENGTH_MAX));
         assert_eq!(read(json!({"island_transparency": "x", "island_blur_strength": 2.4})), (TRANSPARENCY_DEFAULT, 2));
         // The new look's pill is more opaque, by its tokens.
-        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.26 } else { 0.74 };
-        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, 1));
+        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.26 } else { 0.92 };
+        let blur = if lume_tokens::values::VISUAL == "hoje" { 1 } else { 10 };
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, blur));
     }
 }

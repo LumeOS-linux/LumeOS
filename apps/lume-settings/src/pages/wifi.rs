@@ -19,9 +19,12 @@ use cosmic::widget;
 
 use super::Ctx;
 use crate::look::{Look, mix};
-use crate::widgets::{RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
+use crate::sections::Section;
+use crate::widgets::{self, RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
 use lume_settings_core::clipboard::{self, Copied, CopyError};
-use lume_settings_core::wifi_connect;
+use lume_settings_core::wifi_connect::{self, Failure, Why};
+use lume_ui::shell::button::Kind;
+use lume_ui::text::Style;
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
 
 const NM_BUS: &str = "org.freedesktop.NetworkManager";
@@ -36,6 +39,12 @@ const COPY_REST: Duration = Duration::from_millis(60_000 - 1400);
 const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
 const COLLAPSED_NETS: usize = 5;
+/// The new look's: the line of the switch, the network in use's own and its
+/// facts', and what a signal's number has.
+const TOP_H: f32 = 34.0;
+const ACTIVE_H: f32 = 50.0;
+const FACT_H: f32 = 36.0;
+const SIGNAL_W: f32 = 30.0;
 
 static PASSWORD_INPUT_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("wifi-password-input"));
 
@@ -93,7 +102,10 @@ pub struct Page {
     password_input: Secret,
     connect_show_pw: bool,
     connecting_ssid: Option<String>,
-    connect_error: bool,
+    connect_error: Option<Why>,
+    /// The network that did not connect and that no password would help, and why: its row says it
+    /// until the next attempt.
+    failed: Option<(String, Why)>,
     busy: bool,
     connect_gen: u64,
 
@@ -140,7 +152,8 @@ pub enum Msg {
         generation: u64,
         ssid: String,
         used_password: bool,
-        ok: bool,
+        /// Without a reason it was not tried: it has to be asked for a password first.
+        ended: Result<(), Option<Failure>>,
     },
     Disconnect,
     Forget(String),
@@ -178,12 +191,12 @@ impl fmt::Debug for Msg {
             Msg::PasswordInput(_) => f.write_str("PasswordInput(<redacted>)"),
             Msg::SubmitPassword => f.write_str("SubmitPassword"),
             Msg::CancelPassword => f.write_str("CancelPassword"),
-            Msg::ConnectDone { generation, ssid, used_password, ok } => f
+            Msg::ConnectDone { generation, ssid, used_password, ended } => f
                 .debug_struct("ConnectDone")
                 .field("generation", generation)
                 .field("ssid", ssid)
                 .field("used_password", used_password)
-                .field("ok", ok)
+                .field("ended", ended)
                 .finish(),
             Msg::Disconnect => f.write_str("Disconnect"),
             Msg::Forget(n) => f.debug_tuple("Forget").field(n).finish(),
@@ -270,7 +283,8 @@ impl Page {
             password_input: Secret::default(),
             connect_show_pw: false,
             connecting_ssid: None,
-            connect_error: false,
+            connect_error: None,
+            failed: None,
             busy: false,
             connect_gen: 0,
             details_name: None,
@@ -407,13 +421,25 @@ impl Page {
                 }
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
-                self.connect_error = false;
+                self.connect_error = None;
+                self.failed = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
+                    if wifi_connect::needs_password(&ssid).await {
+                        return Msg::ConnectDone { generation, ssid, used_password: false, ended: Err(None) };
+                    }
+                    if let Some(ended) = wifi_connect::connect_without_password(&ssid).await {
+                        if let Err(e) = &ended {
+                            log::warn!("wifi: not connected: {e}");
+                        }
+                        let ended = ended.map_err(Some);
+                        return Msg::ConnectDone { generation, ssid, used_password: false, ended };
+                    }
                     let ssid_run = ssid.clone();
                     let ok = tokio::task::spawn_blocking(move || wifi::connect(&ssid_run)).await.unwrap_or(false);
-                    Msg::ConnectDone { generation, ssid, used_password: false, ok }
+                    let ended = if ok { Ok(()) } else { Err(Some(wifi_connect::nmcli_failed(&ssid, "nmcli".into()).await)) };
+                    Msg::ConnectDone { generation, ssid, used_password: false, ended }
                 });
             }
             Msg::PasswordInput(s) => self.password_input = Secret::new(s),
@@ -425,7 +451,8 @@ impl Page {
                 let pw = self.password_input.clone();
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
-                self.connect_error = false;
+                self.connect_error = None;
+                self.failed = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
@@ -433,41 +460,48 @@ impl Page {
                     if let Err(e) = &done {
                         log::warn!("wifi: not connected: {e}");
                     }
-                    Msg::ConnectDone { generation, ssid, used_password: true, ok: done.is_ok() }
+                    Msg::ConnectDone { generation, ssid, used_password: true, ended: done.map_err(Some) }
                 });
             }
             Msg::CancelPassword => self.begin_modal_close(),
-            Msg::ConnectDone { generation, ssid, used_password, ok } => {
+            Msg::ConnectDone { generation, ssid, used_password, ended } => {
                 if generation != self.connect_gen {
-                    if ok {
+                    if ended.is_ok() {
                         return self.trigger_refresh();
                     }
                     return Task::none();
                 }
                 self.busy = false;
                 self.connecting_ssid = None;
-                if ok {
+                let Err(failure) = ended else {
                     self.pending_ssid = None;
-                    self.connect_error = false;
+                    self.connect_error = None;
                     self.connect_show_pw = false;
                     self.password_input.clear();
                     self.modal_born = None;
                     self.modal_closing = None;
                     return Task::batch([self.trigger_refresh(), refresh_after(POST_ACTION_REFRESH)]);
-                } else {
-                    let opening_fresh = self.pending_ssid.as_deref() != Some(ssid.as_str());
-                    if opening_fresh {
-                        self.password_input.clear();
-                        self.forget_copy();
-                        self.connect_show_pw = false;
-                        self.pending_ssid = Some(ssid);
-                        self.connect_error = used_password;
-                        self.modal_born = Some(Instant::now());
-                        self.modal_closing = None;
-                        return widget::text_input::focus(PASSWORD_INPUT_ID.clone());
-                    }
-                    self.connect_error = used_password || !self.password_input.is_empty();
+                };
+                if let Some(failure) = failure.as_ref().filter(|failure| !used_password && !failure.asks) {
+                    self.failed = Some((ssid, failure.why));
+                    return Task::none();
                 }
+                // The saved one it is not: nobody typed it, and the question already asks for another.
+                self.connect_error = failure.map(|failure| failure.why).filter(|why| used_password || *why != Why::WrongPassword);
+                if self.pending_ssid.as_deref() != Some(ssid.as_str()) {
+                    self.password_input.clear();
+                    self.forget_copy();
+                    self.connect_show_pw = false;
+                    self.pending_ssid = Some(ssid);
+                    self.modal_born = Some(Instant::now());
+                    self.modal_closing = None;
+                }
+                let focus = widget::text_input::focus(PASSWORD_INPUT_ID.clone());
+                if self.connect_error == Some(Why::WrongPassword) {
+                    // To type over it.
+                    return Task::batch([focus, widget::text_input::select_all(PASSWORD_INPUT_ID.clone())]);
+                }
+                return focus;
             }
             Msg::Disconnect => {
                 if self.active.ssid.is_empty() {
@@ -600,11 +634,42 @@ impl Page {
         1.0 - (1.0 - u).powi(3)
     }
 
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.connect_error = match which {
+            "senha-erro" => Some(Why::WrongPassword),
+            "senha-permissao" => Some(Why::NotAllowed),
+            "senha-falha" => Some(Why::Other),
+            _ => None,
+        };
+        self.password_input = Secret::new(if which == "senha" { String::new() } else { "not a real one".into() });
+        self.pending_ssid = which.starts_with("senha").then(|| {
+            if which == "senha-longa" { "CoffeeShopGuestWithoutASingleSpc".to_string() } else { "Coffee Shop Guest".to_string() }
+        });
+        // In the row, no sheet over it.
+        self.failed = match which {
+            "linha-permissao" => Some(Why::NotAllowed),
+            "linha-falha" => Some(Why::Other),
+            _ => None,
+        }
+        .map(|why| ("CoffeeShopGuestWithoutASingleSpc".to_string(), why));
+        if self.failed.is_some() {
+            let network = |ssid: &str, security: &str| WifiNetwork { ssid: ssid.into(), signal: 80, security: security.into(), in_use: false };
+            self.wifi_enabled = true;
+            self.available = vec![network("Home", "WPA2"), network("CoffeeShopGuestWithoutASingleSpc", ""), network("Library", "")];
+        }
+        self.details_name = which.starts_with("rede").then(|| "Coffee Shop Guest".to_string());
+        self.details_password = Secret::new("not a real one".into());
+        self.details_has_pw = which != "rede-aberta";
+        (self.modal_born, self.modal_closing) = (None, None);
+    }
+
     fn cancel_password(&mut self) {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.pending_ssid = None;
         self.connecting_ssid = None;
-        self.connect_error = false;
+        self.connect_error = None;
         self.connect_show_pw = false;
         self.busy = false;
         self.password_input.clear();
@@ -649,26 +714,26 @@ impl Page {
 
     fn copy_label(&self) -> &'static str {
         if self.details_copied {
-            "Copiado ✓"
+            "Copied"
         } else if matches!(self.copy_ended, Some(Err(_))) {
-            "Não copiado"
+            "Not Copied"
         } else {
-            "Copiar Senha"
+            "Copy Password"
         }
     }
 
     /// What there is to know of the last copy, and whether it is bad news.
     fn copy_note(&self) -> Option<(String, bool)> {
         match self.copy_ended.as_ref()? {
-            Ok(Copied::ForAMinute) => Some(("A senha copiada some em 1 minuto.".into(), false)),
+            Ok(Copied::ForAMinute) => Some(("The copied password goes away in 1 minute.".into(), false)),
             Ok(Copied::UntilTheNextCopy) => None,
             Err(e) => {
                 let why = match e {
-                    CopyError::NoWlCopy => "o wl-copy não está instalado",
-                    CopyError::Refused(_) => "o wl-copy falhou; é preciso a versão 2.3 ou mais nova",
+                    CopyError::NoWlCopy => "wl-copy is not installed",
+                    CopyError::Refused(_) => "wl-copy failed; version 2.3 or newer is needed",
                     CopyError::Other(why) => why,
                 };
-                Some((format!("Senha não copiada: {why}."), true))
+                Some((format!("Password not copied: {why}."), true))
             }
         }
     }
@@ -737,7 +802,12 @@ impl Page {
         use lume_ui::symbol::{sym, symbol};
         let busy = self.rescanning || self.scan_wait;
         let can_scan = self.wifi_enabled && !busy;
-        let icon_color = if self.wifi_enabled { look.fg } else { Color { a: 0.45, ..look.fg } };
+        let new = widgets::nevoa();
+        let icon_color = match self.wifi_enabled {
+            true => look.fg,
+            false if new => look.palette.off(look.fg, lume_ui::tokens::now().control.disabled),
+            false => Color { a: 0.45, ..look.fg },
+        };
         let inner: Element<'a, Msg> = if busy {
             crate::widgets::spinner(15.0, self.spin_step, look.accent)
         } else {
@@ -746,11 +816,16 @@ impl Page {
                 .into()
         };
         // Full circular LumeOS icon button (28×28, radius 14, subtle 1 px glass edge).
-        let scan_btn = widget::button::custom(widget::container(inner).center(28))
-            .width(28)
-            .height(28)
+        // In the new look a square, as the other controls.
+        let (size, radius) = match lume_ui::tokens::now().control {
+            ref t if new => (t.height, t.radius),
+            _ => (28.0, 14.0),
+        };
+        let scan_btn = widget::button::custom(widget::container(inner).center(size))
+            .width(size)
+            .height(size)
             .padding(0)
-            .class(crate::widgets::round_button_class(look, 14.0))
+            .class(crate::widgets::round_button_class(look, radius))
             .on_press_maybe(can_scan.then_some(Msg::Rescan));
 
         let mut controls: Vec<Element<'a, Msg>> = Vec::with_capacity(4);
@@ -761,14 +836,13 @@ impl Page {
         controls.push(scan_btn.into());
         controls.push(switch(self.wifi_enabled, Msg::ToggleWifi, look));
 
+        let controls = widget::row::with_children(controls).spacing(8).align_y(Alignment::Center).width(Length::Fill);
+        if new {
+            return widget::container(controls).center_y(TOP_H).into();
+        }
         // An Item 38 px tall, 2 px under the page top, the controls
         // centred on its right.
-        widget::container(
-            widget::row::with_children(controls)
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        )
+        widget::container(controls)
         .padding(cosmic::iced::Padding { top: 2.0, ..cosmic::iced::Padding::ZERO })
         .height(40)
         .center_y(40)
@@ -776,6 +850,9 @@ impl Page {
     }
 
     fn active_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return self.active_card_new(look);
+        }
         let header = widget::row::with_children(vec![
             symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, look.accent),
             widget::container(
@@ -802,8 +879,77 @@ impl Page {
         card_pad(widget::column::with_children(vec![header.into(), facts.into()]).spacing(10), 14.0, look)
     }
 
+    fn active_card_new<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let header = widget::row::with_children(vec![
+            symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, widgets::chosen_ink(look)),
+            clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg)),
+            widgets::text_button("Disconnect").compact().view(Some(Msg::Disconnect), look),
+        ])
+        .spacing(lume_ui::tokens::now().group.row_gap)
+        .align_y(Alignment::Center);
+        let facts = [
+            mono_value_row("IP Address", &self.active.ip, look),
+            mono_value_row("Gateway", &self.active.gateway, look),
+            mono_value_row("DNS", &self.active.dns, look),
+            value_row("Security", wifi::display_security(&self.active.security), look),
+        ];
+        let mut lines = vec![widgets::line(header, ACTIVE_H).into()];
+        lines.extend(facts.into_iter().map(|fact| widgets::line(fact, FACT_H).into()));
+        widgets::card_lines(lines, look)
+    }
+
+    fn available_card_new<'a>(&'a self, avail: &[&'a WifiNetwork], look: &Look) -> Element<'a, Msg> {
+        let t = &lume_ui::tokens::now().group;
+        let more = avail.len() > COLLAPSED_NETS;
+        let shown = if self.show_all { avail.len() } else { avail.len().min(COLLAPSED_NETS) };
+        let n = shown + usize::from(more);
+        let accent = look.palette.on_row(look.accent, lume_ui::palette::READS);
+        let mut lines: Vec<Element<'a, Msg>> = Vec::with_capacity(n);
+        for (i, net) in avail.iter().take(shown).enumerate() {
+            let mut name = widget::column::with_capacity(2)
+                .spacing(t.detail_gap)
+                .push(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg)));
+            if let Some((_, why)) = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid) {
+                let ink = look.palette.on_row(look.palette.danger, lume_ui::palette::READS);
+                name = name.push(text::<Msg>(why.words(), widgets::FONT_SUB, ink, widgets::WEIGHT_BODY).wrapping(Wrapping::Word));
+            }
+            let mut row = widget::row::with_capacity(5)
+                .spacing(t.row_gap)
+                .align_y(Alignment::Center)
+                .push(symbolic_icon(signal_icon_path(net.signal), 18, look.fg))
+                .push(name.width(Length::Fill));
+            if self.connecting_ssid.as_deref() == Some(net.ssid.as_str()) {
+                row = row.push(label("Connecting…", widgets::FONT_SUB, accent));
+            }
+            if !net.security.is_empty() {
+                row = row.push(symbolic_icon("status/symbolic/changes-prevent-symbolic.svg", 12, look.fg_subtle));
+            }
+            let signal = label(format!("{}%", net.signal), widgets::FONT_SUB, look.fg_subtle);
+            row = row.push(widget::container(signal).align_right(widgets::scaled_px(SIGNAL_W).max(SIGNAL_W)));
+            let press = (!self.busy).then(|| Msg::Connect(net.ssid.clone()));
+            lines.push(widgets::line_button(widgets::line_least(row, t.row_min_h), widgets::line_corners(i, n), press, look));
+        }
+        if more {
+            let (icon, says) = if self.show_all {
+                ("actions/symbolic/go-up-symbolic.svg", "Show less".to_string())
+            } else {
+                ("actions/symbolic/go-down-symbolic.svg", format!("Show {} more", avail.len() - COLLAPSED_NETS))
+            };
+            let row = widget::row::with_children(vec![
+                symbolic_icon(icon, 12, accent),
+                widgets::styled::<Msg>(says, Style::Callout, true, accent).wrapping(Wrapping::None).into(),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center);
+            let row = widgets::line(widget::container(row).center_x(Length::Fill), t.row_min_h);
+            lines.push(widgets::line_button(row, widgets::line_corners(n - 1, n), Some(Msg::ToggleShowAll), look));
+        }
+        widgets::card_lines(lines, look)
+    }
+
     fn available_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let avail: Vec<&WifiNetwork> = self.available.iter().filter(|n| !n.in_use).collect();
+        let new = widgets::nevoa();
         if avail.is_empty() {
             let empty: Element<'a, Msg> = if self.scan_wait {
                 widget::container(
@@ -815,15 +961,18 @@ impl Page {
                     .align_y(Alignment::Center),
                 )
                 .center_x(Length::Fill)
-                .padding([14, 0])
+                .padding(if new { [0, 0] } else { [14, 0] })
                 .into()
             } else {
                 widget::container(label("No networks available", 12.0, look.fg_subtle))
                     .center_x(Length::Fill)
-                    .padding([8, 0])
+                    .padding(if new { [0, 0] } else { [8, 0] })
                     .into()
             };
-            return card_pad(empty, 2.0, look);
+            return if new { widgets::card(vec![empty], look) } else { card_pad(empty, 2.0, look) };
+        }
+        if new {
+            return self.available_card_new(&avail, look);
         }
 
         let visible_count = if self.show_all { avail.len() } else { avail.len().min(COLLAPSED_NETS) };
@@ -875,9 +1024,16 @@ impl Page {
         }
         right = right.push(label(format!("{}%", net.signal), 11.0, look.fg_subtle));
 
+        let failed = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid).map(|(_, why)| why.words());
+        let name = text::<Msg>(net.ssid.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None);
+        let mut name = widget::column::with_capacity(2).spacing(2).push(name);
+        if let Some(words) = failed {
+            name = name.push(text::<Msg>(words, 11.0, look.palette.danger, Weight::Normal).wrapping(Wrapping::Word));
+        }
+
         let row = widget::row::with_children(vec![
             symbolic_icon(signal_icon_path(net.signal), 18, look.fg),
-            widget::container(text::<Msg>(net.ssid.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
+            widget::container(name)
                 .width(Length::Fill)
                 .clip(true)
                 .into(),
@@ -886,11 +1042,20 @@ impl Page {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let content = widget::container(row).height(48).center_y(48).padding([0, 10]).width(Length::Fill).into();
-        list_row(row_button(content, (!self.busy).then(|| Msg::Connect(net.ssid.clone())), look), 48.0, first, look)
+        let on_press = (!self.busy).then(|| Msg::Connect(net.ssid.clone()));
+        let content = widget::container(row).width(Length::Fill);
+        if failed.is_some() {
+            // As tall as the words take.
+            return crate::widgets::list_row_whole(row_button(content.padding([8, 10]).into(), on_press, look), first, look);
+        }
+        let content = content.height(48).center_y(48).padding([0, 10]).into();
+        list_row(row_button(content, on_press, look), 48.0, first, look)
     }
 
     fn saved_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return widgets::card(self.saved.iter().map(|net| saved_row_new(net, look)).collect(), look);
+        }
         let mut col = widget::column::with_capacity(self.saved.len());
         for (i, net) in self.saved.iter().enumerate() {
             col = col.push(list_row(saved_row(net, look), 46.0, i == 0, look));
@@ -900,7 +1065,7 @@ impl Page {
 
     /// Shown, its text can be copied: as the secret it is.
     fn password_field(&self) -> widget::TextInput<'_, Msg> {
-        let input = widget::text_input("Digite a senha", self.password_input.as_str())
+        let input = widget::text_input("Password", self.password_input.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .on_input(Msg::PasswordInput)
             .on_submit(|_| Msg::SubmitPassword)
@@ -909,7 +1074,66 @@ impl Page {
         if self.draws_secret() { input } else { input.password() }
     }
 
+    /// The question of a password, with the words of the bar's own.
+    fn password_sheet<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
+        let can_connect = !self.password_input.is_empty() && !self.busy;
+        let field = lume_ui::shell::field::field(self.password_field(), self.connect_error == Some(Why::WrongPassword), look.palette);
+        let mut col = widget::column::with_capacity(3)
+            .spacing(10)
+            .width(Length::Fill)
+            .push(with_reveal(field.into(), self.connect_show_pw, Msg::ToggleConnectReveal, look));
+        if let Some(why) = self.connect_error {
+            col = col.push(widgets::styled::<Msg>(why.words(), Style::Subheadline, false, look.palette.danger));
+        }
+        if let Some((note, bad)) = self.copy_note() {
+            let ink = if bad { look.palette.danger } else { look.fg_subtle };
+            col = col.push(widgets::styled::<Msg>(note, Style::Subheadline, false, ink));
+        }
+        let join = if self.busy { "Joining…" } else { "Join" };
+        let ask = widgets::question(Section::Wifi, ssid, col, look)
+            .over("Connect to")
+            .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CancelPassword), look))
+            .action(widgets::sheet_button(join, Kind::Primary, can_connect.then_some(Msg::SubmitPassword), look));
+        widgets::sheet(ask, Some(Msg::CancelPassword), self.modal_progress(), look)
+    }
+
+    /// A saved network, and its password.
+    fn details_sheet<'a>(&'a self, name: &'a str, look: &Look) -> Element<'a, Msg> {
+        let open = !self.details_loading && !self.details_has_pw;
+        let says = if self.details_loading {
+            "Loading the saved password…"
+        } else if open {
+            "Open network, with no password saved."
+        } else {
+            "Password saved · WPA2/WPA3 Personal"
+        };
+        let mut col = widget::column::with_capacity(3).spacing(10).width(Length::Fill).push(widgets::sheet_says(says, look));
+        if !self.details_loading && !open {
+            let shown = self.draws_secret();
+            let words = if shown { self.details_password.as_str().to_string() } else { self.details_password.masked_bullets() };
+            let words = lume_ui::text::code(words, Style::Body, false)
+                .class(cosmic::style::Text::Color(if shown { look.fg } else { look.fg_subtle }))
+                .wrapping(Wrapping::None);
+            let words = widget::container(words).width(Length::Fill).clip(true).into();
+            col = col.push(with_reveal(words, self.details_show_pw, Msg::ToggleRevealPassword, look));
+            if let Some((note, bad)) = self.copy_note() {
+                let ink = if bad { look.palette.danger } else { look.fg_subtle };
+                col = col.push(widgets::styled::<Msg>(note, Style::Subheadline, false, ink));
+            }
+        }
+        let close = widgets::sheet_button("Close", Kind::Neutral, Some(Msg::CloseDetails), look);
+        let mut ask = widgets::question(Section::Wifi, name, col, look).action(close);
+        if !self.details_loading && !open {
+            let kind = if self.details_copied { Kind::Good } else { Kind::Primary };
+            ask = ask.action(widgets::sheet_button(self.copy_label(), kind, Some(Msg::CopyPassword), look));
+        }
+        widgets::sheet(ask, Some(Msg::CloseDetails), self.modal_progress(), look)
+    }
+
     fn password_dialog<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return self.password_sheet(ssid, look);
+        }
         let can_connect = !self.password_input.is_empty() && !self.busy;
         let input = self.password_field();
         let reveal_icon = if self.connect_show_pw {
@@ -931,30 +1155,30 @@ impl Page {
             .push(wifi_sheet_badge(false, look))
             .push(widget::Space::new().height(13))
             .push(
-                text::<Msg>(format!("Conectar a \"{ssid}\""), 15.0, look.fg, Weight::Bold)
+                text::<Msg>(format!("Connect to \"{ssid}\""), 15.0, look.fg, Weight::Bold)
                     .align_x(cosmic::iced::alignment::Horizontal::Center),
             )
             .push(widget::Space::new().height(4))
             .push(
-                text::<Msg>("A rede Wi-Fi exige uma senha.", 12.0, look.fg_subtle, Weight::Normal)
+                text::<Msg>("This Wi-Fi network needs a password.", 12.0, look.fg_subtle, Weight::Normal)
                     .align_x(cosmic::iced::alignment::Horizontal::Center),
             )
             .push(widget::Space::new().height(15))
             .push(field_row);
 
-        if self.connect_error {
+        if let Some(why) = self.connect_error {
             col = col
                 .push(widget::Space::new().height(8))
-                .push(note_line("Senha incorreta ou falha ao conectar.".into(), true, look));
+                .push(note_line(why.words().into(), true, look));
         }
 
         if let Some((note, bad)) = self.copy_note() {
             col = col.push(widget::Space::new().height(8)).push(note_line(note, bad, look));
         }
 
-        let connect_label = if self.busy { "Conectando…" } else { "Conectar" };
+        let connect_label = if self.busy { "Joining…" } else { "Join" };
         let buttons = widget::row::with_children(vec![
-            tahoe_sheet_btn("Cancelar", false, false, Some(Msg::CancelPassword), look),
+            tahoe_sheet_btn("Cancel", false, false, Some(Msg::CancelPassword), look),
             tahoe_sheet_btn(connect_label, true, false, can_connect.then_some(Msg::SubmitPassword), look),
         ])
         .spacing(8)
@@ -966,13 +1190,16 @@ impl Page {
     }
 
     fn details_dialog<'a>(&'a self, name: &'a str, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return self.details_sheet(name, look);
+        }
         let is_open_net = !self.details_loading && !self.details_has_pw;
         let subtitle = if self.details_loading {
-            "Carregando senha salva…"
+            "Loading the saved password…"
         } else if is_open_net {
-            "Rede aberta · Sem proteção por senha"
+            "Open network · Not protected by a password"
         } else {
-            "Senha salva · WPA2/WPA3 Pessoal"
+            "Password saved · WPA2/WPA3 Personal"
         };
 
         let mut col = widget::column::with_capacity(8)
@@ -994,7 +1221,7 @@ impl Page {
         let buttons: Element<'a, Msg> = if self.details_loading {
             let field_bg = sheet_field_bg(look);
             let field_edge = sheet_field_edge(look);
-            let loading_box = widget::container(label("Carregando…", 12.0, look.fg_subtle))
+            let loading_box = widget::container(label("Loading…", 12.0, look.fg_subtle))
                 .width(Length::Fill)
                 .height(38)
                 .center(Length::Fill)
@@ -1006,7 +1233,7 @@ impl Page {
                     }
                 })));
             col = col.push(loading_box);
-            tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look)
+            tahoe_sheet_btn("Close", false, false, Some(Msg::CloseDetails), look)
         } else if is_open_net {
             let field_bg = sheet_field_bg(look);
             let field_edge = sheet_field_edge(look);
@@ -1014,7 +1241,7 @@ impl Page {
                 widget::row::with_children(vec![
                     symbolic_icon("status/symbolic/changes-allow-symbolic.svg", 16, look.fg_subtle),
                     text::<Msg>(
-                        "Esta rede não possui senha salva porque é uma rede aberta.",
+                        "There is no saved password because this is an open network.",
                         12.0,
                         look.fg_subtle,
                         Weight::Normal,
@@ -1086,7 +1313,7 @@ impl Page {
             }
 
             widget::row::with_children(vec![
-                tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look),
+                tahoe_sheet_btn("Close", false, false, Some(Msg::CloseDetails), look),
                 tahoe_sheet_btn(self.copy_label(), true, self.details_copied, Some(Msg::CopyPassword), look),
             ])
             .spacing(8)
@@ -1110,6 +1337,13 @@ impl Page {
         }
         Subscription::batch(subs)
     }
+}
+
+/// A password, or the field of one, and the button that shows it.
+fn with_reveal<'a>(password: Element<'a, Msg>, shown: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
+    // Of one width with either word: the field beside it does not move.
+    let reveal = lume_ui::shell::button::button(if shown { "Hide" } else { "Show" }, look.palette).width(60.0 * lume_ui::text::scale()).on_press(on_press).view();
+    widget::row::with_children(vec![password, reveal]).spacing(8).align_y(Alignment::Center).width(Length::Fill).into()
 }
 
 fn sheet_field_bg(look: &Look) -> Color {
@@ -1383,6 +1617,39 @@ fn saved_row<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
     widget::container(row).padding(cosmic::iced::Padding { left: 10.0, right: 6.0, ..cosmic::iced::Padding::ZERO }).width(Length::Fill).into()
 }
 
+/// [`saved_row`] in the new look: the same, on the card's own row.
+fn saved_row_new<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
+    let set = lume_ui::tokens::now();
+    // "manual" stays whole beside a name that does not fit.
+    let name = widget::container(widgets::styled::<Msg>(net.name.as_str(), Style::Row, false, look.fg).wrapping(Wrapping::None)).clip(true);
+    let name: Element<'a, Msg> = if net.autoconnect {
+        name.into()
+    } else {
+        let manual = widgets::styled::<Msg>("manual", Style::Footnote, false, look.fg_subtle).wrapping(Wrapping::None);
+        widgets::head_and_tail(name, manual, 10.0)
+    };
+    let t = &set.control;
+    let eye = symbolic_icon("actions/symbolic/view-reveal-symbolic.svg", 14, look.fg);
+    let show = widget::button::custom(widget::container(eye).center(t.height_small))
+        .padding(0)
+        .class(button_class(look, t.radius_small))
+        .on_press(Msg::ShowPassword(net.name.clone()));
+    widget::row::with_children(vec![
+        symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 14, look.fg_subtle),
+        widget::container(name).width(Length::Fill).into(),
+        lume_ui::shell::focus::named(show, "Show password", t.radius_small, &look.palette).into(),
+        widgets::text_button("Forget").compact().view(Some(Msg::Forget(net.name.clone())), look),
+    ])
+    .spacing(set.group.row_gap)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// A name on one line, cut where the row's controls begin.
+fn clipped<'a>(name: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
+    widget::container(name.wrapping(Wrapping::None)).width(Length::Fill).clip(true).into()
+}
+
 fn icon_button<'a>(
     path: &'static str,
     icon_size: u16,
@@ -1485,6 +1752,45 @@ mod tests {
         Ctx { store, look, goto: None, page_scroll: Default::default() }
     }
 
+    #[test]
+    fn each_way_of_not_connecting_is_told_as_it_is() {
+        let mut ctx = test_ctx("why");
+        let (mut page, _reads) = Page::new(&ctx);
+        let mut done = |page: &mut Page, used_password, ended| {
+            let generation = page.connect_gen;
+            let _ = page.update(Msg::ConnectDone { generation, ssid: "Home".into(), used_password, ended }, &mut ctx);
+        };
+        let failure = |why| {
+            let mut failure = Failure::from("it did not");
+            failure.why = why;
+            failure
+        };
+        // Nothing was tried, or the saved password is what fails: it asks for one and blames nobody.
+        for why in [None, Some(Why::WrongPassword)] {
+            done(&mut page, false, Err(why.map(failure)));
+            assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), None), "{why:?}");
+            page.cancel_password();
+        }
+        done(&mut page, false, Err(Some(failure(Why::Other))));
+        assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), Some(Why::Other)));
+        page.cancel_password();
+        // Where no password helps, of who may not connect or of an open network, the row says it.
+        for why in [Why::NotAllowed, Why::Other] {
+            let mut of_no_password = failure(why);
+            of_no_password.asks = false;
+            done(&mut page, false, Err(Some(of_no_password)));
+            assert_eq!((page.pending_ssid.as_deref(), &page.failed), (None, &Some(("Home".to_string(), why))));
+        }
+        // Of one typed, the sheet says each of the three and keeps what was typed.
+        page.pending_ssid = Some("Home".into());
+        page.password_input = Secret::new("hunter2".into());
+        for why in [Why::WrongPassword, Why::NotAllowed, Why::Other] {
+            done(&mut page, true, Err(Some(failure(why))));
+            assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), Some(why)));
+            assert_eq!(page.password_input.as_str(), "hunter2");
+        }
+    }
+
     fn only_hunter2(secret: &str) -> Result<Copied, CopyError> {
         if secret == "hunter2" { Ok(Copied::ForAMinute) } else { Err(CopyError::Other("not that".into())) }
     }
@@ -1509,13 +1815,13 @@ mod tests {
         let mut page = page_with_password(&ctx, only_hunter2);
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         // Not before it is so.
-        assert_eq!(page.copy_label(), "Copiar Senha");
+        assert_eq!(page.copy_label(), "Copy Password");
         let _flash = page.update(done, &mut ctx);
-        assert_eq!(page.copy_label(), "Copiado ✓");
-        assert_eq!(page.copy_note(), Some(("A senha copiada some em 1 minuto.".into(), false)));
+        assert_eq!(page.copy_label(), "Copied");
+        assert_eq!(page.copy_note(), Some(("The copied password goes away in 1 minute.".into(), false)));
         let generation = page.copy_gen;
         let _over = page.update(Msg::CopyFlashDone(generation), &mut ctx);
-        assert_eq!(page.copy_label(), "Copiar Senha");
+        assert_eq!(page.copy_label(), "Copy Password");
         assert!(page.copy_note().is_some());
         let _ = page.update(Msg::CopyOver(generation), &mut ctx);
         assert_eq!(page.copy_note(), None);
@@ -1528,8 +1834,8 @@ mod tests {
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _ = page.update(done, &mut ctx);
         assert!(!page.details_copied);
-        assert_eq!(page.copy_note(), Some(("Senha não copiada: o wl-copy não está instalado.".into(), true)));
-        assert_eq!(page.copy_label(), "Não copiado");
+        assert_eq!(page.copy_note(), Some(("Password not copied: wl-copy is not installed.".into(), true)));
+        assert_eq!(page.copy_label(), "Not Copied");
     }
 
     #[test]
@@ -1539,7 +1845,7 @@ mod tests {
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _read = page.update(Msg::ShowPassword("Office".into()), &mut ctx);
         let _ = page.update(done, &mut ctx);
-        assert_eq!(page.copy_label(), "Copiar Senha");
+        assert_eq!(page.copy_label(), "Copy Password");
     }
 
     /// What was written on iced's clipboard, where a secret must never be.
@@ -1604,7 +1910,7 @@ mod tests {
             assert!(matches!(&messages[0], Msg::CopyTyped(s) if s.as_str() == "hunter2"), "{key}: {messages:?}");
             let done = first_message(page.update(messages[0].clone(), &mut ctx));
             let _flash = page.update(done, &mut ctx);
-            assert_eq!(page.copy_note(), Some(("A senha copiada some em 1 minuto.".into(), false)));
+            assert_eq!(page.copy_note(), Some(("The copied password goes away in 1 minute.".into(), false)));
         }
         let _ = page.update(Msg::CopyDone { generation: 0, ended: Err(CopyError::NoWlCopy) }, &mut ctx);
         assert!(page.copy_note().is_some_and(|(_, bad)| !bad), "an old copy says nothing");

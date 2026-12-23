@@ -17,6 +17,7 @@ use lume_ui::shell::menu_plate::MenuPlate;
 use lume_ui::tokens::menu as tm;
 
 use super::kit;
+use super::logout::{Way, leave};
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::Look;
 
@@ -198,12 +199,17 @@ impl SystemMenu {
             cx.open_other("procs");
             return Task::none();
         }
+        cx.close();
         // Asked first: nothing saves the windows' work (surfaces/logout.rs).
-        if matches!(action, SysAction::LogOut) {
-            cx.open_other("logout");
+        let way = match action {
+            SysAction::LogOut => Some(Way::LogOut),
+            SysAction::Power(action) => Way::of(action),
+            _ => None,
+        };
+        if let Some(way) = way {
+            leave(way, cx);
             return Task::none();
         }
-        cx.close();
         let animations = cx.shared.animations;
         run(async move {
             let delay = match action {

@@ -685,7 +685,8 @@ pub enum Message {
     ColumnsDialogEvent(columns_dialog::Event),
     ColumnResizeStart(Column),
     ColumnResizeMove(f32),
-    ColumnResizeEnd,
+    /// The left button came up, or a finger, wherever it was.
+    PointerUp,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -713,8 +714,8 @@ pub enum Message {
     PathInput(String),
     PathComplete,
     PathPick(usize),
-    /// The pointer moved on a suggestion: it is the one picked, as with ↑/↓.
-    PathPoint(usize),
+    /// The suggestion under the pointer, if any: lit, and Enter does not go there.
+    PathPoint(Option<usize>),
     PathSubmit,
     PathListed(u64, PathBuf, Vec<String>),
     Mount(MounterKey, MounterItem),
@@ -1853,7 +1854,13 @@ impl App {
                     }
                 }
             }
-            Message::ColumnResizeEnd => self.col_resize = None,
+            Message::PointerUp => {
+                self.col_resize = None;
+                // On a row, the dialog was told already.
+                if self.columns_dialog.is_some() {
+                    return self.update(Message::ColumnsDialogEvent(columns_dialog::Event::Cancel));
+                }
+            }
             Message::ZoomIn => {
                 let view = self.tab().view;
                 let cur = self.prefs.zoom(view);
@@ -2078,9 +2085,9 @@ impl App {
                     return Task::batch(tasks);
                 }
             }
-            Message::PathPoint(i) => {
+            Message::PathPoint(line) => {
                 if let Some(edit) = &mut self.path_edit {
-                    edit.selected = Some(i);
+                    edit.pointed = line;
                 }
             }
             Message::PathPick(i) => {
@@ -4299,7 +4306,8 @@ impl App {
         let eff = self.effective_layout();
         let content_w = self.content_w();
         let cols = self.columns();
-        let inset = view::rows_inset(self.tab().view, self.header_h());
+        // In sight is also clear of what says what is selected.
+        let inset = view::rows_inset(self.tab().view, self.header_h()) + view::selection_clear();
         let tab = self.tab_mut();
         let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
@@ -4641,9 +4649,7 @@ impl App {
             return self.update(Message::QuickLook);
         }
         if named(Named::Home) || named(Named::End) {
-            let n = self.tab().visible.len() as isize;
-            let delta = if named(Named::Home) { -n } else { n };
-            self.tab_mut().move_cursor(delta, shift);
+            self.tab_mut().move_to_end(named(Named::End), shift);
             return self.reveal_cursor();
         }
         if named(Named::Enter) {
@@ -4878,34 +4884,36 @@ impl App {
         self.window_w - t.pad_x - 3.0 * t.button - t.gap
     }
 
+    /// Where the folder's title starts in the bar: over the names.
+    fn title_x(&self) -> f32 {
+        self.sidebar_w() + 16.0
+    }
+
     /// The search field's width: it gives way to a long title.
     fn search_w(&self) -> f32 {
         let gap = lume_ui::tokens::now().window.gap;
         let title = view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true);
-        let before = self.sidebar_w() + 16.0 + 2.0 * BAR_GLYPH + 2.0 + gap + title + gap;
+        let before = lume_ui::shell::window::title_at(self.title_x(), NAV_W) + title + gap;
         let tools = VIEWS_W + 2.0 * TOOLBAR_GAP + BAR_GLYPH;
         (self.window_buttons_x() - before - tools).clamp(SEARCH_MIN_W, SEARCH_W)
     }
 
     /// The bar of the new look, along the whole of the window: its menu, back
-    /// and forward at the folder's edge, the title, the view and the folder's
-    /// actions, the search and the window's buttons.
+    /// and forward by it, the title at the folder's edge, the view and the
+    /// folder's actions, the search and the window's buttons.
     fn window_bar(&self) -> Element<'_, Message> {
         use lume_ui::shell::window as frame;
         use lume_ui::symbol::sym;
         use look::glyph;
         let tab = self.tab();
         let p = look::palette();
-        let set = lume_ui::tokens::now();
         let named = |name: &str, size: f32| glyph(symbol_or_dot(name), size);
 
-        // The menu's button and the two gaps are of the sidebar's width too.
-        let over_sidebar = (self.sidebar_w() + 16.0 - set.window.pad_x - set.window.button - 2.0 * set.window.gap).max(0.0);
         let go = |s, on: bool, message| look::bar_button(glyph(s, 13.0), BAR_GLYPH, false, on.then_some(message));
         let nav = widget::row::with_capacity(2)
             .push(go(sym::CHEVRON_LEFT, tab.can_back(), Message::Back))
             .push(go(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
-            .spacing(2);
+            .spacing(NAV_GAP);
         let menu_open = |kind| self.menu.as_ref().is_some_and(|m| m.kind == kind);
         let views = widget::row::with_capacity(2)
             .push(look::choices(vec![
@@ -4949,7 +4957,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.start(widget::Space::new().width(over_sidebar)).start(nav).title(self.toolbar_title()).end(tools).view()
+        bar.nav(nav, self.title_x()).title(self.toolbar_title()).end(tools).view()
     }
 
     /// Right edge of the `⋯` actions capsule in window coordinates.
@@ -4977,6 +4985,9 @@ const SEARCH_W: f32 = 176.0;
 /// with its options, and what is left of the search by a long title.
 const BAR_GLYPH: f32 = 30.0;
 const VIEWS_W: f32 = 102.0;
+/// Back and forward, one beside the other.
+const NAV_GAP: f32 = 2.0;
+const NAV_W: f32 = 2.0 * BAR_GLYPH + NAV_GAP;
 const SEARCH_MIN_W: f32 = 96.0;
 const TOOLBAR_END: f32 = 14.0;
 
@@ -5411,7 +5422,7 @@ impl Application for App {
             // The new one leaves the window's buttons in sight, and is solid.
             let right = if new { self.window_w - self.window_buttons_x() } else { 0.0 };
             let field = widget::container(edit.field()).height(field_h);
-            let field = if new { field.class(view::fill(view::content_bg)) } else { field };
+            let field = if new { field.class(view::fill_rounded(view::content_bg, lume_ui::tokens::now().field.radius)) } else { field };
             let mut col = widget::column::with_capacity(2).push(field);
             if let Some(list) = edit.list_view() {
                 col = col.push(list);
@@ -5486,27 +5497,7 @@ impl Application for App {
         if self.animating() {
             subscriptions.push(window::frames().map(|_| Message::Frame));
         }
-        subscriptions.push(event::listen_with(|event, status, window| match event {
-            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, repeat, .. })
-                if status == event::Status::Ignored =>
-            {
-                heard(modifiers, key, repeat)
-            }
-            Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
-            Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(window)),
-            Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(window)),
-            Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window)),
-            Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
-                event::wayland::PopupEvent::Done,
-                _,
-                id,
-            ))) => Some(Message::PopupClosed(id)),
-            Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(window, size.width, size.height)),
-            Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
-            Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
-            Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowScale(window, scale)),
-            event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(window, on)),
-        }));
+        subscriptions.push(event::listen_with(listened));
         for tab in &self.tabs {
             if let Some(active) = tab.search.as_ref().and_then(|s| s.active.as_ref()) {
                 subscriptions.push(search::subscription(active).map(Message::SearchEvent));
@@ -5532,9 +5523,6 @@ impl Application for App {
         if self.col_resize.is_some() {
             subscriptions.push(event::listen_with(|event, _, _| match event {
                 Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::ColumnResizeMove(position.x)),
-                Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                    Some(Message::ColumnResizeEnd)
-                }
                 _ => None,
             }));
         }
@@ -5596,6 +5584,34 @@ impl Application for ChooserApp {
     }
 }
 
+/// What the app hears whatever it is at. The button's release is always here:
+/// asked for only once the press is known, that of a quick click is gone.
+fn listened(event: Event, status: event::Status, window: window::Id) -> Option<Message> {
+    match event {
+        Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+        | Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => Some(Message::PointerUp),
+        Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, repeat, .. })
+            if status == event::Status::Ignored =>
+        {
+            heard(modifiers, key, repeat)
+        }
+        Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
+        Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(window)),
+        Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(window)),
+        Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window)),
+        Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
+            event::wayland::PopupEvent::Done,
+            _,
+            id,
+        ))) => Some(Message::PopupClosed(id)),
+        Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(window, size.width, size.height)),
+        Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
+        Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowScale(window, scale)),
+        event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(window, on)),
+    }
+}
+
 /// A key pressed over the folder. Held down, Delete is one press: with Quick
 /// Look going from item to item, it would sweep the folder.
 fn heard(mods: Modifiers, key: Key, repeat: bool) -> Option<Message> {
@@ -5606,6 +5622,48 @@ fn heard(mods: Modifiers, key: Key, repeat: bool) -> Option<Message> {
 #[cfg(test)]
 mod args_tests {
     use super::*;
+
+    /// The release as the app hears it with nothing going on, which is how it
+    /// is when a click ends before its press is known.
+    fn release(app: &mut App) {
+        for status in [event::Status::Ignored, event::Status::Captured] {
+            let up = Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left));
+            let message = listened(up, status, window::Id::unique()).expect("the release is heard");
+            let _ = app.update(message);
+        }
+    }
+
+    /// A quick click on the edge between two columns does not leave the
+    /// column on the pointer.
+    #[test]
+    fn a_quick_click_on_a_column_s_edge_lets_it_go() {
+        let mut app = make_test_app();
+        let was = app.prefs.columns;
+        let _ = app.update(Message::ColumnResizeStart(Column::Size));
+        for x in [500.0, 480.0] {
+            let _ = app.update(Message::ColumnResizeMove(x));
+        }
+        let held = app.prefs.columns;
+        assert_ne!(held, was, "held, it follows the pointer");
+        release(&mut app);
+        let _ = app.update(Message::ColumnResizeMove(300.0));
+        assert_eq!(app.prefs.columns, held, "let go, it does not");
+    }
+
+    /// A row of Visible Columns let go outside the dialog is let go.
+    #[test]
+    fn a_column_dragged_out_of_its_dialog_is_let_go() {
+        use columns_dialog::Event::{Over, Press, Release};
+        let mut app = make_test_app();
+        let _ = app.update(Message::ColumnsDialog(true));
+        let was = app.columns_dialog.as_ref().unwrap().cols;
+        let _ = app.update(Message::ColumnsDialogEvent(Press(Column::Size)));
+        release(&mut app);
+        for event in [Over(Column::Modified), Release(Column::Modified)] {
+            let _ = app.update(Message::ColumnsDialogEvent(event));
+        }
+        assert_eq!(app.columns_dialog.as_ref().unwrap().cols, was);
+    }
 
     #[test]
     fn a_search_does_not_make_a_folder_s_columns_every_folder_s() {

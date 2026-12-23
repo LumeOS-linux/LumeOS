@@ -36,6 +36,8 @@ use crate::{Config, Msg};
 const TILE_RADIUS: f32 = 12.0;
 /// Sparkline band height at the bottom of each header tile (`MetricTile.qml`: `22`).
 const GRAPH_HEIGHT: f32 = 22.0;
+/// What a tile says with nothing read.
+const NOT_READ: &str = "–";
 /// Corner radius of app rows (`Services.Theme.radiusSelection = 9`).
 const ROW_RADIUS: f32 = 9.0;
 /// Corner radius of process rows and controls (`Services.Theme.radiusCtl = 7`).
@@ -97,7 +99,7 @@ pub fn tiles_row<'a>(
     let mem_lvl = fmt::level(mem_r * 100.0, config.memory_thresholds);
 
     let temp_c = cpu_temp(snap);
-    let heat_val = if temp_c > 0.0 { format!("{}°", temp_c.round() as u64) } else { "–".to_string() };
+    let heat_val = if temp_c > 0.0 { format!("{}°", temp_c.round() as u64) } else { NOT_READ.to_string() };
     let mut heat_parts = Vec::with_capacity(2);
     if let Some(fan) = snap.fans.first() {
         heat_parts.push(if fan.rpm > 0 { format!("{} rpm", fan.rpm) } else { "fan off".to_string() });
@@ -152,7 +154,7 @@ pub fn tiles_row<'a>(
     if has_gpu {
         let gpu_val = match snap.gpu.busy {
             Some(b) => format!("{}%", (b.clamp(0.0, 1.0) * 100.0).round() as u64),
-            None => "–".to_string(),
+            None => NOT_READ.to_string(),
         };
         let gpu_sub = if snap.gpu.vram_total > GIB {
             format!("VRAM {}", fmt::bytes(snap.gpu.vram))
@@ -201,6 +203,8 @@ fn metric_tile<'a>(
     let edge = if ring { colors.accent } else { colors.cc_edge(base_bg) };
     let hover_edge = if ring { colors.accent } else { colors.cc_edge(hover_bg) };
 
+    // With nothing read (no sensor), the new look has no line for it.
+    let points = if colors.nevoa && value == NOT_READ { &[] } else { points };
     let graph = container(canvas::sparkline(
         points,
         series,
@@ -209,6 +213,7 @@ fn metric_tile<'a>(
         if colors.nevoa { [0.12; 2] } else { [0.18, 0.0] },
         radius,
         GRAPH_HEIGHT,
+        colors.nevoa,
     ))
     .width(Length::Fill)
     .height(Length::Fill)

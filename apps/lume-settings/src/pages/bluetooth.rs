@@ -24,10 +24,13 @@ use lume_settings_core::bluetooth::{
     self as core_bt, AdapterInfo, AgentReply, DeviceIconKind, PairEvent, PairPrompt, PairResponder, PromptKind,
 };
 use lume_shell_core::bluetooth::{self as shell_bt, Known};
+use lume_ui::shell::button::Kind;
+use lume_ui::text::Style;
 
 use super::Ctx;
 use crate::look::{Look, mix};
-use crate::widgets::{RADIUS_CTL, RADIUS_GROUP, card, card_pad, group, label, page, small_button, switch, switch_row, text};
+use crate::sections::Section;
+use crate::widgets::{self, RADIUS_CTL, RADIUS_GROUP, card, card_pad, group, label, page, small_button, switch, switch_row, text};
 
 /// Upper bound waiting for BlueZ properties to reflect a completed action (Bluetooth.qml `settleWatchdog`).
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -223,7 +226,23 @@ fn device_glyph(icon: &str) -> &'static str {
     }
 }
 
+/// The key to type now, of the code a keyboard is paired with: its plate, and
+/// its ink.
+fn next_key(look: &Look) -> (Color, Color) {
+    let plate = mix(look.accent, look.card_bg, 0.16);
+    (plate, written(look, plate))
+}
+
+/// The accent as an ink on `plate`: in the new look, as it is read there.
+fn written(look: &Look, plate: Color) -> Color {
+    if widgets::nevoa() { look.palette.on_soft(look.accent, plate) } else { look.accent }
+}
+
 fn mono_font(weight: Weight) -> Font {
+    // In the new look the theme's, digits all of one width; today's as it was.
+    if widgets::nevoa() {
+        return lume_ui::text::code_font(weight);
+    }
     Font { family: Family::Monospace, weight, ..cosmic::font::default() }
 }
 
@@ -268,6 +287,22 @@ impl Page {
         }
         self.name_input = self.adapter.alias.clone();
         read_adapter_task()
+    }
+
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.power_pending = Some(true);
+        let mac = "00:11:22:33:44:55".to_string();
+        self.forget_target = (which == "esquecer").then(|| ForgetTarget { mac: mac.clone(), name: "Travel Keyboard".into() });
+        let kind = match which {
+            "parear-pin" => Some(PromptKind::Pin),
+            "parear-mostra" => Some(PromptKind::DisplayPasskey { passkey: "123456".into(), entered: 2 }),
+            "parear-confirma" => Some(PromptKind::Confirm { passkey: "123456".into() }),
+            _ => None,
+        };
+        self.devices = vec![Known { mac: mac.clone(), name: "Travel Keyboard".into(), icon: "input-keyboard".into(), paired: false, connected: false, battery: None, charging: false, rssi: None }];
+        self.pending_prompt = kind.map(|kind| PairPrompt { id: Some(1), device_mac: mac, kind });
     }
 
     fn powered(&self) -> bool {
@@ -658,10 +693,12 @@ impl Page {
         let mut blocks: Vec<Element<'a, Msg>> = Vec::new();
 
         // Layout.topMargin: 6 over the page's own 18.
-        blocks.push(widget::container(self.hero_card(powered, look)).padding(Padding { top: 6.0, ..Padding::ZERO }).into());
+        let new = widgets::nevoa();
+        let top = if new { 0.0 } else { 6.0 };
+        blocks.push(widget::container(self.hero_card(powered, look)).padding(Padding { top, ..Padding::ZERO }).into());
 
         if powered {
-            if let Some(target) = &self.forget_target {
+            if let Some(target) = self.forget_target.as_ref().filter(|_| !widgets::nevoa()) {
                 blocks.push(self.forget_card(target, look));
             }
 
@@ -671,7 +708,7 @@ impl Page {
 
             if let Some(err) = &self.pair_error {
                 blocks.push(self.pair_error_card(err, look));
-            } else if let Some(prompt) = &self.pending_prompt {
+            } else if let Some(prompt) = self.pending_prompt.as_ref().filter(|_| !widgets::nevoa()) {
                 blocks.push(self.pair_prompt_card(prompt, look));
             }
 
@@ -683,11 +720,13 @@ impl Page {
             };
             // The title row: 4 px in and down, the compact Scan/Stop at its
             // right end, 10 px over the card.
-            let mut nearby_header = widget::row::with_capacity(4)
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .padding(Padding { top: 4.0, left: 4.0, ..Padding::ZERO })
-                .push(text::<Msg>("Nearby Devices", 13.0, look.fg, Weight::Semibold));
+            let (title, padding) = if new {
+                let left = lume_ui::tokens::now().group.title_pad[1];
+                (widgets::styled::<Msg>("Nearby Devices", Style::Subheadline, true, look.fg_subtle), Padding { left, ..Padding::ZERO })
+            } else {
+                (text::<Msg>("Nearby Devices", 13.0, look.fg, Weight::Semibold), Padding { top: 4.0, left: 4.0, ..Padding::ZERO })
+            };
+            let mut nearby_header = widget::row::with_capacity(4).spacing(8).align_y(Alignment::Center).padding(padding).push(title);
             if self.scanning {
                 nearby_header = nearby_header
                     .push(crate::widgets::spinner(14.0, self.spin_step, look.accent))
@@ -703,7 +742,7 @@ impl Page {
             let nearby_card = self.device_list_card(&nearby, nearby_empty, look);
             blocks.push(
                 widget::column::with_children(vec![nearby_header.into(), nearby_card])
-                    .spacing(10)
+                    .spacing(if new { 8 } else { 10 })
                     .width(Length::Fill)
                     .into(),
             );
@@ -731,12 +770,18 @@ impl Page {
                 | (((c.g * 255.0).round() as u32) << 8)
                 | ((c.b * 255.0).round() as u32)
         };
-        let tile = crate::widgets::squircle_gradient(
-            to_rgb(top),
-            to_rgb(accent),
-            34.0,
-            crate::icons::glyph("bluetooth", 19.0, Color::WHITE).into(),
-        );
+        let new = widgets::nevoa();
+        let tile = if new {
+            // The section's own, as in the sidebar.
+            widgets::tile(crate::sections::Section::Bluetooth.info(), 24.0, 0.0, look.dark)
+        } else {
+            crate::widgets::squircle_gradient(
+                to_rgb(top),
+                to_rgb(accent),
+                34.0,
+                crate::icons::glyph("bluetooth", 19.0, Color::WHITE).into(),
+            )
+        };
 
         let titles = widget::column::with_children(vec![
             text::<Msg>("Bluetooth", 13.0, look.fg, Weight::Semibold).into(),
@@ -753,6 +798,8 @@ impl Page {
         .align_y(Alignment::Center)
         .into();
 
+        // A little taller than the rows under it.
+        let hero_row = if new { widget::container(hero_row).center_y(38.0).into() } else { hero_row };
         let mut rows = vec![hero_row];
         if powered {
             let name_input = widget::text_input("", self.name_input.as_str())
@@ -764,7 +811,7 @@ impl Page {
                 crate::widgets::text_field(name_input, 13.0, crate::widgets::FieldEdge::Plain, look).into(),
             ])
             // A RowLayout's default spacing.
-            .spacing(5)
+            .spacing(if new { lume_ui::tokens::now().group.row_gap } else { 5.0 })
             .align_y(Alignment::Center)
             .into();
             rows.push(name_row);
@@ -775,6 +822,16 @@ impl Page {
     }
 
     fn device_list_card<'a>(&'a self, items: &[&'a Known], empty_label: &'a str, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            if items.is_empty() {
+                let why = widgets::styled::<Msg>(empty_label, Style::Callout, false, look.fg_subtle).wrapping(Wrapping::None);
+                let why = widget::container(why).center_x(Length::Fill);
+                return card(vec![why.into()], look);
+            }
+            let n = items.len();
+            let rows = items.iter().enumerate().map(|(i, dev)| self.device_row(dev, widgets::line_corners(i, n), look));
+            return widgets::card_lines(rows.collect(), look);
+        }
         // contentMargins 2; the empty line 10 px above and below.
         if items.is_empty() {
             return card_pad(
@@ -785,7 +842,7 @@ impl Page {
         }
         let mut col = widget::column::with_capacity(items.len());
         for (i, dev) in items.iter().enumerate() {
-            let row = self.device_row(dev, look);
+            let row = self.device_row(dev, 9.0.into(), look);
             // The divider lies ON the row's top edge (it adds no height),
             // 52 px in on the left (past the icon) and 12 on the right.
             col = col.push(if i == 0 {
@@ -797,7 +854,9 @@ impl Page {
         card_pad(col.width(Length::Fill), 2.0, look)
     }
 
-    fn device_row<'a>(&'a self, dev: &'a Known, look: &Look) -> Element<'a, Msg> {
+    /// `corners`: of what lights under the pointer.
+    fn device_row<'a>(&'a self, dev: &'a Known, corners: cosmic::iced::border::Radius, look: &Look) -> Element<'a, Msg> {
+        let new = widgets::nevoa();
         let busy_kind = self.busy.as_ref().filter(|b| b.mac == dev.mac).map(|b| b.kind);
         let is_busy = busy_kind.is_some();
         let other_busy = self.busy.is_some() && !is_busy;
@@ -810,7 +869,8 @@ impl Page {
         let hovered = self.hovered.as_deref() == Some(dev.mac.as_str());
         let show_actions = hovered || is_busy || is_failed;
 
-        let disc_bg = look.control_bg;
+        let (disc_bg, disc_radius) =
+            if new { (look.palette.control.fill, lume_ui::tokens::now().control.radius) } else { (look.control_bg, 15.0) };
         let disc = widget::container(crate::icons::glyph(device_glyph(&dev.icon), 16.0, look.fg))
             .width(30)
             .height(30)
@@ -819,7 +879,7 @@ impl Page {
             .class(cosmic::style::Container::Custom(Box::new(move |_| {
                 cosmic::iced::widget::container::Style {
                     background: Some(Background::Color(disc_bg)),
-                    border: Border { radius: 15.0.into(), ..Default::default() },
+                    border: Border { radius: disc_radius.into(), ..Default::default() },
                     ..Default::default()
                 }
             })));
@@ -843,11 +903,15 @@ impl Page {
         };
 
         let low_battery = !dev.charging && dev.connected && dev.battery.is_some_and(|b| b > 0 && b <= 20);
-        let status_color = if is_failed || low_battery { look.palette.danger } else { look.fg_subtle };
+        let status_color = match is_failed || low_battery {
+            true if new => look.palette.on_row(look.palette.danger, lume_ui::palette::READS),
+            true => look.palette.danger,
+            false => look.fg_subtle,
+        };
 
         let status_empty = status_text.is_empty();
         let mut text_col = widget::column::with_capacity(2)
-            .spacing(2)
+            .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 2.0 })
             .push(text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None));
         if !status_text.is_empty() {
             text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
@@ -878,13 +942,26 @@ impl Page {
             if is_busy {
                 btn = btn.glyph("stop_fill");
             }
-            let mut actions = widget::row::with_capacity(2).spacing(10).align_y(Alignment::Center).push(btn.view(on_action, look));
+            let btn: Element<'a, Msg> = if new {
+                use lume_ui::shell::button::{Kind, Size, button};
+                let kind = if is_failed { Kind::Stop } else { Kind::Neutral };
+                let btn = button(action_label, look.palette).size(Size::Small).kind(kind).on_press_maybe(on_action);
+                // What pressing it does now, after what it says.
+                if is_busy { btn.trailing(crate::icons::glyph_handle("stop_fill")).into() } else { btn.into() }
+            } else {
+                btn.view(on_action, look)
+            };
+            let gap = if new { lume_ui::tokens::now().group.row_gap } else { 10.0 };
+            let mut actions = widget::row::with_capacity(2).spacing(gap).align_y(Alignment::Center).push(btn);
 
             // X = forget the pairing (asks first).
             if dev.paired && !is_busy {
                 let on_forget = (!other_busy).then(|| Msg::AskForget { mac: dev.mac.clone(), name: dev.name.clone() });
-                let close_glyph = crate::icons::glyph::<Msg>("xmark", 14.0, look.fg_subtle);
+                let close_glyph = crate::icons::glyph::<Msg>("xmark", if new { 12.0 } else { 14.0 }, look.fg_subtle);
                 let forget_btn: Element<'a, Msg> = match on_forget {
+                    on_forget if new => {
+                        widgets::ghost_button(close_glyph, lume_ui::tokens::now().control.height_small, "Forget", on_forget, look)
+                    }
                     Some(msg) => widget::mouse_area(close_glyph).interaction(mouse::Interaction::Pointer).on_press(msg).into(),
                     None => close_glyph,
                 };
@@ -897,20 +974,25 @@ impl Page {
         // Theme.rowHoverBg; 50 px with a status line, 42 without; the icon
         // and the actions 12 px in from the sides.
         let hover_bg = crate::widgets::row_hover_color(look);
-        let min_h = if status_empty { 42 } else { 50 };
+        let min_h = match status_empty {
+            _ if new => lume_ui::tokens::now().group.row_min_h,
+            true => 42.0,
+            false => 50.0,
+        };
+        let (gap, pad) = if new { (lume_ui::tokens::now().group.row_gap, lume_ui::tokens::now().group.row_pad[1]) } else { (10.0, 12.0) };
         let inner = widget::container(
             widget::row::with_children(row_items)
-                .spacing(10)
+                .spacing(gap)
                 .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([0, 12])
+        .padding([0.0, pad])
         .height(min_h)
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
                 background: hovered.then_some(Background::Color(hover_bg)),
-                border: Border { radius: 9.0.into(), ..Default::default() },
+                border: Border { radius: corners, ..Default::default() },
                 ..Default::default()
             }
         })));
@@ -922,7 +1004,7 @@ impl Page {
     }
 
     fn forget_card<'a>(&'a self, target: &'a ForgetTarget, look: &Look) -> Element<'a, Msg> {
-        let message = format!("\"{}\" will be unpaired. You'll have to pair it again to use it.", target.name);
+        let message = forget_words(target);
         let buttons = widget::row::with_children(vec![
             widget::Space::new().width(Length::Fill).into(),
             small_button("Cancel", Some(Msg::CancelForget), look),
@@ -942,22 +1024,13 @@ impl Page {
         highlighted_card(body, look.palette.danger, look)
     }
 
-    fn pair_prompt_card<'a>(&'a self, prompt: &'a PairPrompt, look: &Look) -> Element<'a, Msg> {
-        let heading = match &prompt.kind {
-            PromptKind::Pin => "Enter PIN",
-            PromptKind::Passkey => "Enter passkey",
-            PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. } => "Enter on device",
-            PromptKind::Confirm { .. } => "Confirm passkey",
-            PromptKind::Authorize => "Authorize pairing",
-        };
-        let device_title = self.device_name(&prompt.device_mac);
-
-        let mut col = widget::column::with_capacity(6)
-            .spacing(8)
-            .width(Length::Fill)
-            .push(text::<Msg>(heading, 12.0, look.fg_subtle, Weight::Normal))
-            .push(text::<Msg>(device_title, 14.0, look.fg, Weight::Semibold).wrapping(Wrapping::None));
-
+    /// What is asked of the user, or shown to be typed on the device.
+    fn prompt_content<'a>(
+        &'a self,
+        mut col: widget::Column<'a, Msg, cosmic::Theme>,
+        prompt: &'a PairPrompt,
+        look: &Look,
+    ) -> widget::Column<'a, Msg, cosmic::Theme> {
         match &prompt.kind {
             PromptKind::DisplayPin { pincode } => {
                 col = col.push(
@@ -994,11 +1067,12 @@ impl Page {
                     .map(|(idx, ch)| {
                         let done = idx < entered;
                         let is_next = idx == entered;
-                        let bg = if is_next { mix(look.accent, look.card_bg, 0.16) } else { look.control_bg };
+                        let (next_bg, next_fg) = next_key(look);
+                        let bg = if is_next { next_bg } else { look.control_bg };
                         let border_color = if is_next { look.accent } else { look.card_edge };
                         let border_width = if is_next { 2.0 } else { 1.0 };
                         let fg = if is_next {
-                            look.accent
+                            next_fg
                         } else if done {
                             look.fg_subtle
                         } else {
@@ -1040,7 +1114,7 @@ impl Page {
                 } else {
                     format!("{left} keys left")
                 };
-                let cap_color = if entered > 0 && left == 0 { look.accent } else { look.fg_subtle };
+                let cap_color = if entered > 0 && left == 0 { written(look, look.card_bg) } else { look.fg_subtle };
                 col = col.push(
                     widget::container(text::<Msg>(caption, 11.0, cap_color, Weight::Semibold))
                         .center_x(Length::Fill),
@@ -1057,6 +1131,76 @@ impl Page {
             }
             PromptKind::Authorize => {}
         }
+        col
+    }
+
+    /// Whether what there is can be sent, and what the button that does says.
+    fn prompt_answer(&self, prompt: &PairPrompt) -> (bool, &'static str) {
+        let can_submit = match prompt.kind {
+            PromptKind::Pin => !self.prompt_input.is_empty(),
+            PromptKind::Passkey => core_bt::parse_passkey(&self.prompt_input).is_ok(),
+            PromptKind::Confirm { .. } | PromptKind::Authorize => true,
+            _ => false,
+        };
+        let asks = matches!(prompt.kind, PromptKind::Confirm { .. } | PromptKind::Authorize);
+        (can_submit, if asks { "Confirm" } else { "OK" })
+    }
+
+    /// The questions over the page, in the new look.
+    pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        if !self.modal_open() {
+            return None;
+        }
+        match self.prompt_shown() {
+            Some(prompt) => Some(self.pair_sheet(prompt, look)),
+            None => self.forget_target.as_ref().map(|target| forget_sheet(target, look)),
+        }
+    }
+
+    pub fn modal_open(&self) -> bool {
+        widgets::nevoa() && self.powered() && (self.prompt_shown().is_some() || self.forget_target.is_some())
+    }
+
+    /// What Escape does: the same as the button that says no.
+    pub fn dismissal(&self) -> Option<Msg> {
+        match self.prompt_shown().map(|p| &p.kind) {
+            Some(PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. }) => Some(Msg::PromptDismiss),
+            Some(_) => Some(Msg::PromptCancel),
+            None => self.forget_target.as_ref().map(|_| Msg::CancelForget),
+        }
+    }
+
+    /// A failure is said in its card, before any question.
+    fn prompt_shown(&self) -> Option<&PairPrompt> {
+        self.pending_prompt.as_ref().filter(|_| self.pair_error.is_none())
+    }
+
+    /// A press outside it answers nothing: the device is waiting.
+    fn pair_sheet<'a>(&'a self, prompt: &'a PairPrompt, look: &Look) -> Element<'a, Msg> {
+        let name = widgets::styled::<Msg>(self.device_name(&prompt.device_mac), Style::Callout, false, look.fg_subtle);
+        let col = widget::column::with_capacity(4).spacing(10).width(Length::Fill).push(name);
+        let ask = widgets::question(Section::Bluetooth, prompt_heading(&prompt.kind), self.prompt_content(col, prompt, look), look);
+        let ask = if matches!(prompt.kind, PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. }) {
+            ask.action(widgets::sheet_button("Close", Kind::Neutral, Some(Msg::PromptDismiss), look))
+        } else {
+            let (can_submit, ok) = self.prompt_answer(prompt);
+            ask.action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::PromptCancel), look))
+                .action(widgets::sheet_button(ok, Kind::Primary, can_submit.then_some(Msg::PromptSubmit), look))
+        };
+        widgets::sheet(ask, None, 1.0, look)
+    }
+
+    fn pair_prompt_card<'a>(&'a self, prompt: &'a PairPrompt, look: &Look) -> Element<'a, Msg> {
+        let heading = prompt_heading(&prompt.kind);
+        let device_title = self.device_name(&prompt.device_mac);
+
+        let mut col = widget::column::with_capacity(6)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(text::<Msg>(heading, 12.0, look.fg_subtle, Weight::Normal))
+            .push(text::<Msg>(device_title, 14.0, look.fg, Weight::Semibold).wrapping(Wrapping::None));
+
+        col = self.prompt_content(col, prompt, look);
 
         let is_display = matches!(prompt.kind, PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. });
         let mut buttons = widget::row::with_capacity(3)
@@ -1067,17 +1211,7 @@ impl Page {
         if is_display {
             buttons = buttons.push(small_button("Close", Some(Msg::PromptDismiss), look));
         } else {
-            let can_submit = match prompt.kind {
-                PromptKind::Pin => !self.prompt_input.is_empty(),
-                PromptKind::Passkey => core_bt::parse_passkey(&self.prompt_input).is_ok(),
-                PromptKind::Confirm { .. } | PromptKind::Authorize => true,
-                _ => false,
-            };
-            let ok_label = if matches!(prompt.kind, PromptKind::Confirm { .. } | PromptKind::Authorize) {
-                "Confirm"
-            } else {
-                "OK"
-            };
+            let (can_submit, ok_label) = self.prompt_answer(prompt);
             buttons = buttons
                 .push(small_button("Cancel", Some(Msg::PromptCancel), look))
                 .push(accent_button(ok_label, can_submit.then_some(Msg::PromptSubmit), look));
@@ -1131,6 +1265,29 @@ impl Page {
     }
 }
 
+fn prompt_heading(kind: &PromptKind) -> &'static str {
+    match kind {
+        PromptKind::Pin => "Enter PIN",
+        PromptKind::Passkey => "Enter passkey",
+        PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. } => "Enter on device",
+        PromptKind::Confirm { .. } => "Confirm passkey",
+        PromptKind::Authorize => "Authorize pairing",
+    }
+}
+
+/// The words of the bar's own question.
+fn forget_sheet<'a>(target: &'a ForgetTarget, look: &Look) -> Element<'a, Msg> {
+    let words = forget_words(target);
+    let ask = widgets::question(Section::Bluetooth, "Forget this device?", widgets::sheet_says(words, look), look)
+        .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CancelForget), look))
+        .action(widgets::sheet_button("Forget", Kind::Danger, Some(Msg::ConfirmForget), look));
+    widgets::sheet(ask, Some(Msg::CancelForget), 1.0, look)
+}
+
+fn forget_words(target: &ForgetTarget) -> String {
+    format!("\"{}\" will be unpaired. You'll have to pair it again to use it.", target.name)
+}
+
 fn symbolic_icon<'a>(path: &'static str, size: u16, color: Color) -> Element<'a, Msg> {
     widget::icon::icon(crate::icons::whitesur(path))
         .size(size)
@@ -1180,4 +1337,25 @@ fn accent_button<'a>(label: &'a str, on_press: Option<Msg>, look: &Look) -> Elem
 
 fn danger_button<'a>(label: &'a str, on_press: Option<Msg>, look: &Look) -> Element<'a, Msg> {
     filled_button(label, look.palette.danger, on_press)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_to_type_is_read_in_the_new_look() {
+        for dark in [true, false] {
+            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93"] {
+                let look = Look::new(dark, crate::look::parse_hex(accent).unwrap());
+                let (plate, ink) = next_key(&look);
+                if widgets::nevoa() {
+                    let read = lume_ui::palette::contrast(ink, plate);
+                    assert!(read >= 4.5, "{accent}, dark {dark}: {read:.2}");
+                } else {
+                    assert_eq!(ink, look.accent);
+                }
+            }
+        }
+    }
 }

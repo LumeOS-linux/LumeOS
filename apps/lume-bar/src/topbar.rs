@@ -873,6 +873,13 @@ impl Topbar {
         Some((self.hover_switch_gen, seg))
     }
 
+    /// A press on the bar: the rest waited for opens nothing. A click
+    /// before the rest's time already asked for the card; the rest asking
+    /// again would take the click after for its own (ex-F87).
+    fn pressed(&mut self) {
+        self.hover_switch_gen = self.hover_switch_gen.wrapping_add(1);
+    }
+
     /// It rested: still there, untouched since.
     fn rested(&self, token: u64, seg: Seg) -> bool {
         token == self.hover_switch_gen && self.hover == Some(seg) && self.drag.is_none()
@@ -2254,6 +2261,7 @@ impl Topbar {
                 }
             }
             Msg::Press(seg) => {
+                self.pressed();
                 // The popovers are main's.
                 if seg.popup().is_some() {
                     self.forward = Some(Message::Press(seg));
@@ -3964,6 +3972,18 @@ mod tests {
         tb.drag = Some(Drag { what: Dragged::Group(Seg::Wifi), origin: None, current: None, active: false });
         assert!(!tb.rested(next, Seg::Sound));
         assert_eq!(tb.rests_on(Some(Seg::Bluetooth), true), None, "dragging");
+    }
+
+    /// ex-F87: a click on the pill before the rest's time opens the card;
+    /// the rest's time coming after it opens nothing, or the click after
+    /// would be taken for the rest's.
+    #[test]
+    fn a_press_before_the_rest_s_time_leaves_the_rest_nothing_to_open() {
+        let mut tb = Topbar::new(Look::new(true, Color::WHITE, 0.85));
+        let (token, seg) = tb.rests_on(Some(Seg::ControlCenter), true).unwrap();
+        tb.hover = Some(Seg::ControlCenter);
+        tb.pressed();
+        assert!(!tb.rested(token, seg), "the rest opened what the click had asked for");
     }
 
     #[test]

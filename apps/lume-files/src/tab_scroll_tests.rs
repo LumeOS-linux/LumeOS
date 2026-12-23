@@ -117,11 +117,27 @@ impl Sim {
     }
 
     fn event(&mut self, event: Event) {
+        self.event_read(event, None);
+    }
+
+    /// `read` looks at the widgets once they have the event.
+    fn event_read(&mut self, event: Event, read: Option<&mut Reader>) {
+        self.event_at(event, Point::new(500.0, 400.0), read);
+    }
+
+    fn point(&mut self, at: Point) {
+        self.event_at(Event::Mouse(mouse::Event::CursorMoved { position: at }), at, None);
+    }
+
+    fn event_at(&mut self, event: Event, at: Point, read: Option<&mut Reader>) {
         let mut messages = Vec::new();
         let mut ui =
             UserInterface::build(Application::view(&self.app), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
-        let cursor = mouse::Cursor::Available(Point::new(500.0, 400.0));
+        let cursor = mouse::Cursor::Available(at);
         let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
+        if let Some(read) = read {
+            ui.operate(&self.renderer, read);
+        }
         self.cache = ui.into_cache();
         for message in messages {
             self.send(message);
@@ -148,11 +164,12 @@ impl Sim {
         self.event(Event::Mouse(mouse::Event::WheelScrolled { delta }));
         self.now = self.now.max(Instant::now());
         let (mut was, mut still) = (f32::NAN, 0);
-        // The end of the glide goes a pixel in some frames.
+        // The end of the glide goes a pixel in some frames. No longer than it
+        // takes: the app is told soon after.
         while still < 4 {
-            self.frame(Duration::from_millis(16));
+            self.now += Duration::from_millis(16);
             let mut reader = Reader::default();
-            self.operate(&mut reader);
+            self.event_read(Event::Window(core_window::Event::RedrawRequested(self.now)), Some(&mut reader));
             let at = reader.items.expect("the listing");
             still = if at == was { still + 1 } else { 0 };
             was = at;
@@ -162,6 +179,16 @@ impl Sim {
 
     fn key(&mut self, key: Named) -> f32 {
         self.send(Message::Key(Modifiers::empty(), Key::Named(key)));
+        self.at()
+    }
+
+    /// A key pressed `times` over, each one drawn: where the listing gets to.
+    fn keys(&mut self, key: Named, times: usize) -> f32 {
+        for _ in 0..times {
+            self.send(Message::Key(Modifiers::empty(), Key::Named(key)));
+            self.now = self.now.max(Instant::now());
+            self.frame(Duration::from_millis(70));
+        }
         self.at()
     }
 
@@ -202,10 +229,8 @@ fn the_keys_scroll_every_tab() {
             }
             assert!(sim.key(Named::End) > 5000.0, "{view:?}, tab {tab}: End");
             assert!(sim.key(Named::Home) < 60.0, "{view:?}, tab {tab}: Home");
-            for _ in 0..30 {
-                sim.key(Named::ArrowDown);
-            }
-            assert!(sim.at() > 300.0, "{view:?}, tab {tab}: the arrows went to {}", sim.at());
+            let at = sim.keys(Named::ArrowDown, 30);
+            assert!(at > 300.0, "{view:?}, tab {tab}: the arrows went to {at}");
         }
     }
 }
@@ -231,10 +256,7 @@ fn a_tab_is_where_it_was_left() {
         let first = sim.key(Named::End);
         sim.open(view, 400);
         assert_eq!(sim.at(), 0.0, "{view:?}: a new tab");
-        for _ in 0..30 {
-            sim.key(Named::ArrowDown);
-        }
-        let second = sim.at();
+        let second = sim.keys(Named::ArrowDown, 30);
         assert!(second > 300.0 && second < first);
         for (tab, at) in [(0, first), (1, second), (0, first), (1, second)] {
             sim.send(Message::TabActivate(tab));
@@ -327,7 +349,7 @@ fn a_search_in_another_tab_does_not_scroll_this_one() {
 }
 
 /// The item the keys go to is in sight: under the toolbar and over the end of
-/// the pane.
+/// the pane, and over what says what is selected there.
 #[test]
 fn the_item_chosen_is_in_sight() {
     for view in [View::List, View::Grid] {
@@ -346,7 +368,7 @@ fn the_item_chosen_is_in_sight() {
             };
             let (inset, rows) = (view::rows_inset(view, app.header_h()), view::rows(tab, &eff, w));
             let (top, end) = (rows.top(row) - at, inset + rows.top(row + 1) - at);
-            assert!(top >= -0.5 && end <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
+            assert!(top >= -0.5 && end + view::selection_clear() <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
         }
     }
 }
@@ -409,7 +431,7 @@ fn the_keys_and_the_rubber_band_ask_for_the_thumbnails_they_get_to() {
             let mut sim = open(view);
             let far = (0..600).find(|&pos| !asked(&sim, pos)).unwrap();
             while sim.app.tab().cursor.unwrap() < far {
-                sim.key(Named::ArrowDown);
+                sim.keys(Named::ArrowDown, 5);
             }
             assert!(asked(&sim, far), "{view:?}: the arrows");
         }
@@ -435,4 +457,139 @@ fn a_grouped_grid_asks_for_the_thumbnails_in_sight() {
     sim.app.tab_mut().scroll_y = view::rows(sim.app.tab(), &eff, w).height() - 700.0;
     let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
     assert!(asked(&sim, 25) && asked(&sim, 22) && !asked(&sim, 11));
+}
+
+/// A suggestion of Go to Folder is lit while the pointer is on it, no longer:
+/// Enter goes where the text says.
+#[test]
+fn a_suggestion_the_pointer_left_is_not_lit() {
+    if !look::nevoa() {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let cwd = std::path::Path::new("/srv");
+    let mut edit = pathbar::PathEdit::new(String::new());
+    let (request, dir) = edit.input("/srv/a".into(), cwd).expect("the folder is asked for");
+    edit.listed(request, dir, vec!["alpha".into(), "area".into()], cwd);
+    sim.app.path_edit = Some(edit);
+    let pointed = |sim: &Sim| sim.app.path_edit.as_ref().expect("the field").pointed;
+    let mut seen = Vec::new();
+    for y in (0..400).step_by(4) {
+        sim.point(Point::new(500.0, y as f32));
+        if seen.last() != Some(&pointed(&sim)) {
+            seen.push(pointed(&sim));
+        }
+    }
+    assert_eq!(seen, [None, Some(0), Some(1), None]);
+    // What the arrows picked stays picked, wherever the pointer goes.
+    sim.app.path_edit.as_mut().expect("the field").step(true);
+    for y in (0..400).step_by(4) {
+        sim.point(Point::new(500.0, y as f32));
+        assert_eq!(sim.app.path_edit.as_ref().expect("the field").selected, Some(0), "at {y}");
+    }
+}
+
+/// The field a name is written in has the room its letters ask for, inside
+/// the item, and the items under it are where the pointer finds them.
+#[test]
+fn a_name_is_written_without_a_cut() {
+    struct Field(Option<f32>);
+    impl Operation for Field {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text_input(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::TextInput) {
+            self.0 = Some(bounds.height);
+        }
+    }
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new();
+        sim.read(view, 40);
+        for pos in [0, 7, 39] {
+            let from = sim.app.tab().path_at(pos).unwrap();
+            let field = tab::Rename { from, text: "gjpqyç".into(), id: widget::Id::unique(), opened: sim.now };
+            sim.app.tab_mut().rename = Some(field);
+            let mut seen = Field(None);
+            sim.operate(&mut seen);
+            let ring = if look::nevoa() { 0.0 } else { 2.0 };
+            let (is, asks) = (seen.0.expect("the field"), view::rename_h() - ring);
+            assert!(is >= asks - 1.0, "{view:?}, item {pos}: {is} px, it asks for {asks}");
+            sim.app.tab_mut().rename = None;
+        }
+    }
+}
+
+/// Back and forward are in the corner, by the window's menu, however wide the
+/// window is, whether there is where to go and whatever is open; the title is
+/// over the names.
+#[test]
+fn back_and_forward_never_move() {
+    #[derive(Default)]
+    struct Bar(Vec<(String, Rectangle)>);
+    impl Operation for Bar {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if bounds.y < 40.0 {
+                self.0.push((text.to_string(), bounds));
+            }
+        }
+    }
+    if !look::nevoa() {
+        return;
+    }
+    for (w, title) in [(640.0, "Home"), (1000.0, "Home"), (1000.0, "A folder of a name so long that it does not fit in the bar"), (1900.0, "Home")] {
+        let mut sim = sim(View::List);
+        for history in [false, true] {
+            sim.app.window_w = w;
+            sim.app.tab_mut().title = title.into();
+            if history {
+                sim.send(Message::Go(Location::Path("/tmp/elsewhere".into())));
+                sim.app.tab_mut().title = title.into();
+            }
+            let size = Size::new(w, SIZE.height);
+            let mut bar = Bar::default();
+            let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            ui.operate(&sim.renderer, &mut bar);
+            sim.cache = ui.into_cache();
+            // From left to right: whatever letter the symbols have here.
+            let [back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
+            assert!((back.1.center_x() - 69.0).abs() < 1.0, "{w}: back is at {back:?}");
+            assert!((forward.1.center_x() - 101.0).abs() < 1.0, "{w}: forward is at {forward:?}");
+            let starts = sim.app.title_x();
+            assert!(name.0 == title && (name.1.x - starts).abs() < 1.0, "{w}: {name:?} is not at {starts}");
+
+            // An arrow does what it did, all over it; with nowhere to go it
+            // does nothing, nor is it the bar, which drags the window and,
+            // pressed twice, maximizes it.
+            let mut press = |x: f32, then: f32| {
+                let (at, then) = (Point::new(x, 20.0), Point::new(then, 20.0));
+                let mut said = Vec::new();
+                let [down, up] = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased].map(|e| e(mouse::Button::Left));
+                let to = |position| mouse::Event::CursorMoved { position };
+                for (event, at) in [(to(at), at), (down, at), (to(then), then), (up, then), (down, then), (up, then)] {
+                    let mut ui =
+                        UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                    let cursor = mouse::Cursor::Available(at);
+                    let _ = ui.update(&[Event::Mouse(event)], cursor, &mut sim.renderer, &mut clipboard::Null, &mut said);
+                    sim.cache = ui.into_cache();
+                }
+                (
+                    said.iter().any(|m| matches!(m, Message::Back)),
+                    said.iter().any(|m| matches!(m, Message::Forward)),
+                    said.iter().any(|m| matches!(m, Message::Drag | Message::ToggleMaximize)),
+                )
+            };
+            for x in [55.0, 83.0] {
+                assert_eq!(press(x, x), (history, false, false), "{w}, {x}: back");
+            }
+            for x in [87.0, 115.0] {
+                assert_eq!(press(x, x), (false, false, false), "{w}, {x}: forward, with nowhere to go");
+            }
+            assert_eq!(press(130.0, starts - 10.0), (false, false, true), "{w}: the bar past them");
+        }
+    }
 }

@@ -163,12 +163,22 @@ fn row_has_subtitle(entry: &Entry) -> bool {
         || (entry.modified && !entry.original_keys.is_empty())
 }
 
+/// Whether the row, only shown, may take a second line in a narrow window or
+/// with large letters.
+fn may_wrap(entry: &Entry) -> bool {
+    entry.title.chars().count() + entry.keys.chars().count() > 40
+}
+
 pub struct Page {
     groups: Vec<BindGroup>,
     overrides: ShortcutOverrides,
     query: String,
     category: Category,
     loaded: bool,
+    /// Whether what is changed here is taken by the compositor. lume-comp's
+    /// shortcuts are its own: there the page only shows them, and what
+    /// `overrides` has stays in the settings as it is.
+    editable: bool,
 
     /// Filtered & grouped entries cached on data/filter mutations (zero cloning on scroll).
     filtered_groups: Vec<CachedGroup>,
@@ -233,6 +243,24 @@ pub enum Msg {
     Noop,
 }
 
+impl Msg {
+    /// It changes a shortcut, or begins to.
+    fn edits(&self) -> bool {
+        matches!(
+            self,
+            Msg::StartRecord(_)
+                | Msg::KeyCaptured(..)
+                | Msg::ReplaceConflict
+                | Msg::ResetBind(_)
+                | Msg::DeleteCustom(_)
+                | Msg::ResetAll
+                | Msg::OpenNewModal
+                | Msg::StartModalRecord
+                | Msg::SubmitNewShortcut
+        )
+    }
+}
+
 fn read_task() -> Task<Msg> {
     Task::future(async {
         let groups = tokio::task::spawn_blocking(keybinds::read).await.unwrap_or_default();
@@ -259,6 +287,7 @@ impl Page {
             query: String::new(),
             category: Category::All,
             loaded: false,
+            editable: !lume_shell_core::hypr::is_lume_comp(),
             filtered_groups: Vec::new(),
             custom_count: 0,
             group_lists: HashMap::new(),
@@ -304,12 +333,13 @@ impl Page {
                 && !e.title.to_lowercase().contains(&q)
                 && !e.keys.to_lowercase().contains(&q)
                 && !e.original_keys.to_lowercase().contains(&q)
+                && !shown_keys(&e.keys).to_lowercase().contains(&q)
                 && !e.action.to_lowercase().contains(&q)
                 && !e.group_title.to_lowercase().contains(&q)
             {
                 continue;
             }
-            let single = !row_has_subtitle(&e);
+            let single = !row_has_subtitle(&e) && (self.editable || !may_wrap(&e));
             if let Some(last) = grouped.last_mut().filter(|g| g.title() == e.group_title) {
                 last.uniform &= single;
                 last.entries.push(e);
@@ -520,6 +550,11 @@ impl Page {
         1.0 - (1.0 - u).powi(3)
     }
 
+    /// What the user changed, where it works.
+    fn shown_overrides(&self) -> &[ShortcutOverride] {
+        if self.editable { &self.overrides.items } else { &[] }
+    }
+
     /// Builds the merged list of all active shortcuts (Lua binds overlaid with
     /// non-custom overrides + user custom shortcuts).
     fn all_entries(&self) -> Vec<Entry> {
@@ -528,7 +563,7 @@ impl Page {
             let cat = Category::from_group_title(&g.title);
             for (idx, b) in g.binds.iter().enumerate() {
                 let id = make_bind_id(&g.title, &b.keys, &b.action, idx);
-                let ov = self.overrides.items.iter().find(|o| {
+                let ov = self.shown_overrides().iter().find(|o| {
                     !o.custom
                         && (o.id == id
                             || (o.original_keys.eq_ignore_ascii_case(&b.keys)
@@ -552,7 +587,7 @@ impl Page {
                 });
             }
         }
-        for o in self.overrides.items.iter().filter(|o| o.custom) {
+        for o in self.shown_overrides().iter().filter(|o| o.custom) {
             out.push(Entry {
                 id: o.id.clone(),
                 group_title: "Custom Shortcuts".to_string(),
@@ -628,6 +663,10 @@ impl Page {
     }
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
+        // Nothing here changes a shortcut that is only shown.
+        if !self.editable && msg.edits() {
+            return Task::none();
+        }
         match msg {
             Msg::Read(groups) => {
                 self.groups = groups;
@@ -883,7 +922,8 @@ impl Page {
         let reset_all_btn = widgets::toolbar_button("Reset All")
             .view(has_overrides.then_some(Msg::ResetAll), look);
 
-        let toolbar = widget::row::with_children(vec![search, add_btn, reset_all_btn])
+        let tools = if self.editable { vec![search, add_btn, reset_all_btn] } else { vec![search] };
+        let toolbar = widget::row::with_children(tools)
             .spacing(8)
             .align_y(Alignment::Center)
             .width(Length::Fill);
@@ -891,6 +931,7 @@ impl Page {
         // Category filter pills.
         let pills: Vec<Element<'a, Msg>> = Category::ALL
             .iter()
+            .filter(|&&(cat, _)| self.editable || cat != Category::Custom)
             .map(|&(cat, title)| {
                 let caption = if cat == Category::Custom && custom_count > 0 {
                     format!("{title} ({custom_count})")
@@ -912,6 +953,9 @@ impl Page {
                 .width(Length::Fill)
                 .into(),
         );
+        if !self.editable {
+            blocks.push(text::<Msg>("These shortcuts can't be changed here.", widgets::FONT_SUB, look.fg_subtle, widgets::WEIGHT_BODY).into());
+        }
 
         // Inline status banner (save/reload feedback).
         if let Some(banner) = &self.status {
@@ -943,7 +987,7 @@ impl Page {
                             }
                         };
                         let entries = &g.entries;
-                        let recording = self.recording.as_deref();
+                        let (recording, editable) = (self.recording.as_deref(), self.editable);
                         virtual_list::virtual_list(
                             st,
                             entries.len(),
@@ -952,7 +996,7 @@ impl Page {
                             |i| {
                                 let entry = &entries[i];
                                 let is_recording = recording == Some(entry.id.as_str());
-                                let row = shortcut_row(entry, is_recording, look);
+                                let row = shortcut_row(entry, is_recording, editable, look);
                                 if i > 0 {
                                     widgets::top_gap_divider(row, look.row_divider)
                                 } else {
@@ -973,7 +1017,7 @@ impl Page {
                             col = col.push(widgets::fill(look.row_divider, Length::Fill, 1));
                         }
                         let is_recording = self.recording.as_deref() == Some(entry.id.as_str());
-                        col = col.push(shortcut_row(entry, is_recording, look));
+                        col = col.push(shortcut_row(entry, is_recording, self.editable, look));
                     }
                     col.into()
                 };
@@ -1101,6 +1145,10 @@ impl Page {
             self.new_keys.clone()
         };
 
+        if widgets::nevoa() {
+            return self.new_shortcut_sheet(name_input.into(), target_input.into(), rec_caption, can_add, look);
+        }
+
         let mut rec_row = widget::row::with_capacity(2)
             .spacing(6)
             .align_y(Alignment::Center)
@@ -1110,7 +1158,7 @@ impl Page {
                 is_recording,
                 self.new_keys.is_empty(),
                 true,
-                Msg::StartModalRecord,
+                Some(Msg::StartModalRecord),
                 look,
             ));
 
@@ -1191,6 +1239,68 @@ impl Page {
 
         dialog_frame(col.into(), 404.0, Msg::CloseNewModal, self.modal_progress(), look)
     }
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.new_modal_open = true;
+        self.new_name = "Notes".into();
+        self.new_target = "gnome-text-editor".into();
+        self.new_keys = "Super + E".into();
+        self.recording = (which == "gravando").then(|| MODAL_RECORD_ID.to_string());
+        self.conflict = (which == "conflito").then(|| Conflict {
+            target_id: MODAL_RECORD_ID.to_string(),
+            combo: "Super + E".into(),
+            existing_id: "files".into(),
+            existing_title: "Open Files".into(),
+        });
+    }
+
+    fn new_shortcut_sheet<'a>(
+        &'a self,
+        name: Element<'a, Msg>,
+        target: Element<'a, Msg>,
+        caption: String,
+        can_add: bool,
+        look: &Look,
+    ) -> Element<'a, Msg> {
+        use lume_ui::shell::button::{Kind, button};
+        use lume_ui::shell::dialog::{dialog, notice};
+        let is_recording = self.recording.as_deref() == Some(MODAL_RECORD_ID);
+
+        let kind = widget::row::with_children(vec![
+            widgets::styled::<Msg>("Action Type", lume_ui::text::Style::Body, false, look.fg).width(Length::Fill).into(),
+            select(ACTION_TYPE_LABELS, Some(self.new_action_type), Msg::NewActionTypePick, look),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center);
+        // The keyboard is on it while it waits for the keys.
+        let recorder = button(caption, look.palette).width(Length::Fill).focused(is_recording).on_press(Msg::StartModalRecord);
+        let clear = (!self.new_keys.is_empty() && !is_recording).then(|| small_button("Clear", Some(Msg::ClearModalKeys), look));
+        let keys = widget::row::with_capacity(2).spacing(6).align_y(Alignment::Center).push(recorder.view()).push_maybe(clear);
+
+        let mut form = widget::column::with_capacity(6)
+            .spacing(12)
+            .width(Length::Fill)
+            .push(widgets::sheet_says("Create a custom shortcut.", look))
+            .push(widgets::sheet_field("Name", name, look))
+            .push(kind)
+            .push(widgets::sheet_field("Target / Command", target, look))
+            .push(widgets::sheet_field("Shortcut Keys", keys, look));
+        if let Some(conflict) = self.conflict.as_ref().filter(|c| c.target_id == MODAL_RECORD_ID) {
+            let words = format!("\"{}\" is already assigned to \"{}\".", conflict.combo, conflict.existing_title);
+            form = form.push(
+                notice(words, look.palette)
+                    .danger()
+                    .action(small_button("Cancel", Some(Msg::CancelConflict), look))
+                    .action(button("Replace", look.palette).kind(Kind::Danger).on_press(Msg::ReplaceConflict)),
+            );
+        }
+        let ask = dialog("New Shortcut", look.palette)
+            .body(form)
+            .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CloseNewModal), look))
+            .action(widgets::sheet_button("Add Shortcut", Kind::Primary, can_add.then_some(Msg::SubmitNewShortcut), look));
+        widgets::sheet(ask, Some(Msg::CloseNewModal), self.modal_progress(), look)
+    }
 }
 
 // ─── Row & UI Helpers ────────────────────────────────────────────────────────
@@ -1208,10 +1318,12 @@ fn shown_title(title: &str) -> String {
     title.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }
 
-fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'a, Msg> {
-    let name = text::<Msg>(entry.title.clone(), 13.0, look.fg, Weight::Medium)
-        .wrapping(Wrapping::None)
-        .ellipsize(ONE_LINE);
+fn shortcut_row<'a>(entry: &Entry, is_recording: bool, editable: bool, look: &Look) -> Element<'a, Msg> {
+    let name = text::<Msg>(entry.title.clone(), 13.0, look.fg, Weight::Medium);
+    if !editable {
+        return shown_row(entry, name.into(), look);
+    }
+    let name = name.wrapping(Wrapping::None).ellipsize(ONE_LINE);
     let mut marks: Vec<Element<'a, Msg>> = Vec::new();
     if entry.repeating {
         marks.push(crate::icons::glyph("repeat", 11.5, look.fg_subtle));
@@ -1241,7 +1353,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
     } else if entry.modified && !entry.original_keys.is_empty() {
         widget::column::with_children(vec![
             left_top,
-            text::<Msg>(format!("Default: {}", entry.original_keys), 11.0, look.fg_subtle, Weight::Normal)
+            text::<Msg>(format!("Default: {}", shown_keys(&entry.original_keys)), 11.0, look.fg_subtle, Weight::Normal)
                 .wrapping(Wrapping::None)
                 .ellipsize(ONE_LINE)
                 .into(),
@@ -1257,7 +1369,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
     } else if entry.keys.is_empty() {
         "Unbound".to_string()
     } else {
-        entry.keys.clone()
+        shown_keys(&entry.keys)
     };
 
     let mut right = widget::row::with_capacity(3)
@@ -1268,7 +1380,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
             is_recording,
             entry.keys.is_empty(),
             false,
-            Msg::StartRecord(entry.id.clone()),
+            Some(Msg::StartRecord(entry.id.clone())),
             look,
         ));
 
@@ -1315,12 +1427,68 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
     .into()
 }
 
+/// A shortcut that is only shown: nothing of it is cut, what does not fit
+/// goes on in a second line. Its keys are labels, with a quiet "or" between
+/// two that do the same.
+fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
+    let mut keys = widget::row::with_capacity(5).spacing(6).align_y(Alignment::Center);
+    for (i, k) in entry.keys.split(keybinds::OR).enumerate() {
+        if i > 0 {
+            keys = keys.push(widgets::styled::<Msg>("or", lume_ui::text::Style::Subheadline, false, look.fg_subtle));
+        }
+        keys = keys.push(key_recorder_button(shown_keys(k), false, false, false, None, look));
+    }
+    let keys = keys.wrap().vertical_spacing(4.0).align_x(cosmic::iced::alignment::Horizontal::Right);
+    let repeats = entry.repeating.then(|| crate::icons::glyph("repeat", 11.5, look.fg_subtle));
+    // Two or more take their share of the row; one, what it needs.
+    let (name_w, keys_w) =
+        if entry.keys.contains(keybinds::OR) { (Length::FillPortion(2), Length::FillPortion(3)) } else { (Length::Fill, Length::Shrink) };
+    let name = widget::row::with_capacity(2).spacing(6).align_y(Alignment::Center).push(name).push_maybe(repeats);
+    widget::row::with_children(vec![
+        widget::container(name).width(name_w).into(),
+        widget::container(keys).width(keys_w).align_x(cosmic::iced::alignment::Horizontal::Right).into(),
+    ])
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .padding([8, 2])
+    .into()
+}
+
+/// The corners of a key's label.
+const KEY_RADIUS: f32 = 7.0;
+
+/// The media keys, by the name the server gives them and the one read.
+const MEDIA_KEYS: [(&str, &str); 10] = [
+    ("XF86AudioRaiseVolume", "Volume Up"),
+    ("XF86AudioLowerVolume", "Volume Down"),
+    ("XF86AudioMute", "Mute"),
+    ("XF86AudioMicMute", "Microphone Mute"),
+    ("XF86MonBrightnessUp", "Brightness Up"),
+    ("XF86MonBrightnessDown", "Brightness Down"),
+    ("XF86AudioPlay", "Play/Pause"),
+    ("XF86AudioNext", "Next Track"),
+    ("XF86AudioPrev", "Previous Track"),
+    ("XF86AudioStop", "Stop"),
+];
+
+/// `keys` as its label reads: the media keys by their names, in the new look.
+fn shown_keys(keys: &str) -> String {
+    if !widgets::nevoa() {
+        return keys.to_string();
+    }
+    keys.split(' ')
+        .map(|k| MEDIA_KEYS.iter().find(|(server, _)| *server == k).map_or(k, |(_, name)| name))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn key_recorder_button<'a>(
     caption: String,
     recording: bool,
     unbound: bool,
     full_width: bool,
-    on_press: Msg,
+    on_press: Option<Msg>,
     look: &Look,
 ) -> Element<'a, Msg> {
     let accent = look.accent;
@@ -1341,7 +1509,7 @@ fn key_recorder_button<'a>(
     let mk = move |bg: Color| {
         let mut s = widget::button::Style::new();
         s.background = Some(Background::Color(bg));
-        s.border_radius = 7.0.into();
+        s.border_radius = KEY_RADIUS.into();
         s.border_width = bw;
         s.border_color = border_col;
         s.text_color = Some(fg);
@@ -1367,6 +1535,11 @@ fn key_recorder_button<'a>(
     if full_width {
         inner = inner.center_x(Length::Fill).width(Length::Fill);
     }
+
+    // Only shown: a label, nothing to press.
+    let Some(on_press) = on_press else {
+        return widgets::plain(inner, bg_rest, Border { radius: KEY_RADIUS.into(), width: bw, color: border_col }).into();
+    };
 
     let mut btn = widget::button::custom(inner)
         .padding(0)
@@ -1820,7 +1993,75 @@ fn format_new_action(action_type: usize, target: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shown_title;
+    use super::*;
+
+    /// Under lume-comp, whose shortcuts are its own, nothing is changed from
+    /// here, and what was kept in the settings stays there, and is not shown.
+    #[test]
+    fn shortcuts_only_shown_are_not_changed() {
+        let dir = std::env::temp_dir().join(format!("lume-shortcuts-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut store = lume_settings_core::store::Store::open(dir.join("settings.json"));
+        store.allow_create();
+        let mine = |id: &str, title: &str, original: &str, keys: &str, custom| ShortcutOverride {
+            id: id.into(),
+            category: "Custom".into(),
+            title: title.into(),
+            original_keys: original.into(),
+            keys: keys.into(),
+            action: title.into(),
+            custom,
+        };
+        let kept = ShortcutOverrides {
+            items: vec![
+                mine("custom:mine:1", "Mine", "", "Super + Alt + F9", true),
+                mine("lua:x", "Toggle floating window", "Super + T or Super + Alt + Space", "Super + Alt + F8", false),
+            ],
+        };
+        kept.save(&mut store);
+        let mut ctx = Ctx { store, look: Look::new(true, Color::WHITE), goto: None, page_scroll: PageScroll::default() };
+        let (mut page, _) = Page::new(&ctx);
+        let _ = page.update(Msg::Read(keybinds::lume_comp_defaults()), &mut ctx);
+        let float = |page: &Page| page.all_entries().into_iter().find(|e| e.title == "Toggle floating window").unwrap();
+        assert_eq!((float(&page).keys.as_str(), page.custom_count), ("Super + Alt + F8", 1));
+
+        page.editable = false;
+        let _ = page.update(Msg::Read(keybinds::lume_comp_defaults()), &mut ctx);
+        assert_eq!((float(&page).keys.as_str(), page.custom_count), ("Super + T or Super + Alt + Space", 0));
+        let id = float(&page).id;
+        for msg in [Msg::StartRecord(id.clone()), Msg::ResetBind(id), Msg::DeleteCustom("custom:mine:1".into()), Msg::ResetAll, Msg::OpenNewModal] {
+            let _ = page.update(msg, &mut ctx);
+        }
+        assert!(page.recording.is_none() && !page.new_modal_open);
+        assert_eq!(ShortcutOverrides::load(&ctx.store), kept);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_media_key_is_read_by_its_name_and_found_by_both() {
+        let new = widgets::nevoa();
+        let shown = |keys: &str, name: &str| assert_eq!(shown_keys(keys), if new { name } else { keys });
+        shown("XF86AudioMicMute", "Microphone Mute");
+        shown("Super + XF86AudioNext", "Super + Next Track");
+        shown("Super + T or Super + Alt + Space", "Super + T or Super + Alt + Space");
+
+        let dir = std::env::temp_dir().join(format!("lume-shortcuts-keys-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut store = lume_settings_core::store::Store::open(dir.join("settings.json"));
+        store.allow_create();
+        let mut ctx = Ctx { store, look: Look::new(true, Color::WHITE), goto: None, page_scroll: PageScroll::default() };
+        let (mut page, _) = Page::new(&ctx);
+        let _ = page.update(Msg::Read(keybinds::lume_comp_defaults()), &mut ctx);
+        let mut found = |query: &str| {
+            page.query = query.into();
+            page.rebuild_filtered();
+            page.filtered_groups.iter().flat_map(|g| &g.entries).any(|e| e.keys == "XF86AudioMicMute")
+        };
+        assert!(found("XF86AudioMic"));
+        assert_eq!(found("microphone mute"), new);
+        assert!(!found("brightness down"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_files_capitals_are_kept_today_and_read_as_a_title_in_the_new_look() {

@@ -29,6 +29,7 @@ mod profile;
 mod pages;
 mod sections;
 mod select;
+mod sheet_focus;
 mod widgets;
 
 use std::time::Duration;
@@ -53,6 +54,10 @@ const APP_ID: &str = "org.lumeos.Settings";
 /// matches docs/settings-lume.html), subtle 1px vertical divider, 28 px search.
 const SIDEBAR_INSET: f32 = 0.0;
 const SIDEBAR_W: f32 = 248.0;
+/// Back and forward in the new look's bar, as in Files.
+const NAV_BTN: f32 = 30.0;
+/// Around the page, in the new look.
+const PAGE_PAD: f32 = 26.0;
 const SEARCH_H: f32 = widgets::TOOLBAR_H;
 const ITEM_H: f32 = 32.0;
 const NAV_PAD_X: f32 = 8.0;
@@ -543,6 +548,8 @@ impl App {
         let msg = match self.section {
             Section::Wifi => Some(PageMsg::Wifi(pages::wifi::Msg::CancelPassword)),
             Section::Displays => Some(PageMsg::Displays(pages::displays::Msg::Revert)),
+            Section::Bluetooth => self.pages.dismissal(self.section),
+            Section::Updates => self.pages.dismissal(self.section),
             Section::Appearance => Some(PageMsg::Appearance(pages::appearance::Msg::Picker(
                 color_picker::PickerMsg::Cancel,
             ))),
@@ -922,6 +929,7 @@ impl App {
     fn framed(&self) -> Element<'_, Message> {
         use lume_ui::lights::{self, Light};
         use lume_ui::shell::window::{self as frame, Event as Bar};
+        use iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         use lume_ui::symbol::{sym, symbol};
         let p = self.ctx.look.palette;
         // What is written on the bar; the bar and the page make their own.
@@ -929,7 +937,7 @@ impl App {
         let t = lume_ui::tokens::now();
         let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
             let color = if on { ink.fg } else { ink.off(ink.fg, t.control.disabled) };
-            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(t.control.height);
+            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(NAV_BTN);
             if !on {
                 return glyph.into();
             }
@@ -946,6 +954,7 @@ impl App {
         let name = |section: Section, color: Color, strong: bool| {
             lume_ui::text::styled(section.info().label, lume_ui::text::Style::Title3, strong)
                 .wrapping(iced::widget::text::Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(color))
         };
         let here = name(self.section, if self.frame_lights().active { ink.fg } else { ink.fg_subtle }, true);
@@ -963,8 +972,6 @@ impl App {
             .into(),
             None => here.into(),
         };
-        // The arrows begin a gap past where the page does.
-        let aside = SIDEBAR_W - t.window.pad_x - t.window.button - t.window.gap;
         let bar = frame::bar(self.frame_lights(), p, |event| match event {
             Bar::Lights(e) => Message::Lights(e),
             Bar::Menu => Message::WindowMenu,
@@ -972,11 +979,10 @@ impl App {
             Bar::Zoom => Message::Lights(lights::Event::Press(Light::Zoom)),
         })
         .maximized(self.maximized)
-        .start(widget::Space::new().width(aside))
-        .start(nav)
+        .nav(nav, SIDEBAR_W + PAGE_PAD)
         .tabs(title);
         // What a page leaves over its first block is its own.
-        let page = frame::page(self.page_body([0.0, 26.0, 26.0, 26.0]), true, &p);
+        let page = frame::page(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), true, &p);
         let under = widget::row::with_children(vec![self.sidebar(), page]).width(Length::Fill).height(Length::Fill);
         widget::column::with_children(vec![bar.into(), under.into()]).into()
     }
@@ -1233,7 +1239,14 @@ impl App {
                 if let PageMsg::Shortcuts(ref sm) = m {
                     self.track_shortcut_recording(sm);
                 }
+                let asked = self.pages.has_modal(self.section);
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
+                let task = match (asked, self.pages.has_modal(self.section)) {
+                    // Before a field of the sheet takes the keyboard.
+                    (false, true) if widgets::nevoa() => sheet_focus::turned().chain(sheet_focus::start()).chain(task),
+                    (true, false) if widgets::nevoa() => Task::batch([task, sheet_focus::turned()]),
+                    _ => task,
+                };
                 // A Displays picture drawn anew, or dragged (drawn as paths):
                 // the image let go of leaves the GPU now, not a minute of
                 // frames later.
@@ -1524,6 +1537,8 @@ impl Application for App {
         // opening a modal or `LumeSelect` popup never changes the root widget
         // type (which would drop the widget tree, reset `FastWheel` scroll to
         // 0, and regenerate every `LumeSelect`'s `State::id`).
+        let covered = widgets::nevoa() && self.pages.has_modal(self.section);
+        let main = sheet_focus::under(main, self.section, covered);
         let mut stack = Stack::new().push(main).width(Length::Fill).height(Length::Fill);
         if let Some(modal) = self.pages.modal(self.section, &self.ctx) {
             stack = stack.push(modal.map(Message::Page));

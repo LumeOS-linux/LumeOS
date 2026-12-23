@@ -337,9 +337,16 @@ impl Skin {
         lume_ui::shell::sheet::sheet(self.look, |_| container(content).width(width).clip(true)).width(width).view()
     }
 
+    /// The colour of the outline of the chosen window: the accent, or as near
+    /// to it as is seen on the card, whatever the user picked. Today's is the
+    /// accent as it is.
+    fn outline(&self) -> Color {
+        self.look.on_row(self.look.accent, palette::SEEN)
+    }
+
     /// The selection ring; today's glows.
     pub fn ring(&self) -> Face {
-        let ring = Face::plain(Color::TRANSPARENT, self.look.accent, crate::geo::RING_W);
+        let ring = Face::plain(Color::TRANSPARENT, self.outline(), crate::geo::RING_W);
         if self.drawn {
             return ring;
         }
@@ -357,7 +364,7 @@ impl Skin {
         let p = &self.look;
         if self.drawn {
             // On the grid the outline is the ring's, that slides.
-            let line = if chosen && matches!(place, At::Icons | At::List) { (p.accent, crate::geo::RING_W) } else { (Color::TRANSPARENT, 0.0) };
+            let line = if chosen && matches!(place, At::Icons | At::List) { (self.outline(), crate::geo::RING_W) } else { (Color::TRANSPARENT, 0.0) };
             let fill = match (chosen, hovered) {
                 (true, _) => p.control.chosen,
                 (_, true) => p.control.fill_2,
@@ -537,6 +544,58 @@ mod tests {
             assert_eq!(s.min(Over::Min(At::List)), Color::from_rgba(0.75, 0.52, 0.12, 0.78));
             assert_eq!(s.action(true, true), (Face::plain(p.danger, p.danger, 1.0), p.fg_on_accent));
             assert!(s.bubbles() && s.casts().is_none());
+        }
+    }
+
+    #[test]
+    fn the_chosen_ones_outline_is_seen_whatever_the_accent() {
+        let set = tokens::now();
+        for (dark, rgb) in [true, false].into_iter().flat_map(|d| [0x101010, 0x006ECE, 0xFFD60A, 0xFFFFFF_u32].map(|c| (d, c))) {
+            let accent = Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+            let look = Palette::new(dark, accent, 1.0);
+            let s = Skin::with(set, &look);
+            let lines = [s.ring().line, s.tile(At::Icons, true, false, 1.0).line, s.tile(At::List, true, false, 1.0).line];
+            if !set.nevoa() {
+                assert_eq!(lines, [accent; 3]);
+                continue;
+            }
+            for line in lines {
+                let has = palette::contrast(line, look.sheet.solid);
+                assert!(has >= palette::SEEN, "{rgb:06X}, dark {dark}: {has:.2}");
+            }
+            // One that is seen already stays as it was picked.
+            assert!(rgb != 0x006ECE || dark || lines == [accent; 3]);
+        }
+    }
+
+    /// On the popups' glass too, with white and with black behind it, and
+    /// what of it there was before (`--nocapture`).
+    #[test]
+    fn the_chosen_ones_outline_is_seen_on_glass() {
+        let set = tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        for (dark, opacity) in [true, false].into_iter().flat_map(|d| [0.92, 0.86, 0.7_f32].map(|o| (d, o))) {
+            for rgb in [0x101010, 0x3E86BE, 0x006ECE, 0xFFD60A, 0xF4F4F4_u32] {
+                let accent = Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+                let base = Palette::new(dark, accent, 1.0).with_popup_material(Some(opacity));
+                let s = Skin::with(set, &base.popup_look(base.popup_tone()));
+                assert_eq!(s.look.place, Place::Sheet);
+                let line = s.ring().line;
+                assert_eq!([At::Icons, At::List].map(|at| s.tile(at, true, false, 1.0).line), [line; 2]);
+                let bg = s.look.card.bg;
+                let [white, black] = [Color::WHITE, Color::BLACK].map(|behind| palette::over(behind, bg, bg.a));
+                let on = |c| [white, black].map(|sheet| palette::contrast(c, sheet));
+                let ([was_w, was_b], [now_w, now_b]) = (on(accent), on(line));
+                let [r, g, b, _] = line.into_rgba8();
+                println!(
+                    "outline {rgb:06X} -> {r:02X}{g:02X}{b:02X}, dark {dark}, {opacity}: over white {was_w:.2} -> {now_w:.2}, over black {was_b:.2} -> {now_b:.2}"
+                );
+                // Clearer than that, lume-comp holds the worst end itself.
+                let (worst, other) = if dark { (now_w, now_b) } else { (now_b, now_w) };
+                assert!(other >= palette::SEEN && (opacity < 0.9 || worst >= palette::SEEN), "{rgb:06X}, dark {dark}, {opacity}");
+            }
         }
     }
 

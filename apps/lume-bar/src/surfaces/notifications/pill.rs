@@ -67,6 +67,24 @@ pub fn footer_h() -> f32 {
     if kit::nevoa() { nevoa::FOOTER_H } else { FOOTER_H }
 }
 
+/// The upper band's height: [`PILL_H`], and on the new look the taller one a
+/// larger text needs.
+pub fn band_h() -> f32 {
+    if !kit::nevoa() {
+        return PILL_H;
+    }
+    band_for(TextStyle::Headline.line_height(), TextStyle::Callout.line_height(), TextStyle::Footnote.line_height())
+}
+
+/// The title over two lines of body, or over one and the stack's count, with
+/// the space [`PILL_H`] leaves above and below them.
+fn band_for(title: f32, body: f32, count: f32) -> f32 {
+    const AROUND: f32 = 20.0;
+    let two_lines = title + TEXT_GAP + 2.0 * body;
+    let counted = title + TEXT_GAP + body + TEXT_GAP + count;
+    PILL_H.max(AROUND + two_lines.max(counted))
+}
+
 /// The corners of a card's icon.
 fn icon_radius() -> f32 {
     if kit::nevoa() { nevoa::icon_radius() } else { ICON_RADIUS }
@@ -93,6 +111,8 @@ const ICON_RADIUS: f32 = 9.0;
 const MAIN_PAD_V: f32 = 9.0;
 const MAIN_PAD_H: f32 = 11.0;
 const MAIN_GAP: f32 = 9.0;
+/// Between the lines of a card.
+const TEXT_GAP: f32 = 2.0;
 const MEDIA_THUMB: f32 = 42.0;
 const MEDIA_RADIUS: f32 = 8.0;
 const CLOSE_SIZE: f32 = 20.0;
@@ -175,7 +195,7 @@ pub fn has_footer(n: &Notification) -> bool {
 
 /// Inner card height (excluding `CLOSE_OVERHANG`), used to align stacked back blades.
 pub fn card_inner_height(n: &Notification) -> f32 {
-    PILL_H + if has_footer(n) { footer_h() } else { 0.0 }
+    band_h() + if has_footer(n) { footer_h() } else { 0.0 }
 }
 
 /// Total vertical footprint of one collapsed card (including the 6 px top overhang
@@ -339,14 +359,15 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         if hint_factor < 0.995 {
             // Smoothly release the footnote line's height while it dissolves so
             // title + body glide softly into vertical center with zero snap.
-            let h = (13.0 * hint_factor).max(1.0);
+            let line_h = if kit::nevoa() { TextStyle::Footnote.line_height() } else { 13.0 };
+            let h = (line_h * hint_factor).max(1.0);
             text_col.push(container(hint_text).height(h).clip(true).width(Length::Fill).into());
         } else {
             text_col.push(hint_text.into());
         }
     }
 
-    let center_block = widget::column::with_children(text_col).spacing(2).width(Length::Fill);
+    let center_block = widget::column::with_children(text_col).spacing(TEXT_GAP).width(Length::Fill);
 
     // ===== ZONE 3: Optional 42×42 right media slot (Screenshot thumb / Color swatch) =====
     let mut main_items: Vec<Element<'a, M>> = vec![left_icon, center_block.into()];
@@ -366,7 +387,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     } else {
         container(main_row)
             .width(Length::Fill)
-            .height(Length::Fixed(PILL_H))
+            .height(Length::Fixed(band_h()))
             .align_y(Alignment::Center)
             .clip(true)
             .into()
@@ -1616,6 +1637,23 @@ mod tests {
         assert_eq!(next_turn([at, at + 20_000, at - NOW_MS].into_iter(), clock), Some(Duration::from_secs(10)));
         assert_eq!(next_turn([at - NOW_MS, at - 5 * NOW_MS].into_iter(), clock), None);
         assert_eq!(next_turn(std::iter::empty(), clock), None);
+    }
+
+    /// Every size of text Settings offers, with the lines of the tokens.
+    #[test]
+    fn the_band_holds_its_lines_at_every_text_size() {
+        for half in 21..=36 {
+            let size = half as f32 / 2.0;
+            let line = |style: TextStyle| (style.token(lume_ui::tokens::now()).line * size / 13.0).round();
+            let (title, body, count) = (line(TextStyle::Headline), line(TextStyle::Callout), line(TextStyle::Footnote));
+            let band = band_for(title, body, count);
+            if size <= 13.0 {
+                assert_eq!(band, PILL_H, "at {size}");
+            }
+            let inside = band - 2.0 * MAIN_PAD_V;
+            assert!(title + 2.0 + 2.0 * body <= inside, "two lines at {size}");
+            assert!(title + 2.0 + body + 2.0 + count <= inside, "a line and the count at {size}");
+        }
     }
 
     #[test]

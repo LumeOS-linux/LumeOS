@@ -170,12 +170,14 @@ pub fn capsule<M: Clone + 'static>(look: &Look, symbol: &'static str, size: f32,
 
 /// The title over the list, on a small sheet: it reads on any wallpaper.
 pub fn title<'a, M: 'a>(look: &Look, label: &'a str) -> Element<'a, M> {
+    const H: f32 = 30.0;
     let label = text(label)
         .size(lume_ui::text::px(15.0))
         .font(cosmic::font::bold())
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(look.fg));
-    card(look, container(label).height(30).padding([0, 13]).align_y(Alignment::Center), 15.0, Length::Shrink, false)
+    let label = container(label).height(H).padding([0, 13]).align_y(Alignment::Center);
+    card(look, label, H / 2.0, Length::Shrink, false)
 }
 
 /// A group's name over its cards, on a small sheet: the centre opens over
@@ -231,19 +233,35 @@ pub fn icon_plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, side: f32, fill
         .into()
 }
 
-/// The cards behind a group's: the first whole, the second fainter. Each
+/// What the `depth`-th card behind another is shaded with, a third of the
+/// `shadow` of a sheet for each step, two at most: as opaque as the front
+/// one, it is told from it by its line, its own shadow and this.
+pub fn depth_shade(shadow: Color, depth: usize) -> Color {
+    Color { a: shadow.a * depth.min(2) as f32 / 3.0, ..shadow }
+}
+
+/// The cards behind a group's, each a step deeper than the one before. Each
 /// shows `peek` of its foot, and no more is drawn: through the glass of the
 /// card before it, all of it would be seen.
 pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool, peek: f32) -> Element<'a, M> {
     let space = widget::Space::new().width(Length::Fill).height(height);
-    let blade = card(look, space, tokens::now().menu.card_radius, Length::Fill, false);
-    let blade = if second { widget::motion(blade).opacity(0.75).into() } else { blade };
+    let deep = grounded(look, atop(depth_shade(look.sheet.shadow, if second { 2 } else { 1 }), ground(look)));
+    let blade = card(&deep, space, tokens::now().menu.card_radius, Length::Fill, false);
     Element::new(Foot { content: blade, shown: peek + FOOT_UNDER })
 }
 
 /// How far under the card before it a foot begins: as much as that one's
 /// corners leave open where the foot's side comes down.
 pub const FOOT_UNDER: f32 = 3.0;
+
+/// [`FOOT_UNDER`] for a card `inset` px narrower on each side than the one
+/// before it, as it slides out: it begins where its side meets that one's
+/// round corner, so that its cut top is never seen beside it.
+pub fn foot_under(inset: f32) -> f32 {
+    let r = card_radius();
+    let beside = (r - inset).clamp(0.0, r);
+    (r - (r * r - beside * beside).sqrt()).max(FOOT_UNDER)
+}
 
 /// The last `shown` of `content`, which only looks: nothing in it is pressed.
 struct Foot<'a, M> {
@@ -291,6 +309,19 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Foot<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cards_cut_top_stays_under_the_round_corner_before_it() {
+        let r = card_radius();
+        assert_eq!(foot_under(super::super::pill::PEEK_INSET), FOOT_UNDER, "at rest");
+        assert_eq!(foot_under(0.0), r);
+        for inset in 0..=r as i32 {
+            let inset = inset as f32;
+            let up = r - foot_under(inset);
+            let corner = r - (r * r - up * up).sqrt();
+            assert!(corner <= inset + 0.01, "{inset}: the corner leaves {corner} open");
+        }
+    }
 
     #[test]
     fn an_apps_name_beside_a_long_title_is_left_out() {

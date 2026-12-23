@@ -142,11 +142,35 @@ macro_rules! pages {
                 match section {
                     Section::Wifi => self.wifi.as_ref().is_some_and(|p| p.modal_open()),
                     Section::Displays => self.displays.as_ref().is_some_and(|p| p.confirming()),
+                    Section::Bluetooth => self.bluetooth.as_ref().is_some_and(|p| p.modal_open()),
+                    Section::Updates => self.updates.as_ref().is_some_and(|p| p.modal_open()),
                     Section::Appearance => self.appearance.as_ref().is_some_and(|p| p.picker_open()),
                     Section::Decorations => self.decorations.as_ref().is_some_and(|p| p.picker_open()),
                     Section::Devices => self.devices.as_ref().is_some_and(|p| p.modal_open()),
                     Section::Shortcuts => self.shortcuts.as_ref().is_some_and(|p| p.modal_open()),
                     _ => false,
+                }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn stage(&mut self, section: Section, which: &str) {
+                match section {
+                    Section::Wifi => self.wifi.as_mut().unwrap().stage(which),
+                    Section::Bluetooth => self.bluetooth.as_mut().unwrap().stage(which),
+                    Section::Updates => self.updates.as_mut().unwrap().stage(which),
+                    Section::Displays => self.displays.as_mut().unwrap().stage(which),
+                    Section::Devices => self.devices.as_mut().unwrap().stage(which),
+                    Section::Shortcuts => self.shortcuts.as_mut().unwrap().stage(which),
+                    _ => {}
+                }
+            }
+
+            /// What Escape says to the question `section` has over it.
+            pub fn dismissal(&self, section: Section) -> Option<PageMsg> {
+                match section {
+                    Section::Bluetooth => self.bluetooth.as_ref().and_then(|p| p.dismissal()).map(PageMsg::Bluetooth),
+                    Section::Updates => self.updates.as_ref().and_then(|p| p.dismissal()).map(PageMsg::Updates),
+                    _ => None,
                 }
             }
 
@@ -175,6 +199,16 @@ macro_rules! pages {
                         .as_ref()
                         .and_then(|p| p.modal_overlay(&ctx.look))
                         .map(|el| el.map(PageMsg::Wifi)),
+                    Section::Bluetooth => self
+                        .bluetooth
+                        .as_ref()
+                        .and_then(|p| p.modal_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Bluetooth)),
+                    Section::Updates => self
+                        .updates
+                        .as_ref()
+                        .and_then(|p| p.modal_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Updates)),
                     Section::Displays => self
                         .displays
                         .as_ref()

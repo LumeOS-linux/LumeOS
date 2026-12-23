@@ -2,6 +2,8 @@
 //! search keywords, the glyph of its tile (an SF Symbol, else a WhiteSur
 //! symbolic) and the tile's color.
 
+use crate::pages::decorations::{Unread, shown};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Group {
     /// Wi-Fi, Bluetooth, Network, Power (Tahoe's first block).
@@ -169,7 +171,17 @@ impl Info {
     /// Search by label or keyword, case-insensitive substring.
     pub fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
-        q.is_empty() || self.label.to_lowercase().contains(&q) || self.keywords.iter().any(|k| k.contains(&q))
+        q.is_empty() || self.label.to_lowercase().contains(&q) || self.keywords.iter().any(|k| k.contains(&q) && found_by(k, shown))
+    }
+}
+
+/// Whether the search goes by `keyword`: not by one of a control that no page
+/// shows, by `shown`.
+fn found_by(keyword: &str, shown: impl Fn(Unread) -> bool) -> bool {
+    match keyword {
+        "hover" | "raise" => shown(Unread::Focus),
+        "numlock" => shown(Unread::NumLock),
+        _ => true,
     }
 }
 
@@ -188,6 +200,18 @@ pub fn filtered(query: &str) -> Vec<(Group, Vec<&'static Info>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the compositor does nothing with a control, its page is not found
+    /// by it; the words are of the pages all the same.
+    #[test]
+    fn a_control_that_is_not_shown_is_not_found() {
+        for (word, control) in [("hover", Unread::Focus), ("raise", Unread::Focus), ("numlock", Unread::NumLock)] {
+            assert!(ALL.iter().any(|i| i.keywords.contains(&word)), "{word}");
+            assert!(found_by(word, |_| true));
+            assert!(!found_by(word, |asked| asked != control), "{word}");
+        }
+        assert!(found_by("border", |_| false));
+    }
 
     #[test]
     fn search_by_keyword_and_label() {

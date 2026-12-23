@@ -1206,6 +1206,9 @@ impl Page {
         if !self.confirming {
             return None;
         }
+        if widgets::nevoa() {
+            return Some(self.confirm_sheet(look));
+        }
         let dark = look.dark;
         let accent = look.accent;
 
@@ -1330,13 +1333,7 @@ impl Page {
             .spacing(8)
             .width(Length::Fill);
 
-        let secs_lbl = if self.confirm_left == 1 {
-            tr("Volta sozinho em 1 segundo.", "Reverting automatically in 1 second.").to_string()
-        } else if pt() {
-            format!("Volta sozinho em {} segundos.", self.confirm_left)
-        } else {
-            format!("Reverting automatically in {} seconds.", self.confirm_left)
-        };
+        let secs_lbl = self.countdown_words();
         let body = widget::column::with_children(vec![
             badge.into(),
             widget::Space::new().height(6).into(),
@@ -1380,6 +1377,43 @@ impl Page {
             })));
         // Absorb stray clicks/scrolls behind the modal so the page underneath stays intact.
         Some(mouse_area(backdrop).on_press(Msg::Release).into())
+    }
+
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.confirming = which == "telas";
+        self.confirm_left = 9;
+    }
+
+    fn countdown_words(&self) -> String {
+        if self.confirm_left == 1 {
+            tr("Volta sozinho em 1 segundo.", "Reverting automatically in 1 second.").to_string()
+        } else if pt() {
+            format!("Volta sozinho em {} segundos.", self.confirm_left)
+        } else {
+            format!("Reverting automatically in {} seconds.", self.confirm_left)
+        }
+    }
+
+    /// The new look's question, with what is left of the time under it. A
+    /// press outside it answers nothing.
+    fn confirm_sheet<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
+        use lume_ui::shell::button::Kind;
+        let h = lume_ui::tokens::now().slider.track_height;
+        let end = Border { radius: (h / 2.0).into(), ..Default::default() };
+        let left = self.confirm_left.min(CONFIRM_SECONDS) as u16;
+        let part = |color: Color, seconds: u16| -> Option<Element<'a, Msg>> {
+            (seconds > 0).then(|| plain(widget::Space::new(), color, end).width(Length::FillPortion(seconds)).height(h).into())
+        };
+        let gone = Color::TRANSPARENT;
+        let time = widget::row::with_capacity(2).push_maybe(part(look.accent, left)).push_maybe(part(gone, CONFIRM_SECONDS as u16 - left));
+        let time = plain(time, look.palette.control.line, end).width(Length::Fill).height(h);
+        let body = widget::column::with_children(vec![widgets::sheet_says(self.countdown_words(), look), time.into()]).spacing(12);
+        let ask = widgets::question(crate::sections::Section::Displays, tr("Manter estes ajustes de tela?", "Keep these display settings?"), body, look)
+            .action(widgets::sheet_button(tr("Reverter", "Revert"), Kind::Neutral, Some(Msg::Revert), look))
+            .action(widgets::sheet_button(tr("Manter", "Keep Changes"), Kind::Primary, Some(Msg::Keep), look));
+        widgets::sheet(ask, None, 1.0, look)
     }
 
     /// Under the table: the selected screen, its connector and state, and
@@ -1919,7 +1953,9 @@ impl Page {
             is(Tone::Dock, "Dock Trigger Zone", "— reveals Dock".into()),
             is(Tone::Pass, "Pass-Through Zone", format!("— crosses freely to {lower}")),
         ])
-        .spacing(16);
+        .spacing(16)
+        .wrap()
+        .vertical_spacing(4.0);
 
         let col = widget::column::with_children(vec![
             header.into(),
@@ -2339,6 +2375,8 @@ struct Stage {
     page: Color,
     main: Color,
     knob: Color,
+    /// The mark on a handle, light in both themes.
+    grip: Color,
     shade: Color,
 }
 
@@ -2356,6 +2394,7 @@ impl Stage {
             page,
             main: Tone::Dock.ink(look, page),
             knob: c.knob_base,
+            grip: Look::new(false, look.accent).palette.on_soft(look.accent, c.knob_base),
             shade: c.shadow,
         }
     }
@@ -2729,11 +2768,11 @@ impl DockTopologyCanvas {
         }
         for (i, x) in [(0u8, xa), (1, xb)] {
             let (w, h) = if held == Some(i) { (16.0, 24.0) } else { (14.0, 22.0) };
-            let x = x.clamp(s.x + w / 2.0, s.x + s.width - w / 2.0);
+            let x = x.clamp(s.x + w / 2.0, (s.x + s.width - w / 2.0).max(s.x + w / 2.0));
             let (left, top) = (x - w / 2.0, s.y - h / 2.0);
             frame.fill(&art::rr(left - 0.5, top + 0.5, w + 1.0, h + 1.0, 5.5), stage.shade);
             frame.fill(&art::rr(left, top, w, h, 5.0), stage.knob);
-            frame.fill(&art::rr(x - 1.0, s.y - 5.0, 2.0, 10.0, 1.0), stage.dock);
+            frame.fill(&art::rr(x - 1.0, s.y - 5.0, 2.0, 10.0, 1.0), stage.grip);
         }
     }
 }
@@ -3048,7 +3087,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
                     let is_drag = dragging == Some(idx);
                     let hw = if is_drag { 16.0 } else { 14.0 };
                     let hh = if is_drag { 24.0 } else { 22.0 };
-                    let hx = hx_raw.clamp(s.x + hw * 0.5, s.x + s.width - hw * 0.5);
+                    let hx = hx_raw.clamp(s.x + hw * 0.5, (s.x + s.width - hw * 0.5).max(s.x + hw * 0.5));
                     let rx = hx - hw * 0.5;
                     let ry = s.y - hh * 0.5;
 
@@ -3213,6 +3252,140 @@ mod tests {
         }
         assert!(!on(aside(), stage()).beside());
         assert!(!on(over(), None).beside());
+    }
+
+    /// No arrangement of screens takes the page down, in either look: one
+    /// under the other, side by side, tiny, over each other, or a single one.
+    #[test]
+    fn any_arrangement_of_screens_is_drawn() {
+        use cosmic::iced::core::renderer::Headless;
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+        let theme = cosmic::Theme::dark();
+        let look = Look::new(true, Color::WHITE);
+
+        // The same numbers in every run.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut upto = move |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as i32
+        };
+        let (mut edges, mut narrow) = (0, 0);
+        for round in 0..600 {
+            let kind = round % 5;
+            let count = if kind == 4 { 1 } else { 2 + upto(5) };
+            let mut monitors: Vec<hypr::Monitor> = Vec::new();
+            for i in 0..count {
+                let (w, h) = if kind == 2 || upto(4) == 0 { (1 + upto(200), 1 + upto(200)) } else { (640 + upto(7000), 360 + upto(7000)) };
+                let scale = [0.0, 0.5, 1.0, 16.0 / 15.0, 1.5, 3.0][upto(6) as usize];
+                let (x, y) = monitors.last().map_or((0, 0), |last| {
+                    let (lw, lh) = last.logical_size();
+                    match kind {
+                        1 => (last.x + lw as i32, upto(400) - 200),
+                        3 => (upto(3000) - 1500, upto(3000) - 1500),
+                        _ => (last.x + upto(41) - 20, last.y + lh as i32),
+                    }
+                });
+                monitors.push(hypr_mon(&format!("DP-{i}"), x, y, w, h, scale));
+            }
+            for preset in [EdgePreset::NonOverlap, EdgePreset::CenterDock] {
+                let _ = preset.bounds(&monitors);
+            }
+            let bounds = Rectangle::new(Point::new(20.0, 30.0), Size::new([0.0, 40.0, 300.0, 620.0, 1400.0][upto(5) as usize], TOPOLOGY_CANVAS_H));
+            let stages = [None, Some(Stage::of(&look, None, art::Pass::Under)), Some(Stage::of(&look, None, art::Pass::Over))];
+            for new in stages {
+                let c = DockTopologyCanvas {
+                    active_outputs: monitors.iter().map(|m| m.name.clone()).collect(),
+                    monitors: monitors.clone(),
+                    dock_cfg: DockConfig {
+                        split_edge: true,
+                        auto_sidebar_below: false,
+                        primary_position: DockPosition::Bottom,
+                        edge_handle_a: upto(101) as f32,
+                        edge_handle_b: upto(101) as f32,
+                        edge_dock_inside: upto(2) == 0,
+                        ..Default::default()
+                    },
+                    hover_pct: (upto(2) == 0).then(|| upto(101) as f32),
+                    dark: true,
+                    accent: look.accent,
+                    fg: look.fg,
+                    fg_subtle: look.fg_subtle,
+                    card_bg: look.card_bg,
+                    card_edge: look.card_edge,
+                    content_bg: look.content_bg,
+                    new,
+                };
+                let mut at = Point::new(bounds.x + upto(1400) as f32, bounds.y + upto(280) as f32);
+                if let Some(seam) = c.active_seam(bounds.size()) {
+                    edges += 1;
+                    narrow += usize::from(seam.width < 14.0);
+                    // On a handle: it is taken and moved.
+                    at = Point::new(bounds.x + c.handle_positions(&seam).0, bounds.y + seam.y);
+                }
+                let mut state = Topology::default();
+                let pointer = mouse::Cursor::Available(at);
+                for event in [
+                    mouse::Event::ButtonPressed(mouse::Button::Left),
+                    mouse::Event::CursorMoved { position: at },
+                    mouse::Event::ButtonReleased(mouse::Button::Left),
+                ] {
+                    let _ = canvas::Program::update(&c, &mut state, &Event::Mouse(event), bounds, pointer);
+                    let _ = canvas::Program::mouse_interaction(&c, &state, bounds, pointer);
+                    let _ = canvas::Program::draw(&c, &state, &renderer, &theme, bounds, pointer);
+                }
+            }
+
+            // The arrangement's table, as paths and as the image it is at rest.
+            let rects = DockTopologyCanvas {
+                monitors: monitors.clone(),
+                dock_cfg: DockConfig::default(),
+                active_outputs: Vec::new(),
+                hover_pct: None,
+                dark: true,
+                accent: look.accent,
+                fg: look.fg,
+                fg_subtle: look.fg_subtle,
+                card_bg: look.card_bg,
+                card_edge: look.card_edge,
+                content_bg: look.content_bg,
+                new: None,
+            }
+            .monitor_rects(bounds.size())
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>();
+            let table = Table {
+                screens: rects
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, rect)| TableScreen {
+                        rect,
+                        label: "Built-in Display".into(),
+                        sub: "1920 × 1200 · 1.5×".into(),
+                        num: i + 1,
+                        main: i == 0,
+                        state: [art::ScreenState::On, art::ScreenState::Mirror, art::ScreenState::Off][upto(3) as usize],
+                        selected: upto(2) == 0,
+                    })
+                    .collect(),
+                pal: art::Palette::of(&look),
+                wall: None,
+                held_bar: None,
+                moving: false,
+                pass: art::Pass::Over,
+            };
+            let _ = canvas::Program::draw(&table, &Default::default(), &renderer, &theme, bounds, mouse::Cursor::Unavailable);
+            // A few: each is every pixel of it.
+            if round % 10 < 5 && round < 100 {
+                let raster = art::Raster::<Table>::default();
+                let _ = raster.draw(&renderer, bounds.size(), table.clone(), |frame, pass| table.paint(frame, bounds.size(), pass));
+            }
+        }
+        // It went where an edge is thinner than its handles, and where it is not.
+        assert!(narrow > 50 && edges - narrow > 50, "{narrow} thin edges of {edges}");
     }
 
     #[test]

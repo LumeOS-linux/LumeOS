@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for a LumeOS login screen that gave up
+
+[Path]
+PathExists=/run/lume-greeter/rescue
+Unit=lume-greeter-rescue.service
+
+[Install]
+WantedBy=graphical.target

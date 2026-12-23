@@ -1,6 +1,14 @@
 [terminal]
 vt = 1
 
+[general]
+# lume-login-session sources the user's profile through their login shell, as
+# SDDM does; /bin/sh sourcing it first would do it twice.
+source_profile = false
+# /etc/pam.d/lume-login: login's stack plus the keyring.
+service = "lume-login"
+
 [default_session]
-command = "/usr/local/bin/lume-greeter-session"
+command = "/usr/local/lib/lumeos/lume-greeter-session"
 user = "greeter"
+service = "lume-greeter"

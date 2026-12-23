@@ -288,7 +288,7 @@ pub trait Surface: Default + 'static {
         Task::none()
     }
     /// Whether its layer follows a card that no longer fits in it, on
-    /// `Cx::remeasure`. Only for one with an [`Surface::anchor`] whose card
+    /// `Cx::remeasure`, and a smaller one stays in the middle of it. Only for one with an [`Surface::anchor`] whose card
     /// takes another list while open: a layer blinks as it is resized.
     const GROWS: bool = false;
     /// Asked to open, before the host reads its size: what the size depends
@@ -316,6 +316,11 @@ pub trait Surface: Default + 'static {
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<'_, '_>) -> Task<Self::Msg>;
     /// The card's content (the host draws the card around it).
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Self::Msg>;
+    /// The same on `screen`: for one whose copies ([`SurfaceMonitor::All`])
+    /// are laid out each for its own monitor.
+    fn view_for<'a>(&'a self, shared: &Shared<'a>, _screen: &Screen) -> Element<'a, Self::Msg> {
+        self.view(shared)
+    }
     /// The surface's own subscriptions; `open` says whether it is shown, so
     /// anything costly runs only then.
     fn subscription(&self, _open: bool) -> Subscription<Self::Msg> {
@@ -807,6 +812,16 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Popov
     }
 }
 
+/// A copy of an open surface on another output, with its own `Host::inset`,
+/// `layer` and `drop`: the card is as big as each screen lets it.
+struct Mirror {
+    id: window::Id,
+    screen: Screen,
+    inset: f32,
+    layer: (u32, u32),
+    drop: f32,
+}
+
 /// A surface's window and motion.
 ///
 /// The window is made once (on the first open, or by the preload) and then
@@ -820,15 +835,16 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Popov
 struct Host {
     /// The window and the output it is on.
     window: Option<(window::Id, String)>,
-    /// Mirrored windows on secondary outputs when `Surface::monitor()` is `All`:
-    /// `(window_id, output_name, inset, screen)`.
-    extra_windows: Vec<(window::Id, String, f32, Screen)>,
+    /// Mirrored windows on secondary outputs when `Surface::monitor()` is `All`.
+    extra_windows: Vec<Mirror>,
     /// None when closed (parked or never made).
     reveal: Option<Reveal>,
     /// The card's left edge in its surface.
     inset: f32,
     /// The layer's size since the open.
     layer: (u32, u32),
+    /// How far down a card grown smaller sits in it ([`Surface::GROWS`]).
+    drop: f32,
     /// The animations' setting at the open (the restarted clock's).
     animated: bool,
     /// A menu's motion, not a popup's (Surface::MENU).
@@ -902,7 +918,7 @@ impl Host {
 
     /// Its window and the mirrored ones.
     fn window_ids(&self) -> Vec<window::Id> {
-        self.id().into_iter().chain(self.extra_windows.iter().map(|w| w.0)).collect()
+        self.id().into_iter().chain(self.extra_windows.iter().map(|w| w.id)).collect()
     }
 }
 
@@ -1037,13 +1053,13 @@ impl<S: Surface> Slot<S> {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Message> {
-        self.view_on(shared, self.host.screen.as_ref(), self.host.inset, true)
+        self.view_on(shared, self.host.screen.as_ref(), self.host.inset, self.host.drop, true)
     }
 
-    fn view_on<'a>(&'a self, shared: &Shared<'a>, screen: Option<&Screen>, inset: f32, primary: bool) -> Element<'a, Message> {
+    fn view_on<'a>(&'a self, shared: &Shared<'a>, screen: Option<&Screen>, inset: f32, drop: f32, primary: bool) -> Element<'a, Message> {
         let wrap = self.wrap;
         let width = screen.map_or(S::WIDTH, |s| self.surface.width(shared, s));
-        let content = self.surface.view(shared).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
+        let content = screen.map_or_else(|| self.surface.view(shared), |s| self.surface.view_for(shared, s)).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
         let card: Element<'a, Message> = if S::FRAMELESS {
             container(content).width(width).into()
         } else {
@@ -1063,7 +1079,7 @@ impl<S: Surface> Slot<S> {
                 .into()
         } else {
             container(card)
-                .padding(Padding { top: top_pad(S::PLACEMENT), left: inset, right: 0.0, bottom: 0.0 })
+                .padding(Padding { top: top_pad(S::PLACEMENT) + drop, left: inset, right: 0.0, bottom: 0.0 })
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -1482,7 +1498,7 @@ impl Registry {
                 if let Some((id, _)) = s.host_mut().window.take() {
                     tasks.push(destroy_layer_surface(id));
                 }
-                for (id, _, _, _) in s.host_mut().extra_windows.drain(..) {
+                for Mirror { id, .. } in s.host_mut().extra_windows.drain(..) {
                     tasks.push(destroy_layer_surface(id));
                 }
             }
@@ -1538,10 +1554,13 @@ impl Registry {
         match event {
             Event::Request(r) => self.request(r, shared.config.island_enabled, env),
             Event::Ipc(verb, name) => {
+                // A shortcut is not the click that came with the rest.
+                self.hovered = None;
                 let request = match (verb.as_str(), Registry::resolve(&name)) {
                     ("close-all", _) => Request::CloseAll,
-                    ("toggle", Some(n)) => Request::Toggle(n, None),
-                    ("open", Some(n)) => Request::Open(n, None),
+                    // The Log Out card reads before it opens (logout.rs): below.
+                    ("toggle", Some(n)) if n != "logout" || self.is_open(n) => Request::Toggle(n, None),
+                    ("open", Some(n)) if n != "logout" => Request::Open(n, None),
                     ("close", Some(n)) => Request::Close(n),
                     // A popup's tone by hand (`lume-bar msg tone-dark lume_wifi_island`),
                     // by the same one way in lume-comp's measured tone is to use (`tone`).
@@ -1624,6 +1643,9 @@ impl Registry {
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
+                if fx.close {
+                    self.rest_over(Some(name));
+                }
                 if !fx.open {
                     self.reach = if fx.close {
                         Reach::Only(self.close_reach(name))
@@ -1717,6 +1739,7 @@ impl Registry {
                 }
             }
             Event::Scrim => {
+                self.hovered = None;
                 self.place_gen = self.place_gen.wrapping_add(1);
                 if !self.press.down {
                     self.press.down = true;
@@ -1801,6 +1824,8 @@ impl Registry {
                 n
             }
         };
+        // Whatever is asked, the rest is answered once: the next click is a click.
+        let rested = self.hovered.take();
         let (name, widget) = match request {
             Request::CloseAll => {
                 self.place_gen = self.place_gen.wrapping_add(1);
@@ -1808,13 +1833,19 @@ impl Registry {
             }
             Request::Close(n) => {
                 let n = norm(n);
-                self.place_gen = self.place_gen.wrapping_add(1);
+                self.cancel_placing(n);
                 self.reach = Reach::Only(self.close_reach(n));
                 return self.close(n);
             }
             Request::Toggle(n, _) if self.is_open(norm(n)) => {
                 let n = norm(n);
-                self.place_gen = self.place_gen.wrapping_add(1);
+                // The first click after the pointer's rest opened it: it is
+                // the same opening, not a second click (F82).
+                if rested == Some(n) {
+                    self.reach = Reach::Nothing;
+                    return Task::none();
+                }
+                self.cancel_placing(n);
                 if n == "island" {
                     // Back into its pill, as with a click outside: no state
                     // changes here; `Msg::Close` drives the morph and reach.
@@ -2036,7 +2067,7 @@ impl Registry {
         if let Some((old, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(old));
         }
-        for (old, _, _, _) in slot.host_mut().extra_windows.drain(..) {
+        for Mirror { id: old, .. } in slot.host_mut().extra_windows.drain(..) {
             tasks.push(destroy_layer_surface(old));
         }
         let id = window::Id::unique();
@@ -2059,7 +2090,7 @@ impl Registry {
                 let extra_id = window::Id::unique();
                 tasks.push(get_layer_surface(slot.mirror_layer(extra_id, wl.clone(), (etop, eleft, einset, (esw, esh)))));
                 tasks.extend(bare.then(|| no_glass(extra_id)));
-                slot.host_mut().extra_windows.push((extra_id, scr.name.clone(), einset, scr.clone()));
+                slot.host_mut().extra_windows.push(Mirror { id: extra_id, screen: scr.clone(), inset: einset, layer: (esw, esh), drop: 0.0 });
             }
         }
         let origin = match slot.placement() {
@@ -2072,6 +2103,7 @@ impl Registry {
         host.keyboard_on = own_keys;
         host.inset = inset;
         host.layer = (sw, sh);
+        host.drop = 0.0;
         host.origin = origin;
         host.pivot = Point::new(inset + w / 2.0, pad);
         let card_h = if host.card_h > 0.0 { host.card_h } else { (sh as f32 - pad - below).max(1.0) };
@@ -2135,6 +2167,7 @@ impl Registry {
     /// successor never set them off, and they stayed whole, taking clicks,
     /// till their time ran out).
     pub fn close(&mut self, name: &str) -> Task<Message> {
+        self.rest_over(Some(name));
         let along = if self.slot(name).is_some_and(|s| s.modal()) { self.waiting_away() } else { Task::none() };
         Task::batch([along, self.close_one(name)])
     }
@@ -2313,6 +2346,30 @@ impl Registry {
     /// An applet's card is open.
     pub fn applet_open(&self) -> bool {
         self.slots().into_iter().any(|s| s.host().is_open() && is_applet(s.name(), s.placement(), s.modal(), s.menu()))
+    }
+
+    /// The pointer rested on `name`'s pill, which opened its card: the first
+    /// click on the pill after that is the same opening and keeps the card,
+    /// however late it comes; the second one closes it. The pointer leaving
+    /// the pill ([`Registry::rest_over`]), any other request, a shortcut, a
+    /// tap outside or the card closing forgets it.
+    pub fn hovered(&mut self, name: &'static str) {
+        self.hovered = Some(name);
+    }
+
+    /// The pointer left `name`'s pill (None: the bar): its rest is over.
+    pub fn rest_over(&mut self, name: Option<&str>) {
+        if name.is_none_or(|n| self.hovered == Some(n)) {
+            self.hovered = None;
+        }
+    }
+
+    /// `name` closes: if its bounds are in flight, they open nothing.
+    fn cancel_placing(&mut self, name: &'static str) {
+        if self.placing == Some(name) {
+            self.place_gen = self.place_gen.wrapping_add(1);
+            self.placing = None;
+        }
     }
 
     /// With an applet's card open, the pointer over another applet's pill
@@ -2572,40 +2629,48 @@ impl Registry {
     /// The open layers of `name`, resized and put back in their place when
     /// its card no longer fits in them ([`Surface::GROWS`]), even if only by its
     /// height: three windows make a narrower but taller card than four. One
-    /// that fits leaves them as they are.
+    /// that fits leaves them as they are, in the middle of them: a layer blinks
+    /// as it is resized.
     fn grow(&mut self, name: &'static str, shared: &Shared) -> Task<Message> {
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let host = slot.host();
         let (Some(screen), Some(id)) = (host.screen.clone(), host.id()) else { return Task::none() };
-        let (had, open) = (host.layer, host.is_open());
-        let size = slot.size(shared, Some(&screen));
-        if !slot.grows() || !open || (size.0 <= had.0 && size.1 <= had.1) {
+        if !slot.grows() || !host.is_open() {
             return Task::none();
         }
+        let layers: Vec<_> = std::iter::once((id, screen, host.layer))
+            .chain(host.extra_windows.iter().map(|w| (w.id, w.screen.clone(), w.layer)))
+            .collect();
         let (side, below) = bleed();
         let pad = top_pad(slot.placement());
-        let extras = slot.host().extra_windows.iter().map(|(id, _, _, screen)| (*id, screen.clone()));
-        let layers: Vec<_> = std::iter::once((id, screen)).chain(extras).collect();
         let mut tasks = Vec::new();
-        for (i, (id, screen)) in layers.into_iter().enumerate() {
+        for (i, (id, screen, had)) in layers.into_iter().enumerate() {
             let Some(at) = slot.anchor(&screen) else { continue };
             let w = slot.width(shared, &screen);
             let (sw, sh) = slot.size(shared, Some(&screen));
+            // Each on its own: another list may still fit on one screen alone.
+            let fits = sw <= had.0 && sh <= had.1;
+            let drop = if fits { ((had.1 - sh) as f32 / 2.0).round() } else { 0.0 };
             let card_x = at.x.clamp(EDGE, (screen.width - w - EDGE).max(EDGE));
-            let left = (card_x - side).max(0.0).round();
+            // The card the layer was made for was in the middle, as this one.
+            let layer_x = if fits { ((screen.width - (had.0 as f32 - 2.0 * side)) / 2.0).round() } else { card_x };
+            let left = (layer_x - side).max(0.0).round();
             let top = (at.y - pad).max(BAR_H).round();
             let inset = card_x - left;
-            tasks.push(set_margin(id, top as i32, 0, 0, left as i32));
-            tasks.push(set_size(id, Some(sw), Some(sh)));
+            let layer = if fits { had } else { (sw, sh) };
+            if !fits {
+                tasks.push(set_margin(id, top as i32, 0, 0, left as i32));
+                tasks.push(set_size(id, Some(sw), Some(sh)));
+            }
             let host = slot.host_mut();
             if i == 0 {
-                host.inset = inset;
-                host.pivot = Point::new(inset + w / 2.0, pad);
-                host.layer = (sw, sh);
+                (host.inset, host.layer, host.drop) = (inset, layer, drop);
+                host.pivot = Point::new(inset + w / 2.0, pad + drop);
             } else {
+                let copy = &mut host.extra_windows[i - 1];
+                (copy.inset, copy.layer, copy.drop) = (inset, layer, drop);
                 // Never measured, unlike the first one's.
-                host.extra_windows[i - 1].2 = inset;
-                let card = Rectangle::new(Point::new(inset, pad), Size::new(w, (sh as f32 - pad - below).max(1.0)));
+                let card = Rectangle::new(Point::new(inset, pad + drop), Size::new(w, (sh as f32 - pad - below).max(1.0)));
                 tasks.push(set_input_zone(id, Some(vec![card])));
             }
         }
@@ -2707,7 +2772,7 @@ impl Registry {
         if let Some((id, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(id));
         }
-        for (id, _, _, _) in slot.host_mut().extra_windows.drain(..) {
+        for Mirror { id, .. } in slot.host_mut().extra_windows.drain(..) {
             tasks.push(destroy_layer_surface(id));
         }
         chain(tasks)
@@ -2878,11 +2943,18 @@ macro_rules! surfaces {
             reach: Reach,
             /// What each overlay's layers showed when they were drawn last.
             showing: Vec<overlay::Showing>,
-            /// Bumped on every placement/close so rapid sequential clicks drop
-            /// stale in-flight bounds measurements.
+            /// Bumped on every placement so rapid sequential clicks drop
+            /// stale in-flight bounds measurements, and by a close of what is
+            /// being placed. A close of another one leaves it (F82: the sound
+            /// card closing as the Control Center was measured took the
+            /// Control Center with it).
             place_gen: u64,
             /// Whose opening `place_gen` waits for (`Event::Placed`).
             placing: Option<&'static str>,
+            /// What the pointer's rest on its pill opened, while the pointer
+            /// stays on that pill and nothing else was asked
+            /// ([`Registry::hovered`]).
+            hovered: Option<&'static str>,
             /// Whether overlay layers may mount (deferred by Bar until after its first frame).
             overlays_ready: bool,
             /// The popups go without glass (`follow_material`).
@@ -2902,6 +2974,7 @@ macro_rules! surfaces {
                     showing: Vec::new(),
                     place_gen: 0,
                     placing: None,
+                    hovered: None,
                     overlays_ready: true,
                     bare: false,
                 }
@@ -2950,10 +3023,10 @@ macro_rules! surfaces {
                         widget::Space::new().into()
                     });
                 }
-                if let Some((_, _, inset, scr)) = self.$name.host.extra_windows.iter().find(|w| w.0 == id) {
+                if let Some(copy) = self.$name.host.extra_windows.iter().find(|w| w.id == id) {
                     toned!(<$name::$ty as Surface>::NAMESPACE, <$name::$ty as Surface>::PLACEMENT.under_the_bar(), shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() {
-                        self.$name.view_on(shared, Some(scr), *inset, false)
+                        self.$name.view_on(shared, Some(&copy.screen), copy.inset, copy.drop, false)
                     } else {
                         widget::Space::new().into()
                     });
@@ -3584,6 +3657,78 @@ mod popover_tests {
         out
     }
 
+    /// `open logout` from the socket is `leave log-out`: opened at once, after
+    /// the bar was held up with both waiting, the card would not know yet what
+    /// to say, nor how tall it has to be for it.
+    #[test]
+    fn the_log_out_card_reads_before_it_opens() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let shared = b.shared();
+        let mut reg = Registry::default();
+        reg.set_overlays_ready(false);
+        for (verb, name) in [("leave", "log-out"), ("open", "logout"), ("toggle", "logout")] {
+            let _ = reg.handle(Event::Ipc(verb.into(), name.into()), &shared, b.env());
+            // Not on its way either: a card opens only once it is placed.
+            assert_eq!(reg.placing, None, "{verb} {name}: not before it was read");
+            assert!(!reg.is_open("logout"));
+        }
+        let unsaved = |app: &str| lume_shell_core::unsaved::Unsaved { app: app.into(), what: "“a” couldn’t be saved.".into() };
+        let read = ["A", "B", "C"].map(unsaved).to_vec();
+        let first = logout::Msg::First(logout::Way::LogOut, read);
+        let _ = reg.handle(Event::Msg(SurfaceMsg::logout(first)), &shared, b.env());
+        assert_eq!(reg.placing, Some("logout"), "read, it opens");
+        let at = reg.place_gen;
+        placed(&mut reg, &b, at, "logout");
+        assert!(reg.is_open("logout"));
+        let height = reg.logout.surface.max_height(&b.screen);
+        assert!(height > logout::LogOut::default().max_height(&b.screen), "as tall as three programs need: {height}");
+        let _ = reg.handle(Event::Ipc("toggle".into(), "logout".into()), &shared, b.env());
+        assert!(!reg.is_open("logout"), "open, it closes");
+        // Any other surface goes straight to its place, as ever.
+        let _ = reg.handle(Event::Ipc("open".into(), "battery".into()), &shared, b.env());
+        assert_eq!(reg.placing, Some("battery"));
+    }
+
+    /// The power menu acted as the button went down: on whatever was under it.
+    #[test]
+    fn the_power_menu_waits_for_the_button_to_be_let_go() {
+        use cosmic::iced::runtime::Action as RtAction;
+        let left = |asked: &Asked| {
+            asked._kept.iter().any(|a| {
+                matches!(a, RtAction::Output(cosmic::Action::App(Message::Surfaces(Event::Ipc(verb, way))))
+                    if verb == "leave" && way == "restart")
+            })
+        };
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let shared = b.shared();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
+        let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::power_osd(msg)), &shared, b.env()));
+        // Restart is the third one.
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))) && reg.is_open("power_osd"));
+        assert!(!left(&on(&mut reg, power_osd::Msg::Release(3))) && reg.is_open("power_osd"), "its neighbour");
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))));
+        assert!(left(&on(&mut reg, power_osd::Msg::Release(2))), "it asks to restart");
+        assert!(!reg.is_open("power_osd"));
+    }
+
+    /// With nothing unsaved too: Restart and Shut Down did as told at once.
+    #[test]
+    fn leaving_is_always_asked() {
+        for way in [logout::Way::LogOut, logout::Way::Restart, logout::Way::ShutDown] {
+            let b = Bench::new();
+            let _runtime = b.rt.enter();
+            let shared = b.shared();
+            let mut reg = Registry::default();
+            reg.set_overlays_ready(false);
+            let first = logout::Msg::First(way, Vec::new());
+            let _ = reg.handle(Event::Msg(SurfaceMsg::logout(first)), &shared, b.env());
+            assert_eq!(reg.placing, Some("logout"), "{way:?}");
+        }
+    }
+
     /// The window switcher opened by the host (`lume-bar msg open switcher`)
     /// was measured before it had its list: the layer had the empty card's
     /// width and cut the thumbnails at its edge.
@@ -3675,7 +3820,8 @@ mod popover_tests {
         let id = reg.switcher.host.id().unwrap();
         let mirror = window::Id::unique();
         let small = Screen { name: "DP-2".into(), width: 1800.0, height: 1125.0, bar: false, focused: false };
-        reg.switcher.host.extra_windows.push((mirror, small.name.clone(), 0.0, small.clone()));
+        let layer = reg.slot("switcher").unwrap().size(&b.shared(), Some(&small));
+        reg.switcher.host.extra_windows.push(Mirror { id: mirror, screen: small.clone(), inset: 0.0, layer, drop: 0.0 });
         let refresh = |reg: &mut Registry, b: &Bench| {
             let msg = SurfaceMsg::switcher(reg.switcher.surface.refreshed());
             asked(reg.event(Event::Msg(msg), &b.shared(), b.env()))
@@ -3687,12 +3833,14 @@ mod popover_tests {
         let size = reg.slot("switcher").unwrap().size(&b.shared(), Some(&b.screen));
         assert!(size.0 > had.0);
         assert_eq!(reg.switcher.host.layer, size);
-        assert_eq!(grown.sized, [(id, Some(size.0), Some(size.1)), (mirror, Some(size.0), Some(size.1))]);
+        let its = reg.slot("switcher").unwrap().size(&b.shared(), Some(&small));
+        assert_eq!(grown.sized, [(id, Some(size.0), Some(size.1)), (mirror, Some(its.0), Some(its.1))]);
+        assert_eq!(reg.switcher.host.extra_windows[0].layer, its);
         // Each in the middle of its own screen, the card's inset with it.
-        let w = reg.switcher.surface.width(&b.shared(), &b.screen);
         for (i, (screen, inset)) in
-            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].2)].into_iter().enumerate()
+            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].inset)].into_iter().enumerate()
         {
+            let w = reg.switcher.surface.width(&b.shared(), screen);
             let middle = grown.placed[i].2 as f32 + inset + w / 2.0;
             assert!((middle - screen.width / 2.0).abs() <= 1.0, "{}: {middle}", screen.name);
         }
@@ -3702,6 +3850,101 @@ mod popover_tests {
         let less = refresh(&mut reg, &b);
         assert!(less.sized.is_empty() && less.placed.is_empty(), "a smaller card resizes nothing");
         assert_eq!(reg.switcher.host.layer, size);
+        // But it is in the middle, across and down, on each screen: at the
+        // left and the top of its layer, it was off.
+        let now = reg.slot("switcher").unwrap().size(&b.shared(), Some(&b.screen));
+        assert!(now.0 < size.0 && now.1 < size.1);
+        for (i, (screen, inset)) in
+            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].inset)].into_iter().enumerate()
+        {
+            let w = reg.switcher.surface.width(&b.shared(), screen);
+            let middle = grown.placed[i].2 as f32 + inset + w / 2.0;
+            assert!((middle - screen.width / 2.0).abs() <= 1.0, "{}: {middle}", screen.name);
+            let drop = if i == 0 { reg.switcher.host.drop } else { reg.switcher.host.extra_windows[0].drop };
+            let top = grown.placed[i].1 as f32 + drop + top_pad(Placement::Center);
+            let asked = reg.switcher.surface.anchor(screen).unwrap().y;
+            assert!((top - asked).abs() <= 1.0, "{}: {top} for {asked}", screen.name);
+        }
+        let zone = less.zones.iter().find(|(at, _)| *at == mirror).and_then(|(_, z)| z.as_ref()).unwrap()[0];
+        assert_eq!((zone.x, zone.width), (reg.switcher.host.extra_windows[0].inset, reg.switcher.surface.width(&b.shared(), &small)));
+
+        // Back to what the layer was made for, it is where it was.
+        b.sv.hypr = switcher::tests::desktop(6);
+        let back = refresh(&mut reg, &b);
+        assert!(back.sized.is_empty() && reg.switcher.host.drop == 0.0);
+        let middle = grown.placed[0].2 as f32 + reg.switcher.host.inset + reg.switcher.surface.width(&b.shared(), &b.screen) / 2.0;
+        assert!((middle - b.screen.width / 2.0).abs() <= 1.0);
+    }
+
+    /// "All", on a big screen and on a small one: the card of each is whole on
+    /// it, on 90% of its width at most, is drawn as wide as its layer was made for,
+    /// and is clicked where it is. Its layer follows its own list only.
+    #[test]
+    fn each_monitor_has_a_switcher_of_its_own_size() {
+        let mut b = Bench::new();
+        let _runtime = b.rt.enter();
+        let big = Screen { name: "DP-1".into(), width: 2560.0, height: 1440.0, bar: true, focused: true };
+        let small = Screen { name: "DP-2".into(), width: 1280.0, height: 800.0, bar: false, focused: false };
+        for (main, other) in [(&big, &small), (&small, &big)] {
+            let mut reg = Registry::default();
+            b.sv.hypr = switcher::tests::desktop(2);
+            let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+            let mirror = window::Id::unique();
+            let size = |reg: &Registry, b: &Bench, s: &Screen| reg.slot("switcher").unwrap().size(&b.shared(), Some(s));
+            let (at_main, at_other) = (size(&reg, &b, main), size(&reg, &b, other));
+            reg.switcher.host.screen = Some(main.clone());
+            reg.switcher.host.layer = at_main;
+            reg.switcher.host.extra_windows = vec![Mirror { id: mirror, screen: other.clone(), inset: 0.0, layer: at_other, drop: 0.0 }];
+            for count in [6, 12, 13, 6, 3] {
+                b.sv.hypr = switcher::tests::desktop(count);
+                let msg = SurfaceMsg::switcher(reg.switcher.surface.refreshed());
+                let had = [reg.switcher.host.layer, reg.switcher.host.extra_windows[0].layer];
+                let asks = asked(reg.event(Event::Msg(msg), &b.shared(), b.env()));
+                let host = &reg.switcher.host;
+                let copy = &host.extra_windows[0];
+                let cards = [(host.id().unwrap(), main, host.inset, host.layer, host.drop), (mirror, other, copy.inset, copy.layer, copy.drop)];
+                for ((id, screen, inset, layer, drop), had) in cards.into_iter().zip(had) {
+                    let (w, h) = (reg.switcher.surface.width(&b.shared(), screen), reg.switcher.surface.max_height(screen));
+                    let what = format!("{count} on {}", screen.name);
+                    assert!(w <= screen.width * 0.9, "{what}: {w} wide");
+                    let top = reg.switcher.surface.anchor(screen).unwrap().y;
+                    assert!(top >= BAR_H && top + h <= screen.height, "{what}: {top} and {h} tall");
+                    let own = size(&reg, &b, screen);
+                    assert!(own.0 <= layer.0 && own.1 <= layer.1, "{what}: the layer holds it");
+                    // Asked of the one that no longer fits, and of it alone.
+                    let grew = own.0 > had.0 || own.1 > had.1;
+                    assert_eq!(asks.sized.iter().any(|(at, ..)| *at == id), grew, "{what}");
+                    assert_eq!(layer, if grew { own } else { had }, "{what}");
+                    assert_eq!(drop, if grew { 0.0 } else { ((had.1 - own.1) as f32 / 2.0).round() }, "{what}");
+                    if id == mirror {
+                        let zone = asks.zones.iter().find(|(at, _)| *at == mirror).and_then(|(_, z)| z.as_ref()).unwrap()[0];
+                        assert_eq!((zone.x, zone.y, zone.width), (inset, top_pad(Placement::Center) + drop, w), "{what}");
+                        assert!((zone.height - h).abs() <= 1.0, "{what}: {} for {h}", zone.height);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A list that no longer fits on one screen alone: only its layer grows.
+    #[test]
+    fn a_layer_grows_without_the_other_monitors() {
+        let mut b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        b.sv.hypr = switcher::tests::desktop(2);
+        let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+        let mirror = window::Id::unique();
+        let small = Screen { name: "DP-2".into(), width: 1280.0, height: 800.0, bar: false, focused: false };
+        let room = (4000, 4000);
+        reg.switcher.host.layer = room;
+        reg.switcher.host.extra_windows = vec![Mirror { id: mirror, screen: small, inset: 0.0, layer: (1, 1), drop: 0.0 }];
+        b.sv.hypr = switcher::tests::desktop(6);
+        let msg = SurfaceMsg::switcher(reg.switcher.surface.refreshed());
+        let asks = asked(reg.event(Event::Msg(msg), &b.shared(), b.env()));
+        assert_eq!(asks.sized.iter().map(|s| s.0).collect::<Vec<_>>(), [mirror]);
+        assert_eq!(reg.switcher.host.layer, room);
+        assert!(reg.switcher.host.drop > 0.0 && reg.switcher.host.extra_windows[0].drop == 0.0);
     }
 
     /// The new look over a lume-comp without its material: a card asks for no
@@ -4011,6 +4254,127 @@ mod popover_tests {
         assert_eq!(reg.scrims.len(), 1);
         assert!(reg.scrims[0].active);
         assert_eq!(reg.press.scrims, None);
+    }
+
+    /// F82: with the sound card open, a click on the Control Center's pill
+    /// closed the sound card and opened nothing, now and then. The pointer's
+    /// rest on the pill had opened the Control Center before the click, and
+    /// the click closed it again. The first click after the rest keeps the
+    /// card, however late it comes; the second one closes it.
+    #[test]
+    fn the_first_click_after_the_rest_that_opened_a_card_keeps_it() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let ev = |reg: &mut Registry, e: Event| {
+            let _ = reg.event(e, &b.shared(), b.env());
+        };
+        let click = |reg: &mut Registry| ev(reg, Event::Request(Request::Toggle("cc", None)));
+        // The rest on the Control Center's pill, the sound card open: asked,
+        // measured, open.
+        let rested = || {
+            let mut reg = Registry::default();
+            let _ = reg.open("sound", None, None, false, &b.shared(), b.env());
+            let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+            reg.hovered("cc");
+            assert!(reg.is_open("cc") && !reg.is_open("sound"));
+            reg
+        };
+
+        // Rest, click, click: open, then closed.
+        let mut reg = rested();
+        click(&mut reg);
+        assert!(reg.is_open("cc"), "the click after the rest closed the card it opened");
+        click(&mut reg);
+        assert!(!reg.is_open("cc"), "the second click did not close it");
+
+        // A click without a rest opens it, the next one closes it.
+        let mut reg = Registry::default();
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        click(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // A rest somewhere else is not this card's.
+        let mut reg = Registry::default();
+        reg.hovered("wifi");
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        click(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // Rest, out of the pill, back, click: closed.
+        let mut reg = rested();
+        reg.rest_over(Some("cc"));
+        click(&mut reg);
+        assert!(!reg.is_open("cc"), "the pointer left the pill and its rest held on");
+
+        // Out of another pill: the rest holds.
+        let mut reg = rested();
+        reg.rest_over(Some("sound"));
+        click(&mut reg);
+        assert!(reg.is_open("cc"));
+
+        // Out of the bar.
+        let mut reg = rested();
+        reg.rest_over(None);
+        click(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // Another card asked for.
+        let mut reg = rested();
+        ev(&mut reg, Event::Request(Request::Toggle("wifi", None)));
+        assert_eq!(reg.hovered, None, "another card opened and the rest held on");
+
+        // A tap outside.
+        let mut reg = rested();
+        ev(&mut reg, Event::Scrim);
+        assert_eq!(reg.hovered, None, "a tap outside and the rest held on");
+
+        // Esc, or anything of the card's own that closes it, ends in `close`.
+        let mut reg = rested();
+        let _ = reg.close("cc");
+        assert_eq!(reg.hovered, None, "the card closed and the rest held on");
+
+        // A shortcut toggles it as a click without a rest.
+        let mut reg = rested();
+        ev(&mut reg, Event::Ipc("toggle".into(), "cc".into()));
+        assert!(!reg.is_open("cc"), "the shortcut was taken for the click after the rest");
+    }
+
+    /// F82: what closes while a card's bounds are in flight takes only its
+    /// own opening with it: the sound card closing took the Control Center's.
+    #[test]
+    fn a_card_measured_opens_though_another_one_closed_meanwhile() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let ev = |reg: &mut Registry, e: Event| {
+            let _ = reg.event(e, &b.shared(), b.env());
+        };
+        let placed = |g| Event::Placed(g, "cc", None, None, false);
+
+        let mut reg = Registry::default();
+        let _ = reg.open("sound", None, None, false, &b.shared(), b.env());
+        ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+        let g = reg.place_gen;
+        ev(&mut reg, Event::Request(Request::Close("sound")));
+        ev(&mut reg, placed(g));
+        assert!(reg.is_open("cc"), "the sound card's close took the Control Center's opening");
+
+        // Its own close takes it.
+        let mut reg = Registry::default();
+        ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+        let g = reg.place_gen;
+        ev(&mut reg, Event::Request(Request::Close("cc")));
+        ev(&mut reg, placed(g));
+        assert!(!reg.is_open("cc"));
+
+        // So do a newer opening and a click outside.
+        for then in [Event::Request(Request::Toggle("wifi", None)), Event::Scrim] {
+            let mut reg = Registry::default();
+            ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+            let g = reg.place_gen;
+            ev(&mut reg, then);
+            ev(&mut reg, placed(g));
+            assert!(!reg.is_open("cc"));
+        }
     }
 
     /// The popups a tap outside closes (the Control Center, the pills'

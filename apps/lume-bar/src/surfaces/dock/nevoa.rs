@@ -8,6 +8,7 @@ use cosmic::iced::advanced::text::EllipsizeHeightLimit;
 use cosmic::iced::widget::text::{Ellipsize, Wrapping};
 use lume_ui::palette::{Place, SEEN, atop};
 use lume_ui::shell::button::{self, button};
+use lume_ui::shell::fit::Line;
 use lume_ui::shell::label::{self, label};
 use lume_ui::shell::sheet::{card, sheet};
 use lume_ui::text::{self as ui_text, Style};
@@ -24,6 +25,7 @@ pub(in crate::surfaces) fn on() -> bool {
 pub(super) const SHAPE: Shape = Shape {
     dot_off: 4.0,
     dot_focused: 12.0,
+    dot_minimized: 5.0,
     separator_inset: 0.18,
     tip_air: 16.5,
     menu_air: 9.5,
@@ -34,10 +36,12 @@ pub(super) const SHAPE: Shape = Shape {
 };
 
 /// The plate of an app with no icon and the sign on it, both opaque: the
-/// Dock's glass takes the colour of anything, and an app's icon does not.
-pub(super) fn no_icon(look: &Look) -> (Color, Color) {
+/// Dock's glass takes the colour of anything, and an app's icon does not. The
+/// line around it is the sheets', and opaque too: the glass may come to the
+/// plate's own colour (F94).
+pub(super) fn no_icon(look: &Look) -> (Color, Color, Color) {
     let plate = atop(look.control.fill_2, look.sheet.solid);
-    (plate, atop(look.fg_subtle, plate))
+    (plate, atop(look.fg_subtle, plate), atop(look.sheet.line, plate))
 }
 
 /// `ink`, the secondary or the accent, for a window's dot on a plate of
@@ -58,6 +62,32 @@ pub(super) fn dot(ink: Color, look: &Look, alpha: f32) -> Color {
     p.on_row(ink, SEEN)
 }
 
+/// The mark of the window in use, and the line around it: the accent on its own
+/// where it is seen, else, in the dark, the accent as it is in a line of the
+/// ink it would have neared, so that its colour is not lost (F94). By the worst
+/// behind the plate and not by what is there now: the mark has one shape.
+pub(super) fn in_use(look: &Look, alpha: f32) -> (Color, Option<Color>) {
+    let seen = dot(look.accent, look, alpha);
+    if look.dark && seen != look.accent { (look.accent, Some(dot(look.fg, look, alpha))) } else { (seen, None) }
+}
+
+/// A mark with a line, drawn at `x`, `y` and `w` by `h`, and how wide the line
+/// is, on an output of `px` pixels per logical one: all on whole pixels, about
+/// the same middle. A line of 1 that is half on a pixel is half its ink.
+pub(super) fn on_grid(x: f32, y: f32, w: f32, h: f32, px: f32) -> (Rectangle, f32) {
+    let side = |v: f32| (v * px).round();
+    let at = |v: f32, long: f32| ((v + long / 2.0) * px - side(long) / 2.0).round() / px;
+    (Rectangle { x: at(x, w), y: at(y, h), width: side(w) / px, height: side(h) / px }, px.round().max(1.0) / px)
+}
+
+/// The middle, across the edge, of a row whose dots of `dot` start at `at`:
+/// where the marks with a line have theirs once [`on_grid`], so that the dots
+/// between them are on it too.
+pub(super) fn row_middle(at: f32, dot: f32, px: f32) -> f32 {
+    let deep = SHAPE.dot_minimized;
+    on_grid(0.0, at + (dot - deep) / 2.0, deep, deep, px).0.center_y()
+}
+
 /// The room beside the windows' card, which its shadow takes.
 pub(super) fn card_room() -> f32 {
     tokens::now().sheet.shadow_blur
@@ -65,6 +95,8 @@ pub(super) fn card_room() -> f32 {
 
 /// Around the tile of the window in use, outside it.
 const RING: f32 = 2.0;
+/// Between what is in the card's head.
+const HEAD_GAP: f32 = 8.0;
 /// A round button over a picture.
 const ACTION: f32 = 22.0;
 /// The tile's foot to what is written in it.
@@ -122,27 +154,31 @@ impl Dock {
             });
             // Each tile has its ring's room around it, which the gaps give.
             let row = widget::row::with_children(tiles.collect::<Vec<_>>()).spacing(TILE_GAP - 2.0 * RING);
-            let count = match app.windows.len() {
-                1 => "1 window".to_string(),
-                n => format!("{n} windows"),
-            };
-            let head = widget::row::with_children(vec![
-                self.icon(app, MENU_ICON, 1.0, &p, self.scale),
-                one_line(&app.name, Style::Headline, false, p.fg).into(),
-                label(count, label::Kind::Neutral, p).view(),
-                widget::Space::new().width(Length::Fill).into(),
-                button("+ New", p).size(button::Size::Small).on_press(Msg::New(app.key.clone())).view(),
-            ])
-            .spacing(8.0)
-            .align_y(Alignment::Center);
-            let head = container(head).padding([0.0, 2.0 + RING]).height(PEEK_HEAD).align_y(Alignment::Center);
-            widget::column::with_children(vec![head.into(), row.into()]).spacing(SHAPE.head_gap - RING)
+            widget::column::with_children(vec![self.head(app, &p), row.into()]).spacing(SHAPE.head_gap - RING)
         })
         .menu()
         // At the sides and the foot the tiles' rings are in the margin; over the head there are none.
         .padding(Padding { top: PEEK_PAD, ..Padding::new(PEEK_PAD - RING) })
         .width(width)
         .view()
+    }
+
+    /// The card's head. Where it does not fit the name gives way, and "+ New"
+    /// stays whole; one window is seen to be one, and is not counted (F94).
+    pub(super) fn head<'a>(&'a self, app: &'a App, p: &Look) -> Element<'a, Msg> {
+        let mut said = Line::new(HEAD_GAP)
+            .push(self.icon(app, MENU_ICON, 1.0, p, self.scale))
+            .word(one_line(&app.name, Style::Headline, false, p.fg));
+        if app.windows.len() > 1 {
+            said = said.push(label(format!("{} windows", app.windows.len()), label::Kind::Neutral, *p).view());
+        }
+        let row = widget::row::with_children(vec![
+            container(said).width(Length::Fill).into(),
+            button("+ New", *p).size(button::Size::Small).on_press(Msg::New(app.key.clone())).view(),
+        ])
+        .spacing(HEAD_GAP)
+        .align_y(Alignment::Center);
+        container(row).padding([0.0, 2.0 + RING]).height(PEEK_HEAD).align_y(Alignment::Center).into()
     }
 
     /// A window: its picture, its title, where it is and what a press does.

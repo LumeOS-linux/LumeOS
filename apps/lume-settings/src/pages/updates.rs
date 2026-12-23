@@ -13,12 +13,14 @@ use cosmic::Element;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task};
 use cosmic::widget;
+use lume_settings_core::shell_ipc;
 use lume_settings_core::updates::{self, ApplyOptions, ApplyResult, UpdateItem, UpdateReport};
 use lume_ui::symbol::{sym, symbol};
 use lume_ui::text::{self, Style};
 
 use super::Ctx;
 use crate::look::Look;
+use crate::widgets::{self, line_least, nevoa};
 use crate::widgets::{
     RADIUS_CTL, RADIUS_GROUP, WEIGHT_ROW, WEIGHT_TITLE, accent_button, card, card_raw, fill, group,
     group_flush, page, row, small_button, switch_row,
@@ -38,6 +40,12 @@ fn take_pending_check() -> bool {
 
 const COLLAPSE_THRESHOLD: usize = 6;
 const LOG_PREVIEW_MAX_CHARS: usize = 12_000;
+
+const READ_ONLY: &str =
+    "Read-only mode — system installation of /usr/lib/lumeos/lume-update-helper is required to install updates from Settings.";
+const MAY_DIFFER: &str = "Package versions are synchronized when installing and may differ from the preview list.";
+const SNAPPER: &str =
+    "Btrfs Snapper protection active (config: root) — upgrades abort automatically if the pre-snapshot fails.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ApplyJobKind {
@@ -67,6 +75,8 @@ pub struct Page {
     checking: bool,
     apply_epoch: u64,
     active_job: Option<ApplyJob>,
+    /// The shell was asked for its card, and has not said yet whether it opens it.
+    asking: bool,
     confirm_reboot: bool,
     rebooting: bool,
     include_firmware: bool,
@@ -94,6 +104,9 @@ pub enum Msg {
     ToggleLog,
     ToggleIncludeFirmware(bool),
     AskRestart,
+    /// Whether the shell asks: with its card, which says what is unsaved. It may say so late, after
+    /// the page asked.
+    ShellAsks(bool),
     CancelRestart,
     ConfirmRestart,
     RestartResult(Result<(), String>),
@@ -161,6 +174,20 @@ fn apply_stream(kind: ApplyJobKind) -> impl cosmic::iced::futures::Stream<Item =
     })
 }
 
+fn ask_restart_task() -> Task<Msg> {
+    use cosmic::iced::futures::{StreamExt, channel::mpsc, stream};
+    let asked = stream::once(async {
+        let (tx, rx) = mpsc::unbounded();
+        std::thread::spawn(move || {
+            shell_ipc::ask_restart(|asks| {
+                let _ = tx.unbounded_send(Msg::ShellAsks(asks));
+            })
+        });
+        rx
+    });
+    Task::stream(asked.flatten())
+}
+
 fn reboot_task() -> Task<Msg> {
     Task::future(async {
         let res = tokio::task::spawn_blocking(updates::reboot_system)
@@ -169,6 +196,9 @@ fn reboot_task() -> Task<Msg> {
         Msg::RestartResult(res)
     })
 }
+
+/// What is asked before a restart.
+const RESTART_NOW: (&str, &str) = ("Restart now?", "Open apps will close and any unsaved work may be lost.");
 
 impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
@@ -180,6 +210,7 @@ impl Page {
             checking: start_check,
             apply_epoch: 0,
             active_job: None,
+            asking: false,
             confirm_reboot: false,
             rebooting: false,
             include_firmware: false,
@@ -298,9 +329,20 @@ impl Page {
             Msg::ToggleLog => self.log_expanded = !self.log_expanded,
             Msg::ToggleIncludeFirmware(v) => self.include_firmware = v,
             Msg::AskRestart => {
-                if !self.rebooting && !self.applying() {
-                    self.confirm_reboot = true;
+                if !self.asking && !self.rebooting && !self.applying() {
+                    self.asking = true;
+                    return ask_restart_task();
                 }
+            }
+            Msg::ShellAsks(asks) => {
+                // A «no» counts only while it is waited for: with two requests to a bar that hung, the
+                // late «yes» to the first has the card open by the time the second gives up.
+                if asks {
+                    self.confirm_reboot = false;
+                } else if self.asking {
+                    self.confirm_reboot = !self.rebooting && !self.applying();
+                }
+                self.asking = false;
             }
             Msg::CancelRestart => {
                 self.confirm_reboot = false;
@@ -424,6 +466,23 @@ impl Page {
         } else {
             (sym::ARROW_DOWN_CIRCLE, look.palette.glyph_bg, look.fg_subtle)
         };
+        let (badge_bg, badge_fg) = if nevoa() {
+            let (p, c) = (&look.palette, &look.palette.control);
+            if busy {
+                (c.fill, p.on_soft_icon(p.accent, c.fill))
+            } else if incomplete_zero {
+                (c.danger_soft, p.on_soft_icon(p.danger, c.danger_soft))
+            } else if total > 0 {
+                (c.chosen, p.on_soft_icon(p.accent, c.chosen))
+            } else if self.report.is_up_to_date() {
+                (c.success_soft, p.on_soft_icon(p.success, c.success_soft))
+            } else {
+                (c.fill, p.fg_subtle)
+            }
+        } else {
+            (badge_bg, badge_fg)
+        };
+        let badge_radius = if nevoa() { RADIUS_CTL } else { 12.0 };
 
         let badge = widget::container(
             symbol(badge_sym, 21.0, WEIGHT_TITLE).class(cosmic::style::Text::Color(badge_fg)),
@@ -435,7 +494,7 @@ impl Page {
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(badge_bg)),
-                border: Border { radius: 12.0.into(), ..Default::default() },
+                border: Border { radius: badge_radius.into(), ..Default::default() },
                 ..Default::default()
             }
         })));
@@ -516,15 +575,17 @@ impl Page {
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
+        if nevoa() {
+            return self.status_lines(header.into(), total, look);
+        }
+
         let mut col = widget::column::with_capacity(5).spacing(10).push(header);
 
         if self.cache_loaded && !self.can_apply {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
             let info_icon = symbol(sym::INFO_CIRCLE, 13.0, WEIGHT_ROW)
                 .class(cosmic::style::Text::Color(look.fg_subtle));
-            let note = text::subheadline(
-                "Read-only mode — system installation of /usr/lib/lumeos/lume-update-helper is required to install updates from Settings.",
-            )
+            let note = text::subheadline(READ_ONLY)
             .class(cosmic::style::Text::Color(look.fg_subtle));
             col = col.push(
                 widget::row::with_children(vec![info_icon.into(), note.into()])
@@ -533,9 +594,7 @@ impl Page {
             );
         } else if self.can_apply && total > 0 && !applying {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
-            let note = text::subheadline(
-                "Package versions are synchronized when installing and may differ from the preview list.",
-            )
+            let note = text::subheadline(MAY_DIFFER)
             .class(cosmic::style::Text::Color(look.fg_subtle));
             col = col.push(note);
         }
@@ -544,9 +603,7 @@ impl Page {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
             let shield = symbol(sym::LOCK_SHIELD, 13.0, WEIGHT_ROW)
                 .class(cosmic::style::Text::Color(look.palette.success));
-            let note = text::subheadline(
-                "Btrfs Snapper protection active (config: root) — upgrades abort automatically if the pre-snapshot fails.",
-            )
+            let note = text::subheadline(SNAPPER)
             .class(cosmic::style::Text::Color(look.fg_subtle));
             col = col.push(
                 widget::row::with_children(vec![shield.into(), note.into()])
@@ -563,17 +620,64 @@ impl Page {
         )
     }
 
+    /// The question of the restart over the page, in the new look.
+    pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        use lume_ui::shell::button::Kind;
+        if !self.modal_open() {
+            return None;
+        }
+        let cancel = self.dismissal();
+        let (title, words) = RESTART_NOW;
+        let ask = widgets::question(crate::sections::Section::Updates, title, widgets::sheet_says(words, look), look)
+            .action(widgets::sheet_button("Cancel", Kind::Neutral, cancel.clone(), look))
+            .action(widgets::sheet_button(
+                if self.rebooting { "Restarting…" } else { "Confirm Restart" },
+                Kind::Primary,
+                cancel.is_some().then_some(Msg::ConfirmRestart),
+                look,
+            ));
+        Some(widgets::sheet(ask, cancel, 1.0, look))
+    }
+
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.confirm_reboot = which == "reiniciar";
+    }
+
+    /// What Escape does: the same as Cancel, while it can.
+    pub fn dismissal(&self) -> Option<Msg> {
+        (!self.rebooting && !self.applying()).then_some(Msg::CancelRestart)
+    }
+
+    /// The question is over the page, not in its card.
+    pub fn modal_open(&self) -> bool {
+        widgets::nevoa() && self.confirm_reboot
+    }
+
+    /// What the state's card has, line by line, in the new look.
+    fn status_lines<'a>(&'a self, header: Element<'a, Msg>, total: usize, look: &Look) -> Element<'a, Msg> {
+        let mut lines = vec![line_least(header, 72.0)];
+        if self.cache_loaded && !self.can_apply {
+            lines.push(note_line(Some((sym::INFO_CIRCLE, look.fg_subtle)), READ_ONLY, look));
+        } else if self.can_apply && total > 0 && !self.applying() {
+            lines.push(note_line(None, MAY_DIFFER, look));
+        }
+        if self.report.snapper_available {
+            lines.push(note_line(Some((sym::LOCK_SHIELD, look.palette.success)), SNAPPER, look));
+        }
+        widgets::card_lines(lines, look)
+    }
+
     fn reboot_banner<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let asks = self.confirm_reboot && !self.modal_open();
         let tint = Color { a: 0.12, ..look.palette.danger };
         let edge = Color { a: 0.34, ..look.palette.danger };
         let icon = symbol(sym::EXCLAMATIONMARK_TRIANGLE, 18.0, WEIGHT_TITLE)
             .class(cosmic::style::Text::Color(look.palette.danger));
 
-        let (title, desc) = if self.confirm_reboot {
-            (
-                "Restart now?",
-                "Open apps will close and any unsaved work may be lost.",
-            )
+        let (title, desc) = if asks {
+            RESTART_NOW
         } else {
             (
                 "Restart required",
@@ -589,7 +693,7 @@ impl Page {
         .width(Length::Fill);
 
         let busy = self.rebooting || self.applying();
-        let controls: Element<'a, Msg> = if self.confirm_reboot {
+        let controls: Element<'a, Msg> = if asks {
             widget::row::with_children(vec![
                 small_button("Cancel", (!busy).then_some(Msg::CancelRestart), look),
                 accent_button(
@@ -604,7 +708,7 @@ impl Page {
         } else {
             accent_button(
                 if self.rebooting { "Restarting…" } else { "Restart Now" },
-                (!busy).then_some(Msg::AskRestart),
+                (!busy && !self.asking).then_some(Msg::AskRestart),
                 look,
             )
         };
@@ -637,7 +741,7 @@ impl Page {
         let color = if is_error { look.palette.danger } else { look.fg_subtle };
         let icon = symbol(
             if is_error { sym::EXCLAMATIONMARK_TRIANGLE } else { sym::INFO_CIRCLE },
-            15.0,
+            sign_size(),
             WEIGHT_ROW,
         )
         .class(cosmic::style::Text::Color(color));
@@ -647,6 +751,9 @@ impl Page {
         ])
         .spacing(2)
         .width(Length::Fill);
+        if nevoa() {
+            return told(vec![icon.into(), copy.into()], None, look);
+        }
         let content = widget::row::with_children(vec![icon.into(), copy.into()])
             .spacing(10)
             .align_y(Alignment::Start);
@@ -660,8 +767,10 @@ impl Page {
 
     fn apply_feedback_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         if self.applying() {
-            let icon = symbol(sym::ARROW_CLOCKWISE, 15.0, WEIGHT_ROW)
-                .class(cosmic::style::Text::Color(look.accent));
+            // In the new look the sign is seen in any accent.
+            let ink = if nevoa() { crate::widgets::chosen_ink(look) } else { look.accent };
+            let icon = symbol(sym::ARROW_CLOCKWISE, sign_size(), WEIGHT_ROW)
+                .class(cosmic::style::Text::Color(ink));
             let sub = if self.last_line.is_empty() {
                 "Waiting for administrator authentication and starting detached upgrade service."
             } else {
@@ -672,7 +781,7 @@ impl Page {
                 (!self.log_preview.is_empty()).then_some(Msg::ToggleLog),
                 look,
             );
-            let head = widget::row::with_children(vec![
+            let parts: Vec<Element<'a, Msg>> = vec![
                 icon.into(),
                 widget::column::with_children(vec![
                     text::headline("Applying updates…")
@@ -684,10 +793,14 @@ impl Page {
                 .width(Length::Fill)
                 .into(),
                 toggle_btn,
-            ])
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
+            ];
+            if nevoa() {
+                return told(parts, self.shown_log(), look);
+            }
+            let head = widget::row::with_children(parts)
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
 
             let mut col = widget::column::with_capacity(3).spacing(10).push(head);
             if self.log_expanded && !self.log_preview.is_empty() {
@@ -733,8 +846,8 @@ impl Page {
             look,
         );
 
-        let head = widget::row::with_children(vec![
-            symbol(status_sym, 15.0, WEIGHT_TITLE)
+        let parts: Vec<Element<'a, Msg>> = vec![
+            symbol(status_sym, sign_size(), WEIGHT_TITLE)
                 .class(cosmic::style::Text::Color(status_color))
                 .into(),
             widget::column::with_children(vec![
@@ -745,10 +858,14 @@ impl Page {
             .width(Length::Fill)
             .into(),
             toggle_btn,
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+        ];
+        if nevoa() {
+            return told(parts, self.shown_log(), look);
+        }
+        let head = widget::row::with_children(parts)
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
         let mut col = widget::column::with_capacity(3).spacing(10).push(head);
 
@@ -763,6 +880,11 @@ impl Page {
                 .width(Length::Fill),
             look,
         )
+    }
+
+    /// The log, while it is open and has something.
+    fn shown_log(&self) -> Option<&str> {
+        (self.log_expanded && !self.log_preview.is_empty()).then_some(self.log_preview.as_str())
     }
 
     fn category_section<'a>(
@@ -826,6 +948,32 @@ impl Page {
     }
 }
 
+/// The sign of a card that says what happened.
+fn sign_size() -> f32 {
+    if nevoa() { 16.0 } else { 15.0 }
+}
+
+/// A line of small print under the state, with what it is of before it.
+fn note_line<'a>(icon: Option<(lume_ui::symbol::Symbol, Color)>, note: &'static str, look: &Look) -> Element<'a, Msg> {
+    let t = &lume_ui::tokens::now().group;
+    let words = text::subheadline(note).class(cosmic::style::Text::Color(look.fg_subtle)).width(Length::Fill);
+    let mut row = widget::row::with_capacity(2).spacing(t.row_gap).align_y(Alignment::Center);
+    if let Some((sign, ink)) = icon {
+        row = row.push(symbol(sign, Style::Body.size(), WEIGHT_ROW).class(cosmic::style::Text::Color(ink)));
+    }
+    line_least(row.push(words), t.row_min_h)
+}
+
+/// A card that says what happened, in the new look: its sign, its words and
+/// its button on a line, and the log under it.
+fn told<'a>(parts: Vec<Element<'a, Msg>>, log: Option<&'a str>, look: &Look) -> Element<'a, Msg> {
+    let gap = lume_ui::tokens::now().group.row_gap;
+    let head = widget::row::with_children(parts).spacing(gap).align_y(Alignment::Center).width(Length::Fill);
+    let mut lines = vec![line_least(head, 56.0)];
+    lines.extend(log.map(|log| line_least(log_container(log, look), 0.0)));
+    widgets::card_lines(lines, look)
+}
+
 fn log_container<'a>(text_slice: &'a str, look: &Look) -> Element<'a, Msg> {
     let log_bg = look.search_bg;
     widget::container(
@@ -853,6 +1001,11 @@ fn update_item_row<'a>(item: &'a UpdateItem, look: &Look) -> Element<'a, Msg> {
             .wrapping(Wrapping::None)
             .into()
     };
+
+    if nevoa() {
+        let summary = (!item.summary.is_empty()).then(|| item.summary.as_str().into());
+        return row(item.name.as_str(), summary, version_el, look);
+    }
 
     let mut left = widget::column::with_capacity(2)
         .spacing(2)
@@ -892,4 +1045,35 @@ fn truncate_log(log: &str) -> String {
         idx += 1;
     }
     format!("… (earlier output truncated)\n{}", &log[idx..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_asks_only_while_the_shell_does_not() {
+        let store = lume_settings_core::store::Store::open(std::env::temp_dir().join("lume-updates-none/settings.json"));
+        let look = Look::new(true, Color::WHITE);
+        let mut ctx = Ctx { store, look, goto: None, page_scroll: Default::default() };
+        let (mut page, _) = Page::new(&ctx);
+        let _ = page.update(Msg::AskRestart, &mut ctx);
+        assert!(page.asking && !page.confirm_reboot);
+        let _ = page.update(Msg::ShellAsks(true), &mut ctx);
+        assert!(!page.asking && !page.confirm_reboot);
+
+        let _ = page.update(Msg::AskRestart, &mut ctx);
+        let _ = page.update(Msg::ShellAsks(false), &mut ctx);
+        assert!(!page.asking && page.confirm_reboot);
+        // The bar was late: one card is enough.
+        let _ = page.update(Msg::ShellAsks(true), &mut ctx);
+        assert!(!page.confirm_reboot);
+
+        // Late to the first request, while the second waits.
+        for msg in [Msg::AskRestart, Msg::ShellAsks(false), Msg::CancelRestart, Msg::AskRestart, Msg::ShellAsks(true)] {
+            let _ = page.update(msg, &mut ctx);
+        }
+        let _ = page.update(Msg::ShellAsks(false), &mut ctx);
+        assert!(!page.confirm_reboot, "over the shell's card");
+    }
 }

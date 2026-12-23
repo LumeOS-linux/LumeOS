@@ -259,6 +259,8 @@ impl Surface for Display {
                     .align_y(Alignment::Center)
                     .into(),
             );
+        } else if rows.is_empty() && nevoa {
+            col.push(kit::note(look, "Brightness can’t be adjusted here".into()));
         } else if rows.is_empty() {
             col.push(kit::gap(40.0));
         } else {

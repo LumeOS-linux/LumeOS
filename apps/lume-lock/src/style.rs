@@ -17,9 +17,9 @@ fn icon(bytes: &'static [u8]) -> svg::Handle {
     svg::Handle::from_memory(bytes.to_vec())
 }
 
-pub static ICON_ARROW_RIGHT: LazyLock<svg::Handle> = LazyLock::new(|| {
-    icon(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>"#)
-});
+pub static ARROW_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>"#;
+
+pub static ICON_ARROW_RIGHT: LazyLock<svg::Handle> = LazyLock::new(|| icon(ARROW_RIGHT));
 
 pub static ICON_LOCK: LazyLock<svg::Handle> = LazyLock::new(|| {
     icon(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"#)
