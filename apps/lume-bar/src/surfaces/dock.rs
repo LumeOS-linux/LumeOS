@@ -139,6 +139,12 @@ const TODAY: Shape = Shape {
 fn shape() -> &'static Shape {
     if nevoa::on() { &nevoa::SHAPE } else { &TODAY }
 }
+
+/// Kept past the windows' card of a Dock at a side, in its layer.
+fn card_room() -> f32 {
+    if nevoa::on() { nevoa::card_room() } else { 8.0 }
+}
+
 /// Minimum / maximum capture longest side in physical pixels (crisp 1:1 for
 /// preview tiles without over-capturing 4K windows).
 const CAPTURE_MIN: u32 = 240;
@@ -699,7 +705,7 @@ impl Dock {
         let menu_room = BOTTOM + self.reach() + shape().menu_air + MENU_W + 24.0;
         // The name's bubble beside the fullest icon, as view_up puts it, at its widest.
         let tip_room = BOTTOM + self.tip_off() + NAME_ROOM;
-        let wanted = (plate_side + peek_room + 20.0).max(menu_room).max(tip_room).ceil();
+        let wanted = (plate_side + peek_room + 12.0 + card_room()).max(menu_room).max(tip_room).ceil();
         wanted.min((screen_w - 16.0).max(plate_side + 248.0)).min(screen_w)
     }
 
@@ -869,12 +875,12 @@ impl Dock {
             Some((self.menu_rect(&up.output, app, centre), lume_ui::tokens::menu::CARD_RADIUS))
         } else if self.peek_shown(up) {
             if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
-                self.peek(up).map(|(_, _, _, card)| (card, if nevoa::on() { PEEK_RADIUS } else { 16.0 }))
+                self.peek(up).map(|(_, _, _, card)| (card, if nevoa::on() { lume_ui::tokens::now().menu.card_radius } else { 16.0 }))
             } else {
                 None
             }
         } else if self.part && up.magnify && up.drag.is_none() && !up.hiding && !self.glass_moving(up) {
-            self.under(up).map(|i| (self.name_rect(up, i), NAME_RADIUS))
+            self.under(up).map(|i| (self.name_rect(up, i), if nevoa::on() { lume_ui::tokens::now().dock.tip_radius } else { NAME_RADIUS }))
         } else {
             None
         };
@@ -941,7 +947,8 @@ impl Dock {
         {
             return *w;
         }
-        let style = lume_ui::text::Style::Callout;
+        // As it is written, in either look.
+        let style = if nevoa::on() { lume_ui::text::Style::Readout } else { lume_ui::text::Style::Callout };
         let paragraph = <cosmic::Renderer as core_text::Renderer>::Paragraph::with_text(core_text::Text {
             content: name,
             bounds: Size::INFINITE,
@@ -1558,7 +1565,7 @@ impl Dock {
             core::DockPosition::Left | core::DockPosition::Right => {
                 let layer_w = self.sidebar_layer_w(&up.output);
                 let plate_side = BOTTOM + plate_h + shape().peek_air;
-                let max_card_w = (layer_w - plate_side - 8.0).max(248.0);
+                let max_card_w = (layer_w - plate_side - card_room()).max(248.0);
                 (max_card_w - 2.0 * PEEK_PAD).max(THUMB_MIN_FLOOR)
             }
         };
@@ -4430,7 +4437,24 @@ mod tests {
         assert_eq!((widths, thumb_h), (vec![240.0; 3], 150.0));
         near(bottom(card), 78.0, "the windows' card");
         assert_eq!((card.width, card.height, tile_h(150.0)), (806.0, 270.0, 204.0));
-        // The hit test is where the tiles are drawn.
+        // The card is drawn as it is counted, and its pictures where the pointer looks for them.
+        let new = <cosmic::Renderer as cosmic::iced::core::renderer::Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let (look, hypr) = (Look::current(), hypr::State::default());
+        let mut drawn = dock.windows_sheet(&dock.apps[0], &[240.0; 3], 150.0, card.width, None, &look, &hypr);
+        let mut tree = Tree::new(&drawn);
+        let node = drawn.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(1920.0, 473.0)));
+        assert_eq!(node.size(), card.size());
+        fn pictures(l: WidgetLayout<'_>, found: &mut Vec<(f32, f32)>) {
+            let b = l.bounds();
+            if b.size() == Size::new(240.0, 150.0) && !found.contains(&(b.x, b.y)) {
+                found.push((b.x, b.y));
+            }
+            l.children().for_each(|c| pictures(c, found));
+        }
+        let mut found = Vec::new();
+        pictures(WidgetLayout::new(&node), &mut found);
+        assert_eq!(found, [19.0, 283.0, 547.0].map(|x| (x, 54.0 + TILE_PAD)));
         let at = |x: f32, y: f32| {
             let mut up = Up::new("DP-1".into(), Glide::still(1.0));
             up.pointer = Some(Point::new(x, y));

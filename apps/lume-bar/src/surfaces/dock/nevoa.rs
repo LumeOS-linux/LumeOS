@@ -3,7 +3,7 @@
 //! what a click does, nor where an icon goes: that is the Dock's, the same in
 //! both looks.
 
-use cosmic::iced::Alignment;
+use cosmic::iced::{Alignment, Padding};
 use cosmic::iced::advanced::text::EllipsizeHeightLimit;
 use cosmic::iced::widget::text::{Ellipsize, Wrapping};
 use lume_ui::palette::Place;
@@ -31,6 +31,11 @@ pub(super) const SHAPE: Shape = Shape {
     head_gap: 10.0,
     foot_gap: 0.0,
 };
+
+/// The room beside the windows' card, which its shadow takes.
+pub(super) fn card_room() -> f32 {
+    tokens::now().sheet.shadow_blur
+}
 
 /// Around the tile of the window in use, outside it.
 const RING: f32 = 2.0;
@@ -108,7 +113,8 @@ impl Dock {
             widget::column::with_children(vec![head.into(), row.into()]).spacing(SHAPE.head_gap - RING)
         })
         .menu()
-        .padding(PEEK_PAD - RING)
+        // At the sides and the foot the tiles' rings are in the margin; over the head there are none.
+        .padding(Padding { top: PEEK_PAD, ..Padding::new(PEEK_PAD - RING) })
         .width(width)
         .view()
     }

@@ -1361,6 +1361,7 @@ impl Preview {
         let view_w = (card_w - 2.0 * PAD).max(2.0);
         let view_h = (card_h - HEAD - PAD).max(2.0);
         let (card_bg, plate_bg, tile_bg, border_color) = card_colors(look, false);
+        let tile_bg = over_others(tile_bg, look);
 
         // Visible (non-minimized) windows on this workspace: tiled first, floating on top,
         // oldest focus first so the most recently focused sits highest.
@@ -2162,6 +2163,11 @@ fn card_colors(look: &Look, hovered: bool) -> (Color, Color, Color, Color) {
     let plate_bg = palette::over(opaque, look.fg, if look.dark { 0.07 } else { 0.05 });
     let border_color = if hovered { look.accent } else { Color { a: 1.0, ..look.card.edge } };
     (opaque, plate_bg, tile_bg, border_color)
+}
+
+/// A window's stand-in where it may be over another's: nothing shows through.
+fn over_others(tile_bg: Color, look: &Look) -> Color {
+    if nevoa::on() { palette::atop(tile_bg, look.sheet.solid) } else { tile_bg }
 }
 
 fn build_card_shell<'a>(
@@ -3095,6 +3101,7 @@ mod tests {
             assert_eq!(tile.a, 1.0, "the pictures stay opaque");
             assert_eq!(border, glass.card.frame.inner);
         }
+        assert_eq!(over_others(tile, &glass).a, 1.0, "no window shows through another");
         assert_eq!(card_colors(&glass, true).3, glass.accent);
 
         let at = Geometry { anchor: Anchor::TOP, margin: (0, 0, 0, 0), size: (1, 1) };
