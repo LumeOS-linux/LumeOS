@@ -17,6 +17,7 @@ use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
 use lume_shell_core::buds;
+use lume_ui::shell::focus;
 use lume_ui::shell::label::{Kind as Tone, label as tag};
 use lume_ui::shell::level::{Kind as Level, level};
 use lume_ui::symbol::{Symbol, sym, symbol};
@@ -903,7 +904,7 @@ impl Page {
             let empty_card = invite(
                 sym::LAPTOPCOMPUTER_AND_IPHONE,
                 "devices",
-                look.accent,
+                sign(look),
                 "No paired devices yet",
                 "Pair your phone, tablet, or laptop with Lume Connect to sync clipboards, mirror notifications, and transfer files.",
                 vec![text_button("+ Pair Device").filled().view(Some(Msg::OpenPairModal), look)],
@@ -992,7 +993,7 @@ impl Page {
         let locate_label = if self.buds.locating { "Locating…" } else { "Locate" };
 
         let header = widget::row::with_children(vec![
-            mark(sym::AIRPODSPRO, "airpods", 20.0, if self.buds.connected { look.accent } else { look.fg_subtle }),
+            mark(sym::AIRPODSPRO, "airpods", 20.0, if self.buds.connected { sign(look) } else { look.fg_subtle }),
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
                     name(title, 13.5, look),
@@ -1154,9 +1155,7 @@ impl Page {
             .into(),
             small_button(pause_label, self.syncthing.running.then_some(Msg::SyncthingToggleAll), look),
             small_button("Rescan", self.syncthing.running.then_some(Msg::SyncthingRescanAll), look),
-            text_button("Web UI")
-                .glyph("arrow_up_right_square")
-                .view(Some(Msg::SyncthingOpenUi), look),
+            web_ui(look),
         ])
         .spacing(8)
         .align_y(Alignment::Center)
@@ -1187,7 +1186,7 @@ impl Page {
                 "Start the syncthing user service to view and manage synced folders across your devices.",
                 vec![
                     small_button("Refresh", Some(Msg::Refresh), look),
-                    text_button("Web UI").glyph("arrow_up_right_square").view(Some(Msg::SyncthingOpenUi), look),
+                    web_ui(look),
                 ],
                 Invite::Part,
                 look,
@@ -1196,7 +1195,7 @@ impl Page {
             invite(
                 sym::FOLDER_BADGE_PLUS,
                 "folder_open",
-                look.accent,
+                sign(look),
                 "No synced folders yet",
                 "Add a local folder to start syncing files automatically between your paired devices.",
                 vec![text_button("+ Add Folder").filled().view(Some(Msg::OpenAddFolderModal), look)],
@@ -1615,7 +1614,7 @@ fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<
     };
 
     let head = widget::row::with_children(vec![
-        device_mark(&dev.kind, 20.0, if dev.online { look.accent } else { look.fg_subtle }),
+        device_mark(&dev.kind, 20.0, if dev.online { sign(look) } else { look.fg_subtle }),
         widget::column::with_children(vec![
             widget::row::with_children(vec![
                 name_text(dev.name.as_str(), 13.5, look).wrapping(Wrapping::None).into(),
@@ -1719,7 +1718,7 @@ fn folder_row<'a>(folder: &'a SyncFolder, look: &Look) -> Element<'a, Msg> {
 
     let pause_btn_label = if folder.paused { "Resume" } else { "Pause" };
     let top = widget::row::with_children(vec![
-        mark(sym::FOLDER, "folder_fill", 16.0, if folder.paused { look.fg_subtle } else { look.accent }),
+        mark(sym::FOLDER, "folder_fill", 16.0, if folder.paused { look.fg_subtle } else { sign(look) }),
         name_text(folder.label.as_str(), 13.5, look).wrapping(Wrapping::None).into(),
         pill_badge(badge_label, badge_tone, look),
         widget::Space::new().width(Length::Fill).into(),
@@ -1876,20 +1875,32 @@ fn transport_card<'a>(
         .into()
 }
 
+/// The ink of a sign in the accent: in the new look one that is seen, whatever the user picked.
+fn sign(look: &Look) -> Color {
+    if nevoa() { widgets::chosen_ink(look) } else { look.accent }
+}
+
+/// Opens Syncthing's own page, in the browser: the arrow out is after its name.
+fn web_ui<'a>(look: &Look) -> Element<'a, Msg> {
+    const ARROW: &str = "arrow_up_right_square";
+    if nevoa() {
+        return lume_ui::shell::button::button("Web UI", look.palette)
+            .trailing(crate::icons::glyph_handle(ARROW))
+            .on_press(Msg::SyncthingOpenUi)
+            .into();
+    }
+    text_button("Web UI").glyph(ARROW).view(Some(Msg::SyncthingOpenUi), look)
+}
+
 /// A way of transport, in the new look: the preferred one is on the soft accent.
 fn way<'a>(title: &'a str, subtitle: &'a str, selected: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
     let (p, t) = (look.palette, &tokens::now().control);
     let c = p.control;
     let (rest, lit) = if selected { (c.chosen, c.chosen) } else { (c.fill, c.fill_2) };
-    let plate = move |bg: Color, focused: bool| {
+    let plate = move |bg: Color| {
         let mut s = widget::button::Style::new();
         s.background = Some(Background::Color(bg));
         s.border_radius = t.radius.into();
-        if focused {
-            // The border, unseen, is the gap.
-            (s.border_width, s.border_color) = (t.focus_gap, Color::TRANSPARENT);
-            (s.outline_width, s.outline_color) = (t.focus_w, p.accent);
-        }
         s
     };
     let ink = if selected { p.on_soft(p.accent, rest) } else { p.fg };
@@ -1898,17 +1909,17 @@ fn way<'a>(title: &'a str, subtitle: &'a str, selected: bool, on_press: Msg, loo
         styled::<Msg>(subtitle, Style::Footnote, false, p.subtle_on(rest)).into(),
     ])
     .spacing(3);
-    widget::button::custom(widget::container(content).padding([9, 10]).width(Length::Fill))
+    let button = widget::button::custom(widget::container(content).padding([9, 10]).width(Length::Fill))
         .padding(0)
         .width(Length::FillPortion(1))
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| plate(rest, focused)),
-            disabled: Box::new(move |_| plate(rest, false)),
-            hovered: Box::new(move |focused, _| plate(lit, focused)),
-            pressed: Box::new(move |focused, _| plate(lit, focused)),
+            active: Box::new(move |_, _| plate(rest)),
+            disabled: Box::new(move |_| plate(rest)),
+            hovered: Box::new(move |_, _| plate(lit)),
+            pressed: Box::new(move |_, _| plate(lit)),
         })
-        .on_press(on_press)
-        .into()
+        .on_press(on_press);
+    focus::ring(button, t.radius, &p).into()
 }
 
 /// Something said in a line of its own, over what it is about.
@@ -2129,7 +2140,8 @@ fn invite<'a>(
         mark(today, glyph, icon, tint),
         name(title, px, look),
         words,
-        widget::Space::new().height(if new { 0 } else { 4 }).into(),
+        // Of no height, and not zero: the column leaves that one out, and its gap too.
+        widget::Space::new().height(if new { Length::Shrink } else { Length::Fixed(4.0) }).into(),
         widget::row::with_children(buttons).spacing(8).into(),
     ]);
     card_pad(col.spacing(6).align_x(Alignment::Center).width(Length::Fill), pad, look)
