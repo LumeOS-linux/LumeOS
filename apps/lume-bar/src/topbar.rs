@@ -1171,7 +1171,12 @@ impl Topbar {
         let ink = glass.map_or(accent, |g| g.accent_text(accent));
         let good = Color::from_rgb8(0x30, 0xD1, 0x58);
         let amber = Color::from_rgb8(0xF5, 0x9E, 0x0B);
-        let (good, amber) = if new_look { (pill_look.success, pill_look.mark.focus) } else { (good, amber) };
+        // The green is written with: on the glass, as far as it reads there.
+        let (good, amber) = if new_look {
+            (glass.map_or(pill_look.success, |g| g.success()), pill_look.mark.focus)
+        } else {
+            (good, amber)
+        };
         // A dot and what is said beside it.
         let (dot, dot_gap) = if new_look { (6.0, 8.0) } else { (7.0, 6.0) };
         let red = if new_look {

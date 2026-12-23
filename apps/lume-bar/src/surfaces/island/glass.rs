@@ -288,6 +288,22 @@ impl IslandGlass {
         }
     }
 
+    /// Good news written on it (the Buds' charge), in the new look: the set's
+    /// green, as far on the way to the main ink as it takes to read whatever
+    /// is behind. The glass keeps the theme's tone over anything, so its own
+    /// green meets the other end too.
+    pub(crate) fn success(&self) -> Color {
+        let on = |dark: bool| {
+            let (p, card) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
+            lume_ui::palette::on_any_ground(p.success, p.fg, card, lume_ui::palette::READS)
+        };
+        match self.tone {
+            t if t <= 0.0 => on(false),
+            t if t >= 1.0 => on(true),
+            t => mix(on(false), on(true), t),
+        }
+    }
+
     pub(crate) fn fg_faint(&self) -> Color {
         if crate::surfaces::kit::nevoa() {
             return self.of(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle });
@@ -458,6 +474,32 @@ mod tests {
         assert!(!light.dark() && dark.dark());
         let half = IslandGlass { opacity: 0.26, tone: 0.5 };
         assert!((half.fg().r - (light.fg().r + dark.fg().r) / 2.0).abs() < 1e-6);
+    }
+
+    /// The Buds' green over the pill at 0.74, at rest and under the pointer,
+    /// whatever is behind it; the set's own does not read over the other end.
+    #[test]
+    fn in_nevoa_the_buds_green_reads_over_anything_and_stays_green() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for tone in [0.0, 1.0] {
+            let glass = IslandGlass { opacity: 0.74, tone };
+            let ink = glass.success();
+            assert!(ink.g > ink.r + 0.1 && ink.g > ink.b + 0.1, "tone {tone}: {ink:?}");
+            let own = side(tone > 0.5).success;
+            let mut short = false;
+            for step in 0..=20 {
+                let wall = step as f32 / 20.0;
+                for extra in [0.0, 0.06] {
+                    let ground = lume_ui::palette::atop(glass.card(extra), Color::from_rgb(wall, wall, wall));
+                    let of = |ink: Color| lume_ui::palette::contrast(ink, ground);
+                    assert!(of(ink) >= 4.49, "tone {tone} over {wall}: {}", of(ink));
+                    short |= of(own) < 4.5;
+                }
+            }
+            assert!(short, "tone {tone}: the set's own would do");
+        }
     }
 
     fn drawn(draw: impl FnOnce()) -> Option<Lens> {
