@@ -1548,7 +1548,8 @@ impl Front {
     fn begin(&mut self, wm: &WmState, last: Option<&str>) {
         // One that is put away, or on another desktop, is not what the user looks at.
         let shown = |w: &lume_wm::WmWindow| !w.minimized && wm.outputs.iter().find(|o| o.name == w.output).is_none_or(|o| o.active_workspace == w.workspace_id);
-        let front = in_front(wm).or_else(|| wm.windows.iter().find(|w| Some(w.id.as_str()) == last && shown(w)));
+        // While a menu of GTK or Qt is open no window has the keyboard, and the request is on the one that it is of.
+        let front = in_front(wm).or_else(|| crate::brake::menu_owner(wm)).or_else(|| wm.windows.iter().find(|w| Some(w.id.as_str()) == last && shown(w)));
         self.program = front.map(|w| (w.app_id.clone(), w.pid)).unwrap_or_default();
         self.last = front.map(|w| w.id.clone());
         (self.began, self.stood, self.known) = (names(wm), names(wm), true);
@@ -11873,6 +11874,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_window_that_opens_after_an_act_is_worked_in_once_the_dive_goes_there() {
+        // another program, whose files can be read; it ends with the test
+        let other = start(Path::new("cat"), &[]);
         // a click opens a file, a page to log in or a message to write, in this program or in another, soon or late
         for (name, app, after) in [("came-link", "firefox", Duration::ZERO), ("came-file", "files", Duration::from_secs(2)), ("came-late", "notas", Duration::from_secs(9))] {
             let one = || {
@@ -11887,7 +11890,7 @@ pub(crate) mod tests {
             let epoch = shared.lock().await.turn_gen;
             let mut two = one();
             two.windows[0].focused = false;
-            two.windows.push(WmWindow { pid: 1, ..window("3", app, (0, 0, 800, 600), true) });
+            two.windows.push(WmWindow { pid: other.id(), ..window("3", app, (0, 0, 800, 600), true) });
             two.focused_window = Some("3".into());
             in_task(epoch, dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: vec!["Return".into()] }])).await.unwrap();
             later(&mut *shared.lock().await, after);
