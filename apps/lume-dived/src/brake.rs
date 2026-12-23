@@ -564,6 +564,11 @@ impl HeldLease {
         }
     }
 
+    /// Whether the program confirmed the last batch. It means something after a scroll only.
+    pub(crate) const fn settled(&self) -> Option<bool> {
+        self.client.settled()
+    }
+
     /// The lease goes back where it came from: call it with the state locked.
     pub(crate) fn into_client(self) -> DiveLeaseClient {
         self.loan.settle();
