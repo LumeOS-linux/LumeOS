@@ -1142,19 +1142,17 @@ impl Launchpad {
                 self.show_hidden_sheet = false;
                 if self.sort_mode == LaunchpadSortMode::Custom && self.query.trim().is_empty() {
                     if let Some(item) = self.store.pages.get(page).and_then(|p| p.get(index)) {
-                        let (is_folder, label, app_id, icon_file, wm_class) = match item {
+                        let (is_folder, label, app_id) = match item {
                             LaunchpadItem::App { id } => {
                                 let row = self.by_id.get(id);
                                 (
                                     false,
                                     row.map(|r| r.name.clone()).unwrap_or_else(|| id.clone()),
                                     Some(id.clone()),
-                                    row.and_then(|r| r.icon_file.clone()),
-                                    row.map(|r| r.wm_class.clone()).unwrap_or_default(),
                                 )
                             }
                             LaunchpadItem::Folder { name, .. } => {
-                                (true, name.clone(), None, None, String::new())
+                                (true, name.clone(), None)
                             }
                         };
                         self.drag = Some(DragState::begin(
@@ -1164,8 +1162,6 @@ impl Launchpad {
                                 is_folder,
                                 label,
                                 app_id,
-                                icon_file,
-                                wm_class,
                             },
                             load_cursor(),
                         ));
@@ -1378,8 +1374,6 @@ impl Launchpad {
                             folder_id,
                             app_id: app_id.clone(),
                             label: row.map(|r| r.name.clone()).unwrap_or(app_id),
-                            icon_file: row.and_then(|r| r.icon_file.clone()),
-                            wm_class: row.map(|r| r.wm_class.clone()).unwrap_or_default(),
                         },
                         load_cursor(),
                     ));
@@ -3234,44 +3228,19 @@ impl Launchpad {
 
     fn drag_ghost_view<'a>(&'a self, drag: &'a DragState, look: Look) -> Element<'a, Message> {
         let size = (self.metrics.icon_sz * 1.08).round();
-        let (label, app_id, wm_class, icon_file) = match &drag.payload {
-            DragPayload::GridItem { label, app_id, wm_class, icon_file, .. } => (
-                label.as_str(),
-                app_id.as_deref().unwrap_or(""),
-                wm_class.as_str(),
-                icon_file.as_deref(),
-            ),
-            DragPayload::FolderApp { label, app_id, wm_class, icon_file, .. } => (
-                label.as_str(),
-                app_id.as_str(),
-                wm_class.as_str(),
-                icon_file.as_deref(),
-            ),
-        };
-        let ghost_icon: Element<'a, Message> = if let Some(handle) = bespoke_svg(app_id, wm_class, label) {
-            svg(handle)
-                .width(size)
-                .height(size)
-                .into()
-        } else if let Some(h) = icon_file.and_then(|f| self.icons.get(f)) {
-            image(h.clone()).width(size).height(size).into()
-        } else {
-            let bg = look.folder_tile_bg;
-            let edge = look.folder_tile_edge;
-            let fg = look.fg;
-            container(
-                lume_ui::text::callout(label).class(cosmic::style::Text::Color(fg)),
-            )
-            .width(size)
-            .height(size)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: (size * 0.24).into(), width: 1.0, color: edge },
-                ..Default::default()
-            })))
-            .into()
+        let app_icon = |id: &'a str| self.app_icon_view(self.by_id.get(id), id, size, look);
+        let ghost_icon: Element<'a, Message> = match &drag.payload {
+            DragPayload::GridItem { page, index, label, app_id, .. } => {
+                match self.cached_pages.get(*page).and_then(|items| items.get(*index)) {
+                    Some(LaunchpadItem::Folder { apps, .. }) => {
+                        folder::closed_folder_icon(apps, size, &self.by_id, &self.icons, look)
+                    }
+                    Some(LaunchpadItem::App { id }) => app_icon(id),
+                    // The list came again without it.
+                    None => app_icon(app_id.as_deref().unwrap_or(label)),
+                }
+            }
+            DragPayload::FolderApp { app_id, .. } => app_icon(app_id),
         };
 
         let lifted = container(ghost_icon).class(cosmic::style::Container::Custom(Box::new(move |_| {

@@ -530,6 +530,14 @@ fn pictures() {
     }
     b.settle();
     b.shoot(&dir, "7-back");
+    let (x, y) = b.tile(9);
+    b.point(x, y);
+    let _ = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+    let _ = b.app.update(Message::PointerMoved(Point::new(x + 180.0, y + 60.0)));
+    b.settle();
+    b.shoot(&dir, "7-drag-folder");
+    b.app.drag = None;
+    b.settle();
     let _ = b.app.update(Message::StepPage(1));
     for n in 0..4 {
         for _ in 0..5 {

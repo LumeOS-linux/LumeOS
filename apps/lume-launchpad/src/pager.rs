@@ -505,16 +505,12 @@ pub enum DragPayload {
         is_folder: bool,
         label: String,
         app_id: Option<String>,
-        icon_file: Option<String>,
-        wm_class: String,
     },
     /// An app dragged out of an open folder modal.
     FolderApp {
         folder_id: String,
         app_id: String,
         label: String,
-        icon_file: Option<String>,
-        wm_class: String,
     },
 }
 
@@ -1322,8 +1318,6 @@ mod tests {
                 is_folder: false,
                 label: "App".into(),
                 app_id: Some("a".into()),
-                icon_file: None,
-                wm_class: String::new(),
             },
             Point::new(metrics.side_pad + 10.0, metrics.top_pad + 10.0),
         );
