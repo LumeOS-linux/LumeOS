@@ -667,7 +667,7 @@ fn row<'a>(
             .on_input(Message::BookmarkRenameInput)
             .on_submit(|_| Message::BookmarkRenameSubmit)
             .width(Length::Fill);
-        let input = look::field_on_glass(input).padding([2, 6]);
+        let input = look::field_on_glass(input, false).padding([2, 6]);
         let content = widget::row::with_capacity(2)
             .push(symbol(place.symbol, active))
             .push(input)
@@ -737,7 +737,7 @@ fn row<'a>(
         let ink = if look::nevoa() {
             let p = look::on_glass();
             // On the plate of the one shown it takes more to be read.
-            cosmic::style::Text::Color(if active { p.subtle_on(p.control.top) } else { p.fg_subtle })
+            cosmic::style::Text::Color(if active { p.subtle_on(p.control.row_on_pressed) } else { p.fg_subtle })
         } else {
             cosmic::style::Text::Custom(crate::look::dim)
         };

@@ -593,3 +593,139 @@ fn back_and_forward_never_move() {
         }
     }
 }
+
+/// The sidebar is of one tone from the top of the window to its foot, and the
+/// rest of the bar is of the page, in the file chooser too.
+#[test]
+fn the_bar_is_of_the_sidebar_and_of_the_page() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    for choosing in [false, true] {
+        let mut sim = Sim::new();
+        if choosing {
+            let request = serde_json::from_str(r#"{"kind":"open_file"}"#).expect("a request");
+            sim.app.chooser = Some(chooser::ChooserState::new(request, None));
+        }
+        sim.read(View::List, 600);
+        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+            look::set_dark(dark);
+            let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
+            let edge = sim.app.content_x();
+            let mut ui =
+                UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+            sim.cache = ui.into_cache();
+            let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+            let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+            let at = |x: f32, y: f32| {
+                let k = 4 * ((y * scale) as usize * w as usize + (x * scale) as usize);
+                [shot[k], shot[k + 1], shot[k + 2]]
+            };
+            let p = look::palette();
+            let [side, page] = [p.sheet.solid, p.window.page].map(|c| c.into_rgba8()).map(|c| [c[0], c[1], c[2]]);
+            assert_ne!(side, page);
+            let what = format!("choosing {choosing}, dark {dark}, at {scale}");
+            assert_eq!([at(edge - 4.0, 3.0), at(edge + 4.0, 3.0)], [side, page], "{what}: the bar");
+            assert_eq!(at(edge - 4.0, SIZE.height - 4.0), side, "{what}: the sidebar's foot");
+        }
+    }
+}
+
+/// The page's lines by the sidebar and under the bar are whole, whatever is
+/// shown there and however far it is scrolled: nothing is painted over them.
+#[test]
+fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    const SIDE: usize = 34;
+    // The corner of what is drawn, `SIDE` of the screen's px each way.
+    fn corner(sim: &mut Sim, scale: f32, bare: bool) -> Vec<[u8; 3]> {
+        let (x, y) = (sim.app.content_x(), look::bar_h());
+        let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
+        let (view, cache) = if bare {
+            // The page with nothing on it.
+            let page = lume_ui::shell::window::page(cosmic::widget::Space::new(), true, &look::palette());
+            let page = cosmic::widget::container(page).padding([y, 0.0, 0.0, x]).width(Length::Fill).height(Length::Fill);
+            (cosmic::Element::from(page), Default::default())
+        } else {
+            (Application::view(&sim.app), std::mem::take(&mut sim.cache))
+        };
+        let mut ui = UserInterface::build(view, SIZE, cache, &mut sim.renderer);
+        ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+        let cache = ui.into_cache();
+        if !bare {
+            sim.cache = cache;
+        }
+        let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+        let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+        let (x, y) = ((x * scale).round() as usize, (y * scale).round() as usize);
+        let at = |k: usize| 4 * ((y + k / SIDE) * w as usize + x + k % SIDE);
+        (0..SIDE * SIDE).map(|k| [0, 1, 2].map(|c| shot[at(k) + c])).collect()
+    }
+    let apart = |a: &[u8; 3], b: &[u8; 3]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+    // The page's lines, up to where the folder's own things start.
+    let check = |sim: &mut Sim, what: &str| {
+        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+            let what = format!("{what}, dark {dark}, at {scale}");
+            look::set_dark(dark);
+            let (drawn, bare) = (corner(sim, scale, false), corner(sim, scale, true));
+            let page = look::palette().window.page.into_rgba8();
+            let page = [page[0], page[1], page[2]];
+            assert_eq!(bare[SIDE * SIDE - 1], page, "{what}: that is not the page");
+            let near = |k: &usize| ((k / SIDE + k % SIDE) as f32) < 14.0 * scale;
+            let line = (0..SIDE * SIDE).filter(near).map(|k| apart(&bare[k], &page)).max().unwrap();
+            assert!(line >= 16, "{what}: there is no line to look for ({line})");
+            let (off, k) = (0..SIDE * SIDE).filter(near).map(|k| (apart(&bare[k], &drawn[k]), k)).max().unwrap();
+            assert!(off <= 3, "{what}: the corner is painted over at {}, {} ({off} of {line})", k % SIDE, k / SIDE);
+        }
+    };
+    for (what, view, n, tabs) in [
+        ("a list", View::List, 600, 1),
+        ("a grid", View::Grid, 600, 1),
+        ("an empty folder", View::List, 0, 1),
+        ("a list with tabs", View::List, 600, 2),
+        ("a grid with tabs", View::Grid, 600, 2),
+    ] {
+        let mut sim = Sim::new();
+        sim.read(view, n);
+        if tabs > 1 {
+            sim.open(view, n);
+        }
+        // The tab has come in.
+        std::thread::sleep(Duration::from_millis(400));
+        sim.frames();
+        for scrolled in [false, true] {
+            if scrolled && n > 0 {
+                sim.key(Named::End);
+            }
+            check(&mut sim, &format!("{what}, scrolled {scrolled}"));
+        }
+    }
+    // The plates of what is chosen, their tops, middles and bottoms there.
+    for (view, tabs) in [(View::List, 1), (View::List, 2), (View::Grid, 1), (View::Grid, 2)] {
+        let mut sim = Sim::new();
+        sim.read(view, 600);
+        if tabs > 1 {
+            sim.open(view, 600);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        sim.app.tab_mut().select_all();
+        for y in [0.0, 200.0, 206.0, 212.0, 218.0, 224.0] {
+            sim.app.tab_mut().scroll_y = y;
+            sim.done(view::scroll_task(y));
+            assert!((sim.at() - y).abs() < 1.0, "{view:?}, {tabs} tabs: it is not at {y}");
+            check(&mut sim, &format!("{view:?}, all chosen, {tabs} tabs, scrolled to {y}"));
+        }
+    }
+    let mut sim = Sim::new();
+    sim.read(View::List, 40);
+    sim.send(Message::SearchInput("item".into()));
+    sim.frames();
+    check(&mut sim, "a search");
+}
