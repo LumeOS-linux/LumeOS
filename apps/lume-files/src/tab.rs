@@ -538,6 +538,35 @@ struct MarqueeBase {
     at: Option<BTreeSet<usize>>,
 }
 
+/// What the person chose, by file. The places in `Tab` are made anew from it
+/// whenever the listing changes (`refilter`), never the other way around.
+#[derive(Default)]
+struct Chosen {
+    files: HashSet<PathBuf>,
+    /// Where the keys go from.
+    cursor: Option<PathBuf>,
+    /// Where Shift extends from.
+    anchor: Option<PathBuf>,
+    /// When the person last chose, gave up what was chosen, or opened a menu
+    /// on it.
+    at: Option<Instant>,
+}
+
+/// The name an item is known by while the listing changes: its path, or what
+/// tells apart one that has none.
+pub fn key(item: &Item) -> Cow<'_, Path> {
+    if let Some(path) = item.path_opt() {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(match (&item.location_opt, &item.metadata) {
+        (Some(Location::Network(uri, ..)), _) => format!("network:{uri}").into(),
+        (_, ItemMetadata::Trash { entry, .. }) => {
+            format!("trash:{:?}:{:?}:{:?}", entry.name, entry.original_path, entry.time_deleted).into()
+        }
+        _ => format!("name:{}", item.name).into(),
+    })
+}
+
 pub struct Tab {
     pub id: u64,
     pub listing: Listing,
@@ -555,9 +584,11 @@ pub struct Tab {
     /// Indices into `items`, in display order (DFS tree order in list view,
     /// flat depth-0 in grid/search; hidden files filtered out).
     pub visible: Vec<usize>,
-    /// Positions in `visible`.
+    /// What was chosen; the three places below are where it is now.
+    chosen: Chosen,
+    /// Positions in `visible`. Only `choose` and `refilter` write it.
     pub selected: BTreeSet<usize>,
-    /// Position in `visible` the keyboard moves from.
+    /// Position in `visible` the keyboard moves from (`put_cursor`).
     pub cursor: Option<usize>,
     /// The cascade, crossfade and rename motions (`motion.rs`).
     pub motion: crate::motion::TabMotion,
@@ -647,6 +678,7 @@ impl Tab {
             modified_full: Vec::new(),
             free: None,
             visible: Vec::new(),
+            chosen: Chosen::default(),
             selected: BTreeSet::new(),
             cursor: None,
             motion: crate::motion::TabMotion::new(),
@@ -1103,7 +1135,7 @@ impl Tab {
     /// (unless a pending `select_after_scan` is already queued).
     pub fn rescan(&mut self) -> (u64, ScanTarget) {
         if self.select_after_scan.is_empty() {
-            self.select_after_scan = self.selected_paths();
+            self.select_after_scan = self.chosen.files.iter().cloned().collect();
         }
         let scan_gen = self.bump_scan_gen();
         self.loading = true;
@@ -1128,6 +1160,7 @@ impl Tab {
         self.extra_dates.clear();
         self.visible.clear();
         self.has_thumb_items = false;
+        self.chosen = Chosen::default();
         self.selected.clear();
         self.forget_marquee_places();
         self.cursor = None;
@@ -1183,6 +1216,7 @@ impl Tab {
         self.extra_dates.clear();
         self.visible.clear();
         self.has_thumb_items = false;
+        self.chosen = Chosen::default();
         self.selected.clear();
         self.forget_marquee_places();
         self.cursor = None;
@@ -1298,6 +1332,10 @@ impl Tab {
         }
         self.loading = false;
         self.motion.scanned();
+        // What was chosen in an open folder waits for it to be read too.
+        if self.select_after_scan.is_empty() {
+            self.select_after_scan = self.chosen.files.iter().cloned().collect();
+        }
         // A rescan of the same folder (a file changed, an operation ended)
         // keeps the thumbnails of the files that did not change (including
         // items inside restored expanded folders), instead of flashing back
@@ -1412,10 +1450,8 @@ impl Tab {
         };
         let was_loaded = node.children.is_some();
         let folder_depth = node.depth;
-        let cursor_was_descendant = self
-            .cursor
-            .and_then(|c| self.path_at(c))
-            .is_some_and(|p| p.starts_with(folder) && p != folder);
+        let cursor_was_descendant =
+            self.chosen.cursor.as_ref().is_some_and(|p| p.starts_with(folder) && p != folder);
 
         let mut rows = Vec::new();
         if anim::enabled() && was_loaded {
@@ -1453,11 +1489,10 @@ impl Tab {
         self.refilter();
 
         if cursor_was_descendant
-            && let Some(pos) = (0..self.visible.len())
-                .find(|&p| self.item_at(p).and_then(Item::path_opt).map(PathBuf::as_path) == Some(folder))
+            && let Some(pos) = self.position_of(folder)
         {
-            self.cursor = Some(pos);
-            self.anchor = Some(pos);
+            self.put_cursor(pos);
+            self.put_anchor(pos);
         }
         true
     }
@@ -1823,15 +1858,12 @@ impl Tab {
     }
 
     /// Rebuilds `visible` in DFS tree order (or flat depth-0 in grid/search)
-    /// and maps the selection and keyboard cursor back by path.
+    /// and finds in it what was chosen, by file. What is not listed any more
+    /// leaves the choice: it never passes to what took its place.
     pub fn refilter(&mut self) {
         let from_pending = !self.select_after_scan.is_empty();
-        let keep: HashSet<PathBuf> = if from_pending {
-            self.select_after_scan.iter().cloned().collect()
-        } else {
-            self.selected_paths().into_iter().collect()
-        };
-        let cursor_path = self.cursor.and_then(|c| self.path_at(c));
+        let files = std::mem::take(&mut self.chosen.files);
+        let keep = if from_pending { self.select_after_scan.iter().cloned().collect() } else { files };
         let show_hidden = self.show_hidden;
         // Starred lists what was starred, hidden or not.
         let show_hidden = show_hidden || (self.is_starred() && !self.showing_search);
@@ -1856,38 +1888,38 @@ impl Tab {
             .iter()
             .any(|&i| self.items.get(i).is_some_and(thumbs::watches_scroll));
         self.selected.clear();
-        self.cursor = None;
-        let mut cursor_match = None;
-        for (pos, &item_idx) in self.visible.iter().enumerate() {
-            let Some(path) = self.items.get(item_idx).and_then(Item::path_opt) else { continue };
-            if keep.contains(path) {
+        let (mut cursor, mut anchor) = (None, None);
+        for (pos, item) in self.visible.iter().enumerate().filter_map(|(pos, &idx)| Some((pos, self.items.get(idx)?))) {
+            let key = key(item);
+            if self.chosen.cursor.as_deref() == Some(&*key) {
+                cursor = Some(pos);
+            }
+            if self.chosen.anchor.as_deref() == Some(&*key) {
+                anchor = Some(pos);
+            }
+            if keep.contains(&*key) {
                 self.selected.insert(pos);
-                self.cursor.get_or_insert(pos);
-            }
-            if cursor_match.is_none() && cursor_path.as_ref() == Some(path) {
-                cursor_match = Some(pos);
+                self.chosen.files.insert(key.into_owned());
             }
         }
-        if let Some(pos) = cursor_match
-            && (keep.is_empty() || !from_pending)
-        {
-            self.cursor = Some(pos);
+        if from_pending && !self.selected.is_empty() {
+            // The keys go from among what was just chosen for the person. None
+            // of it listed any more, they stay where they were.
+            cursor = cursor.filter(|pos| self.selected.contains(pos));
+            anchor = anchor.filter(|pos| self.selected.contains(pos));
         }
-        self.anchor = self.cursor;
-
-        if from_pending {
-            let selected_paths: HashSet<&Path> = self
-                .selected
-                .iter()
-                .filter_map(|&pos| self.item_at(pos).and_then(Item::path_opt).map(PathBuf::as_path))
-                .collect();
-            let all_found = self
-                .select_after_scan
-                .iter()
-                .all(|p| selected_paths.contains(p.as_path()));
-            if all_found || !self.has_loading_folders() {
-                self.select_after_scan.clear();
-            }
+        self.cursor = cursor.or_else(|| self.selected.first().copied());
+        self.anchor = anchor.or(self.cursor);
+        let loading = self.has_loading_folders();
+        // The one the keys were on may be in an open folder still being read.
+        if cursor.is_some() || !loading {
+            self.chosen.cursor = self.cursor.and_then(|pos| self.key_at(pos));
+        }
+        if anchor.is_some() || !loading {
+            self.chosen.anchor = self.anchor.and_then(|pos| self.key_at(pos));
+        }
+        if from_pending && (self.chosen.files.len() == keep.len() || !loading) {
+            self.select_after_scan.clear();
         }
     }
 
@@ -1917,15 +1949,65 @@ impl Tab {
 
     /// Where the item of `path` is, if it is listed.
     pub fn position_of(&self, path: &Path) -> Option<usize> {
-        (0..self.visible.len()).find(|&pos| self.item_at(pos).and_then(Item::path_opt).is_some_and(|p| p == path))
+        (0..self.visible.len()).find(|&pos| self.item_at(pos).is_some_and(|item| *key(item) == *path))
+    }
+
+    fn key_at(&self, pos: usize) -> Option<PathBuf> {
+        self.item_at(pos).map(|item| key(item).into_owned())
+    }
+
+    /// The places of what is chosen, for all that acts on it. A place that
+    /// does not hold a file the person chose is not acted on.
+    pub fn selected_places(&self) -> impl Iterator<Item = usize> {
+        self.selected
+            .iter()
+            .copied()
+            .filter(|&pos| self.item_at(pos).is_some_and(|item| self.chosen.files.contains(&*key(item))))
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        self.selected.iter().filter_map(|&pos| self.path_at(pos)).collect()
+        self.selected_places().filter_map(|pos| self.path_at(pos)).collect()
     }
 
     pub fn selected_items(&self) -> impl Iterator<Item = &Item> {
-        self.selected.iter().filter_map(|&pos| self.item_at(pos))
+        self.selected_places().filter_map(|pos| self.item_at(pos))
+    }
+
+    /// The person chooses what is `at` these places.
+    fn choose(&mut self, at: BTreeSet<usize>) {
+        self.select_after_scan.clear();
+        let before = std::mem::replace(&mut self.selected, at);
+        let keys = |a: &BTreeSet<usize>, b: &BTreeSet<usize>| -> Vec<PathBuf> {
+            a.difference(b).filter_map(|&pos| self.key_at(pos)).collect()
+        };
+        let (gone, new) = (keys(&before, &self.selected), keys(&self.selected, &before));
+        for file in &gone {
+            self.chosen.files.remove(file);
+        }
+        self.chosen.files.extend(new);
+        self.keep_choice();
+    }
+
+    /// The person acts on what is chosen, as it is.
+    pub fn keep_choice(&mut self) {
+        self.chosen.at = Some(Instant::now());
+    }
+
+    /// The person chose something, or nothing, after `then`.
+    pub fn chose_since(&self, then: Instant) -> bool {
+        self.chosen.at.is_some_and(|at| at > then)
+    }
+
+    /// The keys go on from `pos`.
+    pub fn put_cursor(&mut self, pos: usize) {
+        self.cursor = Some(pos);
+        self.chosen.cursor = self.key_at(pos);
+    }
+
+    /// Shift extends from `pos`.
+    fn put_anchor(&mut self, pos: usize) {
+        self.anchor = Some(pos);
+        self.chosen.anchor = self.key_at(pos);
     }
 
     pub fn selected_trash_items(&self) -> Vec<TrashItem> {
@@ -1942,24 +2024,18 @@ impl Tab {
         if pos >= self.visible.len() {
             return;
         }
-        self.select_after_scan.clear();
+        let mut at = if ctrl { self.selected.clone() } else { BTreeSet::new() };
         if shift {
             let anchor = self.anchor.unwrap_or(pos);
-            if !ctrl {
-                self.selected.clear();
-            }
-            self.selected.extend(anchor.min(pos)..=anchor.max(pos));
-        } else if ctrl {
-            if !self.selected.remove(&pos) {
-                self.selected.insert(pos);
-            }
-            self.anchor = Some(pos);
+            at.extend(anchor.min(pos)..=anchor.max(pos));
         } else {
-            self.selected.clear();
-            self.selected.insert(pos);
-            self.anchor = Some(pos);
+            if !at.remove(&pos) {
+                at.insert(pos);
+            }
+            self.put_anchor(pos);
         }
-        self.cursor = Some(pos);
+        self.choose(at);
+        self.put_cursor(pos);
     }
 
     /// Moves the keyboard cursor by `delta` positions (clamped); `extend`
@@ -1983,19 +2059,17 @@ impl Tab {
     }
 
     pub fn select_all(&mut self) {
-        self.select_after_scan.clear();
-        self.selected = (0..self.visible.len()).collect();
+        self.choose((0..self.visible.len()).collect());
     }
 
     pub fn clear_selection(&mut self) {
-        self.select_after_scan.clear();
-        self.selected.clear();
+        self.choose(BTreeSet::new());
     }
 
     /// A rubber band starts over what is selected.
     pub fn start_marquee(&mut self) {
         self.marquee_base = Some(MarqueeBase {
-            paths: self.selected_paths().into_iter().collect(),
+            paths: self.chosen.files.clone(),
             at: Some(self.selected.clone()),
         });
     }
@@ -2018,7 +2092,7 @@ impl Tab {
             return at.clone();
         }
         let at: BTreeSet<usize> = (0..self.visible.len())
-            .filter(|&pos| self.item_at(pos).and_then(Item::path_opt).is_some_and(|p| base.paths.contains(p)))
+            .filter(|&pos| self.item_at(pos).is_some_and(|item| base.paths.contains(&*key(item))))
             .collect();
         if let Some(base) = &mut self.marquee_base {
             base.at = Some(at.clone());
@@ -2030,7 +2104,7 @@ impl Tab {
     pub fn cancel_marquee(&mut self) {
         let at = self.marquee_places();
         let Some(base) = self.marquee_base.take() else { return };
-        self.selected = at;
+        self.choose(at);
         // Its folder is being read: the rest of it when it is back.
         self.select_after_scan = if self.loading { base.paths.into_iter().collect() } else { Vec::new() };
     }
@@ -2045,33 +2119,21 @@ impl Tab {
     /// Updates selection from a rubber-band (marquee) drag over `hit` positions.
     /// Plain drag replaces selection, Shift adds to `base`, Ctrl toggles against `base`.
     fn apply_marquee(&mut self, base: &BTreeSet<usize>, hit: &[usize], ctrl: bool, shift: bool) {
-        self.select_after_scan.clear();
-        if ctrl {
-            self.selected = base.clone();
-            for &pos in hit {
-                if pos < self.visible.len() && !self.selected.remove(&pos) {
-                    self.selected.insert(pos);
-                }
-            }
-        } else if shift {
-            self.selected = base.clone();
-            for &pos in hit {
-                if pos < self.visible.len() {
-                    self.selected.insert(pos);
-                }
-            }
-        } else {
-            self.selected.clear();
-            for &pos in hit {
-                if pos < self.visible.len() {
-                    self.selected.insert(pos);
-                }
+        let hit_now = hit.iter().copied().filter(|&pos| pos < self.visible.len());
+        let mut at = if ctrl || shift { base.clone() } else { BTreeSet::new() };
+        for pos in hit_now {
+            if !at.insert(pos) && ctrl {
+                at.remove(&pos);
             }
         }
+        self.choose(at);
         if let Some(&last) = hit.last().filter(|&&p| p < self.visible.len()) {
-            self.cursor = Some(last);
-            if !shift && !ctrl {
-                self.anchor = hit.first().copied();
+            self.put_cursor(last);
+            if !shift
+                && !ctrl
+                && let Some(&first) = hit.first()
+            {
+                self.put_anchor(first);
             }
         }
     }
@@ -2231,6 +2293,41 @@ pub(crate) mod tests {
         }
     }
 
+    fn listed(tab: &mut Tab, names: &[&str]) {
+        let items: Vec<_> = names.iter().map(|n| fake_item(&format!("/tmp/{n}"), n, false, 1, "text/plain")).collect();
+        let dates = vec![String::new(); items.len()];
+        let scan =
+            Scan { tab: 1, scan_gen: tab.scan_gen, items, modified: dates.clone(), modified_full: dates, free: None };
+        tab.scanned(scan, Columns::default());
+    }
+
+    /// A file comes in while another is being chosen: the one chosen stays so,
+    /// not the one that is in its place now.
+    #[test]
+    fn what_is_chosen_while_the_folder_is_listed_anew_is_kept_by_its_name() {
+        let path = |n: &str| PathBuf::from(format!("/tmp/{n}"));
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/tmp")), View::List);
+        listed(&mut tab, &["b", "c", "d"]);
+        tab.click(0, false, false);
+        let _ = tab.rescan();
+        tab.click(1, false, false);
+        listed(&mut tab, &["a", "b", "c", "d"]);
+        assert_eq!((tab.selected_paths(), tab.cursor), (vec![path("c")], Some(2)));
+        // The last chosen of many is still the one the keys go from.
+        tab.click(3, true, false);
+        tab.click(1, true, false);
+        tab.click(2, true, true);
+        let _ = tab.rescan();
+        listed(&mut tab, &["b", "c", "d"]);
+        assert_eq!(tab.cursor, Some(1));
+        assert_eq!(tab.selected_paths(), [path("b"), path("c"), path("d")]);
+        // And nothing chosen stays nothing.
+        let _ = tab.rescan();
+        tab.clear_selection();
+        listed(&mut tab, &["b"]);
+        assert!(tab.selected.is_empty());
+    }
+
     #[test]
     fn hidden_names_sort_last_as_in_nautilus() {
         assert_eq!(display_name_cmp(".oculto", "arquivo"), Ordering::Greater);
@@ -2342,6 +2439,228 @@ pub(crate) mod tests {
     fn settle(tab: &mut Tab) {
         let later = Instant::now() + Duration::from_millis(anim::EXPAND_OUT + anim::EXPAND_IN + 1000);
         tab.prune(later);
+    }
+
+    /// `videos_tab` with Videos open.
+    fn videos_open() -> Tab {
+        let mut tab = videos_tab();
+        let req = expand(&mut tab, "/root/Videos");
+        feed(&mut tab, req, videos_children());
+        settle(&mut tab);
+        tab
+    }
+
+    /// Something is written in Videos, open in the tree: only it is read again.
+    fn videos_read_anew(tab: &mut Tab, items: Vec<Item>) {
+        let req = tab.rescan_folder(Path::new("/root/Videos")).expect("it is open");
+        feed(tab, req, items);
+    }
+
+    fn at(tab: &Tab, path: &str) -> usize {
+        tab.position_of(Path::new(path)).expect("it is listed")
+    }
+
+    fn cursor_path(tab: &Tab) -> Option<PathBuf> {
+        tab.path_at(tab.cursor?)
+    }
+
+    #[test]
+    fn an_open_folder_read_anew_leaves_the_choice_on_its_file() {
+        for (chosen, more) in [("/root/Videos/AnyDesk", true), ("/root/Videos/clip.mp4", true), ("/root/vms", true), ("/root/vms", false)] {
+            let mut tab = videos_open();
+            let pos = at(&tab, chosen);
+            tab.click(pos, false, false);
+            let mut items = videos_children();
+            if more {
+                items.push(fake_item("/root/Videos/Album", "Album", true, 0, "inode/directory"));
+            } else {
+                items.truncate(1);
+            }
+            videos_read_anew(&mut tab, items);
+            assert_eq!(tab.selected_paths(), [PathBuf::from(chosen)], "more: {more}");
+            assert_eq!(cursor_path(&tab), Some(chosen.into()), "more: {more}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_file_that_is_gone_leaves_nothing_chosen() {
+        let mut tab = videos_open();
+        let pos = at(&tab, "/root/Videos/AnyDesk");
+        tab.click(pos, false, false);
+        videos_read_anew(&mut tab, videos_children().split_off(1));
+        assert_eq!(tab.selected_paths(), Vec::<PathBuf>::new());
+        // Of two, the other one stays.
+        let (camera, vms) = (at(&tab, "/root/Videos/Camera"), at(&tab, "/root/vms"));
+        tab.click(camera, false, false);
+        tab.click(vms, true, false);
+        videos_read_anew(&mut tab, videos_children().split_off(2));
+        assert_eq!(tab.selected_paths(), [PathBuf::from("/root/vms")]);
+    }
+
+    #[test]
+    fn closing_a_folder_leaves_the_choice_below_it() {
+        for animated in [true, false] {
+            let _still = (!animated).then(anim::still);
+            let mut tab = videos_open();
+            let vms = at(&tab, "/root/vms");
+            tab.click(vms, false, false);
+            tab.toggle_expand(Path::new("/root/Videos"));
+            assert_eq!(tab.selected_paths(), [PathBuf::from("/root/vms")], "animated: {animated}");
+            assert_eq!(cursor_path(&tab), Some("/root/vms".into()), "animated: {animated}");
+            settle(&mut tab);
+            assert_eq!(tab.selected_paths(), [PathBuf::from("/root/vms")], "animated: {animated}");
+        }
+    }
+
+    #[test]
+    fn what_leaves_starred_does_not_pass_the_choice_on() {
+        let path = |n: &str| PathBuf::from(format!("/tmp/{n}"));
+        let starred = || {
+            let mut tab = Tab::new_starred(1, View::List);
+            listed(&mut tab, &["a", "b", "c"]);
+            tab
+        };
+        let mut tab = starred();
+        tab.click(0, false, false);
+        tab.remove_paths(&[path("a")]);
+        assert_eq!(tab.selected_paths(), Vec::<PathBuf>::new());
+        let mut tab = starred();
+        tab.click(1, false, false);
+        tab.remove_paths(&[path("a")]);
+        assert_eq!((tab.selected_paths(), cursor_path(&tab)), (vec![path("b")], Some(path("b"))));
+    }
+
+    #[test]
+    fn the_keys_go_on_from_the_same_file_with_nothing_chosen() {
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/tmp")), View::List);
+        listed(&mut tab, &["b", "c", "d"]);
+        tab.click(1, false, false);
+        tab.clear_selection();
+        let _ = tab.rescan();
+        listed(&mut tab, &["a", "b", "c", "d"]);
+        assert!(tab.selected.is_empty());
+        assert_eq!(cursor_path(&tab), Some("/tmp/c".into()));
+    }
+
+    #[test]
+    fn shift_goes_on_from_where_it_began_after_the_folder_is_read_anew() {
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/tmp")), View::List);
+        listed(&mut tab, &["b", "c", "d", "e"]);
+        tab.click(1, false, false);
+        tab.click(2, false, true);
+        let _ = tab.rescan();
+        listed(&mut tab, &["a", "b", "c", "d", "e"]);
+        tab.move_cursor(1, true);
+        assert_eq!(tab.selected_paths(), ["/tmp/c", "/tmp/d", "/tmp/e"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn the_keys_stay_where_they_were_as_the_chosen_file_goes_with_its_folder_read() {
+        let mut tab = videos_open();
+        let (videos, clip) = (at(&tab, "/root/Videos"), at(&tab, "/root/Videos/clip.mp4"));
+        // The clip is chosen, and the keys are on the folder.
+        tab.click(videos, false, false);
+        tab.click(clip, true, false);
+        tab.click(videos, true, false);
+        let _ = tab.rescan();
+        let items = vec![
+            fake_item("/root/Videos", "Videos", true, 3, "inode/directory"),
+            fake_item("/root/vms", "vms", true, 0, "inode/directory"),
+        ];
+        let dates = vec![String::new(); 2];
+        let scan =
+            Scan { tab: 1, scan_gen: tab.scan_gen, items, modified: dates.clone(), modified_full: dates, free: None };
+        let req = tab.scanned(scan, Columns::default()).pop().expect("Videos is open");
+        feed(&mut tab, req, videos_children().into_iter().take(2).collect());
+        assert!(tab.selected.is_empty());
+        assert_eq!(cursor_path(&tab), Some("/root/Videos".into()));
+    }
+
+    /// Whatever changes the listing, in any order: what is chosen is what the
+    /// person chose, less what is not listed any more. Never another file.
+    #[test]
+    fn nothing_but_the_person_chooses() {
+        for seed in 1..=60u64 {
+            let mut dice = seed;
+            let mut roll = move |n: usize| {
+                dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (dice >> 33) as usize % n
+            };
+            let still = (seed % 2 == 0).then(anim::still);
+            let open = ["/root/m", "/root/q"];
+            let some = |dir: &str, bits: usize| -> Vec<Item> {
+                let mut items: Vec<Item> = ["b", "d", ".f", "h", "n", "p", "t", "z"]
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| bits & (1 << i) != 0)
+                    .map(|(_, n)| fake_item(&format!("{dir}/{n}"), n, false, bits as u64, "text/plain"))
+                    .collect();
+                if dir == "/root" {
+                    items.extend(open.map(|d| fake_item(d, &d[6..], true, 0, "inode/directory")));
+                }
+                items
+            };
+            let mut tab = Tab::new(1, Location::Path(PathBuf::from("/root")), View::List);
+            for step in 0..80 {
+                let told = format!("seed {seed}, step {step}");
+                // The person.
+                if tab.visible.len() > 1 {
+                    let pos = roll(tab.visible.len());
+                    match roll(6) {
+                        0 | 1 => tab.click(pos, false, false),
+                        2 | 3 => tab.click(pos, true, false),
+                        4 => tab.click(pos, false, true),
+                        _ => tab.clear_selection(),
+                    }
+                }
+                let (chosen, cursor) = (tab.selected_paths(), cursor_path(&tab));
+                // Everything else.
+                let mut folders = Vec::new();
+                match roll(7) {
+                    0 | 1 => {
+                        let _ = tab.rescan();
+                        let items = some("/root", roll(256));
+                        let dates = vec![String::new(); items.len()];
+                        let scan = Scan {
+                            tab: 1,
+                            scan_gen: tab.scan_gen,
+                            items,
+                            modified: dates.clone(),
+                            modified_full: dates,
+                            free: None,
+                        };
+                        folders = tab.scanned(scan, Columns::default());
+                    }
+                    2 | 3 => folders.extend(tab.rescan_folder(Path::new(open[roll(2)]))),
+                    4 if !tab.visible.is_empty() => {
+                        if let ToggleExpandOutcome::Expanded(req) = tab.toggle_expand(Path::new(open[roll(2)])) {
+                            folders.push(req);
+                        }
+                    }
+                    5 => settle(&mut tab),
+                    _ => {
+                        tab.show_hidden = roll(2) == 0;
+                        let by = [SortBy::Name, SortBy::Size][roll(2)];
+                        tab.set_sort(SortSpec { by, ascending: roll(2) == 0, folders_first: roll(2) == 0 });
+                    }
+                }
+                while let Some(req) = folders.pop() {
+                    let items = some(req.folder.to_str().unwrap(), roll(256));
+                    feed(&mut tab, req, items);
+                }
+                let mut now = tab.selected_paths();
+                let mut want: Vec<PathBuf> = chosen.into_iter().filter(|p| tab.position_of(p).is_some()).collect();
+                (now.sort(), want.sort());
+                assert_eq!(now, want, "{told}");
+                if want.is_empty()
+                    && let Some(cursor) = cursor
+                    && tab.position_of(&cursor).is_some()
+                {
+                    assert_eq!(cursor_path(&tab), Some(cursor), "{told}");
+                }
+            }
+            drop(still);
+        }
     }
 
     #[test]

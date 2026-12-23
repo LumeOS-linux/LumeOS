@@ -700,14 +700,59 @@ mod tests {
     const WATCH_HELPER_PIDFILE: &str = "LUME_FILES_WATCH_HELPER_PIDFILE";
     const READ_HELPER_MODE: &str = "LUME_FILES_READ_HELPER_MODE";
 
-    fn pid_alive(pid: u32) -> bool {
-        // A zombie ("12 (sleep) Z ...") is dead, only not reaped yet.
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|rest| !rest.starts_with('Z')))
+    /// A process, by its number and when it started: the number alone may be
+    /// another's by the time it is asked of again, or killed.
+    #[derive(Clone, Copy, Debug)]
+    struct Proc {
+        pid: u32,
+        start: u64,
     }
 
-    fn pid_in(file: &Path) -> Option<u32> {
-        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+    impl Proc {
+        fn of(pid: u32) -> Option<Self> {
+            let start = started(&stat(pid)?)?;
+            Some(Self { pid, start })
+        }
+
+        /// The one whose number is in `file`, running now.
+        fn told_in(file: &Path) -> Option<Self> {
+            Self::of(std::fs::read_to_string(file).ok()?.trim().parse().ok()?)
+        }
+
+        fn alive(self) -> bool {
+            stat(self.pid).is_some_and(|stat| started(&stat) == Some(self.start) && runs(&stat))
+        }
+    }
+
+    fn stat(pid: u32) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+    }
+
+    /// What follows the name in "12 (sleep) S 1 ...", which may hold spaces.
+    fn fields(stat: &str) -> std::str::SplitWhitespace<'_> {
+        stat.rsplit(") ").next().unwrap_or_default().split_whitespace()
+    }
+
+    /// The process is not dead: a zombie (Z) only waits to be reaped, and is
+    /// told dead (X) for an instant as it is.
+    fn runs(stat: &str) -> bool {
+        fields(stat).next().is_some_and(|state| !matches!(state, "Z" | "X" | "x"))
+    }
+
+    fn started(stat: &str) -> Option<u64> {
+        fields(stat).nth(19)?.parse().ok()
+    }
+
+    #[test]
+    fn a_process_is_told_by_its_stat() {
+        let line = |state: &str| format!("12 (a) b) {state} 1 12 12 0 -1 4194304 90 0 0 0 0 0 0 0 20 0 1 0 778899 5 6");
+        assert!(runs(&line("S")) && runs(&line("R")));
+        assert!(!runs(&line("Z")) && !runs(&line("X")) && !runs(&line("x")));
+        assert_eq!(started(&line("S")), Some(778_899));
+        let me = Proc::of(std::process::id()).expect("this process");
+        assert!(me.alive());
+        // Its number, taken by another since.
+        assert!(!Proc { start: me.start + 1, ..me }.alive());
     }
 
     fn wait_until(timeout: Duration, mut ok: impl FnMut() -> bool) -> bool {
@@ -745,10 +790,10 @@ mod tests {
         fake
     }
 
-    fn reap_leftovers(pids: &[u32]) {
-        for &pid in pids {
-            if pid_alive(pid) {
-                let _ = Command::new("/bin/kill").args(["-9", &pid.to_string()]).status();
+    fn reap_leftovers(procs: &[Proc]) {
+        for proc in procs {
+            if proc.alive() {
+                let _ = Command::new("/bin/kill").args(["-9", &proc.pid.to_string()]).status();
             }
         }
     }
@@ -940,7 +985,7 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (child_pid, died) = rt.block_on(async {
+        let (child, died) = rt.block_on(async {
             let (tx, _rx) = futures_mpsc::channel(8);
             let prog = fake.to_string_lossy().into_owned();
             let task = tokio::spawn(async move {
@@ -948,22 +993,22 @@ mod tests {
             });
 
             let spawned = wait_until_async(Duration::from_secs(5), || {
-                pid_in(&pid_file).is_some_and(pid_alive)
+                Proc::told_in(&pid_file).is_some_and(Proc::alive)
             })
             .await;
             assert!(spawned, "fake dconf did not start");
-            let pid = pid_in(&pid_file).unwrap();
+            let child = Proc::told_in(&pid_file).unwrap();
 
             // Simulate window/subscription close while the process stays alive.
             task.abort();
             let _ = task.await;
-            let died = wait_until_async(Duration::from_secs(2), || !pid_alive(pid)).await;
-            (pid, died)
+            let died = wait_until_async(Duration::from_secs(2), || !child.alive()).await;
+            (child, died)
         });
 
-        reap_leftovers(&[child_pid]);
+        reap_leftovers(&[child]);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(died, "dconf child {child_pid} survived subscription drop");
+        assert!(died, "dconf child {child:?} survived subscription drop");
     }
 
     #[test]
@@ -976,7 +1021,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
 
         let modes = ["return", "return", "return", "exit", "exit", "exit", "sigkill", "sigkill", "sigkill"];
-        let mut child_pids = Vec::with_capacity(modes.len());
+        let mut children = Vec::with_capacity(modes.len());
 
         for (i, mode) in modes.iter().enumerate() {
             let pid_file = dir.join(format!("pid-{i}"));
@@ -992,11 +1037,11 @@ mod tests {
                 .unwrap();
 
             let started = wait_until(Duration::from_secs(5), || {
-                pid_in(&pid_file).is_some_and(pid_alive)
+                Proc::told_in(&pid_file).is_some_and(Proc::alive)
             });
             assert!(started, "iteration {i} ({mode}): fake dconf never started");
-            let child_pid = pid_in(&pid_file).unwrap();
-            child_pids.push(child_pid);
+            let child = Proc::told_in(&pid_file).unwrap();
+            children.push(child);
 
             if *mode == "sigkill" {
                 let _ = parent.kill();
@@ -1005,18 +1050,26 @@ mod tests {
             }
             let _ = parent.wait();
 
-            let gone = wait_until(Duration::from_secs(2), || !pid_alive(child_pid));
+            let gone = wait_until(Duration::from_secs(2), || !child.alive());
             if !gone {
-                reap_leftovers(&child_pids);
+                let stat = stat(child.pid);
+                reap_leftovers(&children);
                 let _ = std::fs::remove_dir_all(&dir);
-                panic!("iteration {i} ({mode}): dconf child {child_pid} survived parent exit");
+                panic!("iteration {i} ({mode}): dconf child {child:?} survived parent exit: {stat:?}");
             }
         }
 
-        let survivors = child_pids.iter().filter(|&&p| pid_alive(p)).count();
-        reap_leftovers(&child_pids);
+        // Each that is left: its round and mode, and what the system says of it.
+        let left: Vec<String> = children
+            .iter()
+            .zip(modes)
+            .enumerate()
+            .filter(|(_, (child, _))| child.alive())
+            .map(|(i, (child, mode))| format!("iteration {i} ({mode}): {:?}", stat(child.pid)))
+            .collect();
+        reap_leftovers(&children);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(survivors, 0, "orphan dconf children remained after {} cycles", modes.len());
+        assert!(left.is_empty(), "orphan dconf children remained after {} cycles: {left:#?}", modes.len());
     }
 
     #[test]
@@ -1032,12 +1085,12 @@ mod tests {
         .join()
         .unwrap();
 
-        let pid = child.id().unwrap();
+        let proc = Proc::of(child.id().unwrap()).unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        let still_running = child.try_wait().unwrap().is_none() && pid_alive(pid);
+        let still_running = child.try_wait().unwrap().is_none() && proc.alive();
         drop(child);
-        let died_on_drop = rt.block_on(wait_until_async(Duration::from_secs(2), || !pid_alive(pid)));
-        reap_leftovers(&[pid]);
+        let died_on_drop = rt.block_on(wait_until_async(Duration::from_secs(2), || !proc.alive()));
+        reap_leftovers(&[proc]);
         assert!(still_running, "tied child died prematurely when its spawning thread ended");
         assert!(died_on_drop, "tied child survived drop");
     }
@@ -1116,7 +1169,7 @@ mod tests {
             wait_until(Duration::from_secs(3), || gio_started.exists()),
             "fake gio never started"
         );
-        let gio_pid = pid_in(&gio_started).unwrap();
+        let gio = Proc::told_in(&gio_started).unwrap();
 
         let start = Instant::now();
         let gsettings_landed = wait_until(Duration::from_secs(2), || {
@@ -1125,14 +1178,14 @@ mod tests {
                 .contains("set org.gnome.nautilus.list-view default-zoom-level 'large'")
         });
         let elapsed = start.elapsed();
-        let gio_still_blocked = pid_alive(gio_pid);
+        let gio_still_blocked = gio.alive();
         // Files' own size was there before Nautilus's level.
         let kept = std::fs::read_to_string(dir.join("state/lumeos/files/zoom-list")).unwrap_or_default();
 
         let _ = std::fs::write(&gio_release, "go\n");
         drop(child.stdin.take());
         let _ = child.wait();
-        reap_leftovers(&[gio_pid]);
+        reap_leftovers(&[gio]);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
