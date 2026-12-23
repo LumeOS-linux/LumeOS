@@ -4345,4 +4345,45 @@ mod tests {
         (2, [936, 472, 64, 2]), (1, [220, 30, 15, 1]), (2, [896, 472, 64, 2]),
         (1, [54, 8, 7, 1]), (38, [7635, 7972, 570, 33]), (25, [2074, 1195, 213, 19]),
     ];
+
+    /// Today's colours, opaque and on the glass, with an accent of the shell's
+    /// and a deep one: what they were on 651e1083, before any of `nevoa` was
+    /// here, to the 8 bits they are drawn in. A number a case.
+    #[test]
+    fn today_the_island_has_the_colours_it_had() {
+        if kit::nevoa() {
+            return;
+        }
+        let of = |t: &Tokens| {
+            let colors = [
+                t.shell_bg, t.shell_edge, t.shell_shadow, t.card_bg, t.card_hover, t.ctl_bg, t.ctl_hover, t.well, t.edge, t.edge_soft,
+                t.divider, t.sh_card.color, t.sh_btn.color, t.sh_play.color, t.fg, t.sec, t.ter, t.track, t.fill, t.play_bg, t.play_fg,
+                t.accent, t.ink, t.accent_soft, t.accent_edge, t.good, t.good_soft, t.good_edge, t.red, t.red_soft, t.red_edge,
+                t.veil_hover, t.veil_pressed,
+            ];
+            colors.iter().flat_map(|c| [c.r, c.g, c.b, c.a]).fold(0xCBF2_9CE4_8422_2325u64, |h, v| {
+                (h ^ (v * 255.0).round() as u64).wrapping_mul(0x100_0000_01B3)
+            })
+        };
+        let mut got = Vec::new();
+        for accent in [Color::from_rgb8(0x07, 0x7E, 0xE4), Color::from_rgb8(0x4A, 0x2C, 0x82)] {
+            for dark in [false, true] {
+                let look = Look::new(dark, accent, 0.84);
+                for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
+                    got.push(of(&Tokens::new(&look, skin)));
+                }
+                for tone in [0.0, 0.5, 1.0] {
+                    got.push(of(&Tokens::glass(&look, glass::IslandGlass { opacity: 0.74, tone })));
+                }
+            }
+        }
+        assert_eq!(got, COLOURS, "{got:?}");
+    }
+
+    const COLOURS: &[u64] = &[
+        0x9592_619C_B917_4A95, 0xE71E_BC4F_6ACE_931C, 0x8ED4_3611_E008_938A, 0x6EE4_43C3_9EF4_A955, 0x85CD_7598_7447_F207,
+        0x9592_619C_B917_4A95, 0x3D80_6460_4A9B_41BB, 0x8ED4_3611_E008_938A, 0x6EE4_43C3_9EF4_A955, 0x85CD_7598_7447_F207,
+        0x9592_619C_B917_4A95, 0x1ECC_A1F6_F070_BA21, 0x63F8_3A7C_A96F_1B0F, 0x23F6_F649_1343_84A7, 0x8D9D_09C7_A09F_D4C4,
+        0x9592_619C_B917_4A95, 0xFFF6_6D96_1511_2A3E, 0x63F8_3A7C_A96F_1B0F, 0x23F6_F649_1343_84A7, 0x8D9D_09C7_A09F_D4C4,
+    ];
 }
