@@ -245,9 +245,14 @@ impl IslandGlass {
     /// itself it would show black or coloured on the glass.
     pub(crate) fn rim(&self) -> Color {
         if crate::surfaces::kit::nevoa() {
-            return lume_ui::palette::atop(self.of(|p| p.sheet.line), self.card(0.0));
+            return lume_ui::palette::atop(self.line(), self.card(0.0));
         }
         Color::from_rgba(1.0, 1.0, 1.0, 0.34 + (0.22 - 0.34) * self.tone)
+    }
+
+    /// The new look's line by itself, for a frame that lays it on its panel.
+    pub(crate) fn line(&self) -> Color {
+        self.of(|p| p.sheet.line)
     }
 
     /// What is written on it: the main text, the secondary (74 % on the light

@@ -1656,11 +1656,12 @@ impl Topbar {
                 // (`Edge::Soft`), which lume-comp draws on the island too, so
                 // that the island and its orbs have the same edge.
                 // The new look has no light along an edge: the line alone.
-                Some(_) if new_look => lume_ui::frame::framed(
+                Some(g) if new_look => lume_ui::frame::framed(
                     laid,
                     bg,
                     orb_h / 2.0,
-                    lume_ui::palette::FrameColors { outer: orb_edge, inner: Color::TRANSPARENT },
+                    // Laid on the orb by the frame: not the edge, that is so already.
+                    lume_ui::palette::FrameColors::line(if is_dragged { orb_edge } else { g.line() }),
                     pill_shadow,
                 )
                 .into(),
