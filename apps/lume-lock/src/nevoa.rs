@@ -423,6 +423,31 @@ mod tests {
         then(super::screen(screen, field, Around { people: None, desktop: None, foot: widget::Space::new().into() }), renderer)
     }
 
+    /// A longer name than the box ends in "…", on its one line, and is drawn
+    /// the same again after a change of width as at first.
+    #[test]
+    fn a_long_name_is_cut_on_one_line_every_time() {
+        use cosmic::iced::core::layout::Limits;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::core::widget::Tree;
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 13.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
+        let look = Palette::new(true, lume_ui::theme::accent(None, true), 1.0);
+        let measure = |tree: &mut Tree, name: &str, width: f32| {
+            let mut name: Element<'_, ()> = super::name(name, look);
+            tree.diff(&mut name);
+            name.as_widget_mut().layout(tree, &renderer, &Limits::new(cosmic::iced::Size::ZERO, cosmic::iced::Size::new(width, 400.0))).size()
+        };
+        let long = "Maria Aparecida dos Santos Albuquerque de Vasconcelos";
+        let mut tree = Tree::new(&super::name::<()>(long, look));
+        let (short, first) = (measure(&mut Tree::new(&super::name::<()>("Ana", look)), "Ana", 600.0), measure(&mut tree, long, 600.0));
+        assert!(first.width <= BOX && first.width > short.width, "{first:?}");
+        assert_eq!(first.height, short.height, "one line");
+        let narrow = measure(&mut tree, long, 150.0);
+        assert!(narrow.width <= 150.0 && narrow.height == short.height, "{narrow:?}");
+        assert_eq!(measure(&mut tree, long, 600.0), first);
+    }
+
     #[test]
     fn only_a_layout_people_know_is_named() {
         assert!(["BR", "US", "PT", "ARA", "LATAM"].into_iter().all(is_layout));
