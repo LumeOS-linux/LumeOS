@@ -4,7 +4,12 @@
 use std::fmt::Write;
 
 fn main() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+    // Asked for when it runs, never `env!`: worktrees that share a target
+    // directory share this program too, and it would read the icons of the
+    // one it was compiled in. The path below is absolute for the same reason:
+    // it is what has cargo run this again for another worktree.
+    let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let dir = std::path::Path::new(&root).join("assets/icons");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .expect("assets/icons")
