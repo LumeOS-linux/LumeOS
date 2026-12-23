@@ -503,7 +503,8 @@ fn build_menu_card<'a>(
             MenuItem::PaneClose,
             lume::icons::close(),
             "Fechar painel",
-            Some(KeyBindAction::TabClose),
+            // Its keys would be the tab's: Ctrl+Shift+W closes that.
+            None,
         ));
     }
 
