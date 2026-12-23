@@ -13,7 +13,7 @@ use cosmic::iced::widget::Space;
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{Alignment, Color, Length, Padding, Pixels};
 use cosmic::widget::{Column, Id, Row, button, container, image, mouse_area, scrollable, svg};
-use lume_ui::palette::Palette;
+use lume_ui::palette::{Palette, mix};
 use lume_ui::shell::avatar::avatar;
 use lume_ui::shell::button::{Kind, Size, button as control};
 use lume_ui::shell::field::{WellState, well};
@@ -116,9 +116,13 @@ fn field<'a>(d: &'a Dialog, p: &Palette, several: bool) -> Element<'a, Msg> {
     let Some(who) = d.shown.identities.get(d.picked) else {
         return Space::new().into();
     };
+    // While the password is looked at, the box and all in it fade as one thing.
+    // `WellState::Busy` fades each of them by itself, and the letter is lost
+    // in its disc.
+    let faded = d.busy.then(|| faded(p));
+    let p = faded.as_ref().unwrap_or(p);
     let state = match (&d.note, d.busy) {
-        (_, true) => WellState::Busy,
-        (Some(Note::Refused(_) | Note::Unavailable), _) => WellState::Error,
+        (Some(Note::Refused(_) | Note::Unavailable), false) => WellState::Error,
         _ => WellState::Focused,
     };
     let answer = Column::with_capacity(2)
@@ -142,6 +146,23 @@ fn field<'a>(d: &'a Dialog, p: &Palette, several: bool) -> Element<'a, Msg> {
     } else {
         field
     }
+}
+
+/// `p` for the box and what is in it while it is busy, as see-through as the
+/// drawing has it all together. What is right on the box is that much clearer;
+/// a letter is on its disc, so it is drawn as it is seen over the sheet.
+fn faded(p: &Palette) -> Palette {
+    let share = lume_ui::tokens::now().well.busy;
+    let under = p.sheet.solid;
+    let mut p = *p;
+    let (own, other) = (&mut p.avatar.own, &mut p.avatar.other);
+    for c in [&mut p.fg, &mut p.fg_subtle, &mut p.accent, &mut p.control.fill, own, other] {
+        c.a *= share;
+    }
+    for c in [&mut p.avatar.on_own, &mut p.avatar.on_other] {
+        *c = mix(under, *c, share);
+    }
+    p
 }
 
 /// Bullets (only their number comes from the password), or the answer itself
