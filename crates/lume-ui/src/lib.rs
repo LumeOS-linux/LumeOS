@@ -7,6 +7,7 @@
 //! libcosmic's header turned off).
 
 pub mod anim;
+pub mod backing;
 pub mod frame;
 pub mod glass;
 pub mod lights;
