@@ -15,7 +15,9 @@ use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{Border, Color, Event, Padding, Subscription, event, mouse, window};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::power::{self, PowerAction};
-use lume_ui::{anim, palette};
+use lume_ui::relief::{Relief, relief};
+use lume_ui::shell::button;
+use lume_ui::{anim, palette, tokens};
 
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface, run};
@@ -113,10 +115,61 @@ pub(super) struct PickerColors {
     pub fg_subtle: Color,
     pub disabled_ink: Color,
     pub disabled_label: Color,
+    /// What is drawn on the accent plate.
+    pub on_sel: Color,
+    /// The new look, whose plates are buttons: see [`PlateOf::relief`].
+    pub nevoa: Option<Look>,
+}
+
+/// A plate under a tile, or the ONE that slides over them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlateOf {
+    Rest,
+    Hover,
+    Off,
+    Chosen,
+    ChosenHover,
+}
+
+impl PlateOf {
+    /// It as a button of the new look: a neutral one, the primary, or one
+    /// that is off, which casts nothing.
+    fn relief(self, set: &tokens::Set, p: &Look) -> Relief {
+        let kind = if matches!(self, PlateOf::Chosen | PlateOf::ChosenHover) { button::Kind::Primary } else { button::Kind::Neutral };
+        let (look, t) = (button::Look::new(kind, p), &set.control);
+        let ends = match self {
+            PlateOf::Hover | PlateOf::ChosenHover => look.hover,
+            PlateOf::Off => look.rest.map(|c| Color { a: c.a * t.disabled, ..c }),
+            PlateOf::Rest | PlateOf::Chosen => look.rest,
+        };
+        let plate = button::raised(set, p, ends);
+        if self == PlateOf::Off { Relief { shadows: Default::default(), ..plate } } else { plate }
+    }
 }
 
 impl PickerColors {
     pub(super) fn from_look(look: &Look) -> Self {
+        if kit::nevoa() {
+            return Self::of_nevoa(look);
+        }
+        Self::of_today(look)
+    }
+
+    /// The new look's inks; its plates are [`PlateOf::relief`]'s.
+    fn of_nevoa(look: &Look) -> Self {
+        let t = &tokens::now().control;
+        Self {
+            fg: look.fg,
+            fg_subtle: look.fg_subtle,
+            disabled_ink: look.off(look.fg, t.disabled),
+            disabled_label: Color { a: look.fg_subtle.a * t.dimmed, ..look.fg_subtle },
+            on_sel: look.control.on_accent,
+            nevoa: Some(*look),
+            ..Self::of_today(look)
+        }
+    }
+
+    fn of_today(look: &Look) -> Self {
         let plate_bg = palette::over(look.card.bg, look.fg, 0.08);
         let plate_hover = palette::over(look.card.bg, look.fg, 0.14);
         let plate_border = palette::over(plate_bg, look.fg, 0.14);
@@ -139,7 +192,30 @@ impl PickerColors {
             fg_subtle: look.fg_subtle,
             disabled_ink,
             disabled_label,
+            on_sel: Color::WHITE,
+            nevoa: None,
         }
+    }
+
+    fn plate<'a, M: 'static>(&self, of: PlateOf) -> Element<'a, M> {
+        let empty = widget::Space::new().width(PLATE_W).height(PLATE_H);
+        if let Some(look) = &self.nevoa {
+            let set = tokens::now();
+            return relief(empty, of.relief(set, look), set.control.radius).into();
+        }
+        let (bg, border) = match of {
+            PlateOf::Rest => (self.plate_bg, self.plate_border),
+            PlateOf::Hover => (self.plate_hover, self.plate_border),
+            PlateOf::Off => (self.disabled_bg, self.disabled_border),
+            PlateOf::Chosen | PlateOf::ChosenHover => (self.sel_bg, self.sel_border),
+        };
+        container(empty)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(bg.into()),
+                border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: border },
+                ..Default::default()
+            })))
+            .into()
     }
 }
 
@@ -290,36 +366,24 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
     let mut resting = Vec::with_capacity(tiles.len());
     for (i, tile) in tiles.iter().enumerate() {
         let hovered = picker.hovered == Some(i) && tile.usable;
-        let (bg, border) = if !tile.usable {
-            (colors.disabled_bg, colors.disabled_border)
+        // In the new look a plate casts a shadow: none under the chosen one.
+        let covered = colors.nevoa.is_some() && picker.selected == i && !picker.moving();
+        let plate: Element<'a, M> = if covered {
+            widget::Space::new().width(PLATE_W).height(PLATE_H).into()
+        } else if !tile.usable {
+            colors.plate(PlateOf::Off)
         } else if hovered {
-            (colors.plate_hover, colors.plate_border)
+            colors.plate(PlateOf::Hover)
         } else {
-            (colors.plate_bg, colors.plate_border)
+            colors.plate(PlateOf::Rest)
         };
-        let plate = container(widget::Space::new())
-            .width(PLATE_W)
-            .height(PLATE_H)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: border },
-                ..Default::default()
-            })));
         resting.push(container(plate).width(TILE_W).height(PLATE_H).center_x(TILE_W).into());
     }
     let resting_layer: Element<'a, M> =
         container(row(resting).spacing(GAP)).width(row_w).height(TILE_H).into();
 
-    let sel_bg = colors.sel_bg;
-    let sel_border = colors.sel_border;
-    let accent_plate = container(widget::Space::new())
-        .width(PLATE_W)
-        .height(PLATE_H)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(sel_bg.into()),
-            border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: sel_border },
-            ..Default::default()
-        })));
+    let under_pointer = picker.hovered == Some(picker.selected);
+    let accent_plate = colors.plate(if under_pointer { PlateOf::ChosenHover } else { PlateOf::Chosen });
     let selector_layer: Element<'a, M> =
         pin(accent_plate).x(PLATE_INSET_X + picker.plate_x()).y(0.0).into();
 
@@ -504,7 +568,7 @@ impl Surface for PowerOsd {
                 let ink = if !usable {
                     colors.disabled_ink
                 } else if self.picker.selected == i {
-                    Color::WHITE
+                    colors.on_sel
                 } else {
                     colors.fg
                 };
@@ -516,5 +580,37 @@ impl Surface for PowerOsd {
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         subscription(open, map_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plate_of_the_new_look_is_the_button_of_what_it_is() {
+        let (set, p) = (tokens::now(), Look::new(true, lume_ui::theme::accent(None, true), 1.0));
+        let relief = |of: PlateOf| of.relief(set, &p);
+        let [neutral, primary] = [button::Kind::Neutral, button::Kind::Primary].map(|kind| button::Look::new(kind, &p));
+        let ends = |r: Relief| [r.fill[0], r.fill[2]];
+        assert_eq!(ends(relief(PlateOf::Rest)), neutral.rest);
+        assert_eq!(ends(relief(PlateOf::Hover)), neutral.hover);
+        assert_eq!(ends(relief(PlateOf::Chosen)), primary.rest);
+        assert_eq!(ends(relief(PlateOf::ChosenHover)), primary.hover);
+        // off, it fades and is no longer raised
+        let off = relief(PlateOf::Off);
+        assert!((off.fill[0].a - neutral.rest[0].a * set.control.disabled).abs() < 1e-6);
+        assert_eq!(off.shadows, <[cosmic::iced::Shadow; 2]>::default());
+        assert_eq!(relief(PlateOf::Rest).shadows[0].color, p.control.shadow);
+    }
+
+    #[test]
+    fn today_the_plates_are_the_picker_s_own() {
+        let p = Look::new(true, lume_ui::theme::accent(None, true), 1.0);
+        let c = PickerColors::of_today(&p);
+        assert!(c.nevoa.is_none());
+        assert_eq!((c.on_sel, c.fg, c.fg_subtle), (Color::WHITE, p.fg, p.fg_subtle));
+        assert_eq!(c.sel_bg, palette::over(p.accent, Color::BLACK, 0.20));
+        assert!(PickerColors::of_nevoa(&p).nevoa.is_some());
     }
 }
