@@ -234,6 +234,10 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         n.app_name.trim()
     };
     let show_app_sub = !app_label.is_empty() && !app_label.eq_ignore_ascii_case(title_str.trim());
+    let show_expand_chevron = !slot_count && (o.can_expand || expanded);
+    let media = if color.is_some() || is_shot { MEDIA_THUMB + MAIN_GAP } else { 0.0 };
+    let show_app_sub = show_app_sub
+        && (!kit::nevoa() || nevoa::app_fits(&title_str, app_label, &time_text(n.received_at), o.card_w - media, show_expand_chevron));
 
     let title_el = if color.is_some() {
         ui_text::mono(title_str, TextStyle::Body)
@@ -260,7 +264,6 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     }
     let left_head_row = widget::row::with_children(left_head).spacing(4).align_y(Alignment::Center);
 
-    let show_expand_chevron = !slot_count && (o.can_expand || expanded);
     let mut head_items: Vec<Element<'a, M>> = vec![container(left_head_row).width(Length::Fill).clip(true).into()];
     if show_expand_chevron {
         if let Some(toggle_msg) = m.slot.clone() {
@@ -493,6 +496,15 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     };
 
     with_close(card, look, o.hovered, press_msg, m.dismiss, m.enter, m.exit)
+}
+
+/// The card of `n` with nothing on it, as tall and in the same place.
+pub fn blank<'a, M: 'a>(n: &Notification, look: &Look) -> Element<'a, M> {
+    let space = widget::Space::new().width(Length::Fill).height(card_inner_height(n));
+    container(nevoa::card(look, space, nevoa::card_radius(), Length::Fill, false))
+        .padding(Padding { top: CLOSE_OVERHANG, left: CLOSE_OVERHANG, right: 0.0, bottom: 0.0 })
+        .width(Length::Fill)
+        .into()
 }
 
 /// ZONE 0: `card`, pressed as a whole, with the floating × at its top left

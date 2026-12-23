@@ -216,6 +216,12 @@ impl GroupSpring {
             && self.cards.iter().all(|s| s.pos <= 0.001)
     }
 
+    /// Whether the stack looks closed, whatever the pointer over it does: the
+    /// hover's breath moves no card out of its place.
+    pub fn looks_closed(&self) -> bool {
+        self.lead.pos <= 0.001 && self.cards.iter().all(|s| s.pos <= 0.001)
+    }
+
     pub fn is_settled_expanded(&self) -> bool {
         !self.running()
             && self.header.pos >= 0.999
@@ -929,5 +935,18 @@ mod tests {
             g.step(1.0 / 60.0);
         }
         assert!(g.is_settled_collapsed());
+    }
+
+    #[test]
+    fn a_closed_stack_looks_closed_under_the_pointer() {
+        let mut g = GroupSpring::still(false, 3);
+        g.set_hover_lift(true, true);
+        g.step(1.0 / 60.0);
+        assert!(!g.is_settled_collapsed() && g.looks_closed());
+        g.set_expanded(true, 3, true);
+        for _ in 0..6 {
+            g.step(1.0 / 60.0);
+        }
+        assert!(!g.looks_closed());
     }
 }
