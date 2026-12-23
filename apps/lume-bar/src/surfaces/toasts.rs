@@ -320,6 +320,7 @@ impl Overlay for Toasts {
                     &t,
                     Opts {
                         card_w: self.card_w,
+                        loose: true,
                         count: total,
                         expanded: false,
                         can_expand: false,
@@ -400,7 +401,7 @@ impl Overlay for Toasts {
         let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
         let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
         let mut busy = false;
-        for key in keys {
+        for (at, key) in keys.into_iter().enumerate() {
             let Some((toast, latest)) = self.toast_of(&key) else { continue };
             let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { continue };
             if self.animations
@@ -422,6 +423,7 @@ impl Overlay for Toasts {
                 &t,
                 Opts {
                     card_w: self.card_w,
+                    loose: at == 0,
                     count,
                     expanded: false,
                     can_expand: false,
@@ -452,6 +454,7 @@ impl Overlay for Toasts {
                         &t,
                         Opts {
                             card_w: self.card_w,
+                            loose: false,
                             count: 1,
                             expanded: false,
                             can_expand: false,
