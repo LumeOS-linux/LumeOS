@@ -230,6 +230,16 @@ impl GroupSpring {
     }
 }
 
+/// The size older card `i` is drawn at, `p` of its way out of the pile.
+fn card_scale(card_idx: usize, p: f32) -> f32 {
+    let closed = match card_idx {
+        1 => 0.942,
+        2 => 0.884,
+        _ => 0.840,
+    };
+    closed + (1.0 - closed) * ease_out_quad(p.clamp(0.0, 1.0))
+}
+
 fn card_spring_params(older_idx: usize, expanded: bool) -> (f32, f32) {
     let c = older_idx.min(5) as f32;
     if expanded {
@@ -310,6 +320,12 @@ impl<'a, M> NotificationDeck<'a, M> {
         } else {
             self.p_cards.get(card_idx - 1).copied().unwrap_or(self.p_lead)
         }
+    }
+
+    /// Where the foot of older card `i` is seen, from the group's top.
+    fn card_foot(&self, card_idx: usize, h_hdr: f32, h_cards: &[f32]) -> f32 {
+        let (y_col, y_exp) = self.card_y_range(card_idx, h_hdr, h_cards, true);
+        y_col + (y_exp - y_col) * self.card_progress(card_idx) + h_cards[card_idx]
     }
 
     /// Computes collapsed and expanded Y positions for card `i` (`0..n`).
@@ -655,12 +671,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
                 continue;
             }
 
-            let s_col = match i {
-                1 => 0.942,
-                2 => 0.884,
-                _ => 0.840,
-            };
-            let s = s_col + (1.0 - s_col) * ease_out_quad(pi_clamped);
+            let s = card_scale(i, pi);
 
             let (y_col_vis, y_exp) = self.card_y_range(i, h_hdr, &h_cards, true);
             let y_vis = y_col_vis + (y_exp - y_col_vis) * pi;
@@ -680,10 +691,22 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             // Behind the lead card, only the band its rounded foot leaves
             // open is drawn: through the lead card's glass, the older card's
             // opaque frame would show.
-            let inset = (b.width - CLOSE_OVERHANG) * (1.0 - s) * 0.5;
-            let under = if kit::nevoa() { super::nevoa::foot_under(inset) } else { pill::corner() };
-            let behind = (card0_bounds.y + card0_bounds.height - under).max(card0_visual_top);
-            let layer_clip = if visual_top < behind && pi_clamped < 0.95 {
+            let (behind, clipped) = if kit::nevoa() {
+                // The same goes for the card just before this one, which is
+                // glass too: this one's words would show among its own.
+                let side = |scale: f32| (b.width - CLOSE_OVERHANG) * (1.0 - scale) * 0.5;
+                let foot = card0_bounds.y + card0_bounds.height;
+                let mut behind = foot - super::nevoa::foot_under(side(s));
+                if i > 1 {
+                    let (foot, scale) = (self.card_foot(i - 1, h_hdr, &h_cards), card_scale(i - 1, self.card_progress(i - 1)));
+                    behind = behind.max(hdr_layout.bounds().y + foot - super::nevoa::foot_under(side(s) - side(scale)));
+                }
+                (behind, true)
+            } else {
+                (card0_bounds.y + card0_bounds.height - pill::corner(), pi_clamped < 0.95)
+            };
+            let behind = behind.max(card0_visual_top);
+            let layer_clip = if visual_top < behind && clipped {
                 let top = behind.max(viewport.y);
                 let bottom = viewport.y + viewport.height;
                 Rectangle { y: top, height: (bottom - top).max(0.0), ..*viewport }
@@ -936,6 +959,31 @@ mod tests {
             g.step(1.0 / 60.0);
         }
         assert!(g.is_settled_collapsed());
+    }
+
+    /// A card is drawn from the foot of the one before it: that foot never
+    /// reaches past its own, or a card would go missing on the way.
+    #[test]
+    fn every_card_has_a_foot_below_the_one_before_it() {
+        let h_cards = [74.0, 114.0, 74.0, 114.0, 114.0];
+        let mut g = GroupSpring::still(false, 4);
+        for expanded in [true, false] {
+            g.set_expanded(expanded, 4, true);
+            for _ in 0..120 {
+                g.step(1.0 / 60.0);
+                let mut children: Vec<Element<'_, ()>> = Vec::new();
+                children.resize_with(6, || cosmic::widget::Space::new().into());
+                let hdr = children.remove(0);
+                let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, 0.86, None);
+                let feet: Vec<f32> = (1..5).map(|i| deck.card_foot(i, 26.0, &h_cards)).collect();
+                for (i, two) in feet.windows(2).enumerate() {
+                    // From the third on they are not seen until they are out.
+                    if i == 0 || deck.card_progress(i + 2) > 0.04 {
+                        assert!(two[1] >= two[0], "{expanded}: {feet:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
