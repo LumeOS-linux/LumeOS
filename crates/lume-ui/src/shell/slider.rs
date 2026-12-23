@@ -307,7 +307,7 @@ pub mod tahoe {
                     tick: shown(c.ink_3),
                     // Never seen through: the track goes under it.
                     knob: [c.knob_top, c.knob_base].map(|c| if enabled { c } else { p.off(c, set.control.dimmed) }),
-                    knob_edge: shown(c.line),
+                    knob_edge: shown(Color { a: t.tahoe_knob_edge, ..Color::BLACK }),
                     knob_shadows: if enabled { shadows(set, p) } else { [Shadow::default(); 2] },
                 };
             }

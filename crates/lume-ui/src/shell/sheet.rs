@@ -199,7 +199,7 @@ impl<'a, M: 'a> Card<'a, M> {
     }
 }
 
-/// A card's plate and its two shadows.
+/// A card's plate, its line in `nevoa`, and its two shadows.
 pub(crate) fn plate(set: &Set, p: &Palette) -> Relief {
     let (t, c) = (&set.sheet, &p.sheet);
     let fill = if p.place == Place::Solid { c.card_solid } else { c.card };
@@ -209,6 +209,7 @@ pub(crate) fn plate(set: &Set, p: &Palette) -> Relief {
             shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
             shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
         ],
+        wire: if p.nevoa { c.line } else { Color::TRANSPARENT },
         ..button::lifted(set, p)
     }
 }
