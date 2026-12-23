@@ -455,11 +455,45 @@ struct Tokens {
     veil_pressed: Color,
     /// What is off or still empty, on a card.
     quiet: Color,
+    /// A file of the shelf, in the set `nevoa`.
+    parked: Parked,
     corners: Corners,
     /// The colours the shell's own controls are drawn in here.
     p: Look,
     /// Drawn with the shell's own controls (the set `nevoa`).
     drawn_anew: bool,
+}
+
+/// The plate of a file of the shelf, and those of its two buttons: they are
+/// the third on one another, on the sheet and on the shelf's card.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Parked {
+    bg: Color,
+    top: Color,
+    base: Color,
+    hover: Color,
+    pressed: Color,
+}
+
+impl Parked {
+    /// How much of the file's plate is left at the least.
+    const LEAST: f32 = 1.0 / 3.0;
+
+    /// Over what is bright, a button does not read on two plates of white: the
+    /// file's goes down to its least, and the buttons' give what it still has,
+    /// so that the two together are the plate of a button straight on a card.
+    fn lighter(self) -> Self {
+        let bg = Color { a: self.bg.a * Self::LEAST, ..self.bg };
+        let less = |c: Color| Color { a: ((c.a - bg.a) / (1.0 - bg.a)).max(0.0), ..c };
+        Self { bg, top: less(self.top), base: less(self.base), hover: less(self.hover), pressed: less(self.pressed) }
+    }
+
+    /// `p`, for its buttons.
+    fn buttons(self, mut p: Look) -> Look {
+        let c = &mut p.control;
+        (c.top, c.base, c.hover, c.pressed) = (self.top, self.base, self.hover, self.pressed);
+        p.on_card()
+    }
 }
 
 /// The corners of what is on the island's cards.
@@ -536,6 +570,7 @@ impl Tokens {
             veil_hover: c.fill,
             veil_pressed: c.fill_2,
             quiet: if dark { c.ink_3 } else { p.fg_subtle },
+            parked: Parked { bg: c.fill, top: c.top, base: c.base, hover: c.hover, pressed: c.pressed },
             corners: Corners {
                 inner: set.sheet.inset_radius,
                 camera: set.sheet.inset_radius,
@@ -601,6 +636,7 @@ impl Tokens {
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
                 quiet: Color::TRANSPARENT,
+                parked: Parked::default(),
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
@@ -644,6 +680,7 @@ impl Tokens {
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
                 quiet: Color::TRANSPARENT,
+                parked: Parked::default(),
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
@@ -686,6 +723,7 @@ impl Tokens {
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
                 quiet: Color::TRANSPARENT,
+                parked: Parked::default(),
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
@@ -719,6 +757,9 @@ impl Tokens {
             let mut t = Self::nevoa(look, g.dark(), Some(g)).toned(look, g);
             (t.sec, t.ter) = g.open_muted();
             t.quiet = t.ter;
+            if g.dark() && !g.secondary_reads() {
+                t.parked = t.parked.lighter();
+            }
             return t;
         }
         let rgba = Color::from_rgba;
@@ -2521,7 +2562,7 @@ impl Island {
                     let mini_btn = |name: &'static str, msg: Msg| -> Element<'a, Msg> {
                         if t.drawn_anew {
                             use lume_ui::shell::button::{Size, button};
-                            return button(name, t.p.on_card()).size(Size::Tiny).width(Length::Fill).on_press(msg).view();
+                            return button(name, t.parked.buttons(t.p)).size(Size::Tiny).width(Length::Fill).on_press(msg).view();
                         }
                         let mk = move |is_hover: bool| {
                             let mut s = widget::button::Style::new();
@@ -2576,7 +2617,7 @@ impl Island {
                     .padding(9)
                     .width(Length::Fill)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(t.ctl_bg.into()),
+                        background: Some(if t.drawn_anew { t.parked.bg } else { t.ctl_bg }.into()),
                         border: line(t.corners.inner, t.divider),
                         ..Default::default()
                     })));
@@ -4240,6 +4281,35 @@ mod tests {
                         let c = palette::contrast(ink, ground);
                         assert!(c >= 4.5, "dark {dark}, over {behind:?}: {what} on {on}: {c:.2}");
                     }
+                }
+            }
+        }
+    }
+
+    /// On the dark glass as clear as the pill a file's plate and its buttons'
+    /// make the plate of a button straight on a card, no more; anywhere else
+    /// they are as drawn.
+    #[test]
+    fn in_nevoa_a_file_s_buttons_are_no_lighter_than_a_card_s() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            for opacity in [Some(0.74), Some(0.86), None] {
+                let g = opacity.map(|opacity| glass::IslandGlass { opacity, tone: if dark { 1.0 } else { 0.0 } });
+                let t = Tokens::of(&look, IslandSkin::Obsidian, g);
+                let c = t.p.control;
+                let whole = Parked { bg: c.fill, top: c.top, base: c.base, hover: c.hover, pressed: c.pressed };
+                if !dark || opacity != Some(0.74) {
+                    assert_eq!(t.parked, whole, "dark {dark}, {opacity:?}");
+                    continue;
+                }
+                assert!((t.parked.bg.a - whole.bg.a / 3.0).abs() < 1e-6);
+                let of = t.parked.buttons(t.p).control;
+                for (its, card_s) in [(of.top, c.top), (of.base, c.base), (of.hover, c.hover), (of.pressed, c.pressed)] {
+                    let both = palette::atop(its, t.parked.bg);
+                    assert!(its.a > 0.0 && (both.a - card_s.a).abs() < 1e-6, "{both:?}, {card_s:?}");
                 }
             }
         }
