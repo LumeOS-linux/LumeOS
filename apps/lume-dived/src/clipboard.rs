@@ -14,9 +14,10 @@
 //! manager may have done that, and the password must not come back.
 //!
 //! For work of more than one step there is [`Borrowed`]: several texts, and what the program copies because it was
-//! asked to. Such a copy is made by the program, with no mark, so a history gets it. It is covered as soon as it
-//! was read, which is before [`PHONE`] looks: it hears of a copy first and reads it a little later. The history has
-//! read it by then, so [`Notice`] tells `lume-clip-store` which one it was.
+//! asked to. Such a copy is made by the program, with no mark, so a history gets it, and [`Notice`] tells
+//! `lume-clip-store` which one it was. The user may copy something of the same kind right then, and theirs is never
+//! to be lost: a copy is covered only once it is proven to be ours, and until then it is there for all to read, the
+//! phone too. What stands out is given back as the new copy it is, with no mark.
 //!
 //! What was there is kept in memory only, and is in no error, no log and no type that can be printed. It comes
 //! back marked as well, for it is no new copy, and the program that sends copies to the phone finds it empty: not
@@ -249,6 +250,8 @@ const TOLD: Duration = Duration::from_secs(5);
 const MOST_TOLD: usize = 16;
 /// How long it takes at most to prove whose a copy is. `lume-clip-store` waits no longer.
 const PROOF: Duration = Duration::from_secs(2);
+/// How long a program may take to answer a key that went out before the clipboard was given back.
+const LATE: Duration = Duration::from_secs(3);
 
 impl Notice {
     /// Beside the socket of the phone, in the directory of the session.
@@ -279,14 +282,27 @@ impl Notice {
         self.owed > 0 || !self.unproven.is_empty()
     }
 
-    fn came(&mut self, copy: &[u8], formats: Formats) {
+    /// Its sum.
+    fn came(&mut self, copy: &[u8], formats: Formats) -> String {
         let sum = Self::sum(copy);
         self.owed = self.owed.saturating_sub(1);
         let again = self.known.contains(&sum) || self.unproven.iter().any(|(one, _)| *one == sum);
         self.unproven.push((sum.clone(), formats));
         if again {
+            self.is_ours(sum.clone());
+        }
+        sum
+    }
+
+    /// Whether `copy` is an answer that was due when all was over already. It counts as told, or as no longer due.
+    fn is_late(&mut self, copy: &[u8]) -> bool {
+        let sum = Self::sum(copy);
+        let late = self.left > 0 && self.known.contains(&sum);
+        if late {
+            self.unproven.push((sum.clone(), Vec::new()));
             self.is_ours(sum);
         }
+        late
     }
 
     fn is_ours(&mut self, sum: String) {
@@ -350,6 +366,8 @@ enum Order {
     NotPressed,
     /// The next thing copied is one we asked for, when this says it is.
     Expect(fn(&str) -> bool, oneshot::Sender<Option<String>>),
+    /// One was proven to be ours. If it is still there, it goes away.
+    Cover,
 }
 
 /// The clipboard, given back when this is dropped.
@@ -482,6 +500,7 @@ impl Borrowed {
         let ours = proven || notice.known.contains(&sum);
         if ours {
             notice.is_ours(sum);
+            let _ = self.orders.send(Order::Cover);
         }
         ours
     }
@@ -507,6 +526,7 @@ enum To {
     One(Program, Seen),
     /// All but the program with this socket. This process borrows it again, so it is not kept from itself.
     AllBut(PathBuf),
+    All,
 }
 
 /// Who sends copies to the phone.
@@ -631,6 +651,10 @@ struct Desk {
     /// The socket of the program that sends copies to the phone.
     phone: PathBuf,
     notice: Arc<std::sync::Mutex<Notice>>,
+    /// The sum of what is on the clipboard, when it is a copy that was asked for.
+    top: Option<String>,
+    /// What the user copied that was not asked for, when an answer that is still due could go over it.
+    theirs: Option<Formats>,
 }
 
 impl Desk {
@@ -643,7 +667,7 @@ impl Desk {
         let mut state = State::default();
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         let notice = Arc::new(std::sync::Mutex::new(Notice::beside(&phone)));
-        Ok(Self { conn, queue, state, manager, device, seen, phone, notice })
+        Ok(Self { conn, queue, state, manager, device, seen, phone, notice, top: None, theirs: None })
     }
 
     /// One format of what is on the clipboard now.
@@ -705,15 +729,19 @@ impl Desk {
         Ok(all)
     }
 
-    /// Puts `formats` on it with the mark of a secret and `mark`, and hears what the compositor says to that.
-    fn put(&mut self, mut formats: Formats, mark: &str, to: To) -> bool {
+    /// Puts `formats` on it, with the mark of a secret and `mark` when there is one, and hears what the compositor says
+    /// to that.
+    fn put(&mut self, mut formats: Formats, mark: Option<&str>, to: To) -> bool {
+        self.top = None;
         // Nothing was there, so nothing is there again.
         if formats.is_empty() {
             self.device.set_selection(None);
             self.state.ours = None;
         } else {
-            formats.push((SECRET.0.into(), SECRET.1.as_bytes().into()));
-            formats.push((mark.into(), Vec::new().into()));
+            if let Some(mark) = mark {
+                formats.push((SECRET.0.into(), SECRET.1.as_bytes().into()));
+                formats.push((mark.into(), Vec::new().into()));
+            }
             let mimes: Vec<String> = formats.iter().map(|(mime, _)| mime.clone()).collect();
             let source = self.manager.create_data_source(&self.queue.handle(), Handout { formats, to });
             mimes.into_iter().for_each(|mime| source.offer(mime));
@@ -742,7 +770,7 @@ impl Desk {
                             let text: Arc<[u8]> = text.into_bytes().into();
                             let formats = TEXTS.iter().map(|mime| ((*mime).to_string(), Arc::clone(&text))).collect();
                             offered = true;
-                            if !self.put(formats, OURS, To::One(to, Arc::clone(&self.seen))) {
+                            if !self.put(formats, Some(OURS), To::One(to, Arc::clone(&self.seen))) {
                                 return;
                             }
                         }
@@ -761,6 +789,7 @@ impl Desk {
                         (offered, pressing, stays) = (true, false, None);
                         asked = Some((is, Some(reply)));
                     }
+                    Some(Order::Cover) => {}
                     None => break,
                 },
             }
@@ -785,6 +814,11 @@ impl Desk {
         }
         if self.look(&mut asked) {
             let _ = tell.send(Back::UserCopied);
+            if let Some(theirs) = self.theirs.take() {
+                // The answer may be over it already.
+                self.state.changed = true;
+                self.stays(theirs, None, &line).await;
+            }
             return;
         }
         if !offered {
@@ -792,46 +826,139 @@ impl Desk {
             return;
         }
         let theirs = self.notice.lock().ok().and_then(|mut notice| notice.ends());
-        let (was, back) = theirs.map_or((was, Back::Restored), |theirs| (theirs, Back::UserCopied));
-        let empty = was.is_empty();
-        let there = self.put(was, BACK, To::AllBut(self.phone.clone())) && if empty { self.state.now.is_none() } else { self.state.has(BACK) };
+        // What the user copied meanwhile is a new copy: no mark, and for all. A history that missed it has it now.
+        let (what, back, mark) = theirs.map_or((was, Back::Restored, Some(BACK)), |theirs| (theirs, Back::UserCopied, None));
+        let there = self.give(what.clone(), mark);
         let _ = tell.send(if there { back } else { Back::Failed });
-        while self.state.ours.is_some() && self.wait(&line).await {}
+        self.stays(what, mark, &line).await;
     }
 
-    /// Whether the user copied something, or emptied it, since all was read. What was asked for is handed out and covered.
+    fn give(&mut self, what: Formats, mark: Option<&str>) -> bool {
+        let empty = what.is_empty();
+        let to = if mark.is_some() { To::AllBut(self.phone.clone()) } else { To::All };
+        self.put(what, mark, to) && if empty { self.state.now.is_none() } else { self.state.ours.is_some() }
+    }
+
+    /// Hands out `what` for as long as it is there. A key that went out before may still be answered: that goes over
+    /// it, is known by its sum, and `what` comes back.
+    async fn stays(&mut self, mut what: Formats, mut mark: Option<&str>, line: &UnixStream) {
+        let until = tokio::time::Instant::now() + LATE;
+        // What was put there last is told as a change as well.
+        self.state.changed &= self.state.ours.is_none() && !what.is_empty();
+        loop {
+            let due = tokio::time::Instant::now() < until && self.notice.lock().is_ok_and(|notice| notice.left > 0 && !notice.known.is_empty());
+            if self.state.ours.is_none() && !due {
+                return;
+            }
+            if !self.state.changed {
+                tokio::select! {
+                    more = self.wait(line) => if !more { return },
+                    () = tokio::time::sleep_until(until), if due => {}
+                }
+                continue;
+            }
+            // That ours is gone from there comes with it, or right after it.
+            if self.queue.roundtrip(&mut self.state).is_err() {
+                return;
+            }
+            self.state.changed = false;
+            if self.state.ours.is_some() {
+                continue;
+            }
+            if !due || self.state.has(SECRET.0) {
+                return;
+            }
+            let text = TEXTS.iter().find(|mime| self.state.has(mime)).and_then(|mime| self.receive(mime, MOST_BYTES).ok());
+            if text.is_some_and(|text| self.notice.lock().is_ok_and(|mut notice| notice.is_late(&text))) {
+                if self.is_still_there() {
+                    if !self.give(what.clone(), mark) {
+                        return;
+                    }
+                    self.state.changed = false;
+                }
+                continue;
+            }
+            // The user copied once more: that is what stays now.
+            match self.all() {
+                Ok(all) if !all.is_empty() => (what, mark) = (all, None),
+                _ => return,
+            }
+        }
+    }
+
+    /// Whether nobody copied since this was looked at last. Asked right before something of ours goes over it.
+    fn is_still_there(&mut self) -> bool {
+        self.queue.roundtrip(&mut self.state).is_ok() && !self.state.changed
+    }
+
+    /// Whether the user copied something, or emptied it, since all was read. What was asked for is handed out, and
+    /// covered once it is proven to be ours.
     fn look(&mut self, asked: &mut Option<Asked>) -> bool {
-        if std::mem::take(&mut self.state.changed) && !self.state.has(OURS) && *self.seen.borrow() != Fate::Replaced {
+        // One may come while another is read.
+        while std::mem::take(&mut self.state.changed) {
+            self.top = None;
+            if self.state.has(OURS) || *self.seen.borrow() == Fate::Replaced {
+                continue;
+            }
             // Excalidraw marks nothing as a secret, so what is marked is of the user and is not even read.
-            let waits = !self.state.has(SECRET.0) && self.notice.lock().is_ok_and(|notice| notice.waits());
-            let is_asked = asked.as_mut().filter(|_| waits).is_some_and(|(is, reply)| {
-                let mime = TEXTS.iter().find(|mime| self.state.has(mime));
-                let formats = mime.and_then(|_| self.all().ok()).unwrap_or_default();
-                let bytes = formats.iter().find(|(one, _)| mime.is_some_and(|mime| one == mime)).map(|(_, bytes)| bytes.to_vec());
-                let text = bytes.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|text| is(text));
-                // One that comes when nobody waits for it any more was asked for all the same.
-                let ours = text.is_some();
-                if let (Some(text), Ok(mut notice)) = (&text, self.notice.lock()) {
-                    notice.came(text.as_bytes(), formats);
-                }
-                if let Some(reply) = reply.take() {
-                    let _ = reply.send(text);
-                }
-                ours
+            let may_be_read = !self.state.has(SECRET.0);
+            let waits = may_be_read && self.notice.lock().is_ok_and(|notice| notice.waits());
+            let copied = asked.as_mut().filter(|_| waits).and_then(|(is, reply)| {
+                let text = TEXTS.iter().find(|mime| self.state.has(mime)).and_then(|mime| self.receive(mime, MOST_BYTES).ok());
+                let text = text.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|text| is(text));
+                Some((text?, reply.take()))
             });
-            if is_asked {
-                let empty: Formats = TEXTS.iter().map(|mime| ((*mime).to_string(), Vec::new().into())).collect();
-                self.put(empty, OURS, To::AllBut(self.phone.clone()));
-                // a copy of the user may have come before the cover did
-                self.state.changed &= !self.state.has(OURS);
+            // One that comes when nobody waits for it any more was asked for all the same.
+            if let Some((text, reply)) = copied {
+                let formats = self.whole(&text);
+                self.top = self.notice.lock().ok().map(|mut notice| notice.came(text.as_bytes(), formats));
+                if let Some(reply) = reply {
+                    let _ = reply.send(Some(text));
+                }
             } else {
+                // Who waits for ours hears that it did not come.
+                drop(asked.as_mut().and_then(|(_, reply)| reply.take()));
+                let due = self.notice.lock().is_ok_and(|notice| notice.left > 0 && !notice.known.is_empty());
+                self.theirs = if due && may_be_read { self.all().ok().filter(|all| !all.is_empty()) } else { None };
                 self.seen.send_replace(Fate::Replaced);
                 if let Ok(mut notice) = self.notice.lock() {
                     drop(notice.ends());
                 }
             }
         }
-        *self.seen.borrow() == Fate::Replaced
+        if *self.seen.borrow() == Fate::Replaced {
+            return true;
+        }
+        let proven = self.top.as_ref().is_some_and(|top| self.notice.lock().is_ok_and(|notice| notice.known.contains(top)));
+        if proven {
+            if self.queue.roundtrip(&mut self.state).is_err() {
+                return false;
+            }
+            if self.state.changed {
+                return self.look(asked);
+            }
+            let empty: Formats = TEXTS.iter().map(|mime| ((*mime).to_string(), Vec::new().into())).collect();
+            self.put(empty, Some(OURS), To::AllBut(self.phone.clone()));
+            // Somebody may have copied right after it; otherwise it is our own, and there is nothing to look at.
+            self.state.changed &= !self.state.has(OURS);
+            return self.state.changed && self.look(asked);
+        }
+        false
+    }
+
+    /// Every format of a copy whose text is `text`. When another copy came before all was read, what is missing is
+    /// empty: a text is then the one that was read, and anything else is left out.
+    fn whole(&self, text: &str) -> Formats {
+        let text: Arc<[u8]> = text.as_bytes().into();
+        let mut all = self.all().unwrap_or_default();
+        for (_, bytes) in all.iter_mut().filter(|(mime, bytes)| bytes.is_empty() && TEXTS.contains(&mime.as_str())) {
+            *bytes = Arc::clone(&text);
+        }
+        all.retain(|(_, bytes)| !bytes.is_empty());
+        if all.is_empty() {
+            all = TEXTS.iter().take(2).map(|mime| ((*mime).to_string(), Arc::clone(&text))).collect();
+        }
+        all
     }
 
     /// Handles what the compositor says, and returns after it said something. `false` when it is gone.
@@ -922,6 +1049,7 @@ impl Dispatch<Source, Handout> for State {
                     // Who it is not for finds it empty. The marks are for all.
                     let for_them = match &to {
                         To::One(program, _) => !is_text || program.reads(&pipe),
+                        To::All => true,
                         To::AllBut(_) => mime_type == SECRET.0 || mime_type == BACK || reads(std::process::id(), &pipe) || !phone.may_read(&pipe),
                     };
                     if !for_them {
@@ -1738,6 +1866,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 fake.copy(Content::App(formats(&[("text/plain;charset=utf-8", b"cena 1")])));
                 assert_eq!(wait.await.unwrap(), (!late).then(|| "cena 1".to_string()));
+                assert!(lent.is_ours("cena 1", true));
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 assert_eq!((fake.puts(), fake.window_reads()), (1, Vec::new()), "it does not stay there");
                 // and the work goes on

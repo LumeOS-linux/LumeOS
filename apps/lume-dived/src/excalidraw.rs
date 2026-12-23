@@ -356,6 +356,11 @@ const LOOKS: usize = 6;
 const TRIES: usize = 4;
 /// One may be of the user, and then the same has to come twice.
 const ANSWERS: usize = 3;
+/// How long a scene that may be of the user stays there before the next is asked for, so that a history reads it.
+/// The phone sends what stays for 150 ms, and most of these are ours.
+fn seen_by_all() -> Duration {
+    Duration::from_millis(if in_a_hurry() { 2 } else { 100 })
+}
 /// No new try starts after this long. One that started ends, or something half done would stay there.
 const LONGEST: Duration = Duration::from_secs(12);
 
@@ -496,7 +501,10 @@ async fn look<H: Hands, B: Board>(hands: &mut H, board: &B, ours: impl Fn(&Drawi
 /// a scene that the user copied right then. When it does not, one that comes twice is.
 async fn selected<H: Hands, B: Board>(hands: &mut H, board: &B, ours: impl Fn(&Drawing) -> bool) -> Result<Option<Drawing>, String> {
     let mut now = None;
-    for _ in 0..ANSWERS {
+    for answer in 0..ANSWERS {
+        if answer > 0 {
+            tokio::time::sleep(seen_by_all()).await;
+        }
         // It listens before the key goes out, or the answer could be missed.
         let copied = board.expect(|text| Drawing::read(text).is_some(), patience());
         press(hands, Key::Copy).await?;
