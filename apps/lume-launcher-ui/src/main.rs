@@ -12,6 +12,7 @@
 
 mod backend;
 mod icons;
+mod kit;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -97,6 +98,8 @@ const HEIGHT: u32 = (BLEED_TOP + CARD_H + BLEED_BOTTOM) as u32;
 const BAR_H: f64 = 32.0;
 const RADIUS_OUTER: f32 = 27.0;
 const POPOVER_RADIUS: f32 = 18.0;
+const MODES_W: f32 = 228.0;
+const ACTIONS_W: f32 = 268.0;
 /// The floor of the secondary ink's alpha on the popups' material (section
 /// titles, subtitles, kinds, keycaps), light and dark: 0.60 and 0.65 gave
 /// 4.4:1 over a bright wallpaper.
@@ -126,10 +129,9 @@ static ICON_MARK: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(||
 });
 
 // Bottom-left circular Liquid Glass button glyph (exact two-line asymmetric menu)
-static ICON_MENU_LINES: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
-    let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><line x1="3.5" y1="6.8" x2="14.5" y2="6.8"/><line x1="3.5" y1="11.4" x2="10.2" y2="11.4"/></svg>"#;
-    svg::Handle::from_memory(doc.as_bytes().to_vec())
-});
+const MENU_LINES: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><line x1="3.5" y1="6.8" x2="14.5" y2="6.8"/><line x1="3.5" y1="11.4" x2="10.2" y2="11.4"/></svg>"#;
+static ICON_MENU_LINES: std::sync::LazyLock<svg::Handle> =
+    std::sync::LazyLock::new(|| svg::Handle::from_memory(MENU_LINES.as_bytes()));
 
 static ICON_APPS: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
     inline_svg(
@@ -736,6 +738,31 @@ impl PlateAnim {
     }
 }
 
+/// How wide a row is.
+fn row_width(look: Look, max_scroll: f32) -> f32 {
+    let bar = &lume_ui::tokens::now().scrollbar;
+    let right = if look.kit.is_some() && max_scroll > 0.0 { bar.width + 2.0 * bar.margin + 1.0 } else { ROW_INSET };
+    CARD_W - ROW_INSET - right
+}
+
+/// Where the scroller of a list of `content` in `clip` is, with `scroll` of
+/// it gone by; None when it all fits.
+fn scroller(list: Rectangle, clip: f32, content: f32, scroll: f32) -> Option<Rectangle> {
+    if content <= clip {
+        return None;
+    }
+    let bar = &lume_ui::tokens::now().scrollbar;
+    let track = clip - 2.0 * bar.padding;
+    let height = (track * clip / content).max(bar.min_scroller);
+    let gone = (scroll / (content - clip)).clamp(0.0, 1.0);
+    Some(Rectangle {
+        x: list.x + list.width - bar.margin - bar.width,
+        y: list.y + bar.padding + (track - height) * gone,
+        width: bar.width,
+        height,
+    })
+}
+
 struct SelectionPlate {
     anim: Rc<PlateAnim>,
     scroll: Rc<ScrollAnim>,
@@ -885,6 +912,8 @@ struct PositionedList<'a> {
     scroll_anim: Rc<ScrollAnim>,
     open_anim: Rc<OpenAnim>,
     undecoded_rows: Vec<f32>,
+    /// The new look: instead of the veils, the shell's scroller in this ink.
+    scroller: Option<Color>,
     items: Vec<ListItem<'a>>,
 }
 
@@ -921,6 +950,7 @@ impl<'a> PositionedList<'a> {
             scroll_anim,
             open_anim,
             undecoded_rows: Vec::new(),
+            scroller: None,
             items: Vec::with_capacity(capacity),
         }
     }
@@ -1216,6 +1246,22 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
             });
         }
 
+        if let Some(ink) = self.scroller {
+            if let Some(thumb) = scroller(bounds, self.clip_h, self.content_bottom, scroll) {
+                renderer.with_layer(thumb, |renderer| {
+                    renderer.fill_quad(
+                        cosmic::iced::core::renderer::Quad {
+                            bounds: thumb,
+                            border: Border { radius: (thumb.width / 2.0).into(), ..Default::default() },
+                            ..cosmic::iced::core::renderer::Quad::default()
+                        },
+                        Background::Color(ink),
+                    );
+                });
+            }
+            return;
+        }
+
         // Soft top & bottom fade veils matching Raycast Tahoe:
         // - Top veil activates smoothly as the list scrolls so rows dissolve cleanly
         //   under the search header without dimming the first section title at rest.
@@ -1459,6 +1505,9 @@ struct Look {
     pill_shadow: Color,
     /// The popups' material (F70), at the card's tone: None off it.
     glass: Option<PopupGlass>,
+    /// In the new look, what `kit` draws with: every colour is the palette's.
+    /// The one place that tells the two looks apart is [`Launcher::look`].
+    kit: Option<Palette>,
 }
 
 /// The shell's palette from `inputs`, with the popups' material when on.
@@ -1519,7 +1568,43 @@ impl Look {
             pill_edge: g.bubble.ring,
             pill_shadow: g.contact[0].color,
             glass: Some(g),
+            kit: None,
         })
+    }
+
+    /// The new look: a sheet, and on it the controls everything has.
+    fn kit(p: &Palette) -> Look {
+        let c = &p.control;
+        Look {
+            dark: p.dark,
+            accent: p.accent,
+            plate: kit::ground(p),
+            fg: p.fg,
+            sub: p.fg_subtle,
+            section: p.fg_subtle,
+            kind: p.fg_subtle,
+            selection: c.base,
+            selection_edge: Color::TRANSPARENT,
+            selection_shadow: c.shadow,
+            sel_sub: p.fg_subtle,
+            selection_relief: Some(kit::raised(p)),
+            header_rule: c.line,
+            hover: c.fill,
+            shadow: p.card.shadow,
+            glyph_bg: c.fill_2,
+            frame: p.card.frame,
+            pop_frame: p.card.frame,
+            kbd_bg: c.base,
+            kbd_border: Color::TRANSPARENT,
+            kbd_fg: p.fg,
+            pop_bg: kit::ground(p),
+            pop_divider: c.line,
+            pill_fill: c.base,
+            pill_edge: Color::TRANSPARENT,
+            pill_shadow: c.shadow,
+            glass: p.glass,
+            kit: Some(*p),
+        }
     }
 
     /// How the edge of the card and of its popovers is lit: on the popups'
@@ -1527,7 +1612,8 @@ impl Look {
     /// as a topbar popup's card ([`lume_ui::relief::Edge::Soft`], 22/12: the
     /// rim alone all but vanished on the dark glass); off it, the rim (None).
     fn card_lens(&self) -> Option<(f32, lume_ui::relief::Edge)> {
-        self.glass.map(|g| (g.tone, lume_ui::relief::Edge::Soft))
+        // The new look lights no edge.
+        self.glass.filter(|_| self.kit.is_none()).map(|g| (g.tone, lume_ui::relief::Edge::Soft))
     }
 
     /// `card` with [`Look::card_lens`].
@@ -1587,6 +1673,7 @@ impl Look {
                 pill_edge: w(0.16),
                 pill_shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.46),
                 glass: None,
+                kit: None,
             }
         } else {
             let plate = Color::from_rgba(0.953, 0.961, 0.973, alpha); // #F3F5F8 Tahoe Light canvas so pure white selection card pops with depth
@@ -1621,6 +1708,7 @@ impl Look {
                 pill_edge: light_border,
                 pill_shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.14),
                 glass: None,
+                kit: None,
             }
         }
     }
@@ -2015,11 +2103,7 @@ impl Application for Launcher {
                     // The mode it is in is the one that is lit at first.
                     self.pop_selected = if pop == Popover::Modes { self.mode.place() } else { 0 };
                 }
-                if self.window.is_some() {
-                    widget::text_input::focus(INPUT_ID.clone())
-                } else {
-                    Task::none()
-                }
+                if self.window.is_some() { widget::text_input::focus(INPUT_ID.clone()) } else { Task::none() }
             }
             Message::PopoverHover(i) => {
                 self.pop_selected = i;
@@ -2300,13 +2384,14 @@ impl Application for Launcher {
                 Mode::Running => ICON_WINDOWS.clone(),
                 Mode::Apps => ICON_MARK.clone(),
             };
+            let chip = |p: &Palette| kit::mode(icon.clone(), self.mode.chip_label(), p);
             let chip_fg = if look.dark { Color::from_rgb8(0x7C, 0xC4, 0xFA) } else { look.accent };
             let chip_bg = Color { a: if look.dark { 0.22 } else { 0.14 }, ..look.accent };
             let chip_edge = Color { a: 0.34, ..look.accent };
-            mouse_area(
+            let today = || -> Element<'_, Message> {
                 container(
                     row![
-                        svg(icon)
+                        svg(icon.clone())
                             .width(13)
                             .height(13)
                             .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(chip_fg) }))),
@@ -2323,11 +2408,13 @@ impl Application for Launcher {
                     background: Some(chip_bg.into()),
                     border: Border { radius: 7.0.into(), width: 1.0, color: chip_edge },
                     ..Default::default()
-                }))),
-            )
-            .interaction(mouse::Interaction::Pointer)
-            .on_press(Message::SetMode(Mode::Apps))
-            .into()
+                })))
+                .into()
+            };
+            mouse_area(look.kit.as_ref().map_or_else(today, chip))
+                .interaction(mouse::Interaction::Pointer)
+                .on_press(Message::SetMode(Mode::Apps))
+                .into()
         };
 
         // Never set `.always_active()` here: libcosmic's `TextInput` spins
@@ -2339,18 +2426,23 @@ impl Application for Launcher {
             .id(INPUT_ID.clone())
             .on_input(Message::Input)
             .on_tab(Message::Nop)
-            .size(lume_ui::text::px(18.0))
-            .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
+            .size(if look.kit.is_some() { lume_ui::text::Style::Title2.size() } else { lume_ui::text::px(18.0) })
+            .font(if look.kit.is_some() {
+                lume_ui::text::Style::Title2.font()
+            } else {
+                cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() }
+            })
             .padding(0)
             .width(Length::Fill);
         // On the popups' material the field writes in its ink, at the card's
         // tone (libcosmic's takes the system theme's, and paints a plate
         // under the pointer).
-        let input = if look.glass.is_some() { input.style(glass_input(look)) } else { input };
+        let input = if look.glass.is_some() || look.kit.is_some() { input.style(glass_input(look)) } else { input };
 
         let right_hint: Element<'_, Message> = if !self.query.is_empty() {
             let sub = look.sub;
-            let clear_bg = look.glyph_bg;
+            // Bare in the new look.
+            let clear_bg = if look.kit.is_some() { Color::TRANSPARENT } else { look.glyph_bg };
             mouse_area(
                 container(
                     svg(ICON_CLOSE.clone())
@@ -2423,6 +2515,8 @@ impl Application for Launcher {
                 self.list_window_bounds(list_clip_h, max_scroll, content_bottom);
             let capacity = if self.list_expanded { OVERSCAN_ROWS * 2 + 16 } else { REFILL_MARGIN_ROWS + 16 };
 
+            // The new look's rows leave room for the scroller while there is one.
+            let row_w = row_width(look, max_scroll);
             let mut list_items = PositionedList::new(
                 CARD_W,
                 BODY_H,
@@ -2439,6 +2533,7 @@ impl Application for Launcher {
                 Rc::clone(&self.open_anim),
                 capacity,
             );
+            list_items.scroller = look.kit.map(|p| p.fg_subtle);
 
             // GPU-direct sliding elevated selection card (Tahoe Depth: crisp floating
             // white/elevated plate + soft contact shadow). Rendered FIRST in the same
@@ -2454,7 +2549,7 @@ impl Application for Launcher {
                         anim: Rc::clone(&self.plate_anim),
                         scroll: Rc::clone(&self.scroll_anim),
                         scale: s,
-                        width: CARD_W - 2.0 * ROW_INSET,
+                        width: row_w,
                         height: ROW_H,
                         clip_h: list_clip_h,
                         bg: look.selection,
@@ -2473,38 +2568,52 @@ impl Application for Launcher {
                 let accent = look.accent;
                 let sel = look.selection;
                 let val_copy = val.to_string();
-                let eq_badge = container(
-                    lume_ui::text::styled("=", lume_ui::text::Style::Body, true)
-                        .class(cosmic::style::Text::Color(Color::WHITE)),
-                )
-                .width(ICON_SIZE)
-                .height(ICON_SIZE)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(fill(accent, ICON_RADIUS));
+                let eq = |ink: Color| {
+                    lume_ui::text::styled("=", lume_ui::text::Style::Body, true).class(cosmic::style::Text::Color(ink))
+                };
+                let today = || -> Element<'_, Message> {
+                    container(eq(Color::WHITE))
+                        .width(ICON_SIZE)
+                        .height(ICON_SIZE)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .class(fill(accent, ICON_RADIUS))
+                        .into()
+                };
+                let eq_badge = match &look.kit {
+                    Some(p) => kit::disc(eq(p.fg).into(), ICON_SIZE, p),
+                    None => today(),
+                };
+                let gap = if look.kit.is_some() { 12 } else { 10 };
 
-                let calc_row = mouse_area(
-                    container(
-                        row![
-                            eq_badge,
-                            lume_ui::text::styled(format!("= {val}"), lume_ui::text::Style::Body, true)
-                                .class(cosmic::style::Text::Color(look.fg)),
-                            lume_ui::text::callout("Calculator · Enter to copy")
-                                .class(cosmic::style::Text::Color(look.sub)),
-                            widget::Space::new().width(Length::Fill),
-                            lume_ui::text::callout("Result").class(cosmic::style::Text::Color(look.kind)),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([0, 8])
-                    .width(CARD_W - 2.0 * ROW_INSET)
-                    .height(ROW_H)
-                    .align_y(Alignment::Center)
-                    .class(fill(sel, ROW_RADIUS)),
+                let calc_row = container(
+                    row![
+                        eq_badge,
+                        lume_ui::text::styled(format!("= {val}"), lume_ui::text::Style::Body, true)
+                            .class(cosmic::style::Text::Color(look.fg)),
+                        lume_ui::text::callout("Calculator · Enter to copy")
+                            .class(cosmic::style::Text::Color(look.sub)),
+                        widget::Space::new().width(Length::Fill),
+                        lume_ui::text::callout("Result").class(cosmic::style::Text::Color(look.kind)),
+                    ]
+                    .spacing(gap)
+                    .align_y(Alignment::Center),
                 )
-                .interaction(mouse::Interaction::Pointer)
-                .on_press(Message::CopyCalc(val_copy));
+                .padding(Padding {
+                    top: 0.0,
+                    right: if look.kit.is_some() { 12.0 } else { 8.0 },
+                    bottom: 0.0,
+                    left: 8.0,
+                })
+                .width(row_w)
+                .height(ROW_H)
+                .align_y(Alignment::Center);
+                let calc_row: Element<'_, Message> = match &look.kit {
+                    Some(p) => lume_ui::relief::relief(calc_row, kit::raised(p), PLATE_RADIUS).into(),
+                    None => calc_row.class(fill(sel, ROW_RADIUS)).into(),
+                };
+                let calc_row =
+                    mouse_area(calc_row).interaction(mouse::Interaction::Pointer).on_press(Message::CopyCalc(val_copy));
 
                 list_items.push_scrolled(ItemKey::Calc, ROW_INSET, 2.0, ROW_H, calc_row);
             }
@@ -2545,7 +2654,7 @@ impl Application for Launcher {
                     if self.row_needs_icon_decode(i, r) {
                         list_items.undecoded_rows.push(y);
                     }
-                    list_items.push_scrolled(ItemKey::Row(i), ROW_INSET, y, ROW_H, self.row_view(i, r, look));
+                    list_items.push_scrolled(ItemKey::Row(i), ROW_INSET, y, ROW_H, self.row_view(i, r, look, row_w));
                 }
             }
 
@@ -2594,7 +2703,8 @@ impl Application for Launcher {
         };
         // With nothing found there is nothing to open, nor to do with it.
         let has_target = self.has_target();
-        let off = |c: Color| if has_target { c } else { Color { a: c.a * lume_ui::tokens::now().control.disabled, ..c } };
+        let off =
+            |c: Color| if has_target { c } else { Color { a: c.a * lume_ui::tokens::now().control.disabled, ..c } };
         let press = |msg: Message| if has_target { msg } else { Message::Nop };
 
         let action_row = row![
@@ -2608,7 +2718,7 @@ impl Application for Launcher {
                 .align_y(Alignment::Center),
             )
             .interaction(mouse::Interaction::Pointer)
-            .on_press(press(primary_msg)),
+            .on_press(press(primary_msg.clone())),
             mouse_area(
                 row![
                     lume_ui::text::callout("Actions").class(cosmic::style::Text::Color(off(look.kbd_fg))),
@@ -2636,21 +2746,40 @@ impl Application for Launcher {
 
         // The footer's band starts at a hairline like the header's.
         let footer_rule = column![
-            widget::Space::new().height(LIST_CLIP_H),
-            container(widget::Space::new())
-                .width(Length::Fill)
-                .height(1.0)
-                .class(fill(header_rule, 0.0)),
+            widget::Space::new().height(if look.kit.is_some() { LIST_CLIP_H - 1.0 } else { LIST_CLIP_H }),
+            container(widget::Space::new()).width(Length::Fill).height(1.0).class(fill(header_rule, 0.0)),
         ];
 
         // Anchor bottom-left circle and bottom-right capsule concentrically at 9px inset
-        let bottom_overlay = container(
-            row![circle_btn, widget::Space::new().width(Length::Fill), action_capsule].align_y(Alignment::End),
-        )
-        .width(Length::Fill)
-        .height(BODY_H)
-        .padding(Padding { top: 0.0, right: PILL_INSET, bottom: PILL_INSET, left: PILL_INSET })
-        .align_y(Alignment::End);
+        let (controls, inset) = match &look.kit {
+            Some(p) => {
+                use lume_ui::shell::button::{button, icon_button};
+                // The same two lines, in the room a control's icon has.
+                let lines = MENU_LINES.replace("0 0 18 18", "2.25 2.25 13.5 13.5");
+                let lines = widget::icon::from_svg_bytes(lines.into_bytes()).symbolic(true);
+                let modes = icon_button(lines, *p)
+                    .width(36.0)
+                    .lit(self.popover == Popover::Modes)
+                    .on_press(Message::TogglePopover(Popover::Modes));
+                let main = button(primary_label, *p)
+                    .strong()
+                    .key(ENTER)
+                    .on_press_maybe(has_target.then(|| primary_msg.clone()));
+                let more = button("Actions", *p)
+                    .key("Ctrl+K")
+                    .lit(self.popover == Popover::Actions)
+                    .on_press_maybe(has_target.then_some(Message::TogglePopover(Popover::Actions)));
+                (row![modes, widget::Space::new().width(Length::Fill), main, more].spacing(8), 12.0)
+            }
+            None => (row![circle_btn, widget::Space::new().width(Length::Fill), action_capsule], PILL_INSET),
+        };
+        let bottom_overlay = container(controls.align_y(Alignment::End))
+            .width(Length::Fill)
+            .height(BODY_H)
+            .padding(Padding { top: 0.0, right: inset, bottom: inset, left: inset })
+            .align_y(Alignment::End);
+        // A menu stands on the footer's band.
+        let pop_bottom = if look.kit.is_some() { FOOTER_H + 8.0 } else { PILL_INSET + PILL_H + 8.0 };
 
         let mut body_layers: Vec<Element<'_, Message>> = vec![list_area, footer_rule.into(), bottom_overlay.into()];
 
@@ -2661,12 +2790,7 @@ impl Application for Launcher {
                     container(self.modes_popover(look))
                         .width(Length::Fill)
                         .height(BODY_H)
-                        .padding(Padding {
-                            top: 0.0,
-                            right: PILL_INSET,
-                            bottom: PILL_INSET + PILL_H + 8.0,
-                            left: PILL_INSET,
-                        })
+                        .padding(Padding { top: 0.0, right: PILL_INSET, bottom: pop_bottom, left: PILL_INSET })
                         .align_x(Alignment::Start)
                         .align_y(Alignment::End)
                         .into(),
@@ -2677,12 +2801,7 @@ impl Application for Launcher {
                     container(self.actions_popover(look))
                         .width(Length::Fill)
                         .height(BODY_H)
-                        .padding(Padding {
-                            top: 0.0,
-                            right: PILL_INSET,
-                            bottom: PILL_INSET + PILL_H + 8.0,
-                            left: PILL_INSET,
-                        })
+                        .padding(Padding { top: 0.0, right: PILL_INSET, bottom: pop_bottom, left: PILL_INSET })
                         .align_x(Alignment::End)
                         .align_y(Alignment::End)
                         .into(),
@@ -2699,20 +2818,29 @@ impl Application for Launcher {
             .height(CARD_H)
             .clip(true);
 
-        let (shadow, also) = look.shadows(14.0, 28.0);
-        let card = lume_ui::frame::framed(
-            container(card_inner).width(CARD_W).height(CARD_H).class(cosmic::style::Container::Custom(Box::new(
-                move |_| container::Style { text_color: Some(look.fg), icon_color: Some(look.fg), ..Default::default() },
-            ))),
-            look.plate,
-            RADIUS_OUTER,
-            look.frame,
-            shadow,
-        );
-        let card = look.lit(card);
-        let card = match also {
-            Some(also) => card.and_shadow(also),
-            None => card,
+        let card: Element<'_, Message> = if let Some(p) = &look.kit {
+            kit::card(card_inner.into(), p)
+        } else {
+            let (shadow, also) = look.shadows(14.0, 28.0);
+            let card = lume_ui::frame::framed(
+                container(card_inner).width(CARD_W).height(CARD_H).class(cosmic::style::Container::Custom(Box::new(
+                    move |_| container::Style {
+                        text_color: Some(look.fg),
+                        icon_color: Some(look.fg),
+                        ..Default::default()
+                    },
+                ))),
+                look.plate,
+                RADIUS_OUTER,
+                look.frame,
+                shadow,
+            );
+            let card = look.lit(card);
+            match also {
+                Some(also) => card.and_shadow(also),
+                None => card,
+            }
+            .into()
         };
 
         let animated_card: Element<'_, Message> = Element::new(LauncherMotion {
@@ -2747,7 +2875,7 @@ fn glass_input(look: Look) -> cosmic::theme::TextInput {
             icon_color: None,
             text_color: Some(fg),
             placeholder_color: hint,
-            selected_text_color: Color::WHITE,
+            selected_text_color: look.kit.map_or(Color::WHITE, |p| p.control.on_accent),
             selected_fill: accent,
             label_color: fg,
         }) as Box<dyn Fn(&cosmic::Theme) -> cosmic::widget::text_input::Appearance>
@@ -2770,6 +2898,9 @@ fn fill(color: Color, radius: f32) -> cosmic::style::Container<'static> {
 }
 
 fn keycap<'a>(label: &'a str, size: f32, look: Look) -> Element<'a, Message> {
+    if let Some(p) = &look.kit {
+        return lume_ui::shell::key::key(label, *p);
+    }
     let bg = look.kbd_bg;
     let border = look.kbd_border;
     let fg = look.kbd_fg;
@@ -2960,12 +3091,7 @@ impl Launcher {
                 v
             }
             Mode::Running => vec![
-                ActionEntry {
-                    label: "Focus Window",
-                    key: Some(ENTER),
-                    danger: false,
-                    kind: ActionKind::OpenPrimary,
-                },
+                ActionEntry { label: "Focus Window", key: Some(ENTER), danger: false, kind: ActionKind::OpenPrimary },
                 ActionEntry {
                     label: "Close Window",
                     key: Some(SHIFT_ENTER),
@@ -3255,7 +3381,11 @@ impl Launcher {
     /// The card's look now: of the popups' material at its tone (F70) when
     /// it is on, else the launcher's own.
     fn look(&self) -> Look {
-        lume_ui::tone::look_for(NAMESPACE, &self.palette).and_then(|p| Look::glass(&p)).unwrap_or(self.look)
+        let toned = lume_ui::tone::look_for(NAMESPACE, &self.palette);
+        if self.palette.nevoa {
+            return Look::kit(&toned.unwrap_or(self.palette));
+        }
+        toned.and_then(|p| Look::glass(&p)).unwrap_or(self.look)
     }
 
     fn hide(&mut self) -> Task<Message> {
@@ -3433,7 +3563,7 @@ impl Launcher {
 
     // --- view parts ----------------------------------------------------------
 
-    fn row_view<'a>(&'a self, i: usize, r: &'a Row, look: Look) -> Element<'a, Message> {
+    fn row_view<'a>(&'a self, i: usize, r: &'a Row, look: Look, width: f32) -> Element<'a, Message> {
         let is_selected = i == self.selected;
         let is_hovered = self.hovered == Some(i);
 
@@ -3445,36 +3575,51 @@ impl Launcher {
             image(h.clone()).width(ICON_SIZE).height(ICON_SIZE).border_radius([0.0; 4]).into()
         } else if r.kind == "file" {
             let sym = if r.is_dir == Some(true) { ICON_FILES.clone() } else { ICON_FILE_DOC.clone() };
-            let tint = if r.is_dir == Some(true) { Color::from_rgb8(0x60, 0xA5, 0xFA) } else { look.sub };
-            container(
-                svg(sym)
-                    .width(13)
-                    .height(13)
-                    .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(tint) }))),
-            )
-            .width(ICON_SIZE)
-            .height(ICON_SIZE)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(fill(look.glyph_bg, ICON_RADIUS))
-            .into()
-        } else {
-            let initial = r.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-            container(lume_ui::text::subheadline(initial).class(cosmic::style::Text::Color(look.sub)))
+            let is_dir = r.is_dir == Some(true);
+            if let Some(p) = &look.kit {
+                let (size, ink) = if is_dir { (13.0, p.accent) } else { (14.0, p.fg) };
+                kit::disc(kit::tinted(sym, size, ink), ICON_SIZE, p)
+            } else {
+                let tint = if is_dir { Color::from_rgb8(0x60, 0xA5, 0xFA) } else { look.sub };
+                container(
+                    svg(sym)
+                        .width(13)
+                        .height(13)
+                        .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(tint) }))),
+                )
                 .width(ICON_SIZE)
                 .height(ICON_SIZE)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .class(fill(look.glyph_bg, ICON_RADIUS))
                 .into()
+            }
+        } else {
+            let initial = r.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            let initial = lume_ui::text::subheadline(initial);
+            if let Some(p) = &look.kit {
+                kit::disc(initial.class(cosmic::style::Text::Color(p.fg)).into(), ICON_SIZE, p)
+            } else {
+                container(initial.class(cosmic::style::Text::Color(look.sub)))
+                    .width(ICON_SIZE)
+                    .height(ICON_SIZE)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .class(fill(look.glyph_bg, ICON_RADIUS))
+                    .into()
+            }
         };
 
         // Single-line horizontal Raycast Tahoe content: Title (canonical WEIGHT_ROW) + inline muted subtitle
         // (on the selected row, stronger: the selection's veil sits under it)
         let (sub_color, kind_color) = if is_selected { (look.sel_sub, look.sel_sub) } else { (look.sub, look.kind) };
-        let title_font = cosmic::iced::Font {
-            weight: lume_ui::text::WEIGHT_ROW,
-            ..lume_ui::text::Style::Body.font()
+        let body = lume_ui::text::Style::Body;
+        let medium = cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..body.font() };
+        // In the new look the row's texts are all medium, the chosen name heavier.
+        let (title_font, sub_font, kind_font) = if look.kit.is_some() {
+            (if is_selected { body.font_emphasized() } else { medium }, medium, medium)
+        } else {
+            (medium, body.font(), lume_ui::text::Style::Callout.font())
         };
         let mut main_items: Vec<Element<'a, Message>> = vec![
             lume_ui::text::body(r.name.as_str())
@@ -3486,6 +3631,7 @@ impl Launcher {
         if !r.sub.is_empty() && r.sub != r.name {
             main_items.push(
                 lume_ui::text::body(r.sub.as_str())
+                    .font(sub_font)
                     .class(cosmic::style::Text::Color(sub_color))
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into(),
@@ -3498,9 +3644,7 @@ impl Launcher {
         // Right-aligned kind label + contextual action button on hover/selection
 
         let mut right_items: Vec<Element<'a, Message>> = vec![
-            lume_ui::text::callout(kind_label(r))
-                .class(cosmic::style::Text::Color(kind_color))
-                .into(),
+            lume_ui::text::callout(kind_label(r)).font(kind_font).class(cosmic::style::Text::Color(kind_color)).into(),
         ];
         if (is_selected || is_hovered) && (r.kind == "running" || r.kind == "file") {
             let btn_bg = look.glyph_bg;
@@ -3511,28 +3655,34 @@ impl Launcher {
             } else {
                 (ICON_FILES.clone(), Message::RevealRow(i))
             };
-            right_items.push(
-                mouse_area(
-                    container(
-                        svg(btn_icon)
-                            .width(11)
-                            .height(11)
-                            .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(btn_fg) }))),
+            if let Some(p) = &look.kit {
+                let size = if r.kind == "running" { 9.0 } else { 11.0 };
+                right_items.push(kit::row_button(btn_icon, size, p, msg));
+            } else {
+                right_items.push(
+                    mouse_area(
+                        container(
+                            svg(btn_icon).width(11).height(11).class(cosmic::style::Svg::Custom(Rc::new(move |_| {
+                                svg::Style { color: Some(btn_fg) }
+                            }))),
+                        )
+                        .width(22)
+                        .height(22)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                            container::Style {
+                                background: Some(btn_bg.into()),
+                                border: Border { radius: 6.0.into(), width: 1.0, color: btn_border },
+                                ..Default::default()
+                            }
+                        }))),
                     )
-                    .width(22)
-                    .height(22)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(btn_bg.into()),
-                        border: Border { radius: 6.0.into(), width: 1.0, color: btn_border },
-                        ..Default::default()
-                    }))),
-                )
-                .interaction(mouse::Interaction::Pointer)
-                .on_press(msg)
-                .into(),
-            );
+                    .interaction(mouse::Interaction::Pointer)
+                    .on_press(msg)
+                    .into(),
+                );
+            }
         }
 
         let hover_bg = if !is_selected && is_hovered { Some(look.hover) } else { None };
@@ -3542,12 +3692,12 @@ impl Launcher {
                 widget::Space::new().width(12),
                 main_line,
                 widget::Space::new().width(10),
-                row(right_items).spacing(7).align_y(Alignment::Center),
+                row(right_items).spacing(if look.kit.is_some() { 12 } else { 7 }).align_y(Alignment::Center),
             ]
             .align_y(Alignment::Center),
         )
         .padding(Padding { top: 0.0, right: 12.0, bottom: 0.0, left: 8.0 })
-        .width(CARD_W - 2.0 * ROW_INSET)
+        .width(width)
         .height(ROW_H)
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -3572,8 +3722,49 @@ impl Launcher {
         area.into()
     }
 
+    /// The modes, and the island.
+    fn modes_menu(&self, p: &Palette) -> Element<'_, Message> {
+        use lume_ui::shell::menu::{header, item, separator};
+        let mode = |mode: Mode, icon: &svg::Handle, name: &'static str, key: &'static str| {
+            let on = mode == self.mode;
+            let icon = kit::tinted(icon.clone(), 14.0, if on { p.accent } else { p.fg_subtle });
+            item(name, Message::SetMode(mode)).icon(icon).key(key).checked(on).into()
+        };
+        let lines = vec![
+            header("Launcher Modes"),
+            mode(Mode::Apps, &ICON_APPS, "Applications", "Alt+1"),
+            mode(Mode::Files, &ICON_FILES, "Files", "/"),
+            mode(Mode::Running, &ICON_WINDOWS, "Open Windows", "?"),
+            separator(),
+            item("Dynamic Island", Message::OpenIsland)
+                .icon(kit::tinted(ICON_ISLAND.clone(), 14.0, p.fg_subtle))
+                .into(),
+        ];
+        kit::menu(lines, self.pop_selected, MODES_W, p)
+    }
+
+    /// What can be done with the chosen row, under its name.
+    fn actions_menu<'a>(&self, title: &'a str, p: &Palette) -> Element<'a, Message> {
+        use lume_ui::shell::menu::{Line, header, item};
+        let actions = self.context_actions().into_iter().map(|act| -> Line<'a, Message> {
+            let line = item(act.label, Message::RunAction(act.kind));
+            let line = if let Some(key) = act.key { line.key(key) } else { line };
+            if act.danger { line.closes() } else { line }.into()
+        });
+        kit::menu(std::iter::once(header(title)).chain(actions).collect(), self.pop_selected, ACTIONS_W, p)
+    }
+
     fn modes_popover(&self, look: Look) -> Element<'_, Message> {
-        let item = |idx: usize, icon: svg::Handle, label: &'static str, key: Option<&'static str>, active_mode: bool, msg: Message| -> Element<'_, Message> {
+        if let Some(p) = &look.kit {
+            return self.modes_menu(p);
+        }
+        let item = |idx: usize,
+                    icon: svg::Handle,
+                    label: &'static str,
+                    key: Option<&'static str>,
+                    active_mode: bool,
+                    msg: Message|
+         -> Element<'_, Message> {
             let hl = self.pop_selected == idx;
             let bg = if hl { Some(look.selection) } else { None };
             let fg = look.fg;
@@ -3618,16 +3809,37 @@ impl Launcher {
             container(lume_ui::text::subheadline("Launcher Modes").class(cosmic::style::Text::Color(look.section)))
                 .padding(Padding { top: 8.0, right: 12.0, bottom: 5.0, left: 12.0 }),
             container(column![
-                item(0, ICON_APPS.clone(), "Applications", Some("Alt+1"), self.mode == Mode::Apps, Message::SetMode(Mode::Apps)),
-                item(1, ICON_FILES.clone(), "Files", Some("/"), self.mode == Mode::Files, Message::SetMode(Mode::Files)),
-                item(2, ICON_WINDOWS.clone(), "Open Windows", Some("?"), self.mode == Mode::Running, Message::SetMode(Mode::Running)),
+                item(
+                    0,
+                    ICON_APPS.clone(),
+                    "Applications",
+                    Some("Alt+1"),
+                    self.mode == Mode::Apps,
+                    Message::SetMode(Mode::Apps)
+                ),
+                item(
+                    1,
+                    ICON_FILES.clone(),
+                    "Files",
+                    Some("/"),
+                    self.mode == Mode::Files,
+                    Message::SetMode(Mode::Files)
+                ),
+                item(
+                    2,
+                    ICON_WINDOWS.clone(),
+                    "Open Windows",
+                    Some("?"),
+                    self.mode == Mode::Running,
+                    Message::SetMode(Mode::Running)
+                ),
                 container(div).padding([4, 6]),
                 item(3, ICON_ISLAND.clone(), "Dynamic Island", None, false, Message::OpenIsland),
             ])
             .padding(Padding { top: 0.0, right: 6.0, bottom: 6.0, left: 6.0 }),
         ];
 
-        popover_shell(inner.into(), 228.0, look)
+        popover_shell(inner.into(), MODES_W, look)
     }
 
     fn actions_popover(&self, look: Look) -> Element<'_, Message> {
@@ -3636,6 +3848,9 @@ impl Launcher {
             Some(r) => r.name.as_str(),
             None => "Actions",
         };
+        if let Some(p) = &look.kit {
+            return self.actions_menu(title, p);
+        }
         let actions = self.context_actions();
         let mut rows_col = column![].spacing(2);
         for (idx, act) in actions.into_iter().enumerate() {
@@ -3679,13 +3894,14 @@ impl Launcher {
             container(rows_col).padding(Padding { top: 0.0, right: 6.0, bottom: 6.0, left: 6.0 }),
         ];
 
-        popover_shell(inner.into(), 268.0, look)
+        popover_shell(inner.into(), ACTIONS_W, look)
     }
 }
 
 fn popover_shell<'a>(content: Element<'a, Message>, width: f32, look: Look) -> Element<'a, Message> {
     let (shadow, also) = look.shadows(12.0, 26.0);
-    let card = lume_ui::frame::framed(container(content).width(width), look.pop_bg, POPOVER_RADIUS, look.pop_frame, shadow);
+    let card =
+        lume_ui::frame::framed(container(content).width(width), look.pop_bg, POPOVER_RADIUS, look.pop_frame, shadow);
     let card = look.lit(card);
     let card = match also {
         Some(also) => card.and_shadow(also),
@@ -4414,7 +4630,11 @@ mod tests {
         );
         // Alt+1, beside «Applications».
         let mut app = launcher_of(Mode::Files, Vec::new());
-        let _ = app.update(Message::Key(keyboard::Key::Character("1".into()), keyboard::Modifiers::ALT, event::Status::Ignored));
+        let _ = app.update(Message::Key(
+            keyboard::Key::Character("1".into()),
+            keyboard::Modifiers::ALT,
+            event::Status::Ignored,
+        ));
         assert_eq!(app.mode, Mode::Apps);
     }
 
@@ -4466,6 +4686,32 @@ mod tests {
         assert_eq!(kind_label(&app.rows.rows[0]), "System");
         assert_eq!(app.context_actions().iter().map(|a| a.label).collect::<Vec<_>>(), ["Open Application"]);
         assert_eq!(kind_label(&app_row("org.lumeos.Files", "/tmp/f.png")), "Application");
+    }
+
+    /// The measures of the approved screen (`files-busca`): fifteen programs
+    /// in two groups, at rest and scrolled to the end.
+    #[test]
+    fn the_scroller_is_where_the_screen_has_it() {
+        let list = Rectangle { x: 0.0, y: HEADER_H, width: CARD_W, height: BODY_H };
+        let content = 2.0 * SECTION_H + SECTION_GAP + 15.0 * ROW_H;
+        let at = scroller(list, LIST_CLIP_H, content, 0.0).unwrap();
+        assert_eq!((at.x, at.y, at.width), (743.0, 70.0, 4.0));
+        assert!((at.height - 193.05).abs() < 1.0, "{at:?}");
+        let end = scroller(list, LIST_CLIP_H, content, content - LIST_CLIP_H).unwrap();
+        assert!((end.y + end.height - (HEADER_H + LIST_CLIP_H - 8.0)).abs() < 0.01);
+        assert_eq!(scroller(list, LIST_CLIP_H, LIST_CLIP_H, 0.0), None);
+        // However long the list, there is something to see.
+        assert!(scroller(list, LIST_CLIP_H, 1e6, 0.0).unwrap().height >= 16.0);
+    }
+
+    #[test]
+    fn the_new_look_lights_no_edge_and_leaves_room_for_the_scroller() {
+        let p = Palette::new(false, Color::from_rgb8(0x41, 0x49, 0xBE), 1.0);
+        let look = Look::kit(&p);
+        assert_eq!(look.card_lens(), None);
+        assert_eq!((row_width(look, 0.0), row_width(look, 1.0)), (734.0, 731.0));
+        let today = Look { kit: None, ..look };
+        assert_eq!((row_width(today, 0.0), row_width(today, 1.0)), (734.0, 734.0));
     }
 
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
