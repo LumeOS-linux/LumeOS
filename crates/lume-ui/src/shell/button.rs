@@ -465,7 +465,9 @@ mod tests {
                 let solid = Palette::of(&set, dark, accent, 1.0, false);
                 let l = Look::new(Kind::Chosen, &solid);
                 if i == 0 {
+                    // The drawing's, which reads at 4.5 but under the pointer on a card.
                     assert_eq!((l.ink, l.icon, solid.accent_text()), (accent, accent, accent), "the factory's, dark {dark}");
+                    continue;
                 }
                 assert_eq!(l.icon, l.ink, "an icon and its word are one");
                 let page = solid.sheet.solid;

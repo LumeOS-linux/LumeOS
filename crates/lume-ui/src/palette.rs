@@ -140,6 +140,8 @@ pub struct Palette {
     pub place: Place,
     /// Its values are the set `nevoa`'s.
     pub nevoa: bool,
+    /// The accent is one the user picked, not the set's.
+    pub picked: bool,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
@@ -574,6 +576,7 @@ impl Palette {
             wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
             place: Place::Solid,
             nevoa: set.nevoa(),
+            picked: !own,
             glass: None,
             tokens: 0,
         }
@@ -1327,25 +1330,27 @@ impl Palette {
             Place::Sheet => self.dark && color != self.accent,
             Place::Card => !self.dark,
         };
-        if reads { self.on_plate(color, plate, READS) } else { self.fg }
+        if reads { self.on_plates(color, &[plate], READS) } else { self.fg }
     }
 
     /// The same of an icon. On a page it is the word's, as one; over glass,
     /// where the word may not be in `color`, it still is, at 3:1.
     pub(crate) fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
-        if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plate(color, plate, SEEN) }
+        if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN) }
     }
 
-    /// `color` as it reads (`least`) on `plate`, at rest and under the pointer,
-    /// where this palette writes.
-    fn on_plate(&self, color: Color, plate: Color, least: f64) -> Color {
-        // Today's are as they are.
-        if !self.nevoa {
+    /// `color` as it reads (`least`) on every one of `plates`, at rest and under
+    /// the pointer, where this palette writes.
+    fn on_plates(&self, color: Color, plates: &[Color], least: f64) -> Color {
+        // Today's are as they are, and so are the colours of the drawing.
+        if !self.nevoa || !self.picked || color != self.accent {
             return color;
         }
         let under = |ground: Color| {
-            let rest = over(ground, plate, plate.a);
-            [rest, over(rest, self.control.fill, self.control.fill.a)]
+            plates.iter().flat_map(move |plate| {
+                let rest = over(ground, *plate, plate.a);
+                [rest, over(rest, self.control.fill, self.control.fill.a)]
+            })
         };
         let page = self.sheet.solid;
         let grounds = match self.place {
@@ -1381,7 +1386,7 @@ impl Palette {
             // On a page, and on a raised control: a menu's line that is lit.
             None if self.nevoa => {
                 let c = &self.control;
-                [Color::TRANSPARENT, c.top, c.base].into_iter().fold(self.accent, |ink, plate| self.on_plate(ink, plate, READS))
+                self.on_plates(self.accent, &[Color::TRANSPARENT, c.top, c.base], READS)
             }
             None => self.accent,
         }
