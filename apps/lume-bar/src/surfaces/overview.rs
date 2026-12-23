@@ -499,6 +499,10 @@ impl Surface for Overview {
                 Column::Apart
             }
         };
+        // The column a box with no workspace yet is on.
+        let column_of = |cell: &Cell| {
+            grid.cols.iter().find(|c| cell.kind == Kind::Home && c.ids.contains(&cell.id)).map_or(Column::Apart, state)
+        };
         for col in &grid.cols {
             let pad = ov::GAP;
             layers.push(
@@ -554,7 +558,7 @@ impl Surface for Overview {
             let fill = skin.fill(plot, lit);
             let r = cell.rect;
             let empty = cell.kind == Kind::Home || (cell.kind == Kind::Special && !cell.exists);
-            let column = grid.cols.iter().find(|c| cell.kind == Kind::Home && c.ids.contains(&cell.id)).map_or(Column::Apart, state);
+            let column = column_of(cell);
             let inside: Element<'a, Msg> = if empty {
                 skin.say(if cell.kind == Kind::Home { "free" } else { "empty" }, false, skin.empty(lit, column)).into()
             } else if cell.kind == Kind::Add {
@@ -648,6 +652,7 @@ impl Surface for Overview {
                 Badge::Other
             };
             let (face, ink) = skin.badge(what);
+            let ink = if what == Badge::Faint { skin.empty(false, column_of(cell)) } else { ink };
             let label = match &cell.key {
                 CellKey::Special(name) => name.trim_start_matches("special:").to_string(),
                 _ => cell.id.to_string(),

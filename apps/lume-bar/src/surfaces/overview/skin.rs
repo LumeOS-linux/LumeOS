@@ -84,7 +84,7 @@ impl Skin {
         if self.drawn { p.control.ink_3 } else { at(p.fg_subtle.a * 0.7, p.fg_subtle) }
     }
 
-    /// What an empty box says. On the brighter card of a column in use the
+    /// What an empty box says, and its number. On the brighter card of a column in use the
     /// fainter inks do not read (3.4:1 and 3.6:1 in the dark).
     pub fn empty(&self, lit: bool, column: Column) -> Color {
         let p = &self.look;
@@ -275,7 +275,7 @@ mod tests {
     /// At the drawing's 86 %, over a wallpaper of white under the dark sheet
     /// and of black under the light one.
     #[test]
-    fn drawn_an_empty_box_reads_in_a_column_in_use() {
+    fn drawn_an_empty_box_and_its_number_read_in_a_column_in_use() {
         // Its colours are only in a build of its own (LUME_VISUAL).
         if !tokens::now().nevoa() {
             return;
@@ -291,8 +291,12 @@ mod tests {
                     for lit in [false, true] {
                         let plates = [look.card.bg, skin.column(column).fill, skin.fill(Plot::Free, lit)];
                         let ground = plates.into_iter().fold(under, |base, plate| atop(plate, base));
-                        let c = contrast(skin.empty(lit, column), ground);
-                        assert!(c >= 4.5, "{column:?}, lit {lit}, dark {dark}: {c}");
+                        // Its number has no plate, and is in the same ink lit or not.
+                        assert_eq!(skin.badge(Badge::Faint).0.fill, Color::TRANSPARENT);
+                        for ink in [skin.empty(lit, column), skin.empty(false, column)] {
+                            let c = contrast(ink, ground);
+                            assert!(c >= 4.5, "{column:?}, lit {lit}, dark {dark}: {c}");
+                        }
                     }
                 }
             }
