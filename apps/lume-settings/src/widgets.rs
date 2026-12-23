@@ -1361,6 +1361,11 @@ pub fn list_row<'a, M: 'a>(content: Element<'a, M>, height: f32, first: bool, lo
     top_divider(body, 12.0, 12.0, look.row_divider)
 }
 
+/// `list_row` as tall as what is in it.
+pub fn list_row_whole<'a, M: 'a>(content: Element<'a, M>, first: bool, look: &Look) -> Element<'a, M> {
+    if first { content } else { top_divider(content, 12.0, 12.0, look.row_divider) }
+}
+
 /// The size, of the new look's, of a button drawn `height` tall today.
 fn button_size(height: f32) -> ButtonSize {
     if height <= tokens::now().control.height_small { ButtonSize::Small } else { ButtonSize::Normal }

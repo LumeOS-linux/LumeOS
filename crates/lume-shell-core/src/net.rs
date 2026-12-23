@@ -807,13 +807,13 @@ pub async fn is_known_ssid(ssid: &str) -> bool {
 }
 
 /// Connects to a Wi-Fi network, on an explicit user action only: with a
-/// password over D-Bus, never in the arguments of a process; an open or a
-/// saved one via `nmcli device wifi connect`.
+/// password, an open or a saved one over D-Bus, the password never in the
+/// arguments of a process; what is left via `nmcli device wifi connect`.
 pub async fn connect(ssid: String, password: Option<String>) -> Result<(), Failure> {
     if let Some(pw) = password {
         return wifi_connect::connect(&ssid, &pw).await;
     }
-    if let Some(ended) = wifi_connect::connect_known(&ssid).await {
+    if let Some(ended) = wifi_connect::connect_without_password(&ssid).await {
         return ended;
     }
     let out = Command::new("nmcli")
@@ -832,7 +832,8 @@ pub async fn connect(ssid: String, password: Option<String>) -> Result<(), Failu
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if stderr.is_empty() { format!("nmcli exited with {}", out.status) } else { stderr }.into())
+        let what = if stderr.is_empty() { format!("nmcli exited with {}", out.status) } else { stderr };
+        Err(wifi_connect::nmcli_failed(&ssid, what).await)
     }
 }
 

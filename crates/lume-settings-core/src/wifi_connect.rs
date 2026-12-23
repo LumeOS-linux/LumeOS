@@ -83,6 +83,9 @@ impl Why {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub why: Why,
+    /// Whether to ask for a password after it: not of who may not connect, nor for a network that has
+    /// none.
+    pub asks: bool,
     /// For the log. It never has the password.
     what: String,
 }
@@ -95,13 +98,20 @@ impl std::fmt::Display for Failure {
 
 impl From<String> for Failure {
     fn from(what: String) -> Self {
-        Failure { why: Why::Other, what }
+        Failure { why: Why::Other, asks: true, what }
     }
 }
 
 impl From<&str> for Failure {
     fn from(what: &str) -> Self {
         what.to_string().into()
+    }
+}
+
+impl Failure {
+    fn without_a_password(self) -> Failure {
+        let why = if self.why == Why::NotAllowed { Why::NotAllowed } else { Why::Other };
+        Failure { why, asks: false, ..self }
     }
 }
 
@@ -118,6 +128,8 @@ struct Patience {
 const PATIENCE: Patience =
     Patience { scan: Duration::from_secs(10), connect: Duration::from_secs(90), whole: Duration::from_secs(300) };
 
+/// For what is known without asking the network, all of it: each is a click with nothing to show yet.
+const LOOK: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(10) };
 /// For the answer to one call.
 const ANSWER: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(30) };
 /// The same, where a polkit dialog may be waiting for somebody.
@@ -125,11 +137,14 @@ const ALLOWED: Duration = if cfg!(test) { Duration::from_secs(3) } else { Durati
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Security {
+    /// In the clear.
     Open,
     Wep,
     /// The `key-mgmt` for it.
     Personal(&'static str),
     Enterprise,
+    /// Encrypted without a password (OWE), or in a way not known here.
+    Other,
 }
 
 impl Security {
@@ -144,8 +159,10 @@ impl Security {
             Security::Enterprise
         } else if ways == 0 && flags & PRIVACY != 0 {
             Security::Wep
-        } else {
+        } else if ways == 0 {
             Security::Open
+        } else {
+            Security::Other
         }
     }
 
@@ -171,31 +188,70 @@ pub async fn connect(ssid: &str, password: &str) -> Result<(), Failure> {
     connect_on(&conn, ssid, password, &PATIENCE).await
 }
 
-/// Connects to `ssid` with what is saved for it. `None` when nothing is, or the network is not in the
-/// list: that is left to `nmcli`, which says less of what goes wrong.
-pub async fn connect_known(ssid: &str) -> Option<Result<(), Failure>> {
+/// Connects to `ssid` with what is saved for it, or to an open one, which is then saved. `None` when it
+/// is neither, or not in the list: that is left to `nmcli`, which says less of what goes wrong.
+pub async fn connect_without_password(ssid: &str) -> Option<Result<(), Failure>> {
     let conn = timeout(ANSWER, zbus::Connection::system()).await.ok()?.ok()?;
-    connect_known_on(&conn, ssid, &PATIENCE).await
+    connect_without_password_on(&conn, ssid, &PATIENCE).await
 }
 
-async fn connect_known_on(conn: &zbus::Connection, ssid: &str, patience: &Patience) -> Option<Result<(), Failure>> {
-    let devices = wifi_devices(conn).await.ok()?;
-    let mut network = find(conn, &devices, ssid).await?;
-    let (profile, _) = last_used(conn, &network, |_| true).await?;
-    // The profile knows better which one it is for.
-    network.access_point = OwnedObjectPath::try_from("/").ok()?;
+async fn connect_without_password_on(
+    conn: &zbus::Connection,
+    ssid: &str,
+    patience: &Patience,
+) -> Option<Result<(), Failure>> {
+    let look = async {
+        let devices = wifi_devices(conn).await.ok()?;
+        let network = find(conn, &devices, ssid).await?;
+        let saved = last_used(conn, &network, |_| true).await.map(|(profile, _)| profile);
+        // One that its device cannot use, or that cannot be read, is not to be saved twice.
+        let new = network.security == Security::Open && matches!(is_known(conn, &network.ssid).await, Ok(false));
+        (saved.is_some() || new).then_some((network, saved))
+    };
+    let Ok(found) = timeout(LOOK, look).await else {
+        // Nor would it answer `nmcli`, and no password helps.
+        return Some(Err(Failure::from("NetworkManager does not answer").without_a_password()));
+    };
+    let (mut network, saved) = found?;
+    let takes_a_password = network.security.takes_a_password();
     let up = async {
         let mut states = state_changes(conn).await?;
+        let Some(profile) = saved else {
+            let trial = try_out(conn, &mut states, new_profile(&network, ""), &network, "", patience.connect).await?;
+            keep(conn, &trial, "").await;
+            return Ok(());
+        };
+        // The profile knows better which one it is for.
+        network.access_point = OwnedObjectPath::try_from("/").map_err(|e| Failure::from(e.to_string()))?;
         activate(conn, &mut states, &profile, &network, patience.connect).await
     };
-    Some(timeout(patience.whole, up).await.unwrap_or_else(|_| Err("NetworkManager took too long".into())))
+    let ended = timeout(patience.whole, up).await.unwrap_or_else(|_| Err("NetworkManager took too long".into()));
+    Some(ended.map_err(|e| if takes_a_password { e } else { e.without_a_password() }))
+}
+
+/// `what` went wrong with `ssid` in `nmcli`.
+pub async fn nmcli_failed(ssid: &str, what: String) -> Failure {
+    let failure = Failure::from(what);
+    match timeout(ANSWER, zbus::Connection::system()).await {
+        Ok(Ok(conn)) if has_no_password_on(&conn, ssid).await => failure.without_a_password(),
+        _ => failure,
+    }
+}
+
+/// Only what is in the list is known to have none.
+async fn has_no_password_on(conn: &zbus::Connection, ssid: &str) -> bool {
+    let look = async {
+        let devices = wifi_devices(conn).await.ok()?;
+        find(conn, &devices, ssid).await
+    };
+    matches!(timeout(LOOK, look).await, Ok(Some(network)) if !network.security.takes_a_password())
 }
 
 /// Whether `ssid` takes a password and nothing is saved for it: there is nothing to try before asking.
 /// `nmcli` tries all the same, and leaves a profile without a password behind.
 pub async fn needs_password(ssid: &str) -> bool {
     match timeout(ANSWER, zbus::Connection::system()).await {
-        Ok(Ok(conn)) => needs_password_on(&conn, ssid).await,
+        Ok(Ok(conn)) => timeout(LOOK, needs_password_on(&conn, ssid)).await.unwrap_or(false),
         _ => false,
     }
 }
@@ -236,7 +292,7 @@ async fn attempt(conn: &zbus::Connection, ssid: &str, password: &str, patience: 
     let network = look_for(conn, ssid, patience.scan).await?;
     match network.security {
         Security::Enterprise => return Err("an enterprise network (802.1X) needs more than a password".into()),
-        Security::Open => return Err("the network takes no password".into()),
+        Security::Open | Security::Other => return Err("the network takes no password".into()),
         Security::Wep | Security::Personal(_) => {}
     }
 
@@ -250,22 +306,10 @@ async fn attempt(conn: &zbus::Connection, ssid: &str, password: &str, patience: 
         Some((_, settings)) => trial_of(settings),
         None => new_profile(&network, password),
     };
-    let options = HashMap::from([("persist", Value::from("volatile"))]);
-    let args = (trial, &network.device, &network.access_point, options);
-    let (trial, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) =
-        call(conn, NM_PATH, NM, "AddAndActivateConnection2", &args, password).await?;
-    let deadline = Instant::now() + patience.connect;
-    if let Err(e) = connected(conn, &mut states, &active, &network.device, deadline).await {
-        // One that took too long is still at it; one that is over is mostly gone already.
-        let _ = call::<_, ()>(conn, trial.as_str(), PROFILE, "Delete", &(), password).await;
-        return Err(e);
-    }
+    let trial = try_out(conn, &mut states, trial, &network, password, patience.connect).await?;
 
     let Some((profile, settings)) = saved else {
-        // No settings: the ones it has. On disk it is volatile no more.
-        if let Err(e) = update(conn, &trial, Settings::new(), TO_DISK, password).await {
-            log::warn!("wifi: the password is not saved: {e}");
-        }
+        keep(conn, &trial, password).await;
         return Ok(());
     };
     if let Err(e) = update(conn, &profile, settings, TO_DISK, password).await {
@@ -278,6 +322,35 @@ async fn attempt(conn: &zbus::Connection, ssid: &str, password: &str, patience: 
         log::warn!("wifi: the password is saved, the network is not up yet: {e}");
     }
     Ok(())
+}
+
+/// Connects with `trial`, a profile that is gone if it does not come up.
+async fn try_out(
+    conn: &zbus::Connection,
+    states: &mut zbus::MessageStream,
+    trial: Settings,
+    network: &Network,
+    password: &str,
+    patience: Duration,
+) -> Result<OwnedObjectPath, Failure> {
+    let options = HashMap::from([("persist", Value::from("volatile"))]);
+    let args = (trial, &network.device, &network.access_point, options);
+    let (trial, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) =
+        call(conn, NM_PATH, NM, "AddAndActivateConnection2", &args, password).await?;
+    if let Err(e) = connected(conn, states, &active, &network.device, Instant::now() + patience).await {
+        // One that took too long is still at it; one that is over is mostly gone already.
+        let _ = call::<_, ()>(conn, trial.as_str(), PROFILE, "Delete", &(), password).await;
+        return Err(e);
+    }
+    Ok(trial)
+}
+
+/// On disk it is volatile no more. The network is up, saved or not.
+async fn keep(conn: &zbus::Connection, trial: &OwnedObjectPath, password: &str) {
+    // No settings: the ones it has.
+    if let Err(e) = update(conn, trial, Settings::new(), TO_DISK, password).await {
+        log::warn!("wifi: the network is not saved: {e}");
+    }
 }
 
 async fn activate(
@@ -385,7 +458,7 @@ async fn saved_profile(conn: &zbus::Connection, network: &Network) -> Option<(Ow
     let same = |key_mgmt: Option<&str>| match network.security {
         Security::Personal(_) => matches!(key_mgmt, Some("wpa-psk" | "sae")),
         Security::Wep => key_mgmt == Some("none"),
-        Security::Open | Security::Enterprise => false,
+        Security::Open | Security::Enterprise | Security::Other => false,
     };
     last_used(conn, network, same).await
 }
@@ -422,15 +495,18 @@ async fn last_used(
 
 /// What is left out NetworkManager fills in for the access point, the name of the profile too.
 fn new_profile(network: &Network, password: &str) -> Settings {
-    let mut security = HashMap::new();
-    let key_mgmt = if let Security::Personal(way) = network.security { way } else { "none" };
-    security.insert("key-mgmt".into(), owned(key_mgmt));
-    set_password(&mut security, network.security, password);
-    HashMap::from([
+    let mut profile = HashMap::from([
         ("connection".into(), HashMap::from([("type".into(), owned("802-11-wireless"))])),
         ("802-11-wireless".into(), HashMap::from([("ssid".into(), owned(network.ssid.clone()))])),
-        (SECURITY.into(), security),
-    ])
+    ]);
+    if network.security.takes_a_password() {
+        let mut security = HashMap::new();
+        let key_mgmt = if let Security::Personal(way) = network.security { way } else { "none" };
+        security.insert("key-mgmt".into(), owned(key_mgmt));
+        set_password(&mut security, network.security, password);
+        profile.insert(SECURITY.into(), security);
+    }
+    profile
 }
 
 /// NetworkManager keeps the password itself: nothing here could answer it later for one left to an
@@ -516,7 +592,8 @@ async fn connected(
             Ok((ACTIVATED, _)) => return Ok(()),
             Ok((state, reason)) if state >= DEACTIVATING => {
                 let what = format!("the connection did not come up (NetworkManager's reason {reason})");
-                return Err(Failure { why: if turned_down { Why::WrongPassword } else { Why::Other }, what });
+                let why = if turned_down { Why::WrongPassword } else { Why::Other };
+                return Err(Failure { why, ..what.into() });
             }
             _ => {}
         }
@@ -542,7 +619,8 @@ where
         if !password.is_empty() && what.contains(password) {
             what = format!("{method} failed");
         }
-        Failure { why: if denied { Why::NotAllowed } else { Why::Other }, what }
+        let failure = Failure::from(what);
+        if denied { Failure { why: Why::NotAllowed, ..failure }.without_a_password() } else { failure }
     };
     let patience = match method {
         "AddAndActivateConnection2" | "ActivateConnection" | "Update2" => ALLOWED,
@@ -739,7 +817,9 @@ mod tests {
                     return Err(not_allowed());
                 }
             }
-            self.start(password_of(&profile) == GOOD, &emitter);
+            let far = self.0.lock().unwrap().far;
+            let open = !profile.contains_key(SECURITY);
+            self.start(if open { !far } else { password_of(&profile) == GOOD }, &emitter);
             Ok((path(NEW), path(UP), HashMap::new()))
         }
     }
@@ -1060,16 +1140,70 @@ mod tests {
         for (world, expected) in worlds {
             let tried = expected.is_some();
             let before = world.saved.as_ref().map(password_of);
-            let world: Shared = Arc::new(Mutex::new(world));
-            let (_server, client) = talk_to(&world).await;
-            let second = Duration::from_secs(1);
-            let patience = Patience { scan: second, connect: second, whole: 5 * second };
-            let ended = connect_known_on(&client, "Home", &patience).await;
+            let (ended, world) = just_connect(world).await;
             assert_eq!(ended.map(|e| e.map_err(|e| e.why)), expected);
-            let world = world.lock().unwrap();
             assert_eq!(world.calls, if tried { vec!["activate saved"] } else { vec![] });
             // It changes nothing.
             assert_eq!(world.saved.as_ref().map(password_of), before);
+        }
+    }
+
+    /// With no password typed, as in the panels.
+    async fn just_connect(world: World) -> (Option<Result<(), Failure>>, World) {
+        let world: Shared = Arc::new(Mutex::new(world));
+        let (_server, client) = talk_to(&world).await;
+        let second = Duration::from_secs(1);
+        let patience = Patience { scan: second, connect: second, whole: 5 * second };
+        let ended = connect_without_password_on(&client, "Home", &patience).await;
+        let world = std::mem::take(&mut *world.lock().unwrap());
+        (ended, world)
+    }
+
+    #[tokio::test]
+    async fn an_open_network_is_connected_and_saved_without_nmcli() {
+        let (ended, world) = just_connect(World::default()).await;
+        assert_eq!(ended, Some(Ok(())));
+        assert_eq!(world.calls, ["add", "keep new"]);
+        assert!(!world.on_disk.unwrap().contains_key(SECURITY));
+
+        // What fails is told, and no password is asked for.
+        let failed = |ended: Option<Result<(), Failure>>| ended.unwrap().map_err(|e| (e.why, e.asks));
+        let (ended, world) = just_connect(World { denied: true, ..World::default() }).await;
+        assert_eq!((failed(ended), world.calls), (Err((Why::NotAllowed, false)), vec!["add".to_string()]));
+        let (ended, world) = just_connect(World { far: true, ..World::default() }).await;
+        assert_eq!(failed(ended), Err((Why::Other, false)));
+        assert_eq!(world.calls, ["add", "delete new"]);
+
+        // OWE is for `nmcli`, and so is a saved one that cannot be read: it is not saved twice.
+        let owe = World { security: (1, 0, 0x800), ..World::default() };
+        let unread = World { saved: Some(saved("none")), unreadable: true, ..World::default() };
+        for world in [owe, unread] {
+            let (ended, world) = just_connect(world).await;
+            assert!(ended.is_none() && world.calls.is_empty(), "{:?}", world.calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_is_asked_for_only_where_one_may_help() {
+        let asks = |ended: Option<Result<(), Failure>>| ended.unwrap().unwrap_err().asks;
+        let known = || World { security: WPA2, saved: Some(saved("wpa-psk")), ..World::default() };
+        assert!(asks(just_connect(known()).await.0));
+        assert!(asks(just_connect(World { far: true, ..known() }).await.0));
+        assert!(!asks(just_connect(World { denied: true, ..known() }).await.0));
+        // One look at a NetworkManager that says nothing, and no `nmcli` after it.
+        let before = Instant::now();
+        assert!(!asks(just_connect(World { mute: true, ..known() }).await.0));
+        assert!(before.elapsed() < LOOK + Duration::from_millis(700), "{:?}", before.elapsed());
+
+        // After `nmcli`, as the list says.
+        let of = |security| World { security, ..World::default() };
+        let worlds =
+            [(of(WPA2), false), (of((1, 0, 0)), false), (of((0, 0, 0)), true), (of((1, 0, 0x800)), true), (of((1, 0, 0x200)), true)];
+        for (world, without) in worlds {
+            let world: Shared = Arc::new(Mutex::new(world));
+            let (_server, client) = talk_to(&world).await;
+            assert_eq!(has_no_password_on(&client, "Home").await, without);
+            assert!(!has_no_password_on(&client, "Elsewhere").await);
         }
     }
 
@@ -1141,7 +1275,8 @@ mod tests {
         assert_eq!(Security::of(1, 0, 0x400), Security::Personal("sae"));
         assert_eq!(Security::of(1, 0, 0x200), Security::Enterprise);
         // OWE: encrypted, and open.
-        assert_eq!(Security::of(1, 0, 0x800), Security::Open);
+        assert_eq!(Security::of(1, 0, 0x800), Security::Other);
+        assert_eq!(Security::of(0, 0, 0x1000), Security::Other);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::look::{Look, mix};
 use crate::sections::Section;
 use crate::widgets::{self, RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, said, sized_button, switch, text, value_row};
 use lume_settings_core::clipboard::{self, Copied, CopyError};
-use lume_settings_core::wifi_connect::{self, Why};
+use lume_settings_core::wifi_connect::{self, Failure, Why};
 use lume_ui::shell::button::Kind;
 use lume_ui::text::Style;
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
@@ -97,9 +97,9 @@ pub struct Page {
     connect_show_pw: bool,
     connecting_ssid: Option<String>,
     connect_error: Option<Why>,
-    /// The network, open or saved, that this user may not connect to: it says so in its row until
-    /// the next attempt, as no password would help.
-    denied: Option<String>,
+    /// The network that did not connect and that no password would help, and why: its row says it
+    /// until the next attempt.
+    failed: Option<(String, Why)>,
     busy: bool,
     connect_gen: u64,
 
@@ -147,7 +147,7 @@ pub enum Msg {
         ssid: String,
         used_password: bool,
         /// Without a reason it was not tried: it has to be asked for a password first.
-        ended: Result<(), Option<Why>>,
+        ended: Result<(), Option<Failure>>,
     },
     Disconnect,
     Forget(String),
@@ -278,7 +278,7 @@ impl Page {
             connect_show_pw: false,
             connecting_ssid: None,
             connect_error: None,
-            denied: None,
+            failed: None,
             busy: false,
             connect_gen: 0,
             details_name: None,
@@ -416,23 +416,23 @@ impl Page {
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
                 self.connect_error = None;
-                self.denied = None;
+                self.failed = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
                     if wifi_connect::needs_password(&ssid).await {
                         return Msg::ConnectDone { generation, ssid, used_password: false, ended: Err(None) };
                     }
-                    if let Some(ended) = wifi_connect::connect_known(&ssid).await {
+                    if let Some(ended) = wifi_connect::connect_without_password(&ssid).await {
                         if let Err(e) = &ended {
                             log::warn!("wifi: not connected: {e}");
                         }
-                        let ended = ended.map_err(|e| Some(e.why));
+                        let ended = ended.map_err(Some);
                         return Msg::ConnectDone { generation, ssid, used_password: false, ended };
                     }
                     let ssid_run = ssid.clone();
                     let ok = tokio::task::spawn_blocking(move || wifi::connect(&ssid_run)).await.unwrap_or(false);
-                    let ended = if ok { Ok(()) } else { Err(Some(Why::Other)) };
+                    let ended = if ok { Ok(()) } else { Err(Some(wifi_connect::nmcli_failed(&ssid, "nmcli".into()).await)) };
                     Msg::ConnectDone { generation, ssid, used_password: false, ended }
                 });
             }
@@ -446,7 +446,7 @@ impl Page {
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
                 self.connect_error = None;
-                self.denied = None;
+                self.failed = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
@@ -454,7 +454,7 @@ impl Page {
                     if let Err(e) = &done {
                         log::warn!("wifi: not connected: {e}");
                     }
-                    Msg::ConnectDone { generation, ssid, used_password: true, ended: done.map_err(|e| Some(e.why)) }
+                    Msg::ConnectDone { generation, ssid, used_password: true, ended: done.map_err(Some) }
                 });
             }
             Msg::CancelPassword => self.begin_modal_close(),
@@ -467,7 +467,7 @@ impl Page {
                 }
                 self.busy = false;
                 self.connecting_ssid = None;
-                let Err(why) = ended else {
+                let Err(failure) = ended else {
                     self.pending_ssid = None;
                     self.connect_error = None;
                     self.connect_show_pw = false;
@@ -476,12 +476,12 @@ impl Page {
                     self.modal_closing = None;
                     return Task::batch([self.trigger_refresh(), refresh_after(POST_ACTION_REFRESH)]);
                 };
-                if why == Some(Why::NotAllowed) && !used_password {
-                    self.denied = Some(ssid);
+                if let Some(failure) = failure.as_ref().filter(|failure| !used_password && !failure.asks) {
+                    self.failed = Some((ssid, failure.why));
                     return Task::none();
                 }
                 // The saved one it is not: nobody typed it, and the question already asks for another.
-                self.connect_error = why.filter(|why| used_password || *why != Why::WrongPassword);
+                self.connect_error = failure.map(|failure| failure.why).filter(|why| used_password || *why != Why::WrongPassword);
                 if self.pending_ssid.as_deref() != Some(ssid.as_str()) {
                     self.password_input.clear();
                     self.forget_copy();
@@ -916,18 +916,22 @@ impl Page {
         let mut right = widget::row::with_capacity(3).spacing(8).align_y(Alignment::Center);
         if is_connecting {
             right = right.push(label("Connecting…", 11.0, look.accent));
-        } else if self.denied.as_deref() == Some(net.ssid.as_str()) {
-            let words = said("Você não tem permissão para se conectar a esta rede.", Why::NotAllowed.words());
-            right = right.push(label(words, 11.0, look.palette.danger));
         }
         if !net.security.is_empty() {
             right = right.push(symbolic_icon("status/symbolic/changes-prevent-symbolic.svg", 12, look.fg_subtle));
         }
         right = right.push(label(format!("{}%", net.signal), 11.0, look.fg_subtle));
 
+        let failed = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid).map(|(_, why)| failed_words(*why));
+        let name = text::<Msg>(net.ssid.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None);
+        let mut name = widget::column::with_capacity(2).spacing(2).push(name);
+        if let Some(words) = failed {
+            name = name.push(text::<Msg>(words, 11.0, look.palette.danger, Weight::Normal).wrapping(Wrapping::Word));
+        }
+
         let row = widget::row::with_children(vec![
             symbolic_icon(signal_icon_path(net.signal), 18, look.fg),
-            widget::container(text::<Msg>(net.ssid.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
+            widget::container(name)
                 .width(Length::Fill)
                 .clip(true)
                 .into(),
@@ -936,8 +940,14 @@ impl Page {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let content = widget::container(row).height(48).center_y(48).padding([0, 10]).width(Length::Fill).into();
-        list_row(row_button(content, (!self.busy).then(|| Msg::Connect(net.ssid.clone())), look), 48.0, first, look)
+        let on_press = (!self.busy).then(|| Msg::Connect(net.ssid.clone()));
+        let content = widget::container(row).width(Length::Fill);
+        if failed.is_some() {
+            // As tall as the words take.
+            return crate::widgets::list_row_whole(row_button(content.padding([8, 10]).into(), on_press, look), first, look);
+        }
+        let content = content.height(48).center_y(48).padding([0, 10]).into();
+        list_row(row_button(content, on_press, look), 48.0, first, look)
     }
 
     fn saved_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
@@ -1524,6 +1534,15 @@ fn icon_button<'a>(
         .into()
 }
 
+/// Today's look keeps its own language.
+fn failed_words(why: Why) -> &'static str {
+    let today = match why {
+        Why::NotAllowed => "Você não tem permissão para se conectar a esta rede.",
+        _ => "Não foi possível conectar. Tente de novo.",
+    };
+    said(today, why.words())
+}
+
 fn row_button<'a>(content: Element<'a, Msg>, on_press: Option<Msg>, look: &Look) -> Element<'a, Msg> {
     // Theme.rowHoverBg, rowHoverBgPressed while pressed, radiusRow.
     let hover = crate::widgets::row_hover_color(look);
@@ -1617,23 +1636,32 @@ mod tests {
             let generation = page.connect_gen;
             let _ = page.update(Msg::ConnectDone { generation, ssid: "Home".into(), used_password, ended }, &mut ctx);
         };
+        let failure = |why| {
+            let mut failure = Failure::from("it did not");
+            failure.why = why;
+            failure
+        };
         // Nothing was tried, or the saved password is what fails: it asks for one and blames nobody.
         for why in [None, Some(Why::WrongPassword)] {
-            done(&mut page, false, Err(why));
+            done(&mut page, false, Err(why.map(failure)));
             assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), None), "{why:?}");
             page.cancel_password();
         }
-        done(&mut page, false, Err(Some(Why::Other)));
+        done(&mut page, false, Err(Some(failure(Why::Other))));
         assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), Some(Why::Other)));
         page.cancel_password();
-        // No password helps who may not connect: the row says it.
-        done(&mut page, false, Err(Some(Why::NotAllowed)));
-        assert_eq!((page.pending_ssid.as_deref(), page.denied.as_deref()), (None, Some("Home")));
+        // Where no password helps, of who may not connect or of an open network, the row says it.
+        for why in [Why::NotAllowed, Why::Other] {
+            let mut of_no_password = failure(why);
+            of_no_password.asks = false;
+            done(&mut page, false, Err(Some(of_no_password)));
+            assert_eq!((page.pending_ssid.as_deref(), &page.failed), (None, &Some(("Home".to_string(), why))));
+        }
         // Of one typed, the sheet says each of the three and keeps what was typed.
         page.pending_ssid = Some("Home".into());
         page.password_input = Secret::new("hunter2".into());
         for why in [Why::WrongPassword, Why::NotAllowed, Why::Other] {
-            done(&mut page, true, Err(Some(why)));
+            done(&mut page, true, Err(Some(failure(why))));
             assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), Some(why)));
             assert_eq!(page.password_input.as_str(), "hunter2");
         }
