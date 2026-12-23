@@ -106,6 +106,14 @@ struct Card {
     hold: u64,
 }
 
+impl Card {
+    /// The one text after the heading: how it is going or what went wrong,
+    /// where there is any of that, before what was copied.
+    fn secondary(&self) -> &str {
+        if self.failed || self.busy || self.device || self.detail.is_empty() { &self.line } else { &self.detail }
+    }
+}
+
 fn or(a: &str, b: &str, c: &str) -> String {
     [a, b, c].into_iter().find(|s| !s.is_empty()).unwrap_or_default().to_string()
 }
@@ -211,6 +219,7 @@ impl Content {
                     }
                     (_, "copied") => {
                         card.line = "Sending…".into();
+                        card.busy = true;
                         // Until the verdict: an offline hub answers in 3 s.
                         card.hold = 3500;
                     }
@@ -234,6 +243,8 @@ impl Content {
                             _ => "Not sent",
                         }
                         .into();
+                        // With no reason there was no device to send to: only a copy.
+                        card.failed = !e.reason.is_empty();
                     }
                     _ => {}
                 }
@@ -736,13 +747,7 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
     if card.busy {
         parts.push(spinner_svg(10.0, subtle, spin));
     }
-    let secondary = if card.failed || card.busy || card.device {
-        card.line.clone()
-    } else if !card.detail.is_empty() {
-        card.detail.clone()
-    } else {
-        card.line.clone()
-    };
+    let secondary = card.secondary().to_string();
     if !secondary.is_empty() {
         parts.push(
             container(line(secondary, 11.5, if card.failed { look.danger } else { subtle }))
@@ -811,6 +816,32 @@ mod tests {
         assert_eq!(says(come.clone()), s("Receiving", "Image · 1 B", "Receiving from phone…"));
         let here = Event { from_name: "Phone".into(), state: "received".into(), ..come };
         assert_eq!(says(here), s("Copied", "Image · 1 B", "From Phone"));
+    }
+
+    /// The pill has room for one text: a copy that did not get there says so.
+    #[test]
+    fn the_part_that_shows_is_what_became_of_the_copy() {
+        let shows = |e: Event| Content::File(e).card().secondary().to_string();
+        assert_eq!(shows(clip("out", "text", "copied")), "Sending…");
+        for (reason, says) in [
+            ("offline", "Not sent · phone offline"),
+            ("no-peers", "Not sent · no device"),
+            ("too-big", "Not sent · too big"),
+            ("unsupported", "Not sent · not supported"),
+        ] {
+            let e = Event { reason: reason.into(), ..clip("out", "text", "local") };
+            let card = Content::File(e.clone()).card();
+            assert!(card.failed && !card.busy);
+            assert_eq!(shows(e), says);
+        }
+        // No device connected is the everyday copy, not a fault.
+        assert_eq!(shows(clip("out", "text", "local")), "Text · 1 char");
+        // A password is not a fault: as before.
+        let kept = Content::File(Event { reason: "sensitive".into(), ..clip("out", "text", "local") }).card();
+        assert!(!kept.failed);
+        assert_eq!((kept.heading, kept.secondary()), ("Not sent", "Password stays on this PC"));
+        assert_eq!(shows(Event { reason: "too-big".into(), ..clip("in", "image", "refused") }), "Too big");
+        assert_eq!(Content::Noise(1).card().secondary(), "Buds 3 Pro");
     }
 
     /// Not its text nor its size, and that it was not sent, on the part that shows.
