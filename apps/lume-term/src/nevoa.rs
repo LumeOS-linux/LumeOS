@@ -16,7 +16,6 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, mouse, renderer};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
-use cosmic::iced::font::Weight;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{self, Alignment, Background, Border, Color, Event, Length, Padding, Rectangle, Size, Vector};
@@ -763,9 +762,9 @@ fn tile<'a>(content: Element<'a, Message>, selected: bool, press: Option<Message
     .view()
 }
 
-/// One of the font's symbols, for a button.
+/// One of the font's symbols, for a button: as heavy as the menus' own.
 fn glyph<'a>(of: Symbol, size: f32) -> text::Text<'a> {
-    symbol(of, size, Weight::Medium)
+    symbol(of, size, Style::Row.weight())
 }
 
 impl App {
@@ -799,13 +798,11 @@ impl App {
         let card: Element<'_, Message> = sheet::sheet(p, |_| content).width(Length::Fill).view();
         let card = widget::mouse_area(card).on_press(send(PrefsMsg::Nop));
         let card = container(card).max_width(PREFS_W).max_height(PREFS_H);
-        // It comes from a little under its place, with what dims the window.
-        let card: Element<'_, Message> = if shown >= 0.999 {
-            card.into()
-        } else {
-            widget::motion(card).offset(Vector::new(0.0, (1.0 - shown) * 8.0)).scale(0.96 + 0.04 * shown).into()
-        };
-        lume_ui::appear(dialog::scrim(container(card).padding(22), Some(send(PrefsMsg::Close)), p), shown, 0.0, 1.0)
+        // It comes from a little under its place, over what dims the window,
+        // which stays where it is.
+        let card = container(container(lume_ui::appear(card, shown, 8.0, 0.96)).padding(22)).center_x(Length::Fill).center_y(Length::Fill);
+        let under = dialog::scrim(widget::Space::new(), Some(send(PrefsMsg::Close)), p);
+        iced::widget::Stack::with_children(vec![lume_ui::appear(under, shown, 0.0, 1.0), card.into()]).into()
     }
 
     fn nevoa_appearance(&self, p: &Palette) -> Element<'_, Message> {
