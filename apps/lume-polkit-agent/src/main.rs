@@ -490,9 +490,9 @@ impl Application for App {
                 lume_ui::tone::set(&t.namespace, t.dark, Duration::from_millis(t.fade_ms));
                 Task::none()
             }
-            Message::Tone(lume_wm::ToneNews::Material(has)) => {
+            Message::Tone(lume_wm::ToneNews::Material { has, popup_default }) => {
                 lume_ui::tone::forget_all();
-                lume_ui::tone::confirm(has);
+                lume_ui::tone::confirm(has, popup_default);
                 self.palette = lume_ui::theme::current();
                 Task::none()
             }

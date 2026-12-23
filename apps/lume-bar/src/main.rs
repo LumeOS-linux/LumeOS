@@ -300,7 +300,7 @@ macro_rules! shared {
 fn ask_lens_tones(asked: u64) -> Task<Message> {
     cosmic::task::future(async move {
         let path = lume_wm::lume_comp::socket_path();
-        Message::LensTones(asked, lume_wm::lume_comp::popup_tones_at(&path).await.unwrap_or_default())
+        Message::LensTones(asked, lume_wm::lume_comp::popup_tones_at(&path).await.unwrap_or_default().tones)
     })
 }
 
@@ -1368,19 +1368,10 @@ impl Application for Bar {
                 surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
                 self.sync_bar_glyphs();
             }
-            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+            Message::ToneNews(lume_wm::ToneNews::Material { has, popup_default }) => {
                 // lume-comp came or went: it tells every tone again.
                 surfaces::tone::forget_all();
-                surfaces::tone::confirm(has);
-                // The material is on by default (F70), only where lume-comp has
-                // it (B3 of R-F70): the approved opacity is written once where
-                // settings.json has none yet; never under another compositor.
-                if has {
-                    use lume_shell_core::popup_glass::{TRANSPARENCY_DEFAULT, TRANSPARENCY_KEY, seed};
-                    if seed(&lume_settings_core::store::default_path()) {
-                        log::info!("lume-bar: popup material on ({TRANSPARENCY_KEY} = {TRANSPARENCY_DEFAULT})");
-                    }
-                }
+                surfaces::tone::confirm(has, popup_default);
                 let again = self.ask_lens_tones_again();
                 return Task::batch([again, self.update(Message::Look(read_look()))]);
             }

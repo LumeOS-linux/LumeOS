@@ -4,11 +4,19 @@ description = "LumeOS's visual values: tokens.toml, turned into Rust constants w
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-# No dependency of its own at run time, and none on the workspace: whoever
-# does not take lume-ui (lume-comp, lume-cosmic-theme) takes this folder.
+# None of its dependencies is the workspace's: whoever does not take lume-ui
+# (lume-comp, lume-cosmic-theme) takes this folder. Either toml will do, so
+# that each repository keeps the one it has.
+
+[features]
+# `live::tried`: values on top of the ones built in, from tuning.toml.
+live = ["dep:toml"]
+
+[dependencies]
+toml = { version = ">=0.8, <2", optional = true }
 
 [build-dependencies]
-toml = "1.2"
+toml = ">=0.8, <2"
 
 [dev-dependencies]
-toml = "1.2"
+toml = ">=0.8, <2"

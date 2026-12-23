@@ -45,6 +45,21 @@ pub struct CapturedFrame {
     /// point of it is good to click on.
     #[serde(skip)]
     pub sight: Option<Arc<Sight>>,
+    /// Why there is no `sight`.
+    #[serde(skip)]
+    pub moved: Moved,
+}
+
+/// What moved while a picture was taken.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Moved {
+    /// Nothing, or lume-comp did not say.
+    #[default]
+    Unknown,
+    /// Only windows that the user is not in.
+    Others,
+    /// The one in front, or another one came in front.
+    Front,
 }
 
 impl CapturedFrame {
@@ -135,8 +150,17 @@ impl Sight {
 
     /// Whether a point of the picture may be of a window that was dragged as it was taken: it is back since, with
     /// the same id or another, wherever it was let go.
+    ///
+    /// Or of a menu that is gone: while one of GTK is open no window has the keyboard, and then one has.
     pub fn outdated(&self, wm: &WmState, arrivals: &Arrivals) -> bool {
-        !self.confirmed.load(Ordering::Acquire) && (wm.windows.iter().any(|w| !self.knows(&w.id)) || self.missed_one(arrivals))
+        let front = |wm: &WmState| wm.focused_window.is_some() || wm.windows.iter().any(|w| w.focused);
+        !self.confirmed()
+            && (wm.windows.iter().any(|w| !self.knows(&w.id)) || self.missed_one(arrivals) || !front(&self.windows) && front(wm))
+    }
+
+    /// Whether input went out by it.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::Acquire)
     }
 
     pub fn confirm(&self) {
@@ -159,6 +183,15 @@ fn same_windows(a: &WmState, b: &WmState) -> bool {
     }
     let shown = |wm: &WmState| -> Vec<i32> { wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).collect() };
     a.focused_window == b.focused_window && shown(a) == shown(b) && places(a).eq(places(b))
+}
+
+/// Whether the window in front is still the same, at the same place.
+fn same_front(a: &WmState, b: &WmState) -> bool {
+    fn front(wm: &WmState) -> Option<(&str, i32, [i32; 4])> {
+        let id = wm.focused_window.as_deref()?;
+        wm.windows.iter().find(|w| w.id == id).map(|w| (id, w.workspace_id, [w.x, w.y, w.width, w.height]))
+    }
+    front(a) == front(b)
 }
 
 /// How often a picture is taken while the windows move, before it is one that no click can go by.
@@ -194,6 +227,7 @@ pub async fn picture_of_now(
             frame.sight = Some(Arc::new(Sight { windows: before, at, confirmed: AtomicBool::new(false) }));
             return Ok(frame);
         }
+        frame.moved = if same_front(&before, &after) { Moved::Others } else { Moved::Front };
         if tries >= TRIES || window_id.is_some_and(|id| !after.windows.iter().any(|w| w.id == id)) {
             return Ok(frame);
         }
@@ -436,6 +470,7 @@ pub async fn capture_screen(
             logical_height,
             target: target_desc,
             sight: None,
+            moved: Moved::Unknown,
         });
     }
 
@@ -488,6 +523,7 @@ pub async fn capture_screen(
         logical_height,
         target: target_desc,
         sight: None,
+        moved: Moved::Unknown,
     })
 }
 

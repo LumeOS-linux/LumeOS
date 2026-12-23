@@ -327,7 +327,7 @@ assert not (home1 / ".cache" / "lumeos" / "color-scheme").exists(), "Must not cr
 
 calls1 = log1.read_text(encoding="utf-8").splitlines()
 assert "xdg-user-dirs-update" in calls1
-assert "lume-accent-sync accent=#4da7f5" in calls1, f"lume-accent-sync did not see seeded accent: {calls1}"
+assert "lume-accent-sync accent=" in calls1, f"lume-accent-sync did not run on an account without an accent: {calls1}"
 assert "lume-cosmic-theme" in calls1
 
 # A3: xkb_config must NOT be written; input_touchpad MUST be valid RON
@@ -335,10 +335,10 @@ comp1 = home1 / ".config" / "cosmic" / "com.system76.CosmicComp" / "v1"
 assert not (comp1 / "xkb_config").exists(), "A3 violation: xkb_config must not be written"
 validate_touchpad_ron((comp1 / "input_touchpad").read_text(encoding="utf-8"))
 
-# A4 + A8: full default dock + firefox + accent seeded from {"theme": "dark"}
+# A4 + A8: full default dock + firefox + no accent, seeded from {"theme": "dark"}
 s1_after = json.loads(settings1.read_text(encoding="utf-8"))
 assert s1_after["theme"] == "dark"
-assert s1_after["accent"] == "#4da7f5"
+assert "accent" not in s1_after, "the factory accent is never written"
 assert s1_after["dock_favorites"] == [
     "org.lumeos.files",
     "firefox",
@@ -352,7 +352,7 @@ assert_no_tmp_files(comp1)
 stamp1 = home1 / ".local" / "state" / "lumeos" / "firstboot-v1.done"
 assert stamp1.is_file() and "mode=seeded" in stamp1.read_text(encoding="utf-8")
 assert_no_tmp_files(stamp1.parent)
-print("[OK] Test 1 (E4+A4+A8): fresh boot from {\"theme\": \"dark\"} seeds dock+firefox, accent, dark theme, touchpad, stamp")
+print("[OK] Test 1 (E4+A4+A8): fresh boot from {\"theme\": \"dark\"} seeds dock+firefox, no accent, dark theme, touchpad, stamp")
 
 # ---------------------------------------------------------------------------
 # Test 2: Idempotency (second run exits immediately without running anything)
@@ -542,7 +542,7 @@ validate_touchpad_ron((comp5 / "input_touchpad").read_text(encoding="utf-8"))
 # Brand-new account with no settings.json also gets settings.json created cleanly
 s5 = json.loads((home5 / ".config/lumeos/settings.json").read_text(encoding="utf-8"))
 assert s5["theme"] == "dark"
-assert s5["accent"] == "#4da7f5"
+assert "accent" not in s5
 assert s5["dock_favorites"] == [
     "org.lumeos.files",
     "org.lumeos.term",
@@ -583,7 +583,7 @@ assert s6a["dock_favorites"] == [
 ]
 assert json.loads(gs6a.read_text(encoding="utf-8"))["org.gnome.desktop.interface icon-theme"] == "Papirus-Dark"
 
-# 6b: bc1a698 installer seed is recognized as fresh (not adopted) and gets browser + accent; Cosmic fallback
+# 6b: bc1a698 installer seed is recognized as fresh (not adopted) and gets browser and no accent; Cosmic fallback
 c6b = work / "case6b-bc1a698-seed"
 stub6b, gs6b, _ = make_stub_bin(
     c6b,
@@ -623,7 +623,7 @@ res6b = run_script(env6b)
 assert res6b.returncode == 0, f"Case 6b failed: {res6b.stderr}"
 s6b = json.loads((home6b / ".config/lumeos/settings.json").read_text(encoding="utf-8"))
 assert s6b["dock_favorites"][:3] == ["org.lumeos.files", "firefox", "org.lumeos.term"]
-assert s6b["accent"] == "#4da7f5"
+assert "accent" not in s6b
 assert json.loads(gs6b.read_text(encoding="utf-8"))["org.gnome.desktop.interface icon-theme"] == "Cosmic"
 print("[OK] Test 6 (A4): browser priority (google-chrome > chromium, Flatpak firefox), bc1a698 seed & icon fallbacks")
 

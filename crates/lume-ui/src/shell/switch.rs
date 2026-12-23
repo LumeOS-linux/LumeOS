@@ -12,35 +12,24 @@ use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::{
-    Background, Border, Color, Event, Length, Rectangle, Shadow, Size, Vector, touch, window,
+    Background, Border, Color, Event, Length, Rectangle, Shadow, Size, touch, window,
 };
 use cosmic::Element;
 
 use crate::anim;
 use crate::palette::{self, Palette};
 
-use crate::tokens::switch as t;
-// The sizes, in `tokens::switch` (and there, every other value drawn here).
-pub use t::{COMPACT_SIZE, MINI_SIZE, NORMAL_SIZE, TAHOE_KNOB, TAHOE_MINI_KNOB, TAHOE_MINI_SIZE, TAHOE_SIZE};
-use t::{KNOB_INSET, TAHOE_PRESS_STRETCH};
+use super::button::plate;
+use crate::tokens::{self, Set};
 
-/// Creates an animated LumeOS / Tahoe toggle switch (`38 × 20` pill track,
-/// `22 × 16` capsule knob) matching `.mac-switch` in `docs/topbar-tahoe.html`.
+/// An animated switch. Its measures and colours are `[switch]`'s and the
+/// palette's.
 pub fn switch<'a, M: Clone + 'static>(
     value: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
     palette: Palette,
 ) -> Switch<'a, M> {
-    Switch {
-        value,
-        on_toggle: Some(Box::new(on_toggle)),
-        palette,
-        width: TAHOE_SIZE.0,
-        height: TAHOE_SIZE.1,
-        animated: true,
-        tahoe: true,
-        mini: false,
-    }
+    Switch { value, on_toggle: Some(Box::new(on_toggle)), palette, animated: true, mini: false }
 }
 
 /// Custom widget implementing `SettingsSwitch.qml` with on-demand frame redraws.
@@ -49,39 +38,32 @@ pub struct Switch<'a, M> {
     value: bool,
     on_toggle: Option<Box<dyn Fn(bool) -> M + 'a>>,
     palette: Palette,
-    width: f32,
-    height: f32,
     animated: bool,
-    tahoe: bool,
     mini: bool,
 }
 
 impl<'a, M: Clone + 'static> Switch<'a, M> {
-    /// Uses the compact popover size (`SettingsSwitch.qml`: `onGlass`, 30 × 17).
+    /// In a popover: the same as anywhere else.
     #[must_use]
-    pub fn compact(mut self) -> Self {
-        if !self.tahoe {
-            (self.width, self.height) = COMPACT_SIZE;
-        }
+    pub fn compact(self) -> Self {
         self
     }
 
-    /// macOS Tahoe's switch: a capsule knob on a 36 × 16 track, Settings' one
-    /// size for rows and popovers alike (`compact` keeps it; `mini` scales it).
-    /// The round `SettingsSwitch.qml` stays the default until it is in use.
+    /// The only one there is.
     #[must_use]
-    pub fn tahoe(mut self) -> Self {
-        self.tahoe = true;
-        (self.width, self.height) = if self.mini { TAHOE_MINI_SIZE } else { TAHOE_SIZE };
+    pub fn tahoe(self) -> Self {
         self
     }
 
-    /// Uses the mini menu-row size (`SettingsSwitch.qml`: `mini`, 26 × 15).
+    /// A menu row's, smaller.
     #[must_use]
     pub fn mini(mut self) -> Self {
         self.mini = true;
-        (self.width, self.height) = if self.tahoe { TAHOE_MINI_SIZE } else { MINI_SIZE };
         self
+    }
+
+    fn measures(&self) -> Measures {
+        Measures::of(tokens::now(), self.mini)
     }
 
     /// Disables user interaction and dims the control.
@@ -192,7 +174,8 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Switch<'
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(self.width), Length::Fixed(self.height))
+        let (w, h) = self.measures().size;
+        Size::new(Length::Fixed(w), Length::Fixed(h))
     }
 
     fn layout(
@@ -201,7 +184,8 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Switch<'
         _renderer: &cosmic::Renderer,
         _limits: &layout::Limits,
     ) -> layout::Node {
-        layout::Node::new(Size::new(self.width, self.height))
+        let (w, h) = self.measures().size;
+        layout::Node::new(Size::new(w, h))
     }
 
     fn update(
@@ -304,166 +288,130 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Switch<'
     ) {
         let state = tree.state.downcast_ref::<SwitchState>();
         let bounds = layout.bounds();
-        let p = self.palette;
         let enabled = self.on_toggle.is_some();
         let hovered = enabled && (state.hovered || cursor.is_over(bounds));
-        let progress = state.progress(Instant::now());
-        if self.tahoe {
-            let knob = if self.mini { TAHOE_MINI_KNOB } else { TAHOE_KNOB };
-            draw_tahoe(renderer, bounds, knob, progress, p, enabled, hovered, state.pressed);
-            return;
-        }
-
-        // Track fill: `card.track` when off, `accent` when on, blended across travel.
-        let mut track = lerp_color(p.card.track, p.accent, progress);
-        if hovered {
-            // `SettingsSwitch.qml`: hover brightens in dark / when on, darkens slightly in light off.
-            track = if p.dark || progress > 0.5 {
-                palette::over(track, Color::WHITE, t::HOVER_LIGHTEN)
-            } else {
-                palette::over(track, p.fg, t::HOVER_DARKEN)
-            };
-        }
-        if !enabled {
-            track = palette::over(p.card.bg, track, t::DISABLED_TRACK);
-        }
-
-        // Hairline rim (`SettingsSwitch.qml`: `Theme.hairline` = 0.5 px).
-        let track_edge = palette::over(track, p.fg, t::TRACK_EDGE.get(p.dark));
-        let track_radius = bounds.height / 2.0;
-
+        let set = tokens::now();
+        let d = Drawn::new(set, &self.palette, state.progress(Instant::now()), enabled, hovered, state.pressed);
+        let k = knob_at(bounds, self.measures(), d.progress, if state.pressed { set.switch.press_stretch } else { 0.0 });
         renderer.fill_quad(
             renderer::Quad {
                 bounds,
-                border: Border { radius: track_radius.into(), width: t::EDGE_W, color: track_edge },
+                border: Border { radius: (bounds.height / 2.0).into(), width: set.switch.edge_w, color: d.edge },
                 ..renderer::Quad::default()
             },
-            Background::Color(track),
+            plate(d.track),
         );
-
-        // Round white knob inset by 2 px (`SettingsSwitch.qml`: `_inset: 2`).
-        let knob_d = (bounds.height - KNOB_INSET * 2.0).max(0.0);
-        let travel = (bounds.width - knob_d - KNOB_INSET * 2.0).max(0.0);
-        let knob_bounds = Rectangle {
-            x: bounds.x + KNOB_INSET + travel * progress,
-            y: bounds.y + KNOB_INSET,
-            width: knob_d,
-            height: knob_d,
-        };
-        let knob_fill = if enabled {
-            Color::WHITE
-        } else {
-            palette::over(p.card.bg, Color::WHITE, t::DISABLED_KNOB)
-        };
-        let knob_edge = palette::over(knob_fill, p.fg, t::KNOB_EDGE);
-        let knob_shadow = Shadow {
-            // Derived from `palette.card.shadow` (`SettingsSwitch.qml`: 0.25 dark / 0.12 light).
-            color: Color { a: t::KNOB_SHADOW.get(p.dark), ..p.card.shadow },
-            offset: Vector::new(0.0, t::KNOB_SHADOW_Y),
-            blur_radius: t::KNOB_SHADOW_BLUR,
-        };
-
         renderer.fill_quad(
             renderer::Quad {
-                bounds: knob_bounds,
-                border: Border { radius: (knob_d / 2.0).into(), width: t::EDGE_W, color: knob_edge },
-                shadow: knob_shadow,
+                bounds: k,
+                border: Border { radius: (k.height / 2.0).into(), width: d.knob_edge_w, color: d.knob_edge },
+                shadow: d.knob_shadow,
                 ..renderer::Quad::default()
             },
-            Background::Color(knob_fill),
+            Background::Color(d.knob),
         );
     }
 }
 
-/// The off track (and the slider's empty part): Settings' grey, black 10 % over a light card (#DEDEDE on
-/// white-ish), white 13 % over a dark one (73,75,78 on 43,46,49).
-pub(crate) fn tahoe_grey(p: &Palette) -> Color {
-    tahoe_off(p)
+/// The track, and the knob on and off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Measures {
+    size: (f32, f32),
+    on: (f32, f32),
+    off: (f32, f32),
 }
 
-fn tahoe_off(p: &Palette) -> Color {
-    if p.dark {
-        palette::over(p.card.bg, Color::WHITE, t::TAHOE_OFF.dark)
-    } else {
-        palette::over(p.card.bg, Color::BLACK, t::TAHOE_OFF.light)
-    }
-}
-
-/// Where the knob sits: inset as measured, travelling `progress` of the way,
-/// stretched toward its travel while pressed.
-fn tahoe_knob(bounds: Rectangle, knob: (f32, f32), progress: f32, pressed: bool) -> Rectangle {
-    let inset = (bounds.height - knob.1) / 2.0;
-    let stretch = if pressed { TAHOE_PRESS_STRETCH } else { 0.0 };
-    let w = knob.0 + stretch;
-    let travel = (bounds.width - w - inset * 2.0).max(0.0);
-    Rectangle { x: bounds.x + inset + travel * progress, y: bounds.y + inset, width: w, height: knob.1 }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_tahoe(
-    renderer: &mut cosmic::Renderer,
-    bounds: Rectangle,
-    knob: (f32, f32),
-    progress: f32,
-    p: Palette,
-    enabled: bool,
-    hovered: bool,
-    pressed: bool,
-) {
-    let mut track = lerp_color(tahoe_off(&p), p.accent, progress);
-    if hovered {
-        track = if p.dark || progress > 0.5 {
-            palette::over(track, Color::WHITE, t::TAHOE_HOVER_LIGHTEN)
+impl Measures {
+    fn of(set: &Set, mini: bool) -> Measures {
+        let t = &set.switch;
+        if mini {
+            Measures { size: t.mini_size, on: t.mini_knob, off: t.mini_knob_off }
         } else {
-            palette::over(track, Color::BLACK, t::TAHOE_HOVER_DARKEN)
-        };
+            Measures { size: t.size, on: t.knob, off: t.knob_off }
+        }
     }
-    if !enabled {
-        track = palette::over(p.card.bg, track, t::DISABLED_TRACK);
-    }
-    let track_edge = if progress > 0.5 {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-    } else if p.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.09)
-    } else {
-        Color::from_rgba(0.0, 0.0, 0.0, 0.08)
-    };
-    renderer.fill_quad(
-        renderer::Quad {
-            bounds,
-            border: Border { radius: (bounds.height / 2.0).into(), width: 0.75, color: track_edge },
-            ..renderer::Quad::default()
-        },
-        Background::Color(track),
-    );
-    let k = tahoe_knob(bounds, knob, progress, pressed);
-    let fill = if !enabled {
-        palette::over(p.card.bg, Color::WHITE, t::DISABLED_KNOB)
-    } else if pressed {
-        // Signature Tahoe Liquid Glass translucent pill stretch on press.
-        Color::from_rgba(1.0, 1.0, 1.0, 0.72)
-    } else {
-        Color::WHITE
-    };
-    let knob_edge = if pressed {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.78)
-    } else {
-        Color::from_rgba(0.0, 0.0, 0.0, 0.08)
-    };
-    renderer.fill_quad(
-        renderer::Quad {
-            bounds: k,
-            border: Border { radius: (k.height / 2.0).into(), width: 0.75, color: knob_edge },
-            // Soft drop shadow matching `.mac-switch::after` (`0 1.5px 4px rgba(0,0,0,0.22)`).
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.34 } else { 0.22 }),
-                offset: Vector::new(0.0, 1.5),
-                blur_radius: 4.5,
+}
+
+/// Where the knob is, `progress` of the way: at each end as far from the
+/// side as from the top, growing from one size to the other on the way, and
+/// `stretch` wider toward its travel.
+fn knob_at(bounds: Rectangle, m: Measures, progress: f32, stretch: f32) -> Rectangle {
+    let between = |a: f32, b: f32| a + (b - a) * progress;
+    let (w, height) = (between(m.off.0, m.on.0), between(m.off.1, m.on.1));
+    let width = w + stretch;
+    let left = (bounds.height - m.off.1) / 2.0;
+    let right = bounds.width - (bounds.height - m.on.1) / 2.0 - m.on.0 - stretch;
+    Rectangle { x: bounds.x + between(left, right.max(left)), y: bounds.y + (bounds.height - height) / 2.0, width, height }
+}
+
+/// The colours of a switch `progress` of the way on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Drawn {
+    progress: f32,
+    /// Top and bottom.
+    track: [Color; 2],
+    edge: Color,
+    knob: Color,
+    knob_edge: Color,
+    knob_edge_w: f32,
+    knob_shadow: Shadow,
+}
+
+impl Drawn {
+    fn new(set: &Set, p: &Palette, progress: f32, enabled: bool, hovered: bool, pressed: bool) -> Drawn {
+        let t = &set.switch;
+        let ink = |c: Color, a: f32| Color { a, ..c };
+        // `nevoa`: a ring and a knob of the faint ink, that the accent fills.
+        if set.nevoa() {
+            let c = &p.control;
+            let shown = |c: Color| if enabled { c } else { ink(c, c.a * set.control.dimmed) };
+            let off = if hovered { palette::atop(c.fill, c.fill_2) } else { c.fill_2 };
+            let on = if hovered { [c.accent_hover; 2] } else { [c.accent_top, p.accent] };
+            return Drawn {
+                progress,
+                track: on.map(|on| shown(lerp_color(off, on, progress))),
+                edge: shown(ink(c.ink_3, c.ink_3.a * (1.0 - progress))),
+                knob: {
+                    let knob = lerp_color(c.ink_3, c.on_accent, progress);
+                    if enabled { knob } else { p.off(knob, set.control.dimmed) }
+                },
+                knob_edge: Color::TRANSPARENT,
+                knob_edge_w: 0.0,
+                knob_shadow: Shadow::default(),
+            };
+        }
+        let mut track = lerp_color(off_track(set, p), p.accent, progress);
+        if hovered {
+            track = if p.dark || progress > 0.5 {
+                palette::over(track, Color::WHITE, t.hover_lighten)
+            } else {
+                palette::over(track, Color::BLACK, t.hover_darken)
+            };
+        }
+        if !enabled {
+            track = palette::over(p.card.bg, track, t.disabled_track);
+        }
+        let lit = p.dark || progress > 0.5;
+        Drawn {
+            progress,
+            track: [track; 2],
+            edge: ink(if lit { Color::WHITE } else { Color::BLACK }, if progress > 0.5 { t.edge_on } else { t.edge_off.get(p.dark) }),
+            knob: if !enabled {
+                palette::over(p.card.bg, Color::WHITE, t.disabled_knob)
+            } else {
+                ink(Color::WHITE, if pressed { t.knob_pressed } else { 1.0 })
             },
-            ..renderer::Quad::default()
-        },
-        Background::Color(fill),
-    );
+            knob_edge: if pressed { ink(Color::WHITE, t.knob_pressed_edge) } else { ink(Color::BLACK, t.knob_edge) },
+            knob_edge_w: t.edge_w,
+            knob_shadow: palette::shadow(t.knob_shadow_y, t.knob_shadow_blur, ink(Color::BLACK, t.knob_shadow.get(p.dark))),
+        }
+    }
+}
+
+/// The off track, and a slider's empty part.
+pub(crate) fn off_track(set: &Set, p: &Palette) -> Color {
+    let ink = if p.dark { Color::WHITE } else { Color::BLACK };
+    palette::over(p.card.bg, ink, set.switch.off.get(p.dark))
 }
 
 impl<'a, M: Clone + 'static> From<Switch<'a, M>> for Element<'a, M> {
@@ -477,8 +425,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn pal(dark: bool) -> Palette {
-        Palette::new(dark, Color::from_rgb8(0x33, 0x74, 0xEE), 1.0)
+    fn pal(set: &Set, dark: bool) -> Palette {
+        Palette::of(set, dark, Color::from_rgb8(0x33, 0x74, 0xEE), 1.0, false)
     }
 
     #[test]
@@ -501,33 +449,78 @@ mod tests {
         assert_eq!(s.progress(end), 1.0);
     }
 
-    #[test]
-    fn tahoe_knob_is_inset_as_measured_and_travels_the_rest() {
-        let b = Rectangle { x: 0.0, y: 0.0, width: TAHOE_SIZE.0, height: TAHOE_SIZE.1 };
-        let off = tahoe_knob(b, TAHOE_KNOB, 0.0, false);
-        let on = tahoe_knob(b, TAHOE_KNOB, 1.0, false);
-        // LumeOS: 2 px inset around the 22x16 pill knob on a 38x20 track.
-        let inset = (TAHOE_SIZE.1 - TAHOE_KNOB.1) / 2.0;
-        assert_eq!((off.x, off.y), (inset, inset));
-        assert_eq!(on.x + on.width, TAHOE_SIZE.0 - inset);
-        assert!(off.width > off.height, "a horizontal capsule");
-        // Pressed, it stretches toward its travel and still fits.
-        let held = tahoe_knob(b, TAHOE_KNOB, 1.0, true);
-        assert_eq!(held.x + held.width, on.x + on.width);
-        assert_eq!(held.width, TAHOE_KNOB.0 + TAHOE_PRESS_STRETCH);
-        // compact keeps Tahoe's size; mini scales it, whichever comes first.
-        let s = switch(false, |_| (), pal(false)).tahoe().compact();
-        assert_eq!((s.width, s.height), TAHOE_SIZE);
-        let m = switch(false, |_| (), pal(false)).mini().tahoe();
-        assert_eq!((m.width, m.height), TAHOE_MINI_SIZE);
+    fn set(visual: &str) -> Set {
+        lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set
     }
 
     #[test]
-    fn tahoe_off_is_settings_grey() {
-        let light = tahoe_off(&pal(false));
-        let dark = tahoe_off(&pal(true));
-        assert!(light.r < pal(false).card.bg.r);
-        assert!(dark.r > pal(true).card.bg.r);
+    fn the_knob_is_as_far_from_the_side_as_from_the_top_at_both_ends() {
+        for visual in ["hoje", "nevoa"] {
+            for mini in [false, true] {
+                let set = set(visual);
+                let m = Measures::of(&set, mini);
+                let b = Rectangle { x: 0.0, y: 0.0, width: m.size.0, height: m.size.1 };
+                let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{visual} {mini}: {a} {b}");
+                let (off, on) = (knob_at(b, m, 0.0, 0.0), knob_at(b, m, 1.0, 0.0));
+                near(off.x, off.y);
+                near(b.width - on.x - on.width, on.y);
+                // Held, it stretches toward its travel and still fits.
+                let held = knob_at(b, m, 1.0, set.switch.press_stretch);
+                near(held.x + held.width, on.x + on.width);
+                near(held.width, on.width + set.switch.press_stretch);
+            }
+        }
+        // As approved: 5 in and 12 across, then 3 in and 16.
+        let m = Measures::of(&set("nevoa"), false);
+        let b = Rectangle { x: 0.0, y: 0.0, width: 38.0, height: 22.0 };
+        assert_eq!((knob_at(b, m, 0.0, 0.0).x, knob_at(b, m, 1.0, 0.0).x), (5.0, 19.0));
+    }
+
+    /// What it was drawn with before its values went to `[switch]`.
+    #[test]
+    fn today_it_is_drawn_as_before() {
+        let set = set("hoje");
+        for dark in [false, true] {
+            let p = pal(&set, dark);
+            let d = |on: f32, enabled, hovered, pressed| Drawn::new(&set, &p, on, enabled, hovered, pressed);
+            let off = palette::over(p.card.bg, if dark { Color::WHITE } else { Color::BLACK }, if dark { 0.30 } else { 0.24 });
+            assert_eq!(d(0.0, true, false, false).track, [off; 2]);
+            // On, it comes through the blend: as drawn, in 8 bits.
+            let on = |d: Drawn, c: Color| assert_eq!(d.track.map(Color::into_rgba8), [c.into_rgba8(); 2]);
+            on(d(1.0, true, false, false), p.accent);
+            on(d(1.0, true, true, false), palette::over(p.accent, Color::WHITE, 0.06));
+            assert_eq!(d(1.0, true, false, false).edge, Color::from_rgba(1.0, 1.0, 1.0, 0.18));
+            let edge = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.09) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
+            assert_eq!(d(0.0, true, false, false).edge, edge);
+            assert_eq!(d(0.0, true, false, false).knob, Color::WHITE);
+            assert_eq!(d(0.0, true, false, true).knob, Color::from_rgba(1.0, 1.0, 1.0, 0.72));
+            assert_eq!(d(0.0, true, false, true).knob_edge, Color::from_rgba(1.0, 1.0, 1.0, 0.78));
+            assert_eq!(d(0.0, false, false, false).knob, palette::over(p.card.bg, Color::WHITE, 0.7));
+            let s = d(0.0, true, false, false).knob_shadow;
+            assert_eq!((s.color.a, s.offset.y, s.blur_radius), (if dark { 0.34 } else { 0.22 }, 1.5, 4.5));
+        }
+    }
+
+    /// Its state is told by more than the accent: the ring and the knob off,
+    /// the fill and the knob on, each 3:1 on the page (#FFFFFF, #1B1C20).
+    #[test]
+    fn in_nevoa_on_and_off_are_seen_at_3() {
+        let set = set("nevoa");
+        for dark in [false, true] {
+            let ground = if dark { Color::from_rgb8(0x1B, 0x1C, 0x20) } else { Color::WHITE };
+            let accent = tokens::color(lume_tokens::Color::parse(if dark { "#ABB1FF" } else { "#4149BE" }).unwrap());
+            let p = Palette::of(&set, dark, accent, 1.0, false);
+            let on = |under: Color, c: Color| Color { a: 1.0, ..palette::over(under, c, c.a) };
+            let off = Drawn::new(&set, &p, 0.0, true, false, false);
+            let track = on(ground, off.track[0]);
+            assert!(palette::contrast(on(track, off.edge), ground) >= 3.0);
+            assert!(palette::contrast(on(track, off.knob), track) >= 3.0);
+            let lit = Drawn::new(&set, &p, 1.0, true, false, false);
+            assert_eq!(lit.edge.a, 0.0);
+            for t in lit.track {
+                assert!(palette::contrast(t, ground) >= 3.0 && palette::contrast(lit.knob, t) >= 3.0);
+            }
+        }
     }
 
     #[test]

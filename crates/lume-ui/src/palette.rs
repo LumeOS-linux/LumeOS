@@ -10,9 +10,9 @@
 
 use cosmic::iced::{Color, Shadow, Vector};
 use lume_tokens::values::palette as values;
-use lume_tokens::{Ground, Ink, Pair, Paint};
+use lume_tokens::{Ground, Ink, Pair, Paint, Set};
 
-use crate::tokens::color;
+use crate::tokens::{self, color};
 
 pub use crate::relief::{Edge, Lens, Relief};
 
@@ -28,25 +28,13 @@ pub const FRAME_LINE_LIGHT: Color = plain(values::frame::LINE.light);
 pub const FRAME_LINE_DARK: Color = plain(values::frame::LINE.dark);
 
 /// A colour of the palette that is one by itself, before any accent or
-/// opacity.
+/// opacity. The reader of `tokens.toml` refuses these as a mix (its `PLAIN`).
 const fn plain(p: Paint) -> Color {
     match p {
         Paint::Color { opaque, .. } => color(opaque),
         _ => panic!("tokens.toml: this one has to be a plain colour"),
     }
 }
-
-/// The ones `plain` meets while a program runs: the build stops, not the
-/// program, when one of them is written as a mix.
-const _: () = {
-    let sides = [values::PANEL, values::PILL, values::card::BG, values::card::SHADOW, values::popup::EDGE];
-    let mut i = 0;
-    while i < sides.len() {
-        plain(sides[i].dark);
-        plain(sides[i].light);
-        i += 1;
-    }
-};
 
 /// The frame of the shell's cards (`frame.rs`): the line, and the rim
 /// inside it, both opaque whatever the panel's opacity.
@@ -60,8 +48,12 @@ impl FrameColors {
     /// The frame of a panel of `panel`: the rim is the panel made opaque,
     /// some of the way to white (`[palette.frame]`).
     pub fn new(dark: bool, panel: Color) -> Self {
-        let outer = if dark { FRAME_LINE_DARK } else { FRAME_LINE_LIGHT };
-        Self { outer, inner: over(Color { a: 1.0, ..panel }, Color::WHITE, values::frame::RIM.get(dark)) }
+        Self::of(tokens::now(), dark, panel)
+    }
+
+    fn of(set: &Set, dark: bool, panel: Color) -> Self {
+        let frame = &set.palette.frame;
+        Self { outer: plain(frame.line.get(dark)), inner: over(Color { a: 1.0, ..panel }, Color::WHITE, frame.rim.get(dark)) }
     }
 }
 
@@ -130,9 +122,13 @@ pub struct Palette {
     /// is once the popups' material is on (settings.json
     /// `popup_transparency`, with Blur on). None: off, every popup as before.
     pub popup_opacity: Option<f32>,
+    /// What is pressed, dragged and typed in.
+    pub control: ControlColors,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
+    /// The set of tokens it was made of (`tokens::generation`).
+    pub tokens: u64,
 }
 
 /// Unified frosted popup surface tokens shared by every LumeOS popup/menu
@@ -163,15 +159,20 @@ pub fn popup_alpha(shell_opacity: f32, blur_enabled: bool) -> f32 {
 
 impl PopupSurface {
     pub fn new(dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
+        Self::of(tokens::now(), dark, shell_opacity, blur_enabled)
+    }
+
+    /// Of the tokens of `set`.
+    pub fn of(set: &Set, dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
         let a = popup_alpha(shell_opacity, blur_enabled);
         let of = |p: Pair<Paint>, blurred| match p.get(dark) {
             Paint::Color { blurred: c, .. } if blurred => color(c),
             p => plain(p),
         };
         Self {
-            bg: Color { a, ..of(values::card::BG, blur_enabled) },
-            edge: of(values::popup::EDGE, blur_enabled),
-            shadow: of(values::card::SHADOW, true),
+            bg: Color { a, ..of(set.palette.card.bg, blur_enabled) },
+            edge: of(set.palette.popup.edge, blur_enabled),
+            shadow: of(set.palette.card.shadow, true),
             dark,
         }
     }
@@ -195,6 +196,49 @@ impl PopupSurface {
         }
         self
     }
+}
+
+/// The controls' colours (`[palette.control]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ControlColors {
+    /// A raised control, top and bottom; under the pointer; pressed.
+    pub top: Color,
+    pub base: Color,
+    pub hover: Color,
+    pub pressed: Color,
+    /// The veil of what is sunken or under the pointer, and a stronger one.
+    pub fill: Color,
+    pub fill_2: Color,
+    /// The faintest ink.
+    pub ink_3: Color,
+    /// The shadow at its edge, and the wider one under it.
+    pub shadow: Color,
+    pub contact: Color,
+    /// The primary button's top, under the pointer and pressed; its base is
+    /// the accent.
+    pub accent_top: Color,
+    pub accent_hover: Color,
+    pub accent_pressed: Color,
+    /// A slider's knob, top and bottom, and the hairline around what is
+    /// typed in or dragged.
+    pub knob_top: Color,
+    pub knob_base: Color,
+    pub line: Color,
+    /// Around a button that is off, on a page.
+    pub off_line: Color,
+    /// What is written on the accent.
+    pub on_accent: Color,
+    /// The button of what cannot be undone: at rest, under the pointer,
+    /// pressed, and what is written on it.
+    pub danger_solid: Color,
+    pub danger_hover: Color,
+    pub danger_pressed: Color,
+    pub on_danger_solid: Color,
+    /// The soft plates: chosen, what stops or warns, good news.
+    pub chosen: Color,
+    pub chosen_line: Color,
+    pub danger_soft: Color,
+    pub success_soft: Color,
 }
 
 /// The cards' colours: the CC panel's.
@@ -247,6 +291,14 @@ impl Palette {
     }
 
     pub fn new_with_blur(dark: bool, accent: Color, shell_opacity: f32, blur_enabled: bool) -> Palette {
+        // Before the set: one that comes in between is told again.
+        let generation = tokens::generation();
+        Palette { tokens: generation, ..Palette::of(tokens::now(), dark, accent, shell_opacity, blur_enabled) }
+    }
+
+    /// Of the tokens of `set`.
+    pub fn of(set: &Set, dark: bool, accent: Color, shell_opacity: f32, blur_enabled: bool) -> Palette {
+        let values = &set.palette;
         let shell = shell_opacity.clamp(0.0, 1.0);
         let surface = if blur_enabled { 1.0 - (1.0 - shell) * (1.0 - shell) } else { 1.0 };
         // Unified popup/card alpha across lume-bar, lume-launcher-ui and lume-settings.
@@ -255,9 +307,9 @@ impl Palette {
         let plate_a = if blur_enabled { shell } else { 1.0 };
         let with = |c: Color, a: f32| Color { a, ..c };
         // The three the others are laid over.
-        let panel = with(plain(values::PANEL.get(dark)), panel_a);
-        let pill = with(plain(values::PILL.get(dark)), plate_a);
-        let bg = with(plain(values::card::BG.get(dark)), glass);
+        let panel = with(plain(values.panel.get(dark)), panel_a);
+        let pill = with(plain(values.pill.get(dark)), plate_a);
+        let bg = with(plain(values.card.bg.get(dark)), glass);
         // What `tokens.toml` says a colour is made of, with this accent.
         let paint = |p: Pair<Paint>| match p.get(dark) {
             Paint::Color { opaque, blurred } => color(if blur_enabled { blurred } else { opaque }),
@@ -278,56 +330,86 @@ impl Palette {
             }
             Paint::Accent { scale: k, alpha } => with(scale(accent, k), alpha.unwrap_or(accent.a)),
         };
+        // LumeOS's own accent has a pair drawn for it.
+        let own = accent == plain(values.accent.get(dark));
         Palette {
             dark,
             accent,
             shell,
             surface,
             panel,
-            rule: paint(values::RULE),
+            rule: paint(values.rule),
             pill,
-            pill_edge: with(paint(values::PILL_EDGE), plate_a),
-            pill_shadow: paint(values::PILL_SHADOW),
-            hover: paint(values::HOVER),
-            fg: paint(values::FG),
-            fg_subtle: paint(values::FG_SUBTLE),
-            active_bg: paint(values::ACTIVE_BG),
-            active_edge: paint(values::ACTIVE_EDGE),
-            danger: paint(values::DANGER),
-            divider: paint(values::DIVIDER),
+            pill_edge: with(paint(values.pill_edge), plate_a),
+            pill_shadow: paint(values.pill_shadow),
+            hover: paint(values.hover),
+            fg: paint(values.fg),
+            fg_subtle: paint(values.fg_subtle),
+            active_bg: paint(values.active_bg),
+            active_edge: paint(values.active_edge),
+            danger: paint(values.danger),
+            divider: paint(values.divider),
             card: CardColors {
                 bg,
-                edge: paint(values::card::EDGE),
-                frame: FrameColors::new(dark, bg),
-                shadow: paint(values::card::SHADOW),
-                divider: paint(values::card::DIVIDER),
-                track: paint(values::card::TRACK),
-                row_hover: paint(values::card::ROW_HOVER),
-                row_pressed: paint(values::card::ROW_PRESSED),
+                edge: paint(values.card.edge),
+                frame: FrameColors::of(set, dark, bg),
+                shadow: paint(values.card.shadow),
+                divider: paint(values.card.divider),
+                track: paint(values.card.track),
+                row_hover: paint(values.card.row_hover),
+                row_pressed: paint(values.card.row_pressed),
             },
-            plate: with(paint(values::PLATE), plate_a),
-            plate_hover: with(paint(values::PLATE_HOVER), plate_a),
-            plate_pressed: with(paint(values::PLATE_PRESSED), plate_a),
-            button: paint(values::BUTTON),
-            button_hover: paint(values::BUTTON_HOVER),
-            button_pressed: paint(values::BUTTON_PRESSED),
-            track_filled: paint(values::TRACK_FILLED),
-            chevron: paint(values::CHEVRON),
-            chevron_pressed: paint(values::CHEVRON_PRESSED),
-            notif_peek: with(paint(values::NOTIF_PEEK), surface),
-            fg_on_accent: paint(values::FG_ON_ACCENT),
-            accent_soft: paint(values::ACCENT_SOFT),
-            accent_soft_hover: paint(values::ACCENT_SOFT_HOVER),
-            accent_outline: paint(values::ACCENT_OUTLINE),
-            success: paint(values::SUCCESS),
-            link: paint(values::LINK),
-            selection: paint(values::SELECTION),
-            glyph_bg: paint(values::GLYPH_BG),
-            separator: paint(values::SEPARATOR),
-            row_veil: paint(values::ROW_VEIL),
-            row_veil_pressed: paint(values::ROW_VEIL_PRESSED),
+            plate: with(paint(values.plate), plate_a),
+            plate_hover: with(paint(values.plate_hover), plate_a),
+            plate_pressed: with(paint(values.plate_pressed), plate_a),
+            button: paint(values.button),
+            button_hover: paint(values.button_hover),
+            button_pressed: paint(values.button_pressed),
+            track_filled: paint(values.track_filled),
+            chevron: paint(values.chevron),
+            chevron_pressed: paint(values.chevron_pressed),
+            notif_peek: with(paint(values.notif_peek), surface),
+            fg_on_accent: paint(values.fg_on_accent),
+            accent_soft: paint(values.accent_soft),
+            accent_soft_hover: paint(values.accent_soft_hover),
+            accent_outline: paint(values.accent_outline),
+            success: paint(values.success),
+            link: paint(values.link),
+            selection: paint(values.selection),
+            glyph_bg: paint(values.glyph_bg),
+            separator: paint(values.separator),
+            row_veil: paint(values.row_veil),
+            row_veil_pressed: paint(values.row_veil_pressed),
             popup_opacity: None,
+            control: ControlColors {
+                top: paint(values.control.top),
+                base: paint(values.control.base),
+                hover: paint(values.control.hover),
+                pressed: paint(values.control.pressed),
+                fill: paint(values.control.fill),
+                fill_2: paint(values.control.fill_2),
+                ink_3: paint(values.control.ink_3),
+                shadow: paint(values.control.shadow),
+                contact: paint(values.control.contact),
+                accent_top: paint(if own { values.control.own_top } else { values.control.accent_top }),
+                accent_hover: paint(if own { values.control.own_hover } else { values.control.accent_hover }),
+                accent_pressed: paint(values.control.accent_pressed),
+                knob_top: paint(values.control.knob_top),
+                knob_base: paint(values.control.knob_base),
+                line: paint(values.control.line),
+                off_line: paint(values.control.off_line),
+                on_accent: written_on(accent, paint(values.control.on_accent)),
+                chosen: paint(values.control.chosen),
+                chosen_line: paint(values.control.chosen_line),
+                danger_solid: paint(values.control.danger_solid),
+                danger_hover: paint(values.control.danger_hover),
+                danger_pressed: paint(values.control.danger_pressed),
+                on_danger_solid: paint(values.control.on_danger_solid),
+                danger_soft: paint(values.control.danger_soft),
+                success_soft: paint(values.control.success_soft),
+            },
             glass: None,
+            tokens: 0,
         }
     }
 }
@@ -358,21 +440,21 @@ pub const POPUP_TRANSPARENCY_KEY: &str = "popup_transparency";
 pub const POPUP_BLUR_KEY: &str = "popup_blur_strength";
 /// What the owner chose (22/12): a card 0.55 opaque, 45 % transparency. It
 /// was the Dock's 0.335 (21/12). lume-comp's `Tint::BASE`.
-pub const POPUP_OPACITY_DEFAULT: f32 = 0.55;
+pub const POPUP_OPACITY_DEFAULT: f32 = lume_tokens::values::popup_glass::OPACITY;
 /// Never quite clear, so that lume-comp's tint has a card to work with.
 pub const POPUP_OPACITY_MIN: f32 = 0.2;
 /// The owner's 60 % (22/12); it was 3. lume-comp's popups' line of `OWN_STRENGTH`.
 pub const POPUP_BLUR_DEFAULT: u8 = 6;
 pub const POPUP_BLUR_MAX: u8 = 10;
 
-/// How opaque a popup's card is, from settings.json, as lume-comp reads it
-/// (`parse_shell_settings`): None without the key or with no number in it.
-pub fn popup_opacity_of(settings: Option<&serde_json::Value>) -> Option<f32> {
-    settings?
-        .get(POPUP_TRANSPARENCY_KEY)?
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .map(|v| (v as f32).clamp(POPUP_OPACITY_MIN, 1.0))
+/// How opaque a popup's card is, from the value of settings.json
+/// `popup_transparency`, as lume-comp reads it (`parse_shell_settings`):
+/// `default` without the key, None (the popups without the material) with
+/// something in it that is no number. For what is drawn,
+/// [`crate::tone::popup_opacity`].
+pub fn popup_opacity(value: Option<&serde_json::Value>, default: impl FnOnce() -> Option<f32>) -> Option<f32> {
+    let Some(value) = value else { return default().map(|o| o.clamp(POPUP_OPACITY_MIN, 1.0)) };
+    value.as_f64().filter(|v| v.is_finite()).map(|v| (v as f32).clamp(POPUP_OPACITY_MIN, 1.0))
 }
 
 /// The darkest a popup's shadow (or anything drawn outside its card) may be
@@ -536,7 +618,8 @@ fn white(a: f32) -> Color {
     ink(Color::WHITE, a)
 }
 
-fn shadow(y: f32, blur: f32, color: Color) -> Shadow {
+/// A shadow straight under what casts it.
+pub(crate) fn shadow(y: f32, blur: f32, color: Color) -> Shadow {
     Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
 }
 
@@ -888,7 +971,14 @@ pub fn contrast(a: Color, b: Color) -> f64 {
 /// it is also what is written on the danger red and on dark toolbars.
 pub fn on_accent(accent: Color) -> Color {
     let white = contrast(Color::WHITE, accent);
-    if white < ON_ACCENT_CONTRAST && contrast(LIGHT_FG, accent) > white { LIGHT_FG } else { Color::WHITE }
+    let ink = plain(tokens::now().palette.fg.light);
+    if white < ON_ACCENT_CONTRAST && contrast(ink, accent) > white { ink } else { Color::WHITE }
+}
+
+/// `ink`, the token's, on an `accent` fill while it reads there (4.5:1);
+/// else what [`on_accent`] says of an accent the user picked.
+fn written_on(accent: Color, ink: Color) -> Color {
+    if contrast(ink, accent) >= 4.5 { ink } else { on_accent(accent) }
 }
 
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
@@ -997,6 +1087,13 @@ impl Palette {
         self.glass.map_or(self.fg_subtle, |g| g.fg_on_bubble)
     }
 
+    /// `ink`, written or drawn on a plate that is off, where plate and ink
+    /// fade as one to `share` of their opacity: the colour the two give over
+    /// the card. Faded on its own, the ink would let the plate through too.
+    pub fn off(&self, ink: Color, share: f32) -> Color {
+        over(Color { a: 1.0, ..self.card.bg }, ink, ink.a * share)
+    }
+
     /// The accent as the colour of text: on the popups' material
     /// ([`PopupGlass::accent_text`]) its variant for the glass's tone, else
     /// the accent itself.
@@ -1046,6 +1143,24 @@ impl Palette {
         p.button = g.bubble.fill[1];
         p.button_hover = g.bubble.fill[0];
         p.button_pressed = g.bubble.fill[2];
+        // The red of what cannot be undone is the same over glass; a plain
+        // button there is the glass's.
+        let red = |c: Color, plain: Color, glass: Color| if c == plain { glass } else { c };
+        p.control = ControlColors {
+            top: p.button,
+            base: p.button,
+            hover: p.button_hover,
+            pressed: p.button_pressed,
+            fill: g.hover,
+            fill_2: g.pressed,
+            ink_3: g.fg_subtle,
+            danger_solid: red(self.control.danger_solid, self.button, p.button),
+            danger_hover: red(self.control.danger_hover, self.button_hover, p.button_hover),
+            danger_pressed: red(self.control.danger_pressed, self.button_pressed, p.button_pressed),
+            danger_soft: p.button,
+            success_soft: p.button,
+            ..p.control
+        };
         p.chevron = g.disc.fill[1];
         p.chevron_pressed = g.disc.fill[2];
         p.track_filled = Color::WHITE;
@@ -1071,8 +1186,11 @@ mod popup_material {
     #[test]
     fn the_key_is_read_as_lume_comp_reads_it() {
         let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
-        assert_eq!(popup_opacity_of(None), None);
-        assert_eq!(popup_opacity_of(Some(&v("{}"))), None);
+        let popup_opacity_of = |s: Option<&serde_json::Value>| popup_opacity(s.and_then(|s| s.get(POPUP_TRANSPARENCY_KEY)), || Some(0.4));
+        assert_eq!(popup_opacity_of(None), Some(0.4));
+        assert_eq!(popup_opacity_of(Some(&v("{}"))), Some(0.4));
+        assert_eq!(popup_opacity(None, || None), None, "an older lume-comp");
+        assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0}"#))), Some(0.2), "zero is a value, not a missing key");
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.335}"#))), Some(0.335));
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.05}"#))), Some(0.2));
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":3}"#))), Some(1.0));

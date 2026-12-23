@@ -149,9 +149,15 @@ const ASK_AGAIN: Duration = Duration::from_secs(10);
 const ASK_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// What lume-comp said of its material, from a client that follows it
-/// (`popup_tones` answered `ok` or not, or lume-comp went away). Whether that
-/// changed what was known.
-pub fn confirm(has: bool) -> bool {
+/// (`popup_tones` answered `ok` or not, or lume-comp went away), with the
+/// `popup_default` of the same answer. Whether that changed what was known of
+/// the material.
+pub fn confirm(has: bool, popup_default: Option<f32>) -> bool {
+    told_default(popup_default);
+    known(has)
+}
+
+fn known(has: bool) -> bool {
     let was = COMP.swap(if has { HAS } else { HAS_NOT }, Ordering::Relaxed);
     *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     was != if has { HAS } else { HAS_NOT }
@@ -169,14 +175,49 @@ pub fn material_confirmed() -> bool {
         _ => {}
     }
     let has = ask_comp();
-    confirm(has);
+    known(has);
     has
 }
 
 fn ask_comp() -> bool {
     let Some(line) = ask_tones() else { return false };
     WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
+    told_default(popup_default(&line));
     has_material(&line)
+}
+
+/// How opaque lume-comp takes a popup's card for while settings.json does not
+/// say: what the lume-comp that has the material told with it, if it did.
+static DEFAULT: Mutex<Option<f32>> = Mutex::new(None);
+
+fn told_default(opacity: Option<f32>) {
+    *DEFAULT.lock().unwrap_or_else(PoisonError::into_inner) = sound(opacity);
+}
+
+fn sound(opacity: Option<f32>) -> Option<f32> {
+    opacity.filter(|o| *o > 0.0 && *o <= 1.0)
+}
+
+/// How opaque a popup's card is, from the value of settings.json
+/// `popup_transparency`; None: opaque, without the material (Blur off, a
+/// lume-comp without it, no number in the key). Without the key it is what
+/// lume-comp says it takes the card for (`popup_default` in its answer to
+/// `popup_tones`), so that the two never differ; one that says nothing leaves
+/// the material off then, and a clear card would have no glass under it.
+pub fn popup_opacity(value: Option<&serde_json::Value>, blur_enabled: bool) -> Option<f32> {
+    if !blur_enabled || !material_confirmed() {
+        return None;
+    }
+    crate::palette::popup_opacity(value, comp_default)
+}
+
+fn comp_default() -> Option<f32> {
+    *DEFAULT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn popup_default(answer: &str) -> Option<f32> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).ok()?;
+    Some(v.get("popup_default")?.as_f64()? as f32)
 }
 
 static WINDOW_GLASS: AtomicU8 = AtomicU8::new(UNKNOWN);
@@ -306,5 +347,13 @@ mod tests {
         assert!(!has_material(r#"{"ok":false,"error":"invalid request: unknown variant `popup_tones`"}"#));
         assert!(!has_material(""));
         assert!(!has_material("garbage"));
+    }
+
+    #[test]
+    fn a_default_is_only_what_lume_comp_says() {
+        assert_eq!(popup_default(r#"{"ok":true,"popup_default":0.55,"tones":[]}"#), Some(0.55));
+        for silent in [r#"{"ok":true,"window_glass":true,"tones":[]}"#, r#"{"popup_default":"0.55"}"#, r#"{"popup_default":0}"#, r#"{"popup_default":7}"#, ""] {
+            assert_eq!(sound(popup_default(silent)), None, "{silent}");
+        }
     }
 }

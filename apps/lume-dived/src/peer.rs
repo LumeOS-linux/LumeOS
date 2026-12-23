@@ -24,7 +24,52 @@ pub enum Peer {
 pub const NOT_FOR_MODELS: &str = "refused: a model may only use the Dive tools";
 pub const ONLY_THE_HUD: &str = "refused: the settings of Lume Dive only change in its own window";
 
+/// After Esc twice, for whoever is not the Dive.
+pub const OUTSIDE_SHUT: &str = "refused: the user pressed Esc twice or locked the screen, or Lume Dive lost it and cannot tell, so no program outside it may act. \
+     Trying again does not help, and neither does another program or a restart: only the user lets programs act again, by \
+     writing a request in the Lume Dive window or by turning Control off and on there. Tell them that, and stop";
+
+/// Whether `req` acts, or makes the Dive act. What only looks goes on. Without a `_`: a new request has to say.
+pub fn acts(req: &ClientRequest) -> bool {
+    use ClientRequest as R;
+    match req {
+        R::Prompt { .. } | R::McpSteps { .. } | R::McpWindowAction { .. } | R::McpOpen { .. } => true,
+        // The microphone hears the user, and what they say is a request of theirs.
+        R::VoiceStart
+        | R::VoiceToggle
+        | R::VoiceStop
+        | R::Subscribe
+        | R::GetStatus
+        | R::GetConfig
+        | R::UpdateConfig { .. }
+        | R::SetControl { .. }
+        | R::SetMode { .. }
+        | R::SetEngine { .. }
+        | R::SetVoiceReply { .. }
+        | R::HudToggle
+        | R::HudShow
+        | R::HudSettings
+        | R::HudHide
+        | R::Stop
+        | R::OverlayAdd { .. }
+        | R::OverlayClear
+        | R::McpContext { .. }
+        | R::McpCapture { .. } => false,
+    }
+}
+
 impl Peer {
+    /// Whether `req` is the user letting programs act again: only what they do in the window of the Dive. A program may
+    /// open the microphone and play a sound, or run the command line.
+    pub fn lets_programs_act(self, req: &ClientRequest) -> bool {
+        self == Self::Hud
+            && match req {
+                ClientRequest::Prompt { text, .. } => !text.trim().is_empty(),
+                ClientRequest::SetControl { on } => *on,
+                _ => false,
+            }
+    }
+
     pub fn of(pid: Option<i32>) -> Self {
         let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) else { return Self::Model };
         if from_a_model(pid) {
@@ -203,7 +248,7 @@ mod tests {
 
         // the very file of the HUD, but a model started it, or it left the daemon behind
         let hud = own_exe().unwrap().with_file_name("lume-dive");
-        std::fs::copy("/bin/sh", &hud).unwrap();
+        crate::model_cli::tests::program_at(&hud, "/bin/sh");
         for mark in [Some("7"), Some("none"), None] {
             let mut run = std::process::Command::new(&hud);
             run.args(["-c", "read wait"]).stdin(std::process::Stdio::piped());

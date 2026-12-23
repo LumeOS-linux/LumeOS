@@ -285,6 +285,11 @@ async fn send_eval(tag: &str, req: &str) {
     }
 }
 
+/// The accent told to lume-comp: the user's, or the token's.
+fn accent(settings: &Store, dark: bool) -> String {
+    lume_tokens::accent(settings.get("accent").and_then(Value::as_str), dark).hex()
+}
+
 /// Applies window decorations and theme overrides to the active compositor.
 async fn apply(settings: &Store, mode: &Mode, dark: bool, leaving: Option<f64>) {
     // Not read yet = nothing known to apply.
@@ -292,7 +297,7 @@ async fn apply(settings: &Store, mode: &Mode, dark: bool, leaving: Option<f64>) 
         return;
     }
     if hypr::is_lume_comp() {
-        let accent = settings.str("accent", "#0088FF").to_string();
+        let accent = accent(settings, dark);
         if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::SetTheme { dark, accent }).await {
             log::debug!("lume-comp set_theme: {err}");
         }
@@ -449,6 +454,24 @@ async fn watch_reloads(tx: mpsc::UnboundedSender<Input>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lume_comp_is_told_the_token_s_accent_without_a_choice() {
+        let of = |json: &str| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("lume-deco-accent-{nanos}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("settings.json");
+            std::fs::write(&path, json).unwrap();
+            let told = [true, false].map(|dark| accent(&Store::open(&path), dark));
+            std::fs::remove_dir_all(dir).unwrap();
+            told
+        };
+        let token = [true, false].map(|dark| lume_tokens::accent(None, dark).hex());
+        assert_eq!(of("{}"), token);
+        assert_eq!(of(r#"{"accent":""}"#), token);
+        assert_eq!(of(r##"{"accent":"#006ECE"}"##), ["#006ECE", "#006ECE"]);
+    }
 
     #[test]
     fn the_mode_forces_one_and_leaving_gives_back() {

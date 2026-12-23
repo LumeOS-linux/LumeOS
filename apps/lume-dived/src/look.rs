@@ -288,6 +288,7 @@ mod tests {
             logical_height: 1200,
             target: "window".into(),
             sight: None,
+            moved: crate::capture::Moved::Unknown,
         }
     }
 
