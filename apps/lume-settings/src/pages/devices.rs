@@ -67,6 +67,16 @@ pub enum Tab {
     Syncthing,
 }
 
+/// Whether a phone can be paired now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pairing {
+    /// Not read yet.
+    Unknown,
+    Stopped,
+    NoToken,
+    Ready,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
     PairDevice,
@@ -95,6 +105,7 @@ pub struct Page {
     /// How the last copy of the token went, said in its own row: the banner is at the top of the
     /// page, out of sight of the button.
     token_note: Option<String>,
+    token_failed: bool,
     token_gen: u64,
 
     // Active modal state + smooth Tahoe sheet animation.
@@ -188,6 +199,7 @@ fn empty_connect() -> LumeConnectState {
         preferred_transport: "tailscale".to_string(),
         devices: Vec::new(),
         pairing_pin: "000000".to_string(),
+        direct_port: devices::DIRECT_PORT,
     }
 }
 
@@ -264,6 +276,7 @@ impl Page {
             status: None,
             status_gen: 0,
             token_note: None,
+            token_failed: false,
             token_gen: 0,
             modal: None,
             secret_allowed: false,
@@ -514,6 +527,7 @@ impl Page {
                     return Task::none();
                 }
                 let failed = ended.is_err();
+                self.token_failed = failed;
                 self.token_note = Some(match ended {
                     Ok(Copied::ForAMinute) => "Copied: it leaves the clipboard in 1 minute".into(),
                     Ok(Copied::UntilTheNextCopy) => "Copied to the clipboard".into(),
@@ -1253,12 +1267,22 @@ impl Page {
     #[cfg(test)]
     pub(crate) fn stage(&mut self, which: &str) {
         self.modal = match which {
-            "parear" => Some(ModalKind::PairDevice),
             "pasta" => Some(ModalKind::AddFolder),
+            w if w.starts_with("parear") => Some(ModalKind::PairDevice),
             _ => None,
         };
         self.connect.pairing_pin = "123 456".into();
         self.secret_allowed = true;
+        // Of no computer: there is no token here, only that there would be one.
+        self.loaded = true;
+        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou");
+        self.connect.token_present = which != "parear-sem-token";
+        self.connect.relay_url = if which == "parear-sem-relay" { String::new() } else { "wss://relay.example.net".into() };
+        self.busy = which == "parear-reiniciando";
+        self.token_note = (which == "parear-copiado").then(|| "Copied: it leaves the clipboard in 1 minute".into());
+        self.token_failed = false;
+        self.status = (which == "parear-falhou")
+            .then(|| StatusBanner { text: "Restart failed: Failed to restart lumed.service: Unit lumed.service not found.".into(), is_error: true, generation: 0 });
     }
 
     fn relay_hint(&self) -> String {
@@ -1270,6 +1294,9 @@ impl Page {
     }
 
     fn pair_modal<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if nevoa() {
+            return self.pair_sheet(look);
+        }
         let pin = if self.connect.pairing_pin.trim().is_empty() {
             "482910"
         } else {
@@ -1301,10 +1328,6 @@ impl Page {
                 ..Default::default()
             }
         })));
-
-        if widgets::nevoa() {
-            return self.pair_sheet(formatted_pin, qr_plate.into(), look);
-        }
 
         let pin_bg = if look.dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.07)
@@ -1452,25 +1475,73 @@ impl Page {
 }
 
 impl Page {
-    fn pair_sheet<'a>(&'a self, pin: String, code: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
+    /// How a phone is paired, in the new look: with the token, copied here and
+    /// pasted there. The token itself is never on the screen.
+    fn pair_sheet<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         use lume_ui::shell::button::Kind;
-        let pin = lume_ui::text::code(pin, lume_ui::text::Style::Title1, true).class(cosmic::style::Text::Color(look.fg));
-        let shown = widget::column::with_children(vec![
-            code,
-            pin.into(),
-            widgets::styled::<Msg>(self.relay_hint(), lume_ui::text::Style::Subheadline, false, look.fg_subtle).into(),
-        ])
-        .spacing(10)
-        .align_x(Alignment::Center);
-        let body = widget::column::with_children(vec![
-            widgets::sheet_says("Scan this QR code in Lume Connect on your phone or enter the 6-digit PIN.", look),
-            widget::container(shown).center_x(Length::Fill).into(),
-            widgets::sheet_says("1. Open Lume Connect on your peer device\n2. Tap Pair Device and scan the code or type the PIN", look),
-        ])
-        .spacing(14);
+        let mut body = widget::column::with_capacity(4).spacing(14).width(Length::Fill);
+        let state = self.pairing();
+        match (&state, &self.token_note, &self.status) {
+            (Pairing::Ready, Some(note), _) => body = body.push(band(note, self.token_failed, None, look)),
+            (Pairing::Stopped, _, Some(said)) if said.is_error => body = body.push(band(&said.text, true, None, look)),
+            _ => {}
+        }
+        body = match state {
+            Pairing::Unknown => body.push(widgets::sheet_says("Checking lumed daemon…", look)),
+            Pairing::Stopped => {
+                let label = if self.busy { "Restarting…" } else { "Restart" };
+                let line = widget::row::with_children(vec![
+                    status_dot(look.palette.danger, 8.0),
+                    styled::<Msg>("Lume Connect is not running.", Style::Body, false, look.fg).width(Length::Fill).into(),
+                    small_button(label, (!self.busy).then_some(Msg::RestartLumed), look),
+                ]);
+                body.push(line.spacing(10).align_y(Alignment::Center))
+            }
+            Pairing::NoToken => body.push(
+                widget::column::with_children(vec![
+                    styled::<Msg>("No pairing token on this computer yet.", Style::Body, false, look.fg).into(),
+                    widgets::sheet_says("Create it as the Lume Connect README explains.", look),
+                ])
+                .spacing(4),
+            ),
+            Pairing::Ready => body
+                .push(step("1.", "Copy the token on this computer.", Some(small_button("Copy Token", Some(Msg::CopyToken), look)), look))
+                .push(step(
+                    "2.",
+                    // The names are the phone's app's.
+                    "On your phone, open Lume Connect, go to Ajustes, Conexão e identidade, and paste it in Token do pareamento. \
+                     Fill in one of the addresses below and tap Salvar e reconectar.",
+                    None,
+                    look,
+                ))
+                .push(card(self.addresses().into_iter().map(|(name, at)| address_row(name, at, look)).collect(), look)),
+        };
         let ask = widgets::question(crate::sections::Section::Devices, "Pair New Device", body, look)
+            .width(440.0)
             .action(widgets::sheet_button("Done", Kind::Primary, Some(Msg::CloseModal), look));
         widgets::sheet(ask, Some(Msg::CloseModal), self.modal_progress(), look)
+    }
+
+    fn pairing(&self) -> Pairing {
+        if !self.loaded {
+            Pairing::Unknown
+        } else if !self.connect.daemon_running {
+            Pairing::Stopped
+        } else if !self.connect.token_present {
+            Pairing::NoToken
+        } else {
+            Pairing::Ready
+        }
+    }
+
+    /// Where the phone finds this computer, under the names of its fields there.
+    fn addresses(&self) -> Vec<(&'static str, String)> {
+        let mut ways = Vec::with_capacity(2);
+        if !self.connect.relay_url.is_empty() {
+            ways.push(("Endereço pela internet (WSS)", self.connect.relay_url.clone()));
+        }
+        ways.push(("Endereço no Tailscale", format!("ws://<this computer's Tailscale name>:{}/ws", self.connect.direct_port)));
+        ways
     }
 
     fn folder_sheet<'a>(&'a self, label: Element<'a, Msg>, path: Element<'a, Msg>, can_add: bool, look: &Look) -> Element<'a, Msg> {
@@ -1822,20 +1893,50 @@ fn way<'a>(title: &'a str, subtitle: &'a str, selected: bool, on_press: Msg, loo
         .into()
 }
 
+/// Something said in a line of its own, over what it is about.
+fn band<'a>(words: &'a str, failed: bool, on_close: Option<Msg>, look: &Look) -> Element<'a, Msg> {
+    let (p, c) = (look.palette, look.palette.control);
+    let (tone, plate) = if failed { (p.danger, c.danger_soft) } else { (p.success, c.success_soft) };
+    let close = on_close.map(|m| ghost_button(crate::icons::glyph("xmark", 11.0, look.fg_subtle), 26.0, "Dismiss", Some(m), look));
+    let words = text::<Msg>(words, Style::Callout.token(tokens::now()).size, look.fg, Weight::Medium);
+    let line = widget::row::with_capacity(3)
+        .push(status_dot(tone, 8.0))
+        .push(widget::container(words).center_y(Length::Shrink).width(Length::Fill))
+        .push_maybe(close)
+        .spacing(8)
+        .align_y(Alignment::Center);
+    plain(line, plate, Border { radius: tokens::now().group.radius.into(), ..Default::default() })
+        .padding(cosmic::iced::Padding { top: 6.0, right: 8.0, bottom: 6.0, left: tokens::now().group.row_pad[1] })
+        .width(Length::Fill)
+        .into()
+}
+
+/// A step of the pairing, its number before it and what does it at its end.
+fn step<'a>(number: &'static str, words: &'static str, does: Option<Element<'a, Msg>>, look: &Look) -> Element<'a, Msg> {
+    widget::row::with_capacity(3)
+        .push(styled::<Msg>(number, Style::Callout, true, look.fg).width(14.0))
+        .push(styled::<Msg>(words, Style::Body, false, look.fg).width(Length::Fill))
+        .push_maybe(does)
+        .spacing(12)
+        .align_y(if number == "1." { Alignment::Center } else { Alignment::Start })
+        .into()
+}
+
+fn address_row<'a>(name: &'static str, at: String, look: &Look) -> Element<'a, Msg> {
+    let at = lume_ui::text::code(at, Style::Callout, false).wrapping(Wrapping::WordOrGlyph);
+    widget::column::with_children(vec![
+        styled::<Msg>(name, Style::Subheadline, false, look.fg_subtle).into(),
+        at.class(cosmic::style::Text::Color(look.fg)).into(),
+    ])
+    .spacing(3)
+    .width(Length::Fill)
+    .into()
+}
+
 fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> {
     let tone = if banner.is_error { look.palette.danger } else { look.palette.success };
     if nevoa() {
-        let c = look.palette.control;
-        let close = ghost_button(crate::icons::glyph("xmark", 11.0, look.fg_subtle), 26.0, "Dismiss", Some(Msg::DismissStatus), look);
-        let words = text::<Msg>(banner.text.as_str(), Style::Callout.token(tokens::now()).size, look.fg, Weight::Medium);
-        let line = widget::row::with_children(vec![status_dot(tone, 8.0), words.width(Length::Fill).into(), close])
-            .spacing(8)
-            .align_y(Alignment::Center);
-        let border = Border { radius: tokens::now().group.radius.into(), ..Default::default() };
-        return plain(line, if banner.is_error { c.danger_soft } else { c.success_soft }, border)
-            .padding(cosmic::iced::Padding { top: 6.0, right: 8.0, bottom: 6.0, left: tokens::now().group.row_pad[1] })
-            .width(Length::Fill)
-            .into();
+        return band(&banner.text, banner.is_error, Some(Msg::DismissStatus), look);
     }
     let bg = if look.dark {
         Color { a: 0.16, ..tone }
@@ -2269,6 +2370,33 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for QrMatrixProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_is_paired_with_the_token_and_an_address_and_never_with_a_made_up_code() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-pair-{}", std::process::id()));
+        let ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        assert_eq!(page.pairing(), Pairing::Unknown, "nothing is said of what was not read");
+        for (which, state, ways) in [
+            ("parear", Pairing::Ready, 2),
+            ("parear-copiado", Pairing::Ready, 2),
+            ("parear-sem-relay", Pairing::Ready, 1),
+            ("parear-sem-token", Pairing::NoToken, 2),
+            ("parear-parado", Pairing::Stopped, 2),
+            ("parear-reiniciando", Pairing::Stopped, 2),
+            ("parear-falhou", Pairing::Stopped, 2),
+        ] {
+            page.stage(which);
+            assert_eq!((page.pairing(), page.addresses().len()), (state, ways), "{which}");
+        }
+        page.connect.direct_port = 5000;
+        assert!(page.addresses().last().unwrap().1.ends_with(":5000/ws"));
+    }
 
     #[test]
     fn a_device_out_of_reach_is_disconnected_and_nothing_else_is_said_of_it() {

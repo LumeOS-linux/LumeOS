@@ -1568,7 +1568,12 @@ fn a_secret_is_only_drawn_under_the_private_title() {
         tell(&mut b, Message::Drawn(id));
         let (title, drawn, shown) = seen(&mut b);
         assert_eq!((title.as_str(), drawn), (PRIVATE, true), "{name}");
-        assert!(shown != hidden, "{name}: the picture does not change with it");
+        if name == "the pairing" && widgets::nevoa() {
+            // Its sheet has no secret to show: neither the token nor a code made from it.
+            assert!(shown == hidden, "{name}: something is drawn of a secret");
+        } else {
+            assert!(shown != hidden, "{name}: the picture does not change with it");
+        }
 
         // It goes at once; the title two frames later.
         tell(&mut b, away);
@@ -1828,6 +1833,12 @@ fn sheets_snapshot() {
         (Section::Bluetooth, "parear-confirma"),
         (Section::Updates, "reiniciar"),
         (Section::Devices, "parear"),
+        (Section::Devices, "parear-copiado"),
+        (Section::Devices, "parear-sem-relay"),
+        (Section::Devices, "parear-sem-token"),
+        (Section::Devices, "parear-parado"),
+        (Section::Devices, "parear-reiniciando"),
+        (Section::Devices, "parear-falhou"),
         (Section::Devices, "pasta"),
         (Section::Appearance, "cor"),
         (Section::Decorations, "cor"),
