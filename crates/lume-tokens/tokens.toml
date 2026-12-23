@@ -1137,10 +1137,20 @@ ink-light = "#1A1B1E"
 ink-2-light = "#4C4E54"
 ink-bar-light = "#1A1B1E"
 
+# What is behind is blurred and no more: the card's veil over it at its
+# opacity, with none of its colour kept and no floor nor ceiling to its light.
+# The inks are what reads on all of it (`Palette::worst_sheet`).
 [nevoa.popup_glass]
-opacity = 0.86
-gray = { dark = 31.0, light = 244.0 }
-saturation = 1.15
+opacity = 0.92
+gray = { dark = 31.0, light = 255.0 }
+floor = 0.0
+ceiling = 1.0
+saturation = 1.0
+chroma = 0.0
+bright = 0.0
+most = 1.0
+blur = 10.0
+grain = 0.01
 radius = 24.0
 
 [nevoa.shell]
