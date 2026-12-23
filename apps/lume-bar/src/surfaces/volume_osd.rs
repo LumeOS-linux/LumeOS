@@ -25,6 +25,7 @@ use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Shadow, Size, Vector, mouse};
 use cosmic::widget::{self, container, text};
 use lume_ui::anim::{self, Reveal};
+use lume_ui::shell::level as thin;
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
@@ -454,7 +455,6 @@ fn icon_of(symbol: char) -> &'static str {
 const NEVOA_PAD_L: f32 = 8.0;
 const NEVOA_GAP: f32 = 10.0;
 const NEVOA_VAL_W: f32 = 34.0;
-const NEVOA_TRACK: f32 = 5.0;
 /// What the well, the value and the room between them leave.
 const NEVOA_BAR_W: f32 = CARD_W - NEVOA_PAD_L - CARD_PAD_X - ICO_WELL - NEVOA_VAL_W - 2.0 * NEVOA_GAP;
 
@@ -463,22 +463,15 @@ const NEVOA_BAR_W: f32 = CARD_W - NEVOA_PAD_L - CARD_PAD_X - ICO_WELL - NEVOA_VA
 /// filled in the ink and the value in figures of one width. Muted, nothing
 /// is filled.
 fn nevoa_card<'a, M: 'static>(osd: &Osd, look: &Look, opacity: f32, symbol: char, level: f32, muted: bool) -> Element<'a, M> {
-    let pill = |w: f32, h: f32, color: Color| {
-        container(widget::Space::new()).width(w).height(h).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(color.into()),
-            border: Border { radius: (h / 2.0).into(), ..Default::default() },
-            ..Default::default()
-        })))
-    };
     let (level, veil) = (level.clamp(0.0, 1.0), look.control.fill_2);
-    let glyph = cosmic::iced::widget::stack([
-        pill(ICO_WELL, ICO_WELL, veil).into(),
-        container(super::kit::icon(icon_of(symbol), SYMBOL_SIZE, look.fg)).center(ICO_WELL).into(),
-    ]);
-    let mut rail = vec![pill(NEVOA_BAR_W, NEVOA_TRACK, veil).into()];
-    if level > 0.0 && !muted {
-        rail.push(pill(NEVOA_BAR_W * level, NEVOA_TRACK, look.fg).into());
-    }
+    let glyph = container(super::kit::icon(icon_of(symbol), SYMBOL_SIZE, look.fg)).center(ICO_WELL).class(cosmic::style::Container::Custom(
+        Box::new(move |_| container::Style {
+            background: Some(veil.into()),
+            border: Border { radius: (ICO_WELL / 2.0).into(), ..Default::default() },
+            ..Default::default()
+        }),
+    ));
+    let filled = if muted { 0.0 } else { level };
     let value = if muted { "Mute".to_string() } else { format!("{}%", (level * 100.0).round() as i32) };
     let value = ui_text::emphasized(value, TextStyle::Callout)
         .font(ui_text::tabular(TextStyle::Callout.font_emphasized()))
@@ -486,7 +479,7 @@ fn nevoa_card<'a, M: 'static>(osd: &Osd, look: &Look, opacity: f32, symbol: char
         .class(cosmic::style::Text::Color(look.fg));
     let row = widget::row::with_children(vec![
         glyph.into(),
-        cosmic::iced::widget::stack(rail).width(NEVOA_BAR_W).into(),
+        container(thin::level(filled, thin::Kind::Neutral, *look)).width(NEVOA_BAR_W).into(),
         container(value).width(NEVOA_VAL_W).align_x(Alignment::End).into(),
     ])
     .spacing(NEVOA_GAP)
