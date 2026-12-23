@@ -2036,16 +2036,22 @@ pub fn free_space(path: &std::path::Path) -> Option<u64> {
     Some(st.f_bavail.saturating_mul(st.f_frsize))
 }
 
-/// Finder's bottom bar: the breadcrumb, then the item count and free space.
-pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
-    let count = match (tab.visible.len(), tab.selected.len()) {
+/// "1 item", "19 items, 214,6 GB available", "5 of 19 selected".
+fn count_text(items: usize, selected: usize, free: Option<u64>) -> String {
+    let mut text = match (items, selected) {
+        (1, 0) => "1 item".to_string(),
         (n, 0) => format!("{n} items"),
         (n, s) => format!("{s} of {n} selected"),
     };
-    let free = tab
-        .free
-        .map(|b| format!(", {} available", crate::units::size(b)))
-        .unwrap_or_default();
+    if let Some(bytes) = free {
+        text += &format!(", {} available", crate::units::size(bytes));
+    }
+    text
+}
+
+/// Finder's bottom bar: the breadcrumb, then the item count and free space.
+pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
+    let count = count_text(tab.visible.len(), tab.selected.len(), tab.free);
     let crumb: Element<'a, Message> = if tab.is_starred() || tab.is_other_locations() {
         lume_ui::text::emphasized(tab.title.as_str(), lume_ui::text::Style::Body).into()
     } else {
@@ -2054,7 +2060,7 @@ pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
     widget::container(
         widget::row::with_capacity(2)
             .push(widget::container(crumb).width(Length::Fill))
-            .push(lume_ui::text::subheadline(format!("{count}{free}")).class(cosmic::style::Text::Custom(lume_ui::dim)))
+            .push(lume_ui::text::subheadline(count).class(cosmic::style::Text::Custom(lume_ui::dim)))
             .align_y(Alignment::Center)
             .spacing(12),
     )
@@ -2161,6 +2167,13 @@ mod tests {
             Columns::default(),
         );
         tab
+    }
+
+    #[test]
+    fn one_item_is_not_items() {
+        assert_eq!([0, 1, 2].map(|n| count_text(n, 0, None)), ["0 items", "1 item", "2 items"]);
+        assert_eq!(count_text(1, 1, None), "1 of 1 selected");
+        assert_eq!(count_text(1, 0, Some(596)), "1 item, 596 bytes available");
     }
 
     #[test]
