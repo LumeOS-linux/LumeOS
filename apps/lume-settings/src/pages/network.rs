@@ -15,6 +15,7 @@ use cosmic::widget;
 
 use super::Ctx;
 use crate::icons::glyph;
+use crate::names::name;
 use crate::widgets::{card, card_pad, fill, group_flush, label, list_row_full, nevoa, page, row, text, text_button};
 use lume_settings_core::network::{self, PROXY_LABELS, PROXY_MODES, Status};
 
@@ -124,15 +125,10 @@ impl Page {
         let look = &ctx.look;
         let s = &self.status;
         let two_lines = |title: String, bold: bool, sub: String| -> Element<'a, Msg> {
+            let weight = if bold { crate::widgets::WEIGHT_TITLE } else { crate::widgets::WEIGHT_ROW };
             crate::widgets::words(widget::column::with_children(vec![
-                crate::widgets::on_a_line(text::<Msg>(
-                    title,
-                    crate::widgets::FONT_ROW,
-                    look.fg,
-                    if bold { crate::widgets::WEIGHT_TITLE } else { crate::widgets::WEIGHT_ROW },
-                ))
-                .into(),
-                crate::widgets::on_a_line(text::<Msg>(sub, crate::widgets::FONT_SUB, look.fg_subtle, crate::widgets::WEIGHT_BODY)).into(),
+                name(title, |s| text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, weight), look),
+                name(sub, |s| text::<Msg>(s, crate::widgets::FONT_SUB, look.fg_subtle, crate::widgets::WEIGHT_BODY), look),
             ])
             .spacing(if nevoa() { lume_ui::tokens::now().group.detail_gap } else { 1.0 })
             .width(Length::Fill))

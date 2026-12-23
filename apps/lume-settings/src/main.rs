@@ -24,6 +24,7 @@ mod instance;
 mod lang;
 mod look;
 mod mini;
+mod names;
 mod private_title;
 mod profile;
 mod pages;

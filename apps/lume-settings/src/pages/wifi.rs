@@ -883,7 +883,7 @@ impl Page {
     fn active_card_new<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let header = widget::row::with_children(vec![
             symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, widgets::chosen_ink(look)),
-            widgets::words(clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg))),
+            widgets::words(whole_name(&self.active.ssid, Style::Title3, true, look)),
             widgets::text_button("Disconnect").compact().view(Some(Msg::Disconnect), look),
         ])
         .spacing(lume_ui::tokens::now().group.row_gap)
@@ -909,7 +909,7 @@ impl Page {
         for (i, net) in avail.iter().take(shown).enumerate() {
             let mut name = widget::column::with_capacity(2)
                 .spacing(t.detail_gap)
-                .push(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg)));
+                .push(whole_name(&net.ssid, Style::Row, false, look));
             if let Some((_, why)) = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid) {
                 let ink = look.palette.on_row(look.palette.danger, lume_ui::palette::READS);
                 name = name.push(text::<Msg>(why.words(), widgets::FONT_SUB, ink, widgets::WEIGHT_BODY).wrapping(Wrapping::Word));
@@ -1650,9 +1650,10 @@ fn saved_row_new<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
     .into()
 }
 
-/// A name on one line, ended in `…` where the row's controls begin.
-fn clipped<'a>(name: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
-    widget::container(widgets::one_line(name)).width(Length::Fill).clip(true).into()
+/// A network's name on one line, ended in `…` where the row's controls begin.
+fn whole_name<'a>(ssid: &'a str, style: Style, emphasized: bool, look: &Look) -> Element<'a, Msg> {
+    let name = crate::names::name(ssid, |s| widgets::styled::<Msg>(s, style, emphasized, look.fg), look);
+    widget::container(name).width(Length::Fill).clip(true).into()
 }
 
 fn icon_button<'a>(

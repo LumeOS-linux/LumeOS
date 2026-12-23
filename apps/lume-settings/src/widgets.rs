@@ -1581,7 +1581,7 @@ pub fn line_button<'a, M: Clone + 'static>(
     on_press: Option<M>,
     look: &Look,
 ) -> Element<'a, M> {
-    let button = widget::button::custom(row).padding(0).width(Length::Fill).class(veil_class(corners, look)).on_press_maybe(on_press);
+    let button = widget::button::custom(crate::names::in_a_button(row)).padding(0).width(Length::Fill).class(veil_class(corners, look)).on_press_maybe(on_press);
     focus::ring(button, corners, &look.palette).inside().into()
 }
 
