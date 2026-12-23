@@ -16,6 +16,8 @@ use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
+use crate::keyper;
+use crate::refusal;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::trace::{read_events, trace_dir, turn_ids};
 
@@ -71,6 +73,21 @@ fn parse_verdict(raw: &str) -> Result<Value, String> {
 }
 
 pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Result<Value, String> {
+    keyper::is_there().await.map_err(in_words)?;
+    match judge_once(config, model, turn).await {
+        Err(err) if refusal::may_pass(&err) => {
+            keyper::is_there_again().await.map_err(in_words)?;
+            judge_once(config, model, turn).await.map_err(in_words)
+        }
+        other => other.map_err(in_words),
+    }
+}
+
+fn in_words(error: String) -> String {
+    refusal::of_the_account(&error).unwrap_or(error)
+}
+
+async fn judge_once(config: &DiveConfig, model: &str, turn: &str) -> Result<Value, String> {
     let mut child = claude(&claude_bin(config), Reach::Nothing)?
         .args(["--system-prompt", INSTRUCTIONS, "--model", model, "--effort", "low"])
         .spawn()
@@ -82,7 +99,8 @@ pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Resul
         .await
         .map_err(|_| "review timed out".to_string())?
         .map_err(|e| e.to_string())?;
-    parse_verdict(&String::from_utf8_lossy(&out.stdout))
+    let said = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() { parse_verdict(&said) } else { Err(said.trim().chars().take(400).collect()) }
 }
 
 pub async fn review_recent(count: usize) -> Result<(), String> {
