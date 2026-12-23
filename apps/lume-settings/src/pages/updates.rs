@@ -13,6 +13,7 @@ use cosmic::Element;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task};
 use cosmic::widget;
+use lume_settings_core::shell_ipc;
 use lume_settings_core::updates::{self, ApplyOptions, ApplyResult, UpdateItem, UpdateReport};
 use lume_ui::symbol::{sym, symbol};
 use lume_ui::text::{self, Style};
@@ -94,6 +95,8 @@ pub enum Msg {
     ToggleLog,
     ToggleIncludeFirmware(bool),
     AskRestart,
+    /// Whether the shell asks: with its card, which says what is unsaved.
+    ShellAsks(bool),
     CancelRestart,
     ConfirmRestart,
     RestartResult(Result<(), String>),
@@ -159,6 +162,10 @@ fn apply_stream(kind: ApplyJobKind) -> impl cosmic::iced::futures::Stream<Item =
         }
         std::future::pending().await
     })
+}
+
+fn ask_restart_task() -> Task<Msg> {
+    Task::future(async { Msg::ShellAsks(tokio::task::spawn_blocking(shell_ipc::ask_restart).await.unwrap_or(false)) })
 }
 
 fn reboot_task() -> Task<Msg> {
@@ -299,6 +306,11 @@ impl Page {
             Msg::ToggleIncludeFirmware(v) => self.include_firmware = v,
             Msg::AskRestart => {
                 if !self.rebooting && !self.applying() {
+                    return ask_restart_task();
+                }
+            }
+            Msg::ShellAsks(asks) => {
+                if !asks && !self.rebooting && !self.applying() {
                     self.confirm_reboot = true;
                 }
             }
