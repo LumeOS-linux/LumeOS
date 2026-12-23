@@ -10,7 +10,7 @@ use cosmic::iced::widget::{column, row};
 use cosmic::iced::{Alignment, Color, Length, Shadow};
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::launchpad::LaunchpadSortMode;
-use lume_ui::palette::{FrameColors, Palette, Place, atop};
+use lume_ui::palette::{FrameColors, Palette, Place, atop, popup_alpha};
 use lume_ui::shell::{button, dialog, field, menu, segmented, sheet};
 use lume_ui::text::{self, Style};
 use lume_ui::tokens;
@@ -61,10 +61,12 @@ pub fn look(base: Look, p: &Palette) -> Look {
     }
 }
 
-/// The veil is a sheet as the others, the same from top to bottom.
-pub fn veil(p: &Palette, is_glass: bool) -> VeilPaint {
+/// The veil is a sheet as the others, the same from top to bottom. `glass` is
+/// Shell transparency's opacity where there is blur behind: its own, not the
+/// one of the cards, which are opaque while the popups' material is off.
+pub fn veil(p: &Palette, glass: Option<f32>) -> VeilPaint {
     let gray = tokens::now().popup_glass.gray.get(p.dark) / 255.0;
-    let sheet = if is_glass { Color::from_rgba(gray, gray, gray, p.card.bg.a) } else { p.sheet.solid };
+    let sheet = glass.map_or(p.sheet.solid, |opacity| Color::from_rgba(gray, gray, gray, popup_alpha(opacity, true)));
     VeilPaint { top: sheet, middle: sheet, bottom: sheet }
 }
 
@@ -224,4 +226,19 @@ pub fn hidden<'a>(apps: Vec<(Element<'a, Message>, &'a str, String)>, p: Palette
     let title = text::emphasized("Hidden Applications", Style::Title3).class(ink);
     let all = column![title, cosmic::iced::widget::Column::with_children(rows).spacing(8)].spacing(14);
     over_all(all.into(), 380.0, Message::ToggleHiddenSheet, p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_veil_stays_clear_while_the_cards_are_opaque() {
+        for dark in [true, false] {
+            let mut p = Palette::new_with_blur(dark, Color::BLACK, 0.92, true);
+            p.card.bg.a = 1.0;
+            assert!((veil(&p, Some(0.92)).top.a - 0.92).abs() < 1e-6);
+            assert_eq!(veil(&p, None).top, p.sheet.solid);
+        }
+    }
 }

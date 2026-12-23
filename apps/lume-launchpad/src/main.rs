@@ -281,7 +281,11 @@ impl Look {
 
     fn read(cfg: &LaunchpadConfig, p: &lume_ui::palette::Palette) -> Self {
         let today = Self::today(cfg);
-        if nevoa::is_on() { Self { sheet: Some(nevoa::veil(p, today.is_glass())), ..nevoa::look(today, p) } } else { today }
+        if !nevoa::is_on() {
+            return today;
+        }
+        let glass = today.is_glass().then(|| lume_ui::theme::read().shell_opacity);
+        Self { sheet: Some(nevoa::veil(p, glass)), ..nevoa::look(today, p) }
     }
 
     fn today(cfg: &LaunchpadConfig) -> Self {
