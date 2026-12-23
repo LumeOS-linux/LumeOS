@@ -2469,7 +2469,7 @@ async fn finish_reflex_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, ok: boo
     // `end_turn` moves the generation on, so this is asked first.
     let stopped = ok && !st.may_act(st.turn_gen);
     let (ok, summary) = if stopped { (false, STOPPED.to_string()) } else { (ok, summary) };
-    let summary = if ok { summary } else { not_done(&summary, None) };
+    let summary = if ok || crate::named::is_said_to_the_user(&summary) { summary } else { not_done(&summary, None) };
     if end_turn(&mut st, turn, ok, &summary) == Some(true) {
         speak(&mut st, &summary);
     }

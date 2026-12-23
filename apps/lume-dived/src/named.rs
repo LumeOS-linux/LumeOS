@@ -540,6 +540,13 @@ fn opened(done: String, seen: &Search, found: &Found, home: &Path) -> Told {
     Told { user, model: format!("{done} Not all of the home was searched, and the user was told so") }
 }
 
+/// Whether `why` is a sentence of this module, which names what was looked for, and no reason for the table of `daemon.rs`.
+pub(crate) fn is_said_to_the_user(why: &str) -> bool {
+    ["Achei ", "Não achei ", "Não terminei de procurar ", CHANGED].iter().any(|begins| why.starts_with(begins))
+}
+
+const CHANGED: &str = "O arquivo mudou enquanto eu abria, então não abri.";
+
 /// How something opens: the program, what it gets, and what the user reads that it opened with.
 type Way = (String, Vec<String>, String);
 
@@ -552,7 +559,7 @@ async fn way(found: &Found) -> Result<Way, String> {
     let terminal = || format!("Achei {name}, mas ele abre um terminal, ou não diz o que abre. Isso fica com você.");
     match found.kind {
         Kind::Folder => Ok(("lume-files".into(), vec![path], "Files".into())),
-        Kind::Document(mime) => app_for(mime).map(with).ok_or_else(no_app),
+        Kind::Document(mime) => app_for(mime).map(with).or_else(|| of_lumeos(mime, &path)).ok_or_else(no_app),
         Kind::Program if is_entry(&found.path) => {
             let read = tokio::time::timeout(Duration::from_secs(1), tokio::fs::read_to_string(&found.path)).await;
             let entry = read.ok().and_then(Result::ok).unwrap_or_default();
@@ -571,9 +578,20 @@ async fn way(found: &Found) -> Result<Way, String> {
     }
 }
 
+/// The app of LumeOS for a document that no other app with a window of its own opens.
+fn of_lumeos(mime: &str, path: &str) -> Option<Way> {
+    let (bin, name) = match mime.split('/').next()? {
+        "text" => ("lume-edit", "Editor"),
+        "image" => ("lume-viewer", "Viewer"),
+        "video" | "audio" => ("lume-player", "Player"),
+        _ => return None,
+    };
+    crate::daemon::command_exists(bin).then(|| (bin.into(), vec![path.into()], name.into()))
+}
+
 /// Opens it, if it is still what was looked at.
 async fn start(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, found: &Found, (bin, args, with): &Way, asked: (Option<&Subject>, Option<&Yes>)) -> Result<String, String> {
-    let still = || if found.is_still() { Ok(()) } else { Err("O arquivo mudou enquanto eu abria, então não abri.".to_string()) };
+    let still = || if found.is_still() { Ok(()) } else { Err(CHANGED.to_string()) };
     launch(shared, epoch, bin, args, asked, still).await?;
     Ok(format!("Abri {} com {with}.", called(found)))
 }
@@ -1384,6 +1402,20 @@ mod tests {
         assert_eq!(app("application/pdf"), is("org.gnome.Papers"), "the user chose");
         home.put("config/lumeos-mimeapps.list", b"[Default Applications]\napplication/pdf=vim.desktop\n", 1);
         assert_eq!(app("application/pdf"), None, "the choice is a terminal, and no other opens in its place");
+    }
+
+    #[tokio::test]
+    async fn why_a_file_did_not_open_is_told_with_its_name() {
+        let home = Home::new("told");
+        let found = look(&home.put("Downloads/planta.dwg", b"x", 1)).unwrap();
+        let why = way(&found).await.unwrap_err();
+        assert!(why.contains("planta.dwg") && is_said_to_the_user(&why), "{why}");
+        for name in ["relatorio", "nada.txt"] {
+            assert!(matches!(home.next(name), Next::Say(why) if is_said_to_the_user(&why) && why.contains(name)));
+        }
+        assert!(is_said_to_the_user(CHANGED) && !is_said_to_the_user("refused: that task is over"));
+        // an app of LumeOS opens what no other does, and only the kinds it shows
+        assert!(of_lumeos("application/pdf", "/a.pdf").is_none() && of_lumeos("text", "/a").is_none_or(|(bin, args, _)| bin == "lume-edit" && args == ["/a"]));
     }
 
     #[test]
