@@ -228,7 +228,7 @@ fn seek<'a>(app: &App, p: Palette) -> Element<'a, Message> {
         slider().into()
     };
     widget::row::with_children(vec![time(app.position, Style::Callout), slider, time(whole, Style::Callout)])
-        .spacing(10)
+        .spacing(SEEK_GAP)
         .width(Length::Fill)
         .align_y(Alignment::Center)
         .into()
@@ -245,8 +245,11 @@ fn video<'a>(app: &'a App, player: Element<'a, Message>) -> Element<'a, Message>
         layers.push(widget::container(card).center_x(Length::Fill).padding(MARGIN).into());
     }
     if app.controls {
-        let controls = widget::container(controls(app)).width(Length::Fill).height(Length::Fill).align_y(Alignment::End);
-        layers.push(controls.padding(MARGIN).into());
+        let controls = widget::responsive(move |size| {
+            let controls = widget::container(controls(app, size.width)).width(Length::Fill).height(Length::Fill);
+            controls.align_y(Alignment::End).padding(MARGIN).into()
+        });
+        layers.push(controls.width(Length::Fill).height(Length::Fill).into());
         if let Some(active) = app.preview.active() {
             layers.push(preview_layer(active, p));
         }
@@ -257,12 +260,53 @@ fn video<'a>(app: &'a App, player: Element<'a, Message>) -> Element<'a, Message>
     cosmic::iced::widget::Stack::with_children(layers).width(Length::Fill).height(Length::Fill).into()
 }
 
-fn controls(app: &App) -> Element<'_, Message> {
+/// What the bar of the controls has room for, besides what is always in it:
+/// the buttons that play and turn, the seek bar, the mute and the full screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Room {
+    volume: bool,
+    speed: bool,
+    tracks: bool,
+}
+
+const BAR_PAD: f32 = 10.0;
+const GAP: f32 = 4.0;
+const SEEK_GAP: f32 = 10.0;
+const VOLUME_GAP: f32 = 6.0;
+const SPEED_PAD: f32 = 9.0;
+/// The seek bar is not shorter than this while there is something to leave out.
+const SEEK_LEAST: f32 = 96.0;
+
+impl Room {
+    /// In a window `width` wide, with `several` files, the times and the
+    /// speed as wide as they are written, and `tracks` to choose from. What
+    /// does not fit goes in this order: volume, speed, tracks.
+    fn new(width: f32, several: bool, time: f32, speed: f32, tracks: bool) -> Room {
+        let bar = (width - 2.0 * MARGIN).min(CONTROLS_MAX_W) - 2.0 * BAR_PAD;
+        let buttons = if several { 5.0 } else { 3.0 };
+        let seek = 2.0 * (time + SEEK_GAP) + 2.0 * BAR_PAD + SEEK_LEAST;
+        let mut left = bar - buttons * (ITEM + GAP) - seek;
+        let mut takes = |wide: f32| {
+            left -= wide + GAP;
+            left >= 0.0
+        };
+        let tracks = tracks && takes(ITEM);
+        let speed = takes(speed + 2.0 * SPEED_PAD);
+        let volume = takes(VOLUME_W + VOLUME_GAP);
+        Room { volume, speed, tracks }
+    }
+}
+
+fn controls(app: &App, width: f32) -> Element<'_, Message> {
     let set = tokens::now();
     let several = app.queue.items.len() > 1;
+    let tracks = app.media.as_ref().is_some_and(|m| m.audio.len() > 1 || !m.text.is_empty());
+    let speed = format!("{}×", trim(app.speed));
+    let wide = |s: &str, style: Style| text::width(s, text::tabular(style.font()), style.size());
+    let room = Room::new(width, several, wide(&clock(app.duration), Style::Callout), wide(&speed, Style::Body), tracks);
     let bar = sheet::sheet(app.look, |p| {
         let item = |of, size, on, message| item(of, size, ITEM, on, Some(message), p);
-        let mut row = widget::row::with_capacity(9).spacing(4).align_y(Alignment::Center);
+        let mut row = widget::row::with_capacity(9).spacing(GAP).align_y(Alignment::Center);
         if several {
             row = row.push(item(glyph::PREVIOUS, 16, false, Message::Previous));
         }
@@ -270,22 +314,26 @@ fn controls(app: &App) -> Element<'_, Message> {
         if several {
             row = row.push(item(glyph::NEXT, 16, false, Message::Next));
         }
-        row = row.push(widget::container(seek(app, p)).padding([0, 10]));
+        row = row.push(widget::container(seek(app, p)).padding([0.0, BAR_PAD]));
         row = row.push(item(volume_glyph(app.volume, app.muted), 16, false, Message::ToggleMute));
-        row = row.push(widget::container(volume(app, VOLUME_W, p)).padding(Padding { left: 6.0, ..Padding::ZERO }));
-        if app.media.as_ref().is_some_and(|m| m.audio.len() > 1 || !m.text.is_empty()) {
+        if room.volume {
+            row = row.push(widget::container(volume(app, VOLUME_W, p)).padding(Padding { left: VOLUME_GAP, ..Padding::ZERO }));
+        }
+        if room.tracks {
             row = row.push(item(glyph::TRACKS, 18, app.menu == Some(Menu::Tracks), Message::Menu(Some(Menu::Tracks))));
         }
-        let speed = text::text(format!("{}×", trim(app.speed)), Style::Body).font(text::tabular(Style::Body.font()));
-        let speed = widget::container(speed.wrapping(Wrapping::None)).padding([0, 9]);
-        let open = app.menu == Some(Menu::Speed);
-        row = row.push(plain(speed.into(), Length::Shrink, ITEM, open, Some(Message::Menu(Some(Menu::Speed))), p));
+        if room.speed {
+            let speed = text::text(speed, Style::Body).font(text::tabular(Style::Body.font()));
+            let speed = widget::container(speed.wrapping(Wrapping::None)).padding([0.0, SPEED_PAD]);
+            let open = app.menu == Some(Menu::Speed);
+            row = row.push(plain(speed.into(), Length::Shrink, ITEM, open, Some(Message::Menu(Some(Menu::Speed))), p));
+        }
         let screen = if app.fullscreen { glyph::WINDOWED } else { glyph::FULL };
         row = row.push(item(screen, 17, false, Message::ToggleFullscreen));
         widget::container(row).height(CONTROLS_H).align_y(Alignment::Center)
     })
     .corners(set.sheet.card_radius)
-    .padding([0, 10])
+    .padding([0.0, BAR_PAD])
     .width(Length::Fill);
     let bar = widget::container(widget::container(bar).max_width(CONTROLS_MAX_W)).center_x(Length::Fill);
     widget::mouse_area(bar).on_enter(Message::ControlsHover(true)).on_exit(Message::ControlsHover(false)).into()
@@ -592,6 +640,28 @@ mod tests {
         assert_eq!(left, right);
         // At the window's least width the title keeps some room.
         assert!(360.0 - left - right >= 80.0);
+    }
+
+    /// The bar of the controls leaves out what does not fit, and nothing else.
+    #[test]
+    fn the_controls_fit_every_width_down_to_the_least() {
+        // As wide as «1:02:05» and «1.25×», more or less.
+        let (time, speed) = (44.0, 34.0);
+        let at = |w: f32| Room::new(w, true, time, speed, true);
+        let order = |r: Room| usize::from(r.tracks) + usize::from(r.speed) + usize::from(r.volume);
+        assert_eq!(at(1024.0), Room { volume: true, speed: true, tracks: true });
+        assert_eq!(at(540.0), Room { volume: false, speed: true, tracks: true });
+        assert_eq!(at(360.0), Room { volume: false, speed: false, tracks: false });
+        for w in 360..1024 {
+            let r = at(w as f32);
+            assert!(order(r) <= order(at((w + 1) as f32)), "{w}");
+            assert!((!r.volume || r.speed) && (!r.speed || r.tracks), "{w}: {r:?}");
+        }
+        // What is always there fits the least window, with some seek bar.
+        let bar = 360.0 - 2.0 * MARGIN - 2.0 * BAR_PAD;
+        assert!(bar - 5.0 * (ITEM + GAP) - 2.0 * (time + SEEK_GAP) - 2.0 * BAR_PAD >= 16.0);
+        // A single file has no tracks and no neighbours: the volume stays longer.
+        assert!(Room::new(520.0, false, 28.0, 18.0, false).volume);
     }
 
     #[test]
