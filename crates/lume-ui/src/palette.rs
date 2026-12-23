@@ -1386,7 +1386,7 @@ impl Palette {
         }
         // Only a glyph is on this one.
         self.window.pressed = was.weakened(self.window.pressed, SEEN);
-        let plain = |ink: Color| was.on_plates(ink, &[Color::TRANSPARENT], READS, false);
+        let plain = |ink: Color| ink;
         self.fg_subtle = plain(self.fg_subtle);
         self.control.ink_3 = plain(self.control.ink_3);
         (self.danger, self.success, self.warn) = (plain(self.danger), plain(self.success), plain(self.warn));
