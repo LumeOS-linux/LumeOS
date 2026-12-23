@@ -83,6 +83,7 @@ fn main() -> cosmic::iced::Result {
         .size(cosmic::iced::Size::new(900.0, 700.0))
         .exit_on_close(false);
     let settings = lume_ui::settings(settings);
+    lume_ui::sidebar::init(<App as Application>::APP_ID);
     let done = cosmic::app::run::<App>(settings, Flags { paths });
     // A thread that waits for a disk keeps the process, and with it the name:
     // the next one is to open a window of its own.
@@ -185,6 +186,7 @@ pub enum Message {
     PopupDone(window::Id),
     /// A window's new width (the main one's places the ⋯ menu's popup).
     WindowWidth(window::Id, f32),
+    WindowMode(lume_ui::window_state::Mode),
     /// The popups' material (F70): its card at the theme's polarity and
     /// Popup transparency (`popup::material_of`), None while off.
     Material(Option<popup::Material>, Box<lume_ui::palette::Palette>),
@@ -1155,6 +1157,16 @@ impl Application for App {
         }
     }
 
+    /// In the set `nevoa` the bar and the sidebar, which may be clear, and the
+    /// page paint all of the window.
+    fn style(&self) -> Option<iced::theme::Style> {
+        self.look().nevoa.map(|p| iced::theme::Style {
+            background_color: cosmic::iced::Color::TRANSPARENT,
+            text_color: p.fg,
+            icon_color: p.fg,
+        })
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             event::listen_with(|event, status, window_id| match event {
@@ -1180,6 +1192,7 @@ impl Application for App {
             watch::subscription().map(Message::Watch),
             lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette), Box::new(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
+            lume_ui::window_state::subscription().map(Message::WindowMode),
         ];
         if self.close.is_open() {
             subscriptions.push(close::escape_subscription().map(Message::Close));
@@ -1503,6 +1516,7 @@ impl App {
                 return Task::batch([close, self.update(edit.message())]);
             }
             Message::PopupDone(id) => self.popup_done(id),
+            Message::WindowMode(mode) => lume_ui::sidebar::set_fullscreen(mode.fullscreen),
             Message::WindowWidth(id, width) => {
                 if self.core.main_window_id() == Some(id) {
                     self.window_width = width;
@@ -1510,6 +1524,7 @@ impl App {
             }
             Message::Material(material, palette) => {
                 self.palette = *palette;
+                lume_ui::sidebar::reload();
                 // An open popup menu draws with it from its next frame.
                 self.material = material.map(popup::Material::glass);
                 if material.is_none() {
@@ -1845,6 +1860,8 @@ mod tests {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let mut renderer = block_on(new).expect("tiny-skia renderer");
         let mut cache = Cache::default();
+        let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = tokio.enter();
         // The one with something to lose in front, and behind another.
         for texts in [&["typed\n"][..], &["", "typed\n"]] {
             let mut app = app_with_typed(texts);

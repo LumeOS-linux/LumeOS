@@ -275,7 +275,16 @@ impl Sidebar {
         let list = widget::container(nevoa::side_list(entries, look.focused, p))
             .padding([0.0, PAD, PAD, PAD])
             .width(Length::Fixed(WIDTH));
-        widget::container(lume_ui::scroll::thin(list).height(Length::Fill)).width(width).height(Length::Fill).clip(true).into()
+        let ground = lume_ui::sidebar::sheet(p, look.focused);
+        widget::container(lume_ui::scroll::thin(list).height(Length::Fill))
+            .width(width)
+            .height(Length::Fill)
+            .clip(true)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(ground)),
+                ..Default::default()
+            })))
+            .into()
     }
 
     fn places<'a>(&'a self, folder: &Path, depth: usize, current: Option<&Path>, entries: &mut Vec<Entry<'a>>) {

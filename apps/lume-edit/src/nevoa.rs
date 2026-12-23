@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
-use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container};
@@ -20,6 +19,7 @@ use lume_ui::relief::relief;
 use lume_ui::shell::button::{self, Kind as Means, Size, button, icon_button};
 use lume_ui::shell::menu::{self, Line, menu};
 use lume_ui::shell::{dialog, side, tabs, window};
+use lume_ui::sidebar as glass;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
 use lume_ui::tokens;
@@ -113,13 +113,13 @@ fn flat<'a, M: Clone + 'static>(content: Element<'a, M>, (width, height): (f32, 
 /// One of the bar's.
 fn tool<'a>(icon: Symbol, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
     let side = tokens::now().control.height;
-    flat(symbol(icon, size, Weight::Medium).into(), (side, side), on, press, p)
+    flat(symbol(icon, size, Style::Row.weight()).into(), (side, side), on, press, p)
 }
 
 /// A chevron for a button, which takes no character for its icon.
 fn chevron(left: bool) -> widget::icon::Handle {
-    const LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="#2e3436" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M10 3.2L5.2 8l4.8 4.8"/></svg>"##;
-    const RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="#2e3436" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M6 3.2L10.8 8 6 12.8"/></svg>"##;
+    const LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M10 3.2L5.2 8l4.8 4.8"/></svg>"##;
+    const RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M6 3.2L10.8 8 6 12.8"/></svg>"##;
     let mut icon = widget::icon::from_svg_bytes(if left { LEFT } else { RIGHT });
     icon.symbolic = true;
     icon
@@ -129,17 +129,20 @@ impl App {
     /// The window: its bar from side to side, under it the sidebar and the
     /// page, with `page`'s parts one under the other.
     pub(crate) fn nevoa_window<'a>(&'a self, page: Vec<Element<'a, Message>>, look: &Look, p: &Palette, now: Instant) -> Element<'a, Message> {
-        let beside = self.sidebar.width(now);
+        let (beside, focused) = (self.sidebar.width(now), self.lights.active);
+        // With the frame that draws them, and before they are made.
+        if let Some(id) = self.core.main_window_id() {
+            if beside > 0.0 { glass::declare(id, beside, focused) } else { glass::declare_bar(id, focused) }
+        }
         let page = window::page(widget::column::with_children(page), beside > 0.0, p);
         let under = widget::row::with_children(vec![self.sidebar.view(self.doc().path(), look, now), page]);
         let bar = self.nevoa_bar(p, beside);
-        let ground = p.window.page;
+        // Nothing under them all: it would cover the glass.
         let ink = p.fg;
         container(widget::column::with_children(vec![bar, under.height(Length::Fill).into()]))
             .width(Length::Fill)
             .height(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(ground)),
                 text_color: Some(ink),
                 icon_color: Some(ink),
                 ..Default::default()
@@ -149,6 +152,8 @@ impl App {
 
     fn nevoa_bar(&self, p: &Palette, beside: f32) -> Element<'_, Message> {
         let doc = self.doc();
+        // What the bar draws takes it by itself; this is what is put in it.
+        let (solid, p) = (*p, &glass::on_glass(p));
         let of_name = if self.lights.active { p.fg } else { p.fg_subtle };
         let mut name = widget::row::with_capacity(2).push(one_line(&doc.title, Style::Body, true).class(ink(of_name)));
         if doc.dirty {
@@ -176,7 +181,7 @@ impl App {
             tool(sym::ELLIPSIS, 15.0, menu, Message::MenuToggle, p),
         ])
         .spacing(2);
-        window::bar(self.lights, *p, |event| match event {
+        window::bar(self.lights, solid, |event| match event {
             window::Event::Lights(event) => Message::Lights(event),
             window::Event::Menu => Message::WindowMenu,
             window::Event::Drag => Message::Drag,
@@ -346,7 +351,7 @@ pub fn asks_to_lose<'a, M: Clone + 'static>(
 }
 
 fn notice_with<'a, M: Clone + 'static>(what: Cow<'a, str>, buttons: impl Iterator<Item = button::Button<'a, M>>, p: &Palette) -> Element<'a, M> {
-    let glyph = symbol(sym::EXCLAMATIONMARK_TRIANGLE, 14.0, Weight::Medium).class(ink(p.fg_subtle));
+    let glyph = symbol(sym::EXCLAMATIONMARK_TRIANGLE, 14.0, Style::Row.weight()).class(ink(p.fg_subtle));
     let said = buttons.fold(dialog::notice(what, *p).icon(glyph), |said, button| said.action(button.size(Size::Small)));
     container(said.view()).padding([6.0, SIDE]).into()
 }
@@ -409,12 +414,13 @@ pub enum Entry<'a> {
 }
 
 pub fn side_list<'a>(entries: Vec<Entry<'a>>, focused: bool, p: &Palette) -> Element<'a, Message> {
-    let glyph = |icon: Symbol, size: f32| symbol(icon, size, Weight::Medium).class(ink(p.fg));
+    let (solid, p) = (*p, &glass::on_glass(p));
+    let glyph = |icon: Symbol, size: f32| symbol(icon, size, Style::Row.weight()).class(ink(p.fg));
     let mut parts: Vec<Element<'a, Message>> = Vec::new();
     let mut places: Vec<side::Item<'a, Message>> = Vec::new();
     let flush = |places: &mut Vec<side::Item<'a, Message>>, parts: &mut Vec<Element<'a, Message>>| {
         if !places.is_empty() {
-            parts.push(side::list(std::mem::take(places), *p));
+            parts.push(side::list(std::mem::take(places), solid));
         }
     };
     for entry in entries {
@@ -446,7 +452,7 @@ pub fn side_list<'a>(entries: Vec<Entry<'a>>, focused: bool, p: &Palette) -> Ele
 /// is nothing), the way to all.
 pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a recent::Entry>, none: &'static str, p: &Palette) -> Element<'a, Message> {
     let set = tokens::now();
-    let glass = symbol(sym::MAGNIFYINGGLASS, 14.5, Weight::Medium).class(ink(p.fg_subtle));
+    let glass = symbol(sym::MAGNIFYINGGLASS, 14.5, Style::Row.weight()).class(ink(p.fg_subtle));
     let search = container(boxed(vec![glass.into(), search.into()], p)).padding([2.0, 2.0, 6.0, 2.0]);
     let above = search.width(Length::Fill);
     let mut lines: Vec<Line<'a, Message>> = Vec::new();
