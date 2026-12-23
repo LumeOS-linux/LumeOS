@@ -175,7 +175,11 @@ impl Skin {
     /// A link's button, at rest, under the pointer and pressed; its glyph.
     pub fn link(&self, linked: bool) -> ([Color; 3], Color) {
         let p = &self.look;
-        let ink = if linked { p.accent } else { self.faint() };
+        let ink = match linked {
+            true if self.drawn => p.mark(),
+            true => p.accent,
+            false => self.faint(),
+        };
         let fills = if self.drawn {
             let c = &p.control;
             [if linked { c.row_on } else { Color::TRANSPARENT }, if linked { c.row_on_hover } else { c.hover }, if linked { c.row_on_pressed } else { c.pressed }]

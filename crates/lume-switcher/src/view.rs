@@ -442,12 +442,12 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             let show_actions = selected || hovered;
             let thumb = c.thumb_box(host, i, geo.thumb_w, geo.thumb_h, skin.corners.thumb, 40.0, true, show_actions, 1.0);
 
-            let app_color = if e.minimized { look.fg_subtle } else { look.fg };
+            let app_color = if e.minimized { skin.subtle() } else { look.fg };
             let meta = widget::row::with_children(vec![
                 host.icon(i, 24.0, if e.minimized { 0.55 } else { 1.0 }),
                 widget::column::with_children(vec![
                     one_line(e.app.clone(), skin.letters.app, app_color).into(),
-                    one_line(e.title.clone(), skin.letters.title, look.fg_subtle).into(),
+                    one_line(e.title.clone(), skin.letters.title, skin.subtle()).into(),
                 ])
                 .spacing(1)
                 .width(Length::Fill)
@@ -618,10 +618,10 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
             }
 
             let letter = if selected { skin.letters.row_chosen } else { skin.letters.row_app };
-            let app_lbl = one_line(e.app.clone(), letter, if e.minimized { look.fg_subtle } else { look.fg });
+            let app_lbl = one_line(e.app.clone(), letter, if e.minimized { skin.subtle() } else { look.fg });
             let line_items: Vec<Element<'a, M>> = vec![
                 host.icon(i, 26.0, if e.minimized { 0.52 } else { 1.0 }),
-                widget::column::with_children(vec![app_lbl.into(), one_line(e.title.clone(), skin.letters.title, look.fg_subtle).into()])
+                widget::column::with_children(vec![app_lbl.into(), one_line(e.title.clone(), skin.letters.title, skin.subtle()).into()])
                     .spacing(1)
                     .width(Length::Fill)
                     .into(),
@@ -786,7 +786,7 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
                     host.icon(idx, 26.0, if e.minimized { 0.55 } else { 1.0 }),
                     widget::column::with_children(vec![
                         one_line(e.app.clone(), skin.letters.hero_app, look.fg).into(),
-                        one_line(e.title.clone(), skin.letters.hero_title, look.fg_subtle).into(),
+                        one_line(e.title.clone(), skin.letters.hero_title, skin.subtle()).into(),
                     ])
                     .spacing(1)
                     .width(Length::Fill)

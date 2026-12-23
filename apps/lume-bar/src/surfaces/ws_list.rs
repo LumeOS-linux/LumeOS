@@ -237,7 +237,7 @@ impl Surface for WsList {
                     self.render_icon(&c.class, 28.0, look.fg),
                     column![
                         skin.say(2, title, look.fg),
-                        skin.say(3, sub.into(), look.fg_subtle),
+                        skin.say(3, sub.into(), look.on_sheet().subtle_on(look.control.fill)),
                     ]
                     .spacing(1)
                     .width(Length::Fill),

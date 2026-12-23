@@ -294,6 +294,12 @@ impl Skin {
         !self.drawn
     }
 
+    /// The secondary ink on a window's tile: one for all of them, that reads on
+    /// the chosen one under the pointer, so it stays as the choice goes by.
+    pub fn subtle(&self) -> Color {
+        self.look.subtle_on(self.look.control.row_on_hover)
+    }
+
     /// The outline of the strip's window in the middle goes around it, not
     /// inside its edge.
     pub fn outlined(&self) -> bool {
@@ -570,6 +576,33 @@ mod tests {
                 // Clearer than that, lume-comp holds the worst end itself.
                 let (worst, other) = if dark { (now_w, now_b) } else { (now_b, now_w) };
                 assert!(other >= palette::SEEN && (opacity < 0.9 || worst >= palette::SEEN), "{rgb:06X}, dark {dark}, {opacity}");
+            }
+        }
+    }
+
+    /// The title of a window, on glass with the worst behind it.
+    #[test]
+    fn a_windows_title_reads_on_the_chosen_ones_grey() {
+        let set = tokens::now();
+        if !set.nevoa() {
+            for s in skins("hoje") {
+                assert_eq!(s.subtle(), s.look.fg_subtle);
+            }
+            return;
+        }
+        for (dark, opacity) in [true, false].into_iter().flat_map(|d| [0.86, 0.92_f32].map(|o| (d, o))) {
+            let base = Palette::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0).with_popup_material(Some(opacity));
+            let s = Skin::with(set, &base.popup_look(base.popup_tone()));
+            for at in [At::Grid, At::List, At::Strip(0)] {
+                for (chosen, hovered) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let Background::Color(plate) = s.tile(at, chosen, hovered, 1.0).fill.unwrap_or(Color::TRANSPARENT.into()) else { unreachable!() };
+                    let bg = s.look.card.bg;
+                    for behind in [Color::WHITE, Color::BLACK] {
+                        let ground = palette::atop(plate, palette::over(behind, bg, bg.a));
+                        let has = palette::contrast(s.subtle(), ground);
+                        assert!(has >= 4.5, "{at:?}, chosen {chosen}, pointer {hovered}, dark {dark}, {opacity}: {has:.2}");
+                    }
+                }
             }
         }
     }
