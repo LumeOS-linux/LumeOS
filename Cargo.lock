@@ -5883,6 +5883,7 @@ dependencies = [
  "libcosmic",
  "log",
  "lume-shell-core",
+ "lume-tokens",
  "lume-ui",
  "lume-wm",
  "tokio",

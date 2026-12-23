@@ -26,16 +26,27 @@ const RADIUS: f32 = 34.0;
 const PAD: f32 = 18.0;
 pub const AIR: f32 = 24.0;
 /// The surface: the card centered in it, room to grow (Details, a note).
-pub const SURFACE: (u32, u32) = ((CARD_WIDTH + 2.0 * AIR) as u32, 640);
+const SURFACE: (u32, u32) = ((CARD_WIDTH + 2.0 * AIR) as u32, 640);
+
+/// The size of the dialog's surface, in the drawing that is built in.
+pub fn surface() -> (u32, u32) {
+    if lume_ui::tokens::now().nevoa() { crate::view::SURFACE } else { SURFACE }
+}
+
+/// What the dialog's surface asks of the bar's room: the new drawing's sheet is
+/// in the middle of the whole screen, today's of what the bar leaves.
+pub fn exclusive_zone() -> i32 {
+    if lume_ui::tokens::now().nevoa() { -1 } else { 0 }
+}
 
 /// The most bullets (or echoed characters) the field shows: what fits.
 const FIELD_SHOWS: usize = 32;
 
-const LOCK_SVG: &[u8] = include_bytes!("../assets/lock_fill.svg");
-const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/chevron_right.svg");
-const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/chevron_down.svg");
-const CHECK_SVG: &[u8] = include_bytes!("../assets/check.svg");
-const ALERT_SVG: &[u8] = include_bytes!("../assets/exclamationmark_circle_fill.svg");
+pub(crate) const LOCK_SVG: &[u8] = include_bytes!("../assets/lock_fill.svg");
+pub(crate) const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/chevron_right.svg");
+pub(crate) const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/chevron_down.svg");
+pub(crate) const CHECK_SVG: &[u8] = include_bytes!("../assets/check.svg");
+pub(crate) const ALERT_SVG: &[u8] = include_bytes!("../assets/exclamationmark_circle_fill.svg");
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -43,6 +54,17 @@ pub enum Msg {
     Cancel,
     ToggleDetails,
     ToggleUsers,
+    Pick(usize),
+    /// The pointer came to this row of the list of users, or left it.
+    Over(usize, bool),
+}
+
+/// What Enter does, when no button took it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enter {
+    Submit,
+    /// Of the open list, the user in use: the list closes, and what is typed stays.
+    CloseUsers,
     Pick(usize),
 }
 
@@ -61,6 +83,9 @@ pub enum Key {
     /// Ctrl+V, Shift+Insert: the clipboard's text goes in (nothing comes out).
     Paste,
     Submit,
+    /// The arrows, in the list of users.
+    Up,
+    Down,
 }
 
 /// What the dialog says under the field.
@@ -77,6 +102,11 @@ pub struct Dialog {
     pub shown: Arc<Shown>,
     pub picked: usize,
     pub users_open: bool,
+    /// The row the arrows went to, in the open list of users: the one Enter
+    /// takes. The rows are not on Tab's way.
+    pub marked: Option<usize>,
+    /// The row under the pointer. It is only lit: a click takes it, not Enter.
+    pub over: Option<usize>,
     pub details_open: bool,
     /// What is typed: a fixed buffer, wiped on every way out.
     pub password: Secret,
@@ -88,7 +118,7 @@ pub struct Dialog {
     pub echo: bool,
     pub busy: bool,
     pub note: Option<Note>,
-    icon: Option<PathBuf>,
+    pub(crate) icon: Option<PathBuf>,
 }
 
 impl Dialog {
@@ -106,6 +136,8 @@ impl Dialog {
             shown,
             picked,
             users_open: false,
+            marked: None,
+            over: None,
             details_open: false,
             password: Secret::field(),
             checking: 0,
@@ -127,7 +159,58 @@ impl Dialog {
         self.busy = false;
     }
 
+    /// An arrow: opens the list of users, or goes to the next of its rows.
+    /// Today's drawing shows no such row, so there it does nothing.
+    pub fn step(&mut self, down: bool) -> bool {
+        let users = self.shown.identities.len();
+        if self.busy || users < 2 || !lume_ui::tokens::now().nevoa() {
+            return false;
+        }
+        self.marked = Some(if self.users_open {
+            let by = if down { 1 } else { users - 1 };
+            (self.marked.unwrap_or(self.picked) + by) % users
+        } else {
+            self.picked
+        });
+        self.users_open = true;
+        true
+    }
+
+    /// Opens or closes the list of users, with no row marked.
+    pub fn show_users(&mut self, open: bool) {
+        self.users_open = open;
+        self.marked = None;
+        self.over = None;
+    }
+
+    /// The pointer came to a row of the list, or left it: going up, it comes to
+    /// the next one before it has left this one.
+    pub fn pointed(&mut self, at: usize, on: bool) {
+        if on {
+            self.over = Some(at);
+        } else if self.over == Some(at) {
+            self.over = None;
+        }
+    }
+
+    /// The one row that is lit: with the arrows in use, the one Enter takes.
+    pub fn lit(&self) -> Option<usize> {
+        self.marked.or(self.over)
+    }
+
+    pub fn enter(&self) -> Enter {
+        match self.marked.filter(|_| self.users_open) {
+            None => Enter::Submit,
+            Some(at) if at == self.picked => Enter::CloseUsers,
+            Some(at) => Enter::Pick(at),
+        }
+    }
+
     pub fn view<'a>(&'a self, look: &Palette, offset_x: f32) -> Element<'a, Msg> {
+        // The drawing of `view.rs`. What follows is today's, whole, until it goes.
+        if lume_ui::tokens::now().nevoa() {
+            return crate::view::view(self, look, offset_x);
+        }
         let fg = look.fg;
         let subtle = look.fg_subtle;
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
@@ -325,9 +408,13 @@ impl Dialog {
             }
             Key::Erase => self.password.pop(),
             Key::EraseAll => self.password.wipe(),
-            Key::Paste | Key::Submit => return false,
+            Key::Paste | Key::Submit | Key::Up | Key::Down => return false,
         }
         let changed = self.password.chars() != before;
+        if changed {
+            // Typing is in the field again, and Enter sends what is there.
+            self.marked = None;
+        }
         if changed && matches!(self.note, Some(Note::Refused(_))) {
             self.note = None;
         }
@@ -657,7 +744,7 @@ fn centered<'a>(t: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
         .into()
 }
 
-fn glyph<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
+pub(crate) fn glyph<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
     svg(svg::Handle::from_memory(bytes))
         .width(size)
         .height(size)
@@ -944,7 +1031,7 @@ mod tests {
         let look = Palette::new(true, Color::WHITE, 1.0);
         let new = <cosmic::Renderer as Headless>::new(Font::DEFAULT, 14.0.into(), Some("tiny-skia"));
         let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
-        let size = Size::new(SURFACE.0 as f32, SURFACE.1 as f32);
+        let size = Size::new(surface().0 as f32, surface().1 as f32);
         let mut ui = UserInterface::build(dialog.view(&look, 0.0), size, Cache::default(), &mut renderer);
         let style = Style { icon_color: Color::WHITE, text_color: Color::WHITE, scale_factor: 1.0 };
         ui.draw(&mut renderer, &cosmic::theme::system_dark(), &style, mouse::Cursor::Unavailable);
