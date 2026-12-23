@@ -22,6 +22,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_shell_core::media::{self, Command, Loop, Player};
+use lume_ui::text::Style;
 use lume_ui::{anim, palette};
 
 use super::clipboard::picker::Skin;
@@ -352,7 +353,7 @@ impl Surface for Media {
 
         let mut meta_col: Vec<Element<'a, Msg>> = vec![
             text(title_str.to_string())
-                .size(lume_ui::text::px(if nevoa() { 13.0 } else { 14.0 }))
+                .size(if nevoa() { Style::Headline.size() } else { lume_ui::text::px(14.0) })
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
@@ -369,10 +370,10 @@ impl Surface for Media {
         }
         if !identity_str.is_empty() && identity_str != artist_str {
             let (source_fg, source_px) =
-                if nevoa() { (look.fg_subtle, 10.0) } else { (palette::over(look.card.bg, look.fg_subtle, 0.7), 9.0) };
+                if nevoa() { (look.fg_subtle, Style::Footnote.size()) } else { (palette::over(look.card.bg, look.fg_subtle, 0.7), lume_ui::text::px(9.0)) };
             meta_col.push(
                 text(identity_str.to_string())
-                    .size(lume_ui::text::px(source_px))
+                    .size(source_px)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(source_fg))
                     .into(),
