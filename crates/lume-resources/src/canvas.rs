@@ -28,7 +28,8 @@ pub enum SparkSeries {
 
 /// History sparkline (`Sparkline.qml` inside `MetricTile.qml`):
 /// 2 px rounded stroke and a soft vertical fill clipped cleanly to the tile's
-/// bottom corner radius (`corner_radius`).
+/// bottom corner radius (`corner_radius`). A line as low as a corner goes up
+/// along it, or, with `ends_at_corners`, stops there.
 pub fn sparkline<'a, M: 'a>(
     points: &'a [SamplePoint],
     series: SparkSeries,
@@ -37,6 +38,7 @@ pub fn sparkline<'a, M: 'a>(
     fill: [f32; 2],
     corner_radius: f32,
     height: f32,
+    ends_at_corners: bool,
 ) -> Element<'a, M> {
     Canvas::new(SparklineProgram {
         points,
@@ -45,6 +47,7 @@ pub fn sparkline<'a, M: 'a>(
         color,
         fill,
         corner_radius,
+        ends_at_corners,
     })
     .width(Length::Fill)
     .height(Length::Fixed(height))
@@ -59,6 +62,34 @@ struct SparklineProgram<'a> {
     /// How much of the colour is under the line, at the top and at the bottom.
     fill: [f32; 2],
     corner_radius: f32,
+    ends_at_corners: bool,
+}
+
+/// The parts of the line through `pts` that are over `floor`, each cut where
+/// it goes under.
+fn over(pts: &[Point], floor: impl Fn(f32) -> f32) -> Vec<Vec<Point>> {
+    let shown = |p: &Point| p.y <= floor(p.x) + 0.01;
+    let mut parts: Vec<Vec<Point>> = Vec::new();
+    let mut part: Vec<Point> = Vec::new();
+    for (i, &p) in pts.iter().enumerate() {
+        if let Some(&q) = i.checked_sub(1).and_then(|j| pts.get(j)).filter(|q| shown(q) != shown(&p)) {
+            // From the end that shows to the one that does not.
+            let (mut at, mut under) = if shown(&q) { (q, p) } else { (p, q) };
+            for _ in 0..12 {
+                let half = Point::new((at.x + under.x) / 2.0, (at.y + under.y) / 2.0);
+                *(if shown(&half) { &mut at } else { &mut under }) = half;
+            }
+            part.push(at);
+        }
+        if shown(&p) {
+            part.push(p);
+        } else {
+            parts.push(std::mem::take(&mut part));
+        }
+    }
+    parts.push(part);
+    parts.retain(|p| p.len() > 1);
+    parts
 }
 
 impl SparklineProgram<'_> {
@@ -113,6 +144,8 @@ impl<M> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SparklineProgram
         };
 
         let mut pts: Vec<Point> = Vec::with_capacity(self.points.len());
+        let mut free: Vec<Point> = Vec::with_capacity(self.points.len());
+        let floor = |x: f32| (bottom_y(x) - line_w / 2.0).max(line_w / 2.0);
         for p in self.points {
             if p.t_ms < start_t {
                 continue;
@@ -120,8 +153,8 @@ impl<M> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SparklineProgram
             let x = (((p.t_ms - start_t) / self.span_ms) as f32 * w).clamp(0.0, w);
             let v = self.value(p).clamp(0.0, 1.0);
             let raw_y = line_w / 2.0 + (1.0 - v) * usable_h;
-            let max_y = (bottom_y(x) - line_w / 2.0).max(line_w / 2.0);
-            pts.push(Point::new(x, raw_y.min(max_y)));
+            pts.push(Point::new(x, raw_y.min(floor(x))));
+            free.push(Point::new(x, raw_y));
         }
 
         if pts.len() < 2 {
@@ -170,10 +203,13 @@ impl<M> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SparklineProgram
             .add_stop(1.0, Color { a: self.fill[1], ..self.color });
         frame.fill(&area, Fill::from(Gradient::Linear(grad)));
 
+        let parts = if self.ends_at_corners { over(&free, floor) } else { vec![pts] };
         let line = Path::new(|b| {
-            b.move_to(first);
-            for &p in &pts[1..] {
-                b.line_to(p);
+            for part in &parts {
+                b.move_to(part[0]);
+                for &p in &part[1..] {
+                    b.line_to(p);
+                }
             }
         });
         frame.stroke(
@@ -400,4 +436,36 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Path {
         Size::new(w, h),
         Radius { top_left: tl, top_right: tr, bottom_right: br, bottom_left: bl },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A floor of 20 that rises to 10 in a corner of 10 at each end of 100.
+    fn floor(x: f32) -> f32 {
+        20.0 - (10.0 - x).max(x - 90.0).max(0.0)
+    }
+
+    #[test]
+    fn a_low_line_ends_at_the_corners_and_never_climbs_them() {
+        let low: Vec<Point> = (0..=50).map(|i| Point::new(i as f32 * 2.0, 20.0)).collect();
+        let parts = over(&low, floor);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].iter().all(|p| p.y == 20.0), "flat to its ends: {parts:?}");
+        let (first, last) = (parts[0][0].x, parts[0][parts[0].len() - 1].x);
+        assert!((first - 10.0).abs() < 0.1 && (last - 90.0).abs() < 0.1, "{first} {last}");
+    }
+
+    #[test]
+    fn a_line_over_the_corners_is_whole_and_one_that_dips_in_comes_back() {
+        let high: Vec<Point> = (0..=50).map(|i| Point::new(i as f32 * 2.0, 5.0)).collect();
+        assert_eq!(over(&high, floor), vec![high.clone()]);
+        // Down in the right corner, and up again before the end.
+        let dips = [(80.0, 5.0), (94.0, 19.0), (100.0, 5.0)].map(|(x, y)| Point::new(x, y));
+        let parts = over(&dips, floor);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts.iter().flatten().all(|p| p.y <= floor(p.x) + 0.02));
+        assert!(over(&[], floor).is_empty());
+    }
 }
