@@ -140,8 +140,8 @@ mod tests {
         for (visual, dark, want) in [
             ("hoje", true, ["38383D/1.00", "38383D/1.00", "45454A/1.00", "2E2E33/1.00", "F5F7FC/1.00", "98A0B0/1.00"]),
             ("hoje", false, ["E8E8EB/1.00", "E8E8EB/1.00", "D9D9DB/1.00", "CCCCCF/1.00", "1D1D1F/1.00", "636770/1.00"]),
-            ("nevoa", true, ["FFFFFF/0.15", "FFFFFF/0.10", "FFFFFF/0.19", "FFFFFF/0.10", "F4F4F2/1.00", "C6C8CD/1.00"]),
-            ("nevoa", false, ["FFFFFF/1.00", "F3F3F5/1.00", "FFFFFF/1.00", "F3F3F5/1.00", "1A1B1E/1.00", "4C4E54/1.00"]),
+            ("nevoa", true, ["FFFFFF/0.08", "FFFFFF/0.08", "FFFFFF/0.13", "FFFFFF/0.19", "F4F4F2/1.00", "C6C8CD/1.00"]),
+            ("nevoa", false, ["14161E/0.06", "14161E/0.06", "14161E/0.10", "14161E/0.15", "1A1B1E/1.00", "4C4E54/1.00"]),
         ] {
             let set = lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set;
             let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);

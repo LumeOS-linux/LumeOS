@@ -508,7 +508,7 @@ mod tests {
 
     /// The plate is told from the sheet, and what is written on it reads: on
     /// glass over white and over black, and on the solid sheet. In the dark it
-    /// is as it was, a raised control.
+    /// is a veil too, of the ink.
     #[test]
     fn in_the_light_the_lit_line_is_seen_on_its_sheet() {
         use crate::palette::{contrast, over};
@@ -538,7 +538,8 @@ mod tests {
         }
         let dark = Palette::of(&set, true, accent(true), 1.0, true);
         let l = lit(&set, &dark, false);
-        assert_eq!((l.plate, l.pressed, l.raised), ([dark.control.top, dark.control.base], [dark.control.top, dark.control.base], true));
+        let veil = |a: f32| [Color { a, ..dark.fg }; 2];
+        assert_eq!((l.plate, l.pressed, l.raised), (veil(0.13), veil(0.19), false));
     }
 
     #[test]
