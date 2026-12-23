@@ -337,6 +337,7 @@ impl Look {
         } else {
             let ink = Color::from_rgba(0.078, 0.094, 0.129, 0.94);
             let edge = Color::from_rgba(0.06, 0.09, 0.16, 0.14);
+            let selected = Color::from_rgba(1.0, 1.0, 1.0, 0.56);
             Self {
                 dark: false,
                 blur_active,
@@ -350,8 +351,8 @@ impl Look {
                 pill_active_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.86),
                 pill_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.12),
                 tile_hover: Color::from_rgba(1.0, 1.0, 1.0, 0.36),
-                tile_selected: Color::from_rgba(1.0, 1.0, 1.0, 0.56),
-                tile_selected_lit: Color::from_rgba(1.0, 1.0, 1.0, 0.56),
+                tile_selected: selected,
+                tile_selected_lit: selected,
                 tile_selected_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.22),
                 tile_fallback_bg: Color::from_rgba(0.82, 0.85, 0.90, 0.92),
                 icon_shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.24),
