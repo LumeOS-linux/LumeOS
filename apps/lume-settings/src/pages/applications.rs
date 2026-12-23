@@ -12,9 +12,11 @@ use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Subscription, Task, mouse};
 use cosmic::widget;
+use lume_ui::text::Style;
 use lume_ui::virtual_list;
 
 use super::{Ctx, PageScroll};
+use crate::look::Look;
 use crate::sections::Section;
 use crate::icons::glyph;
 use crate::widgets::{self, DARK_CARD_SURFACE, badge, card_pad, card_raw, fill, group, label, page, text, text_button};
@@ -22,6 +24,11 @@ use lume_settings_core::apps::{self, DesktopEntry};
 
 /// Uniform row height inside the Installed card: 1 px divider (blank above row 0) + 44 px button.
 const APP_ROW_H: f32 = 45.0;
+
+/// The same in the look there is: in the new one a row of any card, its rule on it.
+fn app_row_h() -> f32 {
+    if widgets::nevoa() { lume_ui::tokens::now().group.row_min_h } else { APP_ROW_H }
+}
 
 pub struct Page {
     entries: Vec<DesktopEntry>,
@@ -134,7 +141,7 @@ impl Page {
         }
         let count = self.filtered.len();
         let visible_y = scroll.past(self.list_top.get());
-        let range = virtual_list::compute_range(count, APP_ROW_H, 0.0, 0.0, self.list_state.slack(), visible_y, vh);
+        let range = virtual_list::compute_range(count, app_row_h(), 0.0, 0.0, self.list_state.slack(), visible_y, vh);
         let pool_len = virtual_list::compute_pool_len(self.list_state.pool_len(), range.len(), self.list_state.slack());
         self.list_state.apply(virtual_list::Update { range, pool_len });
     }
@@ -244,6 +251,9 @@ impl Page {
         let look = &ctx.look;
 
         let search = widgets::search_field("Search applications", &self.query, Msg::Query, look);
+        if widgets::nevoa() {
+            return self.new_list(search, look);
+        }
 
         let chevron = || glyph::<Msg>("chevron_right", 16.0, look.fg_subtle);
         let about_defaults = widget::column::with_children(vec![
@@ -281,7 +291,7 @@ impl Page {
             };
             let vlist = virtual_list::virtual_list(&self.list_state, count, APP_ROW_H, Msg::ListRange, |i| {
                 let e = &self.entries[self.filtered[i]];
-                let sub = if e.generic_name.is_empty() { e.comment.as_str() } else { e.generic_name.as_str() };
+                let sub = Self::about(e);
                 let mut names = widget::column::with_capacity(2).push(label(e.name.as_str(), 13.0, look.fg));
                 if !sub.is_empty() {
                     names = names.push(label(sub, 11.0, look.fg_subtle));
@@ -331,6 +341,79 @@ impl Page {
         ])
     }
 
+    /// What is under an app's name.
+    fn about(e: &DesktopEntry) -> &str {
+        if e.generic_name.is_empty() { e.comment.as_str() } else { e.generic_name.as_str() }
+    }
+
+    fn new_list<'a>(&'a self, search: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
+        let chevron = || glyph::<Msg>("chevron_right", 11.0, look.fg_subtle);
+        let row_h = app_row_h();
+        let sub = "Choose which apps open links, files and media";
+        let link = widgets::row("Default Apps", Some(sub.into()), chevron(), look);
+        // By the pointer alone, as today: Tab goes from the search to the apps.
+        let link = widgets::hover_bg(widgets::line_least(link, row_h), look.palette.control.fill, lume_ui::tokens::now().group.radius);
+        let link = widget::mouse_area(link).interaction(mouse::Interaction::Pointer).on_press(Msg::GotoDefaults);
+
+        let count = self.filtered.len();
+        let title = if count == 0 { "Installed".to_string() } else { format!("Installed · {count}") };
+        let list = if count == 0 {
+            widgets::empty_line(if self.loaded { "No applications match the search" } else { "Loading…" }, look)
+        } else {
+            let inset = lume_ui::tokens::now().group.row_pad[1];
+            let rows = virtual_list::virtual_list(&self.list_state, count, row_h, Msg::ListRange, |i| {
+                let e = &self.entries[self.filtered[i]];
+                let icon = widget::icon::icon(self.icon(&e.icon)).size(24);
+                let row = widgets::lead_row(icon, e.name.as_str(), Some(Self::about(e).into()), chevron(), look);
+                let row = widgets::line_button(widgets::line(row, row_h), widgets::line_corners(i, count), Some(Msg::Open(e.id.clone())), look);
+                if i == 0 { row } else { widgets::top_divider(row, inset, inset, look.row_divider) }
+            });
+            widgets::bounds_y_spy(rows.into(), self.list_top.clone())
+        };
+        let installed = widget::column::with_children(vec![widgets::group_title_owned(title, look), widgets::card_flush(list, look)])
+            .spacing(lume_ui::tokens::now().group.title_gap)
+            .padding([0, 0, 8, 0]);
+        page(vec![search, widgets::card_flush(link, look), installed.into()])
+    }
+
+    /// One app, in the new look.
+    fn new_detail<'a>(&'a self, back: Element<'a, Msg>, e: &'a DesktopEntry, sub: String, look: &Look) -> Element<'a, Msg> {
+        let t = lume_ui::tokens::now();
+        let name = text::<Msg>(e.name.as_str(), Style::Title2.token(t).size, look.fg, widgets::WEIGHT_TITLE).wrapping(Wrapping::None);
+        let words = widget::column::with_children(vec![
+            name.into(),
+            widgets::styled::<Msg>(sub, Style::Subheadline, false, look.fg_subtle).wrapping(Wrapping::None).into(),
+        ])
+        .spacing(2);
+        let head = widget::row::with_children(vec![
+            widget::icon::icon(self.icon(&e.icon)).size(48).into(),
+            widget::container(words).width(Length::Fill).clip(true).into(),
+            text_button("Launch").view(Some(Msg::Launch), look),
+        ])
+        .spacing(t.group.row_gap)
+        .align_y(Alignment::Center);
+
+        let mimes = unique_mimes(e);
+        let types = if mimes.is_empty() {
+            widgets::card_lines(vec![widgets::empty_line("This app doesn't declare any file types", look)], look)
+        } else {
+            let rows = mimes.into_iter().map(|m| {
+                let end: Element<'a, Msg> = if self.defaults.get(&m).is_some_and(|d| *d == e.id) {
+                    badge("Default", 7.0, 20.0, 1.0, look)
+                } else {
+                    text_button("Set as default").view(Some(Msg::SetDefault(m.clone())), look)
+                };
+                widgets::row(m, None, end, look)
+            });
+            widgets::card(rows.collect(), look)
+        };
+        page(vec![
+            back,
+            widgets::card_lines(vec![widgets::line_least(head, 76.0)], look),
+            widget::container(group("Opens these file types", types, look)).padding([0, 0, 8, 0]).into(),
+        ])
+    }
+
     fn detail<'a>(&'a self, e: &'a DesktopEntry, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let back = widget::mouse_area(
@@ -345,10 +428,13 @@ impl Page {
         .interaction(mouse::Interaction::Pointer)
         .on_press(Msg::Back);
 
-        let generic = if e.generic_name.is_empty() { e.comment.as_str() } else { e.generic_name.as_str() };
+        let generic = Self::about(e);
         // The desktop file's name, as the QML's ids are.
         let file = format!("{}.desktop", e.id);
         let sub = if generic.is_empty() { file } else { format!("{generic} · {file}") };
+        if widgets::nevoa() {
+            return self.new_detail(back.into(), e, sub, look);
+        }
         let head = card_raw(
             widget::container(
                 widget::row::with_children(vec![
