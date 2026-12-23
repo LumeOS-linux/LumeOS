@@ -115,12 +115,17 @@ fn panel(look: &Look, p: &power::State, pct: i32) -> Element<'static, Msg> {
     }
     charge.push(figures(format!("{pct}%"), TextStyle::Body, true, look.fg));
     let charge = widget::row::with_children(charge).spacing(4).align_y(Alignment::Center);
+    // At a large letter it takes two lines.
+    let large = lume_ui::text::scale() > 1.0;
     let source = lume_ui::text::styled(source_line(p), TextStyle::Subheadline, false)
-        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+        .wrapping(if large { cosmic::iced::widget::text::Wrapping::Word } else { cosmic::iced::widget::text::Wrapping::None })
         .class(cosmic::style::Text::Color(look.fg_subtle));
     let mut col = vec![
         kit::head(look, "Battery", Some(charge.into())),
-        container(source).padding(Padding { top: 4.0, right: PAD, bottom: 10.0, left: PAD }).height(30).align_y(Alignment::Center).into(),
+        container(source).padding(Padding { top: 4.0, right: PAD, bottom: 10.0, left: PAD })
+            .height(if large { Length::Shrink } else { Length::Fixed(30.0) })
+            .align_y(Alignment::Center)
+            .into(),
         kit::rule(look),
         kit::heading(look, "Energy Mode".into(), None),
     ];

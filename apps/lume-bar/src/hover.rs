@@ -38,7 +38,11 @@ pub fn set_animated(on: bool) {
 /// `content` over a veil of `color` (its resting opacity when hovered) with
 /// corners of `radius`, drawn at the content's bounds.
 pub fn veil<'a, M: 'a>(content: impl Into<Element<'a, M>>, color: Color, radius: f32) -> Veil<'a, M> {
-    Veil { content: content.into(), color, pressed: None, radius, enabled: true }
+    Veil { content: content.into(), color, pressed: None, radius, inset: 0.0, enabled: true }
+}
+
+fn inset(r: Rectangle, by: f32) -> Rectangle {
+    Rectangle { x: r.x + by, width: (r.width - 2.0 * by).max(0.0), ..r }
 }
 
 pub struct Veil<'a, M> {
@@ -46,6 +50,8 @@ pub struct Veil<'a, M> {
     color: Color,
     pressed: Option<Color>,
     radius: f32,
+    /// How far in from the content's sides it is drawn.
+    inset: f32,
     enabled: bool,
 }
 
@@ -54,6 +60,12 @@ impl<M> Veil<'_, M> {
     /// fade: a press is answered in the same frame.
     pub fn pressed(mut self, color: Color) -> Self {
         self.pressed = Some(color);
+        self
+    }
+
+    /// Drawn `inset` in from the content's sides, all of which still answers.
+    pub fn inset(mut self, inset: f32) -> Self {
+        self.inset = inset;
         self
     }
 
@@ -241,7 +253,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Veil<'_, M> {
         if tint.a > 0.0 {
             renderer.fill_quad(
                 renderer::Quad {
-                    bounds: layout.bounds(),
+                    bounds: inset(layout.bounds(), self.inset),
                     border: Border { radius: self.radius.into(), ..Default::default() },
                     ..Default::default()
                 },
@@ -297,6 +309,13 @@ mod tests {
         assert!(f.running(t0 + ms(500) + IN));
         assert_eq!(f.value(t0 + ms(500) + OUT), 0.0);
         assert!(!f.running(t0 + ms(500) + OUT));
+    }
+
+    #[test]
+    fn its_plate_is_in_from_the_sides_only() {
+        let row = Rectangle { x: 0.0, y: 24.0, width: 276.0, height: 24.0 };
+        assert_eq!(inset(row, 6.0), Rectangle { x: 6.0, width: 264.0, ..row });
+        assert_eq!(inset(row, 0.0), row);
     }
 
     #[test]
