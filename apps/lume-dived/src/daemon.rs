@@ -3285,6 +3285,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
             Some((what, false)) => format!("{why} {what} Confira na tela e peça só o que falta, com o nome da janela."),
             None => format!("{why} Diga o pedido de novo, com o nome da janela."),
         }),
+        // A long request, whose actions are not in the record: only that something went out is known.
+        LOST if st.proof.acts().is_empty() => st.proof.what_went(st.sent()).map(|(what, _)| format!("{why} {what} Confira na tela antes de pedir de novo.")),
         _ => None,
     });
     let front = in_front(&st.wm_state).map(|w| w.id.clone());
@@ -3733,7 +3735,6 @@ async fn start_prompt_turn(
         // Deep: the model works through Dive's MCP tools.
         let times = { shared_clone.lock().await.times.clone() };
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
-        let mut used_a_tool = false;
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
         let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
@@ -3749,7 +3750,6 @@ async fn start_prompt_turn(
                 // Said before the next tool was used, and maybe turned down: only the last message is the answer.
                 TurnEvent::Delta(_) => {}
                 TurnEvent::Step(step) => {
-                    used_a_tool |= step.kind == "tool";
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
                 TurnEvent::Spent(spent) => {
@@ -3767,7 +3767,7 @@ async fn start_prompt_turn(
                         summary
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
-                        long_failure(&summary, used_a_tool)
+                        long_failure(&summary, st.proof.what_went(st.sent()).is_some())
                     } else {
                         not_done(STOPPED, None)
                     };
@@ -3878,6 +3878,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("dive_open takes no arguments", "o Dive abre apps só pelo nome, sem comandos junto"),
     ("the alias '", "esse apelido precisa ser o nome de um app, e não um comando"),
     ("screen capture ", "não consegui ver a tela"),
+    ("failed to spawn grim: No such file", "falta o programa grim, que tira a foto da tela"),
     ("already done: ", "o Dive já tinha feito isso, e nada mudou"),
     ("NOT done: ", "o Dive já tinha tentado isso, sem sucesso"),
     ("stopped: ", "foram tentativas demais"),
@@ -3899,6 +3900,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
     (NO_ACCOUNT, CLAUDE_FAILED),
 ];
+/// For an error that nobody thought of. See [`without_words`].
+const NO_WORDS: &str = "algo não saiu como o esperado";
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
@@ -3971,7 +3974,34 @@ fn in_plain_words(error: &str) -> &'static str {
     } else if error.starts_with('\'') && error.ends_with("or an alias the user saved") {
         "o Dive não tem permissão para abrir esse app"
     } else {
-        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or("algo não saiu como o esperado", |(_, words)| words)
+        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or(NO_WORDS, |(_, words)| words)
+    }
+}
+
+/// The line for the log when `part` of a request failed with an error the user reads as [`NO_WORDS`]: without it
+/// nobody could tell why. What stands in quotes may be of a page, and stays out with all between the first quote and
+/// the last: a name may have quotes in it too.
+fn without_words(part: &str, error: &str) -> Option<String> {
+    const MOST: usize = 200;
+    if in_plain_words(error) != NO_WORDS {
+        return None;
+    }
+    let quote = |c: char| "\"'`“”‘’«»".contains(c);
+    let clean = match (error.find(quote), error.char_indices().rfind(|(_, c)| quote(*c))) {
+        (Some(from), Some((to, last))) => {
+            // One alone may have lost its other end.
+            let rest = if from == to { "" } else { &error[to + last.len_utf8()..] };
+            format!("{}«…»{rest}", &error[..from])
+        }
+        _ => error.to_string(),
+    };
+    let clean: String = clean.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MOST).collect();
+    Some(format!("lume-dived: the Fast {part} failed: {clean}"))
+}
+
+fn log_without_words(part: &str, error: &str) {
+    if let Some(line) = without_words(part, error) {
+        log::warn!("{line}");
     }
 }
 
@@ -4177,10 +4207,10 @@ fn model_failure(error: &str) -> String {
 const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
 
 /// The same for a long request. What its tools did stays done, so asking again may do it twice.
-fn long_failure(error: &str, used_a_tool: bool) -> String {
+fn long_failure(error: &str, sent: bool) -> String {
     if crate::refusal::is_cut(error) {
         format!("A ligação com o Claude caiu no meio. {MAYBE_DONE}")
-    } else if used_a_tool {
+    } else if sent {
         format!("{} {MAYBE_DONE}", model_failure(error))
     } else {
         model_failure(error)
@@ -5604,6 +5634,7 @@ async fn run_claude_skydive_loop(
                 f
             }
             Err(err) => {
+                log_without_words("picture", &err);
                 end = Some((false, log.ended_by(&err, &shared.lock().await.proof)));
                 break;
             }
@@ -5807,6 +5838,10 @@ async fn run_claude_skydive_loop(
             let window = log.slow_window.take().filter(|_| kind == Kind::Window);
             Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect(), in_menu: log.in_menu }
         });
+        if let Err(Halted::End(error) | Halted::Retry { error, .. }) = &result {
+            let kind = shared.lock().await.proof.acts().last().map(|act| act.kind);
+            log_without_words(&kind.map_or("plan".into(), |kind| format!("{kind:?} step")), error);
+        }
         match result {
             Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
@@ -14391,11 +14426,13 @@ sys.stdin.read()
         }
     }
 
-    /// A long request to a `claude` that says these lines and ends.
-    async fn long_request_that_ends(name: &str, lines: &[Value]) -> (usize, bool, String) {
+    /// A long request to a `claude` that says these lines and ends. Before that `acts` go out.
+    async fn long_request_that_ends(name: &str, acts: Vec<Value>, lines: &[Value]) -> (usize, bool, String) {
         let said: String = lines.iter().map(|line| format!("echo '{line}'; ")).collect();
-        let claude = FakeCli::saying(name, &format!("read -r l; {said}"));
-        let (sock, _) = fake_comp(name, "ok");
+        let mark = std::env::temp_dir().join(format!("lume-dived-long-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&mark);
+        let claude = FakeCli::saying(name, &format!("read -r l; while [ ! -e '{}' ]; do sleep 0.02; done; {said}", mark.display()));
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
         let shared = acting(&sock);
         let mut events = {
             let mut st = shared.lock().await;
@@ -14403,29 +14440,76 @@ sys.stdin.read()
             st.events_tx.subscribe()
         };
         assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        let many = acts.len();
+        if many > 0 {
+            let request = ClientRequest::McpSteps { steps: acts, reason: None, coord_space: Some("global".into()) };
+            let reply = dispatch_request(request, &shared).await;
+            assert!(reply.ok, "{reply:?}");
+        }
+        assert_eq!(inputs(&seen), many, "what went out");
+        fs::write(&mark, "").unwrap();
         let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+        let _ = fs::remove_file(&mark);
         (claude.count(), ok, summary)
     }
 
     #[tokio::test]
     async fn a_long_request_never_begins_again_and_says_that_a_part_may_be_done() {
-        let tool = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "mcp__lume-dive__dive_act_batch", "input": {} }] } });
+        let click = || vec![json!({ "type": "click", "x": 50, "y": 50 })];
+        let tool = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "mcp__lume-dive__dive_see", "input": {} }] } });
         let failed = |said: &str| json!({ "type": "result", "is_error": true, "result": said });
         let cut = "A ligação com o Claude caiu no meio. Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
         for (at, said) in ["API Error: Connection closed mid-response.", "Unable to connect to API (ConnectionRefused)"].into_iter().enumerate() {
-            for (used, lines) in [("tool", vec![tool.clone(), failed(said)]), ("none", vec![failed(said)])] {
-                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), &lines).await, (1, false, cut.into()), "{said}");
+            for (used, acts) in [("click", click()), ("none", vec![])] {
+                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), acts, &[failed(said)]).await, (1, false, cut.into()), "{said}");
             }
         }
         let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
         let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
-        assert_eq!(long_request_that_ends("long-room", &[failed(no_room)]).await, (1, false, told.into()));
         let part = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
-        assert_eq!(long_request_that_ends("long-room-tool", &[tool.clone(), failed(no_room)]).await, (1, false, format!("{told} {part}")));
+        assert_eq!(long_request_that_ends("long-room", vec![], &[tool, failed(no_room)]).await, (1, false, told.into()), "it only looked");
+        assert_eq!(long_request_that_ends("long-room-click", click(), &[failed(no_room)]).await, (1, false, format!("{told} {part}")));
         // words that nobody here knows, as another version of `claude` may use
-        let (asked, ok, summary) = long_request_that_ends("long-unknown-tool", &[tool, failed("Zebra: the quasar left the building")]).await;
+        let (asked, ok, summary) = long_request_that_ends("long-unknown-click", click(), &[failed("Zebra: the quasar left the building")]).await;
         assert_eq!((asked, ok), (1, false));
         assert!(summary.ends_with(part) && !summary.contains("Zebra"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_that_lost_the_screen_says_that_a_part_may_be_done() {
+        let (sock, _) = fake_comp("long-lost", "ok");
+        for (sent, told) in [(false, LOST.to_string()), (true, format!("{LOST} Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo."))] {
+            let shared = acting(&sock);
+            let mut st = shared.lock().await;
+            st.proof = Proof::from(st.sent());
+            (st.turn_open, st.stopped_by) = (true, Some(LOST));
+            if sent {
+                st.went_out();
+            }
+            let turn = st.turns;
+            assert_eq!(end_turn(&mut st, turn, false, "x"), Some(false));
+            assert_eq!(st.status.last_message.as_deref(), Some(told.as_str()));
+        }
+    }
+
+    #[test]
+    fn an_error_without_words_goes_to_the_log_without_what_was_on_the_screen() {
+        for (error, line) in [
+            ("failed to spawn grim: Permission denied (os error 13)", "failed to spawn grim: Permission denied (os error 13)"),
+            ("element is odd: \"Saldo de \"Zebra\" 9\" after it", "element is odd: «…» after it"),
+            ("the user's page 'Zebra' broke", "the user«…» broke"),
+            ("cut in “Zebra", "cut in «…»"),
+            ("one\ntwo", "one two"),
+        ] {
+            let error = format!("odd: {error}");
+            assert_eq!(without_words("Click step", &error), Some(format!("lume-dived: the Fast Click step failed: odd: {line}")));
+        }
+        let long = without_words("picture", &format!("odd {}", "ç".repeat(900))).unwrap();
+        assert!(long.chars().count() < 250, "{long}");
+        for known in ["failed to spawn grim: No such file or directory (os error 2)", STOPPED, "capture blocked: the private window 'Zebra' is in the picture"] {
+            assert_eq!(without_words("picture", known), None, "{known}");
+        }
+        assert_eq!(not_done("failed to spawn grim: No such file or directory (os error 2)", None), "Não consegui: falta o programa grim, que tira a foto da tela.");
     }
 
     #[tokio::test]
