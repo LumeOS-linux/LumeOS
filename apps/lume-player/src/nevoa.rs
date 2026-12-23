@@ -149,19 +149,20 @@ fn icon<'a>(of: &'static [u8], size: u16) -> Element<'a, Message> {
 fn plain<'a>(content: Element<'a, Message>, width: Length, height: f32, on: bool, message: Option<Message>, p: Palette) -> Element<'a, Message> {
     let set = tokens::now();
     let radius = set.control.radius_small;
-    let ink = match (&message, on) {
-        (None, _) => p.off(p.fg, set.control.disabled),
-        (_, true) => p.mark(),
-        _ => p.fg,
+    let (c, look) = (p.control, button::Look::new(button::Kind::Chosen, &p));
+    // The accent is for a sign only: words have to be read.
+    let (ink, sign) = match (&message, on) {
+        (None, _) => (p.off(p.fg, set.control.disabled), p.off(p.fg, set.control.disabled)),
+        (_, true) => (look.ink, look.icon),
+        _ => (p.fg, p.fg),
     };
-    let c = p.control;
-    let rest = on.then_some(c.row_on);
-    let (hover, pressed) = if on { (c.row_on_hover, c.row_on_pressed) } else { (c.fill, c.pressed) };
+    let rest = on.then_some(look.rest[0]);
+    let (hover, pressed) = if on { (look.hover[0], look.pressed[0]) } else { (c.fill, c.pressed) };
     let style = move |fill: Option<Color>| widget::button::Style {
         background: fill.map(Background::Color),
         border_radius: radius.into(),
         text_color: Some(ink),
-        icon_color: Some(ink),
+        icon_color: Some(sign),
         ..Default::default()
     };
     let content = widget::container(content).width(width).height(height).align_x(Alignment::Center).align_y(Alignment::Center);
