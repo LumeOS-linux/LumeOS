@@ -13,11 +13,13 @@ use crate::palette::Palette;
 use crate::relief::Relief;
 use crate::shell::button::{self, lifted};
 use crate::shell::lift::Lift;
+use crate::sidebar::on_glass;
 use crate::text::{self, Style};
 use crate::tokens;
 
 /// The places one under the other.
 pub fn list<'a, M: Clone + 'static>(items: Vec<Item<'a, M>>, palette: Palette) -> Element<'a, M> {
+    let palette = on_glass(&palette);
     let items = items.into_iter().map(|i| i.view(palette)).collect::<Vec<Element<'a, M>>>();
     widget::column::with_children(items).spacing(tokens::now().side.between).into()
 }
@@ -25,7 +27,7 @@ pub fn list<'a, M: Clone + 'static>(items: Vec<Item<'a, M>>, palette: Palette) -
 /// What the places under it are.
 pub fn title<'a, M: 'a>(words: impl Into<Cow<'a, str>>, palette: Palette) -> Element<'a, M> {
     let [top, x, bottom] = tokens::now().side.title_pad;
-    let words = text::styled(words.into(), Style::Subheadline, true).class(cosmic::style::Text::Color(palette.fg_subtle));
+    let words = text::styled(words.into(), Style::Subheadline, true).class(cosmic::style::Text::Color(on_glass(&palette).fg_subtle));
     container(words).padding(Padding { top, right: x, bottom, left: x }).into()
 }
 
@@ -97,7 +99,7 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
     }
 
     pub fn view(self, p: Palette) -> Element<'a, M> {
-        let set = tokens::now();
+        let (set, p) = (tokens::now(), on_glass(&p));
         let (t, c) = (&set.side, p.control);
         let name = text::styled(self.label, Style::Row, self.chosen)
             .wrapping(Wrapping::None)
@@ -120,7 +122,7 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
             s.icon_color = Some(p.fg);
             if drop {
                 s.background = Some(Background::Color(c.chosen));
-                (s.border_width, s.border_color) = (t.drop_w, p.accent);
+                (s.border_width, s.border_color) = (t.drop_w, p.edge_accent());
             } else if focused {
                 button::ring(&mut s, set, &p);
             }
