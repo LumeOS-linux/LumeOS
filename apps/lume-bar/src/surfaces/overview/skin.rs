@@ -1,0 +1,246 @@
+//! How the overview's pieces look. The one place of it that knows there are
+//! two looks ([`Skin::of`]): the view only asks. Today's goes away with
+//! `hoje`.
+
+use cosmic::iced::Color;
+use lume_shell_core::overview as ov;
+use lume_ui::text::Style;
+use lume_ui::tokens;
+
+use crate::Look;
+
+/// A plate: its fill, its line and how wide this is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Face {
+    pub fill: Color,
+    pub line: Color,
+    pub line_w: f32,
+}
+
+impl Face {
+    const fn new(fill: Color, line: Color, line_w: f32) -> Face {
+        Face { fill, line, line_w }
+    }
+}
+
+/// What a box of the grid is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plot {
+    /// With a window on it.
+    Busy,
+    /// A workspace, or the special one, with nothing on it.
+    Free,
+    /// The «+».
+    Add,
+}
+
+/// A column's card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Apart,
+    /// Linked, and a click under the pointer would bring it on screen.
+    Coming,
+    /// Linked and on screen.
+    Shown,
+}
+
+/// The number of a box, by what is on that workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Badge {
+    Focused,
+    OnScreen,
+    /// Nothing there: it does not exist yet.
+    Faint,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+pub struct Skin {
+    look: Look,
+    drawn: bool,
+}
+
+fn at(a: f32, c: Color) -> Color {
+    Color { a, ..c }
+}
+
+impl Skin {
+    pub fn of(look: &Look) -> Skin {
+        Skin { look: *look, drawn: tokens::now().nevoa() }
+    }
+
+    /// Today's veil: the ink of the theme, this opaque.
+    fn veil(&self, a: f32) -> Color {
+        if self.look.dark { at(a, Color::WHITE) } else { at(a * 0.75, Color::BLACK) }
+    }
+
+    /// The faintest ink.
+    pub fn faint(&self) -> Color {
+        let p = &self.look;
+        if self.drawn { p.control.ink_3 } else { at(p.fg_subtle.a * 0.7, p.fg_subtle) }
+    }
+
+    fn line(&self) -> Color {
+        if self.drawn { self.look.control.line } else { self.veil(0.14) }
+    }
+
+    pub fn column(&self, state: Column) -> Face {
+        if self.drawn {
+            let c = &self.look.control;
+            return match state {
+                Column::Shown => Face::new(c.fill_2, c.ink_3, 1.0),
+                Column::Coming => Face::new(c.fill_2, c.line, 1.0),
+                Column::Apart => Face::new(c.fill, Color::TRANSPARENT, 0.0),
+            };
+        }
+        match state {
+            Column::Shown => Face::new(self.veil(0.085), self.veil(0.32), 1.0),
+            Column::Coming => Face::new(self.veil(0.06), self.line(), 1.0),
+            Column::Apart => Face::new(self.veil(0.03), Color::TRANSPARENT, 0.0),
+        }
+    }
+
+    pub fn column_radius(&self) -> f32 {
+        if self.drawn { tokens::now().card.radius } else { ov::BOX_ROUND + ov::GAP }
+    }
+
+    /// A box's corners, on one of `w` by `h`.
+    pub fn box_radius(&self, w: f32, h: f32) -> f32 {
+        if self.drawn { tokens::now().control.radius.min(w / 2.0).min(h / 2.0) } else { ov::box_radius(w, h) }
+    }
+
+    pub fn window_radius(&self) -> f32 {
+        if self.drawn { tokens::now().control.radius } else { super::WIN_RADIUS }
+    }
+
+    /// `lit`: under the pointer, or picked with the keys.
+    pub fn fill(&self, what: Plot, lit: bool) -> Color {
+        let p = &self.look;
+        match (what, lit) {
+            (_, true) if self.drawn => p.control.fill_2,
+            (_, true) => p.button_hover,
+            (Plot::Add, _) => Color::TRANSPARENT,
+            (Plot::Busy, _) if self.drawn => p.plate,
+            (Plot::Free, _) if self.drawn => p.control.fill,
+            (Plot::Busy, _) => self.veil(0.045),
+            (Plot::Free, _) => p.button,
+        }
+    }
+
+    /// A box's edge, over its windows.
+    pub fn edge(&self, focused: bool, on_screen: bool, hovered: bool) -> Face {
+        let p = &self.look;
+        let line = if focused || on_screen {
+            p.accent
+        } else if hovered {
+            p.fg_subtle
+        } else {
+            self.line()
+        };
+        // Drawn, the box itself is brighter under the pointer.
+        let wash = if hovered && !self.drawn { self.veil(0.05) } else { Color::TRANSPARENT };
+        Face::new(wash, line, if focused { 2.0 } else { 1.0 })
+    }
+
+    /// Around the box the keys picked.
+    pub fn halo(&self) -> Face {
+        let ink = self.look.fg;
+        Face::new(Color::TRANSPARENT, if self.drawn { ink } else { at(0.85, ink) }, 2.0)
+    }
+
+    /// The line around a window.
+    pub fn window(&self, hovered: bool) -> Face {
+        let line = if self.drawn { self.line() } else { self.veil(0.32) };
+        if hovered { Face::new(Color::TRANSPARENT, self.look.accent, 2.0) } else { Face::new(Color::TRANSPARENT, line, 1.0) }
+    }
+
+    /// Under a window with no capture yet.
+    pub fn backing(&self) -> Color {
+        if self.drawn { at(1.0, self.look.card.bg) } else { self.look.button_hover }
+    }
+
+    /// A link's button, at rest, under the pointer and pressed; its glyph.
+    pub fn link(&self, linked: bool) -> ([Color; 3], Color) {
+        let p = &self.look;
+        let ink = if linked { p.accent } else { self.faint() };
+        let fills = if self.drawn {
+            let c = &p.control;
+            [if linked { c.fill_2 } else { Color::TRANSPARENT }, c.fill, c.fill_2]
+        } else if linked {
+            [self.veil(0.16), self.veil(0.24), self.veil(0.17)]
+        } else {
+            [Color::TRANSPARENT, self.veil(0.09), self.veil(0.17)]
+        };
+        (fills, ink)
+    }
+
+    /// A box's number: its plate and its ink.
+    pub fn badge(&self, what: Badge) -> (Face, Color) {
+        let p = &self.look;
+        let ground = at(if self.drawn { 1.0 } else { 0.85 }, p.card.bg);
+        let none = Color::TRANSPARENT;
+        match what {
+            Badge::Focused => (Face::new(p.accent, none, 0.0), if self.drawn { p.control.on_accent } else { p.fg_on_accent }),
+            Badge::OnScreen => (Face::new(ground, p.accent, 1.0), p.accent),
+            Badge::Faint => (Face::new(none, none, 0.0), self.faint()),
+            Badge::Other => (Face::new(ground, none, 0.0), p.fg),
+        }
+    }
+
+    /// Its inset at the sides.
+    pub fn badge_pad(&self) -> u16 {
+        if self.drawn { 5 } else { 4 }
+    }
+
+    /// What an empty box, a row's name or its size says.
+    pub fn say<'a>(&self, s: impl Into<std::borrow::Cow<'a, str>> + 'a, small: bool, ink: Color) -> lume_ui::text::Text<'a> {
+        let style = if small { Style::Footnote } else { Style::Callout };
+        let t = if self.drawn {
+            lume_ui::text::text(s, style)
+        } else {
+            // The same sizes, with the font's own line.
+            cosmic::widget::text(s).size(style.size())
+        };
+        t.class(cosmic::style::Text::Color(ink))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skins() -> Vec<(bool, Skin, Skin)> {
+        [true, false]
+            .map(|dark| {
+                let look = Look::new(dark, Color::from_rgb8(0x41, 0x49, 0xBE), 1.0);
+                (dark, Skin { look, drawn: false }, Skin { look, drawn: true })
+            })
+            .into()
+    }
+
+    #[test]
+    fn today_a_box_is_as_it_was() {
+        for (dark, today, _) in skins() {
+            let veil = |a: f32| if dark { Color::from_rgba(1.0, 1.0, 1.0, a) } else { Color::from_rgba(0.0, 0.0, 0.0, a * 0.75) };
+            assert_eq!(today.fill(Plot::Busy, false), veil(0.045));
+            assert_eq!(today.fill(Plot::Free, false), today.look.button);
+            assert_eq!(today.edge(false, false, true), Face::new(veil(0.05), today.look.fg_subtle, 1.0));
+            assert_eq!(today.column(Column::Shown), Face::new(veil(0.085), veil(0.32), 1.0));
+            assert_eq!(today.window(false).line, veil(0.32));
+            assert_eq!(today.box_radius(300.0, 200.0), ov::BOX_ROUND);
+        }
+    }
+
+    #[test]
+    fn the_focused_box_the_shown_ones_and_the_rest_are_told_apart() {
+        for (_, today, drawn) in skins() {
+            for skin in [today, drawn] {
+                let [focused, shown, rest] = [(true, true), (false, true), (false, false)].map(|(f, s)| skin.edge(f, s, false));
+                assert_eq!((focused.line_w, shown.line_w, focused.line), (2.0, 1.0, shown.line));
+                assert_ne!(shown.line, rest.line);
+                assert_ne!(skin.badge(Badge::Focused), skin.badge(Badge::OnScreen));
+                assert_ne!(skin.badge(Badge::OnScreen), skin.badge(Badge::Other));
+            }
+        }
+    }
+}

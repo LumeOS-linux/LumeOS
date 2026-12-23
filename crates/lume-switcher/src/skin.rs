@@ -1,0 +1,440 @@
+//! How the card's pieces look: their corners, their letters, and the colours
+//! of a window's tile, of the labels and of the small round buttons. The one
+//! place of this crate that knows there are two looks ([`Skin::of`]): the
+//! views only ask it. Today's goes away with `hoje`.
+
+use cosmic::iced::core::text::LineHeight;
+use cosmic::iced::{Background, Color, Font, Pixels, Shadow, Vector};
+use cosmic::widget::text;
+use lume_ui::palette::{self, Palette};
+use lume_ui::text::Style;
+use lume_ui::tokens::{self, Set};
+
+/// The letters of one piece of text, at the scale 1 of Text size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Letter {
+    size: f32,
+    /// Its line's height (today's leave it to the font).
+    line: Option<f32>,
+    /// None: the interface's.
+    font: Option<Font>,
+}
+
+impl Letter {
+    fn today(size: f32, font: Option<Font>) -> Letter {
+        Letter { size, line: None, font }
+    }
+
+    fn style(set: &Set, style: Style, strong: bool) -> Letter {
+        let t = style.token(set);
+        Letter { size: t.size, line: Some(t.line), font: Some(if strong { style.font_emphasized() } else { style.font() }) }
+    }
+
+    /// `s` in these letters and this ink.
+    pub fn say<'a>(self, s: impl Into<std::borrow::Cow<'a, str>> + 'a, ink: Color) -> lume_ui::text::Text<'a> {
+        let t = text(s).size(Pixels(lume_ui::text::px(self.size))).class(cosmic::style::Text::Color(ink));
+        let t = match self.font {
+            Some(font) => t.font(font),
+            None => t,
+        };
+        match self.line {
+            Some(line) => t.line_height(LineHeight::Absolute(Pixels(lume_ui::text::px(line).round()))),
+            None => t,
+        }
+    }
+}
+
+/// Every text of the card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Letters {
+    pub tag: Letter,
+    pub scope: Letter,
+    pub count: Letter,
+    pub hint: Letter,
+    pub hint_strong: Letter,
+    /// The footer's only line, with no window.
+    pub nothing: Letter,
+    pub empty: Letter,
+    pub key: Letter,
+    /// A window's app and title under its picture.
+    pub app: Letter,
+    pub title: Letter,
+    /// The same in a list's row, and in the one chosen.
+    pub row_app: Letter,
+    pub row_chosen: Letter,
+    /// The large ones: beside the preview, and the strip's middle window.
+    pub preview_app: Letter,
+    pub preview_title: Letter,
+    pub hero_app: Letter,
+    pub hero_title: Letter,
+    pub near: Letter,
+    pub far: Letter,
+    /// Under the icons.
+    pub caption: Letter,
+    pub caption_title: Letter,
+    pub chip: Letter,
+    pub chip_over: Letter,
+    pub badge: Letter,
+    pub showing: Letter,
+}
+
+/// The corners.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Corners {
+    pub card: f32,
+    pub tile: f32,
+    pub thumb: f32,
+    pub icon: f32,
+    pub row: f32,
+    pub preview: f32,
+    /// The strip's windows, from the middle one out, and their pictures.
+    pub strip: [f32; 3],
+    pub strip_thumb: [f32; 3],
+}
+
+/// A plate: its fill, its line and what it casts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Face {
+    pub fill: Option<Background>,
+    pub line: Color,
+    pub line_w: f32,
+    pub shadow: Shadow,
+}
+
+impl Face {
+    fn plain(fill: Color, line: Color, line_w: f32) -> Face {
+        Face { fill: (fill.a > 0.0).then_some(Background::Color(fill)), line, line_w, shadow: Shadow::default() }
+    }
+
+    pub fn style(self, radius: f32) -> cosmic::widget::container::Style {
+        cosmic::widget::container::Style {
+            background: self.fill,
+            border: cosmic::iced::Border { radius: radius.into(), width: self.line_w, color: self.line },
+            shadow: self.shadow,
+            ..Default::default()
+        }
+    }
+
+    pub fn class<'a>(self, radius: f32) -> cosmic::style::Container<'a> {
+        cosmic::style::Container::Custom(Box::new(move |_| self.style(radius)))
+    }
+}
+
+/// A label's plate, its ink, its corners and its insets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Chip {
+    pub face: Face,
+    pub ink: Color,
+    pub radius: f32,
+    pub pad: [f32; 2],
+}
+
+/// What a label over a picture says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// The workspace.
+    Place,
+    /// «min», where the window is; and «Minimized», in full.
+    Min(At),
+    Minimized,
+    /// How many windows.
+    Count,
+}
+
+/// Where a window's plate is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    Grid,
+    Icons,
+    List,
+    /// How far from the middle of the strip.
+    Strip(usize),
+}
+
+/// Where a quick action's button is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    Picture,
+    Icon,
+    Row,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Skin {
+    look: Palette,
+    drawn: bool,
+    pub letters: Letters,
+    pub corners: Corners,
+    /// The strip's far windows are faded whole, or only what is in them.
+    pub fades_plate: bool,
+}
+
+/// An ink at an opacity.
+fn at(a: f32, c: Color) -> Color {
+    Color { a, ..c }
+}
+
+impl Skin {
+    pub fn of(look: &Palette) -> Skin {
+        Skin::with(tokens::now(), look)
+    }
+
+    pub fn with(set: &Set, look: &Palette) -> Skin {
+        if set.nevoa() { Skin::nevoa(set, look) } else { Skin::today(look) }
+    }
+
+    fn nevoa(set: &Set, look: &Palette) -> Skin {
+        let l = |style, strong| Letter::style(set, style, strong);
+        let (name, title) = (l(Style::Callout, true), l(Style::Subheadline, false));
+        let (large, label) = (l(Style::Headline, false), l(Style::Footnote, true));
+        // The sheet's, the menu's and the card's come with 3b (F95).
+        let (sheet, control) = (set.card.radius, set.control.radius);
+        Skin {
+            look: *look,
+            drawn: true,
+            letters: Letters {
+                tag: l(Style::Subheadline, true),
+                scope: large,
+                count: l(Style::Callout, false),
+                hint: title,
+                hint_strong: l(Style::Subheadline, true),
+                nothing: title,
+                empty: l(Style::Body, false),
+                key: title,
+                app: name,
+                title,
+                row_app: name,
+                row_chosen: name,
+                preview_app: large,
+                preview_title: title,
+                hero_app: large,
+                hero_title: title,
+                near: l(Style::Subheadline, true),
+                far: label,
+                caption: l(Style::Title3, true),
+                caption_title: l(Style::Callout, false),
+                chip: label,
+                chip_over: label,
+                badge: label,
+                showing: l(Style::Footnote, false),
+            },
+            corners: Corners {
+                card: sheet,
+                tile: set.card.plate_radius,
+                thumb: control,
+                icon: set.card.plate_radius,
+                row: control,
+                preview: control,
+                strip: [set.card.plate_radius; 3],
+                strip_thumb: [control; 3],
+            },
+            fades_plate: false,
+        }
+    }
+
+    fn today(look: &Palette) -> Skin {
+        let (plain, semibold) = (None, Some(cosmic::font::semibold()));
+        let l = Letter::today;
+        let (small, title) = (l(11.0, plain), l(11.5, plain));
+        Skin {
+            look: *look,
+            drawn: false,
+            letters: Letters {
+                tag: l(11.0, semibold),
+                scope: l(13.0, semibold),
+                count: l(12.0, plain),
+                hint: small,
+                hint_strong: l(11.0, semibold),
+                nothing: title,
+                empty: l(13.0, plain),
+                key: l(10.0, semibold),
+                app: l(12.5, semibold),
+                title: small,
+                row_app: l(12.5, plain),
+                row_chosen: l(12.5, semibold),
+                preview_app: l(14.0, semibold),
+                preview_title: title,
+                hero_app: l(13.5, semibold),
+                hero_title: title,
+                near: l(11.5, semibold),
+                far: l(10.5, semibold),
+                caption: l(14.5, semibold),
+                caption_title: l(12.0, plain),
+                chip: l(10.5, semibold),
+                chip_over: l(10.0, semibold),
+                badge: l(10.5, Some(cosmic::font::bold())),
+                showing: l(10.5, plain),
+            },
+            corners: Corners {
+                card: crate::geo::CARD_RADIUS,
+                tile: crate::geo::TAHOE_CARD_RADIUS,
+                thumb: crate::geo::TAHOE_THUMB_RADIUS,
+                icon: 20.0,
+                row: 11.0,
+                preview: 14.0,
+                strip: [18.0, 14.0, 12.0],
+                strip_thumb: [13.0, 9.0, 8.0],
+            },
+            fades_plate: true,
+        }
+    }
+
+    /// The selection ring; today's glows.
+    pub fn ring(&self) -> Face {
+        let ring = Face::plain(Color::TRANSPARENT, self.look.accent, crate::geo::RING_W);
+        if self.drawn {
+            return ring;
+        }
+        Face { shadow: Shadow { color: at(0.24, self.look.accent), offset: Vector::new(0.0, 4.0), blur_radius: 14.0 }, ..ring }
+    }
+
+    /// A hairline of today's: the ink of the theme, this opaque.
+    fn hair(&self, a: f32) -> Color {
+        at(a, if self.look.dark { Color::WHITE } else { Color::BLACK })
+    }
+
+    /// The plate of a window: the chosen one, the one under the pointer, or
+    /// any other.
+    pub fn tile(&self, place: At, chosen: bool, hovered: bool, fade: f32) -> Face {
+        let p = &self.look;
+        if self.drawn {
+            // On the grid the outline is the ring's, that slides.
+            let line = if chosen && place != At::Grid { (p.accent, crate::geo::RING_W) } else { (Color::TRANSPARENT, 0.0) };
+            let fill = match (chosen, hovered) {
+                (true, _) => p.control.chosen,
+                (_, true) => p.control.fill_2,
+                _ if matches!(place, At::Icons | At::List) => Color::TRANSPARENT,
+                _ => p.plate,
+            };
+            return Face::plain(fill, line.0, line.1);
+        }
+        match place {
+            At::Grid if chosen => Face::plain(palette::over(p.plate, p.accent_soft, 0.72), p.accent_outline, 1.0),
+            At::Grid => Face::plain(if hovered { p.plate_hover } else { p.plate }, self.hair(0.08), 1.0),
+            At::Icons if chosen => Face::plain(p.accent_soft, p.accent, 2.0),
+            At::Icons if hovered => Face::plain(p.plate_hover, p.accent_outline, 1.0),
+            At::List if chosen => Face::plain(p.accent_soft, p.accent, 1.5),
+            At::List if hovered => Face::plain(p.plate_hover, Color::TRANSPARENT, 0.0),
+            At::Icons | At::List => Face::plain(Color::TRANSPARENT, Color::TRANSPARENT, 0.0),
+            At::Strip(0) => Face {
+                shadow: Shadow { color: at(0.30, p.accent), offset: Vector::new(0.0, 8.0), blur_radius: 22.0 },
+                ..Face::plain(palette::over(p.plate, p.accent_soft, 0.55), p.accent, 2.0)
+            },
+            At::Strip(_) if hovered => Face::plain(p.plate_hover, p.accent_outline, 1.0),
+            At::Strip(_) => Face::plain(at(p.plate.a * fade, p.plate), self.hair(0.08 * fade), 1.0),
+        }
+    }
+
+    /// The box under a picture.
+    pub fn picture(&self) -> Color {
+        if self.drawn { self.look.control.fill } else { palette::over(self.look.card.bg, self.look.button, 0.85) }
+    }
+
+    /// The line around the list's preview.
+    pub fn preview_line(&self) -> Color {
+        if self.drawn { Color::TRANSPARENT } else { self.hair(0.11) }
+    }
+
+    /// A label over a picture or beside a name.
+    pub fn over(&self, what: Over) -> Chip {
+        let p = &self.look;
+        if self.drawn {
+            let solid = at(1.0, p.card.bg);
+            let (fill, ink) = match what {
+                Over::Place => (solid, p.fg),
+                // `warn` comes with 3b (F95).
+                Over::Min(_) | Over::Minimized => (solid, p.fg),
+                Over::Count => (p.accent, p.control.on_accent),
+            };
+            return self.chip_of(Face::plain(fill, Color::TRANSPARENT, 0.0), ink);
+        }
+        let (fill, ink) = match what {
+            Over::Place => (Color::from_rgba(0.07, 0.08, 0.11, 0.72), at(0.94, Color::WHITE)),
+            Over::Min(_) | Over::Minimized => {
+                let opacity = match what {
+                    Over::Min(At::Icons) => 0.85,
+                    Over::Min(At::List) => 0.78,
+                    Over::Minimized => 0.80,
+                    _ => 0.82,
+                };
+                (Color::from_rgba(0.75, 0.52, 0.12, opacity), Color::WHITE)
+            }
+            Over::Count => (p.accent, p.fg_on_accent),
+        };
+        Chip { face: Face::plain(fill, Color::TRANSPARENT, 0.0), ink, radius: 6.0, pad: [2.0, 6.0] }
+    }
+
+    /// A quiet label.
+    pub fn chip(&self) -> Chip {
+        let p = &self.look;
+        if self.drawn {
+            return self.chip_of(Face::plain(p.control.fill, Color::TRANSPARENT, 0.0), p.fg);
+        }
+        Chip { face: Face::plain(p.plate, self.hair(0.10), 1.0), ink: p.fg_subtle, radius: 7.0, pad: [2.5, 7.0] }
+    }
+
+    /// The header's: the keys that opened it.
+    pub fn tag(&self) -> Chip {
+        let p = &self.look;
+        if self.drawn {
+            // On the glass, the soft plate has the common ink on it.
+            return self.chip_of(Face::plain(p.control.chosen, Color::TRANSPARENT, 0.0), p.fg);
+        }
+        Chip { face: Face::plain(p.accent_soft, p.accent_outline, 1.0), ink: p.accent, radius: 8.0, pad: [3.0, 8.0] }
+    }
+
+    fn chip_of(&self, face: Face, ink: Color) -> Chip {
+        Chip { face, ink, radius: tokens::now().control.radius_tiny, pad: [2.0, 8.0] }
+    }
+
+    /// The count on an icon, and how high it is.
+    pub fn badge(&self) -> (Face, f32) {
+        let p = &self.look;
+        if self.drawn {
+            return (Face::plain(p.accent, Color::TRANSPARENT, 0.0), 16.0);
+        }
+        (Face::plain(p.accent, p.card.bg, 1.5), 20.0)
+    }
+
+    /// A key in the footer.
+    pub fn key(&self) -> Chip {
+        let p = &self.look;
+        if self.drawn {
+            return Chip { pad: [3.0, 6.0], ..self.chip_of(Face::plain(p.control.top, Color::TRANSPARENT, 0.0), p.fg) };
+        }
+        Chip { face: Face::plain(p.plate, self.hair(0.14), 1.0), ink: p.fg, radius: 5.0, pad: [2.0, 6.0] }
+    }
+
+    /// The quick actions' buttons are of one size, or of one for each place.
+    pub fn action_size(&self, spot: Spot) -> f32 {
+        match spot {
+            _ if self.drawn => 24.0,
+            Spot::Picture => 24.0,
+            Spot::Icon => 20.0,
+            Spot::Row => 22.0,
+        }
+    }
+
+    /// A quick action's button, and the ink of its symbol.
+    pub fn action(&self, closes: bool, hot: bool) -> (Face, Color) {
+        let p = &self.look;
+        let lit = if closes { p.danger } else { p.accent };
+        if self.drawn {
+            let solid = at(1.0, p.card.bg);
+            return match (hot, closes) {
+                (true, true) => (Face::plain(p.danger, Color::TRANSPARENT, 0.0), solid),
+                (true, false) => (Face::plain(p.accent, Color::TRANSPARENT, 0.0), p.control.on_accent),
+                _ => (Face::plain(solid, p.control.line, 1.0), p.fg),
+            };
+        }
+        if hot {
+            return (Face::plain(lit, lit, 1.0), p.fg_on_accent);
+        }
+        let (rest, line) = if p.dark {
+            (Color::from_rgba(0.11, 0.12, 0.16, 0.82), at(0.14, Color::WHITE))
+        } else {
+            (Color::from_rgba(0.98, 0.98, 1.0, 0.88), at(0.35, Color::WHITE))
+        };
+        (Face::plain(rest, line, 1.0), p.fg)
+    }
+}
