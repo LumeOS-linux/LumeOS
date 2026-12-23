@@ -4180,9 +4180,12 @@ mod popover_tests {
         reg.sound.host.keyboard_on = true;
         let back = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
         assert!(back.keys.contains(&(snd, false)), "turned back from: {:?}", back.keys);
+        // In the new look a card that left comes back in a layer of its own.
+        let again = reg.wifi.host.id().unwrap();
+        assert_eq!(again != wifi, kit::nevoa());
         reg.wifi.host.keyboard_on = true;
         let close = asked(reg.close("wifi"));
-        assert!(close.keys.contains(&(wifi, false)), "closed: {:?}", close.keys);
+        assert!(close.keys.contains(&(again, false)), "closed: {:?}", close.keys);
         TEST_MOVES.set(None);
     }
 
