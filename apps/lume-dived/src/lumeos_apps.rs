@@ -98,6 +98,9 @@ pub(crate) const LINES: &str = "refused: the editor of LumeOS does not say where
 /// The button of the editor that throws a text away.
 pub(crate) const LOSES: &str = "refused: that button of the editor throws away what is not saved, and the user did not say so in this request. They press it";
 /// The most that a question shows. A longer text is refused and never cut: the end says what it does.
+/// The editor does not say what is selected, and a key would write over it.
+pub(crate) const KEEPS_THE_TEXT: &str = "refused: the user did not ask to replace, erase or copy the whole text, so the Dive does not select all of it. Write with type_text alone, at the cursor or after Ctrl+End";
+
 const MOST_SHOWN: usize = TEXT_MAX;
 pub(crate) const TOO_LONG: &str = "refused: a text of more than 140 characters does not fit in the question that writing in Settings needs. The user writes it";
 
@@ -141,7 +144,7 @@ pub(crate) fn hint(front: &WmWindow) -> Option<String> {
     const FILES: &str = "FILES APP: {\"type\":\"key\",\"keys\":[\"ctrl\",\"shift\",\"n\"]} makes a folder; then type_text with its name, and key Enter. \
          Key F2, type_text and key Enter rename the selected item. To open a file or a folder, give its name as `open.app`.\n";
     const EDITOR: &str = "TEXT EDITOR: type_text needs no click and writes at the cursor. Allowed shortcuts: \"keys\":[\"ctrl\",\"End\"] goes to the end, [\"ctrl\",\"Home\"] to the start, \
-         [\"ctrl\",\"a\"] selects all, [\"ctrl\",\"s\"] saves, only when the user asked to save.\n";
+         [\"ctrl\",\"a\"] selects all, only when the user asked to replace, erase or copy the whole text. [\"ctrl\",\"s\"] saves, only when the user asked to save.\n";
     const PLAYER: &str = "PLAYER APP: use keys, not clicks: space plays and pauses, Left and Right skip, \"keys\":[\"alt\",\"Return\"] is full screen.\n";
     const CALCULATOR: &str = "CALCULATOR: type_text the whole sum needs no click, then key Enter.\n";
     const CLICKS: &str = "This app lists no buttons: a click needs `x`,`y` and also `name`, with what is written or drawn there.\n";
@@ -181,12 +184,116 @@ pub(crate) struct Typed {
     trashed: Option<u64>,
     /// The title of the editor when something may have opened its question about a text that is not saved.
     leaves: Option<String>,
+    /// What the Dive selected in the text of the editor, when that is only a piece of it.
+    piece: Option<Piece>,
     /// The user said that what the window in front has not saved may go: see `SharedState::lets_go`.
     may_lose: bool,
     /// The title in front when the user asked.
     asked_with: String,
     /// When the last input went out, to any window.
     last: Option<std::time::Instant>,
+}
+
+/// Some words or lines that the Dive selected for `task` in the text of this name.
+#[derive(Clone, PartialEq, Eq)]
+struct Piece {
+    task: u64,
+    of: String,
+    steps: u8,
+}
+
+/// What is selected in the editor, as far as the Dive knows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selected {
+    /// Maybe all of it: the user, or an earlier batch, may have done that.
+    Unknown,
+    Nothing,
+    /// By so many steps.
+    Piece(u8),
+}
+
+impl Selected {
+    /// More than this and it could be the whole text.
+    const MOST: u8 = 20;
+
+    fn after(self, op: &DiveInputOp) -> Self {
+        let combo = Combo::of(op);
+        match op {
+            DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => self,
+            _ if goes_up(op) => self,
+            _ if selects_a_piece(op) => match self {
+                Self::Nothing => Self::Piece(1),
+                Self::Piece(steps) if steps < Self::MOST => Self::Piece(steps + 1),
+                _ => Self::Unknown,
+            },
+            _ if writes_over(op) => Self::Nothing,
+            // A key that is held changes what the next ones do.
+            DiveInputOp::KeyCombo { .. } if combo.is_some_and(|c| !c.shift && c.key != "Tab" && (c.moves() || c.goes_in_text())) => Self::Nothing,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// A selection from the cursor to a word or a line beside it, or of what a double click is on.
+fn selects_a_piece(op: &DiveInputOp) -> bool {
+    match op {
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count, .. } => *count > 1,
+        DiveInputOp::KeyCombo { .. } => Combo::of(op).is_some_and(|c| {
+            c.shift && !c.alt && !c.superkey && (matches!(c.key, "Left" | "Right" | "Up" | "Down") || !c.ctrl && matches!(c.key, "Home" | "End"))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether what is selected in a text could be gone after `op`. A key that nobody knows counts.
+fn writes_over(op: &DiveInputOp) -> bool {
+    const KEEP: [&str; 17] = ["a", "c", "s", "o", "f", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", ""];
+    match op {
+        DiveInputOp::TypeText { text } => !text.is_empty(),
+        _ if goes_up(op) => false,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => {
+            Combo::of(op).is_none_or(|c| !(c.moves() || c.goes_in_text() || c.key == "Tab" || c.key.is_empty() || c.plain() && c.key.len() > 1 && c.key.starts_with('F') || c.ctrl && KEEP.contains(&c.key)))
+        }
+        _ => false,
+    }
+}
+
+/// `ops` for the editor, with Escape, which only lets go of what is selected, before what would write over it. The
+/// editor does not say what is selected, and the user may have selected all of it: it goes only when they ask for
+/// the whole text to be changed, and a piece of it when they ask for a change and the Dive itself selected that.
+/// `focused` is whether a key would go to `to`.
+pub(crate) fn keeps_the_text(to: &WmWindow, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before: &Typed) -> Vec<DiveInputOp> {
+    if !is_editor(to) {
+        return ops;
+    }
+    keeps(&to.title, focused, ops, asked, &before.of(to))
+}
+
+fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before: &Typed) -> Vec<DiveInputOp> {
+    if changes_all(asked) {
+        return ops;
+    }
+    // Enter and space press a button of its question, which Escape would close.
+    let asks = before.leaves.as_deref() == Some(title.trim());
+    let presses = |op: &DiveInputOp| Combo::of(op).is_some_and(|c| matches!(c.key, "Return" | "KP_Enter" | "space"));
+    let changes = orders(asked, &CHANGES);
+    let mut selected = before.selected(title);
+    let mut kept = Vec::with_capacity(ops.len() + 1);
+    for op in ops {
+        let lets_go = if writes_over(&op) {
+            selected == Selected::Unknown || !changes && selected != Selected::Nothing
+        } else {
+            focused && changes && selects_a_piece(&op) && selected == Selected::Unknown
+        };
+        if lets_go && !(asks && presses(&op)) {
+            let escape = DiveInputOp::KeyCombo { keys: vec!["Escape".into()] };
+            selected = selected.after(&escape);
+            kept.push(escape);
+        }
+        selected = selected.after(&op);
+        kept.push(op);
+    }
+    kept
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +326,18 @@ impl Typed {
         self
     }
 
+    fn selected(&self, title: &str) -> Selected {
+        self.piece.as_ref().filter(|piece| piece.of == name_of(title)).map_or(Selected::Unknown, |piece| Selected::Piece(piece.steps))
+    }
+
+    /// That nothing is selected holds for no longer than a batch: the user has a keyboard too.
+    fn piece_after(&self, title: &str, ops: &[DiveInputOp], task: u64) -> Option<Piece> {
+        match ops.iter().fold(self.selected(title), Selected::after) {
+            Selected::Piece(steps) => Some(Piece { task, of: name_of(title).into(), steps }),
+            _ => None,
+        }
+    }
+
     /// How long ago the Dive sent something.
     pub(crate) fn since(&self) -> Option<std::time::Duration> {
         self.last.map(|at| at.elapsed())
@@ -243,6 +362,7 @@ impl Typed {
     pub(crate) fn during(mut self, task: u64) -> Self {
         self.naming = self.naming.filter(|n| n.task == task);
         self.trashed = self.trashed.filter(|of| *of == task);
+        self.piece = self.piece.filter(|piece| piece.task == task);
         self
     }
 
@@ -257,6 +377,7 @@ impl Typed {
         }
         if is_editor(front) {
             now.leaves = leaves_with(front, ops, now.leaves);
+            now.piece = now.piece_after(&front.title, ops, task);
         }
         // Ctrl+Shift+N or F2, a text, and nothing else: whatever comes after that, or in between, ends it.
         let begins = |fits: fn(&Combo) -> bool| matches!(ops, [DiveInputOp::KeyCombo { .. }]) && Combo::of(&ops[0]).is_some_and(|c| fits(&c));
@@ -312,6 +433,13 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     }
     if app == App::Settings && typed.chars().count() > MOST_SHOWN {
         return Say::Never(TOO_LONG);
+    }
+    let selects_all = |op: &DiveInputOp| Combo::of(op).is_some_and(|c| c.ctrl && c.key == "a");
+    if app == App::Editor && ops.iter().any(selects_all) && !changes_all(asked) {
+        // The editor selects a little after the key, when what comes next in the batch may be there already.
+        if ops.iter().any(writes_over) || !orders(asked, &["seleciona", "selecione", "selecionar", "select", "copia", "copie", "copiar", "copy"]) {
+            return Say::Never(KEEPS_THE_TEXT);
+        }
     }
     if app == App::Editor && writes_elsewhere(ops) {
         return Say::Other;
@@ -591,6 +719,11 @@ pub(crate) fn erases_a_picture(front: &WmWindow, ops: &[DiveInputOp]) -> bool {
     ops.iter().any(trashes) && App::of(front) == Some(App::Viewer)
 }
 
+/// The name of a text in the editor, without the mark of what is not saved.
+fn name_of(title: &str) -> &str {
+    title.trim().trim_start_matches('\u{2022}').trim()
+}
+
 /// The mark of the editor on a text with something that is not saved.
 fn is_unsaved(title: &str) -> bool {
     title.trim_start().starts_with('\u{2022}')
@@ -657,7 +790,8 @@ fn editor(op: &DiveInputOp, title: &str, asked: &str, said: &str, before: &Typed
             Some(combo) if combo.ctrl("s") => save(),
             // A window opens for these, with its own rules.
             Some(combo) if combo.ctrl("o") || combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "s" => Say::Go,
-            Some(combo) if combo.goes_in_text() || combo.ctrl("v") || combo.ctrl("c") || combo.ctrl("a") || combo.ctrl("z") => Say::Go,
+            Some(combo) if combo.goes_in_text() || combo.ctrl("v") && asks_to_move(asked) || combo.ctrl("c") || combo.ctrl("a") || combo.ctrl("z") => Say::Go,
+            Some(combo) if combo.ctrl("v") => ask_to_press(spoken(&combo), name),
             Some(combo) if combo.plain() && !combo.key.starts_with('F') => Say::Go,
             _ => Say::Other,
         },
@@ -853,6 +987,38 @@ fn orders(asked: &str, verbs: &[&str]) -> bool {
     !said.is_empty() && !said.into_iter().any(leaves)
 }
 
+/// What changes a text that is there already.
+const CHANGES: [&str; 53] = [
+    "troca", "troque", "trocar", "substitui", "substitua", "substituir", "apaga", "apague", "apagar", "deleta", "delete", "deletar", "exclui", "exclua",
+    "excluir", "remove", "remova", "remover", "tira", "tire", "tirar", "limpa", "limpe", "limpar", "corrige", "corrija", "corrigir", "muda", "mude", "mudar",
+    "altera", "altere", "alterar", "recorta", "recorte", "recortar", "replace", "erase", "clear", "change", "fix", "cut", "correct", REWRITES[0], REWRITES[1],
+    REWRITES[2], REWRITES[3], REWRITES[4], REWRITES[5], REWRITES[6], REWRITES[7], REWRITES[8], REWRITES[9],
+];
+const REWRITES: [&str; 10] = ["reescreve", "reescreva", "reescrever", "rewrite", "traduz", "traduza", "traduzir", "translate", "refaz", "refaca"];
+
+/// Whether the user asked for the whole text to be changed: what is after the verb says so, and names no piece.
+fn changes_all(asked: &str) -> bool {
+    const WHOLE: [&str; 13] = ["tudo", "todo", "inteiro", "all", "everything", "whole", "entire", "texto", "text", "documento", "document", "conteudo", "content"];
+    const BESIDE: [&str; 26] = [
+        "o", "esse", "este", "do", "no", "de", "desse", "deste", "nesse", "neste", "arquivo", "editor", "que", "esta", "tem", "escrito", "ai", "aqui", "la",
+        "the", "this", "of", "in", "file", "it", "there",
+    ];
+    const ENDS: [&str; 15] = ["e", "por", "pelo", "pela", "com", "depois", "agora", "and", "with", "by", "then", "para", "pra", "to", "please"];
+    const HOW: [&str; 6] = ["em", "mais", "como", "into", "in", "more"];
+    if !orders(asked, &CHANGES) {
+        return false;
+    }
+    low(asked).split([',', '.', ';', ':', '!', '?', '\n']).any(|clause| {
+        let words: Vec<&str> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        (0..words.len()).filter(|at| CHANGES.contains(&words[*at])).any(|at| {
+            let rewrites = REWRITES.contains(&words[at]);
+            let ends = |word: &&str| ENDS.contains(word) || rewrites && HOW.contains(word);
+            let what: Vec<&str> = words[at + 1..].iter().copied().take_while(|word| !ends(word)).collect();
+            what.iter().any(|word| WHOLE.contains(word)) && what.iter().all(|word| WHOLE.contains(word) || BESIDE.contains(word))
+        })
+    })
+}
+
 /// A name that shows it is a document. Hidden ones, and those without an ending, are not.
 fn is_document(name: &str) -> bool {
     let name = low(name);
@@ -993,7 +1159,8 @@ mod tests {
         for ops in [vec![press(LEFT, 1), text("x")], vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
             assert_eq!(on(&ops), Say::Other, "{ops:?}");
         }
-        assert_eq!(on(&[keys("ctrl+a"), text("x"), keys("ctrl+s")]), Say::Go);
+        assert_eq!(on(&[keys("ctrl+End"), text("x"), keys("ctrl+s")]), Say::Go);
+        assert_eq!(on(&[keys("ctrl+a"), text("x"), keys("ctrl+s")]), Say::Never(KEEPS_THE_TEXT));
     }
 
     /// The words that the user reads, as `question.rs` puts them.
@@ -1062,6 +1229,94 @@ mod tests {
         assert_eq!(leaves_with(&front(TITLE), &[text("oi")], open), None, "a click in the text, a word and Enter");
     }
 
+    /// What goes to the editor for `asked`, batch after batch, with a dash for each Escape that was put in.
+    fn sent(asked: &str, batches: &[&[&str]]) -> Vec<String> {
+        let mut before = Typed::default();
+        let mut all = Vec::new();
+        for batch in batches {
+            let ops: Vec<DiveInputOp> = batch.iter().map(|op| op.strip_prefix('\'').map_or_else(|| keys(op), text)).collect();
+            let kept = keeps(NOTES, true, ops, asked, &before);
+            before = Typed { piece: before.piece_after(NOTES, &kept, 1), ..before };
+            all.extend(kept.iter().map(|op| match op {
+                DiveInputOp::TypeText { text } => format!("'{text}"),
+                DiveInputOp::KeyCombo { keys } if keys == &["Escape"] => "-".into(),
+                DiveInputOp::KeyCombo { keys } => keys.join("+"),
+                other => format!("{other:?}"),
+            }));
+        }
+        all
+    }
+
+    const NOTES: &str = "notas.txt";
+
+    #[test]
+    fn writing_in_the_editor_never_goes_over_a_selection_nobody_asked_to_change() {
+        const ASKED: &str = "escreve oi e salva";
+        // The user, or a batch before, may have selected all of it.
+        for write in ["'oi", "Return", "Delete", "BackSpace", "o", "space", "ctrl+v", "ctrl+x", "ctrl+Delete", "shift+Insert", "ctrl+alt+v"] {
+            assert_eq!(sent(ASKED, &[&[write]]), ["-", write], "{write}");
+            for select in ["ctrl+a", "ctrl+shift+Home", "ctrl+shift+End", "shift+Home", "shift+Page_Up", "shift+Up", "ctrl+l"] {
+                assert_eq!(sent(ASKED, &[&[select], &[write]]), [select, "-", write], "{select}, {write}");
+                assert_eq!(sent(ASKED, &[&[select, write]]), [select, "-", write], "{select}, {write}: in one batch");
+            }
+        }
+        assert_eq!(sent(ASKED, &[&["'oi"], &["ctrl+s"]]), ["-", "'oi", "ctrl+s"]);
+        assert_eq!(sent(ASKED, &[&["'oi", "Return", "'x"], &["'y"]]), ["-", "'oi", "Return", "'x", "-", "'y"], "the user has a keyboard too");
+        assert_eq!(sent(ASKED, &[&["ctrl+End", "'oi"]]), ["ctrl+End", "'oi"], "nothing is selected after that");
+        assert_eq!(sent(ASKED, &[&["ctrl+End"], &["'oi"]]), ["ctrl+End", "-", "'oi"]);
+        // A piece, when the user asked for a change.
+        for asked in ["apaga a última palavra", "troca a última palavra por oi", "corrige o final"] {
+            assert_eq!(sent(asked, &[&["ctrl+End"], &["ctrl+shift+Left"], &["Delete"]]), ["ctrl+End", "-", "ctrl+shift+Left", "Delete"], "{asked}");
+            assert_eq!(sent(asked, &[&["shift+Home", "'oi"]]), ["-", "shift+Home", "'oi"], "{asked}");
+            for all in ["ctrl+a", "ctrl+shift+Home", "ctrl+shift+End", "shift+Page_Up"] {
+                assert_eq!(sent(asked, &[&[all], &["Delete"]]), [all, "-", "Delete"], "{asked}: {all}");
+                assert_eq!(sent(asked, &[&["shift+Left", all, "Delete"]]), ["-", "shift+Left", all, "-", "Delete"], "{asked}: {all}");
+            }
+        }
+        let many = vec!["shift+Up"; 30];
+        let out = sent("apaga a última linha", &[&many, &["Delete"]]);
+        assert_eq!(out.iter().filter(|op| *op == "-").count(), 2, "{out:?}: not line after line up to the start");
+        // All of it, when they asked for that.
+        assert_eq!(sent("apaga tudo e escreve oi", &[&["ctrl+a"], &["'oi"]]), ["ctrl+a", "'oi"]);
+        // The question about what is not saved stays open for Enter, and only for that.
+        let asking = Typed { leaves: Some("\u{2022} notas.txt".into()), ..Typed::default() };
+        let asked = |op: DiveInputOp| keeps("\u{2022} notas.txt", true, vec![op], ASKED, &asking).len();
+        assert_eq!((asked(keys("Return")), asked(text("oi"))), (1, 2));
+        // Another task, another text.
+        let picked = Typed { piece: Typed::default().piece_after(NOTES, &[keys("Escape"), keys("shift+Left")], 1), ..Typed::default() };
+        let deletes = |title: &str, task: u64| keeps(title, true, vec![keys("Delete")], "apaga a letra", &picked.clone().during(task)).len();
+        assert_eq!((deletes(NOTES, 1), deletes("\u{2022} notas.txt", 1), deletes(NOTES, 2), deletes("outro.txt", 1)), (1, 1, 2, 2));
+        // A double click picks a word, and no key goes to a window that has no keyboard.
+        let clicks = |count: u8, focused: bool| keeps(NOTES, focused, vec![press(LEFT, count)], "troca a palavra", &Typed::default()).len();
+        assert_eq!((clicks(2, true), clicks(2, false), clicks(1, true)), (2, 1, 1));
+    }
+
+    #[test]
+    fn the_whole_text_is_changed_only_when_the_user_says_so() {
+        for asked in [
+            "apaga tudo", "Apague todo o texto e escreve oi", "troca o texto por oi", "troca tudo por oi e salva", "limpa o documento inteiro", "apaga tudo, escreve oi",
+            "reescreve o texto mais formal", "traduz o texto para inglês", "reescreve tudo em inglês", "apaga o que está escrito aí no texto", "replace everything with oi",
+            "erase all the text", "não salva, mas apaga tudo",
+        ] {
+            assert!(changes_all(asked), "{asked}");
+            assert_eq!(judge(App::Editor, "notas.txt", asked, &[keys("ctrl+a"), text("oi")]), Say::Go, "{asked}");
+        }
+        for asked in [
+            "", "escreve oi", "escreve oi e salva", "escreve tudo de novo", "apaga o texto oi", "apaga a última linha do texto", "apaga tudo menos a última linha",
+            "não apaga tudo", "escreve sem apagar o texto", "apaga oi e salva tudo", "troca todo oi por olá", "apaga o texto em negrito", "apaga o arquivo",
+            "troca a palavra oi no texto inteiro", "copia o texto todo", "seleciona tudo", "adiciona oi no texto",
+        ] {
+            assert!(!changes_all(asked), "{asked}");
+            for select in ["ctrl+a", "ctrl+shift+a"] {
+                assert_eq!(judge(App::Editor, "notas.txt", asked, &[keys(select), text("oi")]), Say::Never(KEEPS_THE_TEXT), "{asked}: {select}");
+            }
+        }
+        assert_eq!(judge(App::Editor, "notas.txt", "escreve oi", &[keys("ctrl+a")]), Say::Never(KEEPS_THE_TEXT));
+        for asked in ["copia o texto todo", "seleciona tudo"] {
+            assert_eq!(judge(App::Editor, "notas.txt", asked, &[keys("ctrl+a")]), Say::Go, "{asked}");
+        }
+    }
+
     #[test]
     fn the_editor_writes_and_saves_a_document_when_asked() {
         let save = |title: &str, asked: &str| judge(App::Editor, title, asked, &[keys("ctrl+s")]);
@@ -1080,10 +1335,14 @@ mod tests {
             assert_eq!(save(title, ""), Say::Go);
         }
         assert_eq!(judge(App::Editor, "notas.txt", "salva", &[press(LEFT, 1)]), Say::Other);
-        for op in [text("oi\noi"), keys("Return"), keys("ctrl+v"), keys("ctrl+shift+s"), keys("ctrl+o")] {
+        for op in [text("oi\noi"), keys("Return"), keys("ctrl+shift+s"), keys("ctrl+o")] {
             assert_eq!(judge(App::Editor, "notas.txt", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
-        for op in ["ctrl+End", "ctrl+Home", "ctrl+shift+Left", "ctrl+a"] {
+        for (asked, goes) in [("cola aqui", true), ("", false), ("não cola nada", false)] {
+            let said = judge(App::Editor, "notas.txt", asked, &[keys("ctrl+v")]);
+            assert!(if goes { said == Say::Go } else { asks(&said).contains("Ctrl+V") }, "{asked}: {said:?}");
+        }
+        for op in ["ctrl+End", "ctrl+Home", "ctrl+shift+Left"] {
             assert_eq!(judge(App::Editor, "notas.txt", "", &[keys(op), text("x")]), Say::Go, "{op}");
         }
         for op in ["ctrl+w", "ctrl+Tab", "ctrl+Page_Down", "ctrl+alt+End", "super+End"] {

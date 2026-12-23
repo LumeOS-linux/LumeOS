@@ -5552,8 +5552,59 @@ pub(crate) mod tests {
                 let mut editor = open("lume-edit", "notas.txt", "escreve oi e salva").await;
                 assert_eq!(run(&shared, &[types("oi")]).await.error, None);
                 assert_eq!(dispatch_ops(&shared, &[combo("ctrl+s")]).await.err(), None);
-                assert_eq!(sent(), 2);
+                assert_eq!(sent(), 3, "Escape first: the user may have selected the whole text");
+                shared.lock().await.asked = "copia o texto todo e escreve oi".into();
+                assert_eq!(dispatch_ops(&shared, &[combo("ctrl+a")]).await.err(), None);
+                assert_eq!(dispatch_ops(&shared, &[combo("Delete")]).await.err(), None);
+                {
+                    let desk = desk.lock().unwrap();
+                    let last: Vec<String> = desk.sent[desk.sent.len() - 3..].iter().map(|op| format!("{op:?}")).collect();
+                    assert!(last[0].contains("ctrl") && last[1].contains("Escape") && last[2].contains("Delete"), "{last:?}");
+                }
+                assert!(refused(&[combo("ctrl+a"), text("oi")]).await.contains("did not ask to replace"));
+                // A word that the Dive selected goes when the user asked for that.
+                shared.lock().await.asked = "apaga a última palavra".into();
+                let before = sent();
+                for keys in ["ctrl+shift+Left", "Delete"] {
+                    assert_eq!(dispatch_ops(&shared, &[combo(keys)]).await.err(), None, "{keys}");
+                }
+                assert_eq!(sent(), before + 3);
                 let _ = (editor.kill(), editor.wait());
+                // What cuts, pastes, closes or saves and was not asked for: a question, and nothing at all when nobody can
+                // be asked.
+                for (name, title, keys) in [
+                    ("lume-files", "Downloads", "ctrl+x"),
+                    ("lume-files", "Downloads", "ctrl+v"),
+                    ("lume-files", "Downloads", "ctrl+alt+v"),
+                    ("lume-files", "Downloads", "ctrl+w"),
+                    ("lume-edit", "notas.txt", "ctrl+x"),
+                    ("lume-edit", "notas.txt", "ctrl+v"),
+                    ("lume-edit", "notas.txt", "ctrl+w"),
+                    ("lume-edit", "notas.txt", "ctrl+s"),
+                ] {
+                    let mut app = open(name, title, "arruma isso").await;
+                    refused(&[combo(keys)]).await;
+                    let step = json!({ "type": "key", "keys": keys.split('+').collect::<Vec<_>>() });
+                    assert!(run(&shared, std::slice::from_ref(&step)).await.error.is_some(), "{name} {keys}");
+                    assert_eq!(sent(), 0, "{name} {keys}");
+                    {
+                        let mut st = shared.lock().await;
+                        (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                    }
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    let user = async {
+                        let (_, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect(keys).unwrap();
+                        assert_eq!(sent(), 0, "{name} {keys}: nothing before the yes");
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                        answer.send(false).unwrap();
+                    };
+                    let ops = [combo(keys)];
+                    let (done, ()) = tokio::join!(dispatch_ops(&shared, &ops), user);
+                    assert!(done.is_err() && sent() == 0, "{name} {keys}: {done:?}");
+                    drop(hud);
+                    let _ = (app.kill(), app.wait());
+                }
                 let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
                 let _ = (editor.kill(), editor.wait());

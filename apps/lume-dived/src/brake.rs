@@ -29,7 +29,7 @@ use crate::daemon::{
 };
 use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::glide::Halt;
-use crate::lumeos_apps::is_same_picture;
+use crate::lumeos_apps::{is_same_picture, keeps_the_text};
 use crate::risk::{is_unsaved, is_window_asked_for};
 use crate::scene::Element;
 use crate::terminals;
@@ -173,7 +173,7 @@ impl Brake {
             return Err(ASKING.into());
         }
         // 3. The window and its program.
-        let (ops, programs) = window_of(st, action)?;
+        let (mut ops, programs) = window_of(st, action)?;
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
@@ -181,15 +181,19 @@ impl Brake {
         // target. What a model asks to close may not be saved.
         match action {
             Action::Input { ops, .. } if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
-            Action::Seen { ops, only, seen, yes } => {
+            Action::Seen { ops: given, only, seen, yes } => {
                 seen.holds(&st.wm_state)?;
                 let agreed = seen.asks.as_ref().map(|subject| subject.name.as_str());
                 // The window that gets it, whichever is in front.
                 let to = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state));
-                if to.is_some_and(|to| !is_same_picture(to, ops, &st.asked, &st.typed_now(self.epoch), agreed)) {
+                if to.is_some_and(|to| !is_same_picture(to, given, &st.asked, &st.typed_now(self.epoch), agreed)) {
                     return Err(ANOTHER_PICTURE.into());
                 }
                 confirm::allows(seen.asks.as_ref(), *yes)?;
+                if let Some(to) = to {
+                    let focused = in_front(&st.wm_state).is_some_and(|front| front.id == to.id);
+                    ops = keeps_the_text(to, focused, ops, &st.asked, &st.typed_now(self.epoch));
+                }
             }
             Action::Window(action, yes) => confirm::allows(confirm::closing(&st, action, false)?.as_ref(), *yes)?,
             Action::Shortcut(action, yes) => confirm::allows(confirm::closing(&st, action, true)?.as_ref(), *yes)?,
