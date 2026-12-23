@@ -94,8 +94,9 @@ pub fn note<'a, M>(text: impl Into<Cow<'a, str>>) -> Line<'a, M> {
 }
 
 /// A control among the lines, `height` tall: a segmented one as wide as the
-/// menu, a name and its stepper. As far from its edges as the rows' words; it
-/// is no row, so nothing lights under it and the keyboard's arrows go by it.
+/// menu, a name and its stepper. As wide as the rows' plates, with no room of
+/// its own: a word begins `[menu] text_pad_l` in, as theirs. It is no row, so
+/// nothing lights under it and the keyboard's arrows go by it.
 pub fn own<'a, M>(content: impl Into<Element<'a, M>>, height: f32) -> Line<'a, M> {
     Line::Own(content.into(), height)
 }
@@ -361,11 +362,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
             return container(text).center_y(height).padding([0.0, t.text_pad_l]).into();
         }
         Line::Own(content, height) => {
-            return container(content)
-                .width(Length::Fill)
-                .center_y(height)
-                .padding(Padding { left: t.text_pad_l, right: t.text_pad_r, ..Padding::ZERO })
-                .into();
+            return container(content).width(Length::Fill).center_y(height).into();
         }
         Line::Back(title, message) => {
             let title = text::emphasized(title, Style::Callout);
