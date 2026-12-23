@@ -298,6 +298,14 @@ impl App {
         self.publish();
     }
 
+    /// The file gave an error: it stays, paused, under what is said of it.
+    fn failed(&mut self) {
+        if let Some(media) = &mut self.media {
+            media.fail();
+        }
+        self.publish();
+    }
+
     fn seek_to(&mut self, secs: f64, exact: bool) {
         let secs = secs.clamp(0.0, self.duration.max(0.0));
         if let Some(media) = &mut self.media {
@@ -578,12 +586,12 @@ impl App {
             Message::MissingPlugin(msg) => {
                 log::warn!("missing plugin: {msg:?}");
                 self.error = Some("A codec this file needs is not installed".into());
-                self.set_paused(true);
+                self.failed();
             }
             Message::PlaybackError(err) => {
                 log::warn!("playback error: {err}");
                 self.error = Some(CANNOT_PLAY.into());
-                self.set_paused(true);
+                self.failed();
             }
             Message::Tags(tags) => {
                 if self.meta.merge(&tags) {

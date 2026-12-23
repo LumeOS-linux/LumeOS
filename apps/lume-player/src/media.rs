@@ -32,6 +32,7 @@ pub struct Media {
     /// What was asked for, not what the pipeline is in: it takes a while to
     /// get there, longer after a seek, and says the old state until then.
     paused: bool,
+    failed: bool,
 }
 
 impl Media {
@@ -49,6 +50,7 @@ impl Media {
             current_audio: 0,
             current_text: None,
             paused: false,
+            failed: false,
         };
         media.read_tracks();
         media.set_volume(volume);
@@ -127,8 +129,26 @@ impl Media {
     }
 
     pub fn set_paused(&mut self, paused: bool) {
+        // One that failed may refuse, and `Video::set_paused` panics then:
+        // the pipeline is asked first.
+        if self.failed && !self.set_state(paused) {
+            self.paused = true;
+            return;
+        }
         self.paused = paused;
         self.video.set_paused(paused);
+    }
+
+    /// Whether the pipeline takes it.
+    fn set_state(&self, paused: bool) -> bool {
+        let state = if paused { gst::State::Paused } else { gst::State::Playing };
+        self.video.pipeline().set_state(state).inspect_err(|err| log::warn!("the file does not change to {state:?}: {err}")).is_ok()
+    }
+
+    /// It gave an error: it is not playing.
+    pub fn fail(&mut self) {
+        self.failed = true;
+        self.set_paused(true);
     }
 
     // Playbin changes the track a while after it is told to, and until then
@@ -190,7 +210,7 @@ impl Drop for Media {
     fn drop(&mut self) {
         // Upstream pauses before dropping: the pipeline's teardown is quicker
         // from PAUSED.
-        self.video.set_paused(true);
+        self.set_state(true);
     }
 }
 
