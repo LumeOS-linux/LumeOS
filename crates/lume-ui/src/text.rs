@@ -117,6 +117,10 @@ pub enum Style {
     KeySign,
     /// Calculator: 20/24, Regular (a function's name).
     KeyName,
+    /// 92/94, Semibold: the time over the wallpaper.
+    Clock,
+    /// 23/28, Medium: the date under it.
+    ClockDate,
 }
 
 impl Style {
@@ -172,6 +176,8 @@ impl Style {
             Style::KeyTool => style.key_tool,
             Style::KeySign => style.key_sign,
             Style::KeyName => style.key_name,
+            Style::Clock => style.clock,
+            Style::ClockDate => style.clock_date,
         }
     }
 
