@@ -84,7 +84,7 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
         let t = &set.group;
         let shown = |c: Color| if self.enabled { c } else { Color { a: c.a * set.control.dimmed, ..c } };
         let mut words = widget::column::with_capacity(2).spacing(t.detail_gap).width(Length::Fill);
-        words = words.push(text::text(self.title, Style::Row).class(cosmic::style::Text::Color(shown(p.fg))));
+        words = words.push(text::text(self.title, Style::Body).font(Style::Row.font()).class(cosmic::style::Text::Color(shown(p.fg))));
         if let Some(detail) = self.detail {
             words = words.push(text::subheadline(detail).class(cosmic::style::Text::Color(shown(p.fg_subtle))));
         }

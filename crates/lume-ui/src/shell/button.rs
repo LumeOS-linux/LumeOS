@@ -98,8 +98,8 @@ impl Look {
             rest: [plate; 2],
             hover: [crate::palette::atop(c.fill, plate); 2],
             pressed: [plate; 2],
-            ink: p.on_soft(icon),
-            icon,
+            ink: p.on_soft(icon, plate),
+            icon: p.on_soft_icon(icon, plate),
             raised: false,
             line: Color::TRANSPARENT,
         };
@@ -415,6 +415,14 @@ mod tests {
         }
     }
 
+    /// The sheet of `p` over the glass it reads worst on: the least light, or
+    /// the least dark, that lume-comp leaves under one.
+    fn glass(set: &Set, p: &Palette) -> Color {
+        let y = if p.dark { set.popup_glass.ceiling } else { set.popup_glass.floor };
+        let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+        over(Color::from_rgb(v, v, v), p.card.bg, p.card.bg.a)
+    }
+
     /// Over glass, with the sheet as clear as the drawing has it: the light one
     /// over a gray of the least lightness lume-comp keeps under it, the dark
     /// one over the most.
@@ -422,14 +430,11 @@ mod tests {
     fn in_nevoa_every_label_reads_on_a_sheet_and_on_a_card() {
         use crate::palette::Place;
         let set = set("nevoa");
-        let t = &set.popup_glass;
         for dark in [true, false] {
-            let y = if dark { t.ceiling } else { t.floor };
-            let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
-            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(t.opacity));
+            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(set.popup_glass.opacity));
             let sheet = p.popup_look_of(&set, p.popup_tone()).on_sheet();
             assert_eq!(sheet.place, Place::Sheet);
-            let glass = over(Color::from_rgb(v, v, v), sheet.card.bg, sheet.card.bg.a);
+            let glass = glass(&set, &sheet);
             let card = sheet.on_card();
             assert_eq!(card.place, Place::Card);
             for (p, ground) in [(sheet, glass), (card, over(glass, card.sheet.card, card.sheet.card.a))] {
@@ -443,6 +448,44 @@ mod tests {
                 for ink in [p.fg, p.fg_subtle, p.control.ink_3] {
                     let c = contrast(ink, ground);
                     assert!(c >= 4.5, "text dark {dark} {:?}: {c:.2}", p.place);
+                }
+            }
+        }
+    }
+
+    /// In any accent, that of the user too: on a page and on a card, solid
+    /// and over glass. The factory's is drawn as it is.
+    #[test]
+    fn in_nevoa_the_chosen_one_reads_in_the_accent_the_user_picked() {
+        let set = set("nevoa");
+        for dark in [true, false] {
+            let picked = [0x006ECE, 0x3E86BE, 0xFFD60A, 0xFF7043, 0x222222, 0xF0F0F0, 0x808080];
+            let picked = picked.map(|h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8));
+            for (i, accent) in [accent(&set, dark)].into_iter().chain(picked).enumerate() {
+                let solid = Palette::of(&set, dark, accent, 1.0, false);
+                let l = Look::new(Kind::Chosen, &solid);
+                if i == 0 {
+                    // The drawing's, which reads at 4.5 but under the pointer on a card.
+                    assert_eq!((l.ink, l.icon, solid.accent_text()), (accent, accent, accent), "the factory's, dark {dark}");
+                    continue;
+                }
+                assert_eq!(l.icon, l.ink, "an icon and its word are one");
+                let page = solid.sheet.solid;
+                let card = over(page, solid.sheet.card_solid, solid.sheet.card_solid.a);
+                let sheet = solid.with_popup_material(Some(set.popup_glass.opacity)).popup_look_of(&set, solid.popup_tone()).on_sheet();
+                let glass = glass(&set, &sheet);
+                let on_glass = over(glass, sheet.sheet.card, sheet.sheet.card.a);
+                for (p, ground) in [(solid, page), (solid, card), (sheet, glass), (sheet.on_card(), on_glass)] {
+                    let l = Look::new(Kind::Chosen, &p);
+                    for plate in [l.rest, l.hover, l.pressed].concat() {
+                        let under = over(ground, plate, plate.a);
+                        let (word, icon) = (contrast(l.ink, under), contrast(l.icon, under));
+                        assert!(word >= 4.5 && icon >= 3.0, "{accent:?} dark {dark} {:?}: {word:.2}, {icon:.2}", p.place);
+                    }
+                }
+                // The mark of a menu's line, lit too.
+                for plate in [Color::TRANSPARENT, solid.control.top, solid.control.base] {
+                    assert!(contrast(solid.accent_text(), over(page, plate, plate.a)) >= 4.5, "{accent:?} dark {dark}");
                 }
             }
         }
