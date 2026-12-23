@@ -34,7 +34,7 @@ pub fn nevoa() -> bool {
 /// The measures of groups and rows that change with the look.
 struct Form {
     title_top: f32,
-    /// A row's own padding, top and bottom.
+    /// What a row keeps clear at its top and bottom; its words, more (`words`).
     row_pad: f32,
     /// Between a row's text and its control.
     row_gap: f32,
@@ -49,7 +49,7 @@ impl Form {
     fn now() -> Form {
         if nevoa() {
             let t = &tokens::now().group;
-            Form { title_top: t.title_pad[0], row_pad: t.row_pad[0], row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
+            Form { title_top: t.title_pad[0], row_pad: t.control_pad, row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
         } else {
             Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
         }
@@ -69,7 +69,7 @@ pub fn row_strut<'a, M: 'a>() -> Element<'a, M> {
     let strut = widget::Space::new();
     if nevoa() {
         let t = &tokens::now().group;
-        return strut.width(Length::Shrink).height(t.row_min_h - 2.0 * t.row_pad[0]).into();
+        return strut.width(Length::Shrink).height((t.row_min_h - 2.0 * t.control_pad).max(0.0)).into();
     }
     strut.width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into()
 }
@@ -450,7 +450,7 @@ fn group_plate(look: &Look) -> Relief {
     let (t, c) = (&set.sheet, &p.sheet);
     let shadow = |y: f32, blur: f32, color: Color| cosmic::iced::Shadow { color, offset: cosmic::iced::Vector::new(0.0, y), blur_radius: blur };
     Relief {
-        wire: p.control.line,
+        wire: p.sheet.line,
         shadows: [
             shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
             shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
@@ -497,7 +497,20 @@ fn row_text<'a, M: 'a>(title: Cow<'a, str>, subtitle: Option<Cow<'a, str>>, fg: 
     if let Some(sub) = subtitle {
         left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
     }
-    widget::container(left).width(Length::Fill).into()
+    words(widget::container(left).width(Length::Fill))
+}
+
+/// The words of a row, in the new look clear of its edges by `row_pad`; what
+/// is beside them, a control in the middle, by `control_pad` alone.
+pub fn words<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    let content = content.into();
+    if !nevoa() {
+        return content;
+    }
+    let t = &tokens::now().group;
+    let more = (t.row_pad[0] - t.control_pad).max(0.0);
+    let fill = content.as_widget().size().width;
+    widget::container(content).padding([more, 0.0]).width(fill).into()
 }
 
 /// A row: title (`FONT_ROW` Medium) and optional subtitle (`FONT_SUB`, subtle) on the left,
@@ -1452,7 +1465,8 @@ pub fn line<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> widge
 
 /// A row of [`card_lines`] as tall as what is in it, and `height` at least.
 pub fn line_least<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> Element<'a, M> {
-    let pad = tokens::now().group.row_pad;
+    let t = &tokens::now().group;
+    let pad = [t.control_pad, t.row_pad[1]];
     let strut = widget::Space::new().width(Length::Shrink).height((height - 2.0 * pad[0]).max(0.0));
     let row = widget::row::with_children(vec![strut.into(), widget::container(content).width(Length::Fill).into()]);
     widget::container(row.align_y(Alignment::Center)).padding(pad).width(Length::Fill).into()
@@ -1480,7 +1494,7 @@ pub fn lead_row<'a, M: 'a>(
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
         words = words.push(one_line(text::<M>(sub, FONT_SUB, look.fg_subtle, WEIGHT_BODY)));
     }
-    widget::row::with_children(vec![lead.into(), widget::container(words).width(Length::Fill).clip(true).into(), end.into()])
+    widget::row::with_children(vec![lead.into(), self::words(widget::container(words).width(Length::Fill).clip(true)), end.into()])
         .spacing(form.row_gap)
         .align_y(Alignment::Center)
         .into()
@@ -1489,7 +1503,7 @@ pub fn lead_row<'a, M: 'a>(
 /// What a card says instead of its rows.
 pub fn empty_line<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
     let words = styled::<M>(s, lume_ui::text::Style::Callout, false, look.fg_subtle);
-    line_least(widget::container(words).center_x(Length::Fill), tokens::now().group.row_min_h)
+    line_least(self::words(widget::container(words).center_x(Length::Fill)), tokens::now().group.row_min_h)
 }
 
 /// The veil of a button with no plate of its own.

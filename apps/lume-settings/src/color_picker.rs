@@ -270,6 +270,18 @@ impl PickerState {
                     .into()
             })
             .collect();
+        // In the new look the chosen one has the ring all that is chosen has.
+        let presets = if widgets::nevoa() {
+            let dot = |hex: &'static str| {
+                let c = parse_hex(hex).unwrap_or(look.accent);
+                let line = Border { radius: 10.0.into(), width: 1.0, color: look.palette.control.line };
+                let dot = widgets::chosen(plain(widget::Space::new(), c, line).width(20).height(20), self.hex().eq_ignore_ascii_case(hex), 10.0, look);
+                mouse_area(dot).interaction(mouse::Interaction::Pointer).on_press(map(PickerMsg::Preset(hex))).into()
+            };
+            PRESETS.into_iter().map(dot).collect()
+        } else {
+            presets
+        };
         let preset_row = widget::row::with_children(presets)
             .spacing(10)
             .align_y(Alignment::Center);
@@ -544,7 +556,9 @@ where
             let cy = bounds.height / 2.0;
             let center = Point::new(cx, cy);
 
-            frame.fill(&Path::circle(Point::new(cx, cy + 1.0), 9.2), Color::from_rgba(0.0, 0.0, 0.0, 0.28));
+            // In the new look a line around it, and no shadow under it.
+            let under = if widgets::nevoa() { center } else { Point::new(cx, cy + 1.0) };
+            frame.fill(&Path::circle(under, 9.2), Color::from_rgba(0.0, 0.0, 0.0, 0.28));
             frame.fill(&Path::circle(center, 8.8), Color::WHITE);
             frame.fill(&Path::circle(center, 5.4), self.pure_hue);
         })]
