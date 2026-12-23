@@ -957,12 +957,16 @@ fn an_entry_is_known_by_its_name_and_its_place() {
     for (old, next, kept) in [
         // U1: written otherwise, in the same place
         (click("Exportar", here, true, false), click("Exportar…", beside, true, false), true), (click("Exportar", here, true, false), click("Exportar tudo", far, true, false), false),
-        (click("Exportar", here, true, false), click("Renomear", beside, true, false), false), (click("Exportar", here, true, false), click("exportar", far, true, false), true),
+        (click("Exportar", here, true, false), click("Renomear", beside, true, false), false),
+        (click("Exportar", here, true, false), click("Exportar… Ctrl+E", far, true, false), true), (click("Exportar como PDF", here, true, false), click("Exportar como PNG", beside, true, false), false),
+        (click("Exportar", here, true, false), click("Exportar como PDF", beside, true, false), false), (click("Exportar", here, true, false), click("exportar", far, true, false), true),
         // without a name the place tells
         (click("", here, true, false), click("", beside, true, false), true), (click("Exportar", here, true, false), click("", beside, true, false), true), (click("", here, true, false), click("", far, true, false), false),
         // a button beside the open menu, which was pressed before
         (click("Enviar", here, false, false), click("", beside, true, false), true), (click("Enviar", here, false, false), click("", (130.0, 100.0), true, false), true),
         (click("Enviar", here, false, false), click("", far, true, false), false), (click("relatório.pdf", here, false, false), click("", beside, true, false), false),
+        // the right button on an entry may choose it
+        (click("Excluir", here, true, true), click("Excluir", here, true, false), true), (click("Excluir", here, true, false), click("Excluir", here, true, true), true),
         // U2
         (click("Enviar", here, false, true), click("Enviar", here, false, true), false), (click("Enviar", here, false, true), click("Enviar", here, false, false), false), (click("Enviar", here, false, false), click("Enviar", here, false, false), true),
     ] {
@@ -970,17 +974,20 @@ fn an_entry_is_known_by_its_name_and_its_place() {
     }
 }
 
-/// The window lost the keyboard, and lume-comp says that no menu is open: what is at that place is the button that was pressed.
+/// The window lost the keyboard, and lume-comp says that no menu is open: what is at that place is the button that was
+/// pressed. With a menu of GTK over it, it is an entry.
 #[tokio::test]
 async fn a_window_without_the_keyboard_is_no_menu() {
-    let send = || listed(vec![element("Enviar", 100.0, 200.0, false)]);
-    let (x, y) = send().elements[0].rect.center();
+    let ok = || listed(vec![element("OK", 100.0, 200.0, false)]);
+    let (x, y) = ok().elements[0].rect.center();
     let plan = |op: Value| json!({ "ops": [op], "continue_loop": true }).to_string();
-    let (first, again) = (plan(json!({ "type": "click", "target": "Enviar" })), plan(json!({ "type": "click", "x": x, "y": y })));
-    for (name, popup, clicks) in [("no-menu", Some(None), 1), ("nobody-says", None, 1)] {
-        let away = WmState { popup_window: popup, ..in_a_menu() };
+    let (first, again) = (plan(json!({ "type": "click", "target": "OK" })), plan(json!({ "type": "click", "x": x, "y": y })));
+    let away = || WmState { popup_window: Some(None), ..in_a_menu() };
+    for (name, windows, clicks) in [("no-menu", away(), 1), ("gtk", gtk(), 2)] {
         let says = [&first[..], &again[..], r#"{"say":"","done":true}"#];
-        let (_, answer, _, clicked) = loop_seen(&format!("menu-away-{name}"), "envia o formulário", &says, send(), vec![(1, hidden())], Some((1, away))).await;
+        // the button is still listed, for nothing is over it
+        let then = if clicks == 1 { ok() } else { hidden() };
+        let (_, answer, _, clicked) = loop_seen(&format!("menu-away-{name}"), "fecha o aviso", &says, ok(), vec![(1, then)], Some((1, windows))).await;
         assert_eq!(clicked.len(), clicks, "{name}: {answer} {clicked:?}");
     }
 }

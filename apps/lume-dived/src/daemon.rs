@@ -192,6 +192,8 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
+    /// The windows that got another id in this request, and that id, as it came.
+    other_ids: Vec<(String, String)>,
     /// The user asked for something that is not undone: see [`asks_for_a_deed`].
     sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
@@ -338,6 +340,7 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
+            other_ids: Vec::new(),
             sends: false,
             unsure_text: false,
             unsettled: None,
@@ -756,7 +759,15 @@ impl SharedState {
             return;
         }
         let busy = self.lent().is_some();
-        if let Some(why) = self.front.left(&self.wm_state, wm, busy) {
+        let why = self.front.left(&self.wm_state, wm, busy);
+        if let Some(renamed) = self.front.renamed.take() {
+            // What runs now is kept later, with the id that the window had as it was clicked.
+            self.other_ids.push(renamed);
+            for once in &mut self.ran_once {
+                once.is_of_now(&self.other_ids);
+            }
+        }
+        if let Some(why) = why {
             self.leave(why);
         }
     }
@@ -1407,6 +1418,9 @@ struct Front {
     put_away: bool,
     /// What came to the front because the one over it closed.
     uncovered: Option<String>,
+    /// A window that got another id, and that id: with the same title it has the buttons that were pressed already. The
+    /// next page of an assistant takes the place of the one before too, and has its own.
+    renamed: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -1516,8 +1530,8 @@ struct Doubt {
 
 /// Whether `now` is the window `held`, let go somewhere else.
 fn is_the_same(held: &lume_wm::WmWindow, now: &lume_wm::WmWindow) -> bool {
-    let of = |w: &lume_wm::WmWindow| (w.pid, w.app_id.clone(), w.title.clone(), w.width, w.height, w.floating);
-    held.floating && held.pid != 0 && of(held) == of(now)
+    let of = |w: &lume_wm::WmWindow| (w.pid, w.app_id.clone(), w.width, w.height, w.floating);
+    held.floating && held.pid != 0 && of(held) == of(now) && same_title(&held.title, &now.title, false)
 }
 
 fn names(wm: &WmState) -> HashMap<String, String> {
@@ -1675,6 +1689,10 @@ impl Front {
                 held.id == before && at.elapsed() < Self::DRAGGED && back == 1 && is_the_same(&held, now)
             });
             let swapped = gone && same && (there(then, &before) || dropped);
+            let title = |w: &lume_wm::WmWindow| w.id == before && same_title(&w.title, &now.title, false);
+            if swapped && (dropped || then.windows.iter().any(title)) {
+                self.renamed = Some((before.clone(), now.id.clone()));
+            }
             let asked = self.acted.is_some() && recent && (is_portal(now) || same && self.asks);
             if opened || asked || swapped && self.has(&before) {
                 if swapped {
@@ -3457,6 +3475,7 @@ async fn start_prompt_turn(
         st.proof = Proof::from(st.sent());
         st.given = None;
         st.ran_once.clear();
+        st.other_ids.clear();
         st.sends = asks_for_a_deed(&prompt);
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
@@ -4487,6 +4506,17 @@ impl Once {
         Self::Text { text: text.into(), field: field.map(|e| known_as(&e.name)), sent, on }
     }
 
+    /// A window that was dragged comes back with another id, and once more with the next drag.
+    fn is_of_now(&mut self, other_ids: &[(String, String)]) {
+        if let Self::Click { on, .. } = self {
+            for (old, new) in other_ids {
+                if on.window == *old {
+                    on.window.clone_from(new);
+                }
+            }
+        }
+    }
+
     /// A click or another text of the same batch gives the keyboard to `field` first, whatever had it before. For a text one that
     /// is not known may be any.
     fn goes_to(&mut self, given: Option<&Element>, scene: &Scene) {
@@ -4590,7 +4620,9 @@ impl Once {
         if is_other_window(&on.window, window) {
             return false;
         }
-        if matches!(next, Self::Click { on: next, .. } if on.right || next.right) {
+        // On an entry of a menu it may choose that one.
+        let menu_only = |on: &Page| on.right && !on.menu;
+        if matches!(next, Self::Click { on: next, .. } if menu_only(on) || menu_only(next)) {
             return false;
         }
         let another_page = !on.title.is_empty() && !title.is_empty() && is_another_title(&on.title, title);
@@ -4615,8 +4647,10 @@ impl Once {
             let beside = on.menu && next.menu && close();
             // With a menu open a click on what is beside it may still press that: not a second time what it is no way back from.
             let shown = || !on.menu && here.iter().any(|name| asks_for_a_deed(name)) && (close() || area.zip(*spot).is_some_and(|(area, (x, y))| area.contains(x, y)));
-            // "Exportar" and "Exportar…".
-            return if named { here.iter().any(|name| now.contains(name)) || beside && does_it_again(here, now) } else { beside || shown() };
+            // "Exportar" and "Exportar…", with the shortcut or without. "Exportar como PDF" and "como PNG" are two.
+            let plain = |names: &[String]| names.iter().map(|name| crate::router::normalize_pt(&crate::scene::entry_name(name))).filter(|name| !name.is_empty()).collect::<Vec<_>>();
+            let (old, new) = (plain(here), plain(now));
+            return if named { here.iter().any(|name| now.contains(name)) || old.iter().any(|name| new.contains(name)) } else { beside || shown() };
         }
         // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
         // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one
@@ -5029,6 +5063,8 @@ impl TurnLog {
     }
 
     fn failed(&self, why: &str) -> String {
+        let but = not_from_the_start(why).filter(|_| !self.done.is_empty());
+        let (why, but) = but.as_deref().map_or((why, ""), |why| (why, ONLY_THE_REST));
         let mut out = if self.done.is_empty() {
             format!("Não consegui: {why}. Nenhum passo foi concluído.")
         } else {
@@ -5042,7 +5078,7 @@ impl TurnLog {
         if !self.left.is_empty() {
             out.push_str(&format!(" O que faltou: {}.", self.left.join("; ")));
         }
-        out
+        out + but
     }
 
     /// The answer to a failure that ends the request: `left` begins with the step it is about, which
@@ -5052,13 +5088,17 @@ impl TurnLog {
             return self.interrupted();
         }
         let mut out = proof.in_doubt().unwrap_or_else(|| not_done(error, self.left.first().map(String::as_str)));
+        let but = not_from_the_start(&out).filter(|_| !self.done.is_empty());
+        if let Some(said) = &but {
+            out = format!("{said}.");
+        }
         if !self.done.is_empty() {
             out.push_str(&format!(" O que já fiz: {}.", self.did()));
         }
         if self.left.len() > 1 {
             out.push_str(&format!(" O que ficou depois disso: {}.", self.left[1..].join("; ")));
         }
-        out
+        out + if but.is_some() { ONLY_THE_REST } else { "" }
     }
 
     fn looks_done(&self) -> String {
@@ -5125,6 +5165,14 @@ impl TurnLog {
             format!("O pedido foi interrompido. O que já tinha feito: {}.", self.did())
         }
     }
+}
+
+const ONLY_THE_REST: &str = " Confira na tela e peça só o que falta.";
+
+/// What a failure of the way to Claude says, without telling the user to ask again: that is for a request of which nothing
+/// went out. `None` for any other.
+fn not_from_the_start(said: &str) -> Option<String> {
+    [". Peça de novo", " e peça de novo"].iter().find_map(|again| said.find(again)).map(|end| said[..end].to_string())
 }
 
 fn first_up(text: &str) -> String {
@@ -5551,6 +5599,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     for mut once in ran {
+        once.is_of_now(&st.other_ids);
         if let Once::Click { unsure, .. } = &mut once {
             *unsure = doubtful;
         }
@@ -16824,6 +16873,26 @@ sys.stdin.read()
             let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 1));
             assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
+        }
+
+        /// Something went out already: asked for again from the start, it would go out twice.
+        #[tokio::test]
+        async fn what_was_done_is_not_asked_for_again_when_claude_goes_away() {
+            const REST: &str = "Confira na tela e peça só o que falta.";
+            let (more, next) = (r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#, r#"{"ops":[{"type":"click","x":90,"y":90}]}"#);
+            let done = |why: &str| TurnLog { done: vec!["digitei o texto, e o campo está vazio agora; confira se foi enviado".into()], ..TurnLog::default() }.failed(why);
+            for error in [crate::keyper::NOT_THERE, "API Error: Connection closed mid-response"] {
+                let why = why_no_answer(error);
+                assert!(why.contains("eça de novo"), "{error}: {why}");
+                assert!(!done(&why).contains("eça de novo") && done(&why).ends_with(REST) && done(&why).starts_with("Não terminei: "), "{}", done(&why));
+                // nothing did yet
+                assert!(TurnLog::default().failed(&why).contains("eça de novo"));
+                let refused = failed(&format!("{NO_ACCOUNT}{error}"));
+                let turn = run("gone-after", &[more, next], vec![worked("clicked \"A\"", NOTHING, ""), refused]).await;
+                assert!(!turn.answer.contains("eça de novo") && turn.answer.ends_with(REST), "{}", turn.answer);
+                let turn = run("gone-before", &[CLICK], vec![failed(&format!("{NO_ACCOUNT}{error}"))]).await;
+                assert!(turn.answer.contains("eça de novo") && !turn.answer.contains(REST), "{}", turn.answer);
+            }
         }
 
         #[tokio::test]

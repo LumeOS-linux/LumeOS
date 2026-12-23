@@ -395,3 +395,57 @@ fn a_speech_is_no_message() {
         assert!(asks_to_send(prompt), "{prompt}");
     }
 }
+
+/// B1: lume-comp gives a window that was dragged another id, and it has the button that was pressed all the same. The next
+/// page of an assistant takes the place of the one before too, and has a button of its own.
+#[tokio::test]
+async fn a_window_that_got_another_id_has_the_same_buttons() {
+    for (name, title, dragged_there, times) in [("moved-same", "Pedido", true, 1), ("moved-news", "(1) Pedido", true, 1), ("moved-at-once", "Pedido", false, 1), ("moved-next", "Pagamento", false, 2)] {
+        let [mut held, out, mut dropped] = dragged("behind");
+        held.windows[0].title = "Pedido".into();
+        dropped.windows[0].title = title.into();
+        let shop = |wm: &WmState, (x, y): (f64, f64), more: &[&str]| {
+            let mut scene = Scene::empty(1, Some(&wm.windows[0]), "");
+            let parts = ["Comprar"].iter().chain(more).zip(0u8..);
+            scene.elements = parts.map(|(name, i)| Element { id: u32::from(i) + 1, ..element(name, x, y + 40.0 * f64::from(i), false) }).collect();
+            scene
+        };
+        let (sock, seen) = fake_comp_showing(&format!("again-{name}"), "ok", vec![Some(held.clone())]);
+        let shared = acting(&sock);
+        shared.lock().await.wm_state = held.clone();
+        describe_screen(Some(shop(&held, (150.0, 150.0), &[])));
+        if !dragged_there {
+            after_inputs(&sock, 1, dropped.clone());
+        }
+        let (log, there, comp) = (Arc::clone(&seen), Arc::clone(&shared), sock.clone());
+        // another screen, or what is the same on it would hold the step back
+        let then = shop(&dropped, (550.0, 350.0), &["Ajuda"]);
+        let moves = tokio::spawn(async move {
+            while presses(&log).is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if dragged_there {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                after_inputs(&comp, 1, out.clone());
+                update_wm_state(&mut *there.lock().await, out);
+                after_inputs(&comp, 1, dropped.clone());
+                update_wm_state(&mut *there.lock().await, dropped);
+            }
+            describe_screen(Some(then));
+        });
+        let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
+        let buys = line(json!({ "ops": [target("Comprar")], "continue_loop": true }));
+        let claude = FakeCli::saying(&format!("again-{name}"), &format!("read -r l\n{buys}read -r l\nsleep 1.5\n{buys}while read -r l; do\n{}done", line(json!({ "say": "Parei.", "done": true }))));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&shared).await;
+        assert!(start_prompt_turn(&shared, "compra o livro".into(), None, None).await.ok);
+        let (_, said) = finished(&mut events).await;
+        moves.abort();
+        describe_screen(None);
+        assert_eq!((presses(&seen).len(), said.contains("parecia repetir")), (times, times == 1), "{name}: {said}");
+    }
+}
