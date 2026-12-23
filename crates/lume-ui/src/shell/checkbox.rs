@@ -121,6 +121,11 @@ fn heard(event: &Event) -> Option<Event> {
     }
 }
 
+/// The space bar, held down.
+fn is_held(event: &Event) -> bool {
+    matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Character(c), repeat: true, .. }) if c == " ")
+}
+
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Space<'_, M> {
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.0)]
@@ -157,6 +162,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Space<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        // Held down it is still the box's, not of who else hears the keyboard.
+        if is_held(event) && crate::shell::focus::has_keyboard(&mut self.0, &mut tree.children[0], layout, renderer) {
+            shell.capture_event();
+            return;
+        }
         let heard = heard(event);
         let event = heard.as_ref().unwrap_or(event);
         self.0.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
@@ -199,7 +209,7 @@ mod tests {
 
     #[test]
     fn the_space_bar_is_heard_as_enter_and_nothing_else_is() {
-        let press = |key: Key| {
+        let press = |key: Key, repeat: bool| {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 modified_key: key.clone(),
                 key,
@@ -207,13 +217,15 @@ mod tests {
                 location: Location::Standard,
                 modifiers: Modifiers::default(),
                 text: None,
-                repeat: false,
+                repeat,
             })
         };
-        let Some(Event::Keyboard(keyboard::Event::KeyPressed { key, .. })) = heard(&press(Key::Character(" ".into()))) else { panic!() };
+        let Some(Event::Keyboard(keyboard::Event::KeyPressed { key, .. })) = heard(&press(Key::Character(" ".into()), false)) else { panic!() };
         assert_eq!(key, Key::Named(Named::Enter));
+        let held = press(Key::Character(" ".into()), true);
+        assert!(heard(&held).is_none() && is_held(&held), "one press, however long");
         for other in [Key::Character("a".into()), Key::Named(Named::Enter), Key::Named(Named::Tab)] {
-            assert!(heard(&press(other)).is_none());
+            assert!(heard(&press(other.clone(), false)).is_none() && !is_held(&press(other, true)));
         }
     }
 }

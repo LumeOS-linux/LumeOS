@@ -23,7 +23,7 @@ use cosmic::widget;
 
 use crate::lights::{self, Light};
 use crate::palette::{Palette, atop};
-use crate::shell::{focus, stop};
+use crate::shell::{button, focus, stop};
 use crate::text::{self, Style};
 use crate::{tokens, unified};
 
