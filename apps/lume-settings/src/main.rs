@@ -23,6 +23,7 @@ mod icons;
 mod instance;
 mod lang;
 mod look;
+mod mini;
 mod private_title;
 mod profile;
 mod pages;

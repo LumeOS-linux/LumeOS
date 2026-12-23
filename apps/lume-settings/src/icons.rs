@@ -79,6 +79,7 @@ const F7: &[&str] = &[
     "keyboard",
     "device_phone_portrait",
     "stop_fill",
+    "play_fill",
     "sun_max_fill",
     "moon_fill",
 ];

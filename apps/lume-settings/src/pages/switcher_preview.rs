@@ -82,6 +82,8 @@ pub struct Preview<'a> {
     pub entrance: Run,
     /// The ring sliding over (TahoeCards), from where it was on the card.
     pub slide: Option<(Point, Run)>,
+    /// The new look's desktop under it all: the user's own, with its bar.
+    pub desktop: Option<Element<'static, Event>>,
 }
 
 /// What the preview tells the page.
@@ -154,7 +156,8 @@ impl<'a> Host<'a, Event> for PreviewHost<'_> {
 
     fn picture(&self, i: usize, pic: Picture) -> Element<'a, Event> {
         let e = &self.entries[i];
-        let shot = Shot { base: pic.bg, a: e.grad_a, b: e.grad_b, alpha: pic.alpha, radius: pic.radius };
+        let plain = crate::widgets::nevoa().then_some((self.look.window.page, self.look.sheet.solid, self.look.fg_subtle));
+        let shot = Shot { base: pic.bg, a: e.grad_a, b: e.grad_b, alpha: pic.alpha, radius: pic.radius, plain };
         container(Element::new(shot)).width(pic.w).height(pic.h).into()
     }
 
@@ -266,7 +269,8 @@ pub fn stage<'a>(p: Preview<'_>, height: f32) -> Element<'a, Event> {
         .height(Length::Fill)
         .padding(Padding { top: DESK_BAR_H + 6.0, right: 8.0, bottom: 10.0, left: 8.0 });
 
-    Element::new(Stage { parts: [desk_bar(), scrim, hud.into()], height })
+    let own = p.desktop.is_some();
+    Element::new(Stage { parts: [p.desktop.unwrap_or_else(desk_bar), scrim, hud.into()], height, own })
 }
 
 /// The sample desktop's wallpaper: the stage's gradient and its three soft
@@ -302,6 +306,9 @@ struct Stage<'a> {
     /// The desk bar, the dim, the card.
     parts: [Element<'a, Event>; 3],
     height: f32,
+    /// The first part is the whole desktop, a picture: the rest goes in a
+    /// layer over it.
+    own: bool,
 }
 
 impl Widget<Event, cosmic::Theme, cosmic::Renderer> for Stage<'_> {
@@ -382,6 +389,18 @@ impl Widget<Event, cosmic::Theme, cosmic::Renderer> for Stage<'_> {
     ) {
         let b = layout.bounds();
         let Some(clip) = b.intersection(viewport) else { return };
+        if self.own {
+            let mut parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+            if let Some(((desktop, tree), layout)) = parts.next() {
+                desktop.as_widget().draw(tree, renderer, theme, style, layout, cursor, &clip);
+            }
+            renderer.with_layer(clip, |renderer| {
+                for ((part, tree), layout) in parts {
+                    part.as_widget().draw(tree, renderer, theme, style, layout, cursor, &clip);
+                }
+            });
+            return;
+        }
         renderer.with_layer(clip, |renderer| {
             // The blooms reach past the stage: the layer keeps them in.
             Wallpaper::paint(renderer, b);
@@ -554,6 +573,8 @@ struct Shot {
     b: [u8; 3],
     alpha: f32,
     radius: f32,
+    /// The new look's: a plain window's page, bar and ink.
+    plain: Option<(Color, Color, Color)>,
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shot {
@@ -583,9 +604,10 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shot {
             renderer::Quad { bounds: b, border: Border { radius: self.radius.into(), ..Default::default() }, ..Default::default() },
             self.base,
         );
+        let faded = |c: Color, a: f32| Color { a: c.a * a * al, ..c };
         renderer.fill_quad(
             renderer::Quad { bounds: b, border: Border { radius: self.radius.into(), ..Default::default() }, ..Default::default() },
-            Background::Gradient(Gradient::Linear(fill)),
+            self.plain.map_or(Background::Gradient(Gradient::Linear(fill)), |(page, ..)| faded(page, 1.0).into()),
         );
         let strip_h = (b.height * 0.13).clamp(9.0, 18.0).round();
         let top = cosmic::iced::border::Radius { top_left: self.radius, top_right: self.radius, bottom_right: 0.0, bottom_left: 0.0 };
@@ -595,7 +617,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shot {
                 border: Border { radius: top, ..Default::default() },
                 ..Default::default()
             },
-            Color::from_rgba(0.0, 0.0, 0.0, 0.18 * al),
+            self.plain.map_or(Color::from_rgba(0.0, 0.0, 0.0, 0.18 * al), |(_, bar, _)| faded(bar, 1.0)),
         );
         let line_h = (b.height * 0.045).clamp(3.0, 7.0).round();
         let step = (line_h * 2.1).round();
@@ -611,7 +633,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shot {
                     border: Border { radius: (line_h * 0.5).into(), ..Default::default() },
                     ..Default::default()
                 },
-                Color::from_rgba(1.0, 1.0, 1.0, 0.34 * al),
+                self.plain.map_or(Color::from_rgba(1.0, 1.0, 1.0, 0.34 * al), |(.., ink)| faded(ink, 0.45)),
             );
         }
     }
