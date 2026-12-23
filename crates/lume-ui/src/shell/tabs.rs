@@ -1336,12 +1336,14 @@ mod tests {
             let node = name.as_widget_mut().layout(&mut tree, &renderer, &limits);
             (name_w(&node), tree.state.downcast_ref::<Held>().crossed(active))
         };
+        let left = 75.0 - room.sides - room.close;
+        assert!(left > 20.0 && left < 45.0);
         assert_eq!(lay(45.0, 180.0, true, false), (45.0, true), "with room it is always there");
         assert_eq!(lay(45.0, 75.0, true, false), (45.0, false), "the name whole");
-        assert_eq!(lay(45.0, 75.0, true, true), (33.0, true), "and cut under the pointer");
+        assert_eq!(lay(45.0, 75.0, true, true), (left, true), "and cut under the pointer");
         assert_eq!(lay(20.0, 75.0, true, false), (20.0, true));
         assert_eq!(lay(45.0, 75.0, false, false), (45.0, false));
-        assert_eq!(lay(45.0, 75.0, false, true), (33.0, true));
+        assert_eq!(lay(45.0, 75.0, false, true), (left, true));
 
         // The × over it goes by the same.
         for (named, shown) in [(45.0, false), (20.0, true)] {
