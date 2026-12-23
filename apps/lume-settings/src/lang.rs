@@ -96,7 +96,7 @@ mod tests {
                 }
                 b @ ('(' | '[' | '{') => {
                     let excused = match b {
-                        '(' => code.ends_with("tr") && !code.ends_with("_tr"),
+                        '(' => code.strip_suffix("tr").is_some_and(|before| !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')),
                         '[' => code.ends_with("keywords: &"),
                         _ => code.contains("pt()") || code.trim_end().ends_with("if pt") || code.contains("*PT") || code.contains("#[cfg(test)]"),
                     };
@@ -140,6 +140,7 @@ mod tests {
         assert_eq!(seen("x(r#\"é \"sim\"\"#); y('\"', \"não\")"), [1, 1]);
         assert_eq!(seen("tr(\"não\", \"no\"); // não \"é\"\nif pt() { \"área\" } else { \"area\" }"), [] as [usize; 0]);
         assert_eq!(seen("if pt() { \"área\" } else { \"também\" }"), [1]);
+        assert_eq!(seen("s.push_str(\"não\"); lang::tr(\"não\", \"no\")"), [1]);
         assert_eq!(seen("return if pt { \"área\" } else { \"área\" }"), [1]);
         assert_eq!(seen("Info { keywords: &[\"área\"], label: \"Bézier\" }\n#[cfg(test)]\nmod t { \"é\" }"), [] as [usize; 0]);
     }
