@@ -440,6 +440,32 @@ fn a_double_click_on_the_dock_leaves_it_open() {
     assert_eq!(b.app.closed, Some(Reason::Escape));
 }
 
+/// A tap's press and release may both be there before the program is asked
+/// again what it listens to: the release is heard all the same, and the app
+/// under it opens. With nothing held it is nothing.
+#[test]
+fn a_click_as_quick_as_a_tap_is_not_lost() {
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.settle();
+    let folder = b.app.cached_pages[0].iter().position(|item| matches!(item, LaunchpadItem::Folder { .. })).expect("a folder");
+    let (x, y) = b.tile(folder);
+    b.point(x, y);
+    DRAGGING_ACTIVE.store(false, Ordering::Relaxed);
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    let id = b.app.window.expect("a window");
+    let heard_of = |event: Event| heard(event, cosmic::iced::event::Status::Ignored, id);
+
+    let nothing = heard_of(release.clone()).expect("heard with nothing held");
+    let _ = b.app.update(nothing);
+    assert!(b.app.open_folder.is_none() && !b.entrance_closing());
+
+    // Both in one go: what is listened to is still as it was before the press.
+    let _ = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+    DRAGGING_ACTIVE.store(false, Ordering::Relaxed);
+    let _ = b.app.update(heard_of(release).expect("heard"));
+    assert!(b.app.open_folder.is_some() && b.app.drag.is_none());
+}
+
 /// What is behind a card is out of Tab's way, and lets go of the focus it had
 /// when the card came.
 #[test]

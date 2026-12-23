@@ -672,34 +672,7 @@ impl Application for Launchpad {
             } else {
                 Subscription::none()
             },
-            event::listen_with(|event, status, id| match event {
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                    Some(Message::Key(key, modifiers, status))
-                }
-                Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    store_cursor(position);
-                    if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
-                        Some(Message::PointerMoved(position))
-                    } else {
-                        None
-                    }
-                }
-                Event::Mouse(mouse::Event::ButtonReleased(btn)) => {
-                    if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
-                        Some(Message::PointerReleased(btn))
-                    } else {
-                        None
-                    }
-                }
-                Event::Mouse(mouse::Event::Pinched { delta, .. }) => Some(Message::Pinch(delta)),
-                Event::Window(window::Event::Rescaled(scale)) => {
-                    Some(Message::WindowRescaled(id, scale))
-                }
-                Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                    event::wayland::Event::Layer(ev, _, layer_id),
-                )) => map_layer_event(ev, layer_id),
-                _ => None,
-            }),
+            event::listen_with(heard),
         ])
     }
 
@@ -3775,6 +3748,34 @@ mod tests {
         let delayed_self_done = map_layer_event(event::wayland::LayerEvent::Done, id3).unwrap();
         let _ = app.on_message(delayed_self_done);
         assert_eq!(app.window, Some(id4), "delayed Done from self-close must not close reopened window");
+    }
+}
+
+/// What the program hears of the events, besides its widgets.
+fn heard(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            Some(Message::Key(key, modifiers, status))
+        }
+        Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            store_cursor(position);
+            if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
+                Some(Message::PointerMoved(position))
+            } else {
+                None
+            }
+        }
+        // Always: a quick click's press and release come together, and
+        // then nobody has been told yet that something is held.
+        Event::Mouse(mouse::Event::ButtonReleased(btn)) => Some(Message::PointerReleased(btn)),
+        Event::Mouse(mouse::Event::Pinched { delta, .. }) => Some(Message::Pinch(delta)),
+        Event::Window(window::Event::Rescaled(scale)) => {
+            Some(Message::WindowRescaled(id, scale))
+        }
+        Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+            event::wayland::Event::Layer(ev, _, layer_id),
+        )) => map_layer_event(ev, layer_id),
+        _ => None,
     }
 }
 
