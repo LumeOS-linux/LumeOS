@@ -67,7 +67,9 @@ pub(crate) fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, chosen: bool
     held(content, if chosen { Role::Chosen } else { Role::Nothing })
 }
 
-pub(crate) fn out<'a, M: 'a>(content: impl Into<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
+/// `content`, by which Tab goes without a stop; the pointer has it as ever.
+/// For what a window has besides its contents. In `hoje` it does nothing.
+pub fn out<'a, M: 'a>(content: impl Into<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
     held(content, if p.nevoa { Role::Out } else { Role::Nothing })
 }
 

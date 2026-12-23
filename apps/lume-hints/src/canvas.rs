@@ -11,12 +11,11 @@ use cosmic::iced::core::text::Alignment as TextAlign;
 use cosmic::iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use cosmic::iced::{Color, Point, Rectangle, Size, mouse};
 use lume_ui::palette::Palette;
+use lume_ui::tokens;
 
 use crate::grid::{GRID_COL_KEYS, GRID_ROW_KEYS, GridStage, GridState, SUBGRID_KEYS};
 use crate::hints::{HintStore, HintTarget, TargetSource};
 
-pub const HINT_PILL_W: f32 = 24.0;
-pub const HINT_PILL_H: f32 = 17.0;
 pub const HINT_PILL_GAP: f32 = 4.0;
 const SCREEN_PAD: f32 = 4.0;
 /// Targets at least this big (thumbnails, image links) carry their pill inside, at the top-left
@@ -25,6 +24,8 @@ const SCREEN_PAD: f32 = 4.0;
 const INSIDE_MIN_W: f32 = 120.0;
 const INSIDE_MIN_H: f32 = 80.0;
 const INSIDE_PAD: f32 = 6.0;
+/// From the HUD to the screen's foot: above the dock, so that the two never overlap.
+pub const HUD_BOTTOM: f32 = 82.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacedPill {
@@ -76,10 +77,11 @@ impl BoxF {
 }
 
 fn hud_box(size: Size) -> BoxF {
-    let hud_w = (size.width - 48.0).clamp(320.0, 920.0);
-    let hud_h = 34.0;
+    let most = if crate::nevoa::on() { crate::nevoa::HUD_MOST } else { 920.0 };
+    let hud_w = (size.width - 48.0).clamp(320.0, most);
+    let hud_h = tokens::now().hint.bar_h;
     let hx = (size.width - hud_w) * 0.5;
-    let hy = (size.height - hud_h - 82.0).max(8.0);
+    let hy = (size.height - hud_h - HUD_BOTTOM).max(8.0);
     BoxF {
         x: hx,
         y: hy,
@@ -98,8 +100,9 @@ pub fn layout_hint_pills(
     size: Size,
     prefix: Option<char>,
 ) -> Vec<PlacedPill> {
-    let max_x = (size.width - HINT_PILL_W - SCREEN_PAD).max(SCREEN_PAD);
-    let max_y = (size.height - HINT_PILL_H - SCREEN_PAD).max(SCREEN_PAD);
+    let (pill_w, pill_h) = (tokens::now().hint.min_w, tokens::now().hint.height);
+    let max_x = (size.width - pill_w - SCREEN_PAD).max(SCREEN_PAD);
+    let max_y = (size.height - pill_h - SCREEN_PAD).max(SCREEN_PAD);
     let hud = hud_box(size);
 
     let mut visible: Vec<(usize, BoxF)> = Vec::new();
@@ -164,32 +167,32 @@ pub fn layout_hint_pills(
         // Where the pill wants to be: the top-left corner inside a big target, else its center.
         let (want_x, want_y) = if inside {
             (
-                tbox.x + INSIDE_PAD + HINT_PILL_W * 0.5,
-                tbox.y + INSIDE_PAD + HINT_PILL_H * 0.5,
+                tbox.x + INSIDE_PAD + pill_w * 0.5,
+                tbox.y + INSIDE_PAD + pill_h * 0.5,
             )
         } else {
             (tcx, tcy)
         };
         if inside {
             let (x0, y0) = (tbox.x + INSIDE_PAD, tbox.y + INSIDE_PAD);
-            let col_step = HINT_PILL_W + HINT_PILL_GAP;
-            let row_step = HINT_PILL_H + HINT_PILL_GAP;
+            let col_step = pill_w + HINT_PILL_GAP;
+            let row_step = pill_h + HINT_PILL_GAP;
             for row in 0..3 {
                 for col in 0..4 {
                     candidates.push((x0 + col as f32 * col_step, y0 + row as f32 * row_step));
                 }
             }
-            candidates.push((tcx - HINT_PILL_W * 0.5, tcy - HINT_PILL_H * 0.5));
+            candidates.push((tcx - pill_w * 0.5, tcy - pill_h * 0.5));
         }
         if target.source == TargetSource::Ssd && target.kind == "menu" {
             // Place in the open titlebar space immediately to the left of the menu chevron.
-            candidates.push((tbox.x - HINT_PILL_W - 4.0, tbox.y + (tbox.h - HINT_PILL_H) * 0.5));
-            candidates.push((tbox.x - HINT_PILL_W * 2.0 - 8.0, tbox.y + (tbox.h - HINT_PILL_H) * 0.5));
-            candidates.push((tbox.x + tbox.w - HINT_PILL_W, tbox.y + tbox.h + 4.0));
+            candidates.push((tbox.x - pill_w - 4.0, tbox.y + (tbox.h - pill_h) * 0.5));
+            candidates.push((tbox.x - pill_w * 2.0 - 8.0, tbox.y + (tbox.h - pill_h) * 0.5));
+            candidates.push((tbox.x + tbox.w - pill_w, tbox.y + tbox.h + 4.0));
         } else if target.source == TargetSource::Ssd {
             // Place below traffic lights so all three red/yellow/green dots remain completely
             // unobstructed, stepping horizontally along the row below when adjacent dots are tight.
-            let base_x = tbox.x + (tbox.w - HINT_PILL_W) * 0.5;
+            let base_x = tbox.x + (tbox.w - pill_w) * 0.5;
             let below_y = tbox.y + tbox.h + 4.0;
             candidates.push((base_x, below_y));
             for step in 1..=14 {
@@ -197,20 +200,20 @@ pub fn layout_hint_pills(
                 candidates.push((base_x + d, below_y));
                 candidates.push((base_x - d, below_y));
             }
-            let below_y2 = below_y + HINT_PILL_H + HINT_PILL_GAP;
+            let below_y2 = below_y + pill_h + HINT_PILL_GAP;
             for step in 0..=10 {
                 let d = (step as f32) * 6.0;
                 candidates.push((base_x + d, below_y2));
                 candidates.push((base_x - d, below_y2));
             }
         } else {
-            let above_y = tbox.y - HINT_PILL_H - 3.0;
+            let above_y = tbox.y - pill_h - 3.0;
             let below_y = tbox.y + tbox.h + 3.0;
-            let mid_y = tbox.y + (tbox.h - HINT_PILL_H) * 0.5;
-            let left_x = tbox.x - HINT_PILL_W - 4.0;
+            let mid_y = tbox.y + (tbox.h - pill_h) * 0.5;
+            let left_x = tbox.x - pill_w - 4.0;
             let right_x = tbox.x + tbox.w + 4.0;
-            let center_x = tbox.x + (tbox.w - HINT_PILL_W) * 0.5;
-            let align_right_x = tbox.x + tbox.w - HINT_PILL_W;
+            let center_x = tbox.x + (tbox.w - pill_w) * 0.5;
+            let align_right_x = tbox.x + tbox.w - pill_w;
 
             // Preferred outside anchors: above-left, below-left, left, right, above/below center/right.
             candidates.extend_from_slice(&[
@@ -229,8 +232,8 @@ pub fn layout_hint_pills(
             ]);
 
             // Stepped lateral shifts along the above/below rows and secondary rows.
-            let row_step = HINT_PILL_H + HINT_PILL_GAP;
-            let col_step = HINT_PILL_W + HINT_PILL_GAP;
+            let row_step = pill_h + HINT_PILL_GAP;
+            let col_step = pill_w + HINT_PILL_GAP;
             for &y in &[above_y, below_y, above_y - row_step, below_y + row_step] {
                 for mult in 1..=4 {
                     let dx = (mult as f32) * col_step;
@@ -281,8 +284,8 @@ pub fn layout_hint_pills(
             let cand = BoxF {
                 x: bx,
                 y: by,
-                w: HINT_PILL_W,
-                h: HINT_PILL_H,
+                w: pill_w,
+                h: pill_h,
             };
             if placed_boxes.iter().any(|p| p.intersects(&cand, HINT_PILL_GAP)) {
                 continue;
@@ -303,15 +306,15 @@ pub fn layout_hint_pills(
                         if dx_i.abs() != ring && dy_i.abs() != ring {
                             continue;
                         }
-                        let bx = (tcx - HINT_PILL_W * 0.5 + (dx_i as f32) * step)
+                        let bx = (tcx - pill_w * 0.5 + (dx_i as f32) * step)
                             .clamp(SCREEN_PAD, max_x);
-                        let by = (tcy - HINT_PILL_H * 0.5 + (dy_i as f32) * step)
+                        let by = (tcy - pill_h * 0.5 + (dy_i as f32) * step)
                             .clamp(SCREEN_PAD, max_y);
                         let cand = BoxF {
                             x: bx,
                             y: by,
-                            w: HINT_PILL_W,
-                            h: HINT_PILL_H,
+                            w: pill_w,
+                            h: pill_h,
                         };
                         if placed_boxes.iter().any(|p| p.intersects(&cand, HINT_PILL_GAP)) {
                             continue;
@@ -331,8 +334,8 @@ pub fn layout_hint_pills(
         let chosen = best.map(|(_, b)| b).unwrap_or(BoxF {
             x: tbox.x.clamp(SCREEN_PAD, max_x),
             y: tbox.y.clamp(SCREEN_PAD, max_y),
-            w: HINT_PILL_W,
-            h: HINT_PILL_H,
+            w: pill_w,
+            h: pill_h,
         });
 
         let (pcx, pcy) = chosen.center();
@@ -397,6 +400,13 @@ pub struct HintsCanvas<'a> {
     pub pending_action: PendingAction,
     pub a11y_loading: bool,
     pub a11y_note: Option<&'a str>,
+}
+
+/// What the HUD says: the mode, what a pick does, and how far it has come.
+pub struct HudWords {
+    pub mode: &'static str,
+    pub action: &'static str,
+    pub status: String,
 }
 
 /// Resolves pill colors purely from `Palette` (no hardcoded alpha overrides;
@@ -735,9 +745,8 @@ impl<'a> HintsCanvas<'a> {
         });
     }
 
-    fn draw_hud(&self, frame: &mut Frame, size: Size) {
-        let p = self.palette;
-        let mode_str = match (self.mode, self.drag_origin.is_some()) {
+    pub fn hud_words(&self) -> HudWords {
+        let mode = match (self.mode, self.drag_origin.is_some()) {
             (_, true) => "DRAG → B",
             (NavMode::Hints, false) => "HINTS",
             (NavMode::Grid, false) => match self.grid.stage {
@@ -769,9 +778,16 @@ impl<'a> HintsCanvas<'a> {
             },
         };
 
+        HudWords { mode, action: self.pending_action.label(), status }
+    }
+
+    fn draw_hud(&self, frame: &mut Frame, size: Size) {
+        let p = self.palette;
+        let HudWords { mode, action, status } = self.hud_words();
+
         let legend = format!(
             "{}  |  {}  |  Tab: Switch · ⇧Tab: Free · Space: Drag · Shift: Right · Alt: Hover · Ctrl: Double · PgUp/Dn: Scroll · Esc: Close",
-            self.pending_action.label(),
+            action,
             status
         );
 
@@ -796,7 +812,7 @@ impl<'a> HintsCanvas<'a> {
         let badge = rounded_rect(bx, by, badge_w, badge_h, 7.0);
         frame.fill(&badge, p.accent);
         frame.fill_text(Text {
-            content: mode_str.to_string(),
+            content: mode.to_string(),
             position: Point::new(bx + badge_w * 0.5, by + badge_h * 0.5),
             color: p.fg_on_accent,
             size: 11.0.into(),
