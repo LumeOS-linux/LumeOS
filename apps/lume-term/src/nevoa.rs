@@ -143,6 +143,8 @@ struct Is {
     on: bool,
     /// Where the program moves the keyboard itself, whether it is on it.
     marked: Option<bool>,
+    /// Without its tip, which would be over what it opened.
+    quiet: bool,
 }
 
 /// What is under a row or a button without a plate of its own: at rest, under
@@ -182,12 +184,13 @@ fn flat<'a>(content: impl Into<Element<'a, Message>>, name: &'static str, (width
     let named = focus::named(button, name, radius, &p);
     match is.marked {
         Some(marked) => focus::ring(named.no_tip(), radius, &p).marked(marked).into(),
+        None if is.quiet => named.no_tip().into(),
         None => named.into(),
     }
 }
 
 fn small<'a>(glyph: icon::Handle, name: &'static str, (side, size): (f32, f32), on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
-    flat(icon::icon(glyph).size(size as u16), name, (side, side), Is { on, marked: None }, press, p)
+    flat(icon::icon(glyph).size(size as u16), name, (side, side), Is { on, ..Is::default() }, press, p)
 }
 
 fn framed(event: window::Event) -> Message {
@@ -353,7 +356,9 @@ impl App {
             let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
             bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 3.0 * set.button + set.gap, ..Padding::ZERO }))
         };
-        let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), *p, Message::MenuToggle);
+        // Without the focus it fades, as those of the window beside it.
+        let look = if self.lights.active { *p } else { Palette { fg: p.fg_subtle, ..*p } };
+        let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), look, Message::MenuToggle);
         bar.end(crate::pressed_at_once(more, Message::MenuToggle, self.menu_prewarms())).view()
     }
 
@@ -455,7 +460,7 @@ impl App {
         let finds = self.find && self.find_pane == Some(pane);
         let (glyph, grows) = if maximized { (icons::restore(), "Restore") } else { (icons::maximize(), "Maximize") };
         let buttons = widget::row::with_children(vec![
-            small(icons::find(), "Find", size, finds, Message::PaneFind(pane), p),
+            flat(icon::icon(icons::find()).size(PANE_GLYPH as u16), "Find", (PANE_BUTTON, PANE_BUTTON), Is { on: finds, quiet: finds, marked: None }, Message::PaneFind(pane), p),
             small(icons::split(), "Split Right", size, false, Message::PaneSplitTarget(pane, pane_grid::Axis::Vertical), p),
             small(icons::split_h(), "Split Down", size, false, Message::PaneSplitTarget(pane, pane_grid::Axis::Horizontal), p),
             small(glyph, grows, size, maximized, Message::PaneMaximizeTarget(pane), p),
@@ -765,7 +770,7 @@ fn menu_zoom<'a>(more: More, p: &Palette) -> Element<'a, Message> {
     let set = tokens::now();
     let t = &set.stepper;
     let part = |content: Element<'a, Message>, name, width: f32, step: i8| {
-        let is = Is { on: false, marked: Some(more.focused == Some(MenuItem::Zoom(step))) };
+        let is = Is { marked: Some(more.focused == Some(MenuItem::Zoom(step))), ..Is::default() };
         flat(content, name, (width, t.height), is, MenuItem::Zoom(step).message(), p)
     };
     let sign = |glyph: icon::Handle| Element::from(icon::icon(glyph).size(PANE_GLYPH as u16));
