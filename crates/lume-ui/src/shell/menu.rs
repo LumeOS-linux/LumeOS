@@ -414,6 +414,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
 fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<M>, p: Palette, height: f32, on: bool, told: bool, closes: bool, ink: Color) -> Element<'a, M> {
     let t = &tokens::now().menu;
     let (plate, over) = lit(&p, closes);
+    let off = message.is_none();
     let content = container(content).center_y(height).padding(Padding { left: t.text_pad_l, right: t.text_pad_r, ..Padding::ZERO });
     // What is fainter than the name: all in red where it closes, all in the
     // whole ink over the dark glass, where nothing else reads.
@@ -447,7 +448,8 @@ fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<
         })
         .on_press_maybe(message);
     let row = Lift::new(button, around, t.highlight_radius);
-    if on { row.into() } else { row.under_pointer().into() }
+    let row: Element<'a, M> = if on { row.into() } else { row.under_pointer().into() };
+    if off { stop::out(row, &p) } else { row }
 }
 
 #[cfg(test)]

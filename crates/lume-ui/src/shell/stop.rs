@@ -12,7 +12,7 @@ use cosmic::iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, 
 use cosmic::iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
 use cosmic::iced::keyboard::{self, Key, key::Named};
-use cosmic::iced::{Event, Length, Rectangle, Size, Vector, window};
+use cosmic::iced::{Event, Length, Rectangle, Size, Vector, touch, window};
 
 use crate::palette::Palette;
 
@@ -51,6 +51,10 @@ fn held<'a, M: 'a>(content: impl Into<Element<'a, M>>, role: Role) -> Element<'a
 ///
 /// Round the `scrollable` they are in, not inside it: the one the keyboard
 /// comes to is then scrolled to, by as little as shows it whole.
+///
+/// A program that gives the keyboard to one of them by its [`Id`] reaches only
+/// the one Tab would stop on: a field to be typed in at once (a rename) is the
+/// one chosen, or is outside.
 pub fn stop<'a, M: 'a>(places: impl Into<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
     along(places, Along::Rows, p)
 }
@@ -135,13 +139,43 @@ impl Operation for Survey {
     }
 }
 
-/// An operation of who is outside, told only of the stop `at`; all else of
-/// the content as it is.
+/// An operation of who is outside, told only of the stop `at` (None: of each);
+/// all else of the content as it is.
 struct One<'a> {
     of: &'a mut dyn Operation,
     along: Along,
-    at: usize,
+    at: Option<usize>,
     next: usize,
+    /// It gave the keyboard to one, or took it from one.
+    moved: bool,
+}
+
+impl<'a> One<'a> {
+    fn new(of: &'a mut dyn Operation, along: Along, at: Option<usize>) -> Self {
+        One { of, along, at, next: 0, moved: false }
+    }
+}
+
+/// A place's focus, and whether it was given or taken.
+struct Told<'a> {
+    of: &'a mut dyn Focusable,
+    moved: &'a mut bool,
+}
+
+impl Focusable for Told<'_> {
+    fn is_focused(&self) -> bool {
+        self.of.is_focused()
+    }
+
+    fn focus(&mut self) {
+        *self.moved = true;
+        self.of.focus();
+    }
+
+    fn unfocus(&mut self) {
+        *self.moved = true;
+        self.of.unfocus();
+    }
 }
 
 impl Operation for One<'_> {
@@ -158,8 +192,8 @@ impl Operation for One<'_> {
     }
 
     fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
-        if self.next == self.at {
-            self.of.focusable(id, bounds, state);
+        if self.at.is_none_or(|at| at == self.next) {
+            self.of.focusable(id, bounds, &mut Told { of: state, moved: &mut self.moved });
         }
         self.next += 1;
     }
@@ -350,14 +384,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Held<'_, M> {
             Role::Stop(along) => {
                 let mut within = Within { along, joined: false };
                 operation.custom(None, layout.bounds(), &mut within);
-                if within.joined {
-                    return self.all(tree, layout, renderer, operation);
-                }
                 let was = self.survey(tree, layout, renderer);
-                self.all(tree, layout, renderer, &mut One { of: operation, along, at: was.at(), next: 0 });
-                // Tab came in.
-                let now = self.survey(tree, layout, renderer).focused;
-                if now.is_some() && now != was.focused {
+                let mut one = One::new(operation, along, if within.joined { None } else { Some(was.at()) });
+                self.all(tree, layout, renderer, &mut one);
+                if !one.moved {
+                    return;
+                }
+                // Where the program, or Tab, has it now: not for the list to
+                // take back (see [`lost`]).
+                let now = self.survey(tree, layout, renderer);
+                *tree.state.downcast_mut::<Had>() = Had { focused: now.focused, count: now.count };
+                if !within.joined && now.focused.is_some() && now.focused != was.focused {
                     self.show(tree, layout, renderer);
                 }
             }
@@ -365,7 +402,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Held<'_, M> {
                 operation.custom(None, layout.bounds(), &mut Mark);
                 self.all(tree, layout, renderer, operation);
             }
-            Role::Out => self.all(tree, layout, renderer, &mut One { of: operation, along: Along::Rows, at: usize::MAX, next: 0 }),
+            Role::Out => self.all(tree, layout, renderer, &mut One::new(operation, Along::Rows, Some(usize::MAX))),
             Role::Nothing => self.all(tree, layout, renderer, operation),
         }
     }
@@ -545,7 +582,13 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Closed<'_, M> {
         if std::mem::replace(tree.state.downcast_mut::<Seen>(), seen) != seen {
             shell.request_redraw();
         }
-        if seen.0 {
+        // One held when the pointer left is let go too, or a release over it
+        // later on would press it.
+        let let_go = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonReleased(_)) | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
+        );
+        if seen.0 || let_go {
             self.parts[1].as_widget_mut().update(&mut tree.children[1], event, close, cursor, renderer, clipboard, shell, viewport);
             if shell.is_event_captured() {
                 return;
@@ -852,6 +895,45 @@ mod tests {
         let mut bench = Bench::new(plain, 600.0);
         bench.tab(false);
         assert_eq!(bench.key(Named::Delete), (vec![], false));
+    }
+
+    /// A step of the program makes the list shorter and gives the keyboard to
+    /// a field: it stays there. Gone with its place, it comes back to the list.
+    #[test]
+    fn the_list_takes_back_only_what_nobody_was_given() {
+        use cosmic::iced::advanced::widget::operation::focusable::focus;
+        let p = look();
+        let window = |places: usize| {
+            let field: Element<'static, u8> = widget::text_input("", "").id(Id::new("field")).into();
+            Element::from(widget::column::with_children(vec![press("Find"), field, stop(list(places, 0), &p)]))
+        };
+        let on_list = |bench: &mut Bench| bench.at().0 == Some(2);
+        for given in [true, false] {
+            let mut bench = Bench::new(window(4), 600.0);
+            (0..3).for_each(|_| bench.tab(false));
+            assert!(on_list(&mut bench), "{:?}", bench.at());
+            bench.key(Named::End);
+            bench.draw_again(window(3), 600.0);
+            if given {
+                bench.operate(&mut focus::<()>(Id::new("field")));
+            }
+            bench.send(&Event::Window(window::Event::Focused));
+            assert_eq!(bench.at().0, Some(if given { 1 } else { 2 }), "given {given}");
+        }
+    }
+
+    /// What is off is passed over by the arrows, as Tab passes it over.
+    #[test]
+    fn the_arrows_pass_over_a_line_that_is_off() {
+        use crate::shell::menu;
+        let line = |message: u8| menu::item("Line", message).enabled(message != 1).into();
+        let mut bench = Bench::new(menu::menu(vec![line(0), line(1), line(2)], look()).into(), 600.0);
+        let mut survey = Survey::new(Along::Rows);
+        bench.operate(&mut survey);
+        assert_eq!(survey.count, 1, "one stop");
+        bench.tab(false);
+        assert!(bench.key(Named::ArrowDown).1);
+        assert_eq!(bench.key(Named::Enter).0, vec![2], "not the one that is off");
     }
 
     #[test]
