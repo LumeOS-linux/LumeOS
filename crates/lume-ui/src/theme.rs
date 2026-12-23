@@ -101,6 +101,7 @@ pub fn read() -> Inputs {
     let settings = settings();
     let dark = is_dark();
     let accent = accent(settings.as_ref().and_then(|v| v.get("accent")?.as_str()), dark);
+    cosmic::theme::scroller::set_ink(crate::scroll::ink(crate::tokens::now()));
     let shell_opacity =
         settings.as_ref().and_then(|v| v.get("shell_opacity")?.as_f64()).map_or(crate::tokens::shell::OPACITY, |o| o.clamp(0.5, 1.0) as f32);
     let blur_enabled = settings.as_ref().and_then(|v| v.get("blur_enabled")?.as_bool()).unwrap_or(false);

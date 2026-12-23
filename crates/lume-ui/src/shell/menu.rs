@@ -14,7 +14,7 @@ use crate::palette::{Palette, Place};
 use crate::relief::Relief;
 use crate::shell::faint::faint;
 use crate::shell::lift::Lift;
-use crate::shell::{button, row, sheet};
+use crate::shell::{button, row, sheet, stop};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -287,7 +287,8 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
             let rows = lines.into_iter().enumerate().map(|(i, line)| {
                 let lit = on == Some(i);
                 let message = on_pointer.as_ref().filter(|_| line.takes()).map(|message| message(i));
-                let row = one(line, p, Row { icons, left, tall, lit, told });
+                let begins = lit || matches!(&line, Line::Item(i) if i.lit);
+                let row = stop::chosen(one(line, p, Row { icons, left, tall, lit, told }), begins);
                 match message {
                     // On a move, not on coming in: that is told of a row that
                     // comes under a pointer that is still, too. Lit it has
@@ -312,6 +313,8 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
                 },
                 None => rows,
             };
+            // Round what scrolls, to bring the row the keyboard goes to in sight.
+            let rows = stop::stop(rows, &p);
             match above {
                 Some((above, height)) => widget::column::with_capacity(2).push(container(above).height(height)).push(rows).into(),
                 None => rows,
@@ -411,6 +414,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
 fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<M>, p: Palette, height: f32, on: bool, told: bool, closes: bool, ink: Color) -> Element<'a, M> {
     let t = &tokens::now().menu;
     let (plate, over) = lit(&p, closes);
+    let off = message.is_none();
     let content = container(content).center_y(height).padding(Padding { left: t.text_pad_l, right: t.text_pad_r, ..Padding::ZERO });
     // What is fainter than the name: all in red where it closes, all in the
     // whole ink over the dark glass, where nothing else reads.
@@ -444,7 +448,8 @@ fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<
         })
         .on_press_maybe(message);
     let row = Lift::new(button, around, t.highlight_radius);
-    if on { row.into() } else { row.under_pointer().into() }
+    let row: Element<'a, M> = if on { row.into() } else { row.under_pointer().into() };
+    if off { stop::out(row, &p) } else { row }
 }
 
 #[cfg(test)]

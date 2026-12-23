@@ -1167,8 +1167,10 @@ impl scrollable::Catalog for Theme {
     }
 
     fn style(&self, class: &Self::Class<'_>, status: scrollable::Status) -> scrollable::Style {
-        if matches!(class, Scrollable::Minimal) {
-            return lume_minimal_scrollable(self, status);
+        // lume: where the visual says the scroller's colour, no class has another.
+        let ink = crate::theme::scroller::ink(self.cosmic().is_dark);
+        if matches!(class, Scrollable::Minimal) || (ink.is_some() && !matches!(class, Scrollable::Permanent)) {
+            return lume_minimal_scrollable(self, status, ink);
         }
         match status {
             scrollable::Status::Active {
@@ -1704,8 +1706,8 @@ impl iced_widget::float::Catalog for Theme {
 
 /// lume: GNOME's overlay scrollbar for the Minimal class: no rail, a fully
 /// rounded thumb in the text color, faint at rest (25 %), firmer under the
-/// pointer (40 %) and while dragged (55 %).
-fn lume_minimal_scrollable(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+/// pointer (40 %) and while dragged (55 %). An `ink` of the visual's is drawn as it is.
+fn lume_minimal_scrollable(theme: &Theme, status: scrollable::Status, ink: Option<Color>) -> scrollable::Style {
     let on: Color = theme.cosmic().on_bg_color().into();
     let alpha = match status {
         scrollable::Status::Active { .. } => 0.35,
@@ -1716,7 +1718,7 @@ fn lume_minimal_scrollable(theme: &Theme, status: scrollable::Status) -> scrolla
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            background: Color { a: on.a * alpha, ..on }.into(),
+            background: ink.unwrap_or(Color { a: on.a * alpha, ..on }).into(),
             border: Border { radius: 999.0.into(), ..Default::default() },
         },
     };

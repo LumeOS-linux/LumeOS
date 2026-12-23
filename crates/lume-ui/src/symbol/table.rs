@@ -82,6 +82,8 @@ pub const CHEVRON_RIGHT: Symbol = Symbol('\u{10018A}');
 pub const CHEVRON_UP: Symbol = Symbol('\u{100187}');
 /// `circle.lefthalf.filled`
 pub const CIRCLE_LEFTHALF_FILLED: Symbol = Symbol('\u{100002}');
+/// `clipboard`
+pub const CLIPBOARD: Symbol = Symbol('\u{1007F9}');
 /// `clock`
 pub const CLOCK: Symbol = Symbol('\u{10042B}');
 /// `clock.arrow.circlepath`
@@ -405,6 +407,7 @@ pub const ALL: &[(&str, Symbol)] = &[
     ("chevron.right", CHEVRON_RIGHT),
     ("chevron.up", CHEVRON_UP),
     ("circle.lefthalf.filled", CIRCLE_LEFTHALF_FILLED),
+    ("clipboard", CLIPBOARD),
     ("clock", CLOCK),
     ("clock.arrow.circlepath", CLOCK_ARROW_CIRCLEPATH),
     ("clock.fill", CLOCK_FILL),
