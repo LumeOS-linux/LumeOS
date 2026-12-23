@@ -6,12 +6,27 @@ use std::process::{Command, Stdio};
 
 use crate::store::Store;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bind {
     pub keys: String,
     pub action: String,
     pub flags: String,
     pub repeating: bool,
+    /// The action of `lume-comp` it is, where the keys can be changed there.
+    pub live: Option<Live>,
+}
+
+/// An action whose keys a person changes in `lume-comp`
+/// ([`crate::comp_shortcuts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    pub id: String,
+    /// The keys it comes with, as [`Bind::keys`] writes them.
+    pub factory: String,
+    pub changed: bool,
+    /// It has no combination of its own now; what [`Bind::keys`] says are the
+    /// keys that stay (Print).
+    pub off: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +87,7 @@ pub fn lume_comp_binds(here: Here) -> Vec<BindGroup> {
         action: action.to_string(),
         flags: if repeating { "repeating = true".to_string() } else { String::new() },
         repeating,
+        live: None,
     };
     let mut groups = vec![
         BindGroup {
@@ -210,6 +226,19 @@ pub fn lume_comp_binds(here: Here) -> Vec<BindGroup> {
     groups
 }
 
+/// [`lume_comp_binds`] with a line for each action that has its own keys to
+/// change.
+pub fn lume_comp_live(here: Here) -> Vec<BindGroup> {
+    let mut groups = lume_comp_binds(here);
+    for g in &mut groups {
+        if let Some(at) = g.binds.iter().position(|b| b.keys == "Super + Alt + J / L") {
+            let tab = |keys: &str, action: &str| Bind { keys: keys.into(), action: action.into(), ..Bind::default() };
+            g.binds.splice(at..=at, [tab("Super + Alt + J", "Previous tab in stack"), tab("Super + Alt + L", "Next tab in stack")]);
+        }
+    }
+    groups
+}
+
 /// Reads shortcuts for the active compositor: native `lume-comp` defaults on
 /// `lume-comp`, or `~/.config/hypr/config/keybinds.lua` on Hyprland.
 pub fn read() -> Vec<BindGroup> {
@@ -275,7 +304,7 @@ pub fn parse(raw: &str) -> Vec<BindGroup> {
         let flags = parse_flags(line);
         let repeating = flags.contains("repeating");
 
-        groups.last_mut().unwrap().binds.push(Bind { keys, action, flags, repeating });
+        groups.last_mut().unwrap().binds.push(Bind { keys, action, flags, repeating, live: None });
     }
     groups
 }
@@ -547,7 +576,7 @@ hl.bind("switch:on:Lid Switch", hl.dsp.dpms({ action = "off", monitor = "eDP-1" 
         assert_eq!(wm.len(), 9);
         assert_eq!(
             wm[0],
-            Bind { keys: "Super + Escape".into(), action: "run command".into(), flags: String::new(), repeating: false }
+            Bind { keys: "Super + Escape".into(), action: "run command".into(), flags: String::new(), repeating: false, live: None }
         );
         assert_eq!(wm[1].keys, "Super + Q");
         assert_eq!(wm[1].action, "close window");

@@ -7,6 +7,7 @@ pub mod apps;
 pub mod audio;
 pub mod bluetooth;
 pub mod clipboard;
+pub mod comp_shortcuts;
 pub mod datetime;
 pub mod decorations;
 pub mod desktop;

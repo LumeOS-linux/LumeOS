@@ -13,11 +13,13 @@ use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::widget::{Stack, mouse_area};
+use cosmic::iced::task::Handle;
 use cosmic::iced::{Alignment, Background, Border, Color, Event, Font, Length, Shadow, Subscription, Task, Vector, event};
 use cosmic::widget;
 use lume_settings_core::hypr_studio::{
     self, FocusConfig, MotionConfig, ShortcutOverride, ShortcutOverrides,
 };
+use lume_settings_core::comp_shortcuts::{self, Keys, List, Recorded, Refused};
 use lume_settings_core::keybinds::{self, BindGroup};
 use lume_ui::symbol::{sym, symbol};
 use lume_ui::virtual_list;
@@ -124,6 +126,17 @@ struct Entry {
     repeating: bool,
     modified: bool,
     custom: bool,
+    /// An action whose keys `lume-comp` lets change: it is off, or not.
+    live: Option<bool>,
+}
+
+/// The shortcuts of `lume-comp`, where it takes changes.
+struct Live {
+    /// The page's words, before the compositor's keys.
+    base: Vec<BindGroup>,
+    list: List,
+    /// The key being recorded: gone, the compositor stops.
+    asking: Option<Handle>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,9 +189,10 @@ pub struct Page {
     category: Category,
     loaded: bool,
     /// Whether what is changed here is taken by the compositor. lume-comp's
-    /// shortcuts are its own: there the page only shows them, and what
-    /// `overrides` has stays in the settings as it is.
+    /// shortcuts are its own: what `overrides` has stays in the settings as
+    /// it is, and they are changed through `live`, or only shown.
     editable: bool,
+    live: Option<Live>,
 
     /// Filtered & grouped entries cached on data/filter mutations (zero cloning on scroll).
     filtered_groups: Vec<CachedGroup>,
@@ -212,6 +226,11 @@ pub struct Page {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Read(Vec<BindGroup>),
+    ReadLive(Vec<BindGroup>, List),
+    /// What the compositor recorded, for `recording`.
+    Recorded(Result<Recorded, Refused>),
+    /// What it said of a change, and what to say when it is done.
+    Changed(Result<List, Refused>, &'static str),
     Query(String),
     SelectCategory(Category),
     GroupRange(GroupKey, virtual_list::Update),
@@ -263,6 +282,12 @@ impl Msg {
 
 fn read_task() -> Task<Msg> {
     Task::future(async {
+        if lume_shell_core::hypr::is_lume_comp()
+            && let Some(list) = comp_shortcuts::read().await
+        {
+            let base = tokio::task::spawn_blocking(|| keybinds::lume_comp_live(keybinds::Here::now())).await.unwrap_or_default();
+            return Msg::ReadLive(base, list);
+        }
         let groups = tokio::task::spawn_blocking(keybinds::read).await.unwrap_or_default();
         Msg::Read(groups)
     })
@@ -288,6 +313,7 @@ impl Page {
             category: Category::All,
             loaded: false,
             editable: !lume_shell_core::hypr::is_lume_comp(),
+            live: None,
             filtered_groups: Vec::new(),
             custom_count: 0,
             group_lists: HashMap::new(),
@@ -462,7 +488,7 @@ impl Page {
     }
 
     pub fn left(&mut self) {
-        self.recording = None;
+        self.stop_recording();
         self.conflict = None;
         self.close_modal_immediately();
     }
@@ -562,6 +588,22 @@ impl Page {
         for g in &self.groups {
             let cat = Category::from_group_title(&g.title);
             for (idx, b) in g.binds.iter().enumerate() {
+                if let Some(live) = &b.live {
+                    out.push(Entry {
+                        id: live.id.clone(),
+                        group_title: g.title.clone(),
+                        category: cat,
+                        title: b.action.clone(),
+                        original_keys: live.factory.clone(),
+                        keys: b.keys.clone(),
+                        action: b.action.clone(),
+                        repeating: b.repeating,
+                        modified: live.changed,
+                        custom: false,
+                        live: Some(live.off),
+                    });
+                    continue;
+                }
                 let id = make_bind_id(&g.title, &b.keys, &b.action, idx);
                 let ov = self.shown_overrides().iter().find(|o| {
                     !o.custom
@@ -584,6 +626,7 @@ impl Page {
                     repeating: b.repeating,
                     modified,
                     custom: false,
+                    live: None,
                 });
             }
         }
@@ -599,6 +642,7 @@ impl Page {
                 repeating: false,
                 modified: false,
                 custom: true,
+                live: None,
             });
         }
         out
@@ -662,18 +706,130 @@ impl Page {
         }
     }
 
+    /// What the compositor's shortcuts are now.
+    fn show_live(&mut self, list: List, ctx: &Ctx) {
+        if let Some(live) = &mut self.live {
+            self.groups = comp_shortcuts::over(live.base.clone(), &list);
+            live.list = list;
+        }
+        self.rebuild_filtered();
+        self.sync_scroll(&ctx.page_scroll, false);
+    }
+
+    /// No key is waited for any more.
+    fn stop_recording(&mut self) {
+        self.recording = None;
+        if let Some(asking) = self.live.as_mut().and_then(|live| live.asking.take()) {
+            asking.abort();
+        }
+    }
+
+    /// The words of the page for the action `id`.
+    fn title_of(&self, id: &str) -> String {
+        let bind = self.groups.iter().flat_map(|g| &g.binds).find(|b| b.live.as_ref().is_some_and(|l| l.id == id));
+        let name = || self.live.as_ref().and_then(|l| l.list.shortcuts.iter().find(|r| r.id == id)).map(|r| r.name.clone());
+        bind.map(|b| b.action.clone()).or_else(name).unwrap_or_else(|| "another shortcut".into())
+    }
+
+    /// Why the compositor said no, `None` where there is nothing to say.
+    fn refusal(&self, refused: &Refused) -> Option<String> {
+        let words = match refused.error.as_str() {
+            // The person ended it, or went elsewhere.
+            "cancelled" | "timeout" | "focus_lost" | "locked" => return None,
+            "taken" => {
+                let owner = refused.with.as_deref().map_or_else(|| "another shortcut".into(), |id| self.title_of(id));
+                return Some(taken(&owner));
+            }
+            "fixed" | "reserved" => "Those keys belong to the system.",
+            "no_modifier" => "Use Super, Ctrl or Alt with another key.",
+            "invalid" | "unknown" => "Those keys can't be used for a shortcut.",
+            "write_failed" => "Your change couldn't be saved. The shortcut is as it was.",
+            "password_field" => "Leave the password field, then try again.",
+            "busy" => "Another shortcut is being recorded. Try again.",
+            _ => "The shortcut couldn't be changed. Try again.",
+        };
+        Some(words.into())
+    }
+
+    /// Gives the action `id` its keys.
+    fn give(&mut self, id: String, keys: Keys, done: &'static str) -> Task<Msg> {
+        self.stop_recording();
+        Task::future(async move { Msg::Changed(comp_shortcuts::set(&id, keys).await, done) })
+    }
+
+    /// The messages that change a shortcut of `lume-comp`: it does, and says
+    /// how they are. `None`: it is not one of them.
+    fn update_live(&mut self, msg: &Msg, ctx: &mut Ctx) -> Option<Task<Msg>> {
+        let live = self.live.as_mut()?;
+        Some(match msg {
+            Msg::StartRecord(id) if self.recording.as_ref() == Some(id) => {
+                self.stop_recording();
+                Task::none()
+            }
+            Msg::StartRecord(id) => {
+                self.recording = Some(id.clone());
+                // Another line, while a key was waited for: the same one is.
+                if live.asking.is_some() {
+                    return Some(Task::none());
+                }
+                let (task, asking) = Task::future(async { Msg::Recorded(comp_shortcuts::record().await) }).abortable();
+                live.asking = Some(asking.abort_on_drop());
+                task
+            }
+            Msg::Recorded(ended) => {
+                live.asking = None;
+                let Some(id) = self.recording.take() else {
+                    return Some(Task::none());
+                };
+                match ended {
+                    Ok(key) if key.keys == "BackSpace" => self.give(id, Keys::Off, "Shortcut turned off."),
+                    Ok(Recorded { taken_by: Some(owner), .. }) if *owner == id => Task::none(),
+                    Ok(Recorded { taken_by: Some(owner), .. }) => {
+                        let owner = self.title_of(owner);
+                        self.set_status(taken(&owner), true)
+                    }
+                    Ok(key) => self.give(id, Keys::To(key.keys.clone()), "Shortcut changed."),
+                    Err(refused) => self.refusal(refused).map_or_else(Task::none, |why| self.set_status(why, true)),
+                }
+            }
+            Msg::Changed(Ok(list), done) => {
+                self.show_live(list.clone(), ctx);
+                self.set_status(*done, false)
+            }
+            Msg::Changed(Err(refused), _) => self.refusal(refused).map_or_else(Task::none, |why| self.set_status(why, true)),
+            Msg::ResetBind(id) => self.give(id.clone(), Keys::Factory, "Shortcut back to its default."),
+            Msg::ResetAll => {
+                self.stop_recording();
+                Task::future(async { Msg::Changed(comp_shortcuts::reset().await, "All shortcuts back to their defaults.") })
+            }
+            _ => return None,
+        })
+    }
+
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
+        if let Some(task) = self.update_live(&msg, ctx) {
+            return task;
+        }
         // Nothing here changes a shortcut that is only shown.
         if !self.editable && msg.edits() {
             return Task::none();
         }
         match msg {
             Msg::Read(groups) => {
+                self.live = None;
                 self.groups = groups;
                 self.loaded = true;
                 self.rebuild_filtered();
                 self.sync_scroll(&ctx.page_scroll, false);
             }
+            Msg::ReadLive(base, list) => {
+                let asking = self.live.take().and_then(|live| live.asking);
+                self.live = Some(Live { base, list: List::default(), asking });
+                self.loaded = true;
+                self.show_live(list, ctx);
+            }
+            // Of `lume-comp`, which is not here any more.
+            Msg::Recorded(_) | Msg::Changed(..) => {}
             Msg::Query(q) => {
                 self.query = q;
                 self.rebuild_filtered();
@@ -922,7 +1078,14 @@ impl Page {
         let reset_all_btn = widgets::toolbar_button("Reset All")
             .view(has_overrides.then_some(Msg::ResetAll), look);
 
-        let tools = if self.editable { vec![search, add_btn, reset_all_btn] } else { vec![search] };
+        let tools = if self.editable {
+            vec![search, add_btn, reset_all_btn]
+        } else if let Some(live) = &self.live {
+            let changed = live.list.shortcuts.iter().any(|row| row.current != row.factory);
+            vec![search, widgets::toolbar_button("Reset All").view(changed.then_some(Msg::ResetAll), look)]
+        } else {
+            vec![search]
+        };
         let toolbar = widget::row::with_children(tools)
             .spacing(8)
             .align_y(Alignment::Center)
@@ -953,8 +1116,16 @@ impl Page {
                 .width(Length::Fill)
                 .into(),
         );
-        if !self.editable {
-            blocks.push(text::<Msg>("These shortcuts can't be changed here.", widgets::FONT_SUB, look.fg_subtle, widgets::WEIGHT_BODY).into());
+        let note = match &self.live {
+            Some(_) => Some("Click a shortcut to change it, then press the new keys. Press Backspace to turn it off."),
+            None => (!self.editable).then_some("These shortcuts can't be changed here."),
+        };
+        if let Some(note) = note {
+            blocks.push(text::<Msg>(note, widgets::FONT_SUB, look.fg_subtle, widgets::WEIGHT_BODY).into());
+        }
+        if let Some(kept) = self.live.as_ref().and_then(|live| live.list.restored.as_deref()) {
+            let words = format!("Your shortcuts couldn't be read, so the defaults are in use. The old file is at {kept}.");
+            blocks.push(text::<Msg>(words, widgets::FONT_SUB, look.palette.danger, widgets::WEIGHT_BODY).into());
         }
 
         // Inline status banner (save/reload feedback).
@@ -1091,7 +1262,8 @@ impl Page {
     pub fn subscription(&self) -> Subscription<Msg> {
         let mut subs = Vec::new();
         // Subscribe to raw keyboard events ONLY while actively recording a shortcut!
-        if self.recording.is_some() {
+        // The compositor records its own.
+        if self.recording.is_some() && self.live.is_none() {
             subs.push(event::listen_with(|ev, _, _| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Msg::KeyCaptured(key, modifiers))
@@ -1320,7 +1492,7 @@ fn shown_title(title: &str) -> String {
 
 fn shortcut_row<'a>(entry: &Entry, is_recording: bool, editable: bool, look: &Look) -> Element<'a, Msg> {
     let name = text::<Msg>(entry.title.clone(), 13.0, look.fg, Weight::Medium);
-    if !editable {
+    if !editable && entry.live.is_none() {
         return shown_row(entry, name.into(), look);
     }
     let name = name.wrapping(Wrapping::None).ellipsize(ONE_LINE);
@@ -1371,6 +1543,24 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, editable: bool, look: &Lo
     } else {
         shown_keys(&entry.keys)
     };
+    // The one that changes is the first; the others stay, and are only shown.
+    let mut parts = entry.keys.split(keybinds::OR);
+    let pill_label = match entry.live {
+        Some(_) if is_recording => pill_label,
+        Some(true) => "Off".to_string(),
+        Some(false) => parts.next().map(shown_keys).unwrap_or_default(),
+        None => {
+            parts.by_ref().for_each(drop);
+            pill_label
+        }
+    };
+    let stays: Vec<Element<'a, Msg>> = parts
+        .filter(|k| !k.is_empty())
+        .flat_map(|k| {
+            let or = widgets::styled::<Msg>("or", lume_ui::text::Style::Subheadline, false, look.fg_subtle).into();
+            [or, key_recorder_button(shown_keys(k), false, false, false, None, look)]
+        })
+        .collect();
 
     let mut right = widget::row::with_capacity(3)
         .spacing(6)
@@ -1378,11 +1568,12 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, editable: bool, look: &Lo
         .push(key_recorder_button(
             pill_label,
             is_recording,
-            entry.keys.is_empty(),
+            entry.keys.is_empty() || entry.live == Some(true),
             false,
             Some(Msg::StartRecord(entry.id.clone())),
             look,
-        ));
+        ))
+        .extend(stays);
 
     if entry.modified && !entry.custom {
         let reset_btn = widget::button::custom(
@@ -1453,6 +1644,11 @@ fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<
     .width(Length::Fill)
     .padding([8, 2])
     .into()
+}
+
+/// What is said when the keys are another action's.
+fn taken(owner: &str) -> String {
+    format!("Those keys are already used by \"{owner}\". Change that shortcut first.")
 }
 
 /// The corners of a key's label.
@@ -1991,9 +2187,104 @@ fn format_new_action(action_type: usize, target: &str) -> String {
     }
 }
 
+/// Shortcuts as a `lume-comp` that takes changes says them: one changed, one
+/// off, one with a second combination that stays.
+#[cfg(test)]
+pub(crate) fn sample() -> Msg {
+    use lume_settings_core::comp_shortcuts::Row;
+    let row = |id: &str, factory: &[&str], current: &[&str], fixed| {
+        let own = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect();
+        Row { id: id.into(), name: id.into(), factory: own(factory), current: own(current), fixed }
+    };
+    let list = List {
+        restored: None,
+        shortcuts: vec![
+            row("close_window", &["Super+Q", "Alt+F4"], &["Super+Q", "Alt+F4"], false),
+            row("toggle_maximize", &["Super+R"], &["Super+Shift+Comma"], false),
+            row("minimize_window", &["Super+M"], &[], false),
+            row("toggle_fullscreen", &["Super+F"], &["Super+F"], false),
+            row("toggle_floating", &["Super+T", "Super+Alt+Space"], &["Super+T", "Super+Alt+Space"], false),
+            row("screenshot", &["Super+Shift+S", "Print"], &["Print"], false),
+            row("volume_up", &["XF86AudioRaiseVolume"], &["XF86AudioRaiseVolume"], true),
+        ],
+    };
+    Msg::ReadLive(keybinds::lume_comp_live(keybinds::Here::default()), list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_page(name: &str) -> (Page, Ctx) {
+        let dir = std::env::temp_dir().join(format!("lume-shortcuts-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut store = lume_settings_core::store::Store::open(dir.join("settings.json"));
+        store.allow_create();
+        let mut ctx = Ctx { store, look: Look::new(true, Color::WHITE), goto: None, page_scroll: PageScroll::default() };
+        let (mut page, _) = Page::new(&ctx);
+        page.editable = false;
+        let _ = page.update(sample(), &mut ctx);
+        (page, ctx)
+    }
+
+    fn pressed(keys: &str, owner: Option<&str>) -> Msg {
+        Msg::Recorded(Ok(Recorded { keys: keys.into(), taken_by: owner.map(str::to_string) }))
+    }
+
+    /// Where the compositor takes changes, its actions are changed here, the
+    /// fixed ones are only shown, and one off says so.
+    #[test]
+    fn the_compositors_shortcuts_are_changed_through_it() {
+        let (mut page, mut ctx) = live_page("live");
+        let entries = page.all_entries();
+        let of = |title: &str| entries.iter().find(|e| e.title == title).unwrap_or_else(|| panic!("no {title}"));
+        assert_eq!((of("Toggle maximize").keys.as_str(), of("Toggle maximize").modified), ("Super + Shift + ,", true));
+        assert_eq!((of("Minimize focused window").live, of("Close focused window").live), (Some(true), Some(false)));
+        assert_eq!(of("Volume up").live, None);
+
+        // Asked for once, whichever line it is for; a second click ends it.
+        let _ = page.update(Msg::StartRecord("close_window".into()), &mut ctx);
+        let _ = page.update(Msg::StartRecord("toggle_fullscreen".into()), &mut ctx);
+        assert_eq!(page.recording.as_deref(), Some("toggle_fullscreen"));
+        assert!(page.live.as_ref().unwrap().asking.is_some());
+        let _ = page.update(Msg::StartRecord("toggle_fullscreen".into()), &mut ctx);
+        assert!(page.recording.is_none() && page.live.as_ref().unwrap().asking.is_none());
+        // A key that comes when nobody waits for it changes nothing.
+        let _ = page.update(pressed("Super+K", None), &mut ctx);
+        assert!(page.status.is_none());
+
+        // Another action has them: which one is said, by the page's words.
+        let mut said = |msg: Msg| {
+            let _ = page.update(Msg::StartRecord("toggle_fullscreen".into()), &mut ctx);
+            page.status = None;
+            let _ = page.update(msg, &mut ctx);
+            assert!(page.recording.is_none());
+            page.status.as_ref().map(|s| (s.text.clone(), s.is_error))
+        };
+        assert_eq!(
+            said(pressed("Super+Q", Some("close_window"))),
+            Some(("Those keys are already used by \"Close focused window\". Change that shortcut first.".into(), true))
+        );
+        // Its own, and one ended by the person: nothing to say.
+        assert_eq!(said(pressed("Super+F", Some("toggle_fullscreen"))), None);
+        let refused = |code: &str| Msg::Recorded(Err(Refused { error: code.into(), with: None }));
+        for quiet in ["cancelled", "timeout", "focus_lost", "locked"] {
+            assert_eq!(said(refused(quiet)), None, "{quiet}");
+        }
+        assert!(said(refused("password_field")).unwrap().1);
+        let no = Msg::Changed(Err(Refused { error: "no_modifier".into(), with: None }), "Shortcut changed.");
+        assert_eq!(said(no), Some(("Use Super, Ctrl or Alt with another key.".into(), true)));
+    }
+
+    #[test]
+    fn a_page_that_is_left_waits_for_no_key() {
+        let (mut page, mut ctx) = live_page("left");
+        let _ = page.update(Msg::StartRecord("close_window".into()), &mut ctx);
+        page.left();
+        assert!(page.recording.is_none() && page.live.as_ref().unwrap().asking.is_none());
+        // Of the settings' own nothing is written.
+        assert_eq!(ShortcutOverrides::load(&ctx.store), ShortcutOverrides::default());
+    }
 
     /// Under lume-comp, whose shortcuts are its own, nothing is changed from
     /// here, and what was kept in the settings stays there, and is not shown.

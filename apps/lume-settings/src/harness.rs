@@ -1203,8 +1203,7 @@ fn make_bind_group(title: &str, tag: &str, count: usize) -> keybinds::BindGroup 
             .map(|i| keybinds::Bind {
                 keys: format!("Super + Alt + {tag}{i}"),
                 action: format!("{title} ({tag}) action {i:02}"),
-                flags: String::new(),
-                repeating: false,
+                ..keybinds::Bind::default()
             })
             .collect(),
     }
@@ -1810,6 +1809,40 @@ fn a_sheet_gives_the_keyboard_back() {
     assert!(!b.app.pages.has_modal(Section::Shortcuts));
     let _ = b.operate::<()>(crate::sheet_focus::Nth { at: was.unwrap(), seen: 0 });
     assert_eq!(b.operate(count()).unwrap().focused, was);
+}
+
+/// The shortcuts of a compositor that takes changes, drawn off screen as
+/// [`sheets_snapshot`]: at rest, waiting for a key, and with keys refused.
+#[test]
+#[ignore = "writes images for a person to look at"]
+fn live_shortcuts_snapshot() {
+    use lume_settings_core::comp_shortcuts::Recorded;
+    use pages::shortcuts::{Msg, sample};
+    let out = "/tmp/lume-settings-folhas";
+    let _ = std::fs::create_dir_all(out);
+    let was = lume_ui::text::scale();
+    for (look, dark, letters, size) in
+        [("claro", false, 1.0, (1100, 760)), ("escuro", true, 1.0, (1100, 760)), ("grande", false, 1.4, (1100, 760)), ("minima", true, 1.4, (900, 600))]
+    {
+        lume_ui::text::set_scale(letters);
+        for which in ["parada", "gravando", "recusada"] {
+            let mut b = Bench::with_look(Section::Shortcuts, dark);
+            b.size = Size::new(size.0 as f32, size.1 as f32);
+            let mut say = |msg: Msg| {
+                let _ = b.app.update(Message::Page(PageMsg::Shortcuts(msg)));
+            };
+            say(sample());
+            if which != "parada" {
+                say(Msg::StartRecord("toggle_fullscreen".into()));
+            }
+            if which == "recusada" {
+                say(Msg::Recorded(Ok(Recorded { keys: "Super+Q".into(), taken_by: Some("close_window".into()) })));
+            }
+            let px = b.screenshot();
+            std::fs::write(format!("{out}/shortcuts-viva-{which}-{look}-{}x{}.rgba", size.0, size.1), px).unwrap();
+        }
+    }
+    lume_ui::text::set_scale(was);
 }
 
 /// Every sheet drawn off screen, light, dark and with large letters. Raw RGBA
