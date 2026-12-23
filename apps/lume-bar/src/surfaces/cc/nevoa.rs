@@ -97,14 +97,14 @@ impl Plate {
         Plate { rest: color, hover: atop(look.control.fill, color), pressed: color, ink }
     }
 
-    fn class(self, radius: f32, accent: Color) -> cosmic::style::Button {
+    fn class(self, radius: f32, ring: Color) -> cosmic::style::Button {
         let style = move |bg: Color, focused: bool| {
             let mut s = widget::button::Style::new();
             s.background = Some(bg.into());
             s.border_radius = radius.into();
             s.text_color = Some(self.ink);
             s.icon_color = Some(self.ink);
-            if focused { ringed(s, accent) } else { s }
+            if focused { ringed(s, ring) } else { s }
         };
         cosmic::style::Button::Custom {
             active: Box::new(move |focused, _| style(self.rest, focused)),
@@ -126,14 +126,14 @@ impl Plate {
 
 /// `s` with the ring of what has the keyboard's focus, as `shell::button`'s:
 /// the border, unseen, is the gap.
-fn ringed(s: widget::button::Style, accent: Color) -> widget::button::Style {
+fn ringed(s: widget::button::Style, ring: Color) -> widget::button::Style {
     let c = &tokens::now().control;
-    widget::button::Style { border_width: c.focus_gap, border_color: Color::TRANSPARENT, outline_width: c.focus_w, outline_color: accent, ..s }
+    widget::button::Style { border_width: c.focus_gap, border_color: Color::TRANSPARENT, outline_width: c.focus_w, outline_color: ring, ..s }
 }
 
 /// A button of `content` on `plate`.
 pub(in crate::surfaces) fn pressable<'a, M: Clone + 'static>(look: &Look, content: impl Into<Element<'a, M>>, plate: Plate, radius: f32, msg: M) -> Element<'a, M> {
-    widget::button::custom(content).padding(0).class(plate.class(radius, look.accent)).on_press(msg).into()
+    widget::button::custom(content).padding(0).class(plate.class(radius, look.focus_ink())).on_press(msg).into()
 }
 
 /// A button with no plate until the pointer is on it.
@@ -149,14 +149,14 @@ pub(in crate::surfaces) fn veiled<'a, M: Clone + 'static>(
         Some(fill) => (atop(look.control.fill, fill), fill),
         None => (look.control.hover, look.control.pressed),
     };
-    let accent = look.accent;
+    let ring = look.focus_ink();
     let style = move |bg: Option<Color>, focused: bool| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
         s.border_radius = corners.into();
         s.text_color = Some(ink);
         s.icon_color = Some(ink);
-        if focused { ringed(s, accent) } else { s }
+        if focused { ringed(s, ring) } else { s }
     };
     widget::button::custom(content)
         .padding(0)
@@ -409,7 +409,7 @@ pub(super) fn output<'a>(look: &Look, symbol: &'static str, name: String, curren
     let radius = tokens::now().sheet.card_radius;
     let row = container(row).width(Length::Fill).height(55).align_y(Alignment::Center).padding([0, 15]);
     let plate = if current { Plate::chosen(look) } else { Plate::row(look) };
-    widget::button::custom(row).padding(0).width(Length::Fill).class(plate.class(radius, look.accent)).on_press(msg).into()
+    widget::button::custom(row).padding(0).width(Length::Fill).class(plate.class(radius, look.focus_ink())).on_press(msg).into()
 }
 
 #[cfg(test)]
