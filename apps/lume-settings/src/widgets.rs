@@ -2974,6 +2974,111 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopDivider<'a, M> {
     }
 }
 
+/// `parts` in a row, `spacing` apart, in the middle of a place wider than the
+/// room they are given: `aside` is what that place has before the room and
+/// after it. With no space for that they go to a side, and never out of the
+/// room; what they still lack is taken from the first of them.
+pub fn middle_of<'a, M: 'a>(parts: Vec<Element<'a, M>>, spacing: f32, aside: [f32; 2]) -> Element<'a, M> {
+    Element::new(MiddleOf { parts, spacing, aside })
+}
+
+struct MiddleOf<'a, M> {
+    parts: Vec<Element<'a, M>>,
+    spacing: f32,
+    aside: [f32; 2],
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for MiddleOf<'_, M> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.parts.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.parts);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let room = limits.max();
+        let mut left = (room.width - self.spacing * self.parts.len().saturating_sub(1) as f32).max(0.0);
+        // The last has what it asks for, and the first what is left.
+        let mut nodes: Vec<_> = self.parts.iter_mut().zip(&mut tree.children).rev().map(|(part, tree)| {
+            let node = part.as_widget_mut().layout(tree, renderer, &layout::Limits::new(Size::ZERO, Size::new(left, room.height)));
+            left = (left - node.size().width).max(0.0);
+            node
+        }).collect();
+        nodes.reverse();
+        let height = nodes.iter().map(|n| n.size().height).fold(0.0, f32::max);
+        let width = nodes.iter().map(|n| n.size().width + self.spacing).sum::<f32>() - self.spacing;
+        let mut x = lume_ui::shell::window::centred(width, room.width, self.aside).floor();
+        let nodes = nodes.into_iter().map(|node| {
+            let size = node.size();
+            let at = cosmic::iced::Point::new(x, (height - size.height) / 2.0);
+            x += size.width + self.spacing;
+            node.move_to(at)
+        });
+        layout::Node::with_children(Size::new(room.width, height), nodes.collect())
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        for ((part, tree), layout) in self.parts.iter().zip(&tree.children).zip(layout.children()) {
+            part.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        for ((part, tree), layout) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            part.as_widget_mut().operate(tree, layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        for ((part, tree), layout) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            part.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        parts.map(|((part, tree), layout)| part.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)).max().unwrap_or_default()
+    }
+}
+
 /// Paints the 84 px smooth cubic top-fade backdrop directly beneath `header`
 /// in the same layer while keeping `header`'s exact 54 px layout/hit bounds
 /// so clicks in the lower fade tail pass through to the scrolled body.

@@ -2210,10 +2210,23 @@ fn word_in_the_bar(b: &mut Bench, of: &'static str) -> Option<Rectangle> {
     b.operate(Find(of, None))
 }
 
+/// What the window says to two presses `at` a place.
+fn press_twice(b: &mut Bench, at: Point) -> Vec<Message> {
+    b.cursor = mouse::Cursor::Available(at);
+    let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
+    // Its answer is read, and not given to the program: it goes nowhere.
+    let id = b.app.win.expect("window id");
+    let mut messages = Vec::new();
+    let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
+    let twice = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased, mouse::Event::ButtonPressed].map(|e| Event::Mouse(e(mouse::Button::Left)));
+    let _ = ui.update(&twice, b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
+    b.cache = ui.into_cache();
+    messages
+}
+
 /// In the new look back and forward are in the window's corner, by its menu,
-/// on every page and at any width; the title begins with the page. The rest
-/// of the bar is the window's, pressed twice to maximize it, but not an arrow
-/// that leads nowhere.
+/// on every page and at any width. The rest of the bar is the window's, pressed
+/// twice to maximize it, but not an arrow that leads nowhere.
 #[test]
 fn back_and_forward_are_in_the_corner() {
     if !widgets::nevoa() {
@@ -2223,19 +2236,6 @@ fn back_and_forward_are_in_the_corner() {
     let y = lume_ui::shell::window::height() / 2.0;
     let w = &lume_ui::tokens::now().window;
     let (back, forward_at) = (w.pad_x + w.button + w.gap, w.pad_x + w.button + w.gap + NAV_BTN + 2.0);
-    let press_twice = |b: &mut Bench, x: f32| {
-        let at = Point::new(x, y);
-        b.cursor = mouse::Cursor::Available(at);
-        let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
-        // Its answer is read, and not given to the program: it goes nowhere.
-        let id = b.app.win.expect("window id");
-        let mut messages = Vec::new();
-        let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
-        let twice = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased, mouse::Event::ButtonPressed].map(|e| Event::Mouse(e(mouse::Button::Left)));
-        let _ = ui.update(&twice, b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
-        b.cache = ui.into_cache();
-        messages
-    };
     for (section, first) in [(Section::Wifi, "Wi-Fi"), (Section::About, "General"), (Section::Displays, "Displays")] {
         for (width, maximized) in [(900.0, false), (1100.0, false), (2560.0, true)] {
             let mut b = Bench::new(section);
@@ -2248,7 +2248,7 @@ fn back_and_forward_are_in_the_corner() {
                 let case = format!("{section:?} {width} {lit}");
                 let ends = |from: f32| [from + 0.5, from + NAV_BTN - 0.5];
                 for (x, forward) in [(ends(back)[0], false), (ends(back)[1], false), (ends(forward_at)[0], true), (ends(forward_at)[1], true)] {
-                    let said = press_twice(&mut b, x);
+                    let said = press_twice(&mut b, Point::new(x, y));
                     match (lit, forward) {
                         (true, false) => assert!(matches!(said[..], [Message::Back, Message::Back]), "{case} {x}: {said:?}"),
                         (true, true) => assert!(matches!(said[..], [Message::Forward, Message::Forward]), "{case} {x}: {said:?}"),
@@ -2256,12 +2256,56 @@ fn back_and_forward_are_in_the_corner() {
                     }
                 }
                 let title = word_in_the_bar(&mut b, first).expect("the title");
-                assert!((title.x - 274.0).abs() < 0.6, "{case}: {title:?}");
+                assert!(title.x >= SIDEBAR_W + PAGE_PAD, "{case}: {title:?}");
             }
-            let between = press_twice(&mut b, 200.0);
+            let between = press_twice(&mut b, Point::new(200.0, y));
             assert!(matches!(between[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{section:?} {width}: {between:?}");
         }
     }
+}
+
+/// In the new look the title is in the middle of the page's side of the bar,
+/// from the sidebar to the window's edge, on every page: with the page it is
+/// in, on one that is in another. Where that has no space for it, it goes to a
+/// side, and it is never by the sidebar nor under the window's buttons: the
+/// name of the page it is in is what is cut.
+#[test]
+fn the_title_is_in_the_middle_of_the_page() {
+    if !widgets::nevoa() {
+        return;
+    }
+    let was = lume_ui::text::scale();
+    let w = &lume_ui::tokens::now().window;
+    for letters in [1.0, 18.0 / 13.0] {
+        lume_ui::text::set_scale(letters);
+        for section in sections::ALL.iter().map(|i| i.section) {
+            // The last is of a window no one can make: no title is in its middle.
+            for (width, fits) in [(900.0, true), (1100.0, true), (2560.0, true), (SIDEBAR_W + 390.0, false)] {
+                let mut b = Bench::new(section);
+                b.size = Size::new(width, 700.0);
+                let _ = b.draw();
+                let here = word_in_the_bar(&mut b, section.info().label).expect("the title");
+                let first = section.parent().map_or(here, |on| word_in_the_bar(&mut b, on.info().label).expect("the page it is in"));
+                let (left, right) = (first.x, here.x + here.width);
+                let buttons = width - w.pad_x - 3.0 * w.button;
+                let case = format!("{section:?} {letters} {width}: {left} to {right}");
+                assert!(left >= SIDEBAR_W + PAGE_PAD - 0.5 && right <= buttons - TITLE_CLEAR + 0.5, "{case}");
+                // Pressed twice where it is written it moves the window, or
+                // goes to the page it is in.
+                for (word, up) in [(here, None), (first, section.parent())] {
+                    let said = press_twice(&mut b, word.center());
+                    match up {
+                        Some(on) => assert!(matches!(said[..], [Message::Select(a), Message::Select(c)] if a == on && c == on), "{case}: {said:?}"),
+                        None => assert!(matches!(said[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{case}: {said:?}"),
+                    }
+                }
+                if fits {
+                    assert!(((left + right) / 2.0 - (SIDEBAR_W + width) / 2.0).abs() <= 1.0, "{case}");
+                }
+            }
+        }
+    }
+    lume_ui::text::set_scale(was);
 }
 
 /// The bar with its arrows, for who looks: raw RGBA in
