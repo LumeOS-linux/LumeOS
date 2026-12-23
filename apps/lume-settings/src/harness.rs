@@ -2073,7 +2073,10 @@ fn back_and_forward_are_in_the_corner() {
     if !widgets::nevoa() {
         return;
     }
-    let y = lume_ui::shell::window::height() / 2.0;
+    // On the line of the window's buttons, whatever the bar's height is.
+    let y = 17.0;
+    let w = &lume_ui::tokens::now().window;
+    let (back, forward_at) = (w.pad_x + w.button + w.gap, w.pad_x + w.button + w.gap + NAV_BTN + 2.0);
     let press_twice = |b: &mut Bench, x: f32| {
         let at = Point::new(x, y);
         b.cursor = mouse::Cursor::Available(at);
@@ -2097,7 +2100,8 @@ fn back_and_forward_are_in_the_corner() {
                 b.app.forward = if lit { vec![Section::Audio] } else { Vec::new() };
                 let _ = b.draw();
                 let case = format!("{section:?} {width} {lit}");
-                for (x, forward) in [(54.5, false), (83.5, false), (86.5, true), (115.5, true)] {
+                let ends = |from: f32| [from + 0.5, from + NAV_BTN - 0.5];
+                for (x, forward) in [(ends(back)[0], false), (ends(back)[1], false), (ends(forward_at)[0], true), (ends(forward_at)[1], true)] {
                     let said = press_twice(&mut b, x);
                     match (lit, forward) {
                         (true, false) => assert!(matches!(said[..], [Message::Back, Message::Back]), "{case} {x}: {said:?}"),
@@ -2143,7 +2147,7 @@ fn arrows_snapshot() {
                 }
                 b.scale = scale;
                 if scene == "ponteiro" {
-                    b.cursor = mouse::Cursor::Available(Point::new(69.0, lume_ui::shell::window::height() / 2.0));
+                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; w.pad_x + w.button + w.gap + NAV_BTN / 2.0 }, 17.0));
                 }
                 let _ = b.draw();
                 let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
