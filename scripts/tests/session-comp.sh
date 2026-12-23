@@ -111,7 +111,7 @@ try:
     # dbus-update-activation-environment, systemctl, wl-paste, cliphist, etc.
     sys_bin = work / "sysbin"
     sys_bin.mkdir()
-    for tool in ("bash", "env", "mkdir", "awk", "sleep", "setpriv", "tr", "chmod", "cat", "touch", "rm", "mv", "cp", "rmdir", "readlink", "stat"):
+    for tool in ("bash", "env", "mkdir", "awk", "sleep", "tail", "setpriv", "tr", "chmod", "cat", "touch", "rm", "mv", "cp", "rmdir", "readlink", "stat"):
         p = shutil.which(tool)
         assert p, f"missing required tool: {tool}"
         (sys_bin / tool).symlink_to(p)
@@ -143,7 +143,7 @@ try:
             fbin / "systemctl",
             f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{rec}/systemctl.log"\nexit 0\n',
         )
-        write_exec(fbin / "lume-comp", '#!/usr/bin/env bash\nprintf "%s\\n" "$1"\n')
+        write_exec(fbin / "lume-comp", '#!/usr/bin/env bash\nprintf "%s\\n" "${@: -1}"\n')
 
         def make_daemon(dname: str, extra: str = ""):
             lines = [
@@ -929,7 +929,7 @@ OUT
         f"""#!/usr/bin/env bash
 printf "XCURSOR_THEME=%s\\nXCURSOR_SIZE=%s\\nQS_ICON_THEME=%s\\nBOOT_SCHEME=%s\\n" \
     "$XCURSOR_THEME" "$XCURSOR_SIZE" "$QS_ICON_THEME" "${{_LUME_BOOT_COLOR_SCHEME:-}}" > "{gs_rec}/comp.env"
-printf "%s\\n" "$1"
+printf "%s\\n" "${{@: -1}}"
 """
     )
     comp_stub.chmod(0o755)
@@ -988,6 +988,12 @@ exit 0
             time.sleep(0.01)
         raise AssertionError("portal daemon-reload never ran")
 
+    def assert_children(proc, pids):
+        # lume-bar and lume-idle have the one that brings them back in between.
+        for p, desc in pids:
+            up = ppid_of(p)
+            assert (ppid_of(up) if desc.startswith(("lume-bar", "lume-idle")) else up) == proc.pid, (p, desc)
+
     srun_ok = '#!/usr/bin/env bash\nopts=(); desc=""\nwhile (( $# > 0 )); do case "$1" in --description=*) desc="${1#--description=}"; opts+=("$1"); shift;; --) shift; break;; *) opts+=("$1"); shift;; esac; done\nprintf "timeout=%s opts=%s\\n" "${SYSTEMD_BUS_TIMEOUT:-}" "${opts[*]}" >> "{rec}/srun.log"\nprintf "ui_enter %s\\n" "$desc" >> "{rec}/events.log"\nexec "$@"\n'
     inner, env, rec, fbin = setup_ui_slice("uislice_ok", srun_ok)
     bar_p = fbin / "lume-bar"
@@ -1003,7 +1009,7 @@ exit 0
     ui_idx = [i for i, l in enumerate(events) if l.startswith("ui_enter ")]
     portal_idx = [i for i, l in enumerate(events) if l.startswith("portal_")]
     assert len(ui_idx) == 3 and portal_idx and max(ui_idx) < min(portal_idx), events
-    assert all(ppid_of(p) == proc.pid for p, _ in pids)
+    assert_children(proc, pids)
     proc.send_signal(signal.SIGKILL); proc.wait(timeout=5); assert_all_dead(pids, "uislice_ok")
 
     inner, env, rec, fbin = setup_ui_slice("uislice_crash", srun_ok)
@@ -1024,8 +1030,9 @@ exit 0
         time.sleep(0.01)
     assert time.monotonic() - t0 < 0.25, "hung bar held back others"
     pids = wait_for_pids(rec / "pids.log", 8, timeout=4.0)
-    assert all(ppid_of(p) == proc.pid for p, _ in pids)
-    proc.send_signal(signal.SIGTERM); _, err = proc.communicate(timeout=5); assert err == ""; assert_all_dead(pids, "uislice_fb")
+    assert_children(proc, pids)
+    proc.send_signal(signal.SIGTERM); _, err = proc.communicate(timeout=5); # Bash may say that it killed the hung one.
+    assert all("Killed" in l for l in err.splitlines()), err; assert_all_dead(pids, "uislice_fb")
     for s in ui_socks: s.close()
     print("[OK] lume-ui.slice: scoped order, no timeout leak, portals after UI, crash no-relaunch, hang/fail fallback")
 
@@ -1036,24 +1043,31 @@ exit 0
     wl_socks = []
     srun_desk = srun_ok.replace(
         'exec "$@"\n',
-        'if [[ "$desc" == lume-desktop ]]; then for a in "$@"; do [[ "$a" == *\'${\'* ]] && printf "%s\\n" "$a" >> "{rec}/expanded.log"; done; fi\nexec "$@"\n',
+        'if [[ "$desc" == lume-desktop || "$desc" == lume-bar ]]; then for a in "$@"; do [[ "$a" == *\'${\'* ]] && printf "%s\\n" "$a" >> "{rec}/expanded.log"; done; fi\nexec "$@"\n',
     )
     assert srun_desk != srun_ok
 
-    def desktop_case(name: str, body: str, with_sock: bool = True):
+    def desktop_case(name: str, body: str, with_sock: bool = True, prog: str = "lume-desktop", short=(), display: str = "wayland-t", comp: bool = False):
         inner, env, rec, fbin = setup_ui_slice(name, srun_desk)
         runs = rec / "desktop_runs.log"
-        (fbin / "lume-desktop").write_text(
+        (fbin / prog).write_text(
             f'#!/usr/bin/env bash\nprintf "%s\\n" "$$" >> "{runs}"\nmapfile -t r < "{runs}"; n=${{#r[@]}}\n{body}\n'
         )
-        (fbin / "lume-desktop").chmod(0o755)
-        env["WAYLAND_DISPLAY"] = "wayland-t"
+        (fbin / prog).chmod(0o755)
+        env["WAYLAND_DISPLAY"] = display
+        if short:
+            text = inner.read_text()
+            for a, b in short:
+                assert text.count(a) == 1, a
+                text = text.replace(a, b)
+            inner.write_text(text)
         if with_sock:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
-        proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
-        pids = wait_for_pids(rec / "pids.log", 8)
-        return proc, pids, rec, runs, Path(env["XDG_RUNTIME_DIR"]) / "lume-session" / "desktop.log"
+            s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / display)); wl_socks.append(s)
+        cmd = ["bash", "-c", '"$1" & wait', "a-lume-comp", str(inner)] if comp else [str(inner)]
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+        pids = wait_for_pids(rec / "pids.log", 8 if prog == "lume-desktop" else 7)
+        return proc, pids, rec, runs, Path(env["XDG_RUNTIME_DIR"]) / "lume-session" / f"{prog.removeprefix('lume-')}.log"
 
     def desktop_runs(runs: Path, want: int, timeout: float):
         dl = time.monotonic() + timeout
@@ -1062,7 +1076,7 @@ exit 0
             if len(got) >= want:
                 return got
             time.sleep(0.02)
-        raise AssertionError(f"lume-desktop ran {runs.read_text().split() if runs.exists() else []}, wanted {want} runs")
+        raise AssertionError(f"it ran {runs.read_text().split() if runs.exists() else []}, wanted {want} runs")
 
     def stop_session(proc, pids, label: str, more=()):
         proc.send_signal(signal.SIGTERM); _, err = proc.communicate(timeout=5)
@@ -1093,8 +1107,205 @@ exit 0
     assert len(runs.read_text().split()) == 6, f"crash loop not capped: {runs.read_text().split()}"
     assert "5 restarts in a minute; giving up" in dlog.read_text(), dlog.read_text()
     stop_session(proc, pids, "desk_loop")
-    for s in wl_socks: s.close()
     print("[OK] lume-desktop: lume-ui.slice, crash restarts, clean exit / no Wayland / 5 a minute stop, TERM takes it down")
+
+    # 10b. lume-bar comes back the same way, and from an exit 0 too (it has no second copy that
+    #      gives way); never beside another bar of this session, which it waits for; the others
+    #      (another session's, a --preview) do not hold it.
+    proc, pids, rec, runs, blog = desktop_case("bar_back", 'if (( n == 1 )); then exit 0; fi\nif (( n == 2 )); then exit 1; fi\nexec sleep 60', prog="lume-bar")
+    third = desktop_runs(runs, 3, 5.0)[2]
+    assert not (rec / "expanded.log").exists(), "systemd-run would expand ${...} in the lume-bar program"
+    for rc in (0, 1):
+        assert f"lume-bar exited with {rc}; restarting" in blog.read_text(), blog.read_text()
+    assert is_alive(third)
+    os.kill(third, signal.SIGKILL)
+    fourth = desktop_runs(runs, 4, 3.0)[3]
+    stop_session(proc, pids, "bar_back", [fourth])
+
+    proc, pids, rec, runs, blog = desktop_case("bar_nowl", "exit 1", with_sock=False, prog="lume-bar")
+    desktop_runs(runs, 1, 3.0); time.sleep(1.5)
+    assert len(runs.read_text().split()) == 1, "lume-bar restarted without a Wayland socket"
+    stop_session(proc, pids, "bar_nowl")
+
+    proc, pids, rec, runs, blog = desktop_case("bar_loop", "exit 1", prog="lume-bar", short=[("rest sleep 30", "rest sleep 3")])
+    desktop_runs(runs, 6, 9.0); time.sleep(2)
+    assert len(runs.read_text().split()) == 6, f"lume-bar's loop does not slow down: {runs.read_text().split()}"
+    slow = "lume-bar exited with 1, 5 restarts in a minute; now one every 30 s"
+    assert slow in blog.read_text(), blog.read_text()
+    desktop_runs(runs, 8, 9.0)
+    assert blog.read_text().count("lume-session: ") == 6, "the slow retries fill the log: " + blog.read_text()
+    stop_session(proc, pids, "bar_loop")
+
+    # Slow, it stays slow while the bar does not last (a minute, here 5 s); once it did, a fall is as the first.
+    proc, pids, rec, runs, blog = desktop_case("bar_lasts", "if (( n < 8 )); then exit 1; fi\nif (( n == 8 )); then sleep 6; exit 1; fi\nexec sleep 60",
+        prog="lume-bar", short=[("rest sleep 30", "rest sleep 3"), ("SECONDS - since >= 60", "SECONDS - since >= 5"), ("SECONDS - ran )) -ge 60", "SECONDS - ran )) -ge 5")])
+    last = desktop_runs(runs, 9, 30.0)[8]
+    assert blog.read_text().rstrip().endswith("lume-bar exited with 1; restarting"), blog.read_text()
+    stop_session(proc, pids, "bar_lasts", [last])
+
+    # Another bar: a real program of that name, as /proc sees it. `echo` stays, with any argument,
+    # while nobody reads what it wrote.
+    real_bar = work / "realbar" / "lume-bar"
+    real_bar.parent.mkdir()
+    shutil.copy2(os.path.realpath(shutil.which("echo")), real_bar)
+    full_r, full_w = os.pipe()
+    os.set_blocking(full_w, False)
+    try:
+        while True:
+            os.write(full_w, b"x" * 4096)
+    except BlockingIOError:
+        os.set_blocking(full_w, True)
+
+    def other_bar(run_dir: str, *args, display="wayland-t"):
+        env = {"PATH": "/usr/bin", "XDG_RUNTIME_DIR": run_dir} | ({"WAYLAND_DISPLAY": display} if display else {})
+        p = subprocess.Popen(["echo", *(args or ("bar",))], executable=str(real_bar), env=env, stdin=subprocess.DEVNULL, stdout=full_w)
+        extra_procs.append(p)
+        time.sleep(0.1)
+        assert p.poll() is None and Path(f"/proc/{p.pid}/comm").read_text().strip() == "lume-bar"
+        return p
+    # The socket is the same however it is named: {run} is the session's runtime dir.
+    for name, session, run_dir, display, args, waits in (
+        ("bar_beside", "wayland-t", "{run}", "wayland-t", (), True),
+        ("bar_whole", "wayland-t", "/elsewhere", "{run}/wayland-t", (), True),
+        ("bar_slash", "wayland-t", "{run}/", "wayland-t", (), True),
+        ("bar_unset", "wayland-0", "{run}", None, (), True),
+        ("bar_far", "wayland-t", "/elsewhere", "wayland-t", (), False),
+        ("bar_preview", "wayland-t", "{run}", "wayland-t", ("--preview",), False),
+    ):
+        proc, pids, rec, runs, blog = desktop_case(name, "exec sleep 60", prog="lume-bar", display=session)
+        first = desktop_runs(runs, 1, 3.0)[0]
+        here = lambda t: t and t.replace("{run}", str(blog.parent.parent))
+        other = other_bar(here(run_dir), *args, display=here(display))
+        os.kill(first, signal.SIGTERM)
+        if waits:
+            time.sleep(2.5)
+            assert len(runs.read_text().split()) == 1, "two lume-bars at once"
+            assert f"another lume-bar is running ({other.pid})" in blog.read_text(), blog.read_text()
+            other.kill(); other.wait()
+            second = desktop_runs(runs, 2, 8.0)[1]
+        else:
+            second = desktop_runs(runs, 2, 3.0)[1]
+            other.kill(); other.wait()
+        t0 = time.monotonic()
+        stop_session(proc, pids, name, [second])
+        assert time.monotonic() - t0 < 1.0, f"[{name}] the session's end was held back"
+    # The session ends while it waits for the other one.
+    proc, pids, rec, runs, blog = desktop_case("bar_end", "exec sleep 60", prog="lume-bar")
+    other = other_bar(str(blog.parent.parent))
+    os.kill(desktop_runs(runs, 1, 3.0)[0], signal.SIGTERM); time.sleep(1.6)
+    t0 = time.monotonic()
+    stop_session(proc, pids, "bar_end")
+    assert time.monotonic() - t0 < 1.0, "the session's end waited for the other bar"
+    assert other.poll() is None, "the other bar was killed"
+    other.kill(); other.wait()
+    # Killed outright, or with a bar deaf to TERM: the bar, and what it waits with, go too.
+    def children_of(pid: int):
+        out = []
+        for d in Path("/proc").glob("[0-9]*"):
+            try:
+                if ppid_of(d.name) == pid: out.append(int(d.name))
+            except (OSError, StopIteration): pass
+        return out
+
+    proc, pids, rec, runs, blog = desktop_case("bar_deaf", "trap '' TERM\nwhile :; do sleep 0.2; done", prog="lume-bar")
+    deaf = desktop_runs(runs, 1, 3.0)[0]
+    proc.send_signal(signal.SIGTERM); proc.communicate(timeout=5)
+    assert_all_dead([(deaf, "a lume-bar deaf to TERM")], "bar_deaf")
+    for name, beside in (("bar_kill_wait", True), ("bar_kill_rest", False)):
+        proc, pids, rec, runs, blog = desktop_case(name, "exec sleep 60", prog="lume-bar", short=[] if beside else [("rest sleep 1\n        elif", "rest sleep 50\n        elif")])
+        first = desktop_runs(runs, 1, 3.0)[0]
+        keeper = ppid_of(first)
+        other = other_bar(str(blog.parent.parent)) if beside else None
+        os.kill(first, signal.SIGTERM); time.sleep(1.6)
+        waiting = children_of(keeper)
+        assert len(waiting) == 1, (name, waiting)
+        proc.send_signal(signal.SIGKILL); proc.wait(timeout=5)
+        assert_all_dead([(p, "what it waits with") for p in waiting] + [(keeper, "keeper")], name)
+        if other:
+            other.kill(); other.wait()
+    # lume-comp killed: the script is told, and nothing of the session is left behind. It opens with
+    # a _LUME_COMP_PID of another session around, and only the script gets this one's.
+    _, env, rec, fbin = setup_ui_slice("comp_killed", srun_ok)
+    (fbin / "lume-comp").write_text('#!/usr/bin/env bash\n"$@" &\nwait\n')
+    env["WAYLAND_DISPLAY"] = "wayland-t"; env["_LUME_COMP_PID"] = "1"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
+    proc = subprocess.Popen([str(script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+    pids = wait_for_pids(rec / "pids.log", 8)
+    keeper = ppid_of(next(p for p, desc in pids if desc.startswith("lume-bar")))
+    script_pid = ppid_of(keeper)
+    extra_pids.extend([proc.pid, script_pid, keeper])
+    assert ppid_of(script_pid) == proc.pid
+    def comp_pid_of(pid: int):
+        env_of = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        return [v.split(b"=")[1].decode() for v in env_of if v.startswith(b"_LUME_COMP_PID=")]
+    assert comp_pid_of(script_pid) == [str(proc.pid)], comp_pid_of(script_pid)
+    for p, desc in [(proc.pid, "lume-comp"), (keeper, "keeper")] + list(pids):
+        assert comp_pid_of(p) == [], f"_LUME_COMP_PID leaked to {desc}: {comp_pid_of(p)}"
+    proc.kill(); proc.wait()
+    assert_all_dead(list(pids) + [(keeper, "keeper"), (script_pid, "session script")], "comp_killed")
+
+    # lume-comp killed before setpriv is set to be told: the script starts under another parent,
+    # with the socket still there, and runs nothing.
+    _, env, rec, fbin = setup_ui_slice("comp_early", srun_ok)
+    early = rec / "early.pid"
+    (fbin / "lume-comp").write_text(f'''#!/usr/bin/env bash
+bash -c 'echo $$ > "$0.new"; mv "$0.new" "$0"; while [[ -d /proc/$1 ]]; do sleep 0.02; done; shift; exec "$@"' "{early}" $$ "$@" &
+wait
+''')
+    env["WAYLAND_DISPLAY"] = "wayland-t"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
+    with open(rec / "early.err", "w") as err:
+        proc = subprocess.Popen([str(script)], env=env, stdout=err, stderr=err, preexec_fn=reset_signals)
+    deadline = time.monotonic() + 5.0
+    while not early.exists() and time.monotonic() < deadline: time.sleep(0.02)
+    assert early.exists(), "comp_early: the stub lume-comp never ran: " + (rec / "early.err").read_text()
+    script_pid = int(early.read_text()); extra_pids.append(script_pid)
+    proc.kill(); proc.wait()
+    try:
+        assert_all_dead([(script_pid, "session script")], "comp_early")
+    except AssertionError:
+        try:
+            os.kill(script_pid, signal.SIGTERM)  # it takes down what it started
+            time.sleep(1.0)
+        except ProcessLookupError: pass
+        raise
+    assert "is gone" in (rec / "early.err").read_text(), (rec / "early.err").read_text()
+    log = rec / "pids.log"
+    assert not log.exists() or not log.read_text().strip(), log.read_text()
+
+    # The same with no setpriv to tell it: the script stays, but no bar is brought back.
+    (work / "fake_comp").write_text("self")
+    proc, pids, rec, runs, blog = desktop_case("bar_nocomp", 'while [[ -d /proc/$FAKE_COMP ]]; do sleep 0.1; done\nexit 1'.replace("$FAKE_COMP", "$(cat %s)" % (work / "fake_comp")), prog="lume-bar", comp=True)
+    first = desktop_runs(runs, 1, 3.0)[0]
+    keeper = ppid_of(first); script_pid = ppid_of(keeper)
+    (work / "fake_comp").write_text(str(proc.pid))
+    extra_pids.append(script_pid)
+    assert ppid_of(script_pid) == proc.pid
+    proc.kill(); proc.wait()
+    assert_all_dead([(first, "lume-bar"), (keeper, "keeper")], "bar_nocomp", timeout=4.0)
+    time.sleep(1.5)
+    assert len(runs.read_text().split()) == 1, "a lume-bar was brought back with no lume-comp"
+    os.kill(script_pid, signal.SIGTERM)
+    assert_all_dead([(script_pid, "session script")] + list(pids), "bar_nocomp")
+    for s in wl_socks: s.close()
+    print("[OK] lume-bar: comes back from any exit, after 5 in a minute every 30 s, never beside another of this session, and does not hold its end")
+
+    # 10c. lume-idle too: without it the screen is not locked before sleep.
+    proc, pids, rec, runs, ilog = desktop_case("idle_back", 'if (( n == 1 )); then exit 1; fi\nif (( n == 2 )); then exit 0; fi\nexec sleep 60', prog="lume-idle")
+    third = desktop_runs(runs, 3, 5.0)[2]
+    for rc in (1, 0):
+        assert f"lume-idle exited with {rc}; restarting" in ilog.read_text(), ilog.read_text()
+    os.kill(third, signal.SIGKILL)
+    fourth = desktop_runs(runs, 4, 3.0)[3]
+    stop_session(proc, pids, "idle_back", [fourth])
+
+    proc, pids, rec, runs, ilog = desktop_case("idle_nowl", "exit 1", with_sock=False, prog="lume-idle")
+    desktop_runs(runs, 1, 3.0); time.sleep(1.5)
+    assert len(runs.read_text().split()) == 1, "lume-idle restarted without a Wayland socket"
+    stop_session(proc, pids, "idle_nowl")
+    print("[OK] lume-idle: any exit brings it back, not without Wayland, TERM takes it down")
 
     # 11. Optional clean-install hooks:
     #     11a) lume-firstboot-setup runs once before lume-comp (after settings.json seed),
@@ -1125,7 +1336,7 @@ exit 1
     (fb_bin / "lume-comp").write_text(
         f"""#!/usr/bin/env bash
 printf "lume-comp\\n" >> "{fb_rec}/order.log"
-printf "%s\\n" "$1"
+printf "%s\\n" "${{@: -1}}"
 """
     )
     (fb_bin / "lume-comp").chmod(0o755)
@@ -1157,7 +1368,7 @@ printf "%s\\n" "$1"
         srec.mkdir(parents=True)
         (sbin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
         (sbin / "gsettings").chmod(0o755)
-        (sbin / "lume-comp").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1"\n')
+        (sbin / "lume-comp").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${@: -1}"\n')
         (sbin / "lume-comp").chmod(0o755)
         (sbin / "swayidle").write_text(
             f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{srec}/swayidle.argv"\nexit 0\n'
@@ -1215,7 +1426,7 @@ printf "%s\\n" "$1"
     (li_home / ".config" / "hypr" / "wallpaper.conf").write_text("wallpaper = ~/old.jpg\nfit_mode = contain\n")
     for name, body in (
         ("gsettings", "exit 0"),
-        ("lume-comp", 'printf "%s\\n" "$1"'),
+        ("lume-comp", 'printf "%s\\n" "${@: -1}"'),
         ("lume-idle", f'printf "lume-idle %s\\n" "$*" >> "{li_rec}/idle"; exit 0'),
         ("swayidle", f'printf "swayidle\\n" >> "{li_rec}/idle"; exit 0'),
         ("hypridle", f'printf "hypridle\\n" >> "{li_rec}/idle"; exit 0'),
@@ -1262,7 +1473,7 @@ printf "%s\\n" "$1"
     (sd_bin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
     (sd_bin / "gsettings").chmod(0o755)
     (sd_bin / "lume-comp").write_text(
-        f'#!/usr/bin/env bash\nprintf "%s\\n" "${{LUMEOS_SCRIPTS_DIR:-}}" > "{sd_rec}/env.out"\nprintf "%s\\n" "$1"\n'
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "${{LUMEOS_SCRIPTS_DIR:-}}" > "{sd_rec}/env.out"\nprintf "%s\\n" "${{@: -1}}"\n'
     )
     (sd_bin / "lume-comp").chmod(0o755)
     sd_env = {
