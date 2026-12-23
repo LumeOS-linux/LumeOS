@@ -674,6 +674,8 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
         for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
             let what = format!("{what}, dark {dark}, at {scale}");
             look::set_dark(dark);
+            // As the window tells it.
+            sim.app.scale = scale;
             let (drawn, bare) = (corner(sim, scale, false), corner(sim, scale, true));
             let page = look::palette().window.page.into_rgba8();
             let page = [page[0], page[1], page[2]];

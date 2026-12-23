@@ -4676,7 +4676,9 @@ impl App {
     /// Finder's is 214 in a 980 window).
     fn sidebar_w(&self) -> f32 {
         let w = (self.window_w * 0.22).clamp(180.0, 260.0);
-        if self.is_glass() { lume_ui::sidebar::whole(w, self.scale) } else { w }
+        // On whole pixels in the new look, glass or not: drawn with no GPU,
+        // part of it would be over the line beside the page.
+        if look::nevoa() || self.is_glass() { lume_ui::sidebar::whole(w, self.scale) } else { w }
     }
 
     /// The sidebar is see-through, over the compositor's blur.
