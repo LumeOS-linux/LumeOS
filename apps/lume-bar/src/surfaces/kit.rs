@@ -52,7 +52,7 @@ pub fn lit_row(look: &Look) -> [Color; 2] {
 }
 
 /// What makes `to` of what `under` is already on, both of one ink.
-fn more(to: Color, under: Color) -> Color {
+pub fn more(to: Color, under: Color) -> Color {
     Color { a: ((to.a - under.a) / (1.0 - under.a)).max(0.0), ..to }
 }
 
