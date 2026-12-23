@@ -2,49 +2,25 @@
 # lume-accent-sync — propagate the accent color from ~/.config/lumeos/settings.json
 # ("accent" key) to GTK4/libadwaita, GTK3, and Qt (Kvantum KvLibadwaita).
 # Triggered automatically by lume-accent-sync.path (systemd user unit) or run manually.
+#
+#   lume-accent-sync         write what changed
+#   lume-accent-sync --undo  take the new look out of GTK and Qt: every file and
+#                            theme name as they were before its first write
+#
+# While lume-cosmic-theme has a look of its own for them (`--files`; none in
+# `hoje`), it is that look that is written, whole, and not only the accent.
 set -euo pipefail
 
 SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos/settings.json"
+# What there was before the look's first write; it is there while the look is.
+BEFORE="${XDG_STATE_HOME:-$HOME/.local/state}/lumeos/look-before"
+INIS=("$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini")
+KVANTUM="$HOME/.config/Kvantum/kvantum.kvconfig"
+XSETTINGS="$HOME/.config/xsettingsd/xsettingsd.conf"
 
-# The accent chosen, as #rrggbb; nothing when there is none (no file, no key,
-# or no colour in it, as every program reads it). A file that is there and
-# cannot be read says nothing of the choice: nothing is touched then.
-if ! accent=$(python3 - "$SETTINGS" <<'PY'
-import json, re, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        settings = json.load(f)
-except FileNotFoundError:
-    sys.exit(0)
-except (OSError, ValueError):
-    sys.exit(3)
-if not isinstance(settings, dict):
-    sys.exit(3)
-accent = settings.get("accent")
-if isinstance(accent, str) and (m := re.fullmatch(r"#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})", accent.strip())):
-    h = m[1] if len(m[1]) == 6 else "".join(c * 2 for c in m[1])
-    print("#" + h.lower())
-PY
-); then
-    echo "lume-accent-sync: $SETTINGS cannot be read: nothing changed" >&2
-    exit 0
-fi
-
-chosen=1
-if [[ -z "$accent" ]]; then
-    # The factory one, which only the programs know. An older
-    # lume-cosmic-theme has no --accent and prints something else, or nothing:
-    # the next one is asked.
-    chosen=0
-    for tool in lume-cosmic-theme "$HOME/.local/bin/lume-cosmic-theme"; do
-        command -v "$tool" >/dev/null 2>&1 || continue
-        accent=$("$tool" --accent 2>/dev/null || true)
-        [[ "$accent" =~ ^#[0-9A-Fa-f]{6}$ ]] && break
-        accent=
-    done
-fi
-[[ -n "$accent" ]] || { echo "lume-accent-sync: no accent to apply" >&2; exit 0; }
-accent=${accent,,}
+# One at a time: two at once would take the first one's files for what there
+# was before. What stays running (Nautilus) is started without the lock.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/lume-accent-sync.$UID.lock" && flock -w 20 9 || true
 
 # Without a choice in LumeOS, only what LumeOS wrote is written again: these
 # files may hold one made elsewhere.
@@ -86,13 +62,241 @@ write_if_changed() {
     echo "lume-accent-sync: $1 -> $accent"
 }
 
+# $1 with the accent's import above it.
+with_import() {
+    printf '/* LumeOS accent color (managed by lume-accent-sync). */\n@import url("accent.css");\n' || return 1
+    [[ ! -f "$1" ]] || cat "$1"
+}
+
+# ----------------------------------------------------------- the new look ----
+
+# The theme's name in each place that has one: gsettings, GTK's two
+# settings.ini, xsettingsd and Kvantum. Nothing where there is none.
+name_in() {
+    case "$1" in
+        gsettings) command -v gsettings >/dev/null && gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null | tr -d "'" || true ;;
+        *.ini) sed -n 's/^[[:space:]]*gtk-theme-name[[:space:]]*=[[:space:]]*//p' "$1" 2>/dev/null | head -1 || true ;;
+        "$XSETTINGS") sed -n 's/^Net\/ThemeName "\(.*\)"$/\1/p' "$1" 2>/dev/null | head -1 || true ;;
+        "$KVANTUM") sed -n 's/^theme=//p' "$1" 2>/dev/null | head -1 || true ;;
+    esac
+}
+
+# rename_in <place> <name>: only that line; without a name, without the line.
+rename_in() {
+    local place=$1 name=$2 key
+    case "$place" in
+        gsettings)
+            if [[ -n "$name" ]]; then gsettings set org.gnome.desktop.interface gtk-theme "$name"
+            else gsettings reset org.gnome.desktop.interface gtk-theme; fi 2>/dev/null || true
+            return ;;
+        *.ini) key='^[[:space:]]*gtk-theme-name[[:space:]]*=' ;;
+        "$XSETTINGS") key='^Net\/ThemeName ' ;;
+        *) key='^theme=' ;;
+    esac
+    [[ -f "$place" ]] || return 0
+    if [[ -z "$name" ]]; then put "$place" sed "/$key/d" "$place" || true; return; fi
+    case "$place" in
+        *.ini) name="gtk-theme-name=$name" ;;
+        "$XSETTINGS") name="Net/ThemeName \"$name\"" ;;
+        *) name="theme=$name" ;;
+    esac
+    put "$place" sed "s|$key.*|${name//[|&\\]/}|" "$place" || true
+}
+
+# toggle-theme picks the names: the look's while its files are there.
+pick_names() {
+    local tool
+    for tool in "$HOME/.local/bin/toggle-theme" "$(command -v toggle-theme || true)"; do
+        [[ -x "$tool" ]] && grep -q '^#   toggle-theme themes' "$tool" || continue
+        "$tool" -q --no-notify themes 9>&- || echo "lume-accent-sync: toggle-theme could not name the themes" >&2
+        return 0
+    done
+    echo "lume-accent-sync: no toggle-theme that names the themes" >&2
+    return 1
+}
+
+# Whether what is at $1 was written by the look: a drawing has no mark, and is
+# only ever in a folder of its own.
+of_the_look() { [[ "$1" == */Kvantum/LumeOS/*.svg ]] || grep -qs 'lume-accent-sync' "$1"; }
+
+# Keeps what is about to be written over, once: `files/` with each as it was,
+# `absent` with those there were none of, `names` with the themes' names. All
+# of it or none, and before anything is written.
+keep_before() {
+    [[ ! -d "$BEFORE" ]] || return 0
+    local tmp path place
+    mkdir -p "$(dirname "$BEFORE")" && tmp=$(mktemp -d "$BEFORE.XXXXXX") || return 1
+    # Each step by hand, as in put.
+    if (
+        mkdir "$tmp/files" && : > "$tmp/absent" && : > "$tmp/names" || exit 1
+        for path in "$@" .config/gtk-4.0/gtk.css; do
+            if [[ -e "$HOME/$path" ]]; then
+                mkdir -p "$tmp/files/$(dirname "$path")" \
+                    && cp -pL -- "$HOME/$path" "$tmp/files/$path" \
+                    && cmp -s -- "$HOME/$path" "$tmp/files/$path" || exit 1
+            else
+                printf '%s\n' "$path" >> "$tmp/absent" || exit 1
+            fi
+        done
+        for place in gsettings "${INIS[@]}" "$XSETTINGS" "$KVANTUM"; do
+            printf '%s\t%s\n' "$place" "$(name_in "$place")" >> "$tmp/names" || exit 1
+        done
+        mv -T "$tmp" "$BEFORE"
+    ); then return 0; fi
+    rm -rf "$tmp"
+    return 1
+}
+
+# Everything as it was. A file that somebody else wrote since is theirs, and
+# stays. What cannot be put back keeps the copy, for the next time.
+undo() {
+    [[ -d "$BEFORE" ]] || return 0
+    local path to failed=0 place name
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        to="$HOME/$path"
+        [[ -e "$to" ]] || continue
+        if of_the_look "$to"; then rm -f -- "$to" || failed=1; fi
+    done < "$BEFORE/absent"
+    while IFS= read -r -d '' path; do
+        path=${path#"$BEFORE/files/"}
+        to="$HOME/$path"
+        if [[ -e "$to" ]] && ! of_the_look "$to"; then continue; fi
+        cmp -s -- "$BEFORE/files/$path" "$to" || put "$to" cat "$BEFORE/files/$path" || failed=1
+    done < <(find "$BEFORE/files" -type f -print0)
+    rmdir "$HOME"/.local/share/themes/LumeOS/{gtk-3.0,gtk-4.0,} "$HOME/.config/Kvantum/LumeOS" 2>/dev/null || true
+    # By the mode of now, which may not be the one of then; and whatever still
+    # has the look's name, by the one kept.
+    pick_names || true
+    while IFS=$'\t' read -r place name; do
+        [[ "$(name_in "$place")" == LumeOS* ]] || continue
+        [[ "$name" != LumeOS* ]] || name=
+        rename_in "$place" "$name"
+        [[ "$(name_in "$place")" != LumeOS* ]] || failed=1
+    done < "$BEFORE/names"
+    if (( failed )); then
+        echo "lume-accent-sync: not everything could be put back; what there was is in $BEFORE" >&2
+        return 1
+    fi
+    rm -rf -- "$BEFORE"
+    echo "lume-accent-sync: GTK and Qt are as they were before the look"
+}
+
+# write_look <tool>: the look's files, all of them or none. Each is made in
+# full beside its place first; only then do they take their places.
+write_look() {
+    local tool=$1 name path to tmp i ok=1
+    local paths=() tos=() tmps=()
+    while read -r name path; do
+        [[ "$name" =~ ^[a-z0-9-]+$ && "$path" == .* && "$path" != *..* ]] || continue
+        may_write "$HOME/$path" || continue
+        paths+=("$path")
+        to=$(readlink -m -- "$HOME/$path")
+        mkdir -p "$(dirname "$to")" 2>/dev/null || true
+        if ! tmp=$(mktemp "$to.XXXXXX" 2>/dev/null); then ok=0; break; fi
+        tos+=("$to"); tmps+=("$tmp")
+        if ! "$tool" --file "$name" > "$tmp" || [[ ! -s "$tmp" ]]; then ok=0; break; fi
+        if [[ -f "$to" ]]; then chmod --reference="$to" "$tmp" || ok=0; else chmod 644 "$tmp" || ok=0; fi
+        (( ok )) || break
+    done <<< "$files"
+    if (( ! ok )) || ! keep_before "${paths[@]}"; then
+        (( ${#tmps[@]} == 0 )) || rm -f -- "${tmps[@]}"
+        echo "lume-accent-sync: the look could not be written whole: everything is as it was" >&2
+        return 1
+    fi
+    for i in "${!tmps[@]}"; do
+        if cmp -s -- "${tmps[i]}" "${tos[i]}"; then rm -f -- "${tmps[i]}"; continue; fi
+        if mv -f -- "${tmps[i]}" "${tos[i]}"; then
+            echo "lume-accent-sync: ${tos[i]} -> $accent"
+            [[ "${paths[i]}" != .config/gtk-4.0/accent.css ]] || gtk4_changed=1
+        else
+            rm -f -- "${tmps[i]}"
+            ok=0
+        fi
+    done
+    if (( ! ok )); then
+        echo "lume-accent-sync: the look was not written whole: going back" >&2
+        undo || true
+        return 1
+    fi
+    # libadwaita reads gtk.css alone: it has to ask for the file.
+    local css="$HOME/.config/gtk-4.0/gtk.css"
+    if ! grep -qs 'accent.css' "$css" && may_write "$css"; then put "$css" with_import "$css" || true; fi
+    pick_names || true
+}
+
+if [[ "${1:-}" == --undo ]]; then
+    [[ -d "$BEFORE" ]] || echo "lume-accent-sync: the look was never written here: nothing to undo"
+    undo
+    exit
+fi
+
+# The accent chosen, as #rrggbb; nothing when there is none (no file, no key,
+# or no colour in it, as every program reads it). A file that is there and
+# cannot be read says nothing of the choice: nothing is touched then.
+if ! accent=$(python3 - "$SETTINGS" <<'PY'
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        settings = json.load(f)
+except FileNotFoundError:
+    sys.exit(0)
+except (OSError, ValueError):
+    sys.exit(3)
+if not isinstance(settings, dict):
+    sys.exit(3)
+accent = settings.get("accent")
+if isinstance(accent, str) and (m := re.fullmatch(r"#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})", accent.strip())):
+    h = m[1] if len(m[1]) == 6 else "".join(c * 2 for c in m[1])
+    print("#" + h.lower())
+PY
+); then
+    echo "lume-accent-sync: $SETTINGS cannot be read: nothing changed" >&2
+    exit 0
+fi
+
+chosen=1
+if [[ -z "$accent" ]]; then
+    # The factory one, which only the programs know. An older
+    # lume-cosmic-theme has no --accent and prints something else, or nothing:
+    # the next one is asked.
+    chosen=0
+    for tool in lume-cosmic-theme "$HOME/.local/bin/lume-cosmic-theme"; do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        accent=$("$tool" --accent 2>/dev/null || true)
+        [[ "$accent" =~ ^#[0-9A-Fa-f]{6}$ ]] && break
+        accent=
+    done
+fi
+[[ -n "$accent" ]] || { echo "lume-accent-sync: no accent to apply" >&2; exit 0; }
+accent=${accent,,}
+
+# The look, when lume-cosmic-theme has one for GTK and Qt.
+files=
+look_tool=
+for tool in lume-cosmic-theme "$HOME/.local/bin/lume-cosmic-theme"; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    files=$("$tool" --files 2>/dev/null || true)
+    # An older one says something else, or nothing.
+    if [[ "$files" =~ ^gtk4\ \.config/ ]]; then look_tool=$tool; break; fi
+    files=
+    # The first that knows the accent is the one in use, with a look or not.
+    [[ ! "$("$tool" --accent 2>/dev/null || true)" =~ ^#[0-9A-Fa-f]{6}$ ]] || break
+done
+
+gtk4_changed=0
+if [[ -n "$look_tool" ]]; then
+    write_look "$look_tool" || true
+else
+# Back to a build without a look: what it wrote goes first.
+undo || true
+
 gtk4css="$HOME/.config/gtk-4.0/accent.css"
 # What this script last wrote, to know its own colour in Kvantum's file, which
 # has no room for a mark.
 last=$(grep -qs 'lume-accent-sync' "$gtk4css" && sed -n 's/.*--accent-bg-color: *\(#[0-9A-Fa-f]*\).*/\1/p' "$gtk4css" | head -1 || true)
 
 # GTK4 / libadwaita
-gtk4_changed=0
 if may_write "$gtk4css"; then
     write_if_changed "$gtk4css" <<CSS && gtk4_changed=1 || true
 /* Generated by ~/.local/bin/lume-accent-sync from ~/.config/lumeos/settings.json. */
@@ -101,12 +305,6 @@ if may_write "$gtk4css"; then
 }
 CSS
 fi
-
-# $1 with the accent's import above it.
-with_import() {
-    printf '/* LumeOS accent color (managed by lume-accent-sync). */\n@import url("accent.css");\n' || return 1
-    [[ ! -f "$1" ]] || cat "$1"
-}
 
 # GTK3
 if may_write "$HOME/.config/gtk-3.0/accent.css"; then
@@ -139,6 +337,8 @@ for kv in "$HOME"/.config/Kvantum/KvLibadwaita/*.kvconfig; do
     echo "lume-accent-sync: $kv -> $accent"
 done
 
+fi
+
 # Restart background Nautilus daemon if running so GTK4 CSS reloads cleanly.
 if (( gtk4_changed )) && pgrep -x nautilus >/dev/null; then
     had_window=0
@@ -147,7 +347,7 @@ if (( gtk4_changed )) && pgrep -x nautilus >/dev/null; then
     nautilus -q 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x nautilus >/dev/null || break; sleep 0.2; done
     if (( had_window )); then
-        setsid -f gapplication launch org.gnome.Nautilus >/dev/null 2>&1 || true
+        setsid -f gapplication launch org.gnome.Nautilus >/dev/null 2>&1 9>&- || true
     fi
     echo "lume-accent-sync: restarted nautilus (reopened: $had_window)"
 fi

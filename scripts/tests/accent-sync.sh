@@ -109,3 +109,125 @@ grep -qs -- '--accent-bg-color: #006ece;' "$gtk4" || fail "a full disk halfway: 
 [[ -z "$(find "$home/.config" -type f -name '*.??????')" ]] || fail "a full disk halfway: something was left behind"
 ok "a full disk halfway: gtk.css and Kvantum's whole, nothing left behind"
 run; grep -q 'a400 ' "$css" && grep -q 'accent.css' "$css" && grep -qx 'highlight.color=#006ece' "$kv" || fail "room again"; ok "room again: written"
+
+# ---------------------------------------------------------------- the look --
+# A lume-cosmic-theme with files of its own for GTK and Qt: the real one when
+# its test gives it (LUME_COSMIC_THEME, built with a look), else one that says
+# as little as it can.
+toggle="$(dirname "$script")/toggle-theme"
+state="$home/.local/state/lumeos/look-before"
+light="$home/.local/share/themes/LumeOS/gtk-3.0/gtk.css"
+kvconf="$home/.config/Kvantum/kvantum.kvconfig"
+gsettings_file="$tmp/gsettings"
+
+# The desktop as today's install leaves it, the theme names included.
+desktop() {
+    fresh
+    echo "'Adwaita'" > "$gsettings_file"; echo "'prefer-dark'" > "$gsettings_file.scheme"
+    cat > "$tmp/bin/gsettings" <<SH
+#!/bin/sh
+f=$gsettings_file; [ "\$3" = color-scheme ] && f=$gsettings_file.scheme
+case "\$1" in get) cat "\$f" ;; set) echo "'\$4'" > "\$f" ;; reset) echo "'Adwaita'" > "\$f" ;; esac
+SH
+    chmod +x "$tmp/bin/gsettings"
+    mkdir -p "$home/.config/gtk-3.0" "$home/.config/gtk-4.0" "$home/.config/xsettingsd" "$home/.local/bin"
+    printf '[Settings]\ngtk-font-name=Inter 9.75\ngtk-theme-name=Adwaita\n' | tee "$home/.config/gtk-3.0/settings.ini" > "$home/.config/gtk-4.0/settings.ini"
+    printf 'Net/ThemeName "Adwaita"\nXft/RGBA "none"\n' > "$home/.config/xsettingsd/xsettingsd.conf"
+    printf '[General]\ntheme=KvLibadwaitaDark\n\n[Applications]\nKvLibadwaita=dolphin\n' > "$kvconf"
+    printf 'window { color: red; }\n@import url("accent.css");\n' > "$home/.config/gtk-4.0/gtk.css"
+    cp "$toggle" "$home/.local/bin/toggle-theme"; chmod +x "$home/.local/bin/toggle-theme"
+}
+look_files="gtk4 .config/gtk-4.0/accent.css
+gtk3-user .config/gtk-3.0/accent.css
+index .local/share/themes/LumeOS/index.theme
+gtk3-light .local/share/themes/LumeOS/gtk-3.0/gtk.css
+gtk3-dark .local/share/themes/LumeOS/gtk-3.0/gtk-dark.css
+gtk4-light .local/share/themes/LumeOS/gtk-4.0/gtk.css
+gtk4-dark .local/share/themes/LumeOS/gtk-4.0/gtk-dark.css
+kvantum-light-conf .config/Kvantum/LumeOS/LumeOS.kvconfig
+kvantum-light-svg .config/Kvantum/LumeOS/LumeOS.svg
+kvantum-dark-conf .config/Kvantum/LumeOS/LumeOSDark.kvconfig
+kvantum-dark-svg .config/Kvantum/LumeOS/LumeOSDark.svg"
+# look [<file that fails>]
+look() {
+    if [[ -n "${LUME_COSMIC_THEME:-}" && -z "${1:-}" ]]; then
+        printf '#!/bin/sh\nexec %s "$@"\n' "$LUME_COSMIC_THEME" > "$tmp/bin/lume-cosmic-theme"
+    else
+        cat > "$tmp/bin/lume-cosmic-theme" <<SH
+#!/bin/sh
+case "\$1" in
+--accent) echo '#4DA7F5' ;;
+--files) echo "$look_files" ;;
+--file) echo "/* lume-accent-sync \$2 \$(cat "\$HOME/.config/lumeos/settings.json") */"; [ "\$2" != "${1:-}" ] ;;
+esac
+SH
+    fi
+    chmod +x "$tmp/bin/lume-cosmic-theme"
+}
+names() { echo "$(tr -d "'" < "$gsettings_file") $(sed -n 's/^gtk-theme-name=//p' "$home/.config/gtk-3.0/settings.ini" "$home/.config/gtk-4.0/settings.ini" | tr '\n' ' ')$(sed -n 's/^Net.ThemeName //p' "$home/.config/xsettingsd/xsettingsd.conf" | tr -d '"') $(sed -n 's/^theme=//p' "$kvconf")"; }
+named() { [[ "$(names)" == "$1" ]] || fail "$2: the names are $(names)"; }
+undo() { env -i HOME="$home" PATH="$tmp/bin:/usr/bin:/bin" bash "$script" --undo >"$tmp/out" 2>&1; }
+
+desktop; look; settings '{"accent":"#006ECE"}'; before=$(picture); run
+while read -r _ path; do [[ -s "$home/$path" ]] || fail "the look: no $path"; done <<< "$look_files"
+named "LumeOS LumeOS LumeOS LumeOS LumeOSDark" "the look"
+grep -qx 'KvLibadwaita=dolphin' "$kvconf" && grep -qx 'gtk-font-name=Inter 9.75' "$home/.config/gtk-3.0/settings.ini" || fail "the look: the rest of a file is lost"
+grep -qx 'highlight.color=#265065' "$kv" || fail "the look: the old Kvantum theme was written over"
+ok "the look: every file is there, and every name is its"
+written=$(picture); run; [[ "$written" == "$(picture)" ]] || fail "the look twice: something changed"; ok "the look twice: nothing changes"
+cp -a "$home" "$tmp/written"
+
+undo || fail "undo ended in error"; untouched "undo: every file and every name as they were"
+undo || fail "undo twice ended in error"; untouched "undo twice: nothing to do"
+
+# From here on, a desktop with the look written.
+again() { rm -rf "$home"; cp -a "$tmp/written" "$home"; echo "'LumeOS'" > "$gsettings_file"; }
+
+# An older build in the place of this one: the same way back, by itself, and
+# then what that build writes. No name is left on a theme that is gone.
+again; tool "$tmp/bin" '#4DA7F5'; run
+named "Adwaita Adwaita Adwaita Adwaita KvLibadwaitaDark" "a build without a look"
+[[ ! -e "$home/.local/share/themes/LumeOS" && ! -e "$home/.config/Kvantum/LumeOS" && ! -e "$state" ]] || fail "a build without a look: the look is still there"
+everywhere() { grep -qs -- "--accent-bg-color: $1;" "$gtk4" && grep -qs "accent_color $1;" "$gtk3" && grep -qx "highlight.color=$1" "$kv" || fail "$2"; }
+everywhere '#006ece' "a build without a look: its accent"; ok "a build without a look: its files and the names of before"
+
+# The mode changed since: the name of now's, not the one kept.
+again; sed -i 's/^theme=.*/theme=LumeOS/' "$kvconf"; undo || fail "undo ended in error"
+named "Adwaita Adwaita Adwaita Adwaita KvLibadwaita" "undo on light"; ok "undo after a change of mode: today's theme of that mode"
+
+# With no toggle-theme to name them, the kept names.
+again; rm "$home/.local/bin/toggle-theme"; undo || fail "undo ended in error"
+named "Adwaita Adwaita Adwaita Adwaita KvLibadwaitaDark" "undo alone"; ok "undo without toggle-theme: the names kept"
+
+# What somebody wrote since is theirs.
+again; echo 'window { color: blue; }' > "$gtk4"; undo || fail "undo ended in error"
+grep -qx 'window { color: blue; }' "$gtk4" || fail "undo wrote over somebody's file"; ok "undo: a file written since by somebody else stays"
+
+# A theme chosen elsewhere keeps its name.
+desktop; look; settings '{"accent":"#006ECE"}'; echo "'MacTahoe-Dark'" > "$gsettings_file"; sed -i 's/^gtk-theme-name=.*/gtk-theme-name=MacTahoe-Dark/' "$home/.config/gtk-3.0/settings.ini"; run
+named "MacTahoe-Dark MacTahoe-Dark LumeOS LumeOS LumeOSDark" "another's theme"; ok "a GTK theme chosen elsewhere keeps its name"
+
+# All or nothing: one that cannot be made, or no room for one, and nothing is
+# written, before the look and over it.
+for file in gtk4 gtk3-dark kvantum-dark-svg; do
+    desktop; look "$file"; settings '{"accent":"#006ECE"}'; before=$(picture); run; untouched "$file cannot be made: everything as it was"
+done
+again; look gtk3-dark; settings '{"accent":"#0f8"}'; before=$(picture); run; untouched "gtk3-dark cannot be made over the look: the look as it was"
+desktop; look; settings '{"accent":"#006ECE"}'; before=$(picture); run_full 0; untouched "a full disk: everything as it was"
+again; look; settings '{"accent":"#0f8"}'; before=$(picture); run_full 0; untouched "a full disk over the look: the look as it was"
+
+# A link of the user's stays one, both ways.
+desktop; look; settings '{"accent":"#006ECE"}'; mkdir -p "$home/dots"
+echo ':root { --accent-bg-color: #111111; }' > "$home/dots/accent"; ln -s ../../dots/accent "$gtk4"; before=$(picture); run
+[[ -L "$gtk4" ]] && grep -q 'lume-accent-sync' "$home/dots/accent" || fail "a link: not written through"
+undo || fail "undo ended in error"; untouched "a link stays one, and its file comes back"
+
+# toggle-theme over the look, both sides, and what it leaves alone.
+again
+toggled() { env -i HOME="$home" PATH="$tmp/bin:/usr/bin:/bin" bash "$home/.local/bin/toggle-theme" -q --no-notify "$1" >"$tmp/out" 2>&1 || true; }
+toggled light; named "LumeOS LumeOS LumeOS LumeOS LumeOS" "toggle-theme light"
+toggled dark; named "LumeOS LumeOS LumeOS LumeOS LumeOSDark" "toggle-theme dark"; ok "toggle-theme: the look's names on both sides"
+desktop; toggled light; named "Adwaita Adwaita Adwaita Adwaita KvLibadwaita" "today, light"
+toggled dark; named "Adwaita Adwaita Adwaita Adwaita KvLibadwaitaDark" "today, dark"; ok "toggle-theme without the look: today's names"
+again; rm "$home/.local/share/themes/LumeOS/gtk-3.0/gtk-dark.css" "$home/.config/Kvantum/LumeOS/LumeOS.svg"; toggled light
+named "Adwaita Adwaita Adwaita LumeOS KvLibadwaita" "half a look"; ok "toggle-theme: half a look is not named"
