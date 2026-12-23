@@ -19,6 +19,17 @@ pub(crate) fn at_least<'a, M: 'a>(width: f32, content: impl Into<Element<'a, M>>
     widget::column::with_capacity(3).align_x(Alignment::Center).push(strut()).push(content).push(strut()).into()
 }
 
+/// `content` in the middle of `height` at least, in `nevoa`: `hoje`'s was
+/// meant to be, but its strut had a side of 0, and it stays as it is seen.
+pub(crate) fn tall<'a, M: 'a>(nevoa: bool, height: f32, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    if !nevoa || height <= 0.0 {
+        return content.into();
+    }
+    // It shrinks to 0: only a side that is asked to be 0 leaves it out.
+    let strut = widget::Space::new().height(height);
+    widget::row::with_capacity(2).align_y(Alignment::Center).push(strut).push(content).into()
+}
+
 /// A row that is only looked at. Where it does not fit, `word` is what gets
 /// narrower: it is measured last, in what the others leave.
 #[allow(missing_debug_implementations)]
@@ -116,13 +127,13 @@ impl<'a, M: 'a> From<Line<'a, M>> for Element<'a, M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cosmic::iced::advanced::renderer::Headless;
     use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
     use cosmic::iced::widget::text::Wrapping;
 
-    fn laid(mut e: Element<'_, ()>, room: f32) -> layout::Node {
+    pub(crate) fn laid(mut e: Element<'_, ()>, room: f32) -> layout::Node {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
         let mut tree = Tree::new(&e);
@@ -144,6 +155,15 @@ mod tests {
         assert_eq!(narrow.children()[1].bounds().x, 9.5);
         assert_eq!(laid(at_least(24.0, block(60.0)), 200.0).size().width, 60.0);
         assert_eq!(laid(at_least(0.0, block(5.0)), 200.0).size(), Size::new(5.0, 10.0));
+    }
+
+    #[test]
+    fn what_is_low_gets_the_height_and_takes_no_width_for_it() {
+        let low = laid(tall(true, 32.0, block(5.0)), 200.0);
+        assert_eq!(low.size(), Size::new(5.0, 32.0));
+        assert_eq!(low.children()[1].bounds().y, 11.0);
+        assert_eq!(laid(tall(true, 4.0, block(5.0)), 200.0).size(), Size::new(5.0, 10.0));
+        assert_eq!(laid(tall(false, 32.0, block(5.0)), 200.0).size(), Size::new(5.0, 10.0));
     }
 
     #[test]
