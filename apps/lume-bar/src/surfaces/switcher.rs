@@ -1654,8 +1654,28 @@ fn input_event(event: Event, _status: event::Status, _id: window::Id) -> Option<
 }
 
 #[cfg(test)]
-mod tests {
+impl Switcher {
+    /// Alt+Tab, and its delay gone by.
+    pub(super) fn pressed(&self) -> [Msg; 2] {
+        [Msg::Cycle(SwitcherSlot::AltTab, 1), Msg::Show(self.epoch.wrapping_add(1))]
+    }
+
+    /// Alt up.
+    pub(super) fn let_go() -> Msg {
+        Msg::Commit(SwitcherSlot::AltTab)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
+
+    /// `n` windows on the desktop shown.
+    pub(in crate::surfaces) fn desktop(n: i32) -> hypr::State {
+        let monitor = hypr::Monitor { id: 0, name: "DP-1".into(), focused: true, ..Default::default() };
+        let clients = (0..n).map(|i| client(&format!("0x{i}"), "org.lumeos.Files", 1, "1", 0, i)).collect();
+        hypr::State { monitors: vec![monitor], clients, active: 1, ..Default::default() }
+    }
 
     fn client(address: &str, class: &str, ws: i32, name: &str, monitor: i32, history: i32) -> hypr::Client {
         hypr::Client {

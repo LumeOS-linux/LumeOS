@@ -1605,6 +1605,12 @@ impl Registry {
                         Reach::Only(vec![name])
                     };
                 }
+                // Closed before it was placed (Alt let go at once): it does
+                // not open later, on its own. Another one's opening goes on.
+                if fx.close && self.placing == Some(name) {
+                    self.placing = None;
+                    self.place_gen = self.place_gen.wrapping_add(1);
+                }
                 let close = match (fx.close, fx.snap) {
                     (true, true) => self.snap_close(name),
                     (true, false) => self.close(name),
@@ -1652,6 +1658,7 @@ impl Registry {
                     self.reach = Reach::Nothing;
                     return Task::none();
                 }
+                self.placing = None;
                 self.open(name, seg, bar, under, shared, env)
             }
             Event::Measured(name, bounds) => {
@@ -1805,6 +1812,7 @@ impl Registry {
         self.reach = Reach::Nothing;
         self.place_gen = self.place_gen.wrapping_add(1);
         let gen_id = self.place_gen;
+        self.placing = Some(name);
         let widget = if name == "island" && widget.is_none() {
             Some(crate::Seg::Island.id())
         } else {
@@ -2791,6 +2799,8 @@ macro_rules! surfaces {
             /// Bumped on every placement/close so rapid sequential clicks drop
             /// stale in-flight bounds measurements.
             place_gen: u64,
+            /// Whose opening `place_gen` waits for (`Event::Placed`).
+            placing: Option<&'static str>,
             /// Whether overlay layers may mount (deferred by Bar until after its first frame).
             overlays_ready: bool,
             /// The popups go without glass (`follow_material`).
@@ -2809,6 +2819,7 @@ macro_rules! surfaces {
                     reach: Reach::default(),
                     showing: Vec::new(),
                     place_gen: 0,
+                    placing: None,
                     overlays_ready: true,
                     bare: false,
                 }
@@ -3480,6 +3491,66 @@ mod popover_tests {
             out._kept.push(action);
         }
         out
+    }
+
+    /// The switcher asked for by a key: not placed yet, its opening's number.
+    /// Nothing asked of the platform or of the compositor is run.
+    fn alt_tab(reg: &mut Registry, b: &Bench) -> u64 {
+        for msg in reg.switcher.surface.pressed() {
+            let _ = reg.event(Event::Msg(SurfaceMsg::switcher(msg)), &b.shared(), b.env());
+        }
+        assert_eq!(reg.placing, Some("switcher"));
+        assert!(!reg.is_open("switcher"));
+        reg.place_gen
+    }
+
+    fn alt_let_go(reg: &mut Registry, b: &Bench) {
+        let _ = reg.event(Event::Msg(SurfaceMsg::switcher(switcher::Switcher::let_go())), &b.shared(), b.env());
+    }
+
+    fn placed(reg: &mut Registry, b: &Bench, gen_id: u64, name: &'static str) {
+        let _ = reg.event(Event::Placed(gen_id, name, None, None, false), &b.shared(), b.env());
+    }
+
+    /// Alt let go between the key and `Event::Placed`: the switcher came up
+    /// with nobody holding it and stayed till Escape.
+    #[test]
+    fn a_surface_closed_before_it_is_placed_does_not_open() {
+        let mut b = Bench::new();
+        b.sv.hypr = switcher::tests::desktop(3);
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let first = alt_tab(&mut reg, &b);
+        alt_let_go(&mut reg, &b);
+        placed(&mut reg, &b, first, "switcher");
+        assert!(!reg.is_open("switcher"));
+
+        // Asked for again, only the new one counts.
+        let first = alt_tab(&mut reg, &b);
+        alt_let_go(&mut reg, &b);
+        let second = alt_tab(&mut reg, &b);
+        placed(&mut reg, &b, first, "switcher");
+        assert!(!reg.is_open("switcher"), "the one given up");
+        placed(&mut reg, &b, second, "switcher");
+        assert!(reg.is_open("switcher"));
+    }
+
+    /// One that closes leaves the opening of another alone.
+    #[test]
+    fn a_surface_that_closes_does_not_stop_another_from_opening() {
+        let mut b = Bench::new();
+        b.sv.hypr = switcher::tests::desktop(3);
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let at = alt_tab(&mut reg, &b);
+        placed(&mut reg, &b, at, "switcher");
+        assert!(reg.is_open("switcher"));
+        let _ = reg.event(Event::Request(Request::Open("battery", None)), &b.shared(), b.env());
+        let battery = reg.place_gen;
+        alt_let_go(&mut reg, &b);
+        assert!(!reg.is_open("switcher"));
+        placed(&mut reg, &b, battery, "battery");
+        assert!(reg.is_open("battery"));
     }
 
     /// The new look over a lume-comp without its material: a card asks for no
