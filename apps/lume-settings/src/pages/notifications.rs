@@ -221,7 +221,8 @@ impl Page {
         let layout = card(
             vec![slider_row(
                 "Notification width",
-                Some(if crate::widgets::nevoa() { "Popups and Notification Center (default 400 px)" } else { "Card width for popups and Notification Center (default 400 px)" }.into()),
+                // The number and its unit stay together where the line breaks.
+                Some(if crate::widgets::nevoa() { "Popups and Notification Center (default 400\u{a0}px)" } else { "Card width for popups and Notification Center (default 400 px)" }.into()),
                 format!("{} px", width.round() as i32),
                 slider(
                     CARD_WIDTH_MIN..=CARD_WIDTH_MAX,
