@@ -101,7 +101,7 @@ fn hero<'a>(look: &Look) -> Element<'a, Msg> {
             text::<Msg>(SAYS[1], 12.5, look.fg_subtle, Weight::Normal).into(),
         ]
     };
-    let copy = widget::column::with_children(lines.into())
+    let copy = widget::column::with_children(lines)
     .spacing(2)
     .width(Length::Fill);
     let body = widget::row::with_children(vec![icon, copy.into()])

@@ -1467,7 +1467,7 @@ pub fn lead_row<'a, M: 'a>(
     end: impl Into<Element<'a, M>>,
     look: &Look,
 ) -> Element<'a, M> {
-    use cosmic::iced::widget::text::{Ellipsize, EllipsizeHeightLimit};
+    use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
     let one = |t: widget::Text<'a, cosmic::Theme>| t.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
     let form = Form::now();
     let mut words = widget::column::with_capacity(2)

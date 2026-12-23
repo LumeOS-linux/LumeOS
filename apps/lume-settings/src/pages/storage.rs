@@ -157,7 +157,7 @@ fn device_buttons<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> [Ele
 fn new_removable_row<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> Element<'a, Msg> {
     let (title, subtitle) = device_words(dev);
     let gap = lume_ui::tokens::now().group.row_gap;
-    let buttons = widget::row::with_children(device_buttons(dev, busy, look).into()).spacing(gap);
+    let buttons = widget::row::with_children(device_buttons(dev, busy, look)).spacing(gap);
     widgets::lead_row(glyph("usb", 18.0, look.fg), title, Some(subtitle.into()), buttons, look)
 }
 
