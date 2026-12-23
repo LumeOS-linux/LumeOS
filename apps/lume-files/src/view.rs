@@ -1647,7 +1647,7 @@ pub fn items<'a>(
             .height(Length::Fill)
             .into();
     }
-    let cols = sized_columns(tab, prefs.columns, prefs.sort);
+    let cols = sized_columns(tab, prefs.columns, tab.sort);
     if tab.visible.is_empty() {
         let is_network = matches!(tab.location, Location::Network(..));
         let text = match (
@@ -1756,7 +1756,7 @@ pub fn items<'a>(
         View::List => {
             let fade_h = list_inset + 34.0;
             let hold = (top_inset + HEADER_ROW_H * 0.65) / fade_h;
-            let col_hdr = widget::container(list_header(prefs.sort, cols, place_of(tab)))
+            let col_hdr = widget::container(list_header(tab.sort, cols, place_of(tab)))
                 .padding([top_inset, 0.0, 0.0, 0.0])
                 .width(Length::Fill);
             cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold), col_hdr]

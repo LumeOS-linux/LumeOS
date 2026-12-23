@@ -1821,7 +1821,7 @@ impl App {
                 }
             }
             Message::ColumnResizeStart(col) => {
-                let w = view::sized_columns(self.tab(), self.columns_for(self.tab()), self.prefs.sort).width(col);
+                let w = view::sized_columns(self.tab(), self.columns_for(self.tab()), self.tab().sort).width(col);
                 self.col_resize = Some((col, w, None));
             }
             Message::ColumnResizeMove(x) => {
