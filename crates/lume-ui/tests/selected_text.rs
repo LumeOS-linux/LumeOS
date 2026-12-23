@@ -1,6 +1,10 @@
 //! The text selected in a field, libcosmic's `text_input`: its fill is as
-//! wide as its letters, whatever they weigh.
+//! wide as its letters, whatever they weigh, and they read on it.
 
+use std::sync::Arc;
+
+use cosmic::cosmic_theme::palette::Srgb;
+use cosmic::cosmic_theme::ThemeBuilder;
 use cosmic::iced::advanced::clipboard;
 use cosmic::iced::advanced::renderer::{Headless, Style};
 use cosmic::iced::font::{Family, Font, Weight};
@@ -9,8 +13,9 @@ use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
 use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
 use cosmic::iced::{Background, Color, Event, Point, Size, mouse};
 use cosmic::theme::TextInput as Class;
-use cosmic::widget::text_input::Appearance;
+use cosmic::widget::text_input::{Appearance, StyleSheet};
 use cosmic::{Element, Renderer, Theme};
+use lume_ui::palette::contrast;
 
 const ROOM: Size = Size::new(600.0, 80.0);
 const SCALE: f32 = 2.0;
@@ -89,6 +94,28 @@ fn the_fill_is_as_wide_as_the_letters() {
             // An edge between two pixels leaves a trace of the letter under it.
             assert!(out.is_none_or(|(a, b)| a >= fill.0 - 1.0 && b <= fill.1 + 1.0), "{what}");
             assert!((over.0 - fill.0).abs() <= 3.0 && (fill.1 - over.1).abs() <= 3.0, "{what}");
+        }
+    }
+}
+
+/// In each style of libcosmic's and each state of it, on any accent.
+#[test]
+fn the_selected_text_reads_on_any_accent() {
+    let accents = [0x006ECE, 0x0A84FF, 0x4149BE, 0xABB1FF, 0xFF3B30, 0xFF9F0A, 0xFFD60A, 0x34C759, 0xAF52DE, 0xFF2D55, 0x8E8E93, 0x767676, 0x000000, 0xFFFFFF];
+    for dark in [true, false] {
+        for hex in accents {
+            let [_, r, g, b] = u32::to_be_bytes(hex);
+            let builder = if dark { ThemeBuilder::dark() } else { ThemeBuilder::light() };
+            let built = builder.accent(Srgb::new(r, g, b).into_format()).build();
+            let own: Color = built.accent.on.into();
+            let theme = Theme::custom(Arc::new(built));
+            for style in [Class::Default, Class::EditableText, Class::ExpandableSearch, Class::Search, Class::Inline] {
+                for look in [theme.active(&style), theme.error(&style), theme.hovered(&style), theme.focused(&style), theme.disabled(&style)] {
+                    let (text, fill) = (look.selected_text_color, look.selected_fill);
+                    assert!(contrast(text, fill) >= 4.5, "#{hex:06X}, dark {dark}: {:.2}", contrast(text, fill));
+                    assert!(contrast(own, fill) < 4.5 || text == own, "#{hex:06X}, dark {dark}: the theme's own reads and stays");
+                }
+            }
         }
     }
 }
