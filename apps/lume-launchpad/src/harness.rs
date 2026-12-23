@@ -422,6 +422,20 @@ fn a_double_click_on_the_dock_leaves_it_open() {
         }
     }
 
+    // The same when the first half is what started it: the Dock is still under
+    // the pointer. Only the Dock's, and only that once.
+    for (after, by_bar, stays) in [(0, true, true), (300, true, true), (440, true, true), (460, true, false), (300, false, false)] {
+        let mut b = Bench::new(Some("tiny-skia"));
+        b.settle();
+        let _ = b.app.finish_hide();
+        b.app.open_at_boot = true;
+        let _ = b.app.update(Message::BackendConnected);
+        b.app.window_drawn = true;
+        let t0 = b.app.shown_at.expect("open");
+        let _ = b.app.update(ask(t0 + ms(after), by_bar));
+        assert_eq!(b.app.closed.is_none(), stays, "started, {after} ms, by the bar: {by_bar}");
+    }
+
     // A press on the empty space.
     let dock = Point::new(W * 0.41, H - 34.0);
     let near = Point::new(dock.x + 3.0, dock.y - 2.0);
@@ -497,6 +511,7 @@ fn a_click_is_what_was_pressed_however_it_comes() {
         let mut moved = kept.clone();
         let item = moved[0].remove(folder);
         moved[0].insert(if folder < app { app - 1 } else { app }, item);
+        assert_ne!(moved, kept);
         let nudged = (on.0 + pager::DRAG_THRESHOLD_PX + 1.0, on.1);
         for (from, to, order) in [(on, off, &moved), (off, on, &kept), (on, nudged, &kept)] {
             let (mut b, _) = a_bench_with_a_folder();

@@ -541,6 +541,9 @@ struct Launchpad {
     shown_at: Option<Instant>,
     /// When the bar was clicked for it to open, if that is what opened it.
     clicked_at: Option<Instant>,
+    /// The same, if it was not running yet: until it is on the screen the Dock
+    /// is still what gets clicked.
+    started_at: Option<Instant>,
     /// The last toggle obeyed.
     toggled_at: Option<Instant>,
     /// Why it closed last.
@@ -623,6 +626,7 @@ impl Application for Launchpad {
             hide_epoch: 0,
             shown_at: None,
             clicked_at: None,
+            started_at: None,
             toggled_at: None,
             closed: None,
             animations_enabled,
@@ -853,8 +857,8 @@ impl Launchpad {
         match message {
             Message::Asked(ask) => {
                 if ask.cmd.trim() == "toggle" {
-                    let again = self.toggled_at.is_some_and(|at| ask.at.saturating_duration_since(at) <= TOGGLE_ONCE);
-                    if again {
+                    let within = |first: Option<Instant>, d| first.is_some_and(|at| ask.at.saturating_duration_since(at) <= d);
+                    if within(self.toggled_at, TOGGLE_ONCE) || (ask.by_bar && within(self.started_at, DOUBLE_CLICK)) {
                         closes::double_click("the second toggle");
                         return Task::none();
                     }
@@ -901,6 +905,7 @@ impl Launchpad {
                     // Not running yet, it is the bar that starts it.
                     let task = self.show();
                     self.clicked_at = self.shown_at;
+                    self.started_at = self.shown_at;
                     return task;
                 }
                 self.warm_up()
@@ -2043,6 +2048,7 @@ impl Launchpad {
         }
         self.shown_at = Some(Instant::now());
         self.clicked_at = None;
+        self.started_at = None;
         *came_under() = None;
         // Cancel any pending idle exit.
         self.hide_epoch = self.hide_epoch.wrapping_add(1);
