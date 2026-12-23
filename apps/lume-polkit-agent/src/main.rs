@@ -139,7 +139,7 @@ impl App {
             namespace: NAMESPACE.to_string(),
             margin: IcedMargin::default(),
             size: Some((Some(w), Some(h))),
-            exclusive_zone: 0,
+            exclusive_zone: dialog::exclusive_zone(),
             size_limits: Limits::NONE
                 .min_width(1.0)
                 .min_height(1.0)
@@ -340,10 +340,15 @@ impl App {
             }
             Msg::Cancel => self.send(FromUi::Cancel { serial }),
             Msg::ToggleDetails => d.details_open = !d.details_open,
-            Msg::ToggleUsers => d.users_open = !d.users_open,
+            Msg::ToggleUsers => {
+                d.users_open = !d.users_open;
+                d.marked = d.picked;
+                return view::to_marked(d);
+            }
             Msg::Pick(i) => {
                 if i < d.shown.identities.len() && !d.busy {
                     d.picked = i;
+                    d.marked = i;
                     d.users_open = false;
                     d.password.wipe();
                     d.note = None;
@@ -449,7 +454,24 @@ impl Application for App {
                     return Task::none();
                 }
                 match key {
-                    dialog::Key::Submit => self.on_dialog(Msg::Submit),
+                    // In the list it takes the row the arrows went to.
+                    dialog::Key::Submit => match &self.dialog {
+                        Some(d) if d.users_open && d.marked != d.picked => {
+                            let to = d.marked;
+                            self.on_dialog(Msg::Pick(to))
+                        }
+                        _ => self.on_dialog(Msg::Submit),
+                    },
+                    dialog::Key::Up | dialog::Key::Down => {
+                        let Some(d) = self.dialog.as_mut() else {
+                            return Task::none();
+                        };
+                        if d.step(matches!(key, dialog::Key::Down)) {
+                            view::to_marked(d)
+                        } else {
+                            Task::none()
+                        }
+                    }
                     dialog::Key::Paste => {
                         match self.dialog.as_ref().filter(|d| !d.busy) {
                             // For this request only: the clipboard answers later.
@@ -595,6 +617,8 @@ fn key_message(
     let k = match key.as_ref() {
         Key::Named(Named::Escape) => return Some(Message::Escape),
         Key::Named(Named::Enter) => K::Submit,
+        Key::Named(Named::ArrowUp) => K::Up,
+        Key::Named(Named::ArrowDown) => K::Down,
         Key::Named(Named::Backspace) if ctrl || modifiers.alt() => K::EraseAll,
         Key::Named(Named::Backspace) => K::Erase,
         Key::Named(Named::Insert) if modifiers.shift() => K::Paste,

@@ -6,11 +6,13 @@
 //! Authenticate at its end. `Dialog::view` says which drawing is built in;
 //! what the dialog holds and does is the same in both.
 
+use std::sync::LazyLock;
+
 use cosmic::Element;
 use cosmic::iced::widget::Space;
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{Alignment, Color, Length, Padding, Pixels};
-use cosmic::widget::{Column, Row, button, container, image, mouse_area, scrollable, svg};
+use cosmic::widget::{Column, Id, Row, button, container, image, mouse_area, scrollable, svg};
 use lume_ui::palette::Palette;
 use lume_ui::shell::button::{Kind, Size, button as control};
 use lume_ui::text::{self as letter, Style};
@@ -183,19 +185,34 @@ fn caret<'a>(p: &Palette) -> Element<'a, Msg> {
         .into()
 }
 
+/// The list of users, when it scrolls.
+static USERS: LazyLock<Id> = LazyLock::new(Id::unique);
+
+/// Brings the marked row into the part of the list that is seen.
+pub fn to_marked<M: Send + 'static>(d: &Dialog) -> cosmic::app::Task<M> {
+    let users = d.shown.identities.len();
+    if !d.users_open || users <= USERS_SEEN {
+        return cosmic::app::Task::none();
+    }
+    let y = d.marked as f32 / (users - 1) as f32;
+    let at = cosmic::iced::widget::scrollable::RelativeOffset { x: 0.0, y };
+    cosmic::iced::widget::scrollable::snap_to(USERS.clone(), at.into())
+}
+
 fn users<'a>(d: &'a Dialog, p: &Palette) -> Element<'a, Msg> {
     card(*p, |p| {
-        let rows = d.shown.identities.iter().enumerate().map(|(i, id)| user(id, i, i == d.picked, &p));
+        let rows = d.shown.identities.iter().enumerate().map(|(i, id)| user(id, i, d, &p));
         let rows = Column::with_children(rows.collect::<Vec<_>>());
         if d.shown.identities.len() <= USERS_SEEN {
             return rows.into();
         }
-        container(scrollable(rows)).max_height(USER_ROW * (USERS_SEEN as f32 + 0.5)).into()
+        let rows = scrollable(rows).id(USERS.clone()).direction(lume_ui::thin_scrollbar());
+        container(rows).max_height(USER_ROW * (USERS_SEEN as f32 + 0.5)).into()
     })
 }
 
 /// The full name over the login, or the login alone when they are the same.
-fn user<'a>(id: &'a Identity, at: usize, picked: bool, p: &Palette) -> Element<'a, Msg> {
+fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a, Msg> {
     let named = id.real_name != id.name;
     let mut names = Column::with_capacity(2)
         .push(line(id.real_name.as_str(), Style::Row, p.fg))
@@ -208,7 +225,7 @@ fn user<'a>(id: &'a Identity, at: usize, picked: bool, p: &Palette) -> Element<'
         .push(names)
         .spacing(9)
         .align_y(Alignment::Center);
-    if picked {
+    if at == d.picked {
         row = row.push(glyph(CHECK_SVG, 12.0, p.accent));
     }
     let room = if named { 4.0 } else { 0.0 };
@@ -219,6 +236,8 @@ fn user<'a>(id: &'a Identity, at: usize, picked: bool, p: &Palette) -> Element<'
     // A long name grows its row; none is less than the drawing's.
     let row = if named { row } else { row.height(USER_ROW) };
     let (ink, hover, pressed) = (p.fg, p.card.row_hover, p.card.row_pressed);
+    // Where the arrows are, once they have left the user in use.
+    let rest = if at == d.marked && d.marked != d.picked { hover } else { Color::TRANSPARENT };
     let style = move |veil: Color| {
         let mut s = button::Style::new();
         s.background = Some(veil.into());
@@ -230,7 +249,7 @@ fn user<'a>(id: &'a Identity, at: usize, picked: bool, p: &Palette) -> Element<'
         .padding(0)
         .width(Length::Fill)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(Color::TRANSPARENT)),
+            active: Box::new(move |_, _| style(rest)),
             disabled: Box::new(move |_| style(Color::TRANSPARENT)),
             hovered: Box::new(move |_, _| style(hover)),
             pressed: Box::new(move |_, _| style(pressed)),
@@ -430,6 +449,25 @@ mod tests {
         let mut tree = Tree::new(&sheet);
         let limits = Limits::new(Size::ZERO, Size::new(SURFACE.0 as f32, f32::INFINITY));
         sheet.as_widget_mut().layout(&mut tree, &renderer, &limits).size().height
+    }
+
+    #[test]
+    fn the_arrows_go_round_the_users() {
+        let mut d = Dialog::new(1, Arc::new(crate::manager::tests::shown(3)), 1);
+        if !lume_ui::tokens::now().nevoa() {
+            // Today's drawing has no row to show where they are.
+            assert!(!d.step(true) && !d.users_open);
+            return;
+        }
+        assert!(d.step(true) && d.users_open);
+        assert_eq!(d.marked, 1);
+        let went: Vec<usize> = [true, true, false, false].map(|down| { d.step(down); d.marked }).into();
+        assert_eq!(went, [2, 0, 2, 1]);
+        assert_eq!(d.picked, 1);
+        d.busy = true;
+        assert!(!d.step(true));
+        let mut alone = Dialog::new(1, Arc::new(crate::manager::tests::shown(1)), 0);
+        assert!(!alone.step(true) && !alone.users_open);
     }
 
     #[test]

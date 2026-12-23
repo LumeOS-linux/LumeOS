@@ -24,6 +24,9 @@ fn shown(state: &str) -> Shown {
     if matches!(state, "several" | "users" | "all") {
         users.push(user(60002, "rui", if state == "all" { "Rui Tavares de Almeida" } else { "rui" }));
     }
+    if state == "many" {
+        users.extend(["bia", "caio", "davi", "eva", "gil"].iter().zip(60003..).map(|(n, uid)| user(uid, n, n)));
+    }
     let known = state == "known";
     let message = match state {
         "known" => "Authentication is needed to run a program as the super user",
@@ -58,6 +61,10 @@ pub fn pose(d: &mut Dialog) {
         "wrong" => d.note = Some(Note::Refused(None)),
         "unavailable" => d.note = Some(Note::Unavailable),
         "users" => d.users_open = true,
+        "many" => {
+            d.users_open = true;
+            d.details_open = true;
+        }
         "details" => d.details_open = true,
         "all" => {
             d.users_open = true;

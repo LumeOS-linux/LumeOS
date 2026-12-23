@@ -173,6 +173,11 @@ fi
 printf '\n== 3. Packaging invariants & dry-run package() checks ==\n'
 assert_not_grep '/etc/systemd/user' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop never targets /etc/systemd/user"
 assert_grep '/usr/lib/systemd/user' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop targets /usr/lib/systemd/user"
+# `--show` of lume-polkit-agent asks for a password nobody checks: pictures only.
+for f in "${SCRIPT_DIR}/PKGBUILD" "${SCRIPT_DIR}/PKGBUILD.bin" "${PKG_DESKTOP}"; do
+  assert_not_grep '--all-features|demo' "$f" "$(basename "$f") builds no demo"
+done
+assert_not_grep '^default *=' "${REPO_ROOT}/apps/lume-polkit-agent/Cargo.toml" "lume-polkit-agent has no default feature"
 assert_not_grep 'install-greeter\.sh' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop does not ship broken install-greeter.sh"
 assert_not_grep 'install-themes\.sh' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop does not ship broken install-themes.sh"
 assert_not_grep 'pkgdir.*/etc/greetd/config\.toml' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop never clobbers /etc/greetd/config.toml"

@@ -33,6 +33,12 @@ pub fn surface() -> (u32, u32) {
     if lume_ui::tokens::now().nevoa() { crate::view::SURFACE } else { SURFACE }
 }
 
+/// What the dialog's surface asks of the bar's room: the new drawing's sheet is
+/// in the middle of the whole screen, today's of what the bar leaves.
+pub fn exclusive_zone() -> i32 {
+    if lume_ui::tokens::now().nevoa() { -1 } else { 0 }
+}
+
 /// The most bullets (or echoed characters) the field shows: what fits.
 const FIELD_SHOWS: usize = 32;
 
@@ -66,6 +72,9 @@ pub enum Key {
     /// Ctrl+V, Shift+Insert: the clipboard's text goes in (nothing comes out).
     Paste,
     Submit,
+    /// The arrows, in the list of users.
+    Up,
+    Down,
 }
 
 /// What the dialog says under the field.
@@ -82,6 +91,8 @@ pub struct Dialog {
     pub shown: Arc<Shown>,
     pub picked: usize,
     pub users_open: bool,
+    /// The row the arrows are on, in the open list of users.
+    pub marked: usize,
     pub details_open: bool,
     /// What is typed: a fixed buffer, wiped on every way out.
     pub password: Secret,
@@ -111,6 +122,7 @@ impl Dialog {
             shown,
             picked,
             users_open: false,
+            marked: picked,
             details_open: false,
             password: Secret::field(),
             checking: 0,
@@ -130,6 +142,23 @@ impl Dialog {
             (!t.is_empty() && !t.eq_ignore_ascii_case("password")).then(|| text.trim().to_string());
         self.echo = echo;
         self.busy = false;
+    }
+
+    /// An arrow: opens the list of users, or goes to the next of its rows.
+    /// Today's drawing shows no such row, so there it does nothing.
+    pub fn step(&mut self, down: bool) -> bool {
+        let users = self.shown.identities.len();
+        if self.busy || users < 2 || !lume_ui::tokens::now().nevoa() {
+            return false;
+        }
+        if self.users_open {
+            let by = if down { 1 } else { users - 1 };
+            self.marked = (self.marked + by) % users;
+        } else {
+            self.users_open = true;
+            self.marked = self.picked;
+        }
+        true
     }
 
     pub fn view<'a>(&'a self, look: &Palette, offset_x: f32) -> Element<'a, Msg> {
@@ -334,7 +363,7 @@ impl Dialog {
             }
             Key::Erase => self.password.pop(),
             Key::EraseAll => self.password.wipe(),
-            Key::Paste | Key::Submit => return false,
+            Key::Paste | Key::Submit | Key::Up | Key::Down => return false,
         }
         let changed = self.password.chars() != before;
         if changed && matches!(self.note, Some(Note::Refused(_))) {
