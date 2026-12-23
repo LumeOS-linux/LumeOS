@@ -3618,6 +3618,30 @@ mod popover_tests {
         assert_eq!(reg.placing, Some("battery"));
     }
 
+    /// The power menu acted as the button went down: on whatever was under it.
+    #[test]
+    fn the_power_menu_waits_for_the_button_to_be_let_go() {
+        use cosmic::iced::runtime::Action as RtAction;
+        let left = |asked: &Asked| {
+            asked._kept.iter().any(|a| {
+                matches!(a, RtAction::Output(cosmic::Action::App(Message::Surfaces(Event::Ipc(verb, way))))
+                    if verb == "leave" && way == "restart")
+            })
+        };
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let shared = b.shared();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
+        let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::power_osd(msg)), &shared, b.env()));
+        // Restart is the third one.
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))) && reg.is_open("power_osd"));
+        assert!(!left(&on(&mut reg, power_osd::Msg::Release(3))) && reg.is_open("power_osd"), "its neighbour");
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))));
+        assert!(left(&on(&mut reg, power_osd::Msg::Release(2))), "it asks to restart");
+        assert!(!reg.is_open("power_osd"));
+    }
+
     /// With nothing unsaved too: Restart and Shut Down did as told at once.
     #[test]
     fn leaving_is_always_asked() {

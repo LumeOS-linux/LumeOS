@@ -440,7 +440,7 @@ impl LogOut {
         let (open, fit) = (self.open, self.fit);
         let lines = if open { self.lines } else { lines_for(unsaved.len()) };
         *self = Self { way, lines, open, fit, ready: !open, ..Self::default() };
-        // The click that chose it, made twice, is no answer.
+        // The click that chose it, made twice, is no answer; nor one meant for what an open card said.
         self.asked_at = Some(now);
         self.show(unsaved, now);
         !open
