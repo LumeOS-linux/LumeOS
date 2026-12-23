@@ -4434,11 +4434,11 @@ mod tests {
         let bottom = |r: Rectangle| dock.layer_h() - r.y - r.height;
         assert_eq!(dock.plate_h(), 63.0, "the plate");
         near(dock.plate_radius(), 20.0, "its corners");
-        near(bottom(dock.menu_rect(&up.output, &dock.apps[0], 600.0)), 78.0, "the menu");
+        assert_eq!(bottom(dock.menu_rect(&up.output, &dock.apps[0], 600.0)), 78.0, "the menu");
         up.peek = Some(("app0".into(), 600.0));
         let (_, widths, thumb_h, card) = dock.peek(&up).expect("it runs");
         assert_eq!((widths, thumb_h), (vec![240.0; 3], 150.0));
-        near(bottom(card), 78.0, "the windows' card");
+        assert_eq!(bottom(card), 78.0, "the windows' card");
         assert_eq!((card.width, card.height, tile_h(150.0)), (806.0, 270.0, 204.0));
         // The card is drawn as it is counted, and its pictures where the pointer looks for them.
         let new = <cosmic::Renderer as cosmic::iced::core::renderer::Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
