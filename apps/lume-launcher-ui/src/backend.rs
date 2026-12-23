@@ -18,7 +18,7 @@ use crate::Message;
 #[derive(Debug, Clone)]
 pub struct BackendTx(pub UnboundedSender<String>);
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Response {
     #[serde(default)]
     pub id: u64,
