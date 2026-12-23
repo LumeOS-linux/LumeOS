@@ -138,8 +138,8 @@ impl Bench {
     }
 
     /// Presses a key, as the view and then the app hear it.
-    fn key(&mut self, named: keyboard::key::Named) -> Vec<Message> {
-        let (key, modifiers) = (keyboard::Key::Named(named), keyboard::Modifiers::empty());
+    fn key(&mut self, key: keyboard::Key) -> Vec<Message> {
+        let modifiers = keyboard::Modifiers::empty();
         let (sent, _, status) = self.tell(Event::Keyboard(keyboard::Event::KeyPressed {
             key: key.clone(),
             modified_key: key.clone(),
@@ -319,22 +319,29 @@ fn a_folder_opens_closes_and_reopens_from_where_it_is() {
     assert!(!b.entrance_closing());
 }
 
+fn space() -> keyboard::Key {
+    keyboard::Key::Character(" ".into())
+}
+
+fn enter() -> keyboard::Key {
+    keyboard::Key::Named(keyboard::key::Named::Enter)
+}
+
 /// The chosen slot is a folder's here: what Enter does to the grid is seen in
 /// [`Launchpad::open_folder`], and no app is run.
 #[test]
 fn enter_opens_what_is_chosen_from_the_grid_and_from_the_field() {
-    use keyboard::key::Named;
     for tabs in [0, 1] {
         let mut b = Bench::new(Some("tiny-skia"));
         b.settle();
         b.app.selected = Some((0, 8));
         // The first to get the focus is the search field.
         (0..tabs).for_each(|_| b.tab());
-        b.key(Named::Space);
+        b.key(space());
         assert!(b.app.open_folder.is_none() && !b.entrance_closing(), "Space opens nothing");
         let _ = b.app.update(Message::ClearSearch);
         b.app.selected = Some((0, 8));
-        b.key(Named::Enter);
+        b.key(enter());
         assert!(b.app.open_folder.is_some(), "after {tabs} Tabs");
         assert!(!b.entrance_closing());
     }
@@ -342,7 +349,6 @@ fn enter_opens_what_is_chosen_from_the_grid_and_from_the_field() {
 
 #[test]
 fn enter_on_a_button_does_only_what_the_button_does() {
-    use keyboard::key::Named;
     let info: fn(&mut Launchpad) = |a| a.info_app_id = Some("test.app3".into());
     let hidden: fn(&mut Launchpad) = |a| a.show_hidden_sheet = true;
     let menu: fn(&mut Launchpad) = |a| {
@@ -364,9 +370,9 @@ fn enter_on_a_button_does_only_what_the_button_does() {
             (0..tabs).for_each(|_| b.tab());
             // What the buttons say is only listened to: nothing is run.
             b.deaf = true;
-            let sent = b.key(Named::Space);
+            let sent = b.key(space());
             assert!(b.app.open_folder.is_none() && !b.entrance_closing(), "Space, {what}, {tabs}, {sent:?}");
-            let sent = b.key(Named::Enter);
+            let sent = b.key(enter());
             let of_a_button = sent.iter().any(|m| !matches!(m, Message::Nop | Message::ActivateChosen | Message::SearchInput(_)));
             on_buttons += usize::from(of_a_button);
             for m in sent.iter().filter(|m| matches!(m, Message::ActivateChosen)) {
