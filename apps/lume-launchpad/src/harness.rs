@@ -462,7 +462,8 @@ fn tab_stays_out_of_what_a_card_covers() {
                 open(&mut b.app);
             }
             b.deaf = true;
-            let mut reached = false;
+            // At once, with the focus where it was.
+            let mut reached = behind(&b.key(enter()));
             for _ in 0..8 {
                 b.tab();
                 reached |= behind(&b.key(enter()));

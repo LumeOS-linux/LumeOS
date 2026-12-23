@@ -14,7 +14,7 @@ use cosmic::iced::core::{
     Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer,
 };
 use cosmic::iced::{
-    Background, Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Vector, mouse, touch, window,
+    Background, Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Vector, keyboard, mouse, touch, window,
 };
 
 use lume_ui::palette::FrameColors;
@@ -646,8 +646,8 @@ impl<'a> Uncovered<'a> {
         Self { content: content.into(), cards, out_of_reach: false }
     }
 
-    /// With something over it, Tab does not go through it: nothing in it takes
-    /// the focus, and what had it lets go.
+    /// With something over it, the keyboard does not get to it: no key pressed
+    /// does, nothing in it takes the focus from Tab, and what had it lets go.
     pub fn out_of_reach(mut self, out_of_reach: bool) -> Self {
         self.out_of_reach = out_of_reach;
         self
@@ -709,6 +709,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Uncovered<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // What still has the focus from before the card came is not typed at.
+        if self.out_of_reach && matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. })) {
+            return;
+        }
         self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
     }
 

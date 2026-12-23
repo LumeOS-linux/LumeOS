@@ -151,7 +151,7 @@ pub fn closed(why: Reason, open: Option<Duration>) {
 
 /// What came to nothing, being the other half of a double click.
 pub fn double_click(half: &str) {
-    note(&format!("kept open: {half} of a double click"), None);
+    note(&format!("not counted: {half} of a double click"), None);
 }
 
 /// One line of the control socket.
