@@ -349,12 +349,13 @@ window.window tabbar tab:selected {
   box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow);
 }
 
-/* Menus, popovers and dialogs. */
+/* Menus, popovers and dialogs. The line comes last of the shadows: GTK paints
+   each over the ones before it, and it is under them that the line was lost. */
 popover:not(.touch-selection):not(.magnifier) > contents {
   border-radius: $(menu.radius)px;
   color: var(--lume-ink);
   background-color: var(--lume-sheet);
-  box-shadow: 0 0 0 $(sheet.line-w)px var(--lume-sheet-line), 0 $(sheet.contact-y)px $(sheet.contact-blur)px var(--lume-sheet-contact), 0 4px 14px var(--lume-sheet-shadow);
+  box-shadow: 0 $(sheet.contact-y)px $(sheet.contact-blur)px var(--lume-sheet-contact), 0 4px 14px var(--lume-sheet-shadow), 0 0 0 $(sheet.line-w)px var(--lume-sheet-line);
   backdrop-filter: none;
 }
 popover:not(.touch-selection):not(.magnifier) > arrow {
@@ -400,7 +401,7 @@ dialog.alert .response-area > button {
 toast {
   color: var(--lume-ink);
   background: var(--lume-sheet);
-  box-shadow: 0 0 0 $(sheet.line-w)px var(--lume-sheet-line), 0 $(sheet.contact-y)px $(sheet.contact-blur)px var(--lume-sheet-contact), 0 4px 14px var(--lume-sheet-shadow);
+  box-shadow: 0 $(sheet.contact-y)px $(sheet.contact-blur)px var(--lume-sheet-contact), 0 4px 14px var(--lume-sheet-shadow), 0 0 0 $(sheet.line-w)px var(--lume-sheet-line);
 }
 
 /* A window asks for no glass: what it draws is solid. */
