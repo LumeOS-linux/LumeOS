@@ -41,8 +41,10 @@ use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::hypr;
 use lume_ui::anim::{self, ease};
-use lume_ui::palette;
+use lume_ui::shell::sheet::sheet;
+use lume_ui::{palette, tokens};
 
+use super::dock::nevoa;
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit, run};
 use crate::topbar::AppIcon;
 use crate::{BAR_H, Look, symbols};
@@ -99,8 +101,14 @@ const CARD_RADIUS: f32 = PICTURE_RADIUS + PAD;
 const HEAD: f32 = 32.0;
 const POPUP_MARGIN: f32 = 8.0;
 const EDGE: f32 = 8.0;
-const SIDE_ROOM: f32 = 34.0;
-const BOTTOM_ROOM: f32 = 34.0;
+/// The room for the card's shadow at its sides and under it.
+fn side_room() -> f32 {
+    if nevoa::on() { tokens::now().sheet.shadow_blur } else { 34.0 }
+}
+fn bottom_room() -> f32 {
+    let t = &tokens::now().sheet;
+    if nevoa::on() { t.shadow_y + t.shadow_blur } else { 34.0 }
+}
 
 const MAX_CARD_W: f32 = MAX_W + 2.0 * PAD;
 const MAX_CARD_H: f32 = HEAD + MAX_H + PAD;
@@ -112,8 +120,11 @@ const GROUP_GAP: f32 = 8.0;
 const GROUP_MAX_W: f32 = 3.0 * GROUP_CELL_W + 2.0 * GROUP_GAP;
 const CAPTION_H: f32 = 24.0;
 /// Fixed layer surface dimensions (max card + shadow room).
-const SURF_W: u32 = (GROUP_MAX_W + 2.0 * PAD + 2.0 * SIDE_ROOM) as u32;
-const SURF_H: u32 = (POPUP_MARGIN + MAX_CARD_H + BOTTOM_ROOM) as u32;
+fn surface_size() -> (u32, u32) {
+    let w = GROUP_MAX_W + 2.0 * PAD + 2.0 * side_room();
+    let h = POPUP_MARGIN + MAX_CARD_H + bottom_room();
+    (w as u32, h as u32)
+}
 
 /// Fallback output priority matching main.rs `BAR_SCREENS`.
 const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
@@ -675,8 +686,8 @@ impl Preview {
         let anchor_x = self.current_anchor_x(now);
         let max_card_x = (screen_w - card_w - EDGE).max(EDGE);
         let card_screen_x = (anchor_x - card_w / 2.0).clamp(EDGE, max_card_x);
-        let max_left = (screen_w - SURF_W as f32).max(0.0);
-        let margin_left = (card_screen_x - SIDE_ROOM).clamp(0.0, max_left).round();
+        let max_left = (screen_w - surface_size().0 as f32).max(0.0);
+        let margin_left = (card_screen_x - side_room()).clamp(0.0, max_left).round();
         let card_inset_x = (card_screen_x - margin_left).max(0.0);
         (margin_left as i32, card_inset_x, card_w, card_h)
     }
@@ -1261,7 +1272,8 @@ impl Preview {
         let (card_bg, plate_bg, tile_bg, border_color) = card_colors(look, hovered && !shown.group());
 
         let marks = Marks {
-            hovered: if hovered { self.card_member } else { None },
+            // A single window is the whole card's.
+            hovered: if !hovered { None } else if shown.group() { self.card_member } else { Some(0) },
             pressed: self.win_open && self.card_pressed,
         };
 
@@ -1306,8 +1318,8 @@ impl Preview {
         }
         layers.push(render_thumb_slot(shown, view_w, view_h, front_alpha, tile_bg, look, hypr, marks));
 
-        if self.win_open && self.card_pressed && !shown.group() {
-            let tint = Color { a: 0.12, ..look.accent };
+        if self.win_open && self.card_pressed && !shown.group() && !nevoa::on() {
+            let tint = pressed_tint(look);
             layers.push(
                 container(widget::Space::new())
                     .width(view_w)
@@ -1323,7 +1335,7 @@ impl Preview {
 
         // A group's windows each have their own edge; no plate behind them.
         let group = shown.group();
-        if !group {
+        if !group && !nevoa::on() {
             layers.push(picture_hairline(view_w, view_h, look));
         }
 
@@ -1367,7 +1379,8 @@ impl Preview {
 
         let sc_x = view_w / layout.mon_w;
         let sc_y = view_h / layout.mon_h;
-        let tile_edge = palette::over(tile_bg, look.fg, if look.dark { 0.12 } else { 0.10 });
+        let tile_edge =
+            if nevoa::on() { look.control.line } else { palette::over(tile_bg, look.fg, if look.dark { 0.12 } else { 0.10 }) };
 
         let mut layers: Vec<Element<'a, Msg>> = Vec::with_capacity(wins.len() + 1);
         for c in wins {
@@ -1380,7 +1393,8 @@ impl Preview {
             let touch_t = y <= 6.0;
             let touch_r = x + w >= view_w - 6.0;
             let touch_b = y + h >= view_h - 6.0;
-            let corner = |a: bool, b: bool| if a && b { PICTURE_RADIUS } else { 4.0 };
+            let own = if nevoa::on() { tokens::now().control.radius } else { 4.0 };
+            let corner = |a: bool, b: bool| if a && b { PICTURE_RADIUS } else { own };
             let radii = border::Radius {
                 top_left: corner(touch_t, touch_l),
                 top_right: corner(touch_t, touch_r),
@@ -1416,9 +1430,12 @@ impl Preview {
                     .into()
             };
 
+            let tile = if nevoa::on() { stack![tile, outline(w, h, radii, 1.0, tile_edge)].into() } else { tile };
             layers.push(pin(tile).x(x).y(y).width(view_w).height(view_h).into());
         }
-        layers.push(picture_hairline(view_w, view_h, look));
+        if !nevoa::on() {
+            layers.push(picture_hairline(view_w, view_h, look));
+        }
 
         let picture = container(stack(layers).width(view_w).height(view_h))
             .width(view_w)
@@ -1449,8 +1466,8 @@ impl Preview {
         let anchor_x = self.current_anchor_x(now);
         let max_card_x = (self.screen_w - card_w - EDGE).max(EDGE);
         let card_screen_x = (anchor_x - card_w / 2.0).clamp(EDGE, max_card_x);
-        let max_left = (self.screen_w - SURF_W as f32).max(0.0);
-        let margin_left = (card_screen_x - SIDE_ROOM).clamp(0.0, max_left).round();
+        let max_left = (self.screen_w - surface_size().0 as f32).max(0.0);
+        let margin_left = (card_screen_x - side_room()).clamp(0.0, max_left).round();
         let inset_x = (card_screen_x - margin_left).max(0.0);
         vec![Rectangle::new(Point::new(inset_x, 0.0), Size::new(card_w, POPUP_MARGIN + card_h))]
     }
@@ -1491,7 +1508,7 @@ impl Overlay for Preview {
         Geometry {
             anchor: Anchor::TOP | Anchor::LEFT,
             margin: (BAR_H as i32, 0, 0, margin_left),
-            size: if self.parked { (1, 1) } else { (SURF_W, SURF_H) },
+            size: if self.parked { (1, 1) } else { surface_size() },
         }
     }
 
@@ -2129,7 +2146,13 @@ impl Overlay for Preview {
 /// it (`look` from `Palette::popup_look`) the card and the plate are the
 /// material's glass and its bubble, at Popup transparency; the pictures and
 /// their stand-in tiles stay opaque.
+///
+/// In the new look they are the sheet's, sunken under the pictures.
 fn card_colors(look: &Look, hovered: bool) -> (Color, Color, Color, Color) {
+    if nevoa::on() {
+        let border = if hovered { look.accent } else { Color::TRANSPARENT };
+        return (look.card.bg, look.control.fill, look.control.fill_2, border);
+    }
     let opaque = Color { a: 1.0, ..look.card.bg };
     let tile_bg = palette::over(opaque, look.fg, if look.dark { 0.13 } else { 0.09 });
     if look.glass.is_some() {
@@ -2151,6 +2174,12 @@ fn build_card_shell<'a>(
     look: &Look,
 ) -> Element<'a, Msg> {
     let pic_row = container(picture).padding(Padding { top: 0.0, left: PAD, right: PAD, bottom: PAD });
+    if nevoa::on() {
+        let content = container(column![header, pic_row]).width(card_w).height(card_h).clip(true);
+        // The accent under the pointer goes over the sheet's own line.
+        let ring = outline(card_w, card_h, tokens::now().sheet.radius, 2.0, border_color);
+        return stack![sheet(*look, |_| content), ring].into();
+    }
     if let Some(g) = look.glass {
         // The material's card (as `kit::card_frame`): its rim lit in the
         // accent under the pointer, its two short contact shadows.
@@ -2269,23 +2298,8 @@ fn render_thumb_slot<'a>(
                     .align_x(Alignment::Center)
                     .class(cosmic::style::Text::Color(if lit { look.fg } else { look.fg_subtle }));
                 let picture = thumb_picture(m.frame.as_ref(), slot.icon.as_ref(), w, h, alpha, tile_bg, look, 32.0);
-                let mut layers = vec![picture, picture_hairline(w, h, look)];
-                if lit {
-                    let accent = look.accent;
-                    let tint = Color { a: if marks.pressed { 0.12 } else { 0.0 }, ..accent };
-                    layers.push(
-                        container(widget::Space::new())
-                            .width(w)
-                            .height(h)
-                            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                                background: Some(tint.into()),
-                                border: Border { radius: PICTURE_RADIUS.into(), width: 2.0, color: accent },
-                                ..Default::default()
-                            })))
-                            .into(),
-                    );
-                }
-                let picture = container(stack(layers).width(w).height(h)).height(row_h).align_y(Alignment::End);
+                let picture = marked(picture, w, h, lit, marks.pressed, look);
+                let picture = container(picture).height(row_h).align_y(Alignment::End);
                 column![container(caption).height(CAPTION_H * fill).align_y(Alignment::Center), picture].width(w).into()
             })
             .collect();
@@ -2296,7 +2310,35 @@ fn render_thumb_slot<'a>(
     let draw_h = (th * fill).max(2.0);
     let Some(m) = slot.members.first() else { return widget::Space::new().into() };
     let picture = thumb_picture(m.frame.as_ref(), slot.icon.as_ref(), draw_w, draw_h, alpha, tile_bg, look, 48.0);
+    // In the new look its edge and what the pointer does to it are the picture's, not the plate's.
+    let picture = if nevoa::on() {
+        marked(picture, draw_w, draw_h, marks.hovered.is_some(), marks.pressed, look)
+    } else {
+        picture
+    };
     container(picture).width(view_w).height(view_h).center_x(view_w).center_y(view_h).into()
+}
+
+/// A picture with its hairline and, under the pointer, the accent around it
+/// and, pressed, over it.
+fn marked<'a>(picture: Element<'a, Msg>, w: f32, h: f32, lit: bool, pressed: bool, look: &Look) -> Element<'a, Msg> {
+    let mut layers = vec![picture, picture_hairline(w, h, look)];
+    if lit {
+        let accent = look.accent;
+        let tint = if pressed { pressed_tint(look) } else { Color::TRANSPARENT };
+        layers.push(
+            container(widget::Space::new())
+                .width(w)
+                .height(h)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(tint.into()),
+                    border: Border { radius: PICTURE_RADIUS.into(), width: 2.0, color: accent },
+                    ..Default::default()
+                })))
+                .into(),
+        );
+    }
+    stack(layers).width(w).height(h).into()
 }
 
 /// A window's picture, or its app's icon on a tile until there is one.
@@ -2333,7 +2375,26 @@ fn thumb_picture<'a>(
     if alpha < 0.999 { widget::motion(placeholder).opacity(alpha).into() } else { placeholder.into() }
 }
 
+/// What a pressed picture is tinted with.
+fn pressed_tint(look: &Look) -> Color {
+    if nevoa::on() { look.control.chosen } else { Color { a: 0.12, ..look.accent } }
+}
+
+/// A line inside the edge of a box `w` by `h`.
+fn outline<'a>(w: f32, h: f32, radius: impl Into<border::Radius>, width: f32, color: Color) -> Element<'a, Msg> {
+    let radius = radius.into();
+    container(widget::Space::new().width(w).height(h))
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            border: Border { radius, width, color },
+            ..Default::default()
+        })))
+        .into()
+}
+
 fn picture_hairline<'a>(w: f32, h: f32, look: &Look) -> Element<'a, Msg> {
+    if nevoa::on() {
+        return outline(w, h, PICTURE_RADIUS, 1.0, look.control.line);
+    }
     let edge = if look.glass.is_some() { look.card.divider } else { Color { a: 1.0, ..look.card.edge } };
     container(widget::Space::new())
         .width(w)
@@ -3017,15 +3078,23 @@ mod tests {
     #[test]
     fn on_the_material_the_card_is_glass_and_the_pictures_opaque() {
         let base = Look::new_with_blur(false, Color::from_rgb8(0x3E, 0x86, 0xBE), 1.0, true);
-        let (card, _, tile, _) = card_colors(&base, false);
-        assert_eq!((card.a, tile.a), (1.0, 1.0));
+        if !nevoa::on() {
+            let (card, _, tile, _) = card_colors(&base, false);
+            assert_eq!((card.a, tile.a), (1.0, 1.0));
+        }
         let glass = base.with_popup_material(Some(0.335)).popup_look(0.0);
         let (card, plate, tile, border) = card_colors(&glass, false);
         assert_eq!(card, glass.card.bg);
         assert!(card.a < 1.0);
-        assert_eq!(plate, glass.plate);
-        assert_eq!(tile.a, 1.0, "the pictures stay opaque");
-        assert_eq!(border, glass.card.frame.inner);
+        if nevoa::on() {
+            // Sunken in the sheet, a window with no picture yet a little more.
+            assert_eq!((plate, tile), (glass.control.fill, glass.control.fill_2));
+            assert_eq!(border, Color::TRANSPARENT, "the sheet has its own line");
+        } else {
+            assert_eq!(plate, glass.plate);
+            assert_eq!(tile.a, 1.0, "the pictures stay opaque");
+            assert_eq!(border, glass.card.frame.inner);
+        }
         assert_eq!(card_colors(&glass, true).3, glass.accent);
 
         let at = Geometry { anchor: Anchor::TOP, margin: (0, 0, 0, 0), size: (1, 1) };
@@ -3079,8 +3148,8 @@ mod tests {
         for n in 2..=8 {
             let s = slot(&vec![(1920.0, 1080.0); n]);
             let (w, h) = s.card_size();
-            assert!(w + 2.0 * SIDE_ROOM <= SURF_W as f32 + 0.5, "{n}: {w}");
-            assert!(POPUP_MARGIN + h + BOTTOM_ROOM <= SURF_H as f32, "{n}: {h}");
+            assert!(w + 2.0 * side_room() <= surface_size().0 as f32 + 0.5, "{n}: {w}");
+            assert!(POPUP_MARGIN + h + bottom_room() <= surface_size().1 as f32, "{n}: {h}");
             let spans = s.member_spans();
             assert_eq!(spans.len(), n);
             // In order, apart, inside the card.
@@ -3089,6 +3158,18 @@ mod tests {
         }
         assert_eq!(card_key(&[("a".into(), String::new())]), "a");
         assert_eq!(card_key(&[("a".into(), String::new()), ("b".into(), String::new())]), "group:a,b");
+    }
+
+    /// The surface has room for all of the shadow that the look in use casts.
+    #[test]
+    fn the_shadow_of_the_card_is_not_cut() {
+        let t = &tokens::now().sheet;
+        if nevoa::on() {
+            assert!(side_room() >= t.shadow_blur && bottom_room() >= t.shadow_y + t.shadow_blur);
+        } else {
+            assert_eq!((side_room(), bottom_room()), (34.0, 34.0));
+            assert_eq!(surface_size(), (992, 378));
+        }
     }
 
     #[test]

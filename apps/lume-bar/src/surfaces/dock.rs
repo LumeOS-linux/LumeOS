@@ -46,6 +46,7 @@ use lume_ui::anim::ease;
 use lume_ui::pace::{FrameClock, paced_with_pointer};
 use lume_ui::shell::menu_plate::MenuPlate;
 
+pub(super) mod nevoa;
 mod raster;
 
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit, run};
@@ -63,22 +64,17 @@ const MIN_LAYER_H: f32 = 460.0;
 /// a plate 1.64 icons high, as the owner's macOS reference (21/12).
 const DOT_ROOM: f32 = core::PLATE_DOT_ROOM;
 const DOT: f32 = 3.0;
-/// The dot's top, off the icon's bottom.
-const DOT_OFF: f32 = 6.0;
 const DOT_GAP: f32 = 3.0;
 const MAX_DOTS: usize = 4;
 /// The plate's corner radius, of its height: the circle closest to the
 /// reference's continuous corner.
 const PLATE_ROUND: f32 = 0.33;
-/// The separator's ends, off the plate's sides, of its height.
-const SEPARATOR_INSET: f32 = 0.12;
-/// The name bubble over a hovered icon: its height, its air off the icon at
-/// its fullest, and its arrow (across the base, to the tip).
+/// The name bubble over a hovered icon: its height, and its arrow (across the
+/// base, to the tip), which only today's look has.
 const TIP_H: f32 = 24.0;
 /// The Dock's cards over the plate (menu, peek, name) as lume-comp names
 /// their tone: they are of the popups' material (F70).
 const PART: &str = "lume_dock/part";
-const TIP_AIR: f32 = 25.0;
 /// How far past the plate's ends the pointer's room goes along the edge, at most (R-F57c m3).
 const SIDE_ROOM: f32 = 24.0;
 const ARROW_LONG: f32 = 12.0;
@@ -107,15 +103,45 @@ const MENU_WINDOWS: usize = 8;
 const THUMB_MIN_FLOOR: f32 = 128.0;
 const TILE_GAP: f32 = 10.0;
 const TILE_PAD: f32 = 7.0;
-const TILE_THUMB_FOOT_GAP: f32 = 7.0;
 const TILE_FOOT: f32 = 40.0;
 const TILE_RADIUS: f32 = 13.0;
 const PEEK_PAD: f32 = 12.0;
 const PEEK_HEAD: f32 = 32.0;
 const PEEK_RADIUS: f32 = 18.0;
 const THUMB_RADIUS: f32 = 8.5;
-/// From the card to the plate: over it, an icon at its largest.
-const PEEK_AIR: f32 = 24.0;
+
+/// The Dock's measures that are not the same in the two looks.
+struct Shape {
+    /// A running dot's top, off the icon's bottom; and how long the focused window's is.
+    dot_off: f32,
+    dot_focused: f32,
+    /// A separator's ends, off the plate's sides, of its height.
+    separator_inset: f32,
+    /// Off the icon at its fullest: the name's bubble (the tip of its arrow), the
+    /// menu and the windows' card.
+    tip_air: f32,
+    menu_air: f32,
+    peek_air: f32,
+    /// In the windows' card: from the head to the tiles, from a picture to its foot.
+    head_gap: f32,
+    foot_gap: f32,
+}
+
+const TODAY: Shape = Shape {
+    dot_off: 6.0,
+    dot_focused: DOT,
+    separator_inset: 0.12,
+    tip_air: 25.0,
+    menu_air: 14.0,
+    peek_air: 24.0,
+    head_gap: 0.0,
+    foot_gap: 7.0,
+};
+
+/// The measures of the look in use, and the one place the Dock's are chosen.
+fn shape() -> &'static Shape {
+    if nevoa::on() { &nevoa::SHAPE } else { &TODAY }
+}
 /// Minimum / maximum capture longest side in physical pixels (crisp 1:1 for
 /// preview tiles without over-capturing 4K windows).
 const CAPTURE_MIN: u32 = 240;
@@ -555,7 +581,7 @@ impl Dock {
     }
 
     fn peek_h_for(thumb_h: f32) -> f32 {
-        PEEK_PAD * 2.0 + PEEK_HEAD + (TILE_PAD * 2.0 + thumb_h + TILE_THUMB_FOOT_GAP + TILE_FOOT)
+        PEEK_PAD * 2.0 + PEEK_HEAD + shape().head_gap + tile_h(thumb_h)
     }
 
     fn position(&self, output: &str) -> core::DockPosition {
@@ -664,16 +690,16 @@ impl Dock {
     }
 
     fn layer_h(&self) -> f32 {
-        let needed = BOTTOM + self.reach() + PEEK_AIR + Self::peek_h_for(self.thumb_h()) + 28.0;
+        let needed = BOTTOM + self.reach() + shape().peek_air + Self::peek_h_for(self.thumb_h()) + 28.0;
         MIN_LAYER_H.max(needed.ceil())
     }
 
     fn sidebar_layer_w(&self, output: &str) -> f32 {
         let screen_w = self.width(output);
-        let plate_side = BOTTOM + self.reach() + PEEK_AIR;
+        let plate_side = BOTTOM + self.reach() + shape().peek_air;
         let peek_room = (self.thumb_max() * 1.8 + PEEK_PAD * 2.0 + TILE_PAD * 4.0 + TILE_GAP)
             .clamp(420.0, 860.0);
-        let menu_room = BOTTOM + self.reach() + 14.0 + MENU_W + 24.0;
+        let menu_room = BOTTOM + self.reach() + shape().menu_air + MENU_W + 24.0;
         // The name's bubble beside the fullest icon, as view_up puts it, at its widest.
         let tip_room = BOTTOM + self.tip_off() + NAME_ROOM;
         let wanted = (plate_side + peek_room + 20.0).max(menu_room).max(tip_room).ceil();
@@ -755,10 +781,10 @@ impl Dock {
         (Point::new(x / s, y / s), side / s)
     }
 
-    /// How far the name's bubble is from the plate's bottom: TIP_AIR off the
+    /// How far the name's bubble is from the plate's bottom: tip_air off the
     /// fullest icon, the same wherever the pointer is.
     fn tip_off(&self) -> f32 {
-        DOT_ROOM + self.icon_size() * (1.0 + self.magnify_scale()) + TIP_AIR
+        DOT_ROOM + self.icon_size() * (1.0 + self.magnify_scale()) + shape().tip_air
     }
 
     fn in_plate_band(&self, output: &str, p: Point) -> bool {
@@ -846,7 +872,7 @@ impl Dock {
             Some((self.menu_rect(&up.output, app, centre), lume_ui::tokens::menu::CARD_RADIUS))
         } else if self.peek_shown(up) {
             if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
-                self.peek(up).map(|(_, _, _, card)| (card, 16.0))
+                self.peek(up).map(|(_, _, _, card)| (card, if nevoa::on() { PEEK_RADIUS } else { 16.0 }))
             } else {
                 None
             }
@@ -901,9 +927,13 @@ impl Dock {
 
     /// How far the name's arrow reaches past its bubble: one pixel over its
     /// edge on an opaque bubble, right at it on the material (a see-through
-    /// card twice over would be darker there).
+    /// card twice over would be darker there). No arrow in the new look.
     fn name_room(&self) -> f32 {
-        if self.part { ARROW_DEEP } else { ARROW_DEEP - 1.0 }
+        match (nevoa::on(), self.part) {
+            (true, _) => 0.0,
+            (false, true) => ARROW_DEEP,
+            (false, false) => ARROW_DEEP - 1.0,
+        }
     }
 
     /// The width of `name` in the bubble's text, measured once per name.
@@ -1001,16 +1031,16 @@ impl Dock {
     /// fullest icon ([`Dock::reach`]), which stays grown while the menu is
     /// open (R-F57c B1).
     fn menu_rect(&self, output: &str, app: &App, centre: f32) -> Rectangle {
-        let (plate_h, mh) = (self.reach(), menu_height(app));
+        let (plate_h, mh, air) = (self.reach(), menu_height(app), shape().menu_air);
         let along = |len: f32, room: f32| (centre - len / 2.0).clamp(8.0, (room - len - 8.0).max(8.0)).round();
         let (x, y) = match self.position(output) {
             core::DockPosition::Bottom => (
                 (centre - MENU_W / 2.0).clamp(8.0, (self.width(output) - MENU_W - 8.0).max(8.0)),
-                self.layer_h() - BOTTOM - plate_h - 14.0 - mh,
+                self.layer_h() - BOTTOM - plate_h - air - mh,
             ),
-            core::DockPosition::Left => ((BOTTOM + plate_h + 14.0).round(), along(mh, self.height(output))),
+            core::DockPosition::Left => ((BOTTOM + plate_h + air).round(), along(mh, self.height(output))),
             core::DockPosition::Right => (
-                (self.sidebar_layer_w(output) - BOTTOM - plate_h - 14.0 - MENU_W).max(8.0).round(),
+                (self.sidebar_layer_w(output) - BOTTOM - plate_h - air - MENU_W).max(8.0).round(),
                 along(mh, self.height(output)),
             ),
         };
@@ -1366,12 +1396,12 @@ impl Dock {
                 }
                 // What holds the menu reaches as far as the Dock does under the pointer.
                 core::DockPosition::Left => {
-                    p.x <= BOTTOM + self.reach() + 14.0 + MENU_W + 16.0
+                    p.x <= BOTTOM + self.reach() + shape().menu_air + MENU_W + 16.0
                         || self.in_plate_band(&up.output, p)
                 }
                 core::DockPosition::Right => {
                     let layer_w = self.sidebar_layer_w(&up.output);
-                    p.x >= layer_w - BOTTOM - self.reach() - 14.0 - MENU_W - 16.0
+                    p.x >= layer_w - BOTTOM - self.reach() - shape().menu_air - MENU_W - 16.0
                         || self.in_plate_band(&up.output, p)
                 }
             },
@@ -1523,14 +1553,14 @@ impl Dock {
         let (key, centre) = up.peek.as_ref()?;
         let app = self.app(key).filter(|a| a.running())?;
         let pos = self.position(&up.output);
-        // The card is PEEK_AIR from what the Dock reaches under the pointer: past the plate's
+        // The card is peek_air from what the Dock reaches under the pointer: past the plate's
         // top, the fullest icon would reach into the card (R-F57b m2).
         let plate_h = self.reach();
         let avail = match pos {
             core::DockPosition::Bottom => (self.width(&up.output) - 2.0 * (PEEK_PAD + 8.0)).max(THUMB_MIN_FLOOR),
             core::DockPosition::Left | core::DockPosition::Right => {
                 let layer_w = self.sidebar_layer_w(&up.output);
-                let plate_side = BOTTOM + plate_h + PEEK_AIR;
+                let plate_side = BOTTOM + plate_h + shape().peek_air;
                 let max_card_w = (layer_w - plate_side - 8.0).max(248.0);
                 (max_card_w - 2.0 * PEEK_PAD).max(THUMB_MIN_FLOOR)
             }
@@ -1586,19 +1616,19 @@ impl Dock {
             core::DockPosition::Bottom => {
                 let screen = self.width(&up.output);
                 let x = (centre - width / 2.0).clamp(8.0, (screen - width - 8.0).max(8.0)).round();
-                let y = self.layer_h() - BOTTOM - plate_h - PEEK_AIR - peek_h;
+                let y = self.layer_h() - BOTTOM - plate_h - shape().peek_air - peek_h;
                 (x, y)
             }
             core::DockPosition::Left => {
                 let screen_h = self.height(&up.output);
-                let x = (BOTTOM + plate_h + PEEK_AIR).round();
+                let x = (BOTTOM + plate_h + shape().peek_air).round();
                 let y = (centre - peek_h / 2.0).clamp(8.0, (screen_h - peek_h - 8.0).max(8.0)).round();
                 (x, y)
             }
             core::DockPosition::Right => {
                 let layer_w = self.sidebar_layer_w(&up.output);
                 let screen_h = self.height(&up.output);
-                let x = (layer_w - BOTTOM - plate_h - PEEK_AIR - width).max(8.0).round();
+                let x = (layer_w - BOTTOM - plate_h - shape().peek_air - width).max(8.0).round();
                 let y = (centre - peek_h / 2.0).clamp(8.0, (screen_h - peek_h - 8.0).max(8.0)).round();
                 (x, y)
             }
@@ -2713,31 +2743,29 @@ impl Dock {
                 (plate_h, l.width, plate_left_right, l.x, Vector::new(-off, 0.0), 0.5 * std::f32::consts::PI)
             }
         };
-        let plate_fill = cosmic::iced::Background::Gradient(cosmic::iced::Gradient::Linear(
-            m.tint().iter().fold(cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(light_from)), |g, &(at, c)| {
-                g.add_stop(at, c)
-            }),
-        ));
-        let shadow_blur = m.shadow_blur;
-        layers.push(
-            pin(
-                container(widget::Space::new().width(plate_w).height(plate_h_dim)).class(
-                    cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(plate_fill),
-                        border: Border { radius: radius.into(), width: 1.0, color: m.rim },
-                        shadow: Shadow { color: m.shadow, offset: shadow_off, blur_radius: shadow_blur },
-                        ..Default::default()
-                    })),
-                ),
-            )
-            .x(plate_x)
-            .y(plate_y)
-            .into(),
-        );
+        let plate: Element<'a, Msg> = if nevoa::on() {
+            nevoa::plate(look, self.cfg.transparency, Size::new(plate_w, plate_h_dim), radius)
+        } else {
+            let plate_fill = cosmic::iced::Background::Gradient(cosmic::iced::Gradient::Linear(
+                m.tint().iter().fold(cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(light_from)), |g, &(at, c)| {
+                    g.add_stop(at, c)
+                }),
+            ));
+            let shadow_blur = m.shadow_blur;
+            container(widget::Space::new().width(plate_w).height(plate_h_dim))
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(plate_fill),
+                    border: Border { radius: radius.into(), width: 1.0, color: m.rim },
+                    shadow: Shadow { color: m.shadow, offset: shadow_off, blur_radius: shadow_blur },
+                    ..Default::default()
+                })))
+                .into()
+        };
+        layers.push(pin(plate).x(plate_x).y(plate_y).into());
         // The highlight (dark only): on the rim itself along the side away
         // from the edge, fading out round the corners (F57d), drawn once per
         // plate and pixel for pixel.
-        if m.highlight.a > 0.0 {
+        if m.highlight.a > 0.0 && !nevoa::on() {
             let plate = Rectangle::new(Point::new(plate_x, plate_y), Size::new(plate_w, plate_h_dim));
             let px = self.pixels(&up.output);
             let key = [
@@ -2770,13 +2798,14 @@ impl Dock {
                 );
             }
         }
-        let inset = (SEPARATOR_INSET * plate_h).round();
+        let inset = (shape().separator_inset * plate_h).round();
+        let divider = if nevoa::on() { look.control.line } else { m.divider };
         for &sep in &l.separators {
             let across = plate_h - 2.0 * inset;
             layers.push(match pos {
-                core::DockPosition::Bottom => fill(sep, plate_top + inset, 1.0, across, 0.0, m.divider),
-                core::DockPosition::Left => fill(BOTTOM + inset, sep, across, 1.0, 0.0, m.divider),
-                core::DockPosition::Right => fill(plate_left_right + inset, sep, across, 1.0, 0.0, m.divider),
+                core::DockPosition::Bottom => fill(sep, plate_top + inset, 1.0, across, 0.0, divider),
+                core::DockPosition::Left => fill(BOTTOM + inset, sep, across, 1.0, 0.0, divider),
+                core::DockPosition::Right => fill(plate_left_right + inset, sep, across, 1.0, 0.0, divider),
             });
         }
 
@@ -2813,20 +2842,25 @@ impl Dock {
                 // One indicator dot per open window (capped at MAX_DOTS):
                 // focused = accent solid, visible = subtle solid, minimized = hollow ring.
                 let count = app.windows.len().min(MAX_DOTS);
-                let total_span = count as f32 * DOT + count.saturating_sub(1) as f32 * DOT_GAP;
-                let start_main = slot.x + (slot.size - total_span) / 2.0;
-                for (di, w) in app.windows.iter().take(MAX_DOTS).enumerate() {
-                    let main_pos = start_main + di as f32 * (DOT + DOT_GAP);
+                // The focused window's may be longer than the others.
+                let long = |w: &hypr::Client| if !core::minimized(w) && core::focused(w) { shape().dot_focused } else { DOT };
+                let dots: f32 = app.windows.iter().take(MAX_DOTS).map(long).sum();
+                let total_span = dots + count.saturating_sub(1) as f32 * DOT_GAP;
+                let mut next = slot.x + (slot.size - total_span) / 2.0;
+                for w in app.windows.iter().take(MAX_DOTS) {
+                    let main_pos = next;
+                    next += long(w) + DOT_GAP;
                     let (dot_x, dot_y) = match pos {
-                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - DOT_ROOM + DOT_OFF),
-                        core::DockPosition::Left => (BOTTOM + DOT_ROOM - DOT_OFF - DOT, main_pos),
-                        core::DockPosition::Right => (layer_w - BOTTOM - DOT_ROOM + DOT_OFF, main_pos),
+                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - DOT_ROOM + shape().dot_off),
+                        core::DockPosition::Left => (BOTTOM + DOT_ROOM - shape().dot_off - DOT, main_pos),
+                        core::DockPosition::Right => (layer_w - BOTTOM - DOT_ROOM + shape().dot_off, main_pos),
                     };
                     if core::minimized(w) {
                         layers.push(ring(dot_x, dot_y, DOT, look.fg_subtle));
                     } else {
                         let ink = if core::focused(w) { look.accent } else { look.fg_subtle };
-                        layers.push(fill(dot_x, dot_y, DOT, DOT, DOT / 2.0, ink));
+                        let (dot_w, dot_h) = if pos.is_vertical() { (DOT, long(w)) } else { (long(w), DOT) };
+                        layers.push(fill(dot_x, dot_y, dot_w, dot_h, DOT / 2.0, ink));
                     }
                 }
             }
@@ -2845,17 +2879,17 @@ impl Dock {
                 // Off the fullest icon, which stays grown under the menu (R-F57c B1): where
                 // menu_rect has its glass.
                 core::DockPosition::Bottom => {
-                    layers.push(over_bottom(menu_el, centre, MENU_W, self.reach() - plate_h + 14.0));
+                    layers.push(over_bottom(menu_el, centre, MENU_W, self.reach() - plate_h + shape().menu_air));
                 }
                 core::DockPosition::Left => {
                     let mh = menu_height(app);
-                    let mx = (BOTTOM + self.reach() + 14.0).round();
+                    let mx = (BOTTOM + self.reach() + shape().menu_air).round();
                     let my = (centre - mh / 2.0).clamp(8.0, (screen_h - mh - 8.0).max(8.0)).round();
                     layers.push(pin(menu_el).x(mx).y(my).into());
                 }
                 core::DockPosition::Right => {
                     let mh = menu_height(app);
-                    let mx = (layer_w - BOTTOM - self.reach() - 14.0 - MENU_W).max(8.0).round();
+                    let mx = (layer_w - BOTTOM - self.reach() - shape().menu_air - MENU_W).max(8.0).round();
                     let my = (centre - mh / 2.0).clamp(8.0, (screen_h - mh - 8.0).max(8.0)).round();
                     layers.push(pin(menu_el).x(mx).y(my).into());
                 }
@@ -2880,14 +2914,18 @@ impl Dock {
             // Geometric hit-test from `up.pointer` avoids mouse_area on_enter/on_exit races
             // and never loses hover across tile borders, badges, or quick action buttons.
             let hovered_addr = peek_hovered_addr(up, app, &widths, thumb_h, draw_x, draw_y);
-            let card_el = self.windows_card(app, &widths, thumb_h, card.width, hovered_addr, card_look, &shared.sv.hypr);
+            let card_el = if nevoa::on() {
+                self.windows_sheet(app, &widths, thumb_h, card.width, hovered_addr, card_look, &shared.sv.hypr)
+            } else {
+                self.windows_card(app, &widths, thumb_h, card.width, hovered_addr, card_look, &shared.sv.hypr)
+            };
             // Always keep `widget::motion` in the tree so finishing the animation never tears down
             // child widget state or drops hover/press tracking.
             let animated: Element<'a, Msg> =
                 widget::motion(card_el).opacity(t).offset(anim_off).scale(scale).into();
             layers.push(pin(animated).x(card.x).y(card.y).into());
         } else if let Some(i) = hovered.filter(|_| up.drag.is_none() && !up.hiding) {
-            // The app's name in a bubble with an arrow at the icon, TIP_AIR off
+            // The app's name in a bubble with an arrow at the icon, tip_air off
             // the icon at its fullest under the glass, so it never moves away
             // from the dock while the glass works: only along it, with the icon.
             // On the material the bubble is a card of it (rim, wire and contact
@@ -2907,6 +2945,7 @@ impl Dock {
             .height(TIP_H)
             .align_y(Alignment::Center);
             let name: Element<'a, Msg> = match glass {
+                _ if nevoa::on() => nevoa::name(self.apps[i].name.clone(), card_look),
                 Some(g) => lume_ui::frame::framed(
                     text,
                     card_look.card.bg,
@@ -2934,6 +2973,9 @@ impl Dock {
             // The bubble sets the size; the arrow lies 1 px over its edge.
             let bubble = |to: glyphs::Toward| -> Element<'a, Msg> {
                 let room = self.name_room();
+                if room == 0.0 {
+                    return name;
+                }
                 match to {
                     glyphs::Toward::Down => stack![
                         cosmic::iced::widget::column![name, widget::Space::new().height(room)].align_x(Alignment::Center),
@@ -2955,7 +2997,7 @@ impl Dock {
             let slot = l.slots[i];
             let centre = slot.x + slot.size / 2.0;
             // The fullest icon's top is DOT_ROOM + fullest over the plate's bottom, so the
-            // bubble is TIP_AIR off that (tip_off).
+            // bubble is tip_air off that (tip_off).
             let off = self.tip_off();
             let side_h = TIP_H.max(ARROW_LONG);
             match pos {
@@ -3225,7 +3267,7 @@ impl Dock {
             .on_press(Msg::Raise(w.address.clone(), w.workspace.name.clone()));
 
             let tile_col = widget::column::with_children(vec![thumb_well.into(), foot.into()])
-                .spacing(TILE_THUMB_FOOT_GAP);
+                .spacing(shape().foot_gap);
 
             let (bg, border_col, border_w, sh_col, sh_y, sh_blur) = if is_hovered {
                 (tile_hover_bg, accent, 1.5, tile_hover_shadow, 6.0, 18.0)
@@ -3371,6 +3413,11 @@ impl Dock {
     }
 }
 
+/// How tall a window's tile is with a picture `thumb_h` tall.
+fn tile_h(thumb_h: f32) -> f32 {
+    TILE_PAD * 2.0 + thumb_h + shape().foot_gap + TILE_FOOT
+}
+
 /// Pure geometric hit-test for which window tile in the Dock peek card is under `up.pointer`.
 /// Immune to `mouse_area` enter/exit ordering races and widget-tree churn.
 fn peek_hovered_addr<'a>(
@@ -3382,9 +3429,8 @@ fn peek_hovered_addr<'a>(
     card_y: f32,
 ) -> Option<&'a str> {
     let p = up.pointer?;
-    let tiles_top = card_y + PEEK_PAD + PEEK_HEAD;
-    let tile_h = TILE_PAD * 2.0 + thumb_h + TILE_THUMB_FOOT_GAP + TILE_FOOT;
-    if p.y < tiles_top || p.y > tiles_top + tile_h {
+    let tiles_top = card_y + PEEK_PAD + PEEK_HEAD + shape().head_gap;
+    if p.y < tiles_top || p.y > tiles_top + tile_h(thumb_h) {
         return None;
     }
     let mut x = draw_x + PEEK_PAD;
@@ -3471,6 +3517,9 @@ fn part_on(look: &Look) -> bool {
 }
 
 fn radius_for(depth: f32) -> f32 {
+    if nevoa::on() {
+        return lume_ui::tokens::now().dock.radius.min(depth / 2.0);
+    }
     (PLATE_ROUND * depth).round()
 }
 
@@ -3682,6 +3731,7 @@ fn key(event: Event, status: cosmic::iced::event::Status, id: cosmic::iced::wind
 /// (lume_ui::shell::menu_plate).
 fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
     let items = menu_items(app);
+    let closing = items.iter().position(|i| i.as_ref().is_some_and(|i| matches!(i.msg, Msg::Close(_))));
     let now = Instant::now();
     let mut rows: Vec<Element<'a, Msg>> = Vec::new();
     // Each row's top as the rows are laid: a row MENU_ROW_H, a separator
@@ -3694,6 +3744,7 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
                 let ink = if faded { look.fg_subtle } else { look.fg };
                 let lit = plate.glow.level(i, now);
                 rows.push(match mark {
+                    None if closing == Some(i) => kit::closing_item(look, None, label, msg, lit),
                     None => kit::plate_item(look, None, label, checked, msg, lit),
                     Some(m) => kit::marked_row(look, m, label, ink, checked, msg, Some(lit)),
                 });
@@ -3707,7 +3758,7 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
         }
     }
     let pad = lume_ui::tokens::menu::CARD_PAD;
-    let list = kit::plated(look, plate, now, MENU_W, pad, rows, spans, Msg::MenuHover, Msg::MenuLeave);
+    let list = kit::plated_closing(look, plate, now, MENU_W, pad, rows, spans, |i| closing == Some(i), Msg::MenuHover, Msg::MenuLeave);
     let content = container(list).padding([pad, 0.0]);
     kit::card_frame(MENU_W, lume_ui::tokens::menu::CARD_RADIUS, look, content.into())
 }
@@ -4340,6 +4391,69 @@ mod tests {
         }
     }
 
+    /// Where the approved drawing has them on a Dock at the bottom, with its
+    /// icons of 38: the plate, its corners, the menu, the windows' card, the name
+    /// and the dots. A pixel off is the comparison's own room.
+    #[test]
+    fn the_new_look_is_laid_out_as_drawn() {
+        if !nevoa::on() {
+            return;
+        }
+        let window = |i: i32| hypr::Client {
+            address: format!("0x{i}"),
+            class: "app0".into(),
+            mapped: true,
+            size: [900, 562],
+            ..Default::default()
+        };
+        let mut dock = Dock {
+            apps: vec![App {
+                key: "app0".into(),
+                class: "app0".into(),
+                name: "Terminal".into(),
+                entry: None,
+                windows: (0..3).map(window).collect(),
+                pinned: true,
+            }],
+            part: true,
+            ..Default::default()
+        };
+        dock.cfg.icon_size = 38.0;
+        dock.cfg.magnify = true;
+        dock.cfg.magnify_scale = core::MAGNIFY;
+        dock.cfg.preview_size = 150.0;
+        let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+        let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() <= 1.0, "{what}: {got}, not {want}");
+        let bottom = |r: Rectangle| dock.layer_h() - r.y - r.height;
+        near(dock.plate_h(), 63.0, "the plate");
+        near(dock.plate_radius(), 20.0, "its corners");
+        near(bottom(dock.menu_rect(&up.output, &dock.apps[0], 600.0)), 78.0, "the menu");
+        up.peek = Some(("app0".into(), 600.0));
+        let (_, widths, thumb_h, card) = dock.peek(&up).expect("it runs");
+        assert_eq!((widths, thumb_h), (vec![240.0; 3], 150.0));
+        near(bottom(card), 78.0, "the windows' card");
+        assert_eq!((card.width, card.height, tile_h(150.0)), (806.0, 270.0, 204.0));
+        // The hit test is where the tiles are drawn.
+        let at = |x: f32, y: f32| {
+            let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+            up.pointer = Some(Point::new(x, y));
+            peek_hovered_addr(&up, &dock.apps[0], &[240.0; 3], 150.0, card.x, card.y).map(str::to_string)
+        };
+        let top = card.y + 54.0;
+        assert_eq!(at(card.x + 13.0, top + 1.0).as_deref(), Some("0x0"));
+        assert_eq!(at(card.x + 13.0, top - 1.0), None, "the head");
+        assert_eq!(at(card.x + 277.0, top + 203.0).as_deref(), Some("0x1"));
+        assert_eq!(at(card.x + 270.0, top + 50.0), None, "between two");
+        up.peek = None;
+        up.magnify = true;
+        let slot = dock.layout(&up.output, None).slots[0];
+        up.pointer = Some(Point::new(slot.x + slot.size / 2.0, dock.layer_h() - 40.0));
+        up.glass = dock.glass_to(&up);
+        // Two pixels around the bubble are the glass's.
+        near(bottom(dock.name_rect(&up, 0)) + 2.0, 85.0, "the name");
+        assert_eq!((shape().dot_off, shape().dot_focused), (3.0, 12.0));
+    }
+
     /// The glass is the plate's rounded region as it is drawn, and the plate
     /// does not move under the pointer (the owner, 21/12: "sem aumento na
     /// barra, só o magnify"): every frame of a hover, wherever the pointer goes,
@@ -4687,9 +4801,9 @@ mod tests {
                     core::DockPosition::Left => (r.x, r.x + r.width),
                     core::DockPosition::Right => (far - (r.x + r.width), far - r.x),
                 };
-                // The name: TIP_AIR off the fullest icon, and inside the layer.
+                // The name: tip_air off the fullest icon, and inside the layer.
                 let tip = BOTTOM + dock.tip_off();
-                assert!(tip >= tallest + TIP_AIR - 1e-3, "{at}: the name {tip} off the icon's top {tallest}");
+                assert!(tip >= tallest + shape().tip_air - 1e-3, "{at}: the name {tip} off the icon's top {tallest}");
                 assert!(tip + if position.is_vertical() { 80.0 } else { TIP_H } <= room, "{at}: the name in the layer");
                 // The windows' card, over the icon.
                 up.peek = Some((format!("app{}", n / 2), c));
@@ -4702,7 +4816,7 @@ mod tests {
                 up.menu = Some((format!("app{}", n / 2), c));
                 let menu = dock.menu_rect(&up.output, &dock.apps[n / 2], c);
                 let (near, _) = span(menu);
-                assert!(near >= tallest + 14.0 - 0.5, "{at}: the menu {near} off the icon's top {tallest}");
+                assert!(near >= tallest + shape().menu_air - 0.5, "{at}: the menu {near} off the icon's top {tallest}");
                 assert_eq!(dock.glass_parts(&up).3.map(|(r, _)| r), Some(menu), "{at}: the menu's glass where it is");
                 up.menu = None;
             }

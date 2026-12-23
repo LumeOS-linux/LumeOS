@@ -1,0 +1,230 @@
+//! The Dock in the new look: its plate, the name over an icon and the windows'
+//! card, on the sheets, cards and controls of lume_ui. Nothing here decides
+//! what a click does, nor where an icon goes: that is the Dock's, the same in
+//! both looks.
+
+use cosmic::iced::Alignment;
+use cosmic::iced::advanced::text::EllipsizeHeightLimit;
+use cosmic::iced::widget::text::{Ellipsize, Wrapping};
+use lume_ui::palette::Place;
+use lume_ui::shell::button::{self, button};
+use lume_ui::shell::label::{self, label};
+use lume_ui::shell::sheet::{card, sheet};
+use lume_ui::text::{self as ui_text, Style};
+use lume_ui::tokens;
+
+use super::*;
+
+/// Whether the Dock and the previews are drawn in the new look. The one place
+/// that asks, and it goes with the old one.
+pub(in crate::surfaces) fn on() -> bool {
+    crate::surfaces::kit::nevoa()
+}
+
+pub(super) const SHAPE: Shape = Shape {
+    dot_off: 3.0,
+    dot_focused: 12.0,
+    separator_inset: 0.18,
+    tip_air: 17.5,
+    menu_air: 10.5,
+    peek_air: 10.5,
+    head_gap: 10.0,
+    foot_gap: 0.0,
+};
+
+/// Around the tile of the window in use, outside it.
+const RING: f32 = 2.0;
+/// A round button over a picture.
+const ACTION: f32 = 22.0;
+/// The tile's foot to what is written in it.
+const FOOT_PAD: f32 = 3.0;
+
+/// The plate: a sheet as opaque as the Dock's own setting says.
+pub(super) fn plate<'a>(look: &Look, alpha: f32, size: Size, radius: f32) -> Element<'a, Msg> {
+    let mut look = *look;
+    look.card.bg.a = alpha;
+    // Its glass is its own, not the popups': with the blur off there is none, and the sheet is solid.
+    if look.popup_opacity.is_some() {
+        look.place = Place::Sheet;
+    }
+    sheet(look, |_| widget::Space::new().width(size.width).height(size.height)).corners(radius).view()
+}
+
+/// An app's name, on a small sheet with no arrow.
+pub(super) fn name<'a>(name: String, look: &Look) -> Element<'a, Msg> {
+    sheet(*look, |_| {
+        container(ui_text::text(name, Style::Readout).wrapping(Wrapping::None)).height(TIP_H).align_y(Alignment::Center)
+    })
+    .padding([0.0, NAME_PAD])
+    .corners(tokens::now().dock.tip_radius)
+    .view()
+}
+
+fn one_line<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a, style: Style, strong: bool, ink: Color) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    ui_text::styled(text, style, strong)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .class(cosmic::style::Text::Color(ink))
+}
+
+/// What a press on a tile's picture or foot does.
+fn raise(w: &hypr::Client) -> Msg {
+    Msg::Raise(w.address.clone(), w.workspace.name.clone())
+}
+
+impl Dock {
+    /// [`Dock::windows_card`] in the new look.
+    pub(super) fn windows_sheet<'a>(
+        &'a self,
+        app: &'a App,
+        widths: &[f32],
+        thumb_h: f32,
+        width: f32,
+        hovered_addr: Option<&str>,
+        look: &Look,
+        hypr: &hypr::State,
+    ) -> Element<'a, Msg> {
+        sheet(*look, |p| {
+            let tiles = app.windows.iter().zip(widths).map(|(w, &tw)| {
+                let hovered = hovered_addr.is_some_and(|a| a == w.address);
+                self.tile(app, w, Size::new(tw, thumb_h), hovered, &p, hypr)
+            });
+            // Each tile has its ring's room around it, which the gaps give.
+            let row = widget::row::with_children(tiles.collect::<Vec<_>>()).spacing(TILE_GAP - 2.0 * RING);
+            let count = match app.windows.len() {
+                1 => "1 window".to_string(),
+                n => format!("{n} windows"),
+            };
+            let head = widget::row::with_children(vec![
+                self.icon(app, MENU_ICON, 1.0, &p, self.scale),
+                one_line(&app.name, Style::Headline, false, p.fg).into(),
+                label(count, label::Kind::Neutral, p).view(),
+                widget::Space::new().width(Length::Fill).into(),
+                button("+ New", p).size(button::Size::Small).on_press(Msg::New(app.key.clone())).view(),
+            ])
+            .spacing(8.0)
+            .align_y(Alignment::Center);
+            let head = container(head).padding([0.0, 2.0 + RING]).height(PEEK_HEAD).align_y(Alignment::Center);
+            widget::column::with_children(vec![head.into(), row.into()]).spacing(SHAPE.head_gap - RING)
+        })
+        .menu()
+        .padding(PEEK_PAD - RING)
+        .width(width)
+        .view()
+    }
+
+    /// A window: its picture, its title, where it is and what a press does.
+    fn tile<'a>(&'a self, app: &'a App, w: &'a hypr::Client, thumb: Size, hovered: bool, p: &Look, hypr: &hypr::State) -> Element<'a, Msg> {
+        let minimized = core::minimized(w);
+        let focused = !minimized && core::focused(w);
+        let tile = card(*p, |p| {
+            let title = Some(w.title.trim()).filter(|t| !t.is_empty()).unwrap_or(app.name.as_str());
+            let place = window_location(w, hypr);
+            let (hint, ink) = match (minimized, focused) {
+                (true, _) => ("Restore", p.fg_subtle),
+                (_, true) => ("Focused", p.accent_text()),
+                _ => ("Switch", p.fg_subtle),
+            };
+            let place = (!place.is_empty()).then(|| label(place, label::Kind::Neutral, p).view());
+            let meta = widget::row::with_capacity(3)
+                .push_maybe(place)
+                .push(widget::Space::new().width(Length::Fill))
+                .push(one_line(hint, Style::Subheadline, false, ink))
+                .align_y(Alignment::Center);
+            let foot = widget::column::with_children(vec![
+                one_line(title, Style::Callout, true, p.fg).width(Length::Fill).into(),
+                meta.into(),
+            ])
+            .spacing(2.0);
+            let foot = container(foot).padding([0.0, FOOT_PAD]).width(thumb.width).height(TILE_FOOT).align_y(Alignment::End);
+            widget::column::with_children(vec![
+                self.picture(app, w, thumb, hovered, &p),
+                mouse_area(foot).on_press(raise(w)).into(),
+            ])
+        })
+        .padding(TILE_PAD)
+        .view();
+        let ring = if focused { p.accent } else { Color::TRANSPARENT };
+        let radius = tokens::now().sheet.card_radius + RING;
+        container(tile)
+            .padding(RING)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                border: Border { radius: radius.into(), width: RING, color: ring },
+                ..Default::default()
+            })))
+            .into()
+    }
+
+    /// The window's picture, its state over it and, under the pointer, what can
+    /// be done to it.
+    fn picture<'a>(&'a self, app: &'a App, w: &'a hypr::Client, size: Size, hovered: bool, p: &Look) -> Element<'a, Msg> {
+        let minimized = core::minimized(w);
+        let shot: Element<'a, Msg> = match self.thumbs.get(&w.address).and_then(|(_, h)| h.as_ref()) {
+            Some(h) => image(h.clone())
+                .width(size.width)
+                .height(size.height)
+                .content_fit(ContentFit::Cover)
+                .border_radius([THUMB_RADIUS; 4])
+                .into(),
+            None => container(self.icon(app, (size.height * 0.34).clamp(40.0, PEEK_ICON_MAX), 1.0, p, self.scale))
+                .center_x(size.width)
+                .center_y(size.height)
+                .into(),
+        };
+        let (under, line) = (p.control.fill_2, p.control.line);
+        let framed = |fill: Option<Color>, line: Color| {
+            cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: fill.map(Into::into),
+                border: Border { radius: THUMB_RADIUS.into(), width: 1.0, color: line },
+                ..Default::default()
+            }))
+        };
+        let shot = container(shot).width(size.width).height(size.height).class(framed(Some(under), Color::TRANSPARENT));
+        // The line is over the picture, whose own edge may be of any colour. The press is
+        // taken under the buttons, which come after.
+        let line = container(widget::Space::new().width(size.width).height(size.height)).class(framed(None, line));
+        let mut layers: Vec<Element<'a, Msg>> = vec![mouse_area(shot).on_press(raise(w)).into(), line.into()];
+
+        let state = match (minimized, core::focused(w)) {
+            (true, _) => Some(("Minimized", label::Kind::OnPicture)),
+            (_, true) => Some(("Active", label::Kind::Solid)),
+            _ => None,
+        };
+        if let Some((text, kind)) = state {
+            layers.push(pin(label(text, kind, *p).view()).x(TILE_PAD).y(TILE_PAD).into());
+        }
+        if hovered {
+            let toggle = Msg::ToggleWinMin(w.address.clone(), w.workspace.name.clone(), w.workspace.id);
+            let actions = widget::row::with_children(vec![
+                action(if minimized { "↗" } else { "−" }, toggle, p),
+                action("×", Msg::CloseWin(w.address.clone()), p),
+            ])
+            .spacing(5.0);
+            let x = size.width - 2.0 * ACTION - 5.0 - TILE_PAD;
+            layers.push(pin(actions).x(x.max(TILE_PAD)).y(TILE_PAD).into());
+        }
+        stack(layers).width(size.width).height(size.height).into()
+    }
+}
+
+/// A round button over a picture, the same whatever the theme.
+fn action<'a>(sign: &'static str, message: Msg, p: &Look) -> Element<'a, Msg> {
+    let c = p.picture;
+    let style = move |plate: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(plate.into());
+        s.text_color = Some(c.ink);
+        s.border_radius = (ACTION / 2.0).into();
+        s
+    };
+    widget::button::custom(container(ui_text::text(sign, Style::Callout)).center_x(ACTION).center_y(ACTION))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(c.button)),
+            disabled: Box::new(move |_| style(c.button)),
+            hovered: Box::new(move |_, _| style(c.plate)),
+            pressed: Box::new(move |_, _| style(c.plate)),
+        })
+        .on_press(message)
+        .into()
+}
