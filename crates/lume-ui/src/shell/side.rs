@@ -13,16 +13,18 @@ use crate::palette::Palette;
 use crate::relief::Relief;
 use crate::shell::button::{self, lifted};
 use crate::shell::focus;
+use crate::shell::stop;
 use crate::shell::lift::Lift;
 use crate::sidebar::on_glass;
 use crate::text::{self, Style};
 use crate::tokens;
 
-/// The places one under the other.
+/// The places one under the other, one stop of Tab. A sidebar with more than
+/// one of these, or that scrolls, is in a [`stop::stop`] of its own.
 pub fn list<'a, M: Clone + 'static>(items: Vec<Item<'a, M>>, palette: Palette) -> Element<'a, M> {
     let palette = on_glass(&palette);
     let items = items.into_iter().map(|i| i.view(palette)).collect::<Vec<Element<'a, M>>>();
-    widget::column::with_children(items).spacing(tokens::now().side.between).into()
+    stop::stop(widget::column::with_children(items).spacing(tokens::now().side.between), &palette)
 }
 
 /// What the places under it are.
@@ -81,8 +83,9 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         self
     }
 
-    /// With an × that ends it, there while the pointer is on the place or the
-    /// keyboard on the ×; its room is kept, so that the name never moves.
+    /// With an × that ends it, there while the pointer or the keyboard is on
+    /// the place; its room is kept, so that the name never moves. It is no
+    /// stop of Tab: Delete, on the place, sends the same `message`.
     /// `name` is what it does, for who hears the screen.
     #[must_use]
     pub fn closes(mut self, name: impl Into<Cow<'a, str>>, message: M) -> Self {
@@ -169,11 +172,11 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         let place = Lift::new(button, if raised { under } else { Relief { shadows: Default::default(), ..under } }, t.radius);
         // A place is as wide as the sidebar, which ends where it does.
         let place = focus::ring(place, t.radius, &p).inside();
-        let Some((name, message)) = self.closes else { return place.into() };
-        let close = container(super::tabs::close(set, &p, p.fg_subtle, name, message))
+        let Some((name, message)) = self.closes else { return stop::chosen(place, self.chosen) };
+        let close = container(super::tabs::close(set, &p, p.fg_subtle, name, message.clone()))
             .align_right(Length::Fill)
             .center_y(height)
             .padding(Padding { right: t.pad_x, ..Padding::ZERO });
-        cosmic::iced::widget::hover(place, close)
+        stop::chosen(stop::Closed::new(place, close, message), self.chosen)
     }
 }
