@@ -1443,7 +1443,7 @@ impl Island {
                 // The accent written with: on the glass, its variant for the glass's tone
                 // (a black accent would be lost on the dark glass).
                 dot(7.0, glass.map_or(shared.look.accent, |g| g.accent_text(shared.look.accent))),
-                ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
+                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
             ]
