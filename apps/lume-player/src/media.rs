@@ -4,7 +4,7 @@
 //! and what the pipeline carries: audio and subtitle tracks, duration.
 
 use std::cell::Cell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::app::Task;
 use cosmic_player::iced_video_player::gst::prelude::*;
@@ -36,10 +36,20 @@ pub struct Media {
     failed: bool,
     /// The last position known, in seconds: what it said, or was sent to.
     at: Cell<f64>,
-    /// Where it was sent last, and the frame that was on screen then: until
-    /// there is another one, it is on its way.
-    sent: Option<(f64, Option<Duration>)>,
+    sent: Option<Sent>,
 }
+
+/// Where it was sent last. Until there is another frame it is on its way.
+struct Sent {
+    to: f64,
+    /// How many frames there had been.
+    frames: u64,
+    /// A step after the last frame brings none: it is not waited for forever.
+    until: Option<Instant>,
+}
+
+/// How long a step may take to bring its frame.
+const STEP: Duration = Duration::from_secs(1);
 
 impl Media {
     /// Opens `url` (blocks up to 5 s while the pipeline prerolls, as
@@ -122,9 +132,9 @@ impl Media {
         self.video.pipeline().query_position::<gst::ClockTime>().map(|at| Duration::from(at).as_secs_f64())
     }
 
-    fn send(&mut self, to: f64) {
+    fn send(&mut self, to: f64, until: Option<Instant>) {
         self.at.set(to);
-        self.sent = Some((to, self.video.shown()));
+        self.sent = Some(Sent { to, frames: self.video.frames(), until });
     }
 
     /// Seeks to `secs` (clamped). `exact` decodes up to the very frame,
@@ -136,7 +146,7 @@ impl Media {
         }
         let to = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
         match self.video.seek(to, exact) {
-            Ok(()) => self.send(to.as_secs_f64()),
+            Ok(()) => self.send(to.as_secs_f64(), None),
             Err(err) => log::warn!("seek to {secs:.2}s failed: {err}"),
         }
     }
@@ -204,9 +214,9 @@ impl Media {
         }
         self.set_paused(true);
         if !self.video.eos() {
-            let to = self.middle() + self.frame();
+            let to = self.seen().0 + self.frame();
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
-            self.send(to.min(self.duration()));
+            self.send(to.min(self.duration()), Some(Instant::now() + STEP));
         }
     }
 
@@ -216,17 +226,31 @@ impl Media {
             return;
         }
         self.set_paused(true);
-        self.seek((self.middle() - self.frame()).max(0.0), true);
+        let (middle, start) = self.seen();
+        self.seek(step_from(middle, self.frame(), start), true);
     }
 
-    /// The middle of the frame on screen, or of the one on its way there: from
-    /// that to the middle of another, rounding does not count.
-    fn middle(&self) -> f64 {
-        let shown = self.video.shown();
-        match self.sent {
-            Some((to, before)) if !self.video.eos() && (before == shown || self.asked().is_none()) => to,
-            _ => shown.map_or_else(|| self.position(), |start| start.as_secs_f64() + self.frame() / 2.0),
+    /// Where it was sent, while what is on screen is not yet that.
+    fn on_its_way(&self) -> Option<f64> {
+        let sent = self.sent.as_ref()?;
+        let waits = !self.video.eos()
+            && sent.until.is_none_or(|until| Instant::now() < until)
+            && (sent.frames == self.video.frames() || self.asked().is_none());
+        waits.then_some(sent.to)
+    }
+
+    /// The middle of the frame on screen and when it starts, or only the first
+    /// of the one on its way there. From the middle of a frame to that of
+    /// another, rounding does not count.
+    fn seen(&self) -> (f64, Option<f64>) {
+        if let Some(to) = self.on_its_way() {
+            return (to, None);
         }
+        let Some((start, end)) = self.video.shown() else {
+            return (self.position(), None);
+        };
+        let start = start.as_secs_f64();
+        (middle_of(start, end.as_secs_f64(), self.frame()), Some(start))
     }
 
     /// How long a frame is shown.
@@ -254,6 +278,19 @@ impl Media {
             Err(err) => log::warn!("failed to set playbin flags: {err}"),
         }
     }
+}
+
+/// The middle of a frame. It is counted from its end: a seek into it leaves only
+/// the rest, that starts later (`Video::shown`).
+fn middle_of(start: f64, end: f64, frame: f64) -> f64 {
+    if end > start { end - frame / 2.0 } else { start + frame / 2.0 }
+}
+
+/// Where to look for the frame before the one with its middle at `middle`. One
+/// that is there for longer than is usual starts earlier than that.
+fn step_from(middle: f64, frame: f64, start: Option<f64>) -> f64 {
+    let to = middle - frame;
+    start.map_or(to, |start| to.min(start - 0.001)).max(0.0)
 }
 
 /// Whether nothing is left to be seen from `secs` on: a frame before the end
@@ -286,7 +323,7 @@ fn language_name(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::at_end;
+    use super::{at_end, middle_of, step_from};
 
     #[test]
     fn the_end_is_where_nothing_is_left() {
@@ -296,5 +333,31 @@ mod tests {
             assert!(!at_end(525.0 - 0.5 / fps, 525.0), "{fps}");
         }
         assert!(!at_end(520.0, 525.0) && !at_end(0.0, 0.1) && !at_end(0.0, 0.0));
+    }
+
+    #[test]
+    fn stepping_back_goes_through_every_frame() {
+        for fps in [10.0, 24000.0 / 1001.0, 30.0, 60.0, 240.0] {
+            let frame = 1.0 / fps;
+            for rounded in [false, true] {
+                // Matroska's milliseconds.
+                let time = |n: i32| {
+                    let at = f64::from(n) * frame;
+                    if rounded { (at * 1000.0).round() / 1000.0 } else { at }
+                };
+                // As it is while playing, and cut by the seek there after that.
+                let mut start = time(1000);
+                for n in (0..1000).rev() {
+                    let to = step_from(middle_of(start, time(n + 2), frame), frame, Some(start));
+                    assert!(time(n) < to && to < time(n + 1), "{fps} {rounded} {n}: {to}");
+                    start = to;
+                }
+                assert_eq!(step_from(middle_of(start, time(1), frame), frame, Some(start)), 0.0);
+            }
+        }
+        // A frame there for three times as long as usual, whole.
+        assert!(step_from(middle_of(2.0, 2.3, 0.1), 0.1, Some(2.0)) < 2.0);
+        // It is not known for how long: the start is all there is.
+        assert!((step_from(middle_of(2.0, 2.0, 0.1), 0.1, Some(2.0)) - 1.95).abs() < 1e-9);
     }
 }
