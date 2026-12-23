@@ -24,6 +24,10 @@
 //! quad of its own, off the grid: the shader would snap a quad by the corner
 //! of its shadow.
 //!
+//! A sheet of `nevoa` has no rim ([`FrameColors::rimless`]): its panel goes to
+//! the card's edge and the line is laid over it, so that at a corner, where
+//! the edges of both are smoothed, there is no gap for one to leave.
+//!
 //! On the popups' material the rim is the light of lume-comp's lens instead
 //! ([`Framed::lens`], `crate::relief::draw_lens`), inside the line.
 
@@ -112,6 +116,17 @@ impl FrameGeometry {
             rim_width: px.min((inner.width.min(inner.height) * 0.5).max(0.0)),
         }
     }
+
+    /// The same for a frame of `colors`: with no rim, the panel is the whole
+    /// card and the line one physical pixel.
+    #[must_use]
+    pub fn framed_in(self, colors: FrameColors) -> Self {
+        if !colors.rimless() {
+            return self;
+        }
+        let px = self.inner.x - self.outer.x;
+        Self { line_width: self.line_width.min(px), inner: self.outer, inner_radius: self.outer_radius, rim_width: 0.0, ..self }
+    }
 }
 
 /// Draws `f` in the window's logical pixels, undoing `transformation` (the
@@ -157,22 +172,20 @@ pub fn draw_panel<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, ba
 }
 
 /// Draws a card's frame, over what it holds, in the window's logical pixels.
-/// With no rim to cover the half pixel under it, the line has only its own.
 pub fn draw_lines<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, colors: FrameColors) {
-    let line = if colors.inner.a > 0.0 { g.line_width } else { g.line_width.min(g.rim_width) };
     // Its own layer, after the card's: a layer is drawn over the ones before
     // it, whatever they hold. A pixel of room for the snapping.
     renderer.with_layer(g.outer.expand(1.0), |renderer| {
         renderer.fill_quad(
             renderer::Quad {
                 bounds: g.outer,
-                border: Border { radius: g.outer_radius.into(), width: line, color: colors.outer },
+                border: Border { radius: g.outer_radius.into(), width: g.line_width, color: colors.outer },
                 shadow: Shadow::default(),
                 snap: true,
             },
             Background::Color(Color::TRANSPARENT),
         );
-        if colors.inner.a > 0.0 && g.inner.width > 0.0 && g.inner.height > 0.0 {
+        if !colors.rimless() && g.inner.width > 0.0 && g.inner.height > 0.0 {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: g.inner,
@@ -360,6 +373,7 @@ where
             style.scale_factor as f32,
             renderer.opacity() < 1.0 || self.lens.is_some(),
         );
+        let g = if self.lens.is_none() { g.framed_in(self.colors) } else { g };
         let zoomed = |s: Shadow| Shadow { offset: s.offset * zoom, blur_radius: s.blur_radius * zoom, ..s };
         let shadow = zoomed(self.shadow);
         if let Some(also) = self.also.filter(|s| s.color.a > 0.0) {

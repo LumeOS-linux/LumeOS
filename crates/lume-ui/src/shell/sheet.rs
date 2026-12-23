@@ -11,7 +11,7 @@ use cosmic::widget::container;
 use lume_tokens::Set;
 
 use crate::frame::framed;
-use crate::palette::{FrameColors, Palette, Place, atop, popup_shadow_ceiling, shadow};
+use crate::palette::{FrameColors, Palette, Place, popup_shadow_ceiling, shadow};
 use crate::relief::{Relief, relief};
 use crate::shell::button;
 use crate::tokens;
@@ -91,9 +91,9 @@ pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, 
             None => framed(content, bg, radius, p.card.frame, shadow(t.shadow_y, t.shadow_blur, p.card.shadow)).into(),
         };
     }
-    // The line has no panel under it, and is never see-through on its own. No
-    // rim: over the panel it would be a second line, more opaque than the sheet.
-    let frame = FrameColors { outer: atop(c.line, bg), inner: Color::TRANSPARENT };
+    // No rim: over the panel it would be a second line, more opaque than the
+    // sheet.
+    let frame = FrameColors::line(c.line);
     let k = p.glass.map_or(1.0, |g| shade_share(g.opacity / set.popup_glass.opacity, popup_shadow_ceiling(g.opacity), c.shadow.a, c.contact.a));
     let shade = |color: Color| Color { a: color.a * k, ..color };
     framed(content, bg, radius, frame, shadow(t.shadow_y, t.shadow_blur, shade(c.shadow)))
@@ -224,6 +224,7 @@ mod tests {
             let base = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true).with_popup_material(Some(set.popup_glass.opacity));
             let p = base.popup_look_of(&set, base.popup_tone()).on_sheet();
             assert!(p.card.bg.a < 1.0);
+            let mut seen: Vec<Vec<u8>> = Vec::new();
             for ground in [Color::WHITE, Color::BLACK] {
                 let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
                 let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
@@ -240,6 +241,22 @@ mod tests {
                     assert!(off <= 2, "dark {dark}, on {ground:?}, {} px in: {:?}, the sheet is {middle:?}", x - AT, at(x));
                 }
                 assert_ne!(at(AT), middle, "the line");
+                seen.push(rgba.to_vec());
+            }
+            // At a corner, from what shows of the white and of the black: no
+            // pixel of the sheet lets more through than its middle, and none
+            // in from the line less.
+            let opacity = |x: usize, y: usize| {
+                let at = (y * 240 + x) * 4;
+                1.0 - (f32::from(seen[0][at]) - f32::from(seen[1][at])) / 255.0
+            };
+            let middle = opacity(120, 80);
+            for (x, y) in (AT..AT + 24).flat_map(|x| (AT..AT + 24).map(move |y| (x, y))) {
+                let to = |v: usize| (AT + 24) as f32 - (v as f32 + 0.5);
+                let deep = 24.0 - to(x).hypot(to(y));
+                let a = opacity(x, y);
+                assert!(deep < 0.75 || a >= middle - 0.03, "dark {dark}, {deep:.2} px in: {a:.2}, the sheet {middle:.2}");
+                assert!(deep < 2.0 || (a - middle).abs() <= 0.02, "dark {dark}, {deep:.2} px in: {a:.2}, the sheet {middle:.2}");
             }
         }
     }

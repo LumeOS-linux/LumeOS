@@ -38,7 +38,8 @@ const fn plain(p: Paint) -> Color {
 
 /// The frame of the shell's cards (`frame.rs`): the line, and the rim
 /// inside it, both opaque whatever the panel's opacity. A sheet of `nevoa`
-/// has a line and no rim: `inner` is clear.
+/// has a line and no rim ([`FrameColors::rimless`]): `inner` is clear, and
+/// `outer` is laid over the panel, as see-through as it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameColors {
     pub outer: Color,
@@ -50,6 +51,15 @@ impl FrameColors {
     /// some of the way to white (`[palette.frame]`).
     pub fn new(dark: bool, panel: Color) -> Self {
         Self::of(tokens::now(), dark, panel)
+    }
+
+    /// A line alone, `line` over the panel.
+    pub fn line(line: Color) -> Self {
+        Self { outer: line, inner: Color::TRANSPARENT }
+    }
+
+    pub fn rimless(&self) -> bool {
+        self.inner.a <= 0.0
     }
 
     fn of(set: &Set, dark: bool, panel: Color) -> Self {
@@ -1493,7 +1503,7 @@ impl Palette {
         let p = if g.tone >= 0.5 { dark } else { light };
         let card = CardColors {
             bg,
-            frame: FrameColors { outer: atop(p.sheet.line, bg), inner: Color::TRANSPARENT },
+            frame: FrameColors::line(p.sheet.line),
             shadow: p.sheet.shadow,
             ..p.card
         };
@@ -1527,10 +1537,9 @@ mod popup_material {
                 assert_eq!(look.card.bg.into_rgba8()[..3], [gray; 3]);
                 assert_eq!((look.card.bg.a, look.dark), (0.7, dark));
                 assert_eq!((look.fg, look.fg_subtle, look.accent, look.control), (theme.fg, theme.fg_subtle, own(dark), theme.control));
-                // The line is laid on the sheet: as opaque as it at least.
-                assert_eq!(look.card.frame.outer, atop(theme.sheet.line, look.card.bg));
-                assert!(look.card.frame.outer.a > look.card.bg.a);
-                assert_eq!(look.card.frame.inner.a, 0.0, "no rim: one over the sheet would be more opaque than it");
+                // The line is laid on the sheet. No rim: one over the sheet
+                // would be more opaque than it.
+                assert_eq!(look.card.frame, FrameColors::line(theme.sheet.line));
             }
             let half = p.popup_look_of(&set, 0.5);
             assert!(half.card.bg.r > 0.2 && half.card.bg.r < 0.9);
