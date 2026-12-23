@@ -13,8 +13,9 @@ use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Event as IcedEvent, Length, Padding, Subscription, event};
-use cosmic::widget::{self, container, text};
+use cosmic::widget::{self, container};
 use lume_shell_core::hypr;
+use lume_ui::text::{self, Style};
 
 use super::kit;
 use super::trayquit::{TITLE_H, TITLE_LINE, cancel_button, destructive_button};
@@ -98,9 +99,7 @@ impl Surface for LogOut {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let title = container(
-            text("Log Out?")
-                .size(lume_ui::text::px(13.0))
-                .font(cosmic::font::bold())
+            text::emphasized("Log Out?", Style::Headline)
                 .line_height(TITLE_LINE)
                 .wrapping(Wrapping::None)
                 .align_x(Horizontal::Center)
@@ -117,8 +116,7 @@ impl Surface for LogOut {
             None => (BODY.to_string(), look.fg_subtle),
         };
         let body = container(
-            text(said)
-                .size(lume_ui::text::px(11.0))
+            text::text(said, Style::Subheadline)
                 .line_height(cosmic::iced::widget::text::LineHeight::Relative(1.3))
                 .wrapping(Wrapping::Word)
                 .align_x(Horizontal::Center)
