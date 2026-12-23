@@ -14,6 +14,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Padding, Shadow, Subscription, Vector, event, keyboard, mouse,
 };
 use cosmic::widget::{self, container, mouse_area, svg, text};
+use lume_settings_core::wifi_connect::{Failure, Why};
 use lume_shell_core::{captive, net, shell};
 use lume_ui::palette;
 use lume_ui::shell::button::{Kind, Size, button};
@@ -81,7 +82,7 @@ pub enum Msg {
     ConnectDone {
         ssid: String,
         used_password: bool,
-        result: Result<(), String>,
+        result: Result<(), Failure>,
     },
     /// One-shot `captive::probe()` result on open.
     CaptiveResult(Option<String>),
@@ -120,7 +121,10 @@ pub struct Wifi {
     checking: Option<String>,
     password: String,
     connecting_ssid: Option<String>,
-    connect_error: bool,
+    connect_error: Option<Why>,
+    /// The network that did not connect and that no password would help, and why: its row says it
+    /// until the next attempt.
+    failed: Option<(String, Why)>,
     /// Captive portal URL discovered by the one-shot probe on open.
     portal_url: Option<String>,
     scroll_vp: Option<fast_wheel::Viewport>,
@@ -143,7 +147,8 @@ impl Default for Wifi {
             checking: None,
             password: String::new(),
             connecting_ssid: None,
-            connect_error: false,
+            connect_error: None,
+            failed: None,
             portal_url: None,
             scroll_vp: None,
             spin_phase: 0,
@@ -189,7 +194,8 @@ impl Wifi {
     fn start_connect(&mut self, ssid: String, password: Option<String>) -> Task<Msg> {
         let used_password = password.is_some();
         self.connecting_ssid = Some(ssid.clone());
-        self.connect_error = false;
+        self.connect_error = None;
+        self.failed = None;
         cosmic::task::future(async move {
             let result = net::connect(ssid.clone(), password).await;
             Msg::ConnectDone { ssid, used_password, result }
@@ -216,10 +222,11 @@ impl Wifi {
 
     /// The prompt for `ssid` after a failure: the one that is up, or, for a saved network, one
     /// that nobody clicked for just now.
-    fn ask_again(&mut self, ssid: String, used_password: bool) {
+    fn ask_again(&mut self, ssid: String, used_password: bool, why: Why) {
         self.unclicked = !used_password;
         self.pending_ssid = Some(ssid);
-        self.connect_error = used_password;
+        // The saved one it is not: nobody typed it, and the prompt already asks for another.
+        self.connect_error = Some(why).filter(|why| used_password || *why != Why::WrongPassword);
     }
 
     /// What the empty field says. Today's look has no word of the click: there it says so until
@@ -228,12 +235,17 @@ impl Wifi {
         if self.unclicked { "Click to type the password" } else { "Password" }
     }
 
+    /// What the row of `ap` says of the last attempt, when it is not for the prompt to say.
+    fn failed_words(&self, ap: &net::Ap) -> Option<&'static str> {
+        self.failed.as_ref().filter(|(ssid, _)| *ssid == ap.ssid).map(|(_, why)| why.words())
+    }
+
     fn cancel_password(&mut self) {
         self.pending_ssid = None;
         self.unclicked = false;
         self.checking = None;
         self.password.clear();
-        self.connect_error = false;
+        self.connect_error = None;
     }
 
     fn height_signature(&self) -> (usize, usize, bool, bool) {
@@ -280,6 +292,7 @@ impl Surface for Wifi {
 
     fn on_close(&mut self) {
         self.cancel_password();
+        self.failed = None;
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
@@ -357,7 +370,7 @@ impl Surface for Wifi {
                 for ap in &current_nets {
                     let sig = if net_state.wifi_connected { net_state.signal } else { ap.signal };
                     let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
-                    list_items.push(network_row(look, ap, sig, connecting, !busy, self.spin_phase));
+                    list_items.push(network_row(look, ap, sig, connecting, self.failed_words(ap), !busy, self.spin_phase));
                 }
 
                 // Captive portal sign-in row (shown when one-shot probe detected a portal).
@@ -432,7 +445,7 @@ impl Surface for Wifi {
                 } else {
                     for ap in &other_nets {
                         let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
-                        list_items.push(network_row(look, ap, ap.signal, connecting, !busy, self.spin_phase));
+                        list_items.push(network_row(look, ap, ap.signal, connecting, self.failed_words(ap), !busy, self.spin_phase));
                     }
                 }
 
@@ -560,11 +573,10 @@ impl Wifi {
         let mut ask: Vec<Element<'a, Msg>> = vec![
             line("Connect to", TextStyle::Callout, false, look.fg_subtle),
             container(name).width(Length::Fill).clip(true).into(),
-            field::field(input, self.connect_error, *look).into(),
+            field::field(input, self.connect_error == Some(Why::WrongPassword), *look).into(),
         ];
-        if self.connect_error {
-            let words = "Wrong password or connection failed. Try again.";
-            ask.push(line(words, TextStyle::Subheadline, false, look.danger));
+        if let Some(why) = self.connect_error {
+            ask.push(line(why.words(), TextStyle::Subheadline, false, look.danger));
         }
         let can_join = !self.password.is_empty() && !busy;
         let join = button(if busy { "…" } else { "Join" }, *look).strong().kind(Kind::Primary).width(92);
@@ -578,9 +590,12 @@ impl Wifi {
     fn network<'a>(&'a self, look: &Look, ap: &net::Ap, signal: u8, busy: bool) -> Element<'a, Msg> {
         let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
         let mark = svg(glyphs::wifi(signal, kit::disc_ink(look, ap.in_use))).width(15).height(15);
-        let row = kit::disc_row(look, mark, ap.ssid.clone())
-            .on(ap.in_use)
-            .detail(state_of(ap, connecting))
+        let row = kit::disc_row(look, mark, ap.ssid.clone()).on(ap.in_use);
+        let row = match self.failed_words(ap) {
+            Some(words) => row.wrong(words).whole(),
+            None => row.detail(state_of(ap, connecting)),
+        };
+        let row = row
             .on_press_maybe((!busy).then(|| Msg::RowClick(ap.ssid.clone(), ap.secure)));
         if connecting {
             return row.trailing(spinner_svg(13.0, look.fg_subtle, self.spin_phase)).view();
@@ -631,9 +646,9 @@ impl Wifi {
             pw_input.into(),
         ];
 
-        if self.connect_error {
+        if let Some(why) = self.connect_error {
             dialog_items.push(
-                text("Wrong password or connection failed. Try again.")
+                text(why.words())
                     .size(lume_ui::text::px(11.0))
                     .wrapping(Wrapping::Word)
                     .class(cosmic::style::Text::Color(look.danger))
@@ -732,6 +747,10 @@ fn focus_password() -> Task<Msg> {
     widget::text_input::focus(WidgetId::new(PW_INPUT_ID))
 }
 
+fn select_password() -> Task<Msg> {
+    widget::text_input::select_all(WidgetId::new(PW_INPUT_ID))
+}
+
 /// Hairline divider with 4 px vertical air above and below (QML height 9).
 fn section_divider<'a>(look: &Look) -> Element<'a, Msg> {
     container(kit::divider(look)).padding([4, 0]).width(Length::Fill).into()
@@ -745,6 +764,7 @@ fn network_row<'a>(
     ap: &net::Ap,
     signal: u8,
     connecting: bool,
+    failed: Option<&'static str>,
     enabled: bool,
     spin_phase: u8,
 ) -> Element<'a, Msg> {
@@ -770,7 +790,13 @@ fn network_row<'a>(
         })));
     let disc = kit::disc(look, 14.0, ap.in_use.then_some(look.accent), disc);
 
-    let sub = state_of(ap, connecting);
+    let sub = failed.unwrap_or_else(|| state_of(ap, connecting));
+    let sub_color = match failed {
+        Some(_) => look.danger,
+        // The current network sits on a bubble on the glass (R-F70b M2).
+        None if ap.in_use => look.subtle_on_bubble(),
+        None => look.fg_subtle,
+    };
     let label_lines: Vec<Element<'a, Msg>> = vec![
         text(ap.ssid.clone())
             .size(lume_ui::text::px(13.0))
@@ -780,9 +806,8 @@ fn network_row<'a>(
             .into(),
         text(sub)
             .size(lume_ui::text::px(11.0))
-            .wrapping(Wrapping::None)
-            // The current network sits on a bubble on the glass (R-F70b M2).
-            .class(cosmic::style::Text::Color(if ap.in_use { look.subtle_on_bubble() } else { look.fg_subtle }))
+            .wrapping(if failed.is_some() { Wrapping::Word } else { Wrapping::None })
+            .class(cosmic::style::Text::Color(sub_color))
             .into(),
     ];
     let ssid_label = container(widget::column::with_children(label_lines).spacing(1))
@@ -812,7 +837,10 @@ fn network_row<'a>(
     // in a bubble of the glass, a little taller (the approved preview).
     let radius = if glass { kit::GLASS_ROW_RADIUS } else { 10.0 };
     let height = if glass && ap.in_use { 48 } else { 44 };
-    let button = widget::button::custom(container(content).padding([0, 8]).height(height).align_y(Alignment::Center))
+    let content = container(content).align_y(Alignment::Center);
+    // All of what went wrong, on the lines it takes.
+    let content = if failed.is_some() { content.padding([6, 8]) } else { content.padding([0, 8]).height(height) };
+    let button = widget::button::custom(content)
         .width(Length::Fill)
         .padding(0)
         .class(kit::bare_button(look.fg, radius))
@@ -1010,7 +1038,7 @@ impl Wifi {
                 }
                 self.pending_ssid = Some(ssid);
                 self.password.clear();
-                self.connect_error = false;
+                self.connect_error = None;
                 cx.remeasure();
                 return focus_password();
             }
@@ -1045,12 +1073,22 @@ impl Wifi {
                     }
                     Err(err) => {
                         log::warn!("wifi connect to {ssid:?} failed: {err}");
+                        if !used_password && !err.asks {
+                            self.failed = Some((ssid, err.why));
+                            cx.remeasure();
+                            return Task::none();
+                        }
                         if !self.asks_again(&ssid, used_password) {
                             return Task::none();
                         }
-                        self.ask_again(ssid, used_password);
+                        self.ask_again(ssid, used_password, err.why);
                         cx.remeasure();
-                        return if self.unclicked { Task::none() } else { focus_password() };
+                        return match err.why {
+                            _ if self.unclicked => Task::none(),
+                            // To type over it.
+                            Why::WrongPassword => Task::batch([focus_password(), select_password()]),
+                            _ => focus_password(),
+                        };
                     }
                 }
             }
@@ -1097,12 +1135,32 @@ mod tests {
         let short = heights(&wifi).0;
         assert!(short < MODAL_MIN_H, "{short}");
         wifi.pending_ssid = Some("Home".into());
-        for wrong in [false, true] {
-            wifi.connect_error = wrong;
+        for why in [None, Some(Why::WrongPassword), Some(Why::NotAllowed), Some(Why::Other)] {
+            wifi.connect_error = why;
             let (panel, prompt) = heights(&wifi);
             assert_eq!(panel, MODAL_MIN_H);
-            assert!(prompt > 100.0 && prompt < panel, "wrong {wrong}: {prompt} in {panel}");
+            assert!(prompt > 100.0 && prompt < panel, "{why:?}: {prompt} in {panel}");
         }
+    }
+
+    #[test]
+    fn what_no_password_helps_is_said_whole_in_its_row() {
+        let home = net::Ap { ssid: "Home".into(), signal: 80, secure: true, in_use: false, path: String::new() };
+        let on = Some((true, super::super::Services::default().net.wifi_enabled));
+        let mut wifi = Wifi { aps: vec![home], wifi_override: on, ..Wifi::default() };
+        let before = heights(&wifi).0;
+        wifi.failed = Some(("Home".into(), Why::NotAllowed));
+        // Two lines at least, and no prompt.
+        assert!(heights(&wifi).0 > before + 8.0, "{} over {before}", heights(&wifi).0);
+        assert!(wifi.pending_ssid.is_none() && !wifi.wants_keys());
+        assert_eq!(wifi.failed_words(&wifi.aps[0]), Some(Why::NotAllowed.words()));
+        // Until the next attempt, or until it is closed.
+        let _ = wifi.start_connect("Home".into(), None);
+        assert!(wifi.failed.is_none());
+        wifi.failed = Some(("Home".into(), Why::Other));
+        assert_eq!(wifi.failed_words(&wifi.aps[0]), Some(Why::Other.words()));
+        wifi.on_close();
+        assert!(wifi.failed.is_none());
     }
 
     #[test]
@@ -1135,17 +1193,19 @@ mod tests {
     fn a_prompt_nobody_clicked_for_asks_for_the_click() {
         // A saved network whose password no longer works: seconds after the click.
         let mut wifi = Wifi::default();
-        wifi.ask_again("Home".into(), false);
-        assert!(wifi.unclicked && !wifi.connect_error && wifi.wants_keys());
+        wifi.ask_again("Home".into(), false, Why::WrongPassword);
+        assert!(wifi.unclicked && wifi.connect_error.is_none() && wifi.wants_keys());
         assert_eq!(wifi.field_hint(), "Click to type the password");
         // A wrong password typed in the prompt that is up: it has the keyboard already.
-        wifi.ask_again("Home".into(), true);
-        assert!(!wifi.unclicked && wifi.connect_error);
+        wifi.ask_again("Home".into(), true, Why::WrongPassword);
+        assert!(!wifi.unclicked && wifi.connect_error == Some(Why::WrongPassword));
         assert_eq!(wifi.field_hint(), "Password");
+        // It may not be the password: that is said of a saved network too.
+        wifi.ask_again("Home".into(), false, Why::Other);
+        assert!(wifi.unclicked && wifi.connect_error == Some(Why::Other));
         // Closed, the next one starts anew.
-        wifi.ask_again("Home".into(), false);
         wifi.on_close();
-        assert!(!wifi.unclicked);
+        assert!(!wifi.unclicked && wifi.connect_error.is_none());
     }
 
     #[test]

@@ -991,6 +991,72 @@ fn pixel_parity_all_pages_light_and_dark() {
     }
 }
 
+/// In the new look what opens a page takes the focus, from the top down, and
+/// Enter opens it. Today only the pointer does.
+#[test]
+fn generals_rows_open_with_the_keyboard() {
+    use crate::sections::Section::{About, Applications, DateTime, Defaults, Storage};
+    if !widgets::nevoa() {
+        return;
+    }
+    let enter = || {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    for (i, row) in [About, Storage, DateTime, Applications, Defaults].into_iter().enumerate() {
+        // Enter leaves General: each row is reached from a window of its own.
+        let mut b = Bench::new(Section::General);
+        let _ = b.draw();
+        // The sidebar's search, then the rows down to this one.
+        for _ in 0..i + 2 {
+            b.focus_next();
+        }
+        let (msgs, _) = b.send(enter());
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::General(pages::general::Msg::Open(s))) if *s == row)),
+            "{row:?}: {msgs:?}"
+        );
+    }
+}
+
+/// From an app's own view Enter goes back too, in the new look: it is the first
+/// of the page to take the focus.
+#[test]
+fn an_apps_view_is_left_with_the_keyboard() {
+    if !widgets::nevoa() {
+        return;
+    }
+    let mut b = Bench::new(Section::Applications);
+    let apps = sample_apps(3);
+    let id = apps[0].id.clone();
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(apps))));
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Open(id))));
+    let _ = b.draw();
+    // The sidebar's search, then the way back.
+    b.focus_next();
+    b.focus_next();
+    let (msgs, _) = b.send(Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Enter),
+        modified_key: Key::Named(Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Applications(pages::applications::Msg::Back)))),
+        "{msgs:?}"
+    );
+}
+
 #[test]
 fn applications_virtual_list_scroll_search_tab_enter_and_return() {
     let mut b = Bench::new(Section::Applications);
@@ -1006,8 +1072,9 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
     assert!(r0.len() <= 24, "expected bounded virtual window for 200 apps, got {r0:?}");
 
     // 2. Tab + Enter reaches and activates the first virtualized application row.
-    // Focus order: 1. sidebar search, 2. page search, 3. first app button.
-    for _ in 0..3 {
+    // Focus order: 1. sidebar search, 2. page search, in the new look the link to
+    // Default Apps, then the first app button.
+    for _ in 0..3 + usize::from(widgets::nevoa()) {
         b.focus_next();
     }
     let enter = Event::Keyboard(keyboard::Event::KeyPressed {
@@ -1536,7 +1603,7 @@ fn a_secret_is_only_drawn_under_the_private_title() {
     };
     // The network asks for its password, and one is typed.
     let typed = |b: &mut Bench| {
-        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ok: false }));
+        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ended: Err(None) }));
         tell(b, w(wifi::Msg::PasswordInput("hunter2-f98".into())));
         std::thread::sleep(Duration::from_millis(260));
     };
@@ -1555,7 +1622,7 @@ fn a_secret_is_only_drawn_under_the_private_title() {
         } else if section == Section::Wifi {
             password(&mut b);
         }
-        let (_, drawn, _) = seen(&mut b);
+        let (_, drawn, page) = seen(&mut b);
         assert!(!drawn, "{name}");
         for m in show {
             tell(&mut b, m);
@@ -1571,7 +1638,13 @@ fn a_secret_is_only_drawn_under_the_private_title() {
         tell(&mut b, Message::Drawn(id));
         let (title, drawn, shown) = seen(&mut b);
         assert_eq!((title.as_str(), drawn), (PRIVATE, true), "{name}");
-        assert!(shown != hidden, "{name}: the picture does not change with it");
+        if name == "the pairing" && widgets::nevoa() {
+            // Its sheet has no secret to show: neither the token nor a code made from it.
+            assert!(shown == hidden, "{name}: something is drawn of a secret");
+            assert!(b.app.pages.has_modal(section) && shown != page, "{name}: the sheet is not open");
+        } else {
+            assert!(shown != hidden, "{name}: the picture does not change with it");
+        }
 
         // It goes at once; the title two frames later.
         tell(&mut b, away);
@@ -1859,6 +1932,9 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         (Section::Displays, "telas", 2, "Revert"),
         (Section::Wifi, "rede", 2, "CloseDetails"),
         (Section::Wifi, "rede-aberta", 1, "CloseDetails"),
+        (Section::Devices, "parear", 1, "CloseModal"),
+        (Section::Devices, "parear-parado", 1, "CloseModal"),
+        (Section::Devices, "parear-lendo", 1, "CloseModal"),
     ] {
         let mut b = Bench::new(section);
         let _ = b.draw();
@@ -1880,6 +1956,17 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         let (msgs, _) = b.send(enter());
         assert!(format!("{msgs:?}").contains(cancels), "{which}: {msgs:?}");
     }
+    // What is read meanwhile brings buttons above: it stays where it was.
+    let mut b = Bench::new(Section::Devices);
+    b.app.pages.stage(Section::Devices, "parear-lendo");
+    let _ = b.draw();
+    let _ = b.operate::<()>(sheet_focus::first());
+    let before = b.operate(count()).unwrap();
+    b.app.pages.stage(Section::Devices, "parear");
+    let _ = b.draw();
+    let after = b.operate(count()).unwrap();
+    assert!(after.total > before.total, "{after:?}");
+    assert_eq!(after.focused, Some(after.total - 1));
     // The field has it.
     let mut b = Bench::new(Section::Wifi);
     b.app.pages.stage(Section::Wifi, "senha");
@@ -1902,7 +1989,11 @@ fn sheets_snapshot() {
         (Section::Shortcuts, "conflito"),
         (Section::Wifi, "senha"),
         (Section::Wifi, "senha-erro"),
+        (Section::Wifi, "senha-permissao"),
+        (Section::Wifi, "senha-falha"),
         (Section::Wifi, "senha-longa"),
+        (Section::Wifi, "linha-permissao"),
+        (Section::Wifi, "linha-falha"),
         (Section::Wifi, "rede"),
         (Section::Wifi, "rede-aberta"),
         (Section::Bluetooth, "esquecer"),
@@ -1911,6 +2002,13 @@ fn sheets_snapshot() {
         (Section::Bluetooth, "parear-confirma"),
         (Section::Updates, "reiniciar"),
         (Section::Devices, "parear"),
+        (Section::Devices, "parear-lendo"),
+        (Section::Devices, "parear-copiado"),
+        (Section::Devices, "parear-sem-relay"),
+        (Section::Devices, "parear-sem-token"),
+        (Section::Devices, "parear-parado"),
+        (Section::Devices, "parear-reiniciando"),
+        (Section::Devices, "parear-falhou"),
         (Section::Devices, "pasta"),
         (Section::Appearance, "cor"),
         (Section::Decorations, "cor"),
@@ -1931,9 +2029,173 @@ fn sheets_snapshot() {
                 };
                 let _ = b.app.update(Message::Page(open));
             }
-            assert!(b.app.pages.has_modal(section), "{which}");
+            assert_eq!(b.app.pages.has_modal(section), !which.starts_with("linha"), "{which}");
             let px = b.screenshot();
             std::fs::write(format!("{out}/{}-{which}-{look}-{}x{}.rgba", section.info().id, size.0, size.1), px).unwrap();
+        }
+    }
+    lume_ui::text::set_scale(was);
+}
+
+/// A network that fails with no sheet open says why in its own row, whole, in
+/// either look: the next one is under the words.
+#[test]
+fn a_network_that_fails_says_so_in_its_row() {
+    use cosmic::iced::core::widget::{Id, Operation, operation::Outcome};
+    use lume_settings_core::wifi_connect::Why;
+    struct Texts(Vec<(String, Rectangle)>);
+    impl Operation<Vec<(String, Rectangle)>> for Texts {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Vec<(String, Rectangle)>>)) {
+            on(self);
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_string(), bounds));
+        }
+        fn finish(&self) -> Outcome<Vec<(String, Rectangle)>> {
+            Outcome::Some(self.0.clone())
+        }
+    }
+    let words = [Why::NotAllowed, Why::Other].map(|why| why.words());
+    let read = |which: &str, width: f32| {
+        let mut b = Bench::new(Section::Wifi);
+        b.size.width = width;
+        b.app.pages.stage(Section::Wifi, which);
+        let _ = b.draw();
+        let with = b.operate(Texts(Vec::new())).expect("the page has words");
+        // The same networks, and nothing went wrong.
+        b.app.pages.stage(Section::Wifi, "");
+        let _ = b.draw();
+        (with, b.operate(Texts(Vec::new())).expect("the page has words"))
+    };
+    let on = |texts: &[(String, Rectangle)], says: &str| texts.iter().find(|(text, _)| text == says).map(|(_, bounds)| *bounds);
+    for (which, says, other) in [("linha-permissao", words[0], words[1]), ("linha-falha", words[1], words[0])] {
+        let mut grew = false;
+        // Narrower and narrower, till the words take more than a line.
+        for width in [1100.0, 900.0, 700.0, 600.0, 500.0, 420.0, 360.0] {
+            let (with, without) = read(which, width);
+            assert!(on(&with, other).is_none() && words.iter().all(|w| on(&without, w).is_none()), "{which} {width}");
+            let (name, said) = (on(&with, "CoffeeShopGuestWithoutASingleSpc").expect("its name"), on(&with, says).expect("the words"));
+            let (next, was) = (on(&with, "Library").expect("the next one"), on(&without, "Library").expect("the next one"));
+            assert!(said.y >= name.y + name.height && said.x == name.x, "{which} {width}: {said:?} under {name:?}");
+            assert!(said.width > 0.0 && next.y >= said.y + said.height, "{which} {width}: {next:?} under {said:?}");
+            assert!(next.y >= was.y, "{which} {width}: {next:?}, and {was:?} without the words");
+            if said.height > 1.5 * name.height {
+                assert!(next.y > was.y, "{which} {width}: the list is no taller");
+                grew = true;
+                break;
+            }
+        }
+        assert!(grew, "{which}: the words are never of two lines");
+    }
+}
+
+/// Where the words `of` are in the bar of the new look, from the window's left.
+fn word_in_the_bar(b: &mut Bench, of: &'static str) -> Option<Rectangle> {
+    use cosmic::iced::core::widget::{Id, Operation, operation::Outcome};
+    struct Find(&'static str, Option<Rectangle>);
+    impl Operation<Rectangle> for Find {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Rectangle>)) {
+            on(self);
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if text == self.0 && bounds.y < lume_ui::shell::window::height() {
+                self.1.get_or_insert(bounds);
+            }
+        }
+        fn finish(&self) -> Outcome<Rectangle> {
+            self.1.map_or(Outcome::None, Outcome::Some)
+        }
+    }
+    b.operate(Find(of, None))
+}
+
+/// In the new look back and forward are in the window's corner, by its menu,
+/// on every page and at any width; the title begins with the page. The rest
+/// of the bar is the window's, pressed twice to maximize it, but not an arrow
+/// that leads nowhere.
+#[test]
+fn back_and_forward_are_in_the_corner() {
+    if !widgets::nevoa() {
+        return;
+    }
+    let y = lume_ui::shell::window::height() / 2.0;
+    let press_twice = |b: &mut Bench, x: f32| {
+        let at = Point::new(x, y);
+        b.cursor = mouse::Cursor::Available(at);
+        let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
+        // Its answer is read, and not given to the program: it goes nowhere.
+        let id = b.app.win.expect("window id");
+        let mut messages = Vec::new();
+        let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
+        let twice = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased, mouse::Event::ButtonPressed].map(|e| Event::Mouse(e(mouse::Button::Left)));
+        let _ = ui.update(&twice, b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
+        b.cache = ui.into_cache();
+        messages
+    };
+    for (section, first) in [(Section::Wifi, "Wi-Fi"), (Section::About, "General"), (Section::Displays, "Displays")] {
+        for (width, maximized) in [(900.0, false), (1100.0, false), (2560.0, true)] {
+            let mut b = Bench::new(section);
+            b.size = Size::new(width, 700.0);
+            b.app.maximized = maximized;
+            for lit in [true, false] {
+                b.app.back = if lit { vec![Section::General] } else { Vec::new() };
+                b.app.forward = if lit { vec![Section::Audio] } else { Vec::new() };
+                let _ = b.draw();
+                let case = format!("{section:?} {width} {lit}");
+                for (x, forward) in [(54.5, false), (83.5, false), (86.5, true), (115.5, true)] {
+                    let said = press_twice(&mut b, x);
+                    match (lit, forward) {
+                        (true, false) => assert!(matches!(said[..], [Message::Back, Message::Back]), "{case} {x}: {said:?}"),
+                        (true, true) => assert!(matches!(said[..], [Message::Forward, Message::Forward]), "{case} {x}: {said:?}"),
+                        _ => assert!(said.is_empty(), "{case} {x}: {said:?}"),
+                    }
+                }
+                let title = word_in_the_bar(&mut b, first).expect("the title");
+                assert!((title.x - 274.0).abs() < 0.6, "{case}: {title:?}");
+            }
+            let between = press_twice(&mut b, 200.0);
+            assert!(matches!(between[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{section:?} {width}: {between:?}");
+        }
+    }
+}
+
+/// The bar with its arrows, for who looks: raw RGBA in
+/// `/tmp/lume-settings-folhas/setas-<scene>-<look>-<scale>-<w>x<h>.rgba`.
+#[test]
+#[ignore = "writes images for a person to look at"]
+fn arrows_snapshot() {
+    let out = "/tmp/lume-settings-folhas";
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out).unwrap();
+    let was = lume_ui::text::scale();
+    for scale in [16.0 / 15.0, 1.5] {
+        for dark in [false, true] {
+            for (scene, section, lit, size, letters) in [
+                ("aceso", Section::About, true, (1100.0, 720.0), 1.0),
+                ("apagado", Section::Wifi, false, (900.0, 600.0), 1.0),
+                ("ponteiro", Section::About, true, (900.0, 600.0), 1.0),
+                ("longo", Section::DateTime, true, (900.0, 600.0), 18.0 / 13.0),
+                ("maximizada", Section::About, true, (1920.0, 1040.0), 1.0),
+            ] {
+                lume_ui::text::set_scale(letters);
+                let mut b = Bench::with_look(section, dark);
+                b.app.ctx.look = Look::new(dark, crate::look::parse_hex("#006ECE").unwrap());
+                b.size = Size::new(size.0, size.1);
+                b.app.maximized = scene == "maximizada";
+                b.app.lights.active = true;
+                if lit {
+                    b.app.back = vec![Section::General];
+                }
+                b.scale = scale;
+                if scene == "ponteiro" {
+                    b.cursor = mouse::Cursor::Available(Point::new(69.0, lume_ui::shell::window::height() / 2.0));
+                }
+                let _ = b.draw();
+                let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
+                let px = b.renderer.screenshot(Size::new(w, h), scale, Color::TRANSPARENT);
+                let look = if dark { "escuro" } else { "claro" };
+                std::fs::write(format!("{out}/setas-{scene}-{look}-{scale:.4}-{w}x{h}.rgba"), px).unwrap();
+            }
         }
     }
     lume_ui::text::set_scale(was);
