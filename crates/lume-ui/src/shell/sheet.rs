@@ -11,7 +11,7 @@ use cosmic::widget::container;
 use lume_tokens::Set;
 
 use crate::frame::framed;
-use crate::palette::{FrameColors, Palette, Place, popup_shadow_ceiling, shadow};
+use crate::palette::{FrameColors, Palette, Place, mix_shadow, popup_shadow_ceiling, shadow};
 use crate::relief::{Relief, relief};
 use crate::shell::button;
 use crate::tokens;
@@ -20,7 +20,7 @@ use crate::tokens;
 /// its surface draws with ([`crate::tone::look_for`]).
 pub fn sheet<'a, M: 'a, E: Into<Element<'a, M>>>(palette: Palette, content: impl FnOnce(Palette) -> E) -> Sheet<'a, M> {
     let palette = palette.on_sheet();
-    Sheet { content: content(palette).into(), palette, padding: Padding::ZERO, width: Length::Shrink, corners: None, low: false }
+    Sheet { content: content(palette).into(), palette, padding: Padding::ZERO, width: Length::Shrink, corners: None, low: 0.0 }
 }
 
 /// See [`sheet`].
@@ -31,7 +31,7 @@ pub struct Sheet<'a, M> {
     padding: Padding,
     width: Length,
     corners: Option<f32>,
-    low: bool,
+    low: f32,
 }
 
 impl<'a, M: 'a> Sheet<'a, M> {
@@ -63,8 +63,15 @@ impl<'a, M: 'a> Sheet<'a, M> {
     /// Casting only what a card does, for sheets one under the other, whose
     /// own shadows would add up between them. In `hoje` it is as any other.
     #[must_use]
-    pub fn low(mut self) -> Self {
-        self.low = true;
+    pub fn low(self) -> Self {
+        self.lowered(1.0)
+    }
+
+    /// On its way from a sheet's shadows, at `0`, to a card's, at `1` (see
+    /// [`Sheet::low`]), for one that others come under.
+    #[must_use]
+    pub fn lowered(mut self, t: f32) -> Self {
+        self.low = t;
         self
     }
 
@@ -92,10 +99,10 @@ fn inked<'a, M: 'a>(content: Element<'a, M>, padding: Padding, width: Length, p:
 
 /// The sheet itself: its panel, its line and its shadows.
 pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius: f32, bg: Color) -> Element<'a, M> {
-    framed_as(set, p, content, radius, bg, false)
+    framed_as(set, p, content, radius, bg, 0.0)
 }
 
-fn framed_as<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius: f32, bg: Color, low: bool) -> Element<'a, M> {
+fn framed_as<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius: f32, bg: Color, low: f32) -> Element<'a, M> {
     let (t, c) = (&set.sheet, &p.sheet);
     if !p.nevoa {
         // As the popups are framed: by the glass, or by their card.
@@ -107,7 +114,7 @@ fn framed_as<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius:
     // No rim: over the panel it would be a second line, more opaque than the
     // sheet.
     let frame = FrameColors::line(c.line);
-    let [wide, contact] = cast(set, p, low);
+    let [wide, contact] = part_way(set, p, low);
     framed(content, bg, radius, frame, wide).and_shadow(contact).into()
 }
 
@@ -116,6 +123,15 @@ fn framed_as<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius:
 /// lume-comp takes for shadow.
 pub fn shadows(p: &Palette) -> [Shadow; 2] {
     cast(tokens::now(), p, false)
+}
+
+/// The two shadows of a sheet of `nevoa`, as `low` as [`Sheet::lowered`] has it.
+/// At either end they are only as dark as lume-comp takes for shadow, and so is
+/// all between: going the same way, what they add up to goes that way too, and
+/// going apart it stays under the darker end.
+fn part_way(set: &Set, p: &Palette, low: f32) -> [Shadow; 2] {
+    let [sheet, card] = [false, true].map(|low| cast(set, p, low));
+    [mix_shadow(sheet[0], card[0], low), mix_shadow(sheet[1], card[1], low)]
 }
 
 /// The two shadows of a sheet of `nevoa`, or of a `low` one, a card's: on
@@ -236,6 +252,27 @@ mod tests {
                 let k = shade_share(opacity / set.popup_glass.opacity, ceiling, large, contact);
                 assert!(at_edge(k * large, k * contact) <= ceiling + 1e-4, "dark {dark} at {opacity}");
                 assert_eq!(k == 1.0, opacity >= set.popup_glass.opacity, "as the drawing has them: {opacity}");
+            }
+        }
+    }
+
+    /// Whole at either end, and at no point between them taken for the sheet.
+    #[test]
+    fn a_sheet_on_its_way_down_casts_only_shadows() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            for opacity in [0.2, 0.4, 0.55, set.popup_glass.opacity, 1.0] {
+                let p = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
+                let glass = p.with_popup_material(Some(opacity)).popup_look_of(&set, p.popup_tone());
+                let ceiling = popup_shadow_ceiling(glass.glass.expect("glass").opacity);
+                let [sheet, card] = [false, true].map(|low| cast(&set, &glass, low));
+                assert_eq!((part_way(&set, &glass, 0.0), part_way(&set, &glass, 1.0)), (sheet, card));
+                for step in 0..=100 {
+                    let [wide, contact] = part_way(&set, &glass, step as f32 / 100.0).map(|s| s.color.a);
+                    assert!(at_edge(wide, contact) <= ceiling + 1e-4, "dark {dark} at {opacity}, {step} %: {wide} {contact}");
+                }
+                let half = part_way(&set, &glass, 0.5)[0];
+                assert!((half.blur_radius - (sheet[0].blur_radius + card[0].blur_radius) / 2.0).abs() < 1e-3);
             }
         }
     }

@@ -755,7 +755,7 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow {
+pub(crate) fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow {
     if t <= 0.0 {
         return a;
     }
@@ -795,6 +795,11 @@ fn mix_relief(a: Relief, b: Relief, t: f32) -> Relief {
             }
         },
     }
+}
+
+/// `ink` no fainter than `least`, and as it is where that is less.
+pub fn no_fainter(ink: Color, least: f32) -> Color {
+    Color { a: ink.a.max(least), ..ink }
 }
 
 /// `top` laid over `base`, both translucent: what the two make together.

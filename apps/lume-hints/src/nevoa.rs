@@ -19,6 +19,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, Length, Padding, Pixels, Point, Rectangle, Shadow, Size, Vector, window,
 };
 use cosmic::widget::{self, container};
+use lume_ui::frame;
 use lume_ui::palette::Palette;
 use lume_ui::relief::{self, Relief};
 use lume_ui::shell::button;
@@ -204,6 +205,13 @@ struct Look {
     line: Option<(f32, Color)>,
 }
 
+/// Of a line around something: into it, where another one is right by it, or out of it.
+#[derive(Clone, Copy)]
+enum Side {
+    In,
+    Out,
+}
+
 impl Draw<'_> {
     fn hints(&mut self, canvas: &HintsCanvas) {
         let (t, p) = (&tokens::now().hint, self.p);
@@ -218,6 +226,7 @@ impl Draw<'_> {
                 let at = Rectangle::new(Point::new(x, y), Size::new(rect.w as f32, rect.h as f32));
                 if let Some(at) = at.intersection(&Rectangle::with_size(self.size)) {
                     self.outlined(at, t.radius, Some(p.control.chosen), (t.line_w, p.accent));
+                    self.wire(at, t.radius, t.line_w, Side::Out);
                 }
             }
         }
@@ -278,6 +287,7 @@ impl Draw<'_> {
                                 Some(p.control.chosen),
                                 (t.cell_line_w, p.accent),
                             );
+                            self.wire(cell.shrink(1.0), t.radius, t.cell_line_w, Side::In);
                             Look { plate: p.accent, ink: p.control.on_accent, line: None }
                         } else {
                             Look { plate: p.sheet.solid, ink: p.fg, line: Some((t.key_line_w, p.sheet.line)) }
@@ -301,6 +311,8 @@ impl Draw<'_> {
         let cell = at(row, col);
         self.outlined(cell, t.radius, Some(p.control.chosen), (t.parts_line_w, p.accent));
         self.lines(cell, (SUBGRID_KEYS.len(), SUBGRID_KEYS[0].len()), t.parts_line_w, p.accent);
+        // Over those, which would cut it where they meet the edge.
+        self.wire(cell, t.radius, t.parts_line_w, Side::In);
         let part = Size::new(cell.width / SUBGRID_KEYS[0].len() as f32, cell.height / SUBGRID_KEYS.len() as f32);
         for (r, keys) in SUBGRID_KEYS.iter().enumerate() {
             for (c, key) in keys.iter().enumerate() {
@@ -381,6 +393,26 @@ impl Draw<'_> {
         self.quad(at.expand(width), Border { radius: (radius + width).into(), width, color }, Color::TRANSPARENT);
     }
 
+    /// A wire along the line `width` wide around `at` ([`Draw::outlined`]), in what is written on the
+    /// accent: over a window as light as the one, or as dark, the other is seen. One pixel of the
+    /// screen, on its grid, next to the last one the line touches.
+    fn wire(&mut self, at: Rectangle, radius: f32, width: f32, side: Side) {
+        let px = frame::physical_px(self.scale);
+        let grid = |v: f32| frame::on_grid(v, self.scale);
+        let line = at.expand(width);
+        let (x, y) = (grid(line.x), grid(line.y));
+        let line = Rectangle { x, y, width: grid(line.x + line.width) - x, height: grid(line.y + line.height) - y };
+        // From the line's outer edge to the wire's.
+        let out = match side {
+            Side::Out => px,
+            Side::In => -(width * self.scale - 0.001).ceil() * px,
+        };
+        let bounds = if out > 0.0 { line.expand(out) } else { line.shrink(-out) };
+        let border =
+            Border { radius: (radius + width + out).max(0.0).into(), width: px, color: self.p.control.on_accent };
+        self.quad(bounds, border, Color::TRANSPARENT);
+    }
+
     /// Those between the `rows` and the `cols` of `at`. They are seen through, so where two of them
     /// cross only one is drawn: the ones across go from one upright to the next.
     fn lines(&mut self, at: Rectangle, (rows, cols): (usize, usize), width: f32, color: Color) {
@@ -427,6 +459,33 @@ mod tests {
         let room = room();
         assert_eq!(margin + room.bottom as i32, HUD_BOTTOM as i32);
         assert_eq!(size.height, tokens::now().hint.bar_h + room.top + room.bottom);
+    }
+
+    /// The line and its wire at 4.5:1 on each other, which is what is seen over a colour between the
+    /// two; over a white window and over a black one, a picked cell's veil on it or not, one of them
+    /// at 3:1. In both themes, in the factory's accent and in one that was picked.
+    #[test]
+    fn a_line_and_its_wire_are_told_apart() {
+        use lume_ui::palette::{contrast, over};
+        if !on() {
+            return;
+        }
+        for dark in [true, false] {
+            let factory = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+            let own = Palette::new(dark, factory, 1.0);
+            let picked = Palette::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+            for p in [own, picked] {
+                let apart = contrast(p.accent, p.control.on_accent);
+                assert!(apart >= 4.5, "dark {dark}, {:?}: {apart:.2}", p.accent);
+                for window in [Color::WHITE, Color::BLACK] {
+                    let veil = p.control.chosen;
+                    for under in [window, over(window, veil, veil.a)] {
+                        let seen = contrast(p.accent, under).max(contrast(p.control.on_accent, under));
+                        assert!(seen >= 3.0, "dark {dark}, {:?} on {under:?}: {seen:.2}", p.accent);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

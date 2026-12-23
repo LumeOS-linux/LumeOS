@@ -7,17 +7,17 @@
 //!
 //! No blur and nothing measured on screen: the picture is read from its file,
 //! once, and the veil is as strong as its worst part under the text needs.
+//! Here, and not in the bar, for the Settings app draws the bar small.
 
 use cosmic::iced::Color;
-use lume_ui::palette::{BarColors, contrast, mix};
-use lume_ui::tokens::{self, Pair};
 
-/// The least contrast of the bar's text.
-pub const READS: f64 = 4.5;
+use crate::palette::{BarColors, READS, SEEN, contrast, mix};
+use crate::tokens::{self, Pair};
 
-/// And of a sign that is fainter for being off, or that says something by its
-/// colour.
-pub const SEEN: f64 = 3.0;
+/// The bar, the letter in it, and the layer of the veil, as tall as they are.
+pub const BAR_H: f32 = 38.0;
+pub const FONT_PX: f32 = 12.5;
+pub const SCRIM_H: f32 = 88.0;
 
 /// The veil's gradient, as drawn: where, down the layer, and how much of it
 /// is left.
@@ -31,7 +31,7 @@ fn left_at(y: f32) -> f32 {
 
 /// The foot of the bar's text, down the veil's layer.
 fn foot() -> f32 {
-    (crate::BAR_H + crate::FONT_PX) / 2.0 / crate::SCRIM_H
+    (BAR_H + FONT_PX) / 2.0 / SCRIM_H
 }
 
 /// The veil over the wallpaper: the `drawn` one, that strong at its top and
@@ -100,7 +100,7 @@ impl Hard {
             let c = bar.get(light);
             // As the veil leaves them: a white one hides less of a pure blue
             // than of the gray as light as it.
-            let reads = |s: &[u8; 3]| contrast(c.ink, veiled(color(*s), c, tokens::now().bar.veil_opacity));
+            let reads = |s: &[u8; 3]| contrast(c.ink, veiled(of_bytes(*s), c, tokens::now().bar.veil_opacity));
             let mut all: Vec<_> = seen.iter().map(|s| (reads(s), *s)).collect();
             all.sort_by(|a, b| a.0.total_cmp(&b.0));
             all.get(all.len() / 20).map(|(_, s)| *s)
@@ -109,11 +109,11 @@ impl Hard {
     }
 
     fn for_ink(&self, light: bool) -> Color {
-        color(if light { self.light } else { self.dark })
+        of_bytes(if light { self.light } else { self.dark })
     }
 }
 
-fn color(c: [u8; 3]) -> Color {
+fn of_bytes(c: [u8; 3]) -> Color {
     Color::from_rgb8(c[0], c[1], c[2])
 }
 
@@ -164,7 +164,7 @@ pub struct Backing {
     pub hover: Color,
     pub ws_on: Color,
     /// How faint the ink can be: of a text, and of a sign that is off
-    /// (`kit::no_fainter`).
+    /// ([`crate::palette::no_fainter`]).
     pub text: f32,
     pub sign: f32,
     /// The ink, and what is under the text at both ends of the wallpaper.
@@ -212,7 +212,7 @@ impl Ask {
         };
         // Both ends of the wallpaper: on a black one a faint light ink reads
         // less than on one a little lighter.
-        let ends = [wall.light, wall.dark].map(|w| veiled(color(w), c, veil.under_text()));
+        let ends = [wall.light, wall.dark].map(|w| veiled(of_bytes(w), c, veil.under_text()));
         let ink = |want: f64| least(|a| ends.iter().all(|g| contrast(mix(*g, c.ink, a), *g) >= want));
         Backing {
             light,
@@ -233,7 +233,7 @@ mod tests {
     use super::*;
 
     fn bar() -> Pair<BarColors> {
-        crate::Look::new(false, Color::BLACK, 1.0).bar
+        crate::palette::Palette::new(false, Color::BLACK, 1.0).bar
     }
 
     fn ask(wall: Option<Hard>) -> Ask {
@@ -245,7 +245,7 @@ mod tests {
         let pair = bar();
         let c = pair.get(b.light);
         for s in seen {
-            let under = veiled(color(*s), c, b.veil.under_text());
+            let under = veiled(of_bytes(*s), c, b.veil.under_text());
             let on = |p: Color| mix(under, Color { a: 1.0, ..p }, p.a);
             for (state, ground) in
                 [("at rest", under), ("open", on(b.on)), ("under the pointer", on(b.hover)), ("the desk in use", on(b.ws_on))]
@@ -253,7 +253,7 @@ mod tests {
                 let r = contrast(c.ink, ground);
                 assert!(r >= READS - 0.01, "{what}, {s:?}, {state}: {r:.2} with {b:?}");
             }
-            let look = crate::Look::new(b.light, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+            let look = crate::palette::Palette::new(b.light, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
             for color in [look.danger, look.accent] {
                 for p in [Color { a: 0.0, ..b.on }, b.on, b.hover, b.ws_on] {
                     let r = contrast(b.mark(color), on(p));
@@ -267,7 +267,7 @@ mod tests {
                 (t.ws_empty, b.text, READS),
                 (c.ink_2.a, b.sign, SEEN),
             ] {
-                let ink = crate::surfaces::kit::no_fainter(Color { a: own, ..c.ink }, least);
+                let ink = crate::palette::no_fainter(Color { a: own, ..c.ink }, least);
                 let r = contrast(mix(under, Color { a: 1.0, ..ink }, ink.a), under);
                 assert!(ink.a >= own && r >= want - 0.02, "{what}, {s:?}, ink at {own}: {r:.2}, not {want}, with {b:?}");
             }
@@ -288,7 +288,7 @@ mod tests {
     /// Whatever the wallpaper, the veil on or off, and the ink picked or not.
     #[test]
     fn the_bar_reads_on_any_flat_wallpaper() {
-        if !crate::surfaces::kit::nevoa() {
+        if !tokens::now().nevoa() {
             return;
         }
         for s in colors() {
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn the_bar_reads_on_a_wallpaper_half_black_half_white_and_on_one_it_cannot_read() {
-        if !crate::surfaces::kit::nevoa() {
+        if !tokens::now().nevoa() {
             return;
         }
         let halves: Vec<[u8; 3]> = (0..100).map(|i| if i < 50 { [0; 3] } else { [255; 3] }).collect();
@@ -326,7 +326,7 @@ mod tests {
     /// open item keeps the plate of the ink's colour.
     #[test]
     fn where_it_reads_already_nothing_is_added() {
-        if !crate::surfaces::kit::nevoa() {
+        if !tokens::now().nevoa() {
             return;
         }
         for (v, light) in [(20, true), (240, false)] {

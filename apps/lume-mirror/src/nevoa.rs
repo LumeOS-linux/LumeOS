@@ -67,6 +67,7 @@ pub fn notice<'a, M: Clone + 'static>(
     // One that is too long would push the last words out.
     let name = view::short(who.name, NAME_MOST);
     let (title, text) = notice.words(Who { name: &name, ..who });
+    let text = last_two_together(text);
     let title = ui_text::text(title, Style::Title2)
         .font(cosmic::iced::Font { weight: Style::Title3.emphasized_weight(), ..Style::Title2.font() })
         .align_x(Alignment::Center)
@@ -96,6 +97,11 @@ pub fn notice<'a, M: Clone + 'static>(
     .padding([0.0, SIDE])
     .center(Length::Fill);
     appear(block, alpha, 0.0, 1.0)
+}
+
+/// So that a line that breaks does not leave one word alone in the next.
+fn last_two_together(text: String) -> String {
+    text.rsplit_once(' ').map(|(start, last)| format!("{start}\u{a0}{last}")).unwrap_or(text)
 }
 
 /// What the notices are on, `share` of itself: as clear as the windows' glass
@@ -297,7 +303,7 @@ mod tests {
         let wide = |s: &str| ui_text::width(s, Style::Body.font(), Style::Body.size());
         for notice in [Why::Away, Why::Shizuku, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
             // As they are laid out: a line takes the words that fit.
-            let (_, text) = notice.words(who);
+            let text = last_two_together(notice.words(who).1);
             let mut lines = vec![String::new()];
             for word in text.split(' ') {
                 let line = lines.last_mut().unwrap();
@@ -305,6 +311,7 @@ mod tests {
                 if wide(&longer) <= BLOCK_W { *line = longer } else { lines.push(word.to_string()) }
             }
             assert!(lines.len() <= 2, "{lines:?}");
+            assert!(lines.last().unwrap().contains([' ', '\u{a0}']), "a word alone: {lines:?}");
         }
     }
 

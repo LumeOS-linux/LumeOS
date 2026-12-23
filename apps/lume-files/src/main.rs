@@ -714,8 +714,8 @@ pub enum Message {
     PathInput(String),
     PathComplete,
     PathPick(usize),
-    /// The pointer moved on a suggestion: it is the one picked, as with ↑/↓.
-    PathPoint(usize),
+    /// The suggestion under the pointer, if any: lit, and Enter does not go there.
+    PathPoint(Option<usize>),
     PathSubmit,
     PathListed(u64, PathBuf, Vec<String>),
     Mount(MounterKey, MounterItem),
@@ -2085,9 +2085,9 @@ impl App {
                     return Task::batch(tasks);
                 }
             }
-            Message::PathPoint(i) => {
+            Message::PathPoint(line) => {
                 if let Some(edit) = &mut self.path_edit {
-                    edit.pointed = Some(i);
+                    edit.pointed = line;
                 }
             }
             Message::PathPick(i) => {
@@ -4306,7 +4306,8 @@ impl App {
         let eff = self.effective_layout();
         let content_w = self.content_w();
         let cols = self.columns();
-        let inset = view::rows_inset(self.tab().view, self.header_h());
+        // In sight is also clear of what says what is selected.
+        let inset = view::rows_inset(self.tab().view, self.header_h()) + view::selection_clear();
         let tab = self.tab_mut();
         let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
@@ -5416,7 +5417,7 @@ impl Application for App {
             // The new one leaves the window's buttons in sight, and is solid.
             let right = if new { self.window_w - self.window_buttons_x() } else { 0.0 };
             let field = widget::container(edit.field()).height(field_h);
-            let field = if new { field.class(view::fill(view::content_bg)) } else { field };
+            let field = if new { field.class(view::fill_rounded(view::content_bg, lume_ui::tokens::now().field.radius)) } else { field };
             let mut col = widget::column::with_capacity(2).push(field);
             if let Some(list) = edit.list_view() {
                 col = col.push(list);
