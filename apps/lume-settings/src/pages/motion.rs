@@ -2821,9 +2821,6 @@ mod tests {
 
     use super::*;
 
-    /// Before, the dot was kept by the playhead's place alone: at rest
-    /// (`t = 1`) a new curve redrew the plot and left the dot where the old
-    /// curve ended (off the new one) until the next play.
     #[test]
     fn a_stored_style_is_the_effect_lume_comp_makes_of_it() {
         let made: Vec<usize> = STYLES.iter().map(|s| effect_of(s)).collect();
@@ -2835,6 +2832,9 @@ mod tests {
         }
     }
 
+    /// Before, the dot was kept by the playhead's place alone: at rest
+    /// (`t = 1`) a new curve redrew the plot and left the dot where the old
+    /// curve ended (off the new one) until the next play.
     #[test]
     fn the_dot_is_drawn_again_when_the_curve_changes_at_rest() {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));

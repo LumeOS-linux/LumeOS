@@ -201,7 +201,7 @@ async fn send(req: String) {
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let mut page = Page {
-            tab: if shown(Unread::Focus) { Tab::Focus } else { Tab::Decorations },
+            tab: Tab::Focus,
             focus: FocusConfig::load(&ctx.store),
             window_modes: WINDOW_MODES.iter().map(|s| (*s).to_string()).collect(),
             sandbox_focused: SandboxWin::Files,
@@ -606,6 +606,11 @@ impl Page {
         Task::none()
     }
 
+    /// The tab there is to see: the look may change with the page open.
+    fn tab(&self) -> Tab {
+        if shown(Unread::Focus) { self.tab } else { Tab::Decorations }
+    }
+
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let mut items: Vec<Element<'a, Msg>> = Vec::new();
@@ -613,7 +618,7 @@ impl Page {
         if shown(Unread::Focus) {
             items.push(self.tab_switcher(look));
         }
-        match self.tab {
+        match self.tab() {
             Tab::Focus => items.extend(self.focus_blocks(look)),
             Tab::Decorations => items.extend(self.decorations_blocks(ctx)),
         }
@@ -799,7 +804,13 @@ impl Page {
         if is_lume {
             appearance_rows.push(switch_row(
                 crate::widgets::said("Window titlebars (macOS SSD)", "Window titlebars"),
-                Some("Draw native LumeOS titlebars with traffic-light controls on windows".into()),
+                Some(
+                    crate::widgets::said(
+                        "Draw native LumeOS titlebars with traffic-light controls on windows",
+                        "Draw LumeOS titlebars, with their buttons, on every window",
+                    )
+                    .into(),
+                ),
                 c.ssd_enabled,
                 Msg::SsdEnabled,
                 look,
@@ -1016,7 +1027,7 @@ impl Page {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        if self.tab == Tab::Focus && self.sandbox_pending.is_some() {
+        if self.tab() == Tab::Focus && self.sandbox_pending.is_some() {
             lume_ui::anim::frames().map(|_| Msg::SandboxFrame)
         } else {
             Subscription::none()
