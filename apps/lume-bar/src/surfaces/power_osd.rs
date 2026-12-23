@@ -149,7 +149,7 @@ impl PlateOf {
 
 impl PickerColors {
     pub(super) fn from_look(look: &Look) -> Self {
-        if super::volume_osd::nevoa() {
+        if kit::nevoa() {
             return Self::of_nevoa(look);
         }
         Self::of_today(look)

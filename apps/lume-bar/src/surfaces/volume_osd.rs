@@ -41,9 +41,19 @@ const BAR_THICK: f32 = 5.5;
 const VAL_W: f32 = 38.0;
 /// Gap below the 32 px topbar (aligns with Dynamic Island expanded `top: 38px`).
 const GAP: f32 = 6.0;
-/// Room for the shadow around and below the card.
+/// Room for the shadow around and below the card, until the new look:
+/// [`room`].
 const BLEED: f32 = 32.0;
 const BLEED_BELOW: f32 = 36.0;
+/// From the layer to the screen's right edge, in the corner.
+const CORNER: f32 = 12.0;
+
+/// Room at the card's sides for its shadow, and under it: the new look's
+/// sheet casts what the other cards' do.
+fn room() -> (f32, f32) {
+    if super::kit::nevoa() { super::bleed() } else { (BLEED, BLEED_BELOW) }
+}
+
 /// How long it stays after the last change (800 since 2026-11-26).
 const HOLD: Duration = Duration::from_millis(800);
 /// A starting shell reads the first volume as a change from 0: nothing
@@ -195,12 +205,14 @@ impl Osd {
         if !self.shown_on(&screen.name) {
             return Geometry { anchor: Anchor::TOP | Anchor::LEFT, margin: (top, 0, 0, 0), size: (1, 1) };
         }
-        let w = (CARD_W + 2.0 * BLEED).ceil();
-        let h = (GAP + CARD_H + BLEED_BELOW).ceil();
+        let (side, below) = room();
+        let w = (CARD_W + 2.0 * side).ceil();
+        let h = (GAP + CARD_H + below).ceil();
         if !self.corner_hud {
             Geometry { anchor: Anchor::TOP, margin: (top, 0, 0, 0), size: (w as u32, h as u32) }
         } else {
-            let right = 12;
+            // The card stays where it is, however wide its shadow's room.
+            let right = (CORNER + BLEED - side).round() as i32;
             Geometry { anchor: Anchor::TOP | Anchor::RIGHT, margin: (top, right, 0, 0), size: (w as u32, h as u32) }
         }
     }
@@ -305,7 +317,7 @@ pub(super) fn card<'a, M: 'static>(
     level: f32,
     muted: bool,
 ) -> Element<'a, M> {
-    if nevoa() {
+    if super::kit::nevoa() {
         return nevoa_card(osd, fallback_look, opacity, symbol, level, muted);
     }
     if let Some(g) = fallback_look.glass {
@@ -367,8 +379,9 @@ pub(super) fn card<'a, M: 'static>(
 fn placed<'a, M: 'static>(osd: &Osd, opacity: f32, capsule: impl Into<Element<'a, M>>) -> Element<'a, M> {
     let (dy, sc) = osd.motion_offset_scale(opacity);
     let capsule = widget::motion(capsule).opacity(opacity).scale(sc).offset(Vector::new(0.0, dy));
+    let (side, _) = room();
     container(capsule)
-        .padding(Padding { top: GAP, right: BLEED, bottom: 0.0, left: BLEED })
+        .padding(Padding { top: GAP, right: side, bottom: 0.0, left: side })
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
@@ -425,12 +438,6 @@ fn glass_card<'a, M: 'static>(
     let capsule =
         lume_ui::frame::framed(content, g.card, CARD_H / 2.0, look.card.frame, g.contact[0]).and_shadow(g.contact[1]).lens(g.tone);
     placed(osd, opacity, capsule)
-}
-
-/// Whether the four on-screen displays draw the new look: asked here and
-/// nowhere else in them. It goes with today's drawing.
-pub(super) fn nevoa() -> bool {
-    lume_ui::tokens::now().nevoa()
 }
 
 /// The SVG of the symbols of [`symbol`], as everywhere else in the bar.
@@ -666,6 +673,23 @@ mod tests {
         assert_eq!(icon_of(speaker(0.48, true)), "speaker_slash_fill");
         assert_eq!(icon_of(symbol::SUN_MAX_FILL), "sun_max_fill");
         assert!(crate::symbols::bytes("sun_max_fill").is_some());
+    }
+
+    #[test]
+    fn the_layer_has_room_for_the_shadow_and_the_card_stays_put() {
+        let (side, below) = room();
+        let set = lume_ui::tokens::now();
+        if set.nevoa() {
+            assert!(side >= set.sheet.shadow_blur && below >= set.sheet.shadow_blur + set.sheet.shadow_y);
+        } else {
+            assert_eq!((side, below), (32.0, 36.0));
+        }
+        let mut osd = asked(Instant::now());
+        let screen = Screen { name: "DP-1".into(), bar: true, ..Default::default() };
+        assert_eq!(osd.geometry(&screen).size, ((CARD_W + 2.0 * side) as u32, (GAP + CARD_H + below) as u32));
+        osd.set_island_hud(false);
+        // 44 from the card to the screen's edge, in both looks.
+        assert_eq!(osd.geometry(&screen).margin.1 as f32 + side, 44.0);
     }
 
     #[test]
