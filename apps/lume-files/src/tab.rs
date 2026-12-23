@@ -1300,6 +1300,12 @@ impl Tab {
         }
         self.loading = false;
         self.motion.scanned();
+        // `rescan` keeps by path what was chosen then. What was chosen since
+        // is known by its place, which is of the listing that goes now.
+        if self.select_after_scan.is_empty() {
+            self.select_after_scan = self.selected_paths();
+        }
+        let cursor = self.cursor.and_then(|pos| self.path_at(pos));
         // A rescan of the same folder (a file changed, an operation ended)
         // keeps the thumbnails of the files that did not change (including
         // items inside restored expanded folders), instead of flashing back
@@ -1349,6 +1355,11 @@ impl Tab {
 
         let reqs = self.sync_restored_expanded();
         self.refilter();
+        // The first of many chosen is the cursor for want of the one that was.
+        if let Some(pos) = cursor.and_then(|path| self.selected.iter().copied().find(|&p| self.path_at(p).as_ref() == Some(&path))) {
+            self.cursor = Some(pos);
+            self.anchor = self.cursor;
+        }
         if !self.has_loading_folders() {
             self.pending_thumbs.clear();
         }
@@ -2231,6 +2242,41 @@ pub(crate) mod tests {
             dir_size: DirSize::NotDirectory,
             state: ItemState::default(),
         }
+    }
+
+    fn listed(tab: &mut Tab, names: &[&str]) {
+        let items: Vec<_> = names.iter().map(|n| fake_item(&format!("/tmp/{n}"), n, false, 1, "text/plain")).collect();
+        let dates = vec![String::new(); items.len()];
+        let scan =
+            Scan { tab: 1, scan_gen: tab.scan_gen, items, modified: dates.clone(), modified_full: dates, free: None };
+        tab.scanned(scan, Columns::default());
+    }
+
+    /// A file comes in while another is being chosen: the one chosen stays so,
+    /// not the one that is in its place now.
+    #[test]
+    fn what_is_chosen_while_the_folder_is_listed_anew_is_kept_by_its_name() {
+        let path = |n: &str| PathBuf::from(format!("/tmp/{n}"));
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/tmp")), View::List);
+        listed(&mut tab, &["b", "c", "d"]);
+        tab.click(0, false, false);
+        let _ = tab.rescan();
+        tab.click(1, false, false);
+        listed(&mut tab, &["a", "b", "c", "d"]);
+        assert_eq!((tab.selected_paths(), tab.cursor), (vec![path("c")], Some(2)));
+        // The last chosen of many is still the one the keys go from.
+        tab.click(3, true, false);
+        tab.click(1, true, false);
+        tab.click(2, true, true);
+        let _ = tab.rescan();
+        listed(&mut tab, &["b", "c", "d"]);
+        assert_eq!(tab.cursor, Some(1));
+        assert_eq!(tab.selected_paths(), [path("b"), path("c"), path("d")]);
+        // And nothing chosen stays nothing.
+        let _ = tab.rescan();
+        tab.clear_selection();
+        listed(&mut tab, &["b"]);
+        assert!(tab.selected.is_empty());
     }
 
     #[test]

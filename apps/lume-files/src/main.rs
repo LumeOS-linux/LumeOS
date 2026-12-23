@@ -5035,9 +5035,6 @@ impl Application for App {
             // Its popup goes with it.
             return self.update(Message::MenuClose);
         }
-        if self.quick_look.take().is_some() {
-            return Task::none();
-        }
         if self.columns_dialog.is_some() {
             return self.update(Message::ColumnsDialog(false));
         }
@@ -5046,6 +5043,10 @@ impl Application for App {
         }
         if self.ops.has_dialog() {
             return self.ops.cancel_dialog();
+        }
+        // Under the dialogs: what it asks before deleting is over it.
+        if self.quick_look.take().is_some() {
+            return Task::none();
         }
         if self.bookmark_rename.take().is_some() {
             return Task::none();
@@ -5945,8 +5946,11 @@ mod args_tests {
         let _ = look.app.update(Message::Key(Modifiers::SHIFT, Key::Named(Named::Delete)));
         assert!(look.app.ops.has_dialog() && look.app.look_next.is_some());
         let _ = look.app.on_escape();
+        assert!(!look.app.ops.has_dialog(), "Escape gives up the question");
         look.scan();
         assert_eq!(look.shown(), Some("a"));
+        let _ = look.app.on_escape();
+        assert_eq!(look.shown(), None);
     }
 
     fn a_places_menu() -> places::BookmarkMenu {
