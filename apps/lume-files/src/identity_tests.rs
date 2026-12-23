@@ -671,6 +671,7 @@ fn a_press_is_of_the_file_it_was_on() {
             assert_eq!(sim.app.menu.is_some(), button == mouse::Button::Right, "{view:?} {button:?}");
 
             // It is gone meanwhile: nothing is chosen in its place.
+            drop(sim);
             let mut sim = Sim::new(view, false);
             let (name, at) = sim.middle();
             sim.point(at);
