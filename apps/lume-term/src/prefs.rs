@@ -601,7 +601,7 @@ impl App {
             ),
             lume_switch_row(
                 "Bottom Status Bar",
-                Some(Cow::Borrowed("Directory, pane count, font, grid size, and encoding")),
+                Some(Cow::Borrowed("Directory, pane count, font, and grid size")),
                 self.lume.show_status_bar,
                 |v| Message::Prefs(PrefsMsg::ShowStatusBar(v)),
                 palette_look,
