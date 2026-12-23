@@ -14,6 +14,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, mouse}
 use cosmic::widget;
 
 use crate::Message;
+use crate::look::{self, Act};
 use crate::viewprefs::{Column, Columns, Place};
 
 /// Compact macOS Finder View Options inspector width.
@@ -67,6 +68,8 @@ pub struct ColumnsDialog {
 pub enum Outcome {
     Folder(PathBuf, Columns),
     Defaults(Columns, Option<PathBuf>),
+    /// The trash's columns, or Recents'.
+    Place(Place, Columns),
 }
 
 impl ColumnsDialog {
@@ -134,6 +137,9 @@ impl ColumnsDialog {
                 self.banner = false;
             }
             Event::Close => {
+                if matches!(self.place, Place::Trash | Place::Recent) {
+                    return Some(Outcome::Place(self.place, self.cols));
+                }
                 return Some(match (&self.folder, self.only_this_folder) {
                     (Some(dir), true) => Outcome::Folder(dir.clone(), self.cols),
                     _ => Outcome::Defaults(self.cols, self.folder.clone()),
@@ -157,9 +163,14 @@ impl ColumnsDialog {
         let theme = cosmic::theme::active();
         let dark = theme.cosmic().is_dark;
         let fg: Color = theme.cosmic().on_bg_color().into();
-        let subtle = Color { a: if dark { 0.56 } else { 0.52 }, ..fg };
+        let new = look::nevoa();
+        let p = look::palette();
+        let fg = if new { p.fg } else { fg };
+        let subtle = if new { p.fg_subtle } else { Color { a: if dark { 0.56 } else { 0.52 }, ..fg } };
         let accent: Color = theme.cosmic().accent_color().into();
-        let divider_c = if dark {
+        let divider_c = if new {
+            p.control.line
+        } else if dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.09)
         } else {
             Color::from_rgba(0.0, 0.0, 0.0, 0.08)
@@ -222,6 +233,20 @@ impl ColumnsDialog {
             ..Default::default()
         })));
 
+        let header: Element<'_, Message> = if new {
+            widget::container(
+                widget::row::with_capacity(2)
+                    .push(lume_ui::text::headline("Visible Columns").width(Length::Fill))
+                    .push(look::close_button(ev(Event::Close)))
+                    .align_y(Alignment::Center),
+            )
+            .center_y(44)
+            .padding([0.0, 8.0, 0.0, 16.0])
+            .into()
+        } else {
+            header.into()
+        };
+
         let hairline = move || -> Element<'_, Message> {
             widget::container(widget::Space::new())
                 .width(Length::Fill)
@@ -233,6 +258,7 @@ impl ColumnsDialog {
                 .into()
         };
 
+        let pad_x = if new { 16.0 } else { 14.0 };
         let mut body = widget::column::with_capacity(8).push(header).push(hairline());
 
         // ---- Optional folder scope section (macOS Finder style) ----
@@ -244,7 +270,7 @@ impl ColumnsDialog {
             let scope_row = widget::mouse_area(
                 widget::container(
                     widget::row::with_children(vec![
-                        mac_checkbox(self.only_this_folder, false, accent, dark),
+                        if new { look::tick(self.only_this_folder, "", |on| Message::ColumnsDialogEvent(Event::OnlyThisFolder(on))) } else { mac_checkbox(self.only_this_folder, false, accent, dark) },
                         lume_ui::text::body(scope_label)
                             .wrapping(Wrapping::None)
                             .class(cosmic::style::Text::Color(fg))
@@ -253,7 +279,7 @@ impl ColumnsDialog {
                     .spacing(9)
                     .align_y(Alignment::Center),
                 )
-                .padding([10.0, 14.0])
+                .padding([10.0, pad_x])
                 .width(Length::Fill),
             )
             .interaction(mouse::Interaction::Pointer)
@@ -266,7 +292,7 @@ impl ColumnsDialog {
             lume_ui::text::styled("Show Columns:", lume_ui::text::Style::Subheadline, true)
                 .class(cosmic::style::Text::Color(subtle)),
         )
-        .padding(Padding { top: 10.0, right: 14.0, bottom: 4.0, left: 14.0 });
+        .padding(Padding { top: 10.0, right: pad_x, bottom: 4.0, left: pad_x });
 
         let cols: Vec<Column> = self.cols.configurable(self.place).collect();
         let rows_n = cols.len();
@@ -275,13 +301,13 @@ impl ColumnsDialog {
         // Fixed "Name" column row (always checked, gently dimmed like Finder).
         let name_row = widget::container(
             widget::row::with_children(vec![
-                mac_checkbox(true, true, accent, dark),
+                if new { lume_ui::shell::checkbox::checkbox(true, p).view() } else { mac_checkbox(true, true, accent, dark) },
                 lume_ui::text::body("Name")
                     .class(cosmic::style::Text::Color(subtle))
                     .width(Length::Fill)
                     .into(),
                 lume_ui::text::styled("Always", lume_ui::text::Style::Caption, false)
-                    .class(cosmic::style::Text::Color(Color { a: 0.42, ..fg }))
+                    .class(cosmic::style::Text::Color(if new { p.control.ink_3 } else { Color { a: 0.42, ..fg } }))
                     .into(),
             ])
             .spacing(9)
@@ -327,7 +353,7 @@ impl ColumnsDialog {
                 .spacing(8)
                 .align_y(Alignment::Center),
         )
-        .padding([12.0, 14.0])
+        .padding([12.0, pad_x])
         .width(Length::Fill);
 
         body = body.push(footer);
@@ -363,7 +389,7 @@ impl ColumnsDialog {
         let down_btn = reorder_button(DOWN_SVG, can_down, reorder_alpha, fg, ev(Event::MoveDown(col)));
 
         let row_line = widget::row::with_children(vec![
-            mac_checkbox(on, false, accent, dark),
+            if look::nevoa() { look::tick(on, "", move |on| Message::ColumnsDialogEvent(Event::Toggle(col, on))) } else { mac_checkbox(on, false, accent, dark) },
             lume_ui::text::body(col.label())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(if on { fg } else { subtle }))
@@ -380,6 +406,9 @@ impl ColumnsDialog {
             .padding([0.0, 6.0, 0.0, 8.0])
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                if look::nevoa() {
+                    return look::object(dragging, target, hovered);
+                }
                 let bg = if dragging {
                     Some(Background::Color(Color { a: 0.12, ..accent }))
                 } else if hovered {
@@ -472,6 +501,9 @@ fn reorder_button<'a>(
 }
 
 fn secondary_pill<'a>(label: &'static str, msg: Message, fg: Color, dark: bool) -> Element<'a, Message> {
+    if look::nevoa() {
+        return look::new_button(label, Act::Plain, Some(msg));
+    }
     // macOS Tahoe capsule secondary button (30 px height, full pill radius).
     let base = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.11) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.08) };
     let hover = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.18) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.14) };
@@ -506,6 +538,9 @@ fn secondary_pill<'a>(label: &'static str, msg: Message, fg: Color, dark: bool) 
 }
 
 fn primary_pill<'a>(label: &'static str, msg: Message, accent: Color) -> Element<'a, Message> {
+    if look::nevoa() {
+        return look::new_button(label, Act::Main, Some(msg));
+    }
     // Authentic macOS Tahoe Finder "Done" primary pill button (30 px tall, 13 px Semibold, capsule).
     let hover = Color {
         r: (accent.r * 0.90).clamp(0.0, 1.0),
@@ -545,4 +580,21 @@ fn primary_pill<'a>(label: &'static str, msg: Message, accent: Color) -> Element
     })
     .on_press(msg)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewprefs::ViewPrefs;
+
+    #[test]
+    fn what_is_chosen_in_the_trash_is_the_trash_s_alone() {
+        let prefs = ViewPrefs::default();
+        for (place, cols) in [(Place::Trash, prefs.trash_columns), (Place::Recent, prefs.recent_columns)] {
+            let mut dialog = ColumnsDialog::new(cols, place, None, false);
+            assert!(dialog.update(Event::Toggle(Column::Type, true), prefs.columns).is_none());
+            let outcome = dialog.update(Event::Close, prefs.columns);
+            assert!(matches!(outcome, Some(Outcome::Place(p, c)) if p == place && c.get(Column::Type)));
+        }
+    }
 }

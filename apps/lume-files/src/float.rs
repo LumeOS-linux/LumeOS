@@ -75,6 +75,9 @@ pub fn shadowed<'a>(card: impl Into<Element<'a, Message>>, radius: f32) -> Eleme
 }
 
 fn shadowed_in<'a>(card: impl Into<Element<'a, Message>>, radius: f32, room: Padding) -> Element<'a, Message> {
+    if crate::look::nevoa() {
+        return widget::container(card).padding(room).into();
+    }
     let tight = shadow_layer(card.into(), radius, 2.0, 7.0, 0.16);
     let wide = shadow_layer(tight, radius, 12.0, 28.0, 0.24);
     widget::container(wide).padding(room).into()
@@ -105,6 +108,18 @@ pub fn menu_room(at: Point, card_w: f32, card_h: f32, window_w: f32, window_h: f
 
 /// A dialog's card, shadowed, at its opening or closing.
 pub fn dialog<'a>(card: impl Into<Element<'a, Message>>, radius: f32, pop: Option<Pop>) -> Element<'a, Message> {
+    if crate::look::nevoa() {
+        // The sheet casts its own shadows, and the window is dimmed under it.
+        let (opacity, scale) = pop.map_or((1.0, 1.0), |pop| pop.value(Instant::now()));
+        let mut p = crate::look::palette();
+        p.sheet.scrim.a *= opacity;
+        return lume_ui::shell::dialog::scrim(crate::motion::fade_scale(card, opacity, scale), None, p);
+    }
+    panel(card, radius, pop)
+}
+
+/// The same over a window that is still in use: Quick Look's.
+pub fn panel<'a>(card: impl Into<Element<'a, Message>>, radius: f32, pop: Option<Pop>) -> Element<'a, Message> {
     let el = shadowed(card, radius);
     match pop {
         Some(pop) => {
