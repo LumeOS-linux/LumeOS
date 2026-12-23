@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use cosmic::Element;
+use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container};
 use lume_ui::palette::Palette;
@@ -171,8 +172,9 @@ pub fn tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> Elemen
     small(content, TIP_PAD, look)
 }
 
-pub fn note<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> Element<'a, M> {
-    small(content, NOTE_PAD, look)
+pub fn note<'a, M: 'a>(words: &'a str, look: &Look) -> Element<'a, M> {
+    let words = lume_ui::text::emphasized(words, Style::Subheadline).wrapping(Wrapping::None);
+    small(words.class(cosmic::style::Text::Color(look.fg)), NOTE_PAD, look)
 }
 
 fn small<'a, M: 'a>(content: impl Into<Element<'a, M>>, pad: [f32; 2], look: &Look) -> Element<'a, M> {

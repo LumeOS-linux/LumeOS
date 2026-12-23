@@ -55,7 +55,7 @@ use cosmic::{ApplicationExt, Element, executor};
 use lume_shell_core::proctable::{self, Id, Sample, What};
 use lume_shell_core::{hypr, procmon};
 use lume_ui::palette::Palette;
-use lume_ui::symbol::sym;
+use lume_ui::symbol::{Symbol, sym};
 use lume_ui::window_state::Mode;
 use lume_ui::{glass, lights, shell, sidebar, unified, virtual_list};
 
@@ -691,7 +691,7 @@ impl App {
         let target = self.table.target();
         let action = |glyph, on: Option<Message>| {
             let color = if on.is_some() { look.fg } else { Color { a: 0.35, ..look.fg } };
-            let glyph = container(text::glyph(glyph, ACTION_GLYPH, Weight::Medium, color)).center_x(Length::Fixed(20.0));
+            let glyph = container(action_glyph(glyph, color)).center_x(Length::Fixed(20.0));
             glass::button(glyph, on, glass)
         };
         let free = target.as_ref().is_some_and(|t| t.guard.is_free());
@@ -763,7 +763,7 @@ impl App {
         let target = self.table.target();
         let action = |glyph, on: Option<Message>| {
             let ink = nevoa::action_ink(on.is_some(), look);
-            nevoa::action(text::glyph(glyph, ACTION_GLYPH, Weight::Medium, ink), on, look)
+            nevoa::action(action_glyph(glyph, ink), on, look)
         };
         let free = target.as_ref().is_some_and(|t| t.guard.is_free());
         let actions = [
@@ -1077,6 +1077,11 @@ impl App {
             Message::Quitted(name, proctable::quit(what, force).await)
         })
     }
+}
+
+/// An action of the toolbar's, in either look.
+fn action_glyph<'a>(glyph: Symbol, color: Color) -> lume_ui::text::Text<'a> {
+    text::glyph(glyph, ACTION_GLYPH, Weight::Medium, color)
 }
 
 /// Asks the windows of these processes to close: false when none was asked.

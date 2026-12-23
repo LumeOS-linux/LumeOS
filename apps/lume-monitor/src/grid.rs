@@ -64,8 +64,7 @@ fn title<'a, M: Clone + 'static>(column: &Column, table: &Table, look: &Look, sc
     let press: Element<'a, M> = mouse_area(cell).on_press(say(column.field)).into();
     let press = match column.field.note() {
         Some(note) if look.nevoa => {
-            let words = text::label(note, 11.0, Weight::Semibold, look.fg);
-            widget::tooltip(press, nevoa::note(words, look), widget::tooltip::Position::Bottom)
+            widget::tooltip(press, nevoa::note(note, look), widget::tooltip::Position::Bottom)
                 .gap(2)
                 .class(cosmic::theme::Container::custom(|_| container::Style::default()))
                 .into()

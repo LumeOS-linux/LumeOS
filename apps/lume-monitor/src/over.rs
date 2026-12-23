@@ -64,6 +64,7 @@ pub fn menu<'a, M: Clone + 'static>(
     pick: fn(Scope) -> M,
     enter: fn(Option<Scope>) -> M,
 ) -> Element<'a, M> {
+    let lit_radius = lume_ui::tokens::now().menu.highlight_radius;
     let rows = Scope::ALL.map(|scope| -> Element<'a, M> {
         let on = lit == Some(scope);
         let color = if on { look.on_accent } else { look.fg };
@@ -85,7 +86,7 @@ pub fn menu<'a, M: Clone + 'static>(
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(Background::Color(plate)),
-                border: Border { radius: 8.0.into(), ..Default::default() },
+                border: Border { radius: lit_radius.into(), ..Default::default() },
                 ..Default::default()
             })));
         mouse_area(row).on_press(pick(scope)).on_enter(enter(Some(scope))).on_exit(enter(None)).into()
