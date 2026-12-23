@@ -441,6 +441,16 @@ fn all_at_once_is_as_one_by_one() {
     assert!(clicks > 100, "it is of something: {clicks}");
 }
 
+/// To the left as to the right, in one move: the area left hears of it though
+/// the one entered, before it in the row, took the move.
+#[test]
+fn the_area_left_is_told_whichever_way_the_pointer_goes() {
+    for (from, to, [left, entered]) in [(3, 0, ["d", "a"]), (0, 3, ["a", "d"])] {
+        let said = once(said(all, &[area(from), OTHER, area(to)]));
+        assert!(said.contains(&Said::Out(left)) && said.contains(&Said::In(entered)), "from {left}: {said:?}");
+    }
+}
+
 /// Late, it is told only where each run of moves ended: no press, release,
 /// wheel, finger, or coming in or out is lost, and what it says again and
 /// again of the same place it says once.
