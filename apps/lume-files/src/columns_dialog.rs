@@ -270,7 +270,7 @@ impl ColumnsDialog {
             let scope_row = widget::mouse_area(
                 widget::container(
                     widget::row::with_children(vec![
-                        if new { look::tick(self.only_this_folder, "", |on| Message::ColumnsDialogEvent(Event::OnlyThisFolder(on))) } else { mac_checkbox(self.only_this_folder, false, accent, dark) },
+                        if new { look::bare_tick(self.only_this_folder, scope_label.clone(), |on| Message::ColumnsDialogEvent(Event::OnlyThisFolder(on))) } else { mac_checkbox(self.only_this_folder, false, accent, dark) },
                         lume_ui::text::body(scope_label)
                             .wrapping(Wrapping::None)
                             .class(cosmic::style::Text::Color(fg))
@@ -301,7 +301,7 @@ impl ColumnsDialog {
         // Fixed "Name" column row (always checked, gently dimmed like Finder).
         let name_row = widget::container(
             widget::row::with_children(vec![
-                if new { lume_ui::shell::checkbox::checkbox(true, p).view() } else { mac_checkbox(true, true, accent, dark) },
+                if new { lume_ui::shell::checkbox::checkbox(true, "Name", p).bare().view() } else { mac_checkbox(true, true, accent, dark) },
                 lume_ui::text::body("Name")
                     .class(cosmic::style::Text::Color(subtle))
                     .width(Length::Fill)
@@ -389,7 +389,7 @@ impl ColumnsDialog {
         let down_btn = reorder_button(DOWN_SVG, can_down, reorder_alpha, fg, ev(Event::MoveDown(col)));
 
         let row_line = widget::row::with_children(vec![
-            if look::nevoa() { look::tick(on, "", move |on| Message::ColumnsDialogEvent(Event::Toggle(col, on))) } else { mac_checkbox(on, false, accent, dark) },
+            if look::nevoa() { look::bare_tick(on, col.label(), move |on| Message::ColumnsDialogEvent(Event::Toggle(col, on))) } else { mac_checkbox(on, false, accent, dark) },
             lume_ui::text::body(col.label())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(if on { fg } else { subtle }))

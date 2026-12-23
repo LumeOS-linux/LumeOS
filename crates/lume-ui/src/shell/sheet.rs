@@ -111,6 +111,13 @@ fn framed_as<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius:
     framed(content, bg, radius, frame, wide).and_shadow(contact).into()
 }
 
+/// The two shadows of a sheet of `nevoa`, the wide one and that of contact,
+/// for one a program draws itself; on the popups' material, only as dark as
+/// lume-comp takes for shadow.
+pub fn shadows(p: &Palette) -> [Shadow; 2] {
+    cast(tokens::now(), p, false)
+}
+
 /// The two shadows of a sheet of `nevoa`, or of a `low` one, a card's: on
 /// glass, only as dark as lume-comp takes for shadow.
 fn cast(set: &Set, p: &Palette, low: bool) -> [Shadow; 2] {
@@ -230,6 +237,18 @@ mod tests {
                 assert!(at_edge(k * large, k * contact) <= ceiling + 1e-4, "dark {dark} at {opacity}");
                 assert_eq!(k == 1.0, opacity >= set.popup_glass.opacity, "as the drawing has them: {opacity}");
             }
+        }
+    }
+
+    #[test]
+    fn the_shadows_given_are_those_drawn() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
+            assert_eq!(cast(&set, &p, false).map(|s| s.color), [p.sheet.shadow, p.sheet.contact], "solid: whole");
+            let glass = p.with_popup_material(Some(0.4)).popup_look_of(&set, p.popup_tone());
+            let [wide, contact] = cast(&set, &glass, false).map(|s| s.color.a);
+            assert!(wide < glass.sheet.shadow.a && at_edge(wide, contact) <= popup_shadow_ceiling(0.4) + 1e-4, "dark {dark}");
         }
     }
 

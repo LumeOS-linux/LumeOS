@@ -397,7 +397,7 @@ pub fn option<'a>(content: Element<'a, find::Message>, on: bool, press: find::Me
 }
 
 pub fn steps<'a>(back: Option<find::Message>, on: Option<find::Message>, p: &Palette) -> Element<'a, find::Message> {
-    let step = |left: bool, press| icon_button(chevron(left), *p).width(38.0).on_press_maybe(press).view();
+    let step = |left: bool, press| icon_button(chevron(left), if left { "Previous" } else { "Next" }, *p).width(38.0).on_press_maybe(press).view();
     widget::row::with_children(vec![step(true, back), step(false, on)]).spacing(4).into()
 }
 

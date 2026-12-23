@@ -199,7 +199,7 @@ pub fn fallback_glyph_for_name(name: &str) -> &'static str {
         "folder" | "archivebox" | "folder.badge.gearshape" | "folder.badge.person.crop"
         | "folder.badge.questionmark" => "▷",
         "folder.fill" => "▶",
-        "doc" | "doc.fill" | "doc.text" | "doc.on.doc" | "doc.on.clipboard" | "doc.append"
+        "doc" | "doc.fill" | "doc.text" | "doc.on.doc" | "doc.on.clipboard" | "clipboard" | "doc.append"
         | "arrow.down.doc" => "▢",
         "photo" | "photo.on.rectangle" | "film" | "film.fill" | "camera" => "▣",
         "wifi" | "wifi.exclamationmark" | "network" => "◈",

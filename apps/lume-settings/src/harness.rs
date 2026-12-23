@@ -734,13 +734,6 @@ fn libcosmic_button_layers_for_borderless_bordered_and_full_image() {
     assert_eq!(l5[1].quads, 1);
 }
 
-/// The focus's stops before the sidebar's search: the bar of the new look has
-/// the window's menu and its three buttons. To be none: they are to leave
-/// Tab in every program (`shell::window`).
-fn stops_of_the_frame() -> usize {
-    if widgets::nevoa() { 4 } else { 0 }
-}
-
 #[test]
 fn tab_and_enter_activates_button_in_settings() {
     let mut b = Bench::new(Section::Shortcuts);
@@ -757,7 +750,7 @@ fn tab_and_enter_activates_button_in_settings() {
     //   5..10. category pills (`All`, `Windows`, ...)
     // Tab 3 times to land directly on `+ New Shortcut` (without hitting Enter
     // on the sidebar search field, which triggers `Message::SearchSubmit`).
-    for _ in 0..stops_of_the_frame() + 3 {
+    for _ in 0..3 {
         b.focus_next();
     }
     let enter = || {
@@ -1000,7 +993,7 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
 
     // 2. Tab + Enter reaches and activates the first virtualized application row.
     // Focus order: 1. sidebar search, 2. page search, 3. first app button.
-    for _ in 0..stops_of_the_frame() + 3 {
+    for _ in 0..3 {
         b.focus_next();
     }
     let enter = Event::Keyboard(keyboard::Event::KeyPressed {
@@ -1111,7 +1104,7 @@ fn shortcuts_virtual_list_scroll_search_tab_enter_and_return() {
     };
     // Skip sidebar search (1), page search (2), + New Shortcut (3), Reset All (4),
     // and the 6 category pills (5..10) -> focus 11 lands on the first shortcut row pill!
-    for _ in 0..stops_of_the_frame() + 11 {
+    for _ in 0..11 {
         b.focus_next();
     }
     let (msgs, _) = b.send(enter());
