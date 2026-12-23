@@ -192,8 +192,9 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
-    /// The windows that went away in this request, and those that came back with another id, and that id, as it came.
-    gone: Vec<lume_wm::WmWindow>,
+    /// The windows that went away in this request and may come back.
+    gone: Vec<Gone>,
+    /// Those that came back with another id, and that id, as it came.
     other_ids: Vec<(String, String)>,
     /// The user asked for something that is not undone: see [`asks_for_a_deed`].
     sends: bool,
@@ -752,24 +753,31 @@ impl SharedState {
     }
 
     /// lume-comp forgets a window while it is dragged, and where it is let go it has another id: with the buttons that were
-    /// pressed in it, whatever its size there, however long it took and whatever is in front. This only keeps a click from
-    /// going out twice. Whether the Dive may act there is for [`Front::left`] to say. The next page of an assistant has
-    /// another title, and buttons of its own.
+    /// pressed in it, whatever its size there and however long it took. This only keeps a click from going out twice. Whether
+    /// the Dive may act there is for [`Front::left`] to say. The next page of an assistant has another title, and buttons of
+    /// its own.
+    ///
+    /// Once its program shows a window in front that was there before, it did close: one like it that opens later is another, as
+    /// the second "Salvar como" of a request. Another program may come to the front with the window still in the hand.
     fn finds_again(&mut self, wm: &WmState) {
         let new_in = |wm: &WmState, other: &WmState| -> Vec<lume_wm::WmWindow> {
             wm.windows.iter().filter(|w| !other.windows.iter().any(|o| o.id == w.id)).cloned().collect()
         };
-        self.gone.extend(new_in(&self.wm_state, wm));
-        for now in new_in(wm, &self.wm_state) {
-            let same = |old: &&lume_wm::WmWindow| {
-                let program = if old.pid == 0 { now.pid == 0 && old.app_id == now.app_id } else { old.pid == now.pid };
-                program && same_title(&old.title, &now.title, false)
-            };
-            self.other_ids.extend(self.gone.iter().filter(same).map(|old| (old.id.clone(), now.id.clone())));
+        let same_program = |a: &lume_wm::WmWindow, b: &lume_wm::WmWindow| if a.pid == 0 { b.pid == 0 && a.app_id == b.app_id } else { a.pid == b.pid };
+        let new = new_in(wm, &self.wm_state);
+        let others: HashSet<String> = wm.windows.iter().filter(|w| !new.iter().any(|n| n.id == w.id)).map(|w| w.id.clone()).collect();
+        self.gone.extend(new_in(&self.wm_state, wm).into_iter().map(|window| Gone { portal: is_portal(&window), window, others: others.clone() }));
+        for now in &new {
+            let same = |old: &&Gone| same_program(&old.window, now) && same_title(&old.window.title, &now.title, false);
+            self.other_ids.extend(self.gone.iter().filter(same).map(|old| (old.window.id.clone(), now.id.clone())));
         }
         // What runs now is kept later, with the id that the window had as it was clicked.
         for once in &mut self.ran_once {
-            once.is_of_now(&self.other_ids);
+            once.is_in_these_too(&self.other_ids);
+        }
+        if let Some(front) = in_front(wm) {
+            // A box of the portal is of a process of its own.
+            self.gone.retain(|old| !(old.others.contains(&front.id) && (old.portal || same_program(&old.window, front))));
         }
     }
 
@@ -1540,6 +1548,14 @@ struct Doubt {
     /// That was asked for, and what came of it.
     asked: bool,
     dialog: Option<bool>,
+}
+
+/// A window that is no longer listed, and those that were as it went away.
+#[derive(Debug)]
+struct Gone {
+    window: lume_wm::WmWindow,
+    others: HashSet<String>,
+    portal: bool,
 }
 
 /// Whether `now` is the window `held`, let go somewhere else.
@@ -4390,6 +4406,8 @@ struct Page {
     /// The window and its title, empty when nobody knows.
     window: String,
     title: String,
+    /// The ids that the window got since.
+    later: Vec<String>,
     /// What the tree says that is there, which a model may call otherwise.
     presses: Option<Presses>,
     /// The window says nothing of what it shows.
@@ -4412,6 +4430,11 @@ struct Page {
 }
 
 impl Page {
+    /// Whether `window` is another one. One that nobody knows may be any.
+    fn is_not_in(&self, window: &str) -> bool {
+        !self.window.is_empty() && !window.is_empty() && self.window != window && !self.later.iter().any(|id| id == window)
+    }
+
     /// Whether the same text belongs here too: on another site, or in another field of the same name beside this one. Another
     /// address of the site may be the doing of the text itself: a conversation gets its own with the first message.
     /// Where nobody knows, it is the same place.
@@ -4547,12 +4570,13 @@ impl Once {
         Self::Text { text: text.into(), field: field.map(|e| known_as(&e.name)), sent, on }
     }
 
-    /// A window that was dragged comes back with another id, and once more with the next drag.
-    fn is_of_now(&mut self, other_ids: &[(String, String)]) {
+    /// A window that was dragged comes back with another id, and once more with the next drag. One like it that opened
+    /// meanwhile may be it as well as the one that is let go.
+    fn is_in_these_too(&mut self, other_ids: &[(String, String)]) {
         if let Self::Click { on, .. } = self {
             for (old, new) in other_ids {
-                if on.window == *old {
-                    on.window.clone_from(new);
+                if (on.window == *old || on.later.contains(old)) && !on.later.contains(new) {
+                    on.later.push(new.clone());
                 }
             }
         }
@@ -4658,7 +4682,7 @@ impl Once {
             return self.is_again(next) && !on.is_another_place_for_text(next_on, *sent);
         }
         let Self::Click { at, area, on, .. } = self else { return self.is_again(next) };
-        if is_other_window(&on.window, window) {
+        if on.is_not_in(window) {
             return false;
         }
         // On an entry of a menu it may choose that one.
@@ -4764,11 +4788,6 @@ impl Once {
             _ => self == next,
         }
     }
-}
-
-/// One that nobody knows may be any.
-fn is_other_window(a: &str, b: &str) -> bool {
-    !a.is_empty() && !b.is_empty() && a != b
 }
 
 fn known_as(name: &str) -> String {
@@ -5641,7 +5660,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     for mut once in ran {
-        once.is_of_now(&st.other_ids);
+        once.is_in_these_too(&st.other_ids);
         if let Once::Click { unsure, .. } = &mut once {
             *unsure = doubtful;
         }
@@ -5651,10 +5670,10 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         if let Once::Click { on: here, .. } = &once {
             for old in &mut st.ran_once {
                 if let Once::Click { on, .. } = old {
-                    on.reopened |= on.menu && !here.menu && !is_other_window(&on.window, &here.window);
+                    on.reopened |= on.menu && !here.menu && !on.is_not_in(&here.window);
                 }
                 if let Once::Click { on, .. } = old
-                    && on.window == here.window
+                    && (on.window == here.window || on.later.contains(&here.window))
                     && !on.title.is_empty()
                     && !here.title.is_empty()
                 {
