@@ -959,7 +959,7 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
         // cannot be reached, once.
         let mut told: Option<bool> = None;
         let mut tell = move |tx: &tokio::sync::mpsc::UnboundedSender<ToneNews>, reply: Option<&PopupTonesReply>, connected: bool| {
-            let has = reply.is_some_and(|r| lume_tokens::glass_agrees(r.popup_glass.as_deref()));
+            let has = reply.is_some_and(|r| lume_tokens::glass_heard(r.popup_glass.as_deref()));
             if !connected && told == Some(has) {
                 return true;
             }

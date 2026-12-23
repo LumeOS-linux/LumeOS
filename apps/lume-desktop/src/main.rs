@@ -736,6 +736,8 @@ struct Desktop {
     config: Config,
     screens: Vec<Screen>,
     palette: Palette,
+    /// The popups are solid, with no glass under them, as told with it.
+    solid: bool,
     dir: PathBuf,
     entries: Vec<Entry>,
     /// Thumbnails by path, with the modification time they are of.
@@ -825,6 +827,7 @@ impl Application for Desktop {
             config: Config::read(),
             screens: Vec::new(),
             palette: lume_ui::theme::current(),
+            solid: lume_ui::tone::popups_solid(),
             dir: files::desktop_dir(),
             entries: Vec::new(),
             thumbs: HashMap::new(),
@@ -1214,9 +1217,11 @@ impl Desktop {
             }
             Message::Palette(palette) => {
                 // The popups' material on or off (F70): the lenses take its corners.
-                let material = palette.popup_opacity.is_some();
-                let turned = material != self.palette.popup_opacity.is_some();
+                let was = self.on_card();
                 self.palette = palette;
+                self.solid = lume_ui::tone::popups_solid();
+                let material = self.on_card();
+                let turned = material != was;
                 if !turned {
                     return Task::none();
                 }
@@ -1418,6 +1423,7 @@ impl Desktop {
         let mut tasks = Vec::new();
         let dragged = self.moving.as_ref().map(|m| m.id);
         let moves = moves();
+        let material = self.on_card();
         // A surface put elsewhere with nothing to commit it: all are drawn.
         let mut redraw = false;
         for i in 0..self.screens.len() {
@@ -1534,7 +1540,7 @@ impl Desktop {
                             input_zone: Some(input.clone()),
                             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
                         }));
-                        tasks.push(lens(id, self.palette.popup_opacity.is_some()));
+                        tasks.push(lens(id, material));
                         // The glass, asked by `sync_glass` right after this, in the
                         // same update: set when it is made.
                         s.cards.push(CardSurface {
@@ -3136,7 +3142,7 @@ impl Desktop {
     fn outline_view(&self, o: &Outline) -> Element<'_, Message> {
         let pad = glass::OUTLINE_PAD as f32;
         let at = Point::new(o.at.x - o.area.x - pad, o.at.y - o.area.y - pad);
-        let material = self.palette.popup_opacity.is_some();
+        let material = self.on_card();
         stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(widgets::outline(o.span, material)).position(at)]
             .width(o.area.width)
             .height(o.area.height)
@@ -3555,7 +3561,7 @@ impl Desktop {
         if menu_gone {
             lume_ui::tone::forget(MENU_NAMESPACE);
         }
-        let material = self.palette.popup_opacity.is_some();
+        let material = self.on_card();
         for (kind, owner, card, input) in wanted {
             if self.overlays.iter().any(|o| o.kind == kind) {
                 continue;
@@ -3600,7 +3606,7 @@ impl Desktop {
                 ..Default::default()
             }));
             // Asked before the layer exists: set when it is made, once.
-            tasks.push(set_blur_region(id, Some(vec![inner])).discard());
+            tasks.push(set_blur_region(id, Some(card_glass(self.solid, inner))).discard());
             if kind == Over::Ghost {
                 tasks.push(lens(id, material));
             }
@@ -3666,10 +3672,11 @@ impl Desktop {
     /// The glass of each widget's surface, under its card (the compositor
     /// moves it with the surface), and the icons' lift's, under the target.
     fn sync_glass(&mut self) -> Task<Message> {
+        let solid = self.solid;
         let mut tasks = Vec::new();
         for s in &mut self.screens {
             for c in &mut s.cards {
-                let glass = vec![Rectangle::new(Point::new(c.rect.x - c.area.x, c.rect.y - c.area.y), c.rect.size())];
+                let glass = card_glass(solid, Rectangle::new(Point::new(c.rect.x - c.area.x, c.rect.y - c.area.y), c.rect.size()));
                 if c.glass.as_ref() != Some(&glass) {
                     c.glass = Some(glass.clone());
                     tasks.push(set_blur_region(c.id, Some(glass)).discard());
@@ -3739,6 +3746,12 @@ impl Desktop {
         if kind == Kind::System && span == Span::M { self.history() } else { Vec::new() }
     }
 
+    /// Whether the widgets are drawn on the material's card: with the
+    /// material, or opaque while the popups are solid.
+    fn on_card(&self) -> bool {
+        self.palette.popup_opacity.is_some() || self.solid
+    }
+
     fn widget_data<'a>(&'a self, history: &'a [u8]) -> widgets::Data<'a> {
         widgets::Data {
             now: self.now,
@@ -3747,6 +3760,7 @@ impl Desktop {
             history_min: (HISTORY.as_secs() / 60) as u32,
             batteries: &self.batteries,
             palette: self.palette,
+            solid: self.solid,
             lang: glass::Lang { words_pt: *PT, dates_pt: *TIME_PT },
         }
     }
@@ -4021,7 +4035,7 @@ impl Desktop {
             for span in spans {
                 let history = self.history_for(*kind, *span);
                 let mut data = self.widget_data(&history);
-                data.palette = look;
+                (data.palette, data.solid) = (look, false);
                 let size = span.size();
                 // Its card where the row has it, its shadow's room around.
                 layers.push(pin(widgets::view(*kind, *span, &data)).position(Point::new(x - m, -m)).overflow(true).into());
@@ -4731,9 +4745,21 @@ fn battery_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
+/// The glass asked for under `card`: none while the popups are solid.
+fn card_glass(solid: bool, card: Rectangle) -> Vec<Rectangle> {
+    if solid { Vec::new() } else { vec![card] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_glass_is_asked_under_a_solid_card() {
+        let card = Rectangle::new(Point::new(8.0, 8.0), Size::new(170.0, 170.0));
+        assert_eq!(card_glass(true, card), Vec::new());
+        assert_eq!(card_glass(false, card), vec![card]);
+    }
     use cosmic::iced::futures::StreamExt;
 
     // --- A widget's drag, as a state machine ---------------------------------

@@ -10,12 +10,13 @@ use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::mouse::Interaction;
 use cosmic::iced::widget::{mouse_area, pin};
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Shadow, Vector};
-use cosmic::widget::{self, container, svg, text};
+use cosmic::iced::{Alignment, Border, Color, Length, Padding, Point, Shadow, Vector};
+use cosmic::widget::{self, container, svg};
 use lume_shell_core::switcher::SwitcherStyle;
 use lume_ui::palette::{self, Palette};
 
 use crate::geo::*;
+use crate::skin::{At, Letter, Over, Skin, Spot};
 
 /// A quick action on a window: its buttons on the card, and the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,12 +150,17 @@ pub fn fallback_color(look: &Palette, opacity: f32) -> Color {
 /// is the material's and casts its two short contact shadows instead of the
 /// wide one, light enough for lume-comp never to take them for card.
 pub fn frame<'a, M: 'a>(width: f32, look: &Palette, content: Element<'a, M>) -> Element<'a, M> {
+    let skin = Skin::of(look);
+    if skin.bubbles() { today(width, look, skin.corners.card, content) } else { skin.sheet(width, content) }
+}
+
+fn today<'a, M: 'a>(width: f32, look: &Palette, radius: f32, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
     let shadow = match look.glass {
         Some(g) => g.contact[0],
         None => Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
     };
-    let framed = lume_ui::frame::framed(container(content).width(width).clip(true), card.bg, CARD_RADIUS, card.frame, shadow);
+    let framed = lume_ui::frame::framed(container(content).width(width).clip(true), card.bg, radius, card.frame, shadow);
     match look.glass {
         Some(g) => framed.and_shadow(g.contact[1]).into(),
         None => framed.into(),
@@ -191,6 +197,10 @@ pub fn view<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Element
 }
 
 impl Card<'_> {
+    fn skin(&self) -> Skin {
+        Skin::of(self.look)
+    }
+
     pub fn size(&self) -> (f32, f32) {
         card_size(self.style, self.items.len(), self.screen)
     }
@@ -205,17 +215,7 @@ impl Card<'_> {
         } else {
             "windows"
         };
-        let pill_bg = look.accent_soft;
-        let pill_edge = look.accent_outline;
-        let slot_pill = container(
-            text(self.tag).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.accent)),
-        )
-        .padding([3.0, 8.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(pill_bg)),
-            border: Border { radius: 8.0.into(), width: 1.0, color: pill_edge },
-            ..Default::default()
-        })));
+        let skin = self.skin();
 
         let mut right_parts = Vec::new();
         if count > 0 {
@@ -227,15 +227,11 @@ impl Card<'_> {
         let header = widget::row::with_children(vec![
             icon(if self.minimized { "minimize" } else { "select_window" }, 16.0, look.fg_subtle),
             widget::Space::new().width(8).into(),
-            slot_pill.into(),
+            skin.tag(self.tag),
             widget::Space::new().width(10).into(),
-            text(self.scope.clone())
-                .size(lume_ui::text::px(13.0))
-                .font(cosmic::font::semibold())
-                .class(cosmic::style::Text::Color(look.fg))
-                .into(),
+            skin.letters.scope.say(self.scope.clone(), look.fg).into(),
             widget::Space::new().width(Length::Fill).into(),
-            text(right_parts.join("  ·  ")).size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+            skin.letters.count.say(right_parts.join("  ·  "), look.fg_subtle).into(),
         ])
         .align_y(Alignment::Center)
         .padding([0.0, PAD + 4.0]);
@@ -247,9 +243,10 @@ impl Card<'_> {
         let look = self.look;
         let count = self.items.len();
         let mod_name = self.modifier;
+        let skin = self.skin();
         let content: Element<'a, M> = if count == 0 {
             let msg = if self.minimized { "Super+M minimizes the active window" } else { "No windows available" };
-            text(msg).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+            skin.letters.nothing.say(msg, look.fg_subtle).into()
         } else if self.quick_actions {
             let release_text = if self.holding {
                 format!("Release {mod_name} to switch")
@@ -257,27 +254,22 @@ impl Card<'_> {
                 "Enter Switch  ·  Esc Close".into()
             };
             widget::row::with_children(vec![
-                keycap(look, "Tab"),
-                hint_lbl(look, "Next"),
-                hint_dot(look),
-                keycap(look, "Shift+Tab"),
-                hint_lbl(look, "Prev"),
-                hint_dot(look),
-                keycap(look, "Q"),
-                hint_lbl(look, "Close"),
-                hint_dot(look),
-                keycap(look, "M"),
-                hint_lbl(look, "Minimize"),
+                skin.key("Tab"),
+                hint_lbl(&skin, look, "Next"),
+                hint_dot(&skin, look),
+                skin.key("Shift+Tab"),
+                hint_lbl(&skin, look, "Prev"),
+                hint_dot(&skin, look),
+                skin.key("Q"),
+                hint_lbl(&skin, look, "Close"),
+                hint_dot(&skin, look),
+                skin.key("M"),
+                hint_lbl(&skin, look, "Minimize"),
                 widget::Space::new().width(Length::Fill).into(),
                 // One line: what does not fit ends in an ellipsis (the
                 // card is wide enough for it, `FOOTER_MIN_W`, at the
                 // usual text size).
-                text(release_text)
-                    .size(lume_ui::text::px(11.0))
-                    .font(cosmic::font::semibold())
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .class(cosmic::style::Text::Color(look.fg_subtle))
-                    .into(),
+                cut(skin.letters.hint_strong.say(release_text, look.fg_subtle), 1).into(),
             ])
             .spacing(5)
             .align_y(Alignment::Center)
@@ -289,11 +281,7 @@ impl Card<'_> {
             } else {
                 "IJKL / Arrows Navigate  ·  Enter Switch  ·  Esc Close".into()
             };
-            text(hint)
-                .size(lume_ui::text::px(11.0))
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .class(cosmic::style::Text::Color(look.fg_subtle))
-                .into()
+            cut(skin.letters.hint.say(hint, look.fg_subtle), 1).into()
         };
 
         container(content)
@@ -323,23 +311,19 @@ impl Card<'_> {
         show_actions: bool,
         dim_factor: f32,
     ) -> Element<'a, M> {
-        let look = self.look;
         let e = &self.items[i];
-        let bg = palette::over(look.card.bg, look.button, 0.85);
+        let skin = self.skin();
+        let bg = skin.picture();
         let alpha = if e.minimized { 0.52 * dim_factor } else { dim_factor };
         let mut layers: Vec<Element<'a, M>> = vec![host.picture(i, Picture { w, h, radius, icon_px, alpha, bg })];
 
         if show_badges {
-            let mut pills: Vec<Element<'a, M>> = vec![overlay_pill(
-                e.ws_label.clone(),
-                Color::from_rgba(0.07, 0.08, 0.11, 0.72),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.94),
-            )];
+            let mut pills: Vec<Element<'a, M>> = vec![skin.over(Over::Place, e.ws_label.clone())];
             if e.minimized {
-                pills.push(overlay_pill("min".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.82), Color::WHITE));
+                pills.push(skin.over(Over::Min(At::Grid), "min"));
             }
             if e.group_count > 1 {
-                pills.push(overlay_pill(format!("×{}", e.group_count), look.accent, look.fg_on_accent));
+                pills.push(skin.over(Over::Count, format!("×{}", e.group_count)));
             }
             let bar = widget::row::with_children(pills).spacing(4).align_y(Alignment::Center);
             layers.push(pin(bar).x(7.0).y(7.0).into());
@@ -348,10 +332,10 @@ impl Card<'_> {
         if show_actions && self.quick_actions {
             let mut btns: Vec<Element<'a, M>> = Vec::new();
             if !e.minimized {
-                btns.push(self.action_btn(host, i, QuickAction::Minimize, 24.0));
+                btns.push(self.action_btn(host, i, QuickAction::Minimize, Spot::Picture));
             }
-            btns.push(self.action_btn(host, i, QuickAction::Close, 24.0));
-            let row_w = btns.len() as f32 * 24.0 + (btns.len().saturating_sub(1) as f32) * 5.0;
+            btns.push(self.action_btn(host, i, QuickAction::Close, Spot::Picture));
+            let row_w = btns.len() as f32 * skin.action_size(Spot::Picture) + (btns.len().saturating_sub(1) as f32) * 5.0;
             let bar = widget::row::with_children(btns).spacing(5).align_y(Alignment::Center);
             layers.push(pin(bar).x((w - row_w - 7.0).max(4.0)).y(7.0).into());
         }
@@ -359,28 +343,21 @@ impl Card<'_> {
         container(host.stack(layers)).width(w).height(h).into()
     }
 
-    fn action_btn<'a, M: Clone + 'a>(&self, host: &impl Host<'a, M>, i: usize, kind: QuickAction, size: f32) -> Element<'a, M> {
-        let look = self.look;
+    fn action_btn<'a, M: Clone + 'a>(&self, host: &impl Host<'a, M>, i: usize, kind: QuickAction, spot: Spot) -> Element<'a, M> {
+        let skin = self.skin();
+        let size = skin.action_size(spot);
         let hot = self.hover_action == Some((i, kind));
-        let rest = if look.dark { Color::from_rgba(0.11, 0.12, 0.16, 0.82) } else { Color::from_rgba(0.98, 0.98, 1.0, 0.88) };
-        let rest_edge = Color::from_rgba(1.0, 1.0, 1.0, if look.dark { 0.14 } else { 0.35 });
-        let (icon_name, lit) = match kind {
-            QuickAction::Close => ("xmark", look.danger),
-            QuickAction::Minimize => ("minus", look.accent),
+        let icon_name = match kind {
+            QuickAction::Close => "xmark",
+            QuickAction::Minimize => "minus",
         };
-        let (bg, fg, edge) = if hot { (lit, look.fg_on_accent, lit) } else { (rest, look.fg, rest_edge) };
-        let r = size / 2.0;
-        let glyph = icon(icon_name, (size * 0.44).max(10.0), fg);
-        let pill = container(glyph)
+        let (face, ink) = skin.action(kind == QuickAction::Close, hot);
+        let pill = container(icon(icon_name, (size * 0.44).max(10.0), ink))
             .width(size)
             .height(size)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(bg)),
-                border: Border { radius: r.into(), width: 1.0, color: edge },
-                ..Default::default()
-            })));
+            .class(face.class(size / 2.0));
         let area = mouse_area(pill)
             .interaction(Interaction::Pointer)
             .on_enter(host.hover_action(Some((i, kind))))
@@ -403,17 +380,13 @@ impl Card<'_> {
     }
 
     fn empty<'a, M: 'a>(&self, label: &'static str, w: f32, h: f32) -> Element<'a, M> {
-        container(text(label).size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(self.look.fg_subtle)))
+        container(self.skin().letters.empty.say(label, self.look.fg_subtle))
             .width(w)
             .height(h)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .into()
     }
-}
-
-fn edge_soft(look: &Palette, a: f32) -> Color {
-    if look.dark { Color::from_rgba(1.0, 1.0, 1.0, a) } else { Color::from_rgba(0.0, 0.0, 0.0, a) }
 }
 
 fn divider<'a, M: 'a>(look: &Palette, width: f32) -> Element<'a, M> {
@@ -426,12 +399,21 @@ fn divider<'a, M: 'a>(look: &Palette, width: f32) -> Element<'a, M> {
         .into()
 }
 
-fn one_line<'a>(s: String, size: f32, color: Color) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
-    text(s)
-        .size(lume_ui::text::px(size))
-        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-        .width(Length::Fill)
-        .class(cosmic::style::Text::Color(color))
+/// `content` with what its tile casts under it.
+fn cast<'a, M: 'a>(skin: &Skin, content: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
+    match skin.casts() {
+        Some(under) => lume_ui::relief::relief(content, under, radius).into(),
+        None => content.into(),
+    }
+}
+
+/// What does not fit in `lines` ends in an ellipsis.
+fn cut(t: lume_ui::text::Text<'_>, lines: usize) -> lume_ui::text::Text<'_> {
+    t.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(lines)))
+}
+
+fn one_line<'a>(s: String, letter: Letter, ink: Color) -> lume_ui::text::Text<'a> {
+    cut(letter.say(s, ink), 1).width(Length::Fill)
 }
 
 // ── 4 Visual Style Views ───────────────────────────────────────────────────
@@ -440,6 +422,7 @@ fn one_line<'a>(s: String, size: f32, color: Color) -> widget::Text<'a, cosmic::
 /// workspace pills, app icon + bold app name + truncated title, and quick actions.
 fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Element<'a, M> {
     let look = c.look;
+    let skin = c.skin();
     let count = c.items.len();
     let geo = TahoeGeo::new(count, c.screen.0, c.screen.1);
     let mut layers: Vec<Element<'a, M>> = vec![widget::Space::new().width(geo.card_w).height(geo.card_h).into()];
@@ -453,16 +436,10 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
     } else {
         // Sliding selection ring sits behind/around cards cleanly.
         if c.active && c.selected < count {
-            let accent = look.accent;
-            let glow = Color { a: 0.24, ..accent };
             let ring = container(widget::Space::new())
                 .width(geo.cell_w + RING_OUT * 2.0)
                 .height(geo.cell_h + RING_OUT * 2.0)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    border: Border { radius: (TAHOE_CARD_RADIUS + RING_OUT).into(), width: RING_W, color: accent },
-                    shadow: Shadow { color: glow, offset: Vector::new(0.0, 4.0), blur_radius: 14.0 },
-                    ..Default::default()
-                })));
+                .class(skin.ring().class(skin.corners.tile + RING_OUT));
             layers.push(host.ring(ring.into(), geo.cell(c.selected)));
         }
 
@@ -471,23 +448,14 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             let selected = c.selected(i);
             let hovered = c.hovered == Some(i);
             let show_actions = selected || hovered;
-            let card_bg = if selected {
-                palette::over(look.plate, look.accent_soft, 0.72)
-            } else if hovered {
-                look.plate_hover
-            } else {
-                look.plate
-            };
-            let card_edge = if selected { look.accent_outline } else { edge_soft(look, 0.08) };
-
-            let thumb = c.thumb_box(host, i, geo.thumb_w, geo.thumb_h, TAHOE_THUMB_RADIUS, 40.0, true, show_actions, 1.0);
+            let thumb = c.thumb_box(host, i, geo.thumb_w, geo.thumb_h, skin.corners.thumb, 40.0, true, show_actions, 1.0);
 
             let app_color = if e.minimized { look.fg_subtle } else { look.fg };
             let meta = widget::row::with_children(vec![
                 host.icon(i, 24.0, if e.minimized { 0.55 } else { 1.0 }),
                 widget::column::with_children(vec![
-                    one_line(e.app.clone(), 12.5, app_color).font(cosmic::font::semibold()).into(),
-                    one_line(e.title.clone(), 11.0, look.fg_subtle).into(),
+                    one_line(e.app.clone(), skin.letters.app, app_color).into(),
+                    one_line(e.title.clone(), skin.letters.title, look.fg_subtle).into(),
                 ])
                 .spacing(1)
                 .width(Length::Fill)
@@ -501,15 +469,9 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             let inner = widget::column::with_children(vec![thumb, meta.into()]).spacing(6).padding(TAHOE_CARD_PAD);
 
             let card = container(inner).width(geo.cell_w).height(geo.cell_h);
-            let card: Element<'a, M> = match glass_tile(look, selected, hovered) {
-                Some(relief) => lume_ui::relief::relief(card, relief, TAHOE_CARD_RADIUS).into(),
-                None => card
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(Background::Color(card_bg)),
-                        border: Border { radius: TAHOE_CARD_RADIUS.into(), width: 1.0, color: card_edge },
-                        ..Default::default()
-                    })))
-                    .into(),
+            let card: Element<'a, M> = match glass_tile(look, selected, hovered).filter(|_| skin.bubbles()) {
+                Some(relief) => lume_ui::relief::relief(card, relief, skin.corners.tile).into(),
+                None => cast(&skin, card.class(skin.tile(At::Grid, selected, hovered, 1.0).class(skin.corners.tile)), skin.corners.tile),
             };
 
             layers.push(pin(c.target(host, card, i)).x(at.x).y(at.y).into());
@@ -527,6 +489,7 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
 /// icon tiles, accent ring, count badges, and centered selected caption.
 fn macos_icons<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Element<'a, M> {
     let look = c.look;
+    let skin = c.skin();
     let count = c.items.len();
     let geo = IconsGeo::new(count, c.screen.0, c.screen.1);
 
@@ -547,74 +510,37 @@ fn macos_icons<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             let e = &c.items[i];
             let selected = c.selected(i);
             let hovered = c.hovered == Some(i);
-            let tile_bg = if selected {
-                look.accent_soft
-            } else if hovered {
-                look.plate_hover
-            } else {
-                Color::TRANSPARENT
-            };
-            let tile_border_color = if selected {
-                look.accent
-            } else if hovered {
-                look.accent_outline
-            } else {
-                Color::TRANSPARENT
-            };
-            let tile_border_w = if selected {
-                2.0
-            } else if hovered {
-                1.0
-            } else {
-                0.0
-            };
-
             let icon_box = container(host.icon(i, ICON_SIZE, if e.minimized { 0.48 } else { 1.0 }))
                 .width(ICON_TILE)
                 .height(ICON_TILE)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: (tile_bg.a > 0.0).then_some(Background::Color(tile_bg)),
-                    border: Border { radius: 20.0.into(), width: tile_border_w, color: tile_border_color },
-                    ..Default::default()
-                })));
+                .class(skin.tile(At::Icons, selected, hovered, 1.0).class(skin.corners.icon));
 
             let mut tile_layers: Vec<Element<'a, M>> = vec![icon_box.into()];
 
             // Bottom-right window count badge when grouped (>1).
             if e.group_count > 1 {
-                let badge_bg = look.accent;
-                let badge_fg = look.fg_on_accent;
-                let badge_ring = look.card.bg;
-                let badge_w = if e.group_count >= 10 { 26.0 } else { 20.0 };
-                let count_badge = container(
-                    text(e.group_count.to_string())
-                        .size(lume_ui::text::px(10.5))
-                        .font(cosmic::font::bold())
-                        .class(cosmic::style::Text::Color(badge_fg)),
-                )
-                .width(badge_w)
-                .height(20.0)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(Background::Color(badge_bg)),
-                    border: Border { radius: 10.0.into(), width: 1.5, color: badge_ring },
-                    ..Default::default()
-                })));
-                tile_layers.push(pin(count_badge).x(ICON_TILE - badge_w - 5.0).y(ICON_TILE - 25.0).into());
+                let (face, high) = skin.badge();
+                let badge_w = if e.group_count >= 10 { high + 6.0 } else { high };
+                let count_badge = container(skin.letters.badge.say(e.group_count.to_string(), skin.on_accent()))
+                    .width(badge_w)
+                    .height(high)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .class(face.class(high / 2.0));
+                tile_layers.push(pin(count_badge).x(ICON_TILE - badge_w - 5.0).y(ICON_TILE - high - 5.0).into());
             } else if e.minimized {
-                let min_pill = overlay_pill("min".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.85), Color::WHITE);
+                let min_pill = skin.over(Over::Min(At::Icons), "min");
                 tile_layers.push(pin(min_pill).x(ICON_TILE - 34.0).y(ICON_TILE - 23.0).into());
             }
 
             // Quick-action buttons on top corners when hovered/selected and quick_actions enabled.
             if c.quick_actions && (selected || hovered) {
                 if !e.minimized {
-                    tile_layers.push(pin(c.action_btn(host, i, QuickAction::Minimize, 20.0)).x(4.0).y(4.0).into());
+                    tile_layers.push(pin(c.action_btn(host, i, QuickAction::Minimize, Spot::Icon)).x(4.0).y(4.0).into());
                 }
-                tile_layers.push(pin(c.action_btn(host, i, QuickAction::Close, 20.0)).x(ICON_TILE - 24.0).y(4.0).into());
+                tile_layers.push(pin(c.action_btn(host, i, QuickAction::Close, Spot::Icon)).x(ICON_TILE - skin.action_size(Spot::Icon) - 4.0).y(4.0).into());
             }
 
             let tile = container(host.stack(tile_layers)).width(ICON_TILE).height(ICON_TILE);
@@ -631,25 +557,18 @@ fn macos_icons<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
     // Centered caption for the currently selected app/window.
     let caption: Element<'a, M> = if let Some(sel) = c.items.get(c.selected) {
         let mut title_row: Vec<Element<'a, M>> = vec![
-            text(sel.app.clone())
-                .size(lume_ui::text::px(14.5))
-                .font(cosmic::font::semibold())
-                .class(cosmic::style::Text::Color(look.fg))
-                .into(),
-            subtle_chip(look, sel.ws_label.clone()),
+            skin.letters.caption.say(sel.app.clone(), look.fg).into(),
+            skin.chip(None, sel.ws_label.clone()),
         ];
         if sel.minimized {
-            title_row.push(overlay_pill("Minimized".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.80), Color::WHITE));
+            title_row.push(skin.over(Over::Minimized, "Minimized"));
         }
         if sel.group_count > 1 {
-            title_row.push(subtle_chip(look, format!("{} windows", sel.group_count)));
+            title_row.push(skin.chip(None, format!("{} windows", sel.group_count)));
         }
-        let sub = text(sel.title.clone())
-            .size(lume_ui::text::px(12.0))
-            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        let sub = cut(skin.letters.caption_title.say(sel.title.clone(), look.fg_subtle), 1)
             .width(Length::Fixed((geo.card_w - 64.0).max(200.0)))
-            .align_x(Alignment::Center)
-            .class(cosmic::style::Text::Color(look.fg_subtle));
+            .align_x(Alignment::Center);
 
         container(
             widget::column::with_children(vec![
@@ -676,6 +595,7 @@ fn macos_icons<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
 /// the left and large live preview + monitor/workspace metadata on the right.
 fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Element<'a, M> {
     let look = c.look;
+    let skin = c.skin();
     let count = c.items.len();
     let geo = SpotlightGeo::new(count, c.screen.0, c.screen.1);
 
@@ -692,36 +612,26 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
             let e = &c.items[i];
             let selected = c.selected(i);
             let hovered = c.hovered == Some(i);
-            let row_bg = if selected {
-                look.accent_soft
-            } else if hovered {
-                look.plate_hover
-            } else {
-                Color::TRANSPARENT
-            };
-            let row_edge = if selected { look.accent } else { Color::TRANSPARENT };
-            let row_border_w = if selected { 1.5 } else { 0.0 };
-
             let mut trailing: Vec<Element<'a, M>> = Vec::new();
             if e.minimized {
-                trailing.push(overlay_pill("min".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.78), Color::WHITE));
+                trailing.push(skin.over(Over::Min(At::List), "min"));
             }
             if e.group_count > 1 {
-                trailing.push(overlay_pill(format!("×{}", e.group_count), look.accent, look.fg_on_accent));
+                trailing.push(skin.over(Over::Count, format!("×{}", e.group_count)));
             }
-            trailing.push(subtle_chip(look, e.ws_label.clone()));
+            trailing.push(skin.chip(None, e.ws_label.clone()));
             if c.quick_actions && (selected || hovered) {
                 if !e.minimized {
-                    trailing.push(c.action_btn(host, i, QuickAction::Minimize, 22.0));
+                    trailing.push(c.action_btn(host, i, QuickAction::Minimize, Spot::Row));
                 }
-                trailing.push(c.action_btn(host, i, QuickAction::Close, 22.0));
+                trailing.push(c.action_btn(host, i, QuickAction::Close, Spot::Row));
             }
 
-            let app_lbl = one_line(e.app.clone(), 12.5, if e.minimized { look.fg_subtle } else { look.fg })
-                .font(if selected { cosmic::font::semibold() } else { cosmic::font::default() });
+            let letter = if selected { skin.letters.row_chosen } else { skin.letters.row_app };
+            let app_lbl = one_line(e.app.clone(), letter, if e.minimized { look.fg_subtle } else { look.fg });
             let line_items: Vec<Element<'a, M>> = vec![
                 host.icon(i, 26.0, if e.minimized { 0.52 } else { 1.0 }),
-                widget::column::with_children(vec![app_lbl.into(), one_line(e.title.clone(), 11.0, look.fg_subtle).into()])
+                widget::column::with_children(vec![app_lbl.into(), one_line(e.title.clone(), skin.letters.title, look.fg_subtle).into()])
                     .spacing(1)
                     .width(Length::Fill)
                     .into(),
@@ -733,20 +643,14 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
                 .height(SPOT_ROW_H - 4.0)
                 .padding([0.0, 10.0])
                 .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: (row_bg.a > 0.0).then_some(Background::Color(row_bg)),
-                    border: Border { radius: 11.0.into(), width: row_border_w, color: row_edge },
-                    ..Default::default()
-                })));
+                .class(skin.tile(At::List, selected, hovered, 1.0).class(skin.corners.row));
             rows.push(c.target(host, row_box, i));
         }
 
         if count > SPOT_MAX_ROWS {
             rows.push(
                 container(
-                    text(format!("Showing {}–{} of {count}", win_start + 1, win_end))
-                        .size(lume_ui::text::px(10.5))
-                        .class(cosmic::style::Text::Color(look.fg_subtle)),
+                    skin.letters.showing.say(format!("Showing {}–{} of {count}", win_start + 1, win_end), look.fg_subtle),
                 )
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
@@ -764,27 +668,18 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
 
         // Right preview column for the selected window.
         let right_col: Element<'a, M> = if let Some(sel) = c.items.get(c.selected) {
-            let preview = c.thumb_box(host, c.selected, geo.preview_w, geo.preview_h, 14.0, 52.0, false, false, 1.0);
-            let frame_edge = edge_soft(look, 0.11);
+            let preview = c.thumb_box(host, c.selected, geo.preview_w, geo.preview_h, skin.corners.preview, 52.0, false, false, 1.0);
+            let (line, radius) = (skin.preview_line(), skin.corners.preview);
             let preview_frame = container(preview).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                border: Border { radius: 14.0.into(), width: 1.0, color: frame_edge },
+                border: Border { radius: radius.into(), width: 1.0, color: line },
                 ..Default::default()
             })));
 
             let head = widget::row::with_children(vec![
                 host.icon(c.selected, 28.0, if sel.minimized { 0.55 } else { 1.0 }),
                 widget::column::with_children(vec![
-                    text(sel.app.clone())
-                        .size(lume_ui::text::px(14.0))
-                        .font(cosmic::font::semibold())
-                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                        .class(cosmic::style::Text::Color(look.fg))
-                        .into(),
-                    text(sel.title.clone())
-                        .size(lume_ui::text::px(11.5))
-                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
-                        .class(cosmic::style::Text::Color(look.fg_subtle))
-                        .into(),
+                    cut(skin.letters.preview_app.say(sel.app.clone(), look.fg), 1).into(),
+                    cut(skin.letters.preview_title.say(sel.title.clone(), look.fg_subtle), 2).into(),
                 ])
                 .spacing(2)
                 .width(Length::Fill)
@@ -793,22 +688,22 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
             .spacing(10)
             .align_y(Alignment::Center);
 
-            let mut chips: Vec<Element<'a, M>> = vec![subtle_chip(look, sel.ws_label.clone())];
+            let mut chips: Vec<Element<'a, M>> = vec![skin.chip(None, sel.ws_label.clone())];
             if !sel.monitor.is_empty() {
-                chips.push(icon_chip(look, "monitor", sel.monitor.clone()));
+                chips.push(skin.chip(Some("monitor"), sel.monitor.clone()));
             }
             if sel.minimized {
-                chips.push(overlay_pill("Minimized".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.80), Color::WHITE));
+                chips.push(skin.over(Over::Minimized, "Minimized"));
             }
             if sel.group_count > 1 {
-                chips.push(subtle_chip(look, format!("{} windows", sel.group_count)));
+                chips.push(skin.chip(None, format!("{} windows", sel.group_count)));
             }
             if c.quick_actions {
                 chips.push(widget::Space::new().width(Length::Fill).into());
                 if !sel.minimized {
-                    chips.push(c.action_btn(host, c.selected, QuickAction::Minimize, 24.0));
+                    chips.push(c.action_btn(host, c.selected, QuickAction::Minimize, Spot::Picture));
                 }
-                chips.push(c.action_btn(host, c.selected, QuickAction::Close, 24.0));
+                chips.push(c.action_btn(host, c.selected, QuickAction::Close, Spot::Picture));
             }
             let meta_row = widget::row::with_children(chips).spacing(6).align_y(Alignment::Center);
 
@@ -839,6 +734,7 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
 /// in the center and smaller translucent neighbors on both sides.
 fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Element<'a, M> {
     let look = c.look;
+    let skin = c.skin();
     let count = c.items.len();
     let geo = CoverGeo::new(count, c.screen.0, c.screen.1);
 
@@ -867,11 +763,11 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
 
         let mut cards: Vec<Element<'a, M>> = Vec::with_capacity(slots.len());
         for (maybe_idx, rel) in slots {
-            let abs_rel = rel.abs();
-            let (w, thumb_h, h, opacity, radius) = match abs_rel {
-                0 => (geo.hero_w, geo.hero_thumb_h, geo.hero_h, 1.0_f32, 18.0_f32),
-                1 => (geo.side1_w, geo.side1_thumb_h, geo.side1_h, 0.78_f32, 14.0_f32),
-                _ => (geo.side2_w, geo.side2_thumb_h, geo.side2_h, 0.50_f32, 12.0_f32),
+            let abs_rel = rel.unsigned_abs() as usize;
+            let (w, thumb_h, h, opacity) = match abs_rel {
+                0 => (geo.hero_w, geo.hero_thumb_h, geo.hero_h, 1.0_f32),
+                1 => (geo.side1_w, geo.side1_thumb_h, geo.side1_h, 0.78_f32),
+                _ => (geo.side2_w, geo.side2_thumb_h, geo.side2_h, 0.50_f32),
             };
 
             let Some(idx) = maybe_idx else {
@@ -888,7 +784,7 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
                 idx,
                 w - pad * 2.0,
                 thumb_h - pad,
-                (radius - 5.0).max(8.0),
+                skin.corners.strip_thumb[abs_rel],
                 if is_hero { 48.0 } else { 32.0 },
                 is_hero || abs_rel == 1,
                 is_hero,
@@ -899,8 +795,8 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
                 widget::row::with_children(vec![
                     host.icon(idx, 26.0, if e.minimized { 0.55 } else { 1.0 }),
                     widget::column::with_children(vec![
-                        one_line(e.app.clone(), 13.5, look.fg).font(cosmic::font::semibold()).into(),
-                        one_line(e.title.clone(), 11.5, look.fg_subtle).into(),
+                        one_line(e.app.clone(), skin.letters.hero_app, look.fg).into(),
+                        one_line(e.title.clone(), skin.letters.hero_title, look.fg_subtle).into(),
                     ])
                     .spacing(1)
                     .width(Length::Fill)
@@ -913,47 +809,40 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
                 let fg = Color { a: look.fg.a * opacity, ..look.fg };
                 widget::row::with_children(vec![
                     host.icon(idx, 18.0, opacity * if e.minimized { 0.6 } else { 1.0 }),
-                    one_line(e.app.clone(), if abs_rel == 1 { 11.5 } else { 10.5 }, fg).font(cosmic::font::semibold()).into(),
+                    one_line(e.app.clone(), if abs_rel == 1 { skin.letters.near } else { skin.letters.far }, fg).into(),
                 ])
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .into()
             };
 
-            let card_bg = if is_hero {
-                palette::over(look.plate, look.accent_soft, 0.55)
-            } else if hovered {
-                look.plate_hover
-            } else {
-                Color { a: look.plate.a * opacity, ..look.plate }
-            };
-            let card_edge = if is_hero {
-                look.accent
-            } else if hovered {
-                look.accent_outline
-            } else {
-                edge_soft(look, 0.08 * opacity)
-            };
-            let border_w = if is_hero { 2.0 } else { 1.0 };
-            let shadow = if is_hero {
-                Shadow { color: Color { a: 0.30, ..look.accent }, offset: Vector::new(0.0, 8.0), blur_radius: 22.0 }
-            } else {
-                Shadow::default()
-            };
-
+            let fade = if skin.fades_plate { opacity } else { 1.0 };
             let card = container(widget::column::with_children(vec![thumb, label_block]).spacing(if is_hero { 8 } else { 6 }).padding(pad))
                 .width(w)
                 .height(h)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(Background::Color(card_bg)),
-                    border: Border { radius: radius.into(), width: border_w, color: card_edge },
-                    shadow,
-                    ..Default::default()
-                })));
-            cards.push(c.target(host, card, idx));
+                .class(skin.tile(At::Strip(abs_rel), is_hero, hovered, fade).class(skin.corners.strip[abs_rel]));
+            let radius = skin.corners.strip[abs_rel];
+            let card = c.target(host, cast(&skin, card, radius), idx);
+            // The outline is out of the window's edge, in the gaps beside it.
+            cards.push(if is_hero && skin.outlined() {
+                container(card).padding(RING_OUT).class(skin.ring().class(radius + RING_OUT)).into()
+            } else {
+                card
+            });
         }
 
-        container(widget::row::with_children(cards).spacing(COVER_GAP).align_y(Alignment::Center))
+        let out = if skin.outlined() { RING_OUT } else { 0.0 };
+        let mut strip = widget::row::with_capacity(2 * cards.len()).align_y(Alignment::Center);
+        let hero = cards.len() / 2;
+        for (i, card) in cards.into_iter().enumerate() {
+            if i > 0 {
+                let beside = i == hero || i == hero + 1;
+                strip = strip.push(widget::Space::new().width(if beside { COVER_GAP - out } else { COVER_GAP }));
+            }
+            strip = strip.push(card);
+        }
+
+        container(strip)
             .width(geo.card_w)
             .height(geo.hero_h + 36.0)
             .align_x(Alignment::Center)
@@ -971,68 +860,12 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
     container(col).width(geo.card_w).height(geo.card_h).into()
 }
 
-fn overlay_pill<'a, M: 'a>(label: String, bg: Color, fg: Color) -> Element<'a, M> {
-    container(text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
-        .padding([2.0, 6.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 6.0.into(), ..Default::default() },
-            ..Default::default()
-        })))
-        .into()
+fn hint_lbl<'a, M: 'a>(skin: &Skin, look: &Palette, label: &'static str) -> Element<'a, M> {
+    skin.letters.hint.say(label, look.fg_subtle).into()
 }
 
-fn subtle_chip<'a, M: 'a>(look: &Palette, label: String) -> Element<'a, M> {
-    let bg = look.plate;
-    let edge = edge_soft(look, 0.10);
-    container(text(label).size(lume_ui::text::px(10.5)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)))
-        .padding([2.5, 7.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 7.0.into(), width: 1.0, color: edge },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn icon_chip<'a, M: 'a>(look: &Palette, icon_name: &'static str, label: String) -> Element<'a, M> {
-    let bg = look.plate;
-    let edge = edge_soft(look, 0.10);
-    let row = widget::row::with_children(vec![
-        icon(icon_name, 11.0, look.fg_subtle),
-        text(label).size(lume_ui::text::px(10.5)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
-    ])
-    .spacing(5)
-    .align_y(Alignment::Center);
-    container(row)
-        .padding([2.5, 7.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 7.0.into(), width: 1.0, color: edge },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn keycap<'a, M: 'a>(look: &Palette, label: &'static str) -> Element<'a, M> {
-    let bg = look.plate;
-    let edge = edge_soft(look, 0.14);
-    container(text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg)))
-        .padding([2.0, 6.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 5.0.into(), width: 1.0, color: edge },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn hint_lbl<'a, M: 'a>(look: &Palette, label: &'static str) -> Element<'a, M> {
-    text(label).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
-}
-
-fn hint_dot<'a, M: 'a>(look: &Palette) -> Element<'a, M> {
-    text("·").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+fn hint_dot<'a, M: 'a>(skin: &Skin, look: &Palette) -> Element<'a, M> {
+    hint_lbl(skin, look, "·")
 }
 
 #[cfg(test)]

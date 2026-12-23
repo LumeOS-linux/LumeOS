@@ -32,7 +32,6 @@ pub const SINGLE_SCALE: f32 = 0.3;
 pub const SPECIAL: &str = "special:special";
 
 const DEFAULT_DESK_LIMIT: i32 = 18;
-const MONITOR_LABELS: &[&str] = &["HDMI-A-1=Samsung", "DP-2=Baixo"];
 const MONITOR_ICONS: &[&str] = &["HDMI-A-1=tv", "DP-2=monitor:small"];
 
 fn default_limit() -> i32 {
@@ -251,15 +250,11 @@ fn monitor_option<'a>(list: &'a [&'a str], m: &hypr::Monitor) -> &'a str {
 }
 
 /// Short row label: empty when an icon stands for the monitor or for built-in
-/// panels, else `MONITOR_LABELS`, else the first word of description/name up to
-/// 8 chars (`Hypr.monitorLabel`).
+/// panels, else the first word of description/name up to 8 chars
+/// (`Hypr.monitorLabel`).
 pub fn monitor_label(m: &hypr::Monitor) -> String {
     if !monitor_option(MONITOR_ICONS, m).is_empty() {
         return String::new();
-    }
-    let configured = monitor_option(MONITOR_LABELS, m);
-    if !configured.is_empty() {
-        return configured.to_string();
     }
     if is_built_in(m) {
         return String::new();

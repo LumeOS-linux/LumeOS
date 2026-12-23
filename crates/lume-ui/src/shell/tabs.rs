@@ -2,6 +2,8 @@
 //! use on a raised plate, its × beside its name. The values are `[tab]`; in
 //! the set `hoje` they are drawn as [`crate::header_tabs`] always were.
 
+use std::borrow::Cow;
+
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
@@ -13,7 +15,7 @@ use cosmic::widget::{self, svg};
 use lume_tokens::Set;
 
 use crate::HeaderTab;
-use crate::palette::Palette;
+use crate::palette::{Palette, READS};
 use crate::relief::relief;
 use crate::shell::{button, window};
 use crate::text::{self, Style};
@@ -56,10 +58,12 @@ impl Look {
     fn new(p: &Palette, glow: f32, focused: bool) -> Look {
         let c = &p.control;
         let glow = glow.clamp(0.0, 1.0);
+        let plate = [c.top, c.base].map(|c| Color { a: c.a * glow, ..c });
+        let faint = p.on_plates(p.fg_subtle, &plate, READS, true);
         Look {
-            plate: [c.top, c.base].map(|c| Color { a: c.a * glow, ..c }),
+            plate,
             raised: focused && glow > 0.99,
-            ink: crate::palette::mix(p.fg_subtle, p.fg, if focused { glow } else { 0.0 }),
+            ink: crate::palette::mix(faint, p.fg, if focused { glow } else { 0.0 }),
             veil: c.fill,
         }
     }
@@ -108,6 +112,8 @@ impl<'a, M: Clone + 'static> Tabs<'a, M> {
         if !set.nevoa() {
             return crate::header_tabs_inner(self.items, self.edges, self.max_width, self.over_glass.then_some(p.dark), self.wrap);
         }
+        // A strip of their own is on the page.
+        let p = if self.shared { p } else { crate::sidebar::on_glass(&p) };
         let closable = self.items.len() > 1;
         let items = self.items.into_iter().enumerate().map(|(i, item)| {
             let tab = one(set, &p, item, closable, self.shared, self.focused);
@@ -179,7 +185,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     if !closable {
         return pill;
     }
-    let close = close(set, &p, look.ink, item.on_close);
+    let close = close(set, &p, look.ink, "Close Tab".into(), item.on_close);
     let around = (t.close_button - t.close) / 2.0;
     if !shared {
         return Element::new(Grown { parts: [pill, close], active, room, edge: t.pad_x - around, height: t.height });
@@ -195,7 +201,9 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     }
 }
 
-fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, on_press: M) -> Element<'a, M> {
+/// The × of a tab, and of a place in the sidebar; `name` is for who hears the
+/// screen.
+pub(crate) fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, name: Cow<'a, str>, on_press: M) -> Element<'a, M> {
     let t = &set.tab;
     let (hover, pressed) = (p.control.fill, p.control.fill_2);
     let style = move |veil: Option<Color>| {
@@ -210,7 +218,12 @@ fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, on_
         .width(t.close)
         .height(t.close)
         .class(cosmic::style::Svg::Custom(std::rc::Rc::new(move |_| svg::Style { color: Some(ink) })));
-    widget::button::custom(widget::container(glyph).center(t.close_button))
+    let button = widget::button::custom(widget::container(glyph).center(t.close_button));
+    #[cfg(feature = "a11y")]
+    let button = button.name(name);
+    #[cfg(not(feature = "a11y"))]
+    drop(name);
+    button
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(None)),

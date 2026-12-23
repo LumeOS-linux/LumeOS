@@ -35,15 +35,24 @@ use lume_settings_core::store::Store;
 /// mirrored via a zero-message `Cell` so virtualized pages can sync their
 /// active row window on frame 0 when returning to the page.
 #[derive(Debug, Clone, Default)]
-pub struct PageScroll(Rc<Cell<(f32, f32)>>);
+pub struct PageScroll(Rc<Cell<(f32, f32)>>, Rc<Cell<f32>>);
 
 impl PageScroll {
     pub fn get(&self) -> (f32, f32) {
         self.0.get()
     }
 
-    pub fn set(&self, offset: f32, viewport_h: f32) {
+    /// With where the page begins in the window, not scrolled: under the bar
+    /// in the new look, at the window's top today.
+    pub fn set(&self, offset: f32, viewport_h: f32, page_top: f32) {
         self.0.set((offset, viewport_h));
+        self.1.set(page_top);
+    }
+
+    /// How much of what begins at `top` in the window, not scrolled, went past
+    /// the page's top.
+    pub fn past(&self, top: f32) -> f32 {
+        (self.0.get().0 + self.1.get() - top).max(0.0)
     }
 
     pub fn reset(&self) {

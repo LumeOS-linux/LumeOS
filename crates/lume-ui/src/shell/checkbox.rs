@@ -3,7 +3,11 @@
 use std::borrow::Cow;
 
 use cosmic::Element;
-use cosmic::iced::{Alignment, Border, Color};
+use cosmic::iced::advanced::layout::{self, Layout};
+use cosmic::iced::advanced::widget::{Operation, Tree, Widget};
+use cosmic::iced::advanced::{Clipboard, Shell, mouse, renderer};
+use cosmic::iced::keyboard::{self, Key, key::Named};
+use cosmic::iced::{Alignment, Border, Color, Event, Length, Rectangle, Size};
 use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
@@ -70,7 +74,7 @@ impl<'a, M: Clone + 'static> Checkbox<'a, M> {
             }
             s
         };
-        widget::button::custom(all)
+        let button = widget::button::custom(all)
             .padding(0)
             .class(cosmic::style::Button::Custom {
                 active: Box::new(move |focused, _| style(focused)),
@@ -78,13 +82,128 @@ impl<'a, M: Clone + 'static> Checkbox<'a, M> {
                 hovered: Box::new(move |focused, _| style(focused)),
                 pressed: Box::new(move |focused, _| style(focused)),
             })
-            .on_press_maybe(self.on_toggle)
-            .into()
+            .on_press_maybe(self.on_toggle);
+        Element::new(Space(button.into()))
     }
 }
 
 impl<'a, M: Clone + 'static> From<Checkbox<'a, M>> for Element<'a, M> {
     fn from(c: Checkbox<'a, M>) -> Self {
         c.view()
+    }
+}
+
+/// A button that the space bar presses too: libcosmic's hears Enter alone.
+struct Space<'a, M>(Element<'a, M>);
+
+/// `event` as the button hears it: held down, it is one press.
+fn heard(event: &Event) -> Option<Event> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, physical_key, location, modifiers, text, repeat })
+            if !repeat && matches!(key, Key::Character(c) if c == " ") =>
+        {
+            Some(Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter),
+                modified_key: modified_key.clone(),
+                physical_key: *physical_key,
+                location: *location,
+                modifiers: *modifiers,
+                text: text.clone(),
+                repeat: *repeat,
+            }))
+        }
+        _ => None,
+    }
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Space<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.0)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.0));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.0.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.0.as_widget().size_hint()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.0.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        self.0.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let heard = heard(event);
+        let event = heard.as_ref().unwrap_or(event);
+        self.0.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.0.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.0.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::keyboard::{Location, Modifiers, key};
+
+    #[test]
+    fn the_space_bar_is_heard_as_enter_and_nothing_else_is() {
+        let press = |key: Key| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: key::Physical::Code(key::Code::Space),
+                location: Location::Standard,
+                modifiers: Modifiers::default(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let Some(Event::Keyboard(keyboard::Event::KeyPressed { key, .. })) = heard(&press(Key::Character(" ".into()))) else { panic!() };
+        assert_eq!(key, Key::Named(Named::Enter));
+        for other in [Key::Character("a".into()), Key::Named(Named::Enter), Key::Named(Named::Tab)] {
+            assert!(heard(&press(other)).is_none());
+        }
     }
 }

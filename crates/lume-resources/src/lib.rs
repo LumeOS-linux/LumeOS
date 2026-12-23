@@ -69,8 +69,6 @@ pub struct Config {
     pub memory_thresholds: [f64; 3],
     pub temperature_thresholds: [f64; 3],
     pub free_cache: bool,
-    pub monitor_app: String,
-    pub terminal: String,
     /// Override GPU tile visibility (`None` probes `/sys/class/drm/card[0-3]/device/gpu_busy_percent` once).
     pub has_gpu: Option<bool>,
 }
@@ -84,11 +82,19 @@ impl Default for Config {
             memory_thresholds: [50.0, 75.0, 90.0],
             temperature_thresholds: [55.0, 70.0, 80.0],
             free_cache: true,
-            monitor_app: "btop".to_string(),
-            terminal: "kitty".to_string(),
             has_gpu: None,
         }
     }
+}
+
+/// Shows the Monitor's window, raising it when it is up already.
+fn open_monitor() {
+    // The session's PATH has no ~/.local/bin.
+    let local = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/bin/lume-monitor"));
+    let local = local.filter(|p| p.exists());
+    let bin = local.as_ref().map_or("lume-monitor".into(), |p| p.to_string_lossy());
+    // Out of the bar's cgroup: it stays when the bar starts again.
+    lume_shell_core::detached::launch_in_slice(lume_shell_core::detached::UI_SLICE, &bin, ["open"]);
 }
 
 /// Messages produced by [`Resources::view`] and internal one-shot delays.
@@ -124,7 +130,7 @@ pub enum Msg {
     FreeGpuCache,
     /// Completion of `sudo -n sysctl vm.drop_caches=2`.
     FreeGpuCacheDone(bool),
-    /// Footer "Open <monitor_app>" button.
+    /// Footer "Open Monitor" button.
     OpenMonitorApp,
     /// Pointer entered or left the app list area (holds sort order while hovered).
     ListHovered(bool),
@@ -334,7 +340,7 @@ impl Resources {
     }
 
     /// Returns `true` once when an action inside the view ("Show window" or
-    /// "Open btop") asked the host to close/hide the panel.
+    /// "Open Monitor") asked the host to close/hide the panel.
     pub fn take_close_request(&mut self) -> bool {
         std::mem::take(&mut self.close_requested)
     }
@@ -723,18 +729,12 @@ impl Resources {
                 handle.sample_now();
             }
             Msg::OpenMonitorApp => {
-                if !self.config.monitor_app.is_empty() {
-                    if handle.dry_run() {
-                        log::info!(
-                            "[dry-run] procmon: would open {} -e {}",
-                            self.config.terminal,
-                            self.config.monitor_app
-                        );
-                    } else {
-                        lume_shell_core::detached::launch(&self.config.terminal, ["-e", &self.config.monitor_app]);
-                    }
-                    self.close_requested = true;
+                if handle.dry_run() {
+                    log::info!("[dry-run] procmon: would open the Monitor");
+                } else {
+                    open_monitor();
                 }
+                self.close_requested = true;
             }
             Msg::ListHovered(hovered) => {
                 self.pointer_on_list = hovered;
@@ -906,7 +906,7 @@ impl Resources {
                 .into()
         };
 
-        let footer = widgets::footer(snap, &self.status, self.status_bad, &self.config.monitor_app, colors);
+        let footer = widgets::footer(snap, &self.status, self.status_bad, colors);
 
         // Vertical rhythm mirrors `ResourcesView.qml` (spacing 12 with -4/-6 margins -> 12, 12, 8, 6),
         // and the footer where the QML's layout leaves it: `FIXED_HEIGHT` in all.

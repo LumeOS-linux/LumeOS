@@ -45,6 +45,8 @@ pub struct Row {
     #[serde(rename = "isDir")]
     pub is_dir: Option<bool>,
     pub address: Option<String>,
+    /// A window's class: whose it is.
+    pub cls: Option<String>,
 }
 
 fn runtime_dir() -> String {

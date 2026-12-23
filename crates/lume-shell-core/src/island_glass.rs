@@ -20,7 +20,7 @@ use lume_settings_core::store::Store;
 
 pub const TRANSPARENCY_KEY: &str = "island_transparency";
 pub const BLUR_KEY: &str = "island_blur_strength";
-/// «Forte» (21/12): the card's opacity.
+/// The card's opacity: «Forte» (21/12) in today's look.
 pub const TRANSPARENCY_DEFAULT: f32 = lume_tokens::values::island::OPACITY;
 /// Never quite clear, so that lume-comp's tint has a card to work with: the
 /// clearest of the preview, «Máxima».
@@ -83,6 +83,8 @@ mod tests {
         assert_eq!(read(json!({"island_transparency": 0.05, "island_blur_strength": 0})), (TRANSPARENCY_MIN, 1));
         assert_eq!(read(json!({"island_transparency": 3, "island_blur_strength": 99})), (1.0, BLUR_STRENGTH_MAX));
         assert_eq!(read(json!({"island_transparency": "x", "island_blur_strength": 2.4})), (TRANSPARENCY_DEFAULT, 2));
-        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (0.26, 1));
+        // The new look's pill is more opaque, by its tokens.
+        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.26 } else { 0.74 };
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, 1));
     }
 }

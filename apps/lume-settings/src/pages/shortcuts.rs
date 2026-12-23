@@ -373,14 +373,14 @@ impl Page {
             self.active_groups = (0, 0);
             return;
         }
-        let (offset, raw_vh) = scroll.get();
+        let (_, raw_vh) = scroll.get();
         let (rel_y, vh) = if raw_vh <= 0.0 {
             for st in self.group_lists.values_mut() {
                 st.reset();
             }
             (0.0, DEFAULT_VIEWPORT_H)
         } else {
-            ((offset - self.groups_top.get()).max(0.0), raw_vh)
+            (scroll.past(self.groups_top.get()), raw_vh)
         };
         let vis_top = rel_y - GROUP_OVERSCAN;
         let vis_bot = rel_y + vh + GROUP_OVERSCAN;

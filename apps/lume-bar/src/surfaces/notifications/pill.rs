@@ -8,7 +8,7 @@
 //!   avatar with a 15×15 mini app badge bottom-right.
 //! - **Zone 2 (center, 100% remaining width)**: 13px Bold title + subtle `· AppName`
 //!   + 11px timestamp top-right, 12px Regular body (2 lines collapsed, full when
-//!   expanded), plus optional subtle stack count hint (`+N notificações`). Action
+//!   expanded), plus optional subtle stack count hint (`+N notifications`). Action
 //!   buttons NEVER sit beside the body text.
 //! - **Zone 3 (right optional)**: 42×42 rounded (`r=8`) media thumbnail
 //!   (screenshot preview) or color swatch.
@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
@@ -31,6 +32,8 @@ use lume_shell_core::notifications::{Image, Notification, Urgency, apps};
 use lume_ui::palette::FrameColors;
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
+use super::nevoa;
+use crate::surfaces::kit;
 use crate::{Look, symbols};
 
 /// Canonical default inner card width shared 1:1 by Quick Toasts and Notification Center.
@@ -48,7 +51,25 @@ pub const GLASS_RADIUS: f32 = 24.0;
 
 /// A card's corners: [`GLASS_RADIUS`] on the popups' material, else [`RADIUS`].
 pub fn radius(look: &Look) -> f32 {
+    if kit::nevoa() {
+        return nevoa::card_radius();
+    }
     if look.glass.is_some() { GLASS_RADIUS } else { RADIUS }
+}
+
+/// The corners the stacked cards are cut and shaded by, and the toasts' blur.
+pub fn corner() -> f32 {
+    if kit::nevoa() { nevoa::card_radius() } else { RADIUS }
+}
+
+/// The action strip's height: [`FOOTER_H`], or the new look's.
+pub fn footer_h() -> f32 {
+    if kit::nevoa() { nevoa::FOOTER_H } else { FOOTER_H }
+}
+
+/// The corners of a card's icon.
+fn icon_radius() -> f32 {
+    if kit::nevoa() { nevoa::icon_radius() } else { ICON_RADIUS }
 }
 
 /// `content` as a card of the popups' glass (`look.glass`): the material's
@@ -111,6 +132,10 @@ impl Tokens {
 /// What the owner says about this card.
 #[derive(Debug, Clone, Copy)]
 pub struct Opts {
+    /// The card's width.
+    pub card_w: f32,
+    /// Over the desktop by itself, not one of a list (the new look's shadow).
+    pub loose: bool,
     /// Notifications in its group (stacked sheets & hint show past 1).
     pub count: usize,
     pub expanded: bool,
@@ -122,7 +147,7 @@ pub struct Opts {
     pub hover_veil: bool,
     /// Colour format just copied on this card ("HEX", "RGB", or "HSL").
     pub color_copied: Option<&'static str>,
-    /// Optional animated `"+N notificações"` stack hint `(total_count, factor 0..=1)`.
+    /// Optional animated `"+N notifications"` stack hint `(total_count, factor 0..=1)`.
     /// When `None`, falls back to `(count, 1.0)` whenever `count > 1`.
     pub stack_hint: Option<(usize, f32)>,
 }
@@ -150,7 +175,7 @@ pub fn has_footer(n: &Notification) -> bool {
 
 /// Inner card height (excluding `CLOSE_OVERHANG`), used to align stacked back blades.
 pub fn card_inner_height(n: &Notification) -> f32 {
-    PILL_H + if has_footer(n) { FOOTER_H } else { 0.0 }
+    PILL_H + if has_footer(n) { footer_h() } else { 0.0 }
 }
 
 /// Total vertical footprint of one collapsed card (including the 6 px top overhang
@@ -199,7 +224,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     // ===== ZONE 2: Center text column (100% remaining card width) =====
     let title_str = if let Some((hex, _)) = &color {
-        format!("{hex} copiado")
+        format!("{hex} copied")
     } else {
         apps::title(n)
     };
@@ -209,6 +234,10 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         n.app_name.trim()
     };
     let show_app_sub = !app_label.is_empty() && !app_label.eq_ignore_ascii_case(title_str.trim());
+    let show_expand_chevron = !slot_count && (o.can_expand || expanded);
+    let media = if color.is_some() || is_shot { MEDIA_THUMB + MAIN_GAP } else { 0.0 };
+    let show_app_sub = show_app_sub
+        && (!kit::nevoa() || nevoa::app_fits(&title_str, app_label, &time_text(n.received_at), o.card_w - media, show_expand_chevron));
 
     let title_el = if color.is_some() {
         ui_text::mono(title_str, TextStyle::Body)
@@ -220,7 +249,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         ui_text::emphasized(title_str, TextStyle::Headline)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-            .class(cosmic::style::Text::Color(if shot_failed(n) { look.danger } else { look.fg }))
+            .class(cosmic::style::Text::Color(if shot_failed(n) && !kit::nevoa() { look.danger } else { look.fg }))
     };
 
     let mut left_head: Vec<Element<'a, M>> = vec![title_el.into()];
@@ -235,7 +264,6 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     }
     let left_head_row = widget::row::with_children(left_head).spacing(4).align_y(Alignment::Center);
 
-    let show_expand_chevron = !slot_count && (o.can_expand || expanded);
     let mut head_items: Vec<Element<'a, M>> = vec![container(left_head_row).width(Length::Fill).clip(true).into()];
     if show_expand_chevron {
         if let Some(toggle_msg) = m.slot.clone() {
@@ -271,7 +299,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .join(" · ")
     };
 
-    let body_ink = Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, 0.82);
+    let body_ink = Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, if kit::nevoa() { 0.84 } else { 0.82 });
 
     let mut text_col: Vec<Element<'a, M>> = vec![head_row.into()];
 
@@ -282,7 +310,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let b = if expanded {
             b
         } else {
-            // Stacked cards also show "+N notificações" underneath, so cap body at 1 line.
+            // Stacked cards also show "+N notifications" underneath, so cap body at 1 line.
             let max_lines = if hint_factor > 0.5 { 1 } else { 2 };
             b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines)))
         };
@@ -292,9 +320,9 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     if show_hint {
         let extra = hint_count - 1;
         let hint = if extra == 1 {
-            "+1 notificação".to_string()
+            "+1 notification".to_string()
         } else {
-            format!("+{extra} notificações")
+            format!("+{extra} notifications")
         };
         let hint_col = Color { a: look.fg_subtle.a * hint_factor * hint_factor, ..look.fg_subtle };
         let hint_text = ui_text::emphasized(hint, TextStyle::Footnote)
@@ -342,19 +370,19 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let hsl = color_hsl(r, g, b);
         let btns = vec![
             footer_pill_button(
-                if o.color_copied == Some("HEX") { "Copiado ✓" } else { "HEX" }.to_string(),
+                if o.color_copied == Some("HEX") { "Copied ✓" } else { "HEX" }.to_string(),
                 look,
                 if o.color_copied == Some("HEX") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HEX", hex)),
             ),
             footer_pill_button(
-                if o.color_copied == Some("RGB") { "Copiado ✓" } else { "RGB" }.to_string(),
+                if o.color_copied == Some("RGB") { "Copied ✓" } else { "RGB" }.to_string(),
                 look,
                 if o.color_copied == Some("RGB") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("RGB", rgb)),
             ),
             footer_pill_button(
-                if o.color_copied == Some("HSL") { "Copiado ✓" } else { "HSL" }.to_string(),
+                if o.color_copied == Some("HSL") { "Copied ✓" } else { "HSL" }.to_string(),
                 look,
                 if o.color_copied == Some("HSL") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HSL", hsl)),
@@ -384,6 +412,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         }
         Some(footer_band(btns, o.bg, look))
     } else if !btn_actions.is_empty() {
+        let shown = btn_actions.len().min(3);
         let btns: Vec<Element<'a, M>> = btn_actions
             .iter()
             .take(3)
@@ -396,8 +425,9 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
                 } else {
                     ActionTone::Neutral
                 };
+                let label = if kit::nevoa() { nevoa::short(label, o.card_w, shown) } else { (*label).to_string() };
                 footer_pill_button(
-                    (*label).to_string(),
+                    label,
                     look,
                     tone,
                     m.invoke.as_deref().map(|f| f((*key).to_string())),
@@ -414,6 +444,16 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         None => main_band,
     };
 
+    if kit::nevoa() {
+        let press = if slot_count { m.slot.unwrap_or(m.activate) } else { m.activate };
+        let hot = o.hovered && o.hover_veil;
+        let card = if o.loose {
+            nevoa::loose(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+        } else {
+            nevoa::card(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+        };
+        return with_close(card, look, o.hovered, press, m.dismiss, m.enter, m.exit);
+    }
     let bg = o.bg;
     let veil = (o.hovered && o.hover_veil).then_some(t.hover);
     let shadow_color = Color {
@@ -455,23 +495,45 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         m.activate
     };
 
-    // ===== ZONE 0: Floating 22×22 top-left circular × (hover-only, zero layout shift) =====
+    with_close(card, look, o.hovered, press_msg, m.dismiss, m.enter, m.exit)
+}
+
+/// The card of `n` with nothing on it, as tall and in the same place.
+pub fn blank<'a, M: 'a>(n: &Notification, look: &Look) -> Element<'a, M> {
+    let space = widget::Space::new().width(Length::Fill).height(card_inner_height(n));
+    container(nevoa::card(look, space, nevoa::card_radius(), Length::Fill, false))
+        .padding(Padding { top: CLOSE_OVERHANG, left: CLOSE_OVERHANG, right: 0.0, bottom: 0.0 })
+        .width(Length::Fill)
+        .into()
+}
+
+/// ZONE 0: `card`, pressed as a whole, with the floating × at its top left
+/// while hovered (zero layout shift).
+fn with_close<'a, M: Clone + 'static>(
+    card: Element<'a, M>,
+    look: &Look,
+    hovered: bool,
+    press: M,
+    dismiss: M,
+    enter: M,
+    exit: M,
+) -> Element<'a, M> {
     let padded_card: Element<'a, M> = container(
         mouse_area(card)
             .interaction(cosmic::iced::mouse::Interaction::Pointer)
-            .on_press(press_msg),
+            .on_press(press),
     )
     .padding(Padding { top: CLOSE_OVERHANG, left: CLOSE_OVERHANG, right: 0.0, bottom: 0.0 })
     .width(Length::Fill)
     .into();
 
     let mut stack_layers: Vec<Element<'a, M>> = vec![padded_card];
-    if o.hovered {
-        stack_layers.push(floating_close_button(look, m.dismiss));
+    if hovered {
+        stack_layers.push(floating_close_button(look, dismiss));
     }
 
     let stacked = cosmic::iced::widget::Stack::with_children(stack_layers).width(Length::Fill);
-    mouse_area(stacked).on_enter(m.enter).on_exit(m.exit).into()
+    mouse_area(stacked).on_enter(enter).on_exit(exit).into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,6 +554,9 @@ fn is_destructive_action(key: &str, label: &str) -> bool {
 }
 
 fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: &Look) -> Element<'a, M> {
+    if kit::nevoa() {
+        return nevoa::footer(look, btns);
+    }
     let corner = radius(look) - 1.0;
     let veil = if look.dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.025)
@@ -544,6 +609,9 @@ fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: 
 }
 
 fn expand_chevron_btn<M: Clone + 'static>(expanded: bool, look: &Look, msg: M) -> Element<'static, M> {
+    if kit::nevoa() {
+        return nevoa::chevron(look, expanded, msg);
+    }
     let rest = if look.dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.09)
     } else {
@@ -578,6 +646,17 @@ fn footer_pill_button<M: Clone + 'static>(
     tone: ActionTone,
     msg: Option<M>,
 ) -> Element<'static, M> {
+    if kit::nevoa() {
+        use lume_ui::shell::button::Kind;
+        let kind = match tone {
+            ActionTone::Neutral => Kind::Neutral,
+            ActionTone::Primary => Kind::Chosen,
+            // Soft, as drawn: the trash gives it back.
+            ActionTone::Danger => Kind::Stop,
+            ActionTone::Success => Kind::Good,
+        };
+        return nevoa::action(look, label, kind, msg);
+    }
     let neutral_rest = if look.dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.09)
     } else {
@@ -646,6 +725,9 @@ fn action_btn_style(bg: Color, fg: Color, radius: f32) -> cosmic::widget::button
 /// Floating 22×22 circular `×` button pinned at `(0, 0)` (overhanging the card's
 /// top-left corner at `-6, -6`, matching macOS Tahoe).
 fn floating_close_button<M: Clone + 'static>(look: &Look, msg: M) -> Element<'static, M> {
+    if kit::nevoa() {
+        return nevoa::close(look, CLOSE_SIZE, msg);
+    }
     let rest = if look.dark {
         Color::from_rgb8(0x32, 0x35, 0x3D)
     } else {
@@ -732,6 +814,7 @@ pub fn with_deck<'a, M: 'a>(
     if count <= 1 || f < 0.04 {
         return card;
     }
+    let new_look = kit::nevoa();
     // The blades are cards too: in the opaque frame, their rim from their own glass.
     let blade = |color: Color, radius: f32| -> Element<'a, M> {
         lume_ui::frame::framed(
@@ -754,7 +837,7 @@ pub fn with_deck<'a, M: 'a>(
     if count >= 3 {
         let color2 = glass_card.unwrap_or(Color { a: (t.peek.a * 0.72).clamp(0.32, 0.85), ..t.peek });
         layers.push(
-            container(blade(color2, corner - 2.0))
+            container(if new_look { nevoa::behind(look, card_inner_h, true, (PEEK_H2 - PEEK_H) * f) } else { blade(color2, corner - 2.0) })
                 .padding(Padding {
                     top: CLOSE_OVERHANG + PEEK_H2 * f,
                     left: CLOSE_OVERHANG + PEEK_INSET2,
@@ -766,7 +849,7 @@ pub fn with_deck<'a, M: 'a>(
         );
     }
     layers.push(
-        container(blade(color1, corner - 1.0))
+        container(if new_look { nevoa::behind(look, card_inner_h, false, PEEK_H * f) } else { blade(color1, corner - 1.0) })
             .padding(Padding {
                 top: CLOSE_OVERHANG + PEEK_H * f,
                 left: CLOSE_OVERHANG + PEEK_INSET,
@@ -798,10 +881,54 @@ fn is_system(n: &Notification) -> bool {
     n.app_name == "System" || !n.shot_kind().is_empty()
 }
 
-/// "14:32" today, "dd/MM HH:mm" another day.
+/// How long a notification says "now" for, in ms.
+const NOW_MS: i64 = 60_000;
+
+/// Whether what came at `ms` is still "now" at `clock`. A clock set back
+/// leaves it in the future: that is not now.
+fn is_now(ms: i64, clock: i64) -> bool {
+    (0..NOW_MS).contains(&(clock - ms))
+}
+
+/// When the next of `times` stops being "now", if any still is.
+fn next_turn(times: impl Iterator<Item = i64>, clock: i64) -> Option<Duration> {
+    times.filter(|&ms| is_now(ms, clock)).map(|ms| Duration::from_millis((ms + NOW_MS - clock) as u64)).min()
+}
+
+/// One message each time a notification stops being "now", and none
+/// meanwhile: nobody has to touch the card for its hour to come.
+pub fn turns() -> impl cosmic::iced::futures::Stream<Item = ()> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let Some(mut rx) = lume_shell_core::notifications::watch() else { return };
+        loop {
+            let next = {
+                let state = rx.borrow_and_update();
+                let times = state.list.iter().map(|n| n.received_at);
+                next_turn(times, chrono::Local::now().timestamp_millis())
+            };
+            let turned = async {
+                match next {
+                    // Past the minute, never on its edge.
+                    Some(left) => tokio::time::sleep(left + Duration::from_millis(20)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = turned => if out.send(()).await.is_err() { return },
+                changed = rx.changed() => if changed.is_err() { return },
+            }
+        }
+    })
+}
+
+/// "14:32" today, "dd/MM HH:mm" another day; the new look, "now" at first.
 pub fn time_text(ms: i64) -> String {
     use chrono::{Local, TimeZone};
     let Some(at) = Local.timestamp_millis_opt(ms).single() else { return String::new() };
+    if kit::nevoa() && is_now(ms, Local::now().timestamp_millis()) {
+        return "now".into();
+    }
     if at.date_naive() == Local::now().date_naive() {
         at.format("%H:%M").to_string()
     } else {
@@ -897,6 +1024,13 @@ fn icon_slot<'a, M: 'static>(n: &'a Notification, look: &Look, t: &Tokens, bg: C
         } else {
             glyph("bell_fill", ICON_INNER, tint)
         };
+        if kit::nevoa() {
+            // What failed is said in words; its icon is as the others'.
+            let fill = if system && !failed { Some(look.accent) } else { plate.map(|_| look.control.fill_2) };
+            let ink = if system && !failed { look.control.on_accent } else { look.fg };
+            let icon = if icon_file(&gname).is_some() { app_icon(&gname, size, ink) } else { glyph("bell_fill", ICON_INNER, ink) };
+            return nevoa::icon_plate(icon, ICON_SIZE, fill.unwrap_or(Color::TRANSPARENT), icon_radius());
+        }
         let slot = container(icon).center(ICON_SIZE);
         match plate {
             Some((fill, edge)) => slot
@@ -918,6 +1052,10 @@ fn icon_slot<'a, M: 'static>(n: &'a Notification, look: &Look, t: &Tokens, bg: C
 }
 
 fn shot_app_icon<'a, M: 'static>(look: &Look, failed: bool) -> Element<'a, M> {
+    if kit::nevoa() {
+        let (fill, ink) = nevoa::capture(look, failed);
+        return nevoa::icon_plate(glyph("screenshot_monitor_filled", 17.0, ink), ICON_SIZE, fill, icon_radius());
+    }
     let fill = if failed {
         look.danger
     } else {
@@ -937,6 +1075,9 @@ fn shot_app_icon<'a, M: 'static>(look: &Look, failed: bool) -> Element<'a, M> {
 fn color_app_icon<'a, M: 'static>(fill: Color, _look: &Look) -> Element<'a, M> {
     let luma = 0.2126 * fill.r + 0.7152 * fill.g + 0.0722 * fill.b;
     let glyph_col = if luma > 0.62 { Color::from_rgb8(0x14, 0x16, 0x1A) } else { Color::WHITE };
+    if kit::nevoa() {
+        return nevoa::icon_plate(glyph("circle_lefthalf_fill", 17.0, glyph_col), ICON_SIZE, fill, icon_radius());
+    }
     let edge = Color::from_rgba(0.0, 0.0, 0.0, 0.14);
     container(glyph("circle_lefthalf_fill", 17.0, glyph_col))
         .center(ICON_SIZE)
@@ -951,6 +1092,18 @@ fn color_app_icon<'a, M: 'static>(fill: Color, _look: &Look) -> Element<'a, M> {
 // ===== Zone 3: Right 42×42 Media Slot =====
 
 fn right_color_swatch<'a, M: 'static>(fill: Color, look: &Look) -> Element<'a, M> {
+    if kit::nevoa() {
+        let line = look.sheet.line;
+        return container(widget::Space::new())
+            .width(MEDIA_THUMB)
+            .height(MEDIA_THUMB)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(fill)),
+                border: Border { radius: icon_radius().into(), width: 1.0, color: line },
+                ..Default::default()
+            })))
+            .into();
+    }
     let outer_border = Color { a: if look.dark { 0.18 } else { 0.16 }, ..look.fg };
     let inner_border = Color::from_rgba(1.0, 1.0, 1.0, if look.dark { 0.12 } else { 0.28 });
     let inner = container(widget::Space::new().width(Length::Fill).height(Length::Fill))
@@ -1410,6 +1563,20 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_is_now_for_its_first_minute() {
+        let at = 1_000_000;
+        assert!(is_now(at, at));
+        assert!(is_now(at, at + NOW_MS - 1));
+        assert!(!is_now(at, at + NOW_MS));
+        assert!(!is_now(at, at - 1), "the clock was set back");
+        // Woken for the first that turns, and not at all with none.
+        let clock = at + 50_000;
+        assert_eq!(next_turn([at, at + 20_000, at - NOW_MS].into_iter(), clock), Some(Duration::from_secs(10)));
+        assert_eq!(next_turn([at - NOW_MS, at - 5 * NOW_MS].into_iter(), clock), None);
+        assert_eq!(next_turn(std::iter::empty(), clock), None);
+    }
+
+    #[test]
     fn ultra_compact_footer_and_heights() {
         assert_eq!(CARD_W, 400.0);
         assert_eq!(RADIUS, 16.0);
@@ -1435,8 +1602,8 @@ mod tests {
             ..Notification::default()
         };
         assert!(has_footer(&single_action));
-        assert_eq!(card_inner_height(&single_action), PILL_H + FOOTER_H);
-        assert_eq!(card_height(&single_action), PILL_H + FOOTER_H + CLOSE_OVERHANG);
+        assert_eq!(card_inner_height(&single_action), PILL_H + footer_h());
+        assert_eq!(card_height(&single_action), PILL_H + footer_h() + CLOSE_OVERHANG);
 
         assert!(is_destructive_action("trash", "Trash"));
         assert!(is_destructive_action("del", "Lixeira"));
