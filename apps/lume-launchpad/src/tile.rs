@@ -58,7 +58,8 @@ pub struct TilePaint {
     pub hover: Color,
     pub selected: Color,
     pub selected_edge: Color,
-    /// Cast by a lit icon; none for a folder's tile, which has its own.
+    /// Cast by a lit icon, if it has any colour; none for a folder's tile,
+    /// which has its own.
     pub icon_shadow: Option<Color>,
     /// The ring of a merge target.
     pub ring: Color,
@@ -418,6 +419,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                     );
                 }
                 if let Some(shadow) = self.paint.icon_shadow
+                    && shadow.a > 0.0
                     && lit * card_alpha > 0.005
                 {
                     renderer.fill_quad(
