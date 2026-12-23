@@ -199,7 +199,7 @@ impl<'a, M: 'a> Card<'a, M> {
     }
 }
 
-/// A card's plate and its two shadows.
+/// A card's plate, its line in `nevoa`, and its two shadows.
 pub(crate) fn plate(set: &Set, p: &Palette) -> Relief {
     let (t, c) = (&set.sheet, &p.sheet);
     let fill = if p.place == Place::Solid { c.card_solid } else { c.card };
@@ -209,6 +209,7 @@ pub(crate) fn plate(set: &Set, p: &Palette) -> Relief {
             shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
             shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
         ],
+        wire: if p.nevoa { c.line } else { Color::TRANSPARENT },
         ..button::lifted(set, p)
     }
 }
@@ -349,7 +350,7 @@ mod tests {
             let solid = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
             assert_eq!(cast(&set, &solid, true), plate(&set, &solid).shadows, "dark {dark}");
             let of = |low: bool| cast(&set, &solid, low).map(|s| (s.offset.y, s.blur_radius));
-            assert_eq!((of(false), of(true)), ([(18.0, 44.0), (1.0, 2.0)], [(3.0, 9.0), (1.0, 1.5)]));
+            assert_eq!((of(false), of(true)), ([(8.0, 24.0), (1.0, 2.0)], [(3.0, 9.0), (1.0, 1.5)]));
             for opacity in [0.2, 0.55, set.popup_glass.opacity, 1.0] {
                 let glass = solid.with_popup_material(Some(opacity)).popup_look_of(&set, solid.popup_tone());
                 for low in [true, false] {
