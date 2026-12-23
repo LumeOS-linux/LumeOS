@@ -134,6 +134,8 @@ pub struct Palette {
     pub picture: PictureColors,
     /// Of a dark wallpaper and of a light one, whatever the theme is.
     pub bar: Pair<BarColors>,
+    /// The wallpaper of a login without one, top to bottom.
+    pub wall: [Color; 3],
     /// What it writes on, which `sheet` and `card` set.
     pub place: Place,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
@@ -290,6 +292,12 @@ pub struct MarkColors {
     pub recording: Color,
     pub focus: Color,
     pub music: Color,
+    /// White is written on these: Night Light on, Do Not Disturb on, the day
+    /// it is, a capture's plate.
+    pub warm: Color,
+    pub dnd: Color,
+    pub today: Color,
+    pub capture: Color,
 }
 
 /// On a picture, whatever it is.
@@ -550,6 +558,10 @@ impl Palette {
                 recording: paint(values.mark.recording),
                 focus: paint(values.mark.focus),
                 music: paint(values.mark.music),
+                warm: paint(values.mark.warm),
+                dnd: paint(values.mark.dnd),
+                today: paint(values.mark.today),
+                capture: paint(values.mark.capture),
             },
             picture: PictureColors {
                 plate: paint(values.picture.plate),
@@ -557,6 +569,7 @@ impl Palette {
                 ink: paint(values.picture.ink),
             },
             bar: Pair { dark: bar(true), light: bar(false) },
+            wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
             place: Place::Solid,
             glass: None,
             tokens: 0,
