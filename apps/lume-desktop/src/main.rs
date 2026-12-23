@@ -3600,7 +3600,7 @@ impl Desktop {
                 ..Default::default()
             }));
             // Asked before the layer exists: set when it is made, once.
-            tasks.push(set_blur_region(id, Some(vec![inner])).discard());
+            tasks.push(set_blur_region(id, Some(card_glass(inner))).discard());
             if kind == Over::Ghost {
                 tasks.push(lens(id, material));
             }
@@ -3669,7 +3669,7 @@ impl Desktop {
         let mut tasks = Vec::new();
         for s in &mut self.screens {
             for c in &mut s.cards {
-                let glass = vec![Rectangle::new(Point::new(c.rect.x - c.area.x, c.rect.y - c.area.y), c.rect.size())];
+                let glass = card_glass(Rectangle::new(Point::new(c.rect.x - c.area.x, c.rect.y - c.area.y), c.rect.size()));
                 if c.glass.as_ref() != Some(&glass) {
                     c.glass = Some(glass.clone());
                     tasks.push(set_blur_region(c.id, Some(glass)).discard());
@@ -4729,6 +4729,11 @@ fn battery_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
             }
         }
     })
+}
+
+/// The glass asked for under `card`: none while the popups are solid.
+fn card_glass(card: Rectangle) -> Vec<Rectangle> {
+    if lume_ui::tone::popups_solid() { Vec::new() } else { vec![card] }
 }
 
 #[cfg(test)]
