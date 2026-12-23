@@ -953,7 +953,9 @@ impl Page {
             let btn: Element<'a, Msg> = if new {
                 use lume_ui::shell::button::{Kind, Size, button};
                 let kind = if is_failed { Kind::Stop } else { Kind::Neutral };
-                let btn = button(action_label, look.palette).size(Size::Small).kind(kind).on_press_maybe(on_action);
+                // Its row is lit with it: the pointer is there, or was.
+                let palette = lume_ui::palette::Palette { danger: failed_ink(look), ..look.palette };
+                let btn = button(action_label, palette).size(Size::Small).kind(kind).on_press_maybe(on_action);
                 // What pressing it does now, after what it says.
                 if is_busy { btn.trailing(crate::icons::glyph_handle("stop_fill")).into() } else { btn.into() }
             } else {
@@ -1351,9 +1353,39 @@ fn danger_button<'a>(label: &'a str, on_press: Option<Msg>, look: &Look) -> Elem
     filled_button(label, look.palette.danger, on_press)
 }
 
+/// What is under the word of a button that failed, on a row that is lit: its
+/// plate at rest and under the pointer.
+fn under_failed(look: &Look) -> [Color; 2] {
+    use lume_ui::palette::over;
+    let p = &look.palette;
+    let card = over(p.sheet.solid, p.sheet.card_solid, p.sheet.card_solid.a);
+    let row = over(card, p.card.row_hover, p.card.row_hover.a);
+    let plate = lume_ui::shell::button::Look::new(Kind::Stop, p);
+    [plate.rest[0], plate.hover[0]].map(|c| over(row, c, c.a))
+}
+
+/// The red of that word: as near to the token's as reads there.
+fn failed_ink(look: &Look) -> Color {
+    lume_ui::palette::toward(look.palette.danger, look.palette.fg, &under_failed(look), lume_ui::palette::READS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_failed_is_read_on_a_row_that_is_lit() {
+        for dark in [true, false] {
+            let look = Look::new(dark, crate::look::parse_hex("#006ECE").unwrap());
+            if widgets::nevoa() {
+                for under in under_failed(&look) {
+                    let (was, is) = (lume_ui::palette::contrast(look.palette.danger, under), lume_ui::palette::contrast(failed_ink(&look), under));
+                    println!("dark {dark}: {was:.2} -> {is:.2}");
+                    assert!(is >= 4.5, "dark {dark}: {is:.2}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_key_to_type_is_read_in_the_new_look() {
