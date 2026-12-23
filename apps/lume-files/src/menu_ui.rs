@@ -156,7 +156,10 @@ pub fn row_top(rows: &[Row<'_>], index: usize) -> f32 {
             .take(index)
             .map(|row| match row {
                 Row::Separator => 2.0 * SEP_GAP + SEP_H,
-                Row::Section(_) if look::nevoa() => Style::Subheadline.line_height() + CARD_PAD,
+                Row::Section(_) if look::nevoa() => {
+                    let [top, _, bottom] = lume_ui::tokens::now().menu.header_pad;
+                    Style::Subheadline.line_height() + top + bottom
+                }
                 Row::Section(_) => SECTION_H,
                 Row::Widget(_, h) => *h,
                 _ => ROW_H,
@@ -515,11 +518,14 @@ mod tests {
             return;
         }
         let all = rows();
-        for row in [3, 5, 6] {
+        for row in [3, 6] {
             let at = Point::new(NEW_W / 2.0, row_top(&all, row) + ROW_H / 2.0);
             let told = sent_by(&[(Event::Mouse(CursorMoved { position: at }), at)], |h| Message::MenuHover(crate::menu::Pane::Main, h));
             assert!(matches!(&told[..], [Message::MenuHover(_, Hover::Enter(r, _))] if usize::from(*r) == row), "{row}: {told:?}");
         }
+        // The one whose submenu is open is lit already.
+        let at = Point::new(NEW_W / 2.0, row_top(&all, 5) + ROW_H / 2.0);
+        assert!(sent_by(&[(Event::Mouse(CursorMoved { position: at }), at)], |h| Message::MenuHover(crate::menu::Pane::Main, h)).is_empty());
     }
 
     #[test]
