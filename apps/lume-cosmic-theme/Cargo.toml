@@ -8,5 +8,6 @@ description = "Writes the COSMIC theme (libcosmic apps: Files, Text Editor, Term
 [dependencies]
 cosmic-theme = { workspace = true }
 cosmic-config = { workspace = true, features = ["macro"] }
+lume-tokens = { path = "../../crates/lume-tokens" }
 serde_json = "1"
 base64 = "0.22"

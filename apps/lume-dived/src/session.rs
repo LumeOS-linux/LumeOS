@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use lume_dive_core::config::{DiveConfig, resolve_elevenlabs_key};
 use lume_wm::lume_comp::LumeCompBackend;
 
+use crate::keyper::{Key, NoKey};
+
 /// Whether the session may be used for `what`.
 pub(crate) fn reach(what: &str) -> Result<(), String> {
     if cfg!(test) { Err(format!("no {what} in tests")) } else { Ok(()) }
@@ -21,14 +23,30 @@ pub(crate) fn program(bin: &str) -> Result<(), String> {
     if Path::new(bin).starts_with(std::env::temp_dir()) && !bin.contains("..") { Ok(()) } else { reach(bin) }
 }
 
+const NO_COMP: &str = "/dev/null/no-lume-comp-in-tests";
+
 /// The compositor of the session. A test gets a socket that can never exist.
 pub(crate) fn comp() -> LumeCompBackend {
-    if cfg!(test) { LumeCompBackend::with_socket("/dev/null/no-lume-comp-in-tests") } else { LumeCompBackend::new() }
+    if cfg!(test) { LumeCompBackend::with_socket(NO_COMP) } else { LumeCompBackend::new() }
 }
 
 /// The socket of the daemon that runs in the session.
 pub(crate) fn daemon_socket() -> PathBuf {
     if cfg!(test) { "/dev/null/no-lume-dived-in-tests".into() } else { lume_dive_core::paths::socket_path() }
+}
+
+/// The file that says that the user stopped the programs outside. A test gets one that can never exist.
+pub(crate) fn esc_mark() -> PathBuf {
+    if cfg!(test) { "/dev/null/no-esc-in-tests".into() } else { lume_dive_core::paths::esc_mark_path() }
+}
+
+/// Writes that file, or takes it away.
+pub(crate) fn mark_esc(shut: bool, file: &Path) -> std::io::Result<()> {
+    may_write(file)?;
+    if shut {
+        return std::fs::write(file, "");
+    }
+    std::fs::remove_file(file).or_else(|err| if err.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(err) })
 }
 
 /// The settings the user saved.
@@ -63,6 +81,36 @@ pub(crate) fn voice_key() -> Option<String> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// What a test finds where the key of Keyper is.
+    pub(crate) static KEYPER: std::cell::RefCell<Result<Key, NoKey>> = std::cell::RefCell::new(Ok(Key::invented("invented-keyper-key")));
+    /// How many more calls find nobody at its port.
+    pub(crate) static KEYPER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The key of Keyper, as it is now. A test never reads the one of the user.
+pub(crate) fn keyper_key() -> Result<Key, NoKey> {
+    #[cfg(test)]
+    return KEYPER.with(|key| key.borrow().clone());
+    #[cfg(not(test))]
+    crate::keyper::load(&lume_dive_core::paths::keyper_key_path())
+}
+
+/// Whether somebody takes calls at the port of Keyper. A test never calls the one of the user.
+pub(crate) async fn keyper_takes_calls() -> bool {
+    #[cfg(test)]
+    return KEYPER_MISSES.with(|left| {
+        let now = left.get();
+        left.set(now.saturating_sub(1));
+        now == 0
+    });
+    #[cfg(not(test))]
+    {
+        reach("Keyper").is_ok() && tokio::time::timeout(std::time::Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", crate::keyper::PORT))).await.is_ok_and(|call| call.is_ok())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -70,7 +118,7 @@ mod tests {
     use tokio::sync::{Mutex, broadcast};
 
     use super::*;
-    use crate::daemon::{SharedState, app_command, dispatch_ops};
+    use crate::daemon::{SharedState, app_command, dispatch_ops, take_lease};
     use crate::model_cli::{Reach, claude, claude_bin};
     use crate::scene::SceneClient;
     use crate::sources::{code_in, without_tests};
@@ -98,7 +146,19 @@ mod tests {
         assert!(comp.snapshot().await.is_err());
         assert!(comp.send_action(WmAction::CloseWindow { id: "1".into() }).await.is_err());
         let refused = dispatch_ops(&shared, &[key()]).await.unwrap_err();
-        assert!(refused.starts_with("lume-comp refused the input"), "{refused}");
+        // the windows are asked for first, and nobody is there to tell
+        assert_eq!(refused, crate::daemon::FRONT_UNREAD);
+    }
+
+    /// The input itself, for who comes past the reading of the windows: it goes to the socket of the daemon.
+    #[tokio::test]
+    async fn a_test_gets_no_controls_from_the_compositor_of_the_session() {
+        let shared = unprepared();
+        let refused = take_lease(&shared).await.err().expect("no controls").to_string();
+        assert!(![crate::daemon::STOPPED, crate::daemon::DIVE_OFF].contains(&refused.as_str()), "asked for, and refused: {refused}");
+        // and it was asked of a socket that nothing can be behind, whoever runs the test
+        assert_eq!(shared.lock().await.comp.socket_path(), std::path::Path::new(NO_COMP));
+        assert!(!std::path::Path::new(NO_COMP).exists());
     }
 
     #[test]
@@ -127,11 +187,11 @@ mod tests {
         assert_eq!(voice_key(), None);
         assert_ne!(daemon_socket(), lume_dive_core::paths::socket_path());
         assert!(crate::trace::trace_dir().starts_with(std::env::temp_dir()));
-        assert_eq!(SceneClient::enable_session_accessibility().await, Err("no accessibility bus in tests".into()));
+        assert_eq!(SceneClient::set_session_accessibility(true).await, Err("no accessibility bus in tests".into()));
     }
 
     /// Asked for outside this file, these lead to the session with nothing to stop a test.
-    const ONLY_HERE: [&str; 10] = [
+    const ONLY_HERE: [&str; 11] = [
         "LumeCompBackend::new(",
         "LumeCompBackend::default(",
         "lume_comp::socket_path",
@@ -142,6 +202,7 @@ mod tests {
         ".save_switch_to(",
         "paths::config_path",
         "resolve_elevenlabs_key",
+        "keyper_key_path",
     ];
 
     /// What opens a way out: the function it stands in must refuse in a test before it.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `lume-dived`: headless daemon, embedded MCP server (`--mcp`), and quick CLI helper for Lume Dive.
 
+mod a11y;
 mod actions;
 mod aim;
 mod brain;
@@ -11,11 +12,14 @@ mod ears;
 mod eleven_realtime;
 mod engine;
 mod glide;
+mod keyper;
 mod look;
 mod mcp_server;
 mod model_cli;
 mod open;
 mod peer;
+mod proof;
+mod refusal;
 mod review;
 mod router;
 mod scene;
@@ -26,6 +30,7 @@ mod sources;
 mod speaker;
 mod terminals;
 mod times;
+mod titles;
 mod switch;
 mod trace;
 mod tray;
@@ -40,7 +45,7 @@ use lume_wm::DiveMode;
 
 const USAGE: &str = "lume-dived                     run the daemon
   --prompt \"<text>\" [--mode guide] [--engine gemini|claude]
-                               `--mode guide` only looks; only the HUD lets Dive act
+                               turned down in this version: only the HUD and the voice of the user may ask
   --voice-toggle               start or stop listening
   --stop                       stop the current turn
   --scene [--check]            what Dive can click in the focused window (sends no input)

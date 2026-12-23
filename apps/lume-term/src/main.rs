@@ -245,7 +245,7 @@ impl StartupLumeSettings {
             .map(|px| (px.clamp(10.5, 18.0) as f32) / 13.0);
         let accent = val.get("accent").and_then(|v| v.as_str()).and_then(parse_hex_color);
         let shell_opacity =
-            val.get("shell_opacity").and_then(|v| v.as_f64()).map_or(1.0, |o| o.clamp(0.5, 1.0) as f32);
+            val.get("shell_opacity").and_then(|v| v.as_f64()).map_or(lume_ui::tokens::shell::OPACITY, |o| o.clamp(0.5, 1.0) as f32);
         let blur_enabled = val.get("blur_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         let shell_animations = val.get("shell_animations").and_then(|v| v.as_bool()).unwrap_or(true);
         Self { text_scale, accent, shell_opacity, blur_enabled, shell_animations }
@@ -255,8 +255,8 @@ impl StartupLumeSettings {
         if self.shell_animations { CursorAnimation::Full } else { CursorAnimation::Blink }
     }
 
-    fn initial_palette(&self, dark: bool, fallback_accent: Color) -> lume_ui::palette::Palette {
-        let accent = self.accent.unwrap_or(fallback_accent);
+    fn initial_palette(&self, dark: bool) -> lume_ui::palette::Palette {
+        let accent = self.accent.unwrap_or_else(|| lume_ui::theme::accent(None, dark));
         lume_ui::palette::Palette::new_with_blur(dark, accent, self.shell_opacity, self.blur_enabled)
     }
 }
@@ -1494,7 +1494,7 @@ impl Application for App {
         terminal_ids.insert(pane_model.focused(), widget::Id::unique());
         let look = flags
             .lume_settings
-            .initial_palette(core.system_is_dark(), cosmic::theme::active().cosmic().accent_color().into());
+            .initial_palette(core.system_is_dark());
         let cursor_animation = flags.lume_settings.cursor_animation();
         let tab_motion = lume_ui::TabMotion::new(0, 1, flags.lume_settings.shell_animations);
 
@@ -2692,6 +2692,16 @@ mod tests {
             modifiers: ctrl_shift,
         });
         assert!(subscription_event_message(released, event::Status::Ignored, iced::window::Id::RESERVED).is_none());
+    }
+
+    #[test]
+    fn without_a_choice_the_terminal_starts_in_the_token_s_look() {
+        let parsed = StartupLumeSettings::parse("{}");
+        for dark in [true, false] {
+            let p = parsed.initial_palette(dark);
+            assert_eq!(p.accent, lume_ui::theme::accent(None, dark));
+            assert_eq!(p.shell, lume_ui::tokens::shell::OPACITY);
+        }
     }
 
     #[test]

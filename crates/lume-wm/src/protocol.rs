@@ -45,11 +45,42 @@ pub enum WmRequest {
         /// op would land on another window or the keyboard focus is elsewhere.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_window_id: Option<String>,
+        /// The daemon's word that `target_window_id` is the window its step chose when it began, and
+        /// not the one that has the focus as the batch goes out. `lume-comp` refuses a batch without it.
+        #[serde(default)]
+        target_pinned: bool,
     },
 }
 
+/// Why `lume-comp` turned down a `dive_input`, or broke it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiveReason {
+    /// The batch came without a window chosen by its step.
+    TargetNotPinned,
+    TargetGone,
+    /// The keyboard is on another window.
+    FocusElsewhere,
+    /// The point is not on the window.
+    PointerElsewhere,
+    /// The user, or a menu, holds the pointer.
+    PointerGrabbed,
+    LeaseLost,
+    SessionLocked,
+    /// The batch before is still going out.
+    BatchRunning,
+    /// The user holds a key that the text needs.
+    KeyHeld,
+    /// It went out, and nobody knows whether the app took it: the app did not answer in time, or the user took the
+    /// pointer meanwhile.
+    NotConfirmed,
+    /// One that this version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Single-line response to `snapshot`, `action`, or `dive_*`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WmResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +89,13 @@ pub struct WmResponse {
     pub lease_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DiveReason>,
+    /// How many operations and characters of a `dive_input` went out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<u64>,
 }
 
 /// Streaming event emitted after `{"op":"subscribe"}`.
@@ -225,6 +263,16 @@ pub struct WmState {
     pub focused_output: String,
     #[serde(default)]
     pub focused_window: Option<String>,
+    /// The window whose menu has the keyboard. `Some(None)`: no menu has it. `None`: this `lume-comp` does not tell.
+    /// A subscription tells it late, by up to 150 ms: whoever acts by it asks for a snapshot. The menus of Chrome are
+    /// not in it, for there the keyboard stays on the window.
+    #[serde(default, deserialize_with = "told", skip_serializing_if = "Option::is_none")]
+    pub popup_window: Option<Option<String>>,
+}
+
+/// A field that is there, `null` or not. `default` is for one that is not.
+fn told<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(from).map(Some)
 }
 
 impl WmState {

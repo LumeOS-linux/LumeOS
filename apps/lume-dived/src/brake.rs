@@ -13,24 +13,66 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lume_dive_core::safety::is_window_blocked;
-use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
-use lume_wm::{DiveInputOp, WmAction, WmWindow};
+use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, LumeCompBackend, classify_dive_error};
+use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
+use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::daemon::{DEAF, DIVE_OFF, STOPPED, SharedState, end_without_controls, hands_off, input_lands, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen, update_wm_state};
+use crate::actions::{MENU_OPEN, MENU_STAYED, lists_a_menu};
+use crate::daemon::{
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
+    update_wm_state,
+};
 use crate::glide::Halt;
 use crate::scene::Element;
 use crate::terminals;
+use crate::trace;
+
+/// How long `lume-comp` has to say which windows there are. Without an answer nothing goes out.
+const WINDOWS_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long an open menu has to go after an Escape. A click that comes sooner is taken by the menu, and lume-comp says
+/// that all went well. Without a menu nobody waits.
+pub(crate) const MENU_GONE_WITHIN: Duration = Duration::from_millis(300);
+
+/// What became of the menu that the last Escape went to, as lume-comp tells it. An Escape that found none is none of
+/// these: the menu that opens after it is somebody else's doing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Escaped {
+    /// Something else went out since, the menu is gone, or another request began.
+    #[default]
+    No,
+    /// It went out just now.
+    Just,
+    /// A menu is still open. Only another Escape goes out until none is: lume-comp does not say where the menu is, so
+    /// nobody knows of a click that it is on it.
+    Stayed,
+}
+
+/// Whether a window whose menu has the keyboard, and whose app lists no menu, gets a click, a key or a text
+/// (`false`: it does, and the trace says that a menu had the keyboard). Off until the menus are measured, and only if a
+/// wrong click goes unnoticed without it: in Qt the list of suggestions under a field has the keyboard too, and the Dive
+/// would stop in the middle of a text. Off, the app is not asked for its menus either, for that takes up to 300 ms at
+/// each click, key or text. No setting and no request turns it on.
+pub(crate) const POPUP_RULE: bool = false;
+
+#[cfg(test)]
+thread_local! {
+    /// What the trace was told of the menus: whether one has the keyboard, and what went to its window.
+    pub(crate) static MENUS_TOLD: std::cell::RefCell<Vec<(Option<bool>, Option<&'static str>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// What is about to be done.
 #[derive(Debug)]
 pub(crate) enum Action<'a> {
     /// The controls are taken, and nothing is sent yet.
     Lease,
-    Input(&'a [DiveInputOp]),
+    /// Input for the window that its step chose.
+    Input { ops: &'a [DiveInputOp], only: &'a Pinned },
     Window(&'a WmAction),
     /// A window action the user named in a shortcut, on the window they see in front.
     Shortcut(&'a WmAction),
@@ -41,6 +83,8 @@ pub(crate) enum Action<'a> {
         /// For the rules of the field and of its risk.
         #[allow(dead_code)]
         element: &'a Element,
+        /// The window it was read in.
+        on: &'a str,
         touch: Touch,
     },
 }
@@ -60,11 +104,31 @@ pub(crate) struct Brake {
     epoch: u64,
 }
 
-/// An action that may go out, and the window its input is for.
+/// An action that may go out.
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub(crate) brake: Brake,
-    pub(crate) target: Option<String>,
+    /// The input, with its points where the window is now.
+    pub(crate) ops: Vec<DiveInputOp>,
+    /// It is an Escape for an open menu.
+    pub(crate) closes_menu: bool,
+}
+
+/// The window whose menu has the keyboard. No window has it then, so only `popup_window` says where a key goes; a
+/// lume-comp that does not tell, and a menu that leaves the keyboard to its window (Chrome), give none.
+pub(crate) fn menu_owner(wm: &WmState) -> Option<&WmWindow> {
+    let of = wm.popup_window.as_ref()?.as_ref()?;
+    if in_front(wm).is_some() { None } else { wm.windows.iter().find(|w| w.id == *of) }
+}
+
+/// Why what is for the window `id` stays in while a menu has the keyboard.
+pub(crate) fn held_by_a_menu(st: &mut SharedState, id: Option<&str>) -> Option<&'static str> {
+    let owner = menu_owner(&st.wm_state)?.id.clone();
+    Some(match st.escaped {
+        _ if Some(owner.as_str()) != id => st.meets_menu_of(&owner),
+        Escaped::No => MENU_OPEN,
+        Escaped::Just | Escaped::Stayed => MENU_STAYED,
+    })
 }
 
 impl Brake {
@@ -73,7 +137,7 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let admitted = Self::rules(shared, action).await?;
-        if matches!(action, Action::Lease | Action::Input(_)) {
+        if matches!(action, Action::Lease | Action::Input { .. }) {
             // It takes the controls next.
             return Ok(admitted);
         }
@@ -87,41 +151,178 @@ impl Brake {
     /// The rules alone: whoever takes the controls asks them, and must not take them for that.
     pub(crate) async fn rules(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
-        read_windows_again(shared, epoch).await;
-        // The programs that would get a click or a key are read before 1, with the state free, and 3
-        // refuses any other.
-        let (brake, programs) = {
-            let st = shared.lock().await;
-            let goes_on = st.config.enabled && st.may_act(epoch) && !st.deaf && !st.stale;
-            (Self { halt: Arc::clone(&st.halt), epoch }, if goes_on { programs_of(&st, action) } else { BTreeSet::new() })
-        };
-        let looked = terminals::look_at(programs, brake.pulled()).await;
-        let st = shared.lock().await;
-        // 1. The Dive is on.
-        if !st.config.enabled {
-            return Err(DIVE_OFF.into());
+        let brake = Self { halt: Arc::clone(&shared.lock().await.halt), epoch };
+        // The lease is for no window yet. Everything else goes by the windows of now.
+        if matches!(action, Action::Lease) {
+            return brake.decide(&mut *shared.lock().await, action, &[]);
         }
-        // 2. It may act, and nobody stopped the task.
-        if !st.may_act(epoch) {
-            return Err(STOPPED.into());
+        let mut asked = Instant::now();
+        // Since when a menu is waited for that an Escape is to close.
+        let mut closing: Option<Instant> = None;
+        loop {
+            let (comp, news) = {
+                let st = shared.lock().await;
+                // An off Dive asks lume-comp for nothing, and a stopped task keeps nobody waiting.
+                may_go(&st, epoch)?;
+                (st.comp.clone(), st.windows_news)
+            };
+            let left = WINDOWS_WITHIN.saturating_sub(asked.elapsed());
+            let read = tokio::select! {
+                biased;
+                () = brake.pulled() => return Err(STOPPED.into()),
+                read = tokio::time::timeout(left, comp.snapshot()) => read,
+            };
+            let now = match read {
+                Ok(Ok(now)) => now,
+                Ok(Err(err)) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
+                Ok(Err(_)) | Err(_) => return Err(FRONT_UNREAD.into()),
+            };
+            let mut st = shared.lock().await;
+            // lume-comp said something meanwhile, and which of the two is newer is not known.
+            if st.windows_news != news {
+                continue;
+            }
+            let windows = now.windows.len();
+            // `null`: this lume-comp does not tell.
+            let menu = now.popup_window.as_ref().map(Option::is_some);
+            update_wm_state(&mut st, now);
+            ask_what_opened(shared, &mut st);
+            // Whether the user went to another window is known a moment later, and then this may go on or it is over.
+            if may_go(&st, epoch).is_ok() && st.doubts_the_front().is_some() {
+                drop(st);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                asked = Instant::now();
+                continue;
+            }
+            if st.escaped != Escaped::No
+                && let Action::Input { ops, only } = action
+                && !escapes(ops)
+                && may_go(&st, epoch).is_ok()
+            {
+                // Only as lume-comp tells it. One that does not tell, and the menus of Chrome, are left to the list of
+                // the app (`left_menu` in `steps_now`), which has looked by now where there was one to look at.
+                let open = st.wm_state.popup_window.clone().flatten();
+                let since = *closing.get_or_insert_with(Instant::now);
+                let why = |st: &mut SharedState, of: &String| if *of == only.id { MENU_STAYED } else { st.meets_menu_of(of) };
+                match open {
+                    Some(of) if st.escaped == Escaped::Stayed => return Err(why(&mut st, &of).into()),
+                    Some(_) if since.elapsed() < MENU_GONE_WITHIN => {
+                        drop(st);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        asked = Instant::now();
+                        continue;
+                    }
+                    Some(of) => {
+                        trace::emit("escape.waited", json!({ "ms": since.elapsed().as_millis() as u64, "gone": false }));
+                        // Whatever is sent now goes into that menu, and lume-comp says that all went well.
+                        st.escaped = Escaped::Stayed;
+                        return Err(why(&mut st, &of).into());
+                    }
+                    // The menu is gone before its window has the keyboard back.
+                    None if st.wm_state.popup_window.is_some() && in_front(&st.wm_state).is_none() && since.elapsed() < MENU_GONE_WITHIN => {
+                        drop(st);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        asked = Instant::now();
+                        continue;
+                    }
+                    None => {
+                        if since.elapsed() >= Duration::from_millis(10) {
+                            trace::emit("escape.waited", json!({ "ms": since.elapsed().as_millis() as u64, "gone": true }));
+                        }
+                        st.escaped = Escaped::No;
+                    }
+                }
+            }
+            let (took, misses) = (asked.elapsed(), st.misses);
+            // The programs that would get a click or a key, `None` when nothing goes out anyway.
+            let programs = may_go(&st, epoch).ok().and_then(|()| window_of(&st, action).ok()).map(|(_, programs)| programs);
+            let under = programs.as_ref().and_then(|_| under_a_popup(&st, action));
+            let into = under.and_then(|_| kind_of(action));
+            let popup = under.filter(|_| st.popup_rule).map(|w| (w.clone(), st.wm_state.clone(), st.scene_client.clone()));
+            let decided = match &programs {
+                Some(programs) if !programs.is_empty() || popup.is_some() => None,
+                _ => Some(brake.decide(&mut st, action, &[])),
+            };
+            drop(st);
+            trace::emit("windows.read", json!({ "us": took.as_micros() as u64, "windows": windows, "popup": menu, "into_popup": into }));
+            #[cfg(test)]
+            MENUS_TOLD.with_borrow_mut(|all| all.push((menu, into)));
+            if let Some(decided) = decided {
+                return decided;
+            }
+            if let Some((window, wm, client)) = popup {
+                // Asked with the state free, as the files of the programs are.
+                let lists = tokio::select! {
+                    biased;
+                    () = brake.pulled() => return Err(STOPPED.into()),
+                    lists = lists_a_menu(&client, &window, &wm) => lists,
+                };
+                if lists != Some(true) {
+                    trace::emit("popup.refused", json!({ "told": lists.is_some(), "into_popup": into }));
+                    return Err(MENU_OPEN.into());
+                }
+            }
+            // Their open files are read with the state free, and 3 refuses any other program. What is heard
+            // meanwhile is newer than what was read.
+            let looked = terminals::look_at(programs.unwrap_or_default(), brake.pulled()).await;
+            let mut st = shared.lock().await;
+            if st.misses == misses {
+                return brake.decide(&mut st, action, &looked);
+            }
         }
-        // And Esc twice would be heard, and the windows are the ones of now.
-        if st.deaf || st.stale {
-            return Err(DEAF.into());
-        }
+    }
+
+    /// The rules, on a state that stays locked. `looked` is what was seen of the programs that would get it.
+    fn decide(&self, st: &mut SharedState, action: &Action<'_>, looked: &[terminals::Looked]) -> Result<Admitted, String> {
+        // 1 and 2: the Dive is on, it may act, nobody stopped the task, and Esc twice would be heard.
+        may_go(st, self.epoch)?;
         // 3. The window and its program.
-        let target = window_of(&st, action)?;
-        if let Some(why) = terminals::refusal(&programs_of(&st, action), &looked) {
+        let (ops, programs) = window_of(st, action)?;
+        if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
-        // 4. The focus and the field: `field_of(&st, action)?` goes here.
-        // 5. The risk of the target: `risk_of(&st, action)?` goes here.
+        if let Some((id, false)) = acts_on(action) {
+            st.keeps_off(id)?;
+        }
+        if matches!(action, Action::Input { .. }) && st.looks_first() {
+            // It was decided on a window that closed since.
+            return Err(LOOK_AGAIN.into());
+        }
+        // 4. The focus and the field: `field_of(st, action)?` goes here.
+        // 5. The risk of the target: `risk_of(st, action)?` goes here.
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
-        Ok(Admitted { brake, target })
+        if let Action::Input { ops, .. } = action {
+            let keys = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys) } else { None });
+            // Whoever clicks says so before, with the name of what it clicks.
+            let points = |op: &DiveInputOp| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. });
+            if !ops.iter().any(points) {
+                st.asks_for_a_window(keys.is_some_and(|keys| asks_for_a_window(keys)));
+            }
+        }
+        if matches!(action, Action::Window(_) | Action::Shortcut(_) | Action::Open) {
+            st.asks_for_a_window(false);
+        }
+        if let Some((id, true)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }))) {
+            st.puts_away(id);
+        }
+        match action {
+            Action::Lease => {}
+            Action::Input { only, .. } => st.acts(Brings::This(only.id.clone())),
+            Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
+                st.goes_to(id);
+                st.acts(Brings::This(id.clone()));
+            }
+            Action::Window(WmAction::FocusWorkspace { id }) => st.acts(Brings::Desktop(*id)),
+            Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
+            Action::Open => st.acts(Brings::Opened { bin: String::new(), site: None }),
+        }
+        let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
+        Ok(Admitted { brake: self.clone(), ops, closes_menu })
     }
 
     /// Call it right before the action, with nothing to wait for in between.
@@ -149,64 +350,142 @@ impl Brake {
     }
 }
 
-/// Reads the windows again when something of what lume-comp said was missed. If it does not answer, the
-/// door stays shut. A task that may not act anyway does not wait for it: others wait for the controls.
-async fn read_windows_again(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
-    let read = async {
-        loop {
-            let (comp, misses) = {
-                let st = shared.lock().await;
-                if !st.stale || st.deaf || !st.config.enabled || !st.may_act(epoch) {
-                    return;
-                }
-                (st.comp.clone(), st.misses)
-            };
-            let Ok(now) = comp.snapshot().await else { return };
-            let mut st = shared.lock().await;
-            // An event may have said it meanwhile, and it is the newer one. If more was missed, this
-            // answer may be of before that.
-            if st.stale && !st.deaf && st.misses == misses {
-                update_wm_state(&mut st, now);
-            }
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
-}
-
-/// The programs `action` would give a click, a key or the keyboard. None when it is refused anyway.
-fn programs_of(st: &SharedState, action: &Action<'_>) -> BTreeSet<u32> {
+/// The window that `action` does something to, and whether to the whole of it. To go to a window does nothing to it.
+fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
     match action {
-        Action::Input(ops) => input_lands(&st.wm_state, &st.config, ops).map(|(_, programs)| programs).unwrap_or_default(),
-        Action::Element { touch: Touch::Focus, .. } => front_of(st).map(|w| w.pid).into_iter().collect(),
-        _ => BTreeSet::new(),
+        Action::Input { only, .. } => Some((only.id.as_str(), false)),
+        Action::Element { on, .. } => Some((*on, false)),
+        Action::Window(
+            WmAction::CloseWindow { id }
+            | WmAction::MinimizeWindow { id }
+            | WmAction::MoveWindowToWorkspace { id, .. }
+            | WmAction::ToggleFloat { id }
+            | WmAction::ToggleFullscreen { id },
+        ) => Some((id.as_str(), true)),
+        // No `_`: an action that comes later has to say here which window it is on.
+        Action::Window(
+            WmAction::FocusWindow { .. }
+            | WmAction::RestoreWindow { .. }
+            | WmAction::FocusWorkspace { .. }
+            | WmAction::Exec { .. }
+            | WmAction::SetTheme { .. }
+            | WmAction::SetBlur { .. }
+            | WmAction::SetAnimations { .. }
+            | WmAction::SetOutputs { .. }
+            | WmAction::SetInput { .. }
+            | WmAction::SetDecorations { .. }
+            | WmAction::SetEdgeBarrier { .. }
+            | WmAction::MoveLayer { .. }
+            | WmAction::SetLayerCaptureHidden { .. },
+        )
+        | Action::Shortcut(_)
+        | Action::Lease
+        | Action::Open => None,
     }
 }
 
-/// The window that has the keyboard.
-fn front_of(st: &SharedState) -> Option<&WmWindow> {
-    let wm = &st.wm_state;
-    let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
-    named.or_else(|| wm.windows.iter().find(|w| w.focused))
+/// Whether these keys ask for another window of the program: Ctrl+N, and Ctrl+Shift+N.
+fn asks_for_a_window(keys: &[String]) -> bool {
+    let keys: Vec<String> = keys.iter().map(|key| key.trim().to_lowercase()).collect();
+    let ctrl = keys.iter().any(|key| ["ctrl", "control"].contains(&key.as_str()));
+    ctrl && keys.last().is_some_and(|key| key == "n") && keys.iter().all(|key| ["ctrl", "control", "shift", "n"].contains(&key.as_str()))
 }
 
-/// The window the input of `action` is for, or why the Dive leaves that window alone.
-fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, String> {
+/// Whether a task of `epoch` may do anything at all.
+fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
+    if !st.config.enabled {
+        return Err(DIVE_OFF.into());
+    }
+    if !st.may_act(epoch) {
+        return Err(STOPPED.into());
+    }
+    if st.deaf { Err(DEAF.into()) } else { Ok(()) }
+}
+
+/// The window of `action` when a menu of it has the keyboard, for what the menu would take: a click, a key or a text.
+/// Escape alone only closes it.
+fn under_a_popup<'a>(st: &'a SharedState, action: &Action<'_>) -> Option<&'a WmWindow> {
+    let Action::Input { ops, only } = action else { return None };
+    // As in the snapshot that was asked for right before. A lume-comp that does not tell leaves it to the list of the app.
+    if st.wm_state.popup_window.as_ref().and_then(Option::as_ref) != Some(&only.id) || kind_of(action).is_none() {
+        return None;
+    }
+    if escapes(ops) {
+        return None;
+    }
+    st.wm_state.windows.iter().find(|w| w.id == only.id)
+}
+
+/// Whether `ops` are an Escape and nothing else.
+pub(crate) fn escapes(ops: &[DiveInputOp]) -> bool {
+    matches!(ops, [DiveInputOp::KeyCombo { keys }] if matches!(&keys[..], [key] if ["esc", "escape"].contains(&key.trim().to_lowercase().as_str())))
+}
+
+/// The first thing in `action` that a menu would take.
+fn kind_of(action: &Action<'_>) -> Option<&'static str> {
+    let Action::Input { ops, .. } = action else { return None };
+    ops.iter().find_map(|op| match op {
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Some("click"),
+        DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } => Some("key"),
+        DiveInputOp::TypeText { .. } => Some("text"),
+        DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => None,
+    })
+}
+
+/// The input of `action`, with its points where its window is now, and the programs that would get a click, a key
+/// or the keyboard of it; or why the Dive leaves that window alone.
+fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>, BTreeSet<u32>), String> {
+    let nothing = Ok((Vec::new(), BTreeSet::new()));
     match action {
-        Action::Input(ops) => input_target(&st.wm_state, &st.config, ops),
+        Action::Input { ops, only } => {
+            if first_point(ops).is_some() && only.outdated(st) {
+                return Err(PICTURE_OLD.into());
+            }
+            // An Escape for its menu, which has the keyboard now.
+            let closes_menu = escapes(ops) && menu_owner(&st.wm_state).is_some_and(|w| w.id == only.id);
+            // Before the reasons of the window that is there now, which may name its app.
+            let ops = if closes_menu { ops.to_vec() } else { shifted(ops, only.moved(&st.wm_state)?) };
+            let (target, mut programs) = input_lands(&st.wm_state, &st.config, &ops)?;
+            // A menu of the window in front may go over its edge, on another window. Whether it is one is for
+            // lume-comp to say, which takes a point outside only on a popup of the window.
+            let menu = || in_front(&st.wm_state).filter(|w| w.id == only.id && first_point(&ops).is_some_and(|at| !covers(w, at)));
+            // Whoever is only after a menu does not get the window, which may cover the point by now.
+            if !only.menu && target.as_ref() == Some(&only.id) {
+                return Ok((ops, programs));
+            }
+            // `input_lands` asked for the window under the point; the click goes to the one of the menu.
+            let owner = menu().ok_or(FRONT_CHANGED)?;
+            if let Some(why) = left_alone(owner, &st.config, &ops) {
+                return Err(why);
+            }
+            if !only_scrolls(&ops) {
+                programs.insert(owner.pid);
+            }
+            Ok((ops, programs))
+        }
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
-        Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(Ok(None), |why| Err(why.into())),
-        Action::Element { touch, .. } => {
-            let front = front_of(st);
-            if let Some(front) = front.filter(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
+        Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
+        Action::Element { on, touch, .. } => {
+            let wm = &st.wm_state;
+            // Without one nobody knows which window the element is of.
+            let front = in_front(wm).ok_or(NO_FRONT)?;
+            if front.id != *on {
+                return Err(FRONT_CHANGED.into());
+            }
+            if is_window_blocked(&front.app_id, &front.title, &st.config) {
                 return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", front.app_id));
             }
             // An app that only takes no orders may still scroll.
-            let why = front.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
-            why.map_or(Ok(None), |why| Err(why.into()))
+            let why = hands_off(front).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
+            match why {
+                Some(why) => Err(why.into()),
+                None if *touch == Touch::Focus => Ok((Vec::new(), BTreeSet::from([front.pid]))),
+                None => nothing,
+            }
         }
-        Action::Lease | Action::Shortcut(_) | Action::Open => Ok(None),
+        Action::Lease | Action::Shortcut(_) | Action::Open => nothing,
     }
 }
 
@@ -267,14 +546,20 @@ impl HeldLease {
         Self { loan, client, brake }
     }
 
-    /// Sends one batch. A stop while the compositor carries it out ends the wait, and the lease must
+    /// Sends one batch to the window that its step chose. A stop while the compositor carries it out ends the wait, and the lease must
     /// be dropped then, which closes its socket: `return_lease` does so for every stopped task.
-    pub(crate) async fn send(&mut self, ops: Vec<DiveInputOp>, target: Option<String>) -> std::io::Result<()> {
+    pub(crate) async fn send(&mut self, ops: Vec<DiveInputOp>, to: &Pinned) -> std::io::Result<()> {
         let stopped = || std::io::Error::other(STOPPED);
         self.brake.check().map_err(|_| stopped())?;
         tokio::select! {
             biased;
-            sent = self.client.send_input_to(ops, target) => sent,
+            sent = self.client.send_input_to(ops, &to.id) => {
+                // lume-comp lets nothing in while the user drags a window.
+                if let (Ok(()), Some(seen)) = (&sent, &to.seen) {
+                    seen.confirm();
+                }
+                sent
+            }
             () = self.brake.pulled() => Err(stopped()),
         }
     }

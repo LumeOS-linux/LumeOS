@@ -188,6 +188,8 @@ pub async fn run_subscription_turn(
         }
     };
 
+    // What it starts may act, for as long as this turn goes on.
+    let _acts = child.id().and_then(|pid| crate::peer::acts_in(pid, turn));
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill().await;
         let _ = tx
@@ -337,7 +339,7 @@ pub async fn run_subscription_turn(
             .take(220)
             .collect()
     } else if ok {
-        "Done.".to_string()
+        "O modelo terminou sem dizer o resultado.".to_string()
     } else {
         format!(
             "Claude exited with code {:?}",

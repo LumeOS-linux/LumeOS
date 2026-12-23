@@ -8,24 +8,20 @@
 //! of its own: Spotlight blur (`spotlight_blur_strength`, the same steps),
 //! stronger than the popups' unless Settings says otherwise (22/12).
 //!
-//! The material is on by default: [`seed`] writes the approved opacity once
-//! the key is missing (a new account, or one from before F70), when the bar
-//! hears the running lume-comp has the material (its `popup_tones` answers
-//! `ok`); never under an older lume-comp or another compositor. Without the key lume-comp and the bar both keep the old opaque
-//! popups, so the seed is what turns it on; Settings never removes the key,
-//! it only changes it (a card fully opaque is the way back to opaque).
-
-use std::path::Path;
+//! The material is on by default: a missing key is the token's opacity, for
+//! lume-comp and for the bar, and nobody writes it (22/12; it used to be
+//! written once, which froze the default of that day in every account).
+//! Settings only writes what is chosen there; a card fully opaque is the way
+//! back to opaque.
 
 use lume_settings_core::store::Store;
-use serde_json::json;
 
 pub const TRANSPARENCY_KEY: &str = "popup_transparency";
 pub const BLUR_KEY: &str = "popup_blur_strength";
 /// The card's opacity the owner chose (22/12): 45 % transparency. It was the
 /// Dock's 0.335 (21/12). lume-comp's `Tint::BASE` is the same, and its test
 /// `the_popup_defaults_are_the_clients` pins both.
-pub const TRANSPARENCY_DEFAULT: f32 = 0.55;
+pub const TRANSPARENCY_DEFAULT: f32 = lume_tokens::values::popup_glass::OPACITY;
 /// Never quite clear, so that lume-comp's tint has a card to work with.
 pub const TRANSPARENCY_MIN: f32 = 0.2;
 /// lume-comp's own blur for the popups unless Settings says otherwise
@@ -44,7 +40,8 @@ pub const SPOTLIGHT_BLUR_STRENGTH_DEFAULT: u8 = 8;
 /// What Settings > Appearance says about the popups.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopupGlassConfig {
-    /// How opaque a popup's card is; None: the material is off (no key).
+    /// How opaque a popup's card is; None: the material is off (the key is
+    /// there, with no number in it).
     pub transparency: Option<f32>,
     pub blur_strength: u8,
     /// The Spotlight's, apart from the popups'.
@@ -54,11 +51,10 @@ pub struct PopupGlassConfig {
 impl PopupGlassConfig {
     pub fn from_store(s: &Store) -> Self {
         Self {
-            transparency: s
-                .get(TRANSPARENCY_KEY)
-                .and_then(serde_json::Value::as_f64)
-                .filter(|v| v.is_finite())
-                .map(|v| (v as f32).clamp(TRANSPARENCY_MIN, 1.0)),
+            transparency: match s.get(TRANSPARENCY_KEY) {
+                None => Some(TRANSPARENCY_DEFAULT),
+                Some(v) => v.as_f64().filter(|v| v.is_finite()).map(|v| (v as f32).clamp(TRANSPARENCY_MIN, 1.0)),
+            },
             blur_strength: s
                 .i64(BLUR_KEY, i64::from(BLUR_STRENGTH_DEFAULT))
                 .clamp(1, i64::from(BLUR_STRENGTH_MAX)) as u8,
@@ -72,29 +68,6 @@ impl PopupGlassConfig {
     pub fn transparency_or_default(&self) -> f32 {
         self.transparency.unwrap_or(TRANSPARENCY_DEFAULT)
     }
-}
-
-/// Writes the approved opacity when settings.json at `path` has no
-/// `popup_transparency` yet, keeping every other key (and a missing or broken
-/// file as it is). Whether it wrote.
-pub fn seed(path: &Path) -> bool {
-    let mut store = Store::open(path);
-    if !store.is_read() || store.get(TRANSPARENCY_KEY).is_some() {
-        return false;
-    }
-    let mut wrote = false;
-    let result = store.write_with(|m| {
-        if !m.contains_key(TRANSPARENCY_KEY) {
-            // 0.55 as written, not the f32's 0.550000011920929.
-            m.insert(TRANSPARENCY_KEY.to_string(), json!((f64::from(TRANSPARENCY_DEFAULT) * 1000.0).round() / 1000.0));
-            wrote = true;
-        }
-    });
-    if let Err(e) = result {
-        log::warn!("popup material: {TRANSPARENCY_KEY} not written: {e}");
-        return false;
-    }
-    wrote
 }
 
 #[cfg(test)]
@@ -120,7 +93,8 @@ mod tests {
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
             (c.transparency, c.blur_strength)
         };
-        assert_eq!(read("{}"), (None, BLUR_STRENGTH_DEFAULT));
+        assert_eq!(read("{}"), (Some(TRANSPARENCY_DEFAULT), BLUR_STRENGTH_DEFAULT), "never chosen: the token's");
+        assert_eq!(read(r#"{"popup_transparency":0}"#), (Some(TRANSPARENCY_MIN), BLUR_STRENGTH_DEFAULT), "zero is a value");
         assert_eq!(read(r#"{"popup_transparency":0.335,"popup_blur_strength":5}"#), (Some(0.335), 5));
         assert_eq!(read(r#"{"popup_transparency":0.05,"popup_blur_strength":0}"#), (Some(TRANSPARENCY_MIN), 1));
         assert_eq!(read(r#"{"popup_transparency":3,"popup_blur_strength":99}"#), (Some(1.0), BLUR_STRENGTH_MAX));
@@ -149,31 +123,5 @@ mod tests {
         assert_eq!(read(r#"{"spotlight_blur_strength":10}"#), (6, 10));
         assert_eq!(read(r#"{"popup_blur_strength":5,"spotlight_blur_strength":0}"#), (5, 1));
         assert_eq!(read(r#"{"spotlight_blur_strength":99}"#), (6, BLUR_STRENGTH_MAX));
-    }
-
-    /// On by default: a new account's seed (or one from before F70) gets the
-    /// owner's default (0.55) once, with every other key kept; a value of the
-    /// owner's is never touched.
-    #[test]
-    fn the_material_is_seeded_on_once() {
-        let path = tmp("seed", Some(r#"{"theme":"dark","blur_enabled":true,"dock_favorites":["a"]}"#));
-        assert!(seed(&path));
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["popup_transparency"], json!(0.55));
-        assert_eq!(v["theme"], json!("dark"));
-        assert_eq!(v["dock_favorites"], json!(["a"]));
-        assert!(!seed(&path), "once");
-        std::fs::write(&path, r#"{"popup_transparency":0.8}"#).unwrap();
-        assert!(!seed(&path));
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["popup_transparency"], json!(0.8));
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        // No file (no account yet) or a broken one: left alone.
-        let none = tmp("none", None);
-        assert!(!seed(&none));
-        assert!(!none.exists());
-        let broken = tmp("broken", Some("{not json"));
-        assert!(!seed(&broken));
-        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{not json");
     }
 }

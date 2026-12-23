@@ -1201,6 +1201,7 @@ mod null_id_tests {
             ],
             focused_output: "eDP-1".into(),
             focused_window: Some("w-1".into()),
+            popup_window: None,
         };
 
         let st = state_from_wm(&wm);

@@ -37,6 +37,9 @@ const SCROLL_ANYWHERE: u32 = 6;
 
 /// One slow application must never hold a turn hostage.
 const CALL_TIMEOUT: Duration = Duration::from_millis(250);
+/// The same for a whole text: an app that is busy taking it in is slow to give it back.
+const TEXT_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+const WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 const BUILD_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_MATCHES: i32 = 600;
 const MAX_LISTED: usize = 180;
@@ -52,12 +55,22 @@ const STATE_FOCUSED: u32 = 12;
 const STATE_SELECTED: u32 = 23;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
+const STATE_HAS_POPUP: u32 = 42;
 
 const ROLE_PASSWORD: u32 = 40;
 /// `DOCUMENT_FRAME`, `DOCUMENT_TEXT`, `DOCUMENT_WEB`, `DOCUMENT_EMAIL`.
 const DOCUMENT_ROLES: &[u32] = &[82, 94, 95, 96];
 /// Alert, dialog, menu, popup menu, window, list box: surfaces that open above the page.
 const POPUP_ROLES: &[u32] = &[2, 16, 33, 41, 69, 98];
+/// Alert, dialog, status bar, notification, info bar: what an app puts up to be read at once.
+const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
+/// Icon, image, label, table cell, tooltip, paragraph, heading, section, static: what a page says and nobody
+/// can click.
+const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
+/// More than these at once is another page, and nobody reads them one by one.
+const MAX_NEW_WORDS: usize = 40;
+/// Menu and popup menu.
+const MENU_ROLES: &[u32] = &[33, 41];
 /// Filler, layered pane, panel, root pane: views that only hold other views.
 const CONTAINER_ROLES: &[u32] = &[20, 30, 39, 46];
 
@@ -68,6 +81,9 @@ const STOP_WORDS: &[&str] = &["stop", "parar", "interromper", "detener", "cancel
 const RECENT_SCENES: usize = 40;
 /// New or gone elements named after an action. More than that is another page, not a menu.
 const MAX_NEWS: usize = 16;
+
+const NO_TREE: &str = "exposes no accessibility tree";
+const NO_APP: &str = "no application is exposing accessibility yet";
 
 /// `(AtspiRole, short label shown to the model)`.
 const INTERACTIVE_ROLES: &[(u32, &str)] = &[
@@ -208,9 +224,18 @@ pub struct Element {
     /// the window's own controls, which are always in logical pixels.
     #[serde(skip)]
     pub page: Option<f64>,
+    /// In a menu that the app opened over its window. The app tells its place from the corner of that menu, and
+    /// where the menu is nobody says: `rect` is worth nothing.
+    #[serde(rename = "in_open_menu")]
+    pub menu: bool,
 }
 
 impl Element {
+    /// Whether a click on it may open a menu.
+    pub fn may_open_a_menu(&self) -> bool {
+        !self.is_editable() && (self.role == "menu" || self.has(STATE_HAS_POPUP))
+    }
+
     /// Whether `name` can be this element. Models shorten long names and drop symbols.
     pub fn is_called(&self, name: &str) -> bool {
         let letters = |s: &str| -> String {
@@ -248,6 +273,9 @@ pub struct Scene {
     pub elements: Vec<Element>,
     /// Why `elements` is empty, when it is.
     pub note: Option<String>,
+    /// The app was asked and has no tree at all. Empty for any other reason, such as a reading that took too
+    /// long, says nothing of the app.
+    pub no_tree: bool,
     /// The page is still arriving, so what is listed may be the old page or half of the new one.
     pub loading: bool,
     pub build_ms: u64,
@@ -255,6 +283,25 @@ pub struct Scene {
     frame: Option<ObjRef>,
     #[serde(skip)]
     toolkit: Option<String>,
+}
+
+/// Something the window says that is no control, so it is not in `Scene::elements`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Words {
+    pub obj: ObjRef,
+    /// It is a notice or a dialog, or in one.
+    pub notice: bool,
+    /// A notice that said the same before.
+    pub old: bool,
+    pub said: String,
+}
+
+/// What a window says besides its controls: see [`SceneClient::words_shown`].
+#[derive(Debug, Clone, Default)]
+pub struct WordsShown {
+    all: HashSet<ObjRef>,
+    /// `None` for one that cannot be read.
+    notices: HashMap<ObjRef, Option<String>>,
 }
 
 /// An element whose position shows how far a page went.
@@ -286,6 +333,16 @@ pub fn travel(
 }
 
 impl Scene {
+    /// The app of the window has no tree, or no app at all has one.
+    pub(crate) fn is_blind(&self) -> bool {
+        self.no_tree || self.note.as_deref() == Some(NO_APP)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_no_app(win: &WmWindow) -> Self {
+        Self::empty(1, Some(win), NO_APP)
+    }
+
     pub(crate) fn empty(rev: u32, win: Option<&WmWindow>, note: impl Into<String>) -> Self {
         Self {
             rev,
@@ -295,6 +352,7 @@ impl Scene {
             mapping: None,
             elements: Vec::new(),
             note: Some(note.into()),
+            no_tree: false,
             loading: false,
             build_ms: 0,
             frame: None,
@@ -411,6 +469,38 @@ impl Scene {
         new
     }
 
+    /// Whether a menu is open over the window. Where, only a picture shows.
+    pub fn menu_open(&self) -> bool {
+        self.elements.iter().any(|e| e.menu && !e.offscreen)
+    }
+
+    /// The entries of the open menu with this name. The one that is called just so comes before the ones that are only
+    /// without the shortcut that the app writes in the name.
+    pub fn entries_called(&self, name: &str) -> impl Iterator<Item = &Element> {
+        let (wanted, plain) = (normalize(name), entry_name(name));
+        let is_entry = |e: &&Element| e.menu && !e.offscreen;
+        // Who says the shortcut too means that one only.
+        let whole = shortcut_at(&wanted).is_some() || self.elements.iter().filter(is_entry).any(|e| normalize(&e.name) == wanted);
+        self.elements.iter().filter(is_entry).filter(move |e| if whole { normalize(&e.name) == wanted } else { entry_name(&e.name) == plain })
+    }
+
+    /// Whether something other than a menu that came or went tells this screen from `before`.
+    pub fn differs_beside_menus(&self, before: &Scene) -> bool {
+        let same = |a: &&Element, b: &Scene| b.elements.iter().any(|e| !e.offscreen && (e.role, &e.name, e.has(STATE_CHECKED)) == (a.role, &a.name, a.has(STATE_CHECKED)));
+        let new = |a: &Scene, b: &Scene| a.elements.iter().filter(|e| !e.menu && !e.offscreen).any(|e| !same(&e, b));
+        (&self.window_id, &self.title) != (&before.window_id, &before.title) || new(self, before) || new(before, self)
+    }
+
+    /// Whether the window is still where it was as this was read.
+    pub fn is_of(&self, w: &WmWindow) -> bool {
+        self.window_id == w.id
+            && self.title == w.title
+            && self.mapping.is_none_or(|m| {
+                let place = [m.content.x, m.content.y - m.titlebar, m.content.w, m.content.h + m.titlebar];
+                place.iter().zip([w.x, w.y, w.width, w.height]).all(|(then, now)| (then - f64::from(now)).abs() < 0.5)
+            })
+    }
+
     /// The field that has the keyboard, if the app says so.
     pub fn focused_field(&self) -> Option<&Element> {
         self.elements.iter().find(|e| e.has(STATE_FOCUSED) && e.is_editable())
@@ -444,10 +534,10 @@ impl Scene {
         }
     }
 
-    /// Elements under a global point, smallest first.
-    fn elements_at(&self, x: f64, y: f64) -> Vec<&Element> {
+    /// Elements under a global point, smallest first. Not the ones of a menu, which are somewhere else.
+    pub fn elements_at(&self, x: f64, y: f64) -> Vec<&Element> {
         let mut under: Vec<&Element> =
-            self.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y)).collect();
+            self.elements.iter().filter(|e| !e.offscreen && !e.menu && e.rect.contains(x, y)).collect();
         under.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
         under
     }
@@ -480,6 +570,9 @@ impl Scene {
             return out;
         }
         out.push_str("ELEMENTOS CLICÁVEIS (id tipo \"nome\" @posição%x,y):\n");
+        if self.menu_open() {
+            out.push_str("Há um menu aberto. As entradas marcadas [menu] não têm posição: clique nelas pelo ponto da foto.\n");
+        }
         let area = self.mapping.map(|m| m.content);
         let mut unlisted = 0usize;
         for (i, e) in self.elements.iter().enumerate() {
@@ -492,7 +585,8 @@ impl Scene {
             let (px, py) = area.map_or((0.0, 0.0), |a| {
                 ((cx - a.x) / a.w * 100.0, (cy - a.y) / a.h * 100.0)
             });
-            out.push_str(&format!("{} {} {:?} @{px:.0},{py:.0}", e.id, e.role, e.name));
+            out.push_str(&format!("{} {} {:?}", e.id, e.role, e.name));
+            out.push_str(&if e.menu { " [menu]".into() } else { format!(" @{px:.0},{py:.0}") });
             for (bit, label) in [
                 (STATE_FOCUSED, " [foco]"),
                 (STATE_CHECKED, " [marcado]"),
@@ -533,6 +627,31 @@ fn normalize(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The name of a menu entry as people say it: "Save as… Ctrl+S" is "save as".
+fn entry_name(name: &str) -> String {
+    let name = normalize(name);
+    let said = shortcut_at(&name).map_or(name.as_str(), |at| &name[..at]);
+    let plain = said.trim_end_matches(['…', '.']).trim_end();
+    if plain.is_empty() { said.into() } else { plain.into() }
+}
+
+/// Where the key combination at the end of a normalized name starts.
+fn shortcut_at(name: &str) -> Option<usize> {
+    name.match_indices(' ').map(|(at, _)| at).find(|at| is_shortcut(&name[at + 1..].split(' ').collect::<Vec<_>>()))
+}
+
+/// Whether these words are one key combination and nothing else, as "alt+shift+r" or "alt+left arrow".
+fn is_shortcut(words: &[&str]) -> bool {
+    const HELD: [&str; 9] = ["ctrl", "control", "alt", "altgr", "shift", "super", "meta", "cmd", "command"];
+    // The keys whose name has more than one word.
+    const LONG: [&str; 6] = ["left", "right", "up", "down", "page", "seta"];
+    let mut key = words[0];
+    while let Some((_, rest)) = key.split_once('+').filter(|(held, rest)| HELD.contains(held) && !rest.is_empty()) {
+        key = rest;
+    }
+    key.len() < words[0].len() && (words.len() == 1 || LONG.contains(&key) && words.len() <= 4)
+}
+
 /// Outcome of re-checking an element right before the click.
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveTarget {
@@ -561,9 +680,28 @@ pub struct SceneClient {
 }
 
 impl SceneClient {
-    /// Tells toolkits that an accessibility client is present. Session-scoped: it is never
-    /// written to disk and disappears at logout.
-    pub async fn enable_session_accessibility() -> Result<(), String> {
+    /// Whether apps are told that somebody asks them to describe their windows.
+    pub(crate) async fn session_accessibility() -> Result<bool, String> {
+        crate::session::reach("accessibility bus")?;
+        let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let reply = session
+            .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.freedesktop.DBus.Properties"), "Get", &("org.a11y.Status", "IsEnabled"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
+        bool::try_from(value).map_err(|e| e.to_string())
+    }
+
+    /// Tells them, or takes it back. `at-spi-bus-launcher` writes it into the settings of the desktop too, where it
+    /// stays after the Dive and after the session: only `a11y.rs` calls this, which writes down what it was like.
+    pub(crate) async fn set_session_accessibility(on: bool) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            tests::A11Y_ASKED.with(|asked| asked.set(asked.get() + usize::from(on)));
+            if crate::a11y::tests::NOW.get().is_some() {
+                return Ok(());
+            }
+        }
         crate::session::reach("accessibility bus")?;
         let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
         session
@@ -572,7 +710,7 @@ impl SceneClient {
                 "/org/a11y/bus",
                 Some("org.freedesktop.DBus.Properties"),
                 "Set",
-                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(true)),
+                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(on)),
             )
             .await
             .map(|_| ())
@@ -620,9 +758,12 @@ impl SceneClient {
             .or_else(|| wm.windows.iter().find(|w| w.focused));
         let mut scene = match win {
             None => Scene::empty(rev, None, "no focused window"),
-            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, output_scale(wm, win))).await {
+            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, wm, output_scale(wm, win))).await {
                 Ok(Ok(scene)) => scene,
-                Ok(Err(note)) => Scene::empty(rev, Some(win), note),
+                Ok(Err(note)) => {
+                    let no_tree = note.ends_with(NO_TREE);
+                    Scene { no_tree, ..Scene::empty(rev, Some(win), note) }
+                }
                 Err(_) => Scene::empty(rev, Some(win), "accessibility query timed out"),
             },
         };
@@ -640,6 +781,39 @@ impl SceneClient {
         scene
     }
 
+    /// Whether the process shows any window on the accessibility bus. `None`: the bus did not say.
+    pub(crate) async fn describes_itself(&self, pid: u32) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(says) = tests::DESCRIBES.get() {
+            tests::DESCRIBES_ASKED.set(tests::DESCRIBES_ASKED.get() + 1);
+            return says;
+        }
+        let conn = self.connection().await.ok()?;
+        for app in children(&conn, &ObjRef { bus: REGISTRY.into(), path: ROOT.into() }).await {
+            if process_of(&conn, &app.bus).await == Some(pid) && !children(&conn, &app).await.is_empty() {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Whether the app of `win` lists a menu that is open over it. Only that is asked, and not what is on the window.
+    /// `None`: it did not say.
+    pub(crate) async fn shows_menu(&self, win: &WmWindow, wm: &WmState) -> Option<bool> {
+        let conn = self.connection().await.ok()?;
+        let frame = find_frame(&conn, win, wm).await.ok()??;
+        if let Some(menus) = matches(&conn, &frame, MENU_ROLES.iter().copied(), STATE_SHOWING).await {
+            return Some(!menus.is_empty());
+        }
+        let outer = extents(&conn, &frame).await?;
+        Some(!walk(&conn, &frame, outer, 1.0).await.1.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn remember(&self, scene: Scene) {
+        self.inner.lock().await.recent.push(Arc::new(scene));
+    }
+
     pub async fn latest(&self) -> Option<Arc<Scene>> {
         self.inner.lock().await.recent.last().cloned()
     }
@@ -653,11 +827,11 @@ impl SceneClient {
             .find_map(|s| s.find(id).map(|e| (Arc::clone(s), e.clone())))
     }
 
-    async fn build_for(&self, rev: u32, win: &WmWindow, output_scale: f64) -> Result<Scene, String> {
+    async fn build_for(&self, rev: u32, win: &WmWindow, wm: &WmState, output_scale: f64) -> Result<Scene, String> {
         let conn = self.connection().await?;
-        let frame = find_frame(&conn, win)
+        let frame = find_frame(&conn, win, wm)
             .await?
-            .ok_or_else(|| format!("'{}' exposes no accessibility tree", win.app_id))?;
+            .ok_or_else(|| format!("'{}' {NO_TREE}", win.app_id))?;
         let outer = extents(&conn, &frame)
             .await
             .ok_or_else(|| "frame has no extents".to_string())?;
@@ -671,9 +845,13 @@ impl SceneClient {
         let toolkit = toolkit(&conn, &frame).await;
         let chromium = toolkit.as_deref() == Some("Chromium");
         let page_scale = if chromium { output_scale } else { 1.0 };
-        let (refs, pages) = find_interactive(&conn, &frame, outer, page_scale).await?;
+        let (refs, pages, menus) = find_interactive(&conn, &frame, outer, page_scale).await?;
         let found: Vec<Element> = stream::iter(refs)
-            .map(|(obj, page)| read_element(&conn, obj, page, mapping))
+            .map(|(obj, page)| {
+                // Inside a page a menu is part of it, and its place is from the page.
+                let menu = if page.is_some() { Some(false) } else { menus.as_ref().map(|inside| inside.contains(&obj)) };
+                read_element(&conn, obj, page, mapping, menu)
+            })
             .buffered(PARALLEL_CALLS)
             .filter_map(|e| async move { e })
             .collect()
@@ -692,6 +870,7 @@ impl SceneClient {
             mapping: Some(mapping),
             elements,
             note,
+            no_tree: false,
             loading,
             build_ms: 0,
             frame: Some(frame),
@@ -699,11 +878,42 @@ impl SceneClient {
         })
     }
 
+    /// What the app says that its window in front is, and whether it is modal: GTK 4 has no role for a dialog.
+    /// `None` while it says nothing of it.
+    pub async fn role_in_front(&self, wm: &WmState) -> Option<(u32, bool)> {
+        #[cfg(test)]
+        {
+            let _ = wm;
+            tests::ROLE.get()
+        }
+        #[cfg(not(test))]
+        {
+            const STATE_MODAL: u32 = 16;
+            let win = crate::daemon::in_front(wm)?;
+            let conn = self.connection().await.ok()?;
+            let look = async {
+                let frame = find_frame(&conn, win, wm).await.ok()??;
+                let (role, states) = tokio::join!(read_role(&conn, &frame), read_states(&conn, &frame));
+                Some((role?, states? >> STATE_MODAL & 1 == 1))
+            };
+            tokio::time::timeout(CALL_TIMEOUT * 2, look).await.ok()?
+        }
+    }
+
     /// The element that really is under a global point. Boxes overlap: on amazon.com.br the category
     /// list reaches under the search field and is smaller, so the smallest box is the wrong one.
+    ///
+    /// None while a menu is open: it may be over any of them, and the app answers for what is underneath.
     pub async fn element_under(&self, scene: &Scene, wm: &WmState, (x, y): (f64, f64)) -> Option<Element> {
+        if scene.menu_open() {
+            return None;
+        }
         let under = scene.elements_at(x, y);
         let smallest = under.first().copied()?.clone();
+        // There is no app to ask, see `connection`.
+        if cfg!(test) {
+            return Some(smallest);
+        }
         let conn = self.connection().await.ok()?;
         let win = wm.windows.iter().find(|w| w.id == scene.window_id)?;
         let frame = scene.frame.as_ref()?;
@@ -877,14 +1087,86 @@ impl SceneClient {
     /// What a text field holds right now. `None` when the app does not say, or when the content
     /// is rich (embedded objects) and cannot be compared as plain text.
     pub async fn read_text(&self, element: &Element) -> Option<String> {
+        #[cfg(test)]
+        if let Some(shown) = tests::field_reading() {
+            return shown;
+        }
         let conn = self.connection().await.ok()?;
-        let reply = call(&conn, &element.obj, TEXT, "GetText", &(0i32, -1i32)).await?;
+        let reply = call_for(TEXT_CALL_TIMEOUT, &conn, &element.obj, TEXT, "GetText", &(0i32, -1i32)).await?;
         let text: String = reply.body().deserialize().ok()?;
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
+    /// Which texts and notices the window of `scene` shows, and what its notices say: the others are not read. `None`
+    /// when the app does not tell, or shows more than it lists.
+    pub async fn words_shown(&self, scene: &Scene) -> Option<WordsShown> {
+        #[cfg(test)]
+        if let Some(words) = tests::words() {
+            let notices = words.iter().filter(|words| words.notice).map(|words| (words.obj.clone(), Some(words.said.clone()))).collect();
+            return Some(WordsShown { all: words.into_iter().map(|words| words.obj).collect(), notices });
+        }
+        let conn = self.connection().await.ok()?;
+        let frame = scene.frame.clone()?;
+        let find = async {
+            let (mut seen, mut level) = (HashSet::from([frame.clone()]), vec![frame]);
+            let (mut all, mut notices) = (HashSet::new(), Vec::new());
+            // Searches stop at document borders, as in `find_interactive`.
+            for _ in 0..4 {
+                let of = |roles: &'static [u32]| join_all(level.iter().map(|page| matches(&conn, page, roles.iter().copied(), STATE_SHOWING)).collect::<Vec<_>>());
+                let (words, told, pages) = tokio::join!(of(WORD_ROLES), of(NOTICE_ROLES), of(DOCUMENT_ROLES));
+                for words in words {
+                    all.extend(words.filter(|words| words.len() < MAX_MATCHES as usize)?);
+                }
+                for told in told {
+                    notices.extend(told?);
+                }
+                level = pages.into_iter().flatten().flatten().filter(|page| seen.insert(page.clone())).collect();
+                if level.is_empty() {
+                    notices.truncate(MAX_NEW_WORDS);
+                    let said = join_all(notices.iter().map(|obj| said_by(&conn, obj))).await;
+                    all.extend(notices.iter().cloned());
+                    return Some(WordsShown { all, notices: notices.into_iter().zip(said).collect() });
+                }
+            }
+            None
+        };
+        tokio::time::timeout(WORDS_TIMEOUT, find).await.ok().flatten()
+    }
+
+    /// What the window says that was not in `before`, and every notice and status that is there. `None` when nobody
+    /// can tell.
+    pub async fn words_since(&self, scene: &Scene, before: &WordsShown) -> Option<Vec<Words>> {
+        #[cfg(test)]
+        if let Some(words) = tests::words() {
+            let stood = |words: &Words| before.all.contains(&words.obj) && !words.notice;
+            let new = words.into_iter().filter(|words| !stood(words));
+            return Some(new.map(|words| Words { old: before.notices.get(&words.obj) == Some(&Some(words.said.clone())), ..words }).collect());
+        }
+        let now = self.words_shown(scene).await?;
+        let new: Vec<ObjRef> = now.all.into_iter().filter(|obj| !before.all.contains(obj) && !now.notices.contains_key(obj)).collect();
+        if new.len() > MAX_NEW_WORDS {
+            return None;
+        }
+        let conn = self.connection().await.ok()?;
+        let read = join_all(new.into_iter().map(|obj| words_of(&conn, obj)));
+        let mut out: Vec<Words> = tokio::time::timeout(WORDS_TIMEOUT, read).await.ok()?.into_iter().collect::<Option<_>>()?;
+        for (obj, said) in now.notices {
+            let old = before.notices.get(&obj) == Some(&said);
+            // One that never says anything, such as a dialog that only holds others, is in the way of nothing.
+            if let (None, false) = (&said, old || !before.all.contains(&obj)) {
+                return None;
+            }
+            out.push(Words { obj, notice: true, old, said: said.unwrap_or_default() });
+        }
+        Some(out)
+    }
+
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
+        #[cfg(test)]
+        if tests::FIELD.with_borrow(Option::is_some) {
+            return true;
+        }
         let Ok(conn) = self.connection().await else { return false };
         let deadline = Instant::now() + timeout;
         loop {
@@ -902,7 +1184,15 @@ impl SceneClient {
     }
 }
 
-async fn call<B>(
+async fn call<B>(conn: &zbus::Connection, obj: &ObjRef, iface: &str, method: &str, body: &B) -> Option<zbus::Message>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    call_for(CALL_TIMEOUT, conn, obj, iface, method, body).await
+}
+
+async fn call_for<B>(
+    limit: Duration,
     conn: &zbus::Connection,
     obj: &ObjRef,
     iface: &str,
@@ -913,7 +1203,7 @@ where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
     tokio::time::timeout(
-        CALL_TIMEOUT,
+        limit,
         conn.call_method(Some(obj.bus.as_str()), obj.path.as_str(), Some(iface), method, body),
     )
     .await
@@ -925,6 +1215,34 @@ async fn property(conn: &zbus::Connection, obj: &ObjRef, name: &str) -> Option<S
     let reply = call(conn, obj, "org.freedesktop.DBus.Properties", "Get", &(ACCESSIBLE, name)).await?;
     let value: OwnedValue = reply.body().deserialize().ok()?;
     String::try_from(value).ok()
+}
+
+/// One text, and whether it is in a notice. `None` when it cannot be read, which says nothing of what it is.
+async fn words_of(conn: &zbus::Connection, obj: ObjRef) -> Option<Words> {
+    let mut role = read_role(conn, &obj).await?;
+    let said = said_by(conn, &obj).await?;
+    let mut at = obj.clone();
+    for _ in 0..4 {
+        if NOTICE_ROLES.contains(&role) || DOCUMENT_ROLES.contains(&role) {
+            break;
+        }
+        let Some(above) = parent(conn, &at).await else { break };
+        role = read_role(conn, &above).await?;
+        at = above;
+    }
+    Some(Words { obj, notice: NOTICE_ROLES.contains(&role), old: false, said })
+}
+
+/// The words of one object: its text and its name, which is all that some have.
+async fn said_by(conn: &zbus::Connection, obj: &ObjRef) -> Option<String> {
+    let (name, reply) = tokio::join!(property(conn, obj, "Name"), call(conn, obj, TEXT, "GetText", &(0i32, -1i32)));
+    let text = reply.and_then(|reply| reply.body().deserialize::<String>().ok());
+    let name = name.filter(|name| !name.trim().is_empty());
+    match (name, text) {
+        (Some(name), Some(text)) if text.trim() != name.trim() => Some(format!("{name}\n{text}")),
+        (Some(name), _) => Some(name),
+        (None, text) => text,
+    }
 }
 
 async fn children(conn: &zbus::Connection, obj: &ObjRef) -> Vec<ObjRef> {
@@ -965,12 +1283,66 @@ async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
     call(conn, obj, ACCESSIBLE, "GetRole", &()).await?.body().deserialize().ok()
 }
 
-/// Finds the toplevel whose title is the compositor's window title.
-async fn find_frame(conn: &zbus::Connection, win: &WmWindow) -> Result<Option<ObjRef>, String> {
+/// One of several toplevels with the title of a window.
+#[derive(Debug, Clone, Default)]
+struct Twin {
+    name: String,
+    pid: Option<u32>,
+    /// It has the size of the window.
+    fits: bool,
+    /// It says that it is the one in use.
+    active: bool,
+}
+
+/// Whether a toplevel of `other` may have the size of one of `win` (see [`WindowMapping::derive`]).
+fn may_be_taken_for(other: &WmWindow, win: &WmWindow) -> bool {
+    (other.width - win.width).abs() <= 162 && (other.height - win.height).abs() <= 244
+}
+
+/// An alert, a dialog and the boxes that choose a color, a file or a font.
+pub const DIALOG_ROLES: &[u32] = &[2, 9, 16, 19, 22];
+
+/// Which of `found` is `win`, the window in front. `None` while it may be another one: nothing is read then.
+/// `same` says of a title whether it counts as the one of `win`.
+fn the_one_in_front(found: &[Twin], win: &WmWindow, wm: &WmState, same: impl Fn(&str) -> bool) -> Option<usize> {
+    let elsewhere: Vec<&WmWindow> = wm.windows.iter().filter(|w| w.id != win.id).collect();
+    let others: Vec<&&WmWindow> = elsewhere.iter().filter(|w| same(w.title.trim())).collect();
+    // The process of another window has a tree of that one, whatever it says about being in use.
+    let foreign = |pid: u32| pid != win.pid && elsewhere.iter().any(|w| w.pid == pid);
+    let mut left: Vec<usize> = (0..found.len())
+        .filter(|i| found[*i].fits && !(win.pid != 0 && found[*i].pid.is_some_and(foreign)))
+        .collect();
+    if win.pid != 0 && left.iter().any(|i| found[*i].pid == Some(win.pid)) {
+        left.retain(|i| found[*i].pid == Some(win.pid));
+        let rival = others.iter().any(|w| w.pid == win.pid && may_be_taken_for(w, win));
+        if left.len() == 1 && !rival {
+            return Some(left[0]);
+        }
+    } else if left.len() == 1 && others.is_empty() {
+        // A sandbox may answer for its app, and then no process is the one of the window.
+        return Some(left[0]);
+    }
+    // One of the windows has no tree, and it may be this one.
+    if found.len() <= others.len() {
+        return None;
+    }
+    left.retain(|i| found[*i].active);
+    if left.len() == 1 { Some(left[0]) } else { None }
+}
+
+/// The process behind a name of the accessibility bus.
+async fn process_of(conn: &zbus::Connection, bus: &str) -> Option<u32> {
+    let daemon = ObjRef { bus: "org.freedesktop.DBus".into(), path: "/org/freedesktop/DBus".into() };
+    call(conn, &daemon, "org.freedesktop.DBus", "GetConnectionUnixProcessID", &bus).await?.body().deserialize().ok()
+}
+
+/// Finds the toplevel of `win`, the window in front, by its title. Only when another window or toplevel has the
+/// same one is anything else asked.
+async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Result<Option<ObjRef>, String> {
     let root = ObjRef { bus: REGISTRY.into(), path: ROOT.into() };
     let apps = children(conn, &root).await;
     if apps.is_empty() {
-        return Err("no application is exposing accessibility yet".into());
+        return Err(NO_APP.into());
     }
     let wanted = win.title.trim().to_string();
     let frames: Vec<(ObjRef, String)> = stream::iter(apps)
@@ -989,17 +1361,27 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow) -> Result<Option<Ob
         .flat_map(stream::iter)
         .collect()
         .await;
-    if let Some((f, _)) = frames.iter().find(|(_, n)| !n.is_empty() && *n == wanted) {
-        return Ok(Some(f.clone()));
+    let exact: Vec<&(ObjRef, String)> = frames.iter().filter(|(_, n)| !n.is_empty() && *n == wanted).collect();
+    let alone = !wm.windows.iter().any(|w| w.id != win.id && w.title.trim() == wanted);
+    if exact.len() == 1 && alone {
+        return Ok(Some(exact[0].0.clone()));
     }
-    // Titles update a beat apart on each side (`Loading…`), so accept a single containment match.
-    let mut close = frames
-        .iter()
-        .filter(|(_, n)| n.len() > 3 && (wanted.contains(n.as_str()) || n.contains(&wanted)));
-    Ok(match (close.next(), close.next()) {
-        (Some((f, _)), None) if !wanted.is_empty() => Some(f.clone()),
-        _ => None,
-    })
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    // Titles update a beat apart on each side (`Loading…`), so without the same one a part of it counts.
+    let close = |title: &str| title.len() > 3 && (wanted.contains(title) || title.contains(&wanted));
+    let whole = !exact.is_empty();
+    let asked = if whole { exact } else { frames.iter().filter(|(_, n)| close(n)).collect() };
+    const STATE_ACTIVE: u32 = 1;
+    let looks = asked.iter().map(|(f, name)| async move {
+        let (pid, outer, states) = tokio::join!(process_of(conn, &f.bus), extents(conn, f), read_states(conn, f));
+        let fits = outer.and_then(|outer| WindowMapping::derive(win, outer)).is_some();
+        Twin { name: name.clone(), pid, fits, active: states.is_some_and(|states| states >> STATE_ACTIVE & 1 == 1) }
+    });
+    let found = join_all(looks).await;
+    let same = |title: &str| title == wanted || !whole && (close(title) || found.iter().any(|twin| twin.name == title));
+    Ok(the_one_in_front(&found, win, wm, same).map(|i| asked[i].0.clone()))
 }
 
 type MatchRule<'a> = (
@@ -1090,6 +1472,19 @@ fn page_unit(page: (i32, i32, i32, i32), frame: (i32, i32, i32, i32), scale: f64
 
 /// An object and, when it is inside a page, the unit of its positions.
 type Found = (ObjRef, Option<f64>);
+/// What is in the menus of a window. `None` when the app did not say.
+type InMenus = Option<HashSet<ObjRef>>;
+
+/// Everything in a menu that is open over the window. The name of a menu in a fixed bar is not: it is in the bar.
+async fn in_open_menus(conn: &zbus::Connection, frame: &ObjRef) -> InMenus {
+    let menus = matches(conn, frame, MENU_ROLES.iter().copied(), STATE_SHOWING).await?;
+    let inside = join_all(menus.iter().map(|menu| matches(conn, menu, interactive_roles(), STATE_SHOWING))).await;
+    let mut all = HashSet::new();
+    for (menu, inside) in menus.iter().zip(inside) {
+        all.extend(inside?.into_iter().filter(|obj| obj != menu));
+    }
+    Some(all)
+}
 
 /// Finds interactive objects in the window chrome and in every web document on screen.
 async fn find_interactive(
@@ -1097,11 +1492,14 @@ async fn find_interactive(
     frame: &ObjRef,
     outer: (i32, i32, i32, i32),
     page_scale: f64,
-) -> Result<(Vec<Found>, Vec<ObjRef>), String> {
+) -> Result<(Vec<Found>, Vec<ObjRef>, InMenus), String> {
     // Inside a page `VISIBLE` also brings what is below the fold (Dive can scroll to it); in the
     // window chrome only `SHOWING` is right, or menus and tabs that are closed would be listed.
-    let Some(chrome) = matches(conn, frame, interactive_roles(), STATE_SHOWING).await else {
-        return Ok((walk(conn, frame, outer, page_scale).await, Vec::new()));
+    let (chrome, menus) =
+        tokio::join!(matches(conn, frame, interactive_roles(), STATE_SHOWING), in_open_menus(conn, frame));
+    let Some(chrome) = chrome else {
+        let (found, menus) = walk(conn, frame, outer, page_scale).await;
+        return Ok((found, Vec::new(), Some(menus)));
     };
     let chrome = chrome.into_iter().map(|obj| (obj, None));
     let mut inside: Vec<Found> = Vec::new();
@@ -1133,9 +1531,10 @@ async fn find_interactive(
     seen.remove(frame);
     let pages: Vec<ObjRef> = seen.into_iter().collect();
     if out.is_empty() {
-        return Ok((walk(conn, frame, outer, page_scale).await, pages));
+        let (found, menus) = walk(conn, frame, outer, page_scale).await;
+        return Ok((found, pages, Some(menus)));
     }
-    Ok((out, pages))
+    Ok((out, pages, menus))
 }
 
 fn is_stop_button(e: &Element) -> bool {
@@ -1190,9 +1589,10 @@ async fn walk(
     frame: &ObjRef,
     outer: (i32, i32, i32, i32),
     page_scale: f64,
-) -> Vec<Found> {
+) -> (Vec<Found>, HashSet<ObjRef>) {
     let mut level: Vec<Found> = vec![(frame.clone(), None)];
     let mut out = Vec::new();
+    let mut in_menus = HashSet::new();
     let mut visited = 0usize;
     for _ in 0..40 {
         if level.is_empty() || visited > 4000 || out.len() >= MAX_MATCHES as usize {
@@ -1206,13 +1606,16 @@ async fn walk(
             .await;
         level = Vec::new();
         for ((obj, unit), role, kids) in batch {
+            if role.is_some_and(|r| MENU_ROLES.contains(&r)) || in_menus.contains(&obj) {
+                in_menus.extend(kids.iter().cloned());
+            }
             if role.is_some_and(|r| role_label(r).is_some()) {
                 out.push((obj, unit));
             }
             level.extend(kids.into_iter().map(|kid| (kid, unit)));
         }
     }
-    out
+    (out, in_menus)
 }
 
 async fn visit(
@@ -1235,6 +1638,8 @@ async fn read_element(
     obj: ObjRef,
     page: Option<f64>,
     mapping: WindowMapping,
+    // `None` when the app did not say what is in its menus.
+    menu: Option<bool>,
 ) -> Option<Element> {
     let (role, name, states, area) = tokio::join!(
         read_role(conn, &obj),
@@ -1243,6 +1648,7 @@ async fn read_element(
         extents(conn, &obj),
     );
     let role = role_label(role?)?;
+    let menu = menu.unwrap_or(role == "menuitem");
     let states = states?;
     let area = area.filter(|(x, y, w, h)| *w > 2 && *h > 2 && !(*x < -30_000 || *y < -30_000))?;
     if states >> STATE_DEFUNCT & 1 == 1 {
@@ -1269,11 +1675,12 @@ async fn read_element(
         id: 0,
         role: if role == "text" { "entry" } else { role },
         name: name.chars().take(90).collect(),
-        offscreen: states >> STATE_SHOWING & 1 == 0 || !mapping.content.contains(cx, cy),
+        offscreen: states >> STATE_SHOWING & 1 == 0 || !menu && !mapping.content.contains(cx, cy),
         rect,
         states,
         obj,
         page,
+        menu,
     })
 }
 
@@ -1430,6 +1837,43 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
 pub(crate) mod tests {
     use super::*;
 
+    thread_local! {
+        /// How often the apps of the session were to be asked to describe their windows.
+        pub(crate) static A11Y_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// What `describes_itself` says, and how often it was asked.
+        pub(crate) static DESCRIBES: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+        pub(crate) static DESCRIBES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    thread_local! {
+        /// What the text field of a test shows when it is read, `None` for a field that does not answer. While
+        /// this is set, the field of the test has the keyboard.
+        pub(crate) static FIELD: std::cell::RefCell<Option<Box<dyn FnMut() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What the window of a test says besides its controls. Nothing, unless this is set.
+        pub(crate) static WORDS: std::cell::RefCell<Option<Box<dyn FnMut() -> Vec<Words>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What the app of the test says that its window in front is: 16 is a dialog, 23 a common window, and whether it is modal.
+        pub(crate) static ROLE: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn words() -> Option<Vec<Words>> {
+        let quiet = FIELD.with_borrow(Option::is_some).then(Vec::new);
+        WORDS.with_borrow_mut(|words| words.as_mut().map(|read| read())).or(quiet)
+    }
+
+    pub(crate) fn says(said: &str, notice: bool) -> Words {
+        Words { obj: element(said, 0.0, 0.0, false).obj, notice, old: false, said: said.into() }
+    }
+
+    pub(super) fn field_reading() -> Option<Option<String>> {
+        FIELD.with_borrow_mut(|field| field.as_mut().map(|read| read()))
+    }
+
     fn window(x: i32, y: i32, width: i32, height: i32) -> WmWindow {
         WmWindow { id: "w".into(), x, y, width, height, ..WmWindow::default() }
     }
@@ -1444,7 +1888,80 @@ pub(crate) mod tests {
             states: 0,
             obj: ObjRef { bus: ":1.1".into(), path: format!("/{name}/{x}") },
             page: None,
+            menu: false,
         }
+    }
+
+    /// An entry of an open menu, `x` and `y` from the corner of the menu.
+    pub(crate) fn entry(name: &str, x: f64, y: f64) -> Element {
+        Element { role: "menuitem", menu: true, ..element(name, x, y, false) }
+    }
+
+    /// A screen with `win` in front and others behind it: process, title and size.
+    fn behind(others: &[(u32, &str, i32, i32)]) -> (WmWindow, WmState) {
+        let of = |id: String, (pid, title, w, h): (u32, &str, i32, i32)| WmWindow { id, pid, title: title.into(), ..window(0, 0, w, h) };
+        let win = of("front".into(), (7, "Notas", 960, 1048));
+        let mut windows = vec![win.clone()];
+        windows.extend(others.iter().enumerate().map(|(i, other)| of(format!("b{i}"), *other)));
+        (win, WmState { windows, focused_window: Some("front".into()), ..WmState::default() })
+    }
+
+    fn twin(pid: u32, fits: bool, active: bool) -> Twin {
+        Twin { name: "Notas".into(), pid: Some(pid), fits, active }
+    }
+
+    fn picks(found: &[Twin], others: &[(u32, &str, i32, i32)]) -> Option<usize> {
+        let (win, wm) = behind(others);
+        the_one_in_front(found, &win, &wm, |title| title == "Notas" || title.contains("Notas"))
+    }
+
+    const SAME: (u32, &str, i32, i32) = (7, "Notas", 960, 1048);
+    const OTHER: (u32, &str, i32, i32) = (8, "Notas", 960, 1048);
+
+    #[test]
+    fn of_two_windows_with_one_title_only_the_one_in_front_is_read() {
+        // two windows of one process: the one in use, in any order
+        assert_eq!(picks(&[twin(7, true, false), twin(7, true, true)], &[SAME]), Some(1));
+        assert_eq!(picks(&[twin(7, true, true), twin(7, true, false)], &[SAME]), Some(0));
+        // two processes, and two sizes
+        assert_eq!(picks(&[twin(8, true, false), twin(7, true, false)], &[OTHER]), Some(1));
+        assert_eq!(picks(&[twin(7, false, true), twin(7, true, true)], &[SAME]), Some(1));
+        // only the other one has a tree
+        assert_eq!(picks(&[twin(8, true, false)], &[OTHER]), None);
+        assert_eq!(picks(&[twin(7, true, false)], &[SAME]), None);
+        // nothing tells them apart
+        assert_eq!(picks(&[twin(7, true, false), twin(7, true, false)], &[SAME]), None);
+        assert_eq!(picks(&[twin(7, true, true), twin(7, true, true)], &[SAME]), None);
+        // a sandbox answers for both
+        assert_eq!(picks(&[twin(90, true, false), twin(90, true, true)], &[OTHER]), Some(1));
+        assert_eq!(picks(&[twin(90, true, true)], &[]), Some(0));
+    }
+
+    #[test]
+    fn a_window_behind_that_says_it_is_in_use_is_not_read() {
+        // the one in front has no tree, and the focus moved a moment ago
+        assert_eq!(picks(&[twin(8, true, true)], &[OTHER]), None);
+        assert_eq!(picks(&[twin(7, true, true)], &[SAME]), None);
+        assert_eq!(picks(&[twin(90, true, true)], &[OTHER]), None);
+    }
+
+    #[test]
+    fn a_part_of_the_title_is_not_enough() {
+        let firefox = Twin { name: "Notas - Mozilla Firefox".into(), ..twin(8, true, false) };
+        assert_eq!(picks(std::slice::from_ref(&firefox), &[(8, "Notas - Mozilla Firefox", 960, 1048)]), None);
+        // its title went on meanwhile, and it is still the one of another process
+        assert_eq!(picks(std::slice::from_ref(&firefox), &[(8, "Outra página", 960, 1048)]), None);
+        // the title of its own window that comes a beat later
+        let late = Twin { name: "Notas - carregando".into(), ..twin(7, true, false) };
+        assert_eq!(picks(&[late], &[(8, "Outra página", 960, 1048)]), Some(0));
+    }
+
+    #[test]
+    fn windows_of_two_sizes_are_told_apart_without_more() {
+        assert_eq!(picks(&[twin(7, true, false), twin(7, false, false)], &[(7, "Notas", 600, 400)]), Some(0));
+        assert_eq!(picks(&[twin(7, true, false)], &[(7, "Notas", 600, 400)]), Some(0));
+        // only the one of the other size has a tree
+        assert_eq!(picks(&[twin(7, false, true)], &[(7, "Notas", 600, 400)]), None);
     }
 
     /// Values measured on `lume-comp`: Chrome draws a 10 px shadow and gets a 32 px titlebar.
@@ -1550,6 +2067,41 @@ pub(crate) mod tests {
         assert!(button.is_called("") && !button.is_called("Nova pasta"));
         let icon = element("🔍", 0.0, 0.0, false);
         assert!(icon.is_called("lupa"), "a name without letters proves nothing");
+    }
+
+    /// Chromium writes the shortcut in the name of the entry, and nobody says it.
+    #[test]
+    fn a_menu_entry_answers_to_its_name_without_the_shortcut() {
+        let mut scene = Scene::empty(1, None, "");
+        let names = ["Back Alt+Left Arrow", "Reload Ctrl+R", "Save as… Ctrl+S", "Open in reading mode Alt+Shift+R", "Zoom in Ctrl++",
+            "Voltar Alt+Seta para a esquerda", "Close", "Close Ctrl+W", "Print Ctrl+P", "Print… Ctrl+Shift+P", "Paste Ctrl+V as text", "Notes C+R", "Alt+Tab", "Cast…"];
+        scene.elements = names.iter().map(|name| entry(name, 0.0, 0.0)).collect();
+        scene.elements.push(element("Reload", 10.0, 10.0, false));
+        for (said, found) in [
+            ("Reload", vec!["Reload Ctrl+R"]),
+            ("reload ctrl+r", vec!["Reload Ctrl+R"]),
+            ("Save as…", vec!["Save as… Ctrl+S"]),
+            ("Save as...", vec!["Save as… Ctrl+S"]),
+            ("save as", vec!["Save as… Ctrl+S"]),
+            ("Back", vec!["Back Alt+Left Arrow"]),
+            ("Voltar", vec!["Voltar Alt+Seta para a esquerda"]),
+            ("Open in reading mode", vec!["Open in reading mode Alt+Shift+R"]),
+            ("Zoom in", vec!["Zoom in Ctrl++"]),
+            ("Cast", vec!["Cast…"]),
+            ("Alt+Tab", vec!["Alt+Tab"]),
+            // It is called just so.
+            ("Close", vec!["Close"]),
+            // Two of them, so nobody knows which.
+            ("Print", vec!["Print Ctrl+P", "Print… Ctrl+Shift+P"]),
+            ("Close Ctrl+W", vec!["Close Ctrl+W"]),
+            // Any other word at the end is part of the name.
+            ("Paste", vec![]),
+            ("Notes", vec![]),
+            ("Open", vec![]),
+            ("Save", vec![]),
+        ] {
+            assert_eq!(scene.entries_called(said).map(|e| e.name.as_str()).collect::<Vec<_>>(), found, "{said}");
+        }
     }
 
     #[test]

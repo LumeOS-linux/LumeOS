@@ -39,15 +39,14 @@ mod lume {
     pub const RADII: [f32; 5] = [4.0, 11.0, 12.0, 18.0, 160.0];
     pub const UI_FONT: &str = "Adwaita Sans";
     pub const MONO_FONT: &str = "JetBrainsMono Nerd Font";
-    pub const ACCENT: &str = "4da7f5";
     pub const ICONS_DARK: &str = "lume-tahoe-dark";
     pub const ICONS_LIGHT: &str = "lume-tahoe-light";
 }
 
 #[derive(Debug)]
 struct Inputs {
-    accent: Srgb,
-    accent_hex: String,
+    /// On dark and on light: one, once the user picked it.
+    accents: [lume_tokens::Color; 2],
     dark: bool,
     ui_font: String,
 }
@@ -67,13 +66,25 @@ fn rgba(c: [f32; 3]) -> Srgba {
     Srgba::new(c[0], c[1], c[2], 1.0)
 }
 
-fn read_inputs() -> Inputs {
-    let settings: serde_json::Value = std::fs::read_to_string(format!("{}/.config/lumeos/settings.json", home()))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let accent_hex = settings["accent"].as_str().unwrap_or(lume::ACCENT).trim_start_matches('#').to_lowercase();
-    let accent = hex(&accent_hex).unwrap_or_else(|| hex(lume::ACCENT).unwrap());
+/// The accent on dark and on light: the user's, or the token's.
+fn accents(settings: &serde_json::Value) -> [lume_tokens::Color; 2] {
+    [true, false].map(|dark| lume_tokens::accent(settings["accent"].as_str(), dark))
+}
+
+/// settings.json; an empty one when there is none. One that is there and
+/// cannot be read says nothing of what was chosen: an error, and the themes
+/// stay as they are.
+fn read_settings() -> Result<serde_json::Value, String> {
+    let path = format!("{}/.config/lumeos/settings.json", home());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{path}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
+fn read_inputs(settings: &serde_json::Value) -> Inputs {
+    let accents = accents(settings);
     // settings.json writes ui_font (uiFont was the QML property name).
     let ui_font = settings["ui_font"].as_str().or(settings["uiFont"].as_str()).filter(|s| !s.is_empty()).unwrap_or(lume::UI_FONT).to_string();
     // Authoritative color-scheme order: gsettings (driven by toggle-theme and
@@ -109,7 +120,13 @@ fn read_inputs() -> Inputs {
             _ => None,
         });
     let dark = gsettings_dark.or(cosmic_dark).or(cache_dark).unwrap_or(true);
-    Inputs { accent, accent_hex, dark, ui_font }
+    Inputs { accents, dark, ui_font }
+}
+
+impl Inputs {
+    fn accent(&self, dark: bool) -> lume_tokens::Color {
+        self.accents[if dark { 0 } else { 1 }]
+    }
 }
 
 /// The COSMIC apps look icons up with `prefer_svg` and without the output
@@ -197,8 +214,9 @@ fn builder(inp: &Inputs, dark: bool, icons_name: &str) -> ThemeBuilder {
     } else {
         (ThemeBuilder::light(), lume::LIGHT_BG, lume::LIGHT_PRIMARY, lume::LIGHT_SECONDARY, lume::LIGHT_SUCCESS, lume::LIGHT_DANGER, lume::ICONS_LIGHT)
     };
+    let accent = inp.accent(dark);
     let mut b = base
-        .accent(inp.accent)
+        .accent(Srgb::new(accent.r, accent.g, accent.b))
         .bg_color(rgba(bg))
         .primary_container_bg(rgba(primary))
         .success(hex(success).unwrap())
@@ -306,9 +324,20 @@ fn apply_themes(inp: &Inputs, icon_themes: &[String; 2]) -> Result<(), String> {
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
-    let inp = read_inputs();
+    let inp = match read_settings() {
+        Ok(settings) => read_inputs(&settings),
+        Err(e) => {
+            eprintln!("lume-cosmic-theme: {e}: nothing changed");
+            std::process::exit(1);
+        }
+    };
     if arg == "--print" {
-        println!("accent #{}  dark {}  font {:?}", inp.accent_hex, inp.dark, inp.ui_font);
+        println!("accent {}  dark {}  font {:?}", inp.accent(inp.dark).hex(), inp.dark, inp.ui_font);
+        return;
+    }
+    // For lume-accent-sync, which cannot read the tokens.
+    if arg == "--accent" {
+        println!("{}", inp.accent(inp.dark).hex());
         return;
     }
     // Keep `inp.dark` OUT of the theme-builder stamp so toggling Light <-> Dark
@@ -317,7 +346,7 @@ fn main() {
     let stamp_path = format!("{}/.cache/lumeos/cosmic-theme.stamp", home());
     let (dark_icons, dark_mtime) = icon_overlay("dark");
     let (light_icons, light_mtime) = icon_overlay("light");
-    let theme_stamp = format!("v6 {} {} {dark_mtime} {light_mtime}", inp.accent_hex, inp.ui_font);
+    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font);
     let need_themes = arg == "--force" || std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(theme_stamp.as_str());
 
     if need_themes {
@@ -335,6 +364,20 @@ fn main() {
         std::process::exit(1);
     }
     if need_themes {
-        println!("COSMIC theme applied: accent #{}, {}, {}", inp.accent_hex, if inp.dark { "dark" } else { "light" }, inp.ui_font);
+        println!("COSMIC theme applied: accent {}, {}, {}", inp.accent(inp.dark).hex(), if inp.dark { "dark" } else { "light" }, inp.ui_font);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_choice_the_accent_is_the_token_s() {
+        let token = [true, false].map(|dark| lume_tokens::accent(None, dark));
+        for none in [serde_json::Value::Null, serde_json::json!({}), serde_json::json!({"accent": ""})] {
+            assert_eq!(accents(&none), token);
+        }
+        assert_eq!(accents(&serde_json::json!({"accent": "#006ECE"})).map(|c| c.hex()), ["#006ECE", "#006ECE"]);
     }
 }

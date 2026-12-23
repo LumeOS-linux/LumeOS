@@ -473,7 +473,7 @@ impl Page {
                         .unwrap_or_else(|e| Err(e.to_string()));
                     match res {
                         Ok(()) => Msg::ActionDone { ok: true, message: "Relay token copied to clipboard".into(), refresh: false },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Copy token failed: {e}"), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Relay token not copied: {e}"), refresh: false },
                     }
                 });
             }

@@ -2,14 +2,16 @@
 //! `lume-wm`: compositor-agnostic Window Manager abstraction layer and
 //! [`lume_comp::LumeCompBackend`] for LumeOS.
 
+mod dive_feed;
 pub mod lume_comp;
 pub mod protocol;
 
 use std::path::Path;
 
-pub use lume_comp::{DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, ToneNews, classify_dive_error, lease_survives};
+pub use dive_feed::{DiveHearer, DiveTeller, Heard, dive_feed};
+pub use lume_comp::{DiveFailure, DiveLeaseClient, DiveStreamEvent, InputRefused, LumeCompBackend, ToneNews, classify_dive_error, lease_survives};
 pub use protocol::{
-    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveMouseButton, PopupTone, PopupTonesReply, TouchGesture,
+    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveMouseButton, DiveReason, PopupTone, PopupTonesReply, TouchGesture,
     WmAction, WmEvent, WmLayerGeometry, WmLayerKeep, WmOutput, WmOutputMode, WmOutputSpec,
     WmRequest, WmResponse, WmState,
     WmWindow, WmWorkspace,
@@ -162,9 +164,10 @@ mod tests {
             }],
             focused_output: "DP-1".into(),
             focused_window: Some("0xdeadbeef".into()),
+            popup_window: Some(Some("0xdeadbeef".into())),
         };
 
-        let resp = WmResponse { ok: true, state: Some(state.clone()), lease_id: None, error: None };
+        let resp = WmResponse { ok: true, state: Some(state.clone()), ..WmResponse::default() };
         let resp_json = serde_json::to_string(&resp).unwrap();
         assert_eq!(serde_json::from_str::<WmResponse>(&resp_json).unwrap(), resp);
 

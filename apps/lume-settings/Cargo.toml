@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 libcosmic.workspace = true
 lume-ui.workspace = true
+lume-tokens = { path = "../../crates/lume-tokens" }
 lume-settings-core = { path = "../../crates/lume-settings-core" }
 lume-shell-core = { path = "../../crates/lume-shell-core" }
 lume-switcher = { path = "../../crates/lume-switcher" }

@@ -20,6 +20,17 @@ pub fn socket_path() -> PathBuf {
     PathBuf::from("/tmp/lume-dive.sock")
 }
 
+/// Where it stands that the user stopped the programs outside the Dive. It lasts as long as the session: a daemon that
+/// starts again finds it, and the next login does not.
+pub fn esc_mark_path() -> PathBuf {
+    socket_path().with_extension("esc")
+}
+
+/// The key of Keyper, which has the accounts of Claude: `keyper.key`, next to the settings.
+pub fn keyper_key_path() -> PathBuf {
+    config_path().with_file_name("keyper.key")
+}
+
 /// Returns `~/.config/lumeos/dive.json`.
 pub fn config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
