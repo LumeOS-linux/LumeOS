@@ -648,7 +648,9 @@ pub enum Message {
     Scanned(Scan),
     ToggleExpand(PathBuf),
     FolderScanned(FolderScan),
-    Click(usize),
+    /// The items pressed are told by their `tab::key`: the listing may change
+    /// before the press is heard.
+    Click(PathBuf),
     Key(Modifiers, Key),
     Modifiers(Modifiers),
     Scrolled(u64, f32, f32),
@@ -772,7 +774,7 @@ pub enum Message {
     RenameStart,
     RenameInput(String),
     RenameSubmit,
-    ContextItem(usize, Option<Point>),
+    ContextItem(PathBuf, Option<Point>),
     ContextEmpty(Option<Point>),
     FolderMenuToggle,
     FolderMenuReady(u64, Vec<menu::Template>),
@@ -1040,6 +1042,9 @@ pub struct App {
     mime_apps: open::LazyMimeApps,
     /// The Finder's Quick Look, when open.
     quick_look: Option<quicklook::QuickLook>,
+    /// The item Delete was pressed on under Quick Look, and what it shows once
+    /// that one is gone: the ones after it, then those before, nearest first.
+    look_next: Option<(PathBuf, Vec<PathBuf>)>,
     /// The listing (tab, scan, size) whose apps the groups last learned.
     apps_learned: Option<(u64, u64, usize)>,
     bookmarks: Vec<(PathBuf, String)>,
@@ -1486,7 +1491,7 @@ impl App {
                 }
                 return Task::batch(tasks);
             }
-            Message::Click(pos) => {
+            Message::Click(which) => {
                 self.menu = None;
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
@@ -1496,8 +1501,7 @@ impl App {
                 self.tab_mut().rename = None;
                 let id = self.tab().id;
                 let now = Instant::now();
-                let Some(item) = self.tab().item_at(pos) else { return Task::none() };
-                let which = item.path_opt().cloned().unwrap_or_else(|| item.name.clone().into());
+                let Some(pos) = self.tab().position_of(&which) else { return Task::none() };
                 let double =
                     matches!(&self.last_click, Some((t, w, at)) if *t == id && *w == which && now - *at < DOUBLE_CLICK);
                 let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
@@ -2153,7 +2157,7 @@ impl App {
             Message::TrashChanged => {
                 self.refresh_places();
                 let affected = ops::Affected { trash: true, ..Default::default() };
-                return self.rescan_affected(&affected, &[]);
+                return self.rescan_affected(&affected, &[], Instant::now());
             }
             Message::Open => return self.activate(),
             Message::OpenInNewTab => {
@@ -2452,13 +2456,16 @@ impl App {
                 self.tab_mut().rename = None;
                 return self.ops.start(Operation::Rename { from: rename.from, to });
             }
-            Message::ContextItem(pos, point) => {
+            Message::ContextItem(which, point) => {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
+                let Some(pos) = self.tab().position_of(&which) else { return Task::none() };
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
+                // The menu is of these, whatever ends while it is open.
+                self.tab_mut().keep_choice();
                 let cache = self.mime_apps.get();
                 self.open_with = open::apps_for(&cache, &self.tab().selected_paths());
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Item, point.unwrap_or_default()));
@@ -2492,6 +2499,7 @@ impl App {
             }
             Message::FolderMenuReady(menu_gen, templates) => {
                 if menu_gen == self.folder_menu_gen {
+                    self.tab_mut().keep_choice();
                     self.templates = templates;
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::Folder, Point::ORIGIN));
                 }
@@ -2752,7 +2760,7 @@ impl App {
                             .unwrap_or_else(Task::none)
                     };
                     self.sync_close_notice();
-                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected);
+                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected, done.began);
                     return match action {
                         CloseAction::CloseNow => Task::batch([task, rescan, self.close_window()]),
                         CloseAction::KeepOpen => Task::batch([task, stall_task, rescan]),
@@ -3076,7 +3084,9 @@ impl App {
         }
     }
 
-    fn rescan_affected(&mut self, affected: &ops::Affected, selected: &[PathBuf]) -> Task<Message> {
+    /// What the operation that `began` then made is chosen once listed, unless
+    /// the person chose since: the next Delete is of what they chose.
+    fn rescan_affected(&mut self, affected: &ops::Affected, selected: &[PathBuf], began: Instant) -> Task<Message> {
         let sizes = self.sizes;
         let starred_paths = self.starred.paths_vec();
         let mut tasks = Vec::new();
@@ -3110,7 +3120,7 @@ impl App {
             if !root_hit && expanded_hits.is_empty() {
                 continue;
             }
-            if !selected.is_empty() {
+            if !selected.is_empty() && !tab.chose_since(began) {
                 let mut tab_dirs = std::collections::HashSet::new();
                 if let Some(dir) = tab.location.path_opt() {
                     tab_dirs.insert(ops::normalize_dir(dir));
@@ -4063,8 +4073,74 @@ impl App {
         task
     }
 
+    /// Delete under Quick Look: of what is chosen, only the item shown goes,
+    /// and not again while it is on its way.
+    fn quick_look_delete(&mut self, permanently: bool) -> Task<Message> {
+        let Some(path) = self.quick_look.as_ref().and_then(|ql| ql.path().cloned()) else { return Task::none() };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return Task::none() };
+        if self.ops.is_deleting(&path) {
+            return Task::none();
+        }
+        let tab = self.tab();
+        let all: Vec<PathBuf> = (0..tab.visible.len()).filter_map(|pos| tab.path_at(pos)).collect();
+        let chosen = tab.selected_paths();
+        let among = if chosen.len() > 1 && chosen.contains(&path) { chosen } else { all };
+        let Some(at) = among.iter().position(|p| *p == path) else { return Task::none() };
+        // What is inside of it, listed under it in the tree, goes too.
+        let near = among[at + 1..].iter().chain(among[..at].iter().rev());
+        let next = near.filter(|p| !p.starts_with(&path)).cloned().collect();
+        self.look_next = Some((path.clone(), next));
+        if permanently || !matches!(FsKind::new(&meta), FsKind::Local) {
+            self.ops.open_permanently_delete(Box::new([path]))
+        } else {
+            self.ops.start(Operation::Delete { paths: vec![path] })
+        }
+    }
+
+    /// What Quick Look shows was deleted from it and is off the disk: it goes
+    /// on to the next one, or closes after the last. A delete that failed, or
+    /// was given up, leaves it where it is.
+    fn quick_look_past_the_gone(&mut self) -> Option<Task<Message>> {
+        let (gone, _) = self.look_next.as_ref()?;
+        if self.quick_look.as_ref().and_then(|ql| ql.path()) != Some(gone) {
+            self.look_next = None;
+            return None;
+        }
+        if self.ops.is_deleting(gone) {
+            // Listed anew before the operation ends: it waits where it is.
+            let listed = self.tab().items.iter().any(|item| item.path_opt() == Some(gone));
+            return (!listed).then(Task::none);
+        }
+        if self.ops.has_dialog() {
+            return None;
+        }
+        if std::fs::symlink_metadata(gone).is_ok() {
+            self.look_next = None;
+            return None;
+        }
+        let (_, next) = self.look_next.take()?;
+        let tab = self.tab();
+        let places: HashMap<PathBuf, usize> =
+            (0..tab.visible.len()).filter_map(|pos| Some((tab.path_at(pos)?, pos))).collect();
+        let Some(pos) = next.iter().find_map(|path| places.get(path).copied()) else {
+            self.quick_look = None;
+            return Some(Task::none());
+        };
+        let item = tab.item_at(pos)?.clone();
+        let tab = self.tab_mut();
+        if tab.selected.contains(&pos) {
+            tab.put_cursor(pos);
+        } else {
+            tab.click(pos, false, false);
+        }
+        Some(Task::batch([self.reveal_cursor(), self.quick_look_at(item)]))
+    }
+
     /// Quick Look open, the keyboard cursor moved: it follows.
     fn quick_look_follow(&mut self) -> Task<Message> {
+        if let Some(task) = self.quick_look_past_the_gone() {
+            return task;
+        }
         let Some(ql) = &self.quick_look else { return Task::none() };
         let tab = self.tab();
         let Some(item) = tab.cursor.and_then(|p| tab.item_at(p)) else { return Task::none() };
@@ -4547,6 +4623,9 @@ impl App {
         if named(Named::Backspace) {
             return self.update(Message::Up);
         }
+        if named(Named::Delete) && self.quick_look.is_some() && !self.tab().location.is_trash() {
+            return self.quick_look_delete(shift);
+        }
         if named(Named::Delete) {
             return self.update(if shift { Message::PermanentlyDelete } else { Message::Delete });
         }
@@ -4850,6 +4929,7 @@ impl Application for App {
             next_tab_id: 0,
             mime_apps: open::LazyMimeApps::new(),
             quick_look: None,
+            look_next: None,
             apps_learned: None,
             bookmarks: places::bookmarks(),
             mounts: BTreeMap::new(),
@@ -4962,9 +5042,6 @@ impl Application for App {
             // Its popup goes with it.
             return self.update(Message::MenuClose);
         }
-        if self.quick_look.take().is_some() {
-            return Task::none();
-        }
         if self.columns_dialog.is_some() {
             return self.update(Message::ColumnsDialog(false));
         }
@@ -4973,6 +5050,10 @@ impl Application for App {
         }
         if self.ops.has_dialog() {
             return self.ops.cancel_dialog();
+        }
+        // Under the dialogs: what it asks before deleting is over it.
+        if self.quick_look.take().is_some() {
+            return Task::none();
         }
         if self.bookmark_rename.take().is_some() {
             return Task::none();
@@ -5265,8 +5346,10 @@ impl Application for App {
             subscriptions.push(window::frames().map(|_| Message::Frame));
         }
         subscriptions.push(event::listen_with(|event, status, window| match event {
-            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
-                Some(Message::Key(modifiers, key))
+            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, repeat, .. })
+                if status == event::Status::Ignored =>
+            {
+                heard(modifiers, key, repeat)
             }
             Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
             Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(window)),
@@ -5370,6 +5453,13 @@ impl Application for ChooserApp {
     fn subscription(&self) -> Subscription<Message> {
         self.0.subscription()
     }
+}
+
+/// A key pressed over the folder. Held down, Delete is one press: with Quick
+/// Look going from item to item, it would sweep the folder.
+fn heard(mods: Modifiers, key: Key, repeat: bool) -> Option<Message> {
+    let held = repeat && matches!(key.as_ref(), Key::Named(Named::Delete));
+    (!held).then_some(Message::Key(mods, key))
 }
 
 #[cfg(test)]
@@ -5696,6 +5786,205 @@ mod args_tests {
             assert_eq!(app.tab().selected.len(), 1, "{mods:?} {key:?}");
             assert_eq!(app.tab().location.path_opt(), Some(&PathBuf::from("/tmp/lume-files-keys")), "{mods:?} {key:?}");
         }
+    }
+
+    #[test]
+    fn delete_held_down_is_one_press() {
+        let delete = || Key::Named(Named::Delete);
+        assert!(heard(Modifiers::empty(), delete(), false).is_some());
+        assert!(heard(Modifiers::empty(), delete(), true).is_none());
+        assert!(heard(Modifiers::SHIFT, delete(), true).is_none());
+        assert!(heard(Modifiers::empty(), Key::Named(Named::ArrowDown), true).is_some());
+    }
+
+    /// A folder on the disk with `names`, listed, and Quick Look on `shown`.
+    struct Looking {
+        app: App,
+        dir: PathBuf,
+    }
+
+    impl Drop for Looking {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Looking {
+        fn new(test: &str, names: &[&str], chosen: &[usize], shown: usize) -> Self {
+            let dir = std::env::temp_dir().join(format!("lume-files-look-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a folder");
+            for name in names {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+                std::fs::write(path, "x").expect("a file");
+            }
+            let mut app = make_test_app();
+            *app.tab_mut() = Tab::new(9, Location::Path(dir.clone()), View::List);
+            let mut this = Self { app, dir };
+            this.scan();
+            let tab = this.app.tab_mut();
+            chosen.iter().for_each(|&pos| tab.click(pos, true, false));
+            tab.put_cursor(shown);
+            let _ = this.app.handle(Message::QuickLook);
+            this
+        }
+
+        /// The folder is listed anew, the folders in it open.
+        fn scan(&mut self) {
+            fn under(dir: &Path, found: &mut Vec<PathBuf>) {
+                for path in std::fs::read_dir(dir).expect("the folder").filter_map(|e| Some(e.ok()?.path())) {
+                    if path.is_dir() {
+                        under(&path, found);
+                    }
+                    found.push(path);
+                }
+            }
+            let mut paths = Vec::new();
+            under(&self.dir, &mut paths);
+            paths.sort();
+            let item = |path: &PathBuf| {
+                let name = path.strip_prefix(&self.dir).expect("in it").to_str().expect("a name");
+                tab::tests::fake_item(path.to_str().expect("a path"), name, false, 1, "text/plain")
+            };
+            let items: Vec<_> = paths.iter().map(item).collect();
+            let dates = vec![String::new(); items.len()];
+            let tab = self.app.tab_mut();
+            let scan =
+                Scan { tab: 9, scan_gen: tab.scan_gen, items, modified: dates.clone(), modified_full: dates, free: None };
+            tab.scanned(scan, viewprefs::Columns::default());
+            let _ = self.app.quick_look_follow();
+        }
+
+        fn delete(&mut self) -> usize {
+            let _ = self.app.update(Message::Key(Modifiers::empty(), Key::Named(Named::Delete)));
+            self.app.ops.close_blocking_count()
+        }
+
+        fn take(&self, name: &str) {
+            let path = self.dir.join(name);
+            if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.expect("it was there");
+        }
+
+        /// The operation `id` ends, having taken `name` away. The folder is
+        /// not listed anew yet, as it is not when that is told.
+        fn gone(&mut self, id: u64, name: &str) {
+            self.take(name);
+            let _ = self.app.update(Message::Op(ops::Event::Complete(id, Default::default())));
+        }
+
+        fn shown(&self) -> Option<&str> {
+            self.app.quick_look.as_ref()?.path()?.file_name()?.to_str()
+        }
+    }
+
+    #[test]
+    fn quick_look_goes_on_as_what_it_shows_is_deleted() {
+        let mut look = Looking::new("next", &["a", "b", "c"], &[1], 1);
+        assert_eq!((look.delete(), look.shown()), (1, Some("b")));
+        // Pressed again while it goes, or before the folder is listed anew: once.
+        assert_eq!(look.delete(), 1);
+        look.gone(0, "b");
+        assert_eq!(look.shown(), Some("c"));
+        look.scan();
+        assert_eq!(look.shown(), Some("c"));
+        assert_eq!(look.app.tab().selected_paths(), [look.dir.join("c")]);
+        // The last one: back to the one before, and then nothing to show.
+        assert_eq!(look.delete(), 1);
+        look.gone(1, "c");
+        look.scan();
+        assert_eq!((look.delete(), look.shown()), (1, Some("a")));
+        look.gone(2, "a");
+        look.scan();
+        assert_eq!(look.shown(), None);
+    }
+
+    #[test]
+    fn what_an_operation_made_does_not_take_the_place_of_what_was_chosen_since() {
+        let cases: [(&str, Option<fn(PathBuf) -> Message>); 4] = [
+            ("a (Copy)", None),
+            ("b", Some(|dir| Message::Click(dir.join("b")))),
+            // A menu opened on what was chosen already.
+            ("a", Some(|dir| Message::ContextItem(dir.join("a"), None))),
+            ("", Some(|_| Message::EmptyClick)),
+        ];
+        for (i, (want, since)) in cases.into_iter().enumerate() {
+            let mut look = Looking::new(&format!("made-{i}"), &["a", "b"], &[0], 0);
+            look.app.quick_look = None;
+            let to = look.dir.clone();
+            let _ = look.app.ops.start(Operation::Copy { paths: vec![look.dir.join("a")], to });
+            if let Some(since) = since {
+                let _ = look.app.update(since(look.dir.clone()));
+            }
+            let copy = look.dir.join("a (Copy)");
+            std::fs::write(&copy, "x").expect("a file");
+            let made = cosmic_files::operation::OperationSelection { selected: vec![copy.clone()], ..Default::default() };
+            let _ = look.app.update(Message::Op(ops::Event::Complete(0, made)));
+            look.scan();
+            let want: Vec<_> = Some(want).filter(|w| !w.is_empty()).map(|w| look.dir.join(w)).into_iter().collect();
+            assert_eq!(look.app.tab().selected_paths(), want);
+        }
+    }
+
+    #[test]
+    fn quick_look_stays_on_what_could_not_be_deleted() {
+        let mut look = Looking::new("failed", &["a", "b"], &[0], 0);
+        assert_eq!(look.delete(), 1);
+        let _ = look.app.update(Message::Op(ops::Event::Error(0, "no".into(), false)));
+        assert!(look.app.look_next.is_none());
+        look.scan();
+        assert_eq!(look.shown(), Some("a"));
+        // And it can be tried again.
+        assert_eq!(look.delete(), 1);
+    }
+
+    #[test]
+    fn of_many_chosen_quick_look_deletes_the_one_shown() {
+        let mut look = Looking::new("many", &["a", "b", "c", "d"], &[0, 2, 3], 0);
+        assert_eq!(look.delete(), 1);
+        for name in ["b", "c", "d"] {
+            assert!(!look.app.ops.is_deleting(&look.dir.join(name)), "{name}");
+        }
+        assert!(look.app.ops.is_deleting(&look.dir.join("a")));
+        look.gone(0, "a");
+        look.scan();
+        // The next of those chosen, which stay so: not "b".
+        assert_eq!(look.shown(), Some("c"));
+        assert_eq!(look.app.tab().selected_paths(), [look.dir.join("c"), look.dir.join("d")]);
+    }
+
+    #[test]
+    fn quick_look_does_not_go_into_the_folder_deleted() {
+        let mut look = Looking::new("open", &["a", "b/x", "b/y", "c"], &[1], 1);
+        assert_eq!((look.delete(), look.shown()), (1, Some("b")));
+        look.gone(0, "b");
+        assert_eq!(look.shown(), Some("c"));
+        look.scan();
+        assert_eq!(look.shown(), Some("c"));
+    }
+
+    #[test]
+    fn listed_anew_before_the_end_quick_look_waits_for_it() {
+        let mut look = Looking::new("early", &["a", "b", "c", "d"], &[0, 2, 3], 2);
+        assert_eq!((look.delete(), look.shown()), (1, Some("c")));
+        look.take("c");
+        look.scan();
+        assert_eq!(look.shown(), Some("c"));
+        let _ = look.app.update(Message::Op(ops::Event::Complete(0, Default::default())));
+        assert_eq!(look.shown(), Some("d"));
+    }
+
+    #[test]
+    fn deleting_for_good_from_quick_look_asks_of_the_one_shown() {
+        let mut look = Looking::new("for-good", &["a", "b"], &[0, 1], 0);
+        let _ = look.app.update(Message::Key(Modifiers::SHIFT, Key::Named(Named::Delete)));
+        assert!(look.app.ops.has_dialog() && look.app.look_next.is_some());
+        let _ = look.app.on_escape();
+        assert!(!look.app.ops.has_dialog(), "Escape gives up the question");
+        look.scan();
+        assert_eq!(look.shown(), Some("a"));
+        let _ = look.app.on_escape();
+        assert_eq!(look.shown(), None);
     }
 
     fn a_places_menu() -> places::BookmarkMenu {
