@@ -656,6 +656,26 @@ radius = 8.0
 text = 11.5
 text_small = 11.5
 
+# What lume-hints writes over the screen: the label of a target, its outline,
+# the grid's keys and the line at the foot. The corners of the grid's keys are
+# `[key]`'s in `nevoa`, and those of the line's mode `[label]`'s.
+[hint]
+height = 17.0
+min_w = 24.0
+pad_x = 0.0
+radius = 5.0
+text = 10.5
+# The outline of a target and of a cell, and of the cell in nine.
+line_w = 1.5
+parts_line_w = 2.0
+grid_size = { w = 34.0, h = 22.0 }
+grid_text = 12.5
+part_size = { w = 22.0, h = 20.0 }
+part_text = 11.5
+bar_h = 34.0
+bar_text = 11.5
+mode_text = 11.0
+
 # The bar's items (lume-bar). `wall_dark_to`: up to this lightness, the
 # wallpaper under it is a dark one.
 [bar]
@@ -1216,6 +1236,14 @@ ws_idle = 0.84
 
 [nevoa.menu]
 highlight_radius = 12.0
+
+[nevoa.hint]
+height = 18.0
+min_w = 26.0
+pad_x = 4.0
+radius = 6.0
+grid_size = { w = 36.0, h = 24.0 }
+bar_h = 38.0
 
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
