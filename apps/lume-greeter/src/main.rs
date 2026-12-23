@@ -285,6 +285,8 @@ enum Message {
     /// A key of the question, when it is up.
     AskKey(ask::Key),
     AskAnswer(bool),
+    /// The theme and the accent, when they could be read.
+    Look(Option<Palette>),
     PointerOnSurface(window::Id),
     /// A button or a finger went down, on any output.
     Pressed,
@@ -993,7 +995,7 @@ impl Application for GreeterApp {
             selected_user,
             avatar: None,
             wallpaper: None,
-            look: nevoa::on().then(nevoa::look),
+            look: nevoa::on().then(nevoa::first_look),
             wall_dark: true,
             sessions,
             selected_session,
@@ -1017,9 +1019,14 @@ impl Application for GreeterApp {
             status_poll_counter: 0,
         };
         let images = app.load_images();
+        let look = if app.look.is_some() {
+            Task::perform(nevoa::read_look(), |look| cosmic::Action::App(Message::Look(look)))
+        } else {
+            Task::none()
+        };
         let focus = if app.mode == RunMode::Demo { focus_password() } else { Task::none() };
         let late = Task::perform(tokio::time::sleep(WALLPAPER_WAIT), |()| cosmic::Action::App(Message::WallpaperLate));
-        (app, Task::batch([images, focus, late]))
+        (app, Task::batch([images, look, focus, late]))
     }
 
     fn style(&self) -> Option<iced::theme::Style> {
@@ -1195,6 +1202,7 @@ impl Application for GreeterApp {
                 let act = asked.filter(|_| yes).map_or_else(Task::none, |ask| power(ask.action));
                 return Task::batch([act, focus_password()]);
             }
+            Message::Look(look) => self.look = look.or(self.look),
             Message::PowerFinished(res) => {
                 if let Err(err) = res {
                     self.error_message = Some(err);
@@ -1262,7 +1270,7 @@ impl Application for GreeterApp {
             self.view_backdrop(active)
         } else if active && monitor.controls == Some(id) {
             match &self.ask {
-                Some(ask) => stack![self.view_controls(), ask.view(self.look.unwrap_or_else(nevoa::look))].into(),
+                Some(ask) => stack![self.view_controls(), ask.view(self.look.unwrap_or_else(nevoa::first_look))].into(),
                 None => self.view_controls(),
             }
         } else {
