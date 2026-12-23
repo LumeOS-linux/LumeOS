@@ -389,6 +389,57 @@ fn enter_on_a_button_does_only_what_the_button_does() {
     assert_eq!(on_buttons > 0, nevoa::is_on(), "today's are not in the focus's way");
 }
 
+/// A double click on the Dock opens it and leaves it open, whichever of the two
+/// ways its second half comes; what is no double click is obeyed at once.
+#[test]
+fn a_double_click_on_the_dock_leaves_it_open() {
+    let ms = Duration::from_millis;
+    let ask = |at: Instant, by_bar: bool| Message::Asked(closes::Ask { cmd: "toggle".into(), at, by_bar });
+    let opened = |t0: Instant, by_bar: bool| {
+        let mut b = Bench::new(Some("tiny-skia"));
+        b.settle();
+        let _ = b.app.finish_hide();
+        let _ = b.app.update(ask(t0, by_bar));
+        assert!(b.app.window.is_some());
+        b.app.window_drawn = true;
+        b
+    };
+    let long_ago = || Instant::now().checked_sub(ms(10_000)).expect("an old enough clock");
+
+    // Another toggle.
+    for (after, stays) in [(60, true), (120, true), (150, true), (151, false), (200, false), (400, false)] {
+        for by_bar in [true, false] {
+            let t0 = long_ago();
+            let mut b = opened(t0, by_bar);
+            let _ = b.app.update(ask(t0 + ms(after), by_bar));
+            assert_eq!(b.app.closed.is_none(), stays, "{after} ms, by the bar: {by_bar}");
+        }
+    }
+
+    // A press on the empty space.
+    let dock = Point::new(W * 0.41, H - 34.0);
+    let near = Point::new(dock.x + 3.0, dock.y - 2.0);
+    let far = Point::new(dock.x + 60.0, dock.y);
+    for (after, at, by_bar, stays) in [
+        (0, dock, true, true),
+        (300, near, true, true),
+        (440, near, true, true),
+        (500, dock, true, false),
+        (200, far, true, false),
+        (200, dock, false, false),
+    ] {
+        let t0 = long_ago();
+        let b = opened(t0, by_bar);
+        assert_eq!(b.app.ends_a_double_click(at, Some(dock), t0 + ms(after)), stays, "{after} ms, {at:?}, by the bar: {by_bar}");
+    }
+
+    // The keyboard is obeyed at once, however soon.
+    let mut b = opened(Instant::now(), true);
+    let escape = keyboard::Key::Named(keyboard::key::Named::Escape);
+    let _ = b.app.update(Message::Key(escape, keyboard::Modifiers::empty(), cosmic::iced::event::Status::Ignored));
+    assert_eq!(b.app.closed, Some(Reason::Escape));
+}
+
 /// What is behind a card is out of Tab's way, and lets go of the focus it had
 /// when the card came.
 #[test]

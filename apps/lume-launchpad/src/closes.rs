@@ -70,6 +70,9 @@ fn line(at: SystemTime, what: &str) -> String {
     format!("{}.{:03} {what}\n", at.as_secs(), at.subsec_millis())
 }
 
+/// The Dock and the gesture.
+const BAR: &str = "the bar";
+
 /// Only what the control socket knows is told by its name.
 fn asked_line(cmd: &str, by: &str, since: Option<Duration>) -> String {
     let known = ["toggle", "open", "close", "hide", "quit", "reload", "next", "previous"];
@@ -81,7 +84,7 @@ fn asked_line(cmd: &str, by: &str, since: Option<Duration>) -> String {
 /// Who is at the other end, from the name of its process.
 fn who(comm: Option<&str>) -> &'static str {
     match comm.map(str::trim) {
-        Some("lume-bar") => "the bar",
+        Some("lume-bar") => BAR,
         Some("lume-launchpad") => "a command",
         Some("lume-comp") => "the compositor",
         Some(_) => "another program",
@@ -146,13 +149,28 @@ pub fn closed(why: Reason, open: Option<Duration>) {
     note(&format!("closed: {}{open}", why.name()), None);
 }
 
-/// A line of the control socket, from the process `pid`. Nothing is refused
-/// for coming soon after another: whoever asks twice is obeyed twice.
-pub fn asked(cmd: &str, pid: Option<i32>) {
+/// What came to nothing, being the other half of a double click.
+pub fn double_click(half: &str) {
+    note(&format!("kept open: {half} of a double click"), None);
+}
+
+/// One line of the control socket.
+#[derive(Debug, Clone)]
+pub struct Ask {
+    pub cmd: String,
+    pub at: Instant,
+    /// By the Dock, or the gesture.
+    pub by_bar: bool,
+}
+
+/// A line of the control socket, from the process `pid`, as it comes.
+pub fn asked(cmd: String, pid: Option<i32>) -> Ask {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let since = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(Instant::now()).map(|at| at.elapsed());
     let comm = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
-    note(&asked_line(cmd.trim(), who(comm.as_deref()), since), None);
+    let by = who(comm.as_deref());
+    note(&asked_line(cmd.trim(), by, since), None);
+    Ask { cmd, at: Instant::now(), by_bar: by == BAR }
 }
 
 #[cfg(test)]

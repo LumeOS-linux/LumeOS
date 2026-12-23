@@ -35,14 +35,30 @@ mod tile;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static LAST_CURSOR_XY: AtomicU64 = AtomicU64::new(0);
 static DRAGGING_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Where the pointer was when the surface came under it: where it was clicked
+/// to open, if it was.
+static CAME_UNDER: Mutex<Option<Point>> = Mutex::new(None);
+
+/// A second toggle this soon is the first one's double click.
+const TOGGLE_ONCE: Duration = Duration::from_millis(150);
+/// So is a press on the empty space, where the Dock was clicked. A press of
+/// 400 ms after that one is still to be found in time.
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+/// How far apart the two halves may be (logical px).
+const DOUBLE_CLICK_REACH: f32 = 8.0;
+
+fn came_under() -> std::sync::MutexGuard<'static, Option<Point>> {
+    CAME_UNDER.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn store_cursor(pos: Point) {
+    came_under().get_or_insert(pos);
     let packed = ((pos.x.to_bits() as u64) << 32) | (pos.y.to_bits() as u64);
     LAST_CURSOR_XY.store(packed, Ordering::Relaxed);
 }
@@ -404,6 +420,8 @@ struct ContextMenu {
 #[derive(Debug, Clone)]
 pub enum Message {
     Ipc(String),
+    /// The same, with when it came and whether the bar sent it.
+    Asked(closes::Ask),
     BackendReady(BackendTx),
     BackendConnected,
     AppsLoaded(Arc<Response>),
@@ -532,6 +550,10 @@ struct Launchpad {
     pinch_accum: f32,
     hide_epoch: u64,
     shown_at: Option<Instant>,
+    /// When the bar was clicked for it to open, if that is what opened it.
+    clicked_at: Option<Instant>,
+    /// The last toggle obeyed.
+    toggled_at: Option<Instant>,
     /// Why it closed last.
     closed: Option<Reason>,
     animations_enabled: bool,
@@ -611,6 +633,8 @@ impl Application for Launchpad {
             pinch_accum: 0.0,
             hide_epoch: 0,
             shown_at: None,
+            clicked_at: None,
+            toggled_at: None,
             closed: None,
             animations_enabled,
         };
@@ -859,6 +883,23 @@ impl Application for Launchpad {
 impl Launchpad {
     fn on_message(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Asked(ask) => {
+                if ask.cmd.trim() == "toggle" {
+                    let again = self.toggled_at.is_some_and(|at| ask.at.saturating_duration_since(at) <= TOGGLE_ONCE);
+                    if again {
+                        closes::double_click("the second toggle");
+                        return Task::none();
+                    }
+                    self.toggled_at = Some(ask.at);
+                }
+                let before = self.shown_at;
+                let task = self.on_message(Message::Ipc(ask.cmd));
+                if self.shown_at.is_some() && self.shown_at != before {
+                    self.clicked_at = ask.by_bar.then_some(ask.at);
+                }
+                task
+            }
+
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
                     if self.window.is_some() && !self.entrance.is_closing() && self.window_drawn {
@@ -889,7 +930,10 @@ impl Launchpad {
             Message::BackendConnected => {
                 self.request_all_apps();
                 if std::mem::take(&mut self.open_at_boot) {
-                    return self.show();
+                    // Not running yet, it is the bar that starts it.
+                    let task = self.show();
+                    self.clicked_at = self.shown_at;
+                    return task;
                 }
                 self.warm_up()
             }
@@ -1577,7 +1621,13 @@ impl Launchpad {
                 Task::none()
             }
 
-            Message::Dismiss => self.begin_hide(Reason::EmptySpace),
+            Message::Dismiss => {
+                if self.ends_a_double_click(load_cursor(), *came_under(), Instant::now()) {
+                    closes::double_click("the second press");
+                    return Task::none();
+                }
+                self.begin_hide(Reason::EmptySpace)
+            }
 
             Message::Hidden => {
                 if self.entrance.is_closing() { self.finish_hide() } else { Task::none() }
@@ -2017,6 +2067,8 @@ impl Launchpad {
             return Task::none();
         }
         self.shown_at = Some(Instant::now());
+        self.clicked_at = None;
+        *came_under() = None;
         // Cancel any pending idle exit.
         self.hide_epoch = self.hide_epoch.wrapping_add(1);
 
@@ -2141,6 +2193,21 @@ impl Launchpad {
             tokio::time::sleep(Duration::from_millis(500)).await;
             Message::WarmDone
         }))
+    }
+
+    /// Whether a press on the empty space is what is left of the double click
+    /// that opened it: the Launchpad comes under the pointer in between, which
+    /// was at `first` then.
+    fn ends_a_double_click(&self, at: Point, first: Option<Point>, now: Instant) -> bool {
+        if !self.clicked_at.is_some_and(|clicked| now.saturating_duration_since(clicked) <= DOUBLE_CLICK) {
+            return false;
+        }
+        let Some(first) = first else { return true };
+        // On its way in the surface is bigger than at rest, and the same place
+        // on the screen is another one on it, more so away from the center.
+        let center = Point::new(self.monitor.width / 2.0, self.monitor.height / 2.0);
+        let reach = DOUBLE_CLICK_REACH + first.distance(center) * feel::now().open.zoom;
+        first.distance(at) <= reach
     }
 
     fn note_closed(&mut self, why: Reason) {
