@@ -1269,7 +1269,7 @@ fn readable(ink: Color, under: &[Color], least: f64, or: Color) -> Color {
 }
 
 /// As light as `v`, 0 to 1.
-fn gray(v: f32) -> Color {
+fn as_light(v: f32) -> Color {
     Color::from_rgb(v, v, v)
 }
 
@@ -1438,7 +1438,7 @@ impl Palette {
         }
         // On the plate of an accent nearly as light as the whole ink (or as
         // dark, on the light one), a little more than that.
-        toward(self.fg, gray(self.far()), &self.under(&[plate], true), READS)
+        toward(self.fg, as_light(self.far()), &self.under(&[plate], true), READS)
     }
 
     /// The same of an icon. On a page it is the word's, as one; over glass,
@@ -1496,8 +1496,8 @@ impl Palette {
     fn worst_sheet(&self) -> Color {
         use lume_tokens::values::popup_glass::{CEILING, FLOOR};
         let bg = self.card.bg;
-        let sheet = over(gray(self.far()), bg, bg.a);
-        let held = gray(encode(f64::from(if self.dark { CEILING } else { FLOOR })) as f32);
+        let sheet = over(as_light(self.far()), bg, bg.a);
+        let held = as_light(encode(f64::from(if self.dark { CEILING } else { FLOOR })) as f32);
         let past = if self.dark { sheet.r > held.r } else { sheet.r < held.r };
         if past { held } else { sheet }
     }
