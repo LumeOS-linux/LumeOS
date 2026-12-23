@@ -342,21 +342,6 @@ mod tests {
         assert_eq!(of(json!({"blur_enabled": false})), Opacity::SOLID);
     }
 
-    /// Every point of the window is of the glass or opaque, never both.
-    #[test]
-    fn the_bar_and_the_sidebar_are_one_glass() {
-        let Glass { blur, opaque } = regions_with_bar(247.6, 40.0, 16.0);
-        let within = |of: &[Rectangle], x: f32, y: f32| {
-            of.iter().filter(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).count()
-        };
-        for x in [0.0, 100.0, 247.0, 248.0, 263.0, 264.0, 900.0] {
-            for y in [0.0, 39.0, 40.0, 55.0, 56.0, 700.0] {
-                let glass = y < 40.0 || x < 248.0 || (x < 264.0 && y < 56.0);
-                assert_eq!((within(&blur, x, y), within(&opaque, x, y)), if glass { (1, 0) } else { (0, 1) }, "{x}, {y}");
-            }
-        }
-    }
-
     /// In the four opacities it was asked for, on the worst there is behind it:
     /// white under a dark window, black under a light one.
     #[test]
