@@ -7306,6 +7306,10 @@ pub(crate) mod tests {
                                 };
                                 json!({ "ok": false, "error": error, "reason": reason, "ops_done": u8::from(!id.contains("zero") && !id.ends_with("new")), "typed": 0 })
                             }
+                            // it went out whole, and the program did or did not say that it read it
+                            Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("settled-")) => {
+                                json!({ "ok": true, "settled": req["target_window_id"] == "settled-yes" })
+                            }
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
                             }
@@ -10521,6 +10525,36 @@ pub(crate) mod tests {
             assert!(said.starts_with("scrolled down ") && said.ends_with(ends), "{id}: {said}");
             assert_eq!((in_plain_words(&said), proof::fate_of_failure(&said, true), inputs(&seen)), (words, Fate::Unknown, 2), "{id}");
         }
+    }
+
+    /// F88: a program of X11 is not asked, so its scroll comes back as not confirmed. A click does too, always, and
+    /// that says nothing.
+    #[tokio::test]
+    async fn a_scroll_that_nobody_measured_or_confirmed_is_told_so_and_a_click_is_not() {
+        for (id, line) in [
+            ("not-said", "scrolled down some way".to_string()),
+            ("settled-yes", "scrolled down some way".to_string()),
+            ("settled-no", format!("scrolled down some way, {}", crate::glide::NOT_CONFIRMED_AT_ALL)),
+        ] {
+            let (sock, seen) = fake_comp_showing(&format!("{id}-scroll"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            let reach = crate::glide::Reach::By { dx: 0.0, dy: 120.0 };
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), &Pinned::anywhere(id), reach, crate::glide::Pace::default()).await;
+            assert_eq!(said, Ok(line.clone()), "{id}");
+            assert!(inputs(&seen) > 1, "{id}");
+            assert_eq!(super::told(&line, true, ""), "rolei para baixo, mas não deu para medir se a página andou", "{id}");
+        }
+        let mut clicks = Vec::new();
+        for id in ["not-said", "settled-no"] {
+            let (sock, _seen) = fake_comp_showing(&format!("{id}-click"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.looked = Some(id.into());
+            let click = json!({ "type": "click", "x": 100, "y": 100 });
+            let report = as_task(&shared, crate::actions::run_steps(&shared, &[click], None, Some("global"), Actor::Agent, None)).await;
+            clicks.push((report.error, report.done, report.fates));
+        }
+        assert_eq!(clicks[0], clicks[1]);
+        assert!(clicks[0].0.is_none(), "{clicks:?}");
     }
 
     #[tokio::test]

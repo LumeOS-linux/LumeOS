@@ -756,6 +756,7 @@ pub struct DiveLeaseClient {
     writer: tokio::net::unix::OwnedWriteHalf,
     lease_id: u64,
     mode: DiveMode,
+    settled: Option<bool>,
 }
 
 impl DiveLeaseClient {
@@ -787,7 +788,7 @@ impl DiveLeaseClient {
             // The connection closes here, and the lease goes with it before anything was sent.
             return Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old for Dive"));
         }
-        Ok(Self { reader, writer: write_half, lease_id, mode })
+        Ok(Self { reader, writer: write_half, lease_id, mode, settled: None })
     }
 
     /// Whether the `lume-comp` at `path` can do all of [`NEEDED`]. It is asked with a lease that only looks, which
@@ -821,15 +822,22 @@ impl DiveLeaseClient {
         self.mode
     }
 
+    /// What the last batch that went out whole was answered about itself: see [`WmResponse::settled`].
+    pub const fn settled(&self) -> Option<bool> {
+        self.settled
+    }
+
     /// Sends a batch of synthetic input under this active `Act` lease, for the window that the step chose
     /// when it began: `lume-comp` refuses the batch when a pointer op would land elsewhere or the keyboard
     /// focus is on another window. There is no way to send one without a window.
     pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: &str) -> io::Result<()> {
         let limit = answer_within(&ops);
+        self.settled = None;
         let target_window_id = Some(target_window_id.to_string());
         let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true };
         let resp = roundtrip_within(limit, &mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
+            self.settled = resp.settled;
             Ok(())
         } else {
             Err(io::Error::other(InputRefused {
