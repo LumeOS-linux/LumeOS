@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Color, Length, Padding};
+use cosmic::iced::{Alignment, Background, Color, Length, Padding};
 use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
@@ -20,6 +20,22 @@ use crate::tokens;
 pub fn list<'a, M: Clone + 'static>(items: Vec<Item<'a, M>>, palette: Palette) -> Element<'a, M> {
     let items = items.into_iter().map(|i| i.view(palette)).collect::<Vec<Element<'a, M>>>();
     widget::column::with_children(items).spacing(tokens::now().side.between).into()
+}
+
+/// What the places under it are.
+pub fn title<'a, M: 'a>(words: impl Into<Cow<'a, str>>, palette: Palette) -> Element<'a, M> {
+    let [top, x, bottom] = tokens::now().side.title_pad;
+    let words = text::styled(words.into(), Style::Subheadline, true).class(cosmic::style::Text::Color(palette.fg_subtle));
+    container(words).padding(Padding { top, right: x, bottom, left: x }).into()
+}
+
+/// A line between two lists of them.
+pub fn rule<'a, M: 'a>(palette: Palette) -> Element<'a, M> {
+    let (set, line) = (tokens::now(), palette.control.line);
+    let rule = container(widget::Space::new().width(Length::Fill).height(set.sheet.line_w)).class(cosmic::style::Container::Custom(
+        Box::new(move |_| container::Style { background: Some(Background::Color(line)), ..Default::default() }),
+    ));
+    container(rule).padding(set.side.rule_pad).into()
 }
 
 pub fn item<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, message: M) -> Item<'a, M> {
