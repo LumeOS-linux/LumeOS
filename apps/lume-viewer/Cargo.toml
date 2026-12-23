@@ -21,3 +21,6 @@ kamadak-exif = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 lume-settings-core = { path = "../../crates/lume-settings-core" }
+
+[dev-dependencies]
+lume-tokens = { path = "../../crates/lume-tokens", features = ["live"] }

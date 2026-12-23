@@ -72,6 +72,9 @@ pub struct Core {
     /// Enables built in keyboard navigation
     pub(super) keyboard_nav: bool,
 
+    /// lume: F11 maximizes the window, or restores it
+    f11_maximizes: bool,
+
     /// Current status of the nav bar panel.
     nav_bar: NavBar,
 
@@ -137,6 +140,7 @@ impl Default for Core {
             debug: false,
             is_condensed: false,
             keyboard_nav: true,
+            f11_maximizes: true,
             nav_bar: NavBar {
                 active: true,
                 context_id: crate::widget::nav_bar::Id::null(),
@@ -222,6 +226,21 @@ impl Core {
     #[inline]
     pub const fn keyboard_nav(&self) -> bool {
         self.keyboard_nav
+    }
+
+    /// lume: whether F11 maximizes the window, as it does at first. For an
+    /// app that has its own use for the key: with both, the window is asked
+    /// for two things at a press, in any order.
+    #[inline]
+    pub const fn set_f11_maximizes(&mut self, enabled: bool) {
+        self.f11_maximizes = enabled;
+    }
+
+    /// lume: see [`Core::set_f11_maximizes`].
+    #[must_use]
+    #[inline]
+    pub const fn f11_maximizes(&self) -> bool {
+        self.f11_maximizes
     }
 
     /// Changes the scaling factor used by the application.
