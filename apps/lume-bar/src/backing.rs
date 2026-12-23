@@ -111,12 +111,12 @@ fn color(c: [u8; 3]) -> Color {
     Color::from_rgb8(c[0], c[1], c[2])
 }
 
-fn veiled(wall: Color, c: &BarColors, veil: f32) -> Color {
+fn veiled(wall: Color, c: BarColors, veil: f32) -> Color {
     mix(wall, Color { a: 1.0, ..c.veil }, veil)
 }
 
 /// The least veil that brings `c`'s ink to [`READS`] on `wall`.
-fn needed(wall: Color, c: &BarColors) -> f32 {
+fn needed(wall: Color, c: BarColors) -> f32 {
     let reads = |veil: f32| contrast(c.ink, veiled(wall, c, veil)) >= READS;
     if reads(0.0) {
         return 0.0;
@@ -208,9 +208,14 @@ mod tests {
     }
 
     fn colors() -> Vec<[u8; 3]> {
+        let mut all: Vec<[u8; 3]> = (0..=255).map(|v| [v; 3]).collect();
         let steps = [0, 64, 128, 192, 255];
-        let grays = (0..=255).map(|v| [v; 3]);
-        grays.chain(steps.iter().flat_map(|r| steps.iter().flat_map(move |g| steps.iter().map(move |b| [*r, *g, *b])))).collect()
+        for r in steps {
+            for g in steps {
+                all.extend(steps.map(|b| [r, g, b]));
+            }
+        }
+        all
     }
 
     /// Whatever the wallpaper, the veil on or off, and the ink picked or not.
