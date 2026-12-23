@@ -2040,7 +2040,7 @@ impl Application for Launcher {
                     }
                     let at = had.get(self.selected).and_then(|r| r.address.as_ref());
                     selected = resp.rows.iter().position(|r| at.is_some() && r.address.as_ref() == at).unwrap_or(0);
-                    stay = Some(self.scroll_anim.target());
+                    stay = Some(self.place());
                 }
                 self.row_bespoke_icons = resp
                     .rows
@@ -2062,7 +2062,7 @@ impl Application for Launcher {
                 self.selected = selected;
                 self.hovered = None;
                 match stay {
-                    Some(scroll) => self.stay_at(scroll),
+                    Some(place) => self.stay_at(place),
                     None => self.reset_scroll(),
                 }
                 self.prune_icons();
@@ -3567,10 +3567,20 @@ impl Launcher {
         }
     }
 
+    /// Where the list is, and if the selected row is in it.
+    fn place(&self) -> (f32, bool) {
+        let scroll = self.scroll_anim.target();
+        (scroll, (self.scroll_showing(scroll) - scroll).abs() <= ANIM_EPS)
+    }
+
     /// Other rows under the same eyes: the list stays where it was, as far as it goes.
-    fn stay_at(&mut self, scroll: f32) {
+    /// Its chosen row is brought in only if it was there: the wheel may have left it behind.
+    fn stay_at(&mut self, (scroll, shown): (f32, bool)) {
         let was = self.scroll_anim.cur();
-        let scroll = self.scroll_showing(scroll.clamp(0.0, self.max_scroll()));
+        let mut scroll = scroll.clamp(0.0, self.max_scroll());
+        if shown {
+            scroll = self.scroll_showing(scroll);
+        }
         self.list_expanded = scroll > 0.0;
         self.scroll_anim.snap_to(scroll);
         self.plate_anim.snap_to(self.target_plate_y());
@@ -3670,6 +3680,7 @@ impl Launcher {
     /// Its program takes a while to go, or asks first and stays: the row goes
     /// now, and comes back if the window is there after that.
     fn drop_row(&mut self, index: usize) {
+        let place = self.place();
         let mut rows = Response::clone(&self.rows);
         rows.rows.remove(index);
         let left = rows.rows.len();
@@ -3681,7 +3692,7 @@ impl Launcher {
             self.selected = self.selected.saturating_sub(1);
         }
         self.hovered = self.hovered.filter(|h| *h < left);
-        self.stay_at(self.scroll_anim.target());
+        self.stay_at(place);
         if self.popover == Popover::Actions {
             self.popover = Popover::None;
         }
@@ -5061,6 +5072,18 @@ mod tests {
         let _ = app.close_window_row(39);
         assert_eq!(app.selected, 38);
         shows(&app);
+
+        // The wheel went down from the one chosen, and the button of another one is pressed there.
+        let mut app = launcher_of(Mode::Running, (0..40).map(window).collect());
+        app.scroll_anim.snap_to(30.0 * ROW_H);
+        let _ = app.close_window_row(32);
+        assert_eq!((app.selected, app.scroll_anim.target()), (0, 30.0 * ROW_H));
+        // The same when the row is back.
+        app.next_id += 1;
+        app.quiet_query = Some(app.next_id - 1);
+        let rows = (0..40).map(window).collect();
+        let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
+        assert_eq!((app.selected, app.scroll_anim.target()), (0, 30.0 * ROW_H));
     }
 
     #[test]
