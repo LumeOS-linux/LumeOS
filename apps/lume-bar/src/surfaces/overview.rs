@@ -28,14 +28,13 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{column, image, pin, stack, svg};
 use cosmic::iced::{Alignment, Border, Color, ContentFit, Event, Length, Subscription, event, window};
-use cosmic::widget::{self, container, mouse_area, text};
+use cosmic::widget::{self, container, mouse_area};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::hypr::{self, Client};
 use lume_shell_core::overview::{self as ov, Cell, Desk, Grid, Input, Key as CellKey, Kind, Rect};
 use lume_shell_core::icons;
 
 use super::{Cx, Placement, Screen, Shared, Surface, run};
-use crate::Look;
 use crate::symbols;
 
 mod skin;
