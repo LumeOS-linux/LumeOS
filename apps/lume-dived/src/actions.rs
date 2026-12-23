@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Escaped, MENU_GONE_WITHIN, Touch, held_by_a_menu, menu_owner};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{GO_FIRST, known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -610,10 +610,10 @@ impl Hand {
 }
 
 impl Report {
-    /// Nothing was done, because the windows are not the ones the model saw. What waits for a look at a menu is a
+    /// Nothing was done, because the windows are not the ones the model saw, or it has to go to one first. What waits for a look at a menu is a
     /// try like any other: its click went out, and a menu that never shows that it closed would be clicked for ever.
     pub(crate) fn held_back(&self) -> bool {
-        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
+        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, GO_FIRST, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
     }
 
     /// Its first step was turned down for what was under the pointer, and lume-comp said that nothing of that step went
@@ -1289,7 +1289,10 @@ async fn resolve_inner(
         return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None, in_menu: false });
     }
     if let Some(id) = target.element {
-        match client.lookup(id).await {
+        let known = client.lookup(id).await;
+        #[cfg(test)]
+        let known = known.or_else(|| tests::screen().and_then(|scene| scene.find(id).cloned().map(|element| (scene, element))));
+        match known {
             Some((_, element)) if target.name.as_ref().is_some_and(|name| !element.is_called(name)) => {
                 let name = target.name.as_deref().unwrap_or_default();
                 let scene = scene_for_lookup(shared, wm).await;
@@ -1304,7 +1307,7 @@ async fn resolve_inner(
             Some((scene, element)) => {
                 match aim_at_element(shared, &scene, &element, wm, "element").await {
                     Ok(aimed) => return Ok(aimed),
-                    Err(err) if element.menu || err.contains("covered") || err.contains("closed") || err == FRONT_CHANGED => return Err(err),
+                    Err(err) if element.menu || err.contains("covered") || err.contains("closed") || [FRONT_CHANGED, GO_FIRST].contains(&err.as_str()) => return Err(err),
                     Err(err) => {
                         // The page re-rendered: the same label usually exists as a new object.
                         let scene = refresh_scene(shared, "relocate").await;
@@ -1338,7 +1341,7 @@ async fn resolve_inner(
         let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
         if !in_menu && let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
-                Err(err) if !err.contains("covered") && err != FRONT_CHANGED => {
+                Err(err) if !err.contains("covered") && ![FRONT_CHANGED, GO_FIRST].contains(&err.as_str()) => {
                     log::debug!("name match for '{text}' failed ({err}); trying vision");
                 }
                 other => return other,
@@ -1455,10 +1458,30 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
     const HELD_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
     let ops = [op];
     let by = Instant::now() + HELD_WITHIN;
+    // The window beside may be none of the request, and is not asked then: only a menu over it is.
+    let front = aimed.menu_of.clone();
+    if front.is_none() {
+        let st = shared.lock().await;
+        // The menu of a GTK app takes the keyboard from every window, and nobody can say whose it is.
+        if focused_window(&st.wm_state).is_none() && !st.may_act_on(&aimed.window.id) {
+            return Err(MENU_OPEN.into());
+        }
+    }
+    let only_a_menu = front.is_some() && !shared.lock().await.may_act_on(&aimed.window.id);
     loop {
-        let mut sent = try_send(shared, &ops, &aimed.window).await;
-        if let (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) =
-            (&sent, aimed.menu_of.clone())
+        let mut sent = match &front {
+            Some(front) if only_a_menu => try_send(shared, &ops, front).await,
+            _ => try_send(shared, &ops, &aimed.window).await,
+        };
+        if only_a_menu {
+            match &sent {
+                Ok(()) => aimed.window = Pinned::anywhere(&front.as_ref().expect("asked").id),
+                // No menu is there, so it was for that window.
+                Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => sent = try_send(shared, &ops, &aimed.window).await,
+                Err(_) => {}
+            }
+        } else if let (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) =
+            (&sent, front.clone())
         {
             sent = try_send(shared, &ops, &front).await;
             if sent.is_ok() {
@@ -2051,6 +2074,7 @@ pub async fn run_steps(
     let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor, began))).await;
     drop(time);
     let mut st = shared.lock().await;
+    st.was_told(report.error.as_deref());
     if st.status.phase == DivePhase::Acting && st.turns == turn {
         // A refused or finished batch leaves nothing acting.
         st.status.phase = DivePhase::Idle;
@@ -2300,7 +2324,13 @@ async fn steps_now(
     cache.invalidate().await;
 
     let entered = hand.entered.take().filter(|_| report.ok());
-    let after = settle(shared, &now, expect, entered.as_ref()).await;
+    known_front(shared).await;
+    let mut after = settle(shared, &now, expect, entered.as_ref()).await;
+    if shared.lock().await.doubts_the_front().is_some() {
+        // It came to the front while the screen was read.
+        known_front(shared).await;
+        after = settle(shared, &now, Expect::Little, None).await;
+    }
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     report.in_menu = in_menu;
@@ -2325,7 +2355,9 @@ async fn steps_now(
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
     if let Some(last) = steps[..report.done.len()].iter().rposition(presses) {
-        report.fates[last] = proof::fate_of_change(&changed);
+        // A request that ended meanwhile shows what the user did, and not the press.
+        let ended = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
+        report.fates[last] = if ended { Fate::Ran } else { proof::fate_of_change(&changed) };
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
@@ -2462,6 +2494,13 @@ fn changes_page(step: &Step) -> bool {
     matches!(step, Step::Click { .. } | Step::Type { submit: true, .. })
 }
 
+/// Whether something with this name says that it opens another window of the program.
+fn opens_a_window(name: &str) -> bool {
+    const SAYS: [&str; 6] = ["nova janela", "janela nova", "new window", "new incognito window", "new private window", "janela separada"];
+    let name = crate::router::fold_accents(name);
+    SAYS.iter().any(|says| name.contains(says))
+}
+
 /// Whether a step goes to whatever window is in front.
 fn names_no_place(step: &Step) -> bool {
     match step {
@@ -2542,6 +2581,7 @@ async fn run_step(
             }
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
             hand.known = windows_now(shared).await;
+            shared.lock().await.asks_for_a_window(aimed.element.as_ref().is_some_and(|e| opens_a_window(&e.name)));
             press(shared, &mut aimed, *button, *count).await?;
             hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
@@ -2745,6 +2785,12 @@ pub(crate) mod tests {
     /// The same, for who does not read it again.
     pub(super) fn seen() -> Option<Arc<Scene>> {
         SCREEN.with(|s| s.borrow().clone())
+    }
+
+    #[test]
+    fn a_name_that_says_so_opens_a_window() {
+        assert!(["Abrir em nova janela", "Nova janela anônima", "New Window", "Open link in new window"].iter().all(|name| opens_a_window(name)));
+        assert!(["Nova aba", "Janela", "Salvar", "New", ""].iter().all(|name| !opens_a_window(name)));
     }
 
     #[test]
