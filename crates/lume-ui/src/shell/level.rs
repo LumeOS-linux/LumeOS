@@ -2,8 +2,10 @@
 //! moved is a [`crate::shell::slider`].
 
 use cosmic::Element;
-use cosmic::iced::{Background, Border, Color, Length};
-use cosmic::widget::{self, container};
+use cosmic::iced::advanced::layout::{self, Layout};
+use cosmic::iced::advanced::widget::{Tree, Widget};
+use cosmic::iced::advanced::{Renderer as _, mouse, renderer};
+use cosmic::iced::{Border, Color, Length, Rectangle, Size};
 
 use crate::palette::Palette;
 use crate::tokens;
@@ -29,22 +31,64 @@ pub fn level<'a, M: 'a>(value: f32, kind: Kind, p: Palette) -> Element<'a, M> {
         Kind::Warn => p.warn,
         Kind::Stop => p.danger,
     };
-    let bar = move |width: Length, color: Color| {
-        container(widget::Space::new().width(width).height(height)).width(width).class(cosmic::style::Container::Custom(Box::new(
-            move |_| container::Style {
-                background: Some(Background::Color(color)),
-                border: Border { radius: (height / 2.0).into(), ..Default::default() },
-                ..Default::default()
-            },
-        )))
-    };
-    let done = (value.clamp(0.0, 1.0) * 1000.0).round() as u16;
-    let mut over = widget::row::with_capacity(2);
-    if done > 0 {
-        over = over.push(bar(Length::FillPortion(done), ink));
+    Element::new(Level { value: value.clamp(0.0, 1.0), height, ink, track: p.control.fill_2, whole: p.nevoa })
+}
+
+/// How wide what is done is, of `width`. `whole`: from the first of it, a
+/// round end as tall as it is wide; less would be a sliver.
+fn done(value: f32, width: f32, height: f32, whole: bool) -> f32 {
+    let done = width * value;
+    if whole && value > 0.0 { done.max(height).min(width) } else { done }
+}
+
+struct Level {
+    value: f32,
+    height: f32,
+    ink: Color,
+    track: Color,
+    whole: bool,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Level {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fixed(self.height))
     }
-    if done < 1000 {
-        over = over.push(widget::Space::new().width(Length::FillPortion(1000 - done)).height(height));
+
+    fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, Length::Fill, self.height)
     }
-    cosmic::iced::widget::Stack::with_children(vec![bar(Length::Fill, p.control.fill_2).into(), over.into()]).into()
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _: &cosmic::Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let mut bar = |width: f32, color: Color| {
+            if width > 0.0 {
+                let border = Border { radius: (self.height / 2.0).into(), ..Default::default() };
+                renderer.fill_quad(renderer::Quad { bounds: Rectangle { width, ..bounds }, border, ..Default::default() }, color);
+            }
+        };
+        bar(bounds.width, self.track);
+        bar(done(self.value, bounds.width, self.height, self.whole), self.ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_of_it_is_a_whole_round_end() {
+        assert_eq!([0.0, 0.01, 1.0].map(|v| done(v, 200.0, 5.0, true)), [0.0, 5.0, 200.0]);
+        assert_eq!(done(0.5, 200.0, 5.0, true), 100.0);
+        assert_eq!(done(0.01, 3.0, 5.0, true), 3.0, "never out of its track");
+        assert_eq!(done(0.01, 200.0, 5.0, false), 2.0, "today's, as it was");
+    }
 }
