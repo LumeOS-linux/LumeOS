@@ -622,8 +622,11 @@ mod tests {
         let shadow = Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.4), offset: Vector::new(0.0, 1.0), blur_radius: 2.0 };
         for scale in [1.0, 16.0 / 15.0, 1.2, 1.25, 1.5, 1.6, 2.0] {
             for tenth in 0..10_u8 {
-                let size = Size::new(300.0, 200.0 + f32::from(tenth) / 10.0);
-                let r = draw_card(size, scale, 1.0, PANEL, colors, shadow);
+                // Its place and its width are off the grid too, each its own way.
+                let part = f32::from(tenth) / 10.0;
+                let size = Size::new(300.0 + part * 0.7, 200.0 + part);
+                let at = Transformation::translate(40.0 + part * 0.9, 30.0 + part * 0.3);
+                let r = draw_moved(size, scale, 1.0, at, PANEL, colors, shadow);
                 let quads = r.quads();
                 let what = format!("{scale}, {size:?}");
                 let [cast] = quads.iter().filter(|(q, _)| q.shadow.color.a > 0.0).map(|(q, _)| q).collect::<Vec<_>>()[..] else { panic!("{what}") };
@@ -631,8 +634,10 @@ mod tests {
                 assert_eq!((cast.bounds, cast.border.radius), (panel.bounds, panel.border.radius), "{what}");
                 assert!(!cast.snap, "{what}");
                 // On the grid already: the shader moves the panel no more.
-                let end = panel.bounds.height * scale;
-                assert!((end - end.round()).abs() < 2e-3, "{what}: {end}");
+                let Rectangle { x, y, width, height } = panel.bounds;
+                for edge in [x, y, x + width, y + height].map(|v| v * scale) {
+                    assert!((edge - edge.round()).abs() < 2e-3, "{what}: {edge}");
+                }
             }
         }
     }
