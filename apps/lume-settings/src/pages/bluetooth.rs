@@ -226,6 +226,18 @@ fn device_glyph(icon: &str) -> &'static str {
     }
 }
 
+/// The key to type now, of the code a keyboard is paired with: its plate, and
+/// its ink.
+fn next_key(look: &Look) -> (Color, Color) {
+    let plate = mix(look.accent, look.card_bg, 0.16);
+    (plate, written(look, plate))
+}
+
+/// The accent as an ink on `plate`: in the new look, as it is read there.
+fn written(look: &Look, plate: Color) -> Color {
+    if widgets::nevoa() { look.palette.on_soft(look.accent, plate) } else { look.accent }
+}
+
 fn mono_font(weight: Weight) -> Font {
     // In the new look the theme's, digits all of one width; today's as it was.
     if widgets::nevoa() {
@@ -1008,11 +1020,12 @@ impl Page {
                     .map(|(idx, ch)| {
                         let done = idx < entered;
                         let is_next = idx == entered;
-                        let bg = if is_next { mix(look.accent, look.card_bg, 0.16) } else { look.control_bg };
+                        let (next_bg, next_fg) = next_key(look);
+                        let bg = if is_next { next_bg } else { look.control_bg };
                         let border_color = if is_next { look.accent } else { look.card_edge };
                         let border_width = if is_next { 2.0 } else { 1.0 };
                         let fg = if is_next {
-                            look.accent
+                            next_fg
                         } else if done {
                             look.fg_subtle
                         } else {
@@ -1054,7 +1067,7 @@ impl Page {
                 } else {
                     format!("{left} keys left")
                 };
-                let cap_color = if entered > 0 && left == 0 { look.accent } else { look.fg_subtle };
+                let cap_color = if entered > 0 && left == 0 { written(look, look.card_bg) } else { look.fg_subtle };
                 col = col.push(
                     widget::container(text::<Msg>(caption, 11.0, cap_color, Weight::Semibold))
                         .center_x(Length::Fill),
@@ -1277,4 +1290,25 @@ fn accent_button<'a>(label: &'a str, on_press: Option<Msg>, look: &Look) -> Elem
 
 fn danger_button<'a>(label: &'a str, on_press: Option<Msg>, look: &Look) -> Element<'a, Msg> {
     filled_button(label, look.palette.danger, on_press)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_to_type_is_read_in_the_new_look() {
+        for dark in [true, false] {
+            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93"] {
+                let look = Look::new(dark, crate::look::parse_hex(accent).unwrap());
+                let (plate, ink) = next_key(&look);
+                if widgets::nevoa() {
+                    let read = lume_ui::palette::contrast(ink, plate);
+                    assert!(read >= 4.5, "{accent}, dark {dark}: {read:.2}");
+                } else {
+                    assert_eq!(ink, look.accent);
+                }
+            }
+        }
+    }
 }
