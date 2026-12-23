@@ -100,7 +100,7 @@ struct Space<'a, M>(Element<'a, M>);
 fn heard(event: &Event) -> Option<Event> {
     match event {
         Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, physical_key, location, modifiers, text, repeat })
-            if matches!(key, Key::Named(Named::Space)) || matches!(key, Key::Character(c) if c == " ") =>
+            if matches!(key, Key::Character(c) if c == " ") =>
         {
             Some(Event::Keyboard(keyboard::Event::KeyPressed {
                 key: Key::Named(Named::Enter),
@@ -179,5 +179,31 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Space<'_, M> {
         viewport: &Rectangle,
     ) {
         self.0.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::keyboard::{Location, Modifiers, key};
+
+    #[test]
+    fn the_space_bar_is_heard_as_enter_and_nothing_else_is() {
+        let press = |key: Key| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: key::Physical::Code(key::Code::Space),
+                location: Location::Standard,
+                modifiers: Modifiers::default(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let Some(Event::Keyboard(keyboard::Event::KeyPressed { key, .. })) = heard(&press(Key::Character(" ".into()))) else { panic!() };
+        assert_eq!(key, Key::Named(Named::Enter));
+        for other in [Key::Character("a".into()), Key::Named(Named::Enter), Key::Named(Named::Tab)] {
+            assert!(heard(&press(other)).is_none());
+        }
     }
 }
