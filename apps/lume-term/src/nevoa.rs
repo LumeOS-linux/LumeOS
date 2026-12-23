@@ -24,8 +24,7 @@ use cosmic::widget::{self, container, icon, pane_grid, segmented_button};
 use cosmic_term::config::{AppTheme, ColorScheme, ColorSchemeKind};
 use cosmic_term::shortcuts::{self, KeyBindAction};
 use lume_ui::palette::{Palette, atop};
-use lume_ui::relief::relief;
-use lume_ui::shell::button::{self, Kind, button};
+use lume_ui::shell::button::{Kind, button};
 use lume_ui::shell::group::{self, group};
 use lume_ui::shell::menu::{self, Line, Menu, menu};
 use lume_ui::shell::segmented::segmented;
@@ -148,16 +147,23 @@ struct Is {
     marked: Option<bool>,
 }
 
+/// What is under a row or a button without a plate of its own: at rest, under
+/// the pointer and pressed, as it is `on` or not.
+fn plates(on: bool, p: &Palette) -> [Option<Color>; 3] {
+    let c = &p.control;
+    if on { [Some(c.row_on), Some(c.row_on_hover), Some(c.row_on_pressed)] } else { [None, Some(c.fill), Some(p.row_pressed())] }
+}
+
 /// A button with nothing under it until the pointer is there, or until it is
 /// on. Every one of the program that is only an icon is made here, with its
 /// `name`.
 fn flat<'a>(content: impl Into<Element<'a, Message>>, name: &'static str, (width, height): (f32, f32), is: Is, press: Message, p: &Palette) -> Element<'a, Message> {
     let (set, p) = (tokens::now(), *p);
-    let chosen = button::Look::new(Kind::Chosen, &p);
-    let over = if is.on { chosen.ink } else { p.fg };
-    let style = move |veil: Option<Color>| {
+    let over = if is.on { p.mark() } else { p.fg };
+    let [rest, hover, pressed] = plates(is.on, &p);
+    let style = move |plate: Option<Color>| {
         let mut s = widget::button::Style::new();
-        s.background = if is.on { Some(Background::Color(chosen.rest[0])) } else { veil.map(Background::Color) };
+        s.background = plate.map(Background::Color);
         s.border_radius = set.control.radius_small.into();
         s.text_color = Some(over);
         s.icon_color = Some(over);
@@ -168,10 +174,10 @@ fn flat<'a>(content: impl Into<Element<'a, Message>>, name: &'static str, (width
         .height(height)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(None)),
-            disabled: Box::new(move |_| style(None)),
-            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(pressed)),
         })
         .on_press(press);
     let radius = set.control.radius_small;
@@ -482,7 +488,7 @@ impl App {
         ])
         .spacing(4)
         .align_y(Alignment::Center);
-        sheet::sheet(p, |_| row).corners(tokens::now().sheet.card_radius).padding([6, 8]).width(FIND_W).view()
+        sheet::sheet(p, |_| row).corners(tokens::now().sheet.card_radius).low().padding([6, 8]).width(FIND_W).view()
     }
 }
 
@@ -728,7 +734,7 @@ fn menu_zoom<'a>(more: More, p: &Palette) -> Element<'a, Message> {
         part(zoom.into(), "Default Text Size", t.value_min_w + 2.0 * t.value_pad_x, 0),
         part(sign(lume_ui::icons::add()), "Larger Text", t.button, 1),
     ]);
-    let steps = relief(steps, button::raised(set, p, [p.control.top, p.control.base]), t.radius);
+    let steps = container(steps).class(filled(p.control.top, t.radius));
     let faint = p.fg_subtle;
     let glass = container(icon::icon(crate::menu::icon_zoom()).size(MENU_GLYPH as u16))
         .center_x(set.menu.icon_col)
@@ -765,26 +771,24 @@ fn slid<'a>(control: Element<'a, Message>, value: String, p: &Palette) -> Elemen
 /// A card of the palettes' grid.
 fn tile<'a>(content: Element<'a, Message>, selected: bool, press: Option<Message>, p: &Palette) -> Element<'a, Message> {
     let set = tokens::now();
-    let (radius, mark) = (set.sheet.card_radius, set.side.drop_w);
+    let radius = set.sheet.card_radius;
     let card = sheet::card(*p, |p| {
-        let style = move |veil: Option<Color>| {
+        let [rest, hover, pressed] = plates(selected, &p);
+        let style = move |plate: Option<Color>| {
             let mut s = widget::button::Style::new();
-            s.background = if selected { Some(Background::Color(p.control.chosen)) } else { veil.map(Background::Color) };
+            s.background = plate.map(Background::Color);
             s.border_radius = radius.into();
             (s.text_color, s.icon_color) = (Some(p.fg), Some(p.fg));
-            if selected {
-                (s.border_width, s.border_color) = (mark, p.accent);
-            }
             s
         };
         widget::button::custom(container(content).padding(CARD_PAD).width(Length::Fill))
             .padding(0)
             .width(Length::Fill)
             .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| style(None)),
-                disabled: Box::new(move |_| style(None)),
-                hovered: Box::new(move |_, _| style(Some(p.control.fill))),
-                pressed: Box::new(move |_, _| style(Some(p.control.fill_2))),
+                active: Box::new(move |_, _| style(rest)),
+                disabled: Box::new(move |_| style(rest)),
+                hovered: Box::new(move |_, _| style(hover)),
+                pressed: Box::new(move |_, _| style(pressed)),
             })
             .on_press_maybe(press)
     });
@@ -1054,6 +1058,30 @@ mod tests {
             let more = More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused: None };
             let menu = more_menu(&config, more, Palette::current());
             assert!((menu.height() - menu_height(shape)).abs() < 0.01, "{shape:?}: {} and {}", menu.height(), menu_height(shape));
+        }
+    }
+
+    /// What is on is seen on the header of a pane, in use or not, and tells
+    /// the pointer over it and the button held down.
+    #[test]
+    fn what_is_on_is_seen_and_answers_the_pointer() {
+        use lume_ui::palette::contrast;
+        if !on() {
+            return;
+        }
+        for dark in [true, false] {
+            let p = Palette::new(dark, lume_ui::theme::accent(None, dark), 1.0);
+            for header in [p.control.fill, p.control.fill_2] {
+                for plate in plates(true, &p) {
+                    let under = atop(plate.unwrap(), atop(header, p.window.page));
+                    let seen = contrast(p.mark(), under);
+                    assert!(seen >= 3.0, "dark {dark}: {seen:.2}");
+                }
+            }
+            let [rest, hover, pressed] = plates(true, &p);
+            assert!(rest != hover && rest != pressed);
+            let [rest, hover, pressed] = plates(false, &p).map(|c| c.map_or(0.0, |c| c.a));
+            assert!(rest < hover && hover < pressed, "dark {dark}: {rest} {hover} {pressed}");
         }
     }
 
