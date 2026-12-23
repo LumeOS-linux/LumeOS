@@ -976,6 +976,8 @@ mod tests {
         Mute(Vec<String>),
         /// It ends in the middle of the answer.
         Dies(Vec<String>),
+        /// The user copies the second right after the first was handed out.
+        Then(Vec<(String, Vec<u8>)>, Vec<(String, Vec<u8>)>),
         Client(SSource),
     }
 
@@ -997,7 +999,7 @@ mod tests {
         fn mimes(&self) -> Vec<String> {
             match &self.content {
                 Content::Nothing => Vec::new(),
-                Content::App(all) => all.iter().map(|(mime, _)| mime.clone()).collect(),
+                Content::App(all) | Content::Then(all, _) => all.iter().map(|(mime, _)| mime.clone()).collect(),
                 Content::Mute(mimes) | Content::Dies(mimes) => mimes.clone(),
                 Content::Client(source) => source.data::<Announced>().unwrap().lock().unwrap().clone(),
             }
@@ -1077,6 +1079,11 @@ mod tests {
                 Content::App(all) => {
                     let bytes = all.iter().find(|(mime, _)| *mime == mime_type).unwrap().1.clone();
                     std::thread::spawn(move || std::fs::File::from(fd).write_all(&bytes));
+                }
+                Content::Then(all, next) => {
+                    let (bytes, next) = (all.iter().find(|(mime, _)| *mime == mime_type).unwrap().1.clone(), next.clone());
+                    std::fs::File::from(fd).write_all(&bytes).unwrap();
+                    world.copy(Content::App(next), hand);
                 }
                 Content::Mute(_) => std::mem::forget(fd),
                 Content::Dies(_) => {
@@ -1858,6 +1865,120 @@ mod tests {
             })
             .await;
         }
+    }
+
+    /// What the user has when it is over is theirs: no mark, so the history that missed it stores it now.
+    async fn is_of_the_user(fake: &Fake, scene: &[(String, Vec<u8>)]) {
+        let until = Instant::now() + Duration::from_secs(3);
+        while fake.pasted() != scene {
+            assert!(Instant::now() < until, "it has {:?}", fake.pasted());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn scene(text: &str) -> Vec<(String, Vec<u8>)> {
+        formats(&[("text/plain;charset=utf-8", text.as_bytes()), ("text/html", b"<b>")])
+    }
+
+    fn a_scene(text: &str) -> bool {
+        text.starts_with("cena")
+    }
+
+    /// Cause 1 of what was lost on vm4: covered before anything told whose it was, it was gone before the history read it.
+    #[tokio::test]
+    async fn a_scene_that_nobody_proved_to_be_ours_is_not_covered() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let connect = fake.connect();
+            let lent = Borrowed::take_from(connect).await.unwrap();
+            let copied = lent.expect(a_scene, Duration::from_secs(2));
+            fake.copy(Content::App(scene("cena da pessoa")));
+            assert_eq!(copied.await.as_deref(), Some("cena da pessoa"));
+            assert!(!lent.is_ours("cena da pessoa", false));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!((fake.puts(), fake.watcher_reads()), (0, b"cena da pessoa".to_vec()), "a history that reads late finds it");
+            // ours is covered once it is proven, and not before
+            let copied = lent.expect(a_scene, Duration::from_secs(2));
+            fake.copy(Content::App(scene("cena do Dive")));
+            assert_eq!(copied.await.as_deref(), Some("cena do Dive"));
+            assert_eq!(fake.puts(), 0);
+            assert!(lent.is_ours("cena do Dive", true));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!((fake.puts(), fake.watcher_reads()), (1, Vec::new()));
+            // Cause 2: it came back with the mark of a password, which a history leaves out.
+            assert_eq!(lent.give_back().await, Back::UserCopied);
+            is_of_the_user(&fake, &scene("cena da pessoa")).await;
+        })
+        .await;
+    }
+
+    /// Cause 3: a copy of the user while the one before it is read. Nothing goes over it.
+    #[tokio::test]
+    async fn a_copy_in_the_middle_of_ours_stays() {
+        soon(async {
+            for theirs in [scene("cena da pessoa"), formats(&[("text/plain", b"do usuario")])] {
+                let mut fake = Fake::with(Content::App(old()));
+                let connect = fake.connect();
+                let lent = Borrowed::take_from(connect).await.unwrap();
+                let copied = lent.expect(a_scene, Duration::from_secs(2));
+                fake.copy(Content::Then(formats(&[("text/plain;charset=utf-8", b"cena do Dive")]), theirs.clone()));
+                assert_eq!(copied.await.as_deref(), Some("cena do Dive"));
+                assert!(lent.is_ours("cena do Dive", true));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(fake.puts(), 0, "what is there is not ours any more");
+                assert_eq!(lent.give_back().await, Back::UserCopied);
+                is_of_the_user(&fake, &theirs).await;
+            }
+        })
+        .await;
+    }
+
+    /// Cause 4: the answer to a key that went out before comes when all was given back, or when the user copied and
+    /// that ended the loan.
+    #[tokio::test]
+    async fn an_answer_that_comes_late_does_not_stay_over_what_the_user_copied() {
+        soon(async {
+            for theirs in [scene("cena da pessoa"), formats(&[("text/plain", b"do usuario")])] {
+                let mut fake = Fake::with(Content::App(old()));
+                let connect = fake.connect();
+                let lent = Borrowed::take_from(connect).await.unwrap();
+                let first = lent.expect(a_scene, Duration::from_secs(2));
+                fake.copy(Content::App(scene("cena do Dive")));
+                assert_eq!(first.await.as_deref(), Some("cena do Dive"));
+                assert!(lent.is_ours("cena do Dive", true));
+                let second = lent.expect(a_scene, Duration::from_millis(100));
+                fake.copy(Content::App(theirs.clone()));
+                let _ = second.await;
+                assert_eq!(lent.give_back().await, Back::UserCopied);
+                is_of_the_user(&fake, &theirs).await;
+                fake.copy(Content::App(scene("cena do Dive")));
+                is_of_the_user(&fake, &theirs).await;
+                // one was owed. The next is of somebody else, and nothing goes over it
+                let puts = fake.puts();
+                fake.copy(Content::App(scene("cena do Dive")));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(fake.puts(), puts);
+            }
+        })
+        .await;
+    }
+
+    /// A password that the user copies while an answer is due is not read, so nothing of it is kept or said.
+    #[tokio::test]
+    async fn a_password_copied_meanwhile_is_never_asked_for() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let connect = fake.connect();
+            let lent = Borrowed::take_from(connect).await.unwrap();
+            let copied = lent.expect(a_scene, Duration::from_millis(200));
+            fake.copy(Content::Mute(vec!["text/plain".into(), SECRET.0.into()]));
+            assert_eq!(copied.await, None);
+            let start = Instant::now();
+            assert_eq!(lent.give_back().await, Back::UserCopied);
+            assert!(start.elapsed() < Duration::from_millis(500), "it waited for an answer that never comes");
+            assert_eq!(fake.puts(), 0);
+        })
+        .await;
     }
 
     #[tokio::test]
