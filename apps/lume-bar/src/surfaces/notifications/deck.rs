@@ -328,6 +328,18 @@ impl<'a, M> NotificationDeck<'a, M> {
         y_col + (y_exp - y_col) * self.card_progress(card_idx) + h_cards[card_idx]
     }
 
+    /// Where older card `i` starts to be drawn, from the group's top: at the
+    /// lowest foot of the cards before it, under its round corners. `lead` is
+    /// the front card's foot, `w` a card's width.
+    fn drawn_from(&self, card_idx: usize, lead: f32, w: f32, h_hdr: f32, h_cards: &[f32]) -> f32 {
+        let side = |i: usize| w * (1.0 - card_scale(i, self.card_progress(i))) * 0.5;
+        let own = side(card_idx);
+        let under = super::nevoa::foot_under;
+        (1..card_idx)
+            .map(|i| self.card_foot(i, h_hdr, h_cards) - under(own - side(i)))
+            .fold(lead - under(own), f32::max)
+    }
+
     /// Computes collapsed and expanded Y positions for card `i` (`0..n`).
     fn card_y_range(&self, card_idx: usize, h_hdr: f32, h_cards: &[f32], include_hover: bool) -> (f32, f32) {
         let y_exp_0 = h_hdr + self.row_spacing;
@@ -688,22 +700,17 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
 
             let visual_h = (b.height - CLOSE_OVERHANG).max(0.0) * s;
             let visual_top = (cy + dy) - visual_h;
-            // Behind the lead card, only the band its rounded foot leaves
-            // open is drawn: through the lead card's glass, the older card's
-            // opaque frame would show.
+            // Only the band the rounded foot before it leaves open is drawn:
+            // through that card's glass, the older card's opaque frame would
+            // show. Today's look minds the lead card alone.
+            let foot = card0_bounds.y + card0_bounds.height;
             let (behind, clipped) = if kit::nevoa() {
-                // The same goes for the card just before this one, which is
-                // glass too: this one's words would show among its own.
-                let side = |scale: f32| (b.width - CLOSE_OVERHANG) * (1.0 - scale) * 0.5;
-                let foot = card0_bounds.y + card0_bounds.height;
-                let mut behind = foot - super::nevoa::foot_under(side(s));
-                if i > 1 {
-                    let (foot, scale) = (self.card_foot(i - 1, h_hdr, &h_cards), card_scale(i - 1, self.card_progress(i - 1)));
-                    behind = behind.max(hdr_layout.bounds().y + foot - super::nevoa::foot_under(side(s) - side(scale)));
-                }
-                (behind, true)
+                // Every card before it is glass: this one's words would show
+                // among theirs.
+                let origin = hdr_layout.bounds().y;
+                (origin + self.drawn_from(i, foot - origin, b.width - CLOSE_OVERHANG, h_hdr, &h_cards), true)
             } else {
-                (card0_bounds.y + card0_bounds.height - pill::corner(), pi_clamped < 0.95)
+                (foot - pill::corner(), pi_clamped < 0.95)
             };
             let behind = behind.max(card0_visual_top);
             let layer_clip = if visual_top < behind && clipped {
@@ -961,25 +968,33 @@ mod tests {
         assert!(g.is_settled_collapsed());
     }
 
-    /// A card is drawn from the foot of the one before it: that foot never
-    /// reaches past its own, or a card would go missing on the way.
+    /// Opening, closing, and turned back on the way: no card is drawn over
+    /// one before it but under its round corners, and with up to five every
+    /// card's foot is seen below the last one's.
     #[test]
-    fn every_card_has_a_foot_below_the_one_before_it() {
-        let h_cards = [74.0, 114.0, 74.0, 114.0, 114.0];
-        let mut g = GroupSpring::still(false, 4);
-        for expanded in [true, false] {
-            g.set_expanded(expanded, 4, true);
-            for _ in 0..120 {
-                g.step(1.0 / 60.0);
-                let mut children: Vec<Element<'_, ()>> = Vec::new();
-                children.resize_with(6, || cosmic::widget::Space::new().into());
-                let hdr = children.remove(0);
-                let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, 0.86, None);
-                let feet: Vec<f32> = (1..5).map(|i| deck.card_foot(i, 26.0, &h_cards)).collect();
-                for (i, two) in feet.windows(2).enumerate() {
-                    // From the third on they are not seen until they are out.
-                    if i == 0 || deck.card_progress(i + 2) > 0.04 {
-                        assert!(two[1] >= two[0], "{expanded}: {feet:?}");
+    fn every_card_is_drawn_from_the_lowest_foot_before_it() {
+        let h_all = [74.0, 114.0, 74.0, 114.0, 114.0, 74.0, 114.0];
+        for n in 3..=7 {
+            let h_cards = &h_all[..n];
+            let mut g = GroupSpring::still(false, n - 1);
+            for (expanded, frames) in [(true, 120), (false, 120), (true, 9), (false, 7), (true, 120)] {
+                g.set_expanded(expanded, n - 1, true);
+                for _ in 0..frames {
+                    g.step(1.0 / 60.0);
+                    let mut children: Vec<Element<'_, ()>> = Vec::new();
+                    children.resize_with(n + 1, || cosmic::widget::Space::new().into());
+                    let hdr = children.remove(0);
+                    let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, 0.86, None);
+                    let (_, open) = deck.card_y_range(0, 26.0, h_cards, false);
+                    let lead = open * deck.p_lead + h_cards[0];
+                    let feet: Vec<f32> = (1..n).map(|i| deck.card_foot(i, 26.0, h_cards)).collect();
+                    for i in 1..n {
+                        let from = deck.drawn_from(i, lead, 394.0, 26.0, h_cards);
+                        let lowest = feet[..i - 1].iter().copied().fold(lead, f32::max);
+                        assert!(from >= lowest - super::super::nevoa::card_radius(), "{n} cards, {i}: {from} over {lowest}");
+                        if n <= 5 && i > 1 && deck.card_progress(i) > 0.04 {
+                            assert!(feet[i - 1] >= feet[i - 2], "{n} cards, {expanded}: {feet:?}");
+                        }
                     }
                 }
             }
