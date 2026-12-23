@@ -75,6 +75,8 @@ pub enum Tab {
 enum Pairing {
     /// Not read yet.
     Unknown,
+    /// There is nothing to start.
+    Absent,
     Stopped,
     NoToken,
     Ready,
@@ -109,6 +111,8 @@ pub struct Page {
     /// page, out of sight of the button.
     token_note: Option<String>,
     token_failed: bool,
+    /// The last restart found no Lume Connect here.
+    absent: bool,
     token_gen: u64,
 
     // Active modal state + smooth Tahoe sheet animation.
@@ -280,6 +284,7 @@ impl Page {
             status_gen: 0,
             token_note: None,
             token_failed: false,
+            absent: false,
             token_gen: 0,
             modal: None,
             secret_allowed: false,
@@ -399,6 +404,7 @@ impl Page {
             }
             Msg::SnapshotLoaded(Some(snap)) => {
                 self.connect = snap.connect;
+                self.absent &= !self.connect.daemon_running;
                 self.syncthing = snap.syncthing;
                 self.loaded = true;
             }
@@ -410,6 +416,7 @@ impl Page {
             }
             Msg::RestartLumed => {
                 self.busy = true;
+                self.absent = false;
                 return Task::future(async {
                     let res = tokio::task::spawn_blocking(devices::restart_lumed)
                         .await
@@ -771,6 +778,7 @@ impl Page {
             }
             Msg::ActionDone { ok, message, refresh } => {
                 self.busy = false;
+                self.absent |= !ok && message == NOT_INSTALLED;
                 let status_task = self.set_status(message, !ok);
                 if refresh {
                     return Task::batch([
@@ -1279,7 +1287,8 @@ impl Page {
         self.secret_allowed = true;
         // Of no computer: there is no token here, only that there would be one.
         self.loaded = which != "parear-lendo";
-        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou");
+        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou" | "parear-ausente");
+        self.absent = which == "parear-ausente";
         self.connect.token_present = which != "parear-sem-token";
         self.connect.relay_url = if which == "parear-sem-relay" { String::new() } else { "wss://relay.example.net".into() };
         self.busy = which == "parear-reiniciando";
@@ -1498,6 +1507,8 @@ impl Page {
                 let words = widgets::sheet_says(if words { CHECKING } else { "" }, look);
                 body.push(Stack::with_children(vec![room.into(), words]))
             }
+            // Trying again is of no use.
+            Pairing::Absent => body.push(styled::<Msg>(NOT_INSTALLED, Style::Body, false, look.fg)),
             Pairing::Stopped => {
                 let label = if self.busy { "Restarting…" } else { "Restart" };
                 let line = widget::row::with_children(vec![
@@ -1553,6 +1564,8 @@ impl Page {
     fn pairing(&self) -> Pairing {
         if !self.loaded {
             Pairing::Unknown
+        } else if self.absent {
+            Pairing::Absent
         } else if !self.connect.daemon_running {
             Pairing::Stopped
         } else if !self.connect.token_present {
@@ -2106,6 +2119,7 @@ fn padded<'a>(content: impl Into<Element<'a, Msg>>, pad: f32) -> Element<'a, Msg
     widget::container(content).padding([pad, 0.0]).width(Length::Fill).into()
 }
 
+const NOT_INSTALLED: &str = "Lume Connect is not installed on this computer.";
 const CHECKING: &str = "Checking Lume Connect…";
 const CHECKING_TODAY: &str = "Checking lumed daemon…";
 
@@ -2115,7 +2129,7 @@ fn not_restarted(why: &str) -> String {
     if !nevoa() {
         return format!("Restart failed: {why}");
     }
-    if why.contains("lumed.service not found") { "Lume Connect is not installed on this computer." } else { "Lume Connect didn't start. Try again." }.into()
+    if why.contains("lumed.service not found") { NOT_INSTALLED } else { "Lume Connect didn't start. Try again." }.into()
 }
 
 /// The first row of a part, a little taller than the others, and as tall as its
@@ -2431,7 +2445,7 @@ mod tests {
         let (failed, missing) = (not_restarted(long), not_restarted("Failed to restart lumed.service: Unit lumed.service not found."));
         if nevoa() {
             assert_eq!(failed, "Lume Connect didn't start. Try again.");
-            assert_eq!(missing, "Lume Connect is not installed on this computer.");
+            assert_eq!(missing, NOT_INSTALLED);
         } else {
             assert_eq!(failed, format!("Restart failed: {long}"));
         }
@@ -2440,7 +2454,7 @@ mod tests {
     #[test]
     fn a_phone_is_paired_with_the_token_and_an_address_and_never_with_a_made_up_code() {
         let dir = std::env::temp_dir().join(format!("lume-devices-pair-{}", std::process::id()));
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             store: lume_settings_core::store::Store::open(dir.join("settings.json")),
             look: Look::new(true, Color::WHITE),
             goto: None,
@@ -2457,10 +2471,21 @@ mod tests {
             ("parear-parado", Pairing::Stopped, 2),
             ("parear-reiniciando", Pairing::Stopped, 2),
             ("parear-falhou", Pairing::Stopped, 2),
+            ("parear-ausente", Pairing::Absent, 2),
         ] {
             page.stage(which);
             assert_eq!((page.pairing(), page.addresses().len()), (state, ways), "{which}");
         }
+        // It is there again once it runs, or once it is asked to.
+        page.stage("parear-ausente");
+        let done = |message: &str| Msg::ActionDone { ok: false, message: message.into(), refresh: false };
+        let _ = page.update(Msg::RestartLumed, &mut ctx);
+        assert_eq!(page.pairing(), Pairing::Stopped);
+        let _ = page.update(done("another thing failed"), &mut ctx);
+        assert_eq!(page.pairing(), Pairing::Stopped);
+        let _ = page.update(done(NOT_INSTALLED), &mut ctx);
+        assert_eq!(page.pairing(), Pairing::Absent);
+        page.stage("parear");
         page.connect.direct_port = 5000;
         assert!(page.addresses().last().unwrap().1.ends_with(":5000/ws"));
     }

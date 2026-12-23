@@ -1994,6 +1994,7 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         (Section::Devices, "parear", 1, "CloseModal"),
         (Section::Devices, "parear-parado", 1, "CloseModal"),
         (Section::Devices, "parear-lendo", 1, "CloseModal"),
+        (Section::Devices, "parear-ausente", 1, "CloseModal"),
     ] {
         let mut b = Bench::new(section);
         let _ = b.draw();
@@ -2068,6 +2069,7 @@ fn sheets_snapshot() {
         (Section::Devices, "parear-parado"),
         (Section::Devices, "parear-reiniciando"),
         (Section::Devices, "parear-falhou"),
+        (Section::Devices, "parear-ausente"),
         (Section::Devices, "pasta"),
         (Section::Appearance, "cor"),
         (Section::Decorations, "cor"),
