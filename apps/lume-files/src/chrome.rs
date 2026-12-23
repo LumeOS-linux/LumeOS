@@ -70,9 +70,6 @@ pub const DISABLED: f32 = 0.255;
 
 /// The LumeOS full-bleed sidebar surface (exact match to `docs/settings-lume.html`).
 pub fn sidebar_bg(theme: &cosmic::Theme) -> Color {
-    if look::nevoa() {
-        return look::palette().window.page;
-    }
     if dark(theme) { Color::from_rgb8(0x1E, 0x20, 0x28) } else { Color::from_rgb8(0xEB, 0xF0, 0xF7) }
 }
 

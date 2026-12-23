@@ -4574,8 +4574,7 @@ impl App {
 
     /// The sidebar is see-through, over the compositor's blur.
     fn is_glass(&self) -> bool {
-        // In the new look the bar over it is solid, and so is it.
-        !look::nevoa() && self.chooser.is_none() && lume_ui::sidebar::alpha(self.focused) < 1.0
+        self.chooser.is_none() && lume_ui::sidebar::alpha(self.focused) < 1.0
     }
 
     /// Where the content starts: past the floating sidebar and its insets.
@@ -4793,11 +4792,9 @@ impl App {
         use cosmic::iced::font::Weight;
         use lume_ui::shell::window as frame;
         use lume_ui::symbol::{sym, symbol};
-        use lume_ui::text::Style;
         let tab = self.tab();
         let p = look::palette();
         let set = lume_ui::tokens::now();
-        let ink = if self.focused { p.fg } else { p.fg_subtle };
         let glyph = |s, size: f32| symbol(s, size, Weight::Normal);
         let named = |name: &str, size: f32| symbol(symbol_or_dot(name), size, Weight::Normal);
 
@@ -4808,11 +4805,6 @@ impl App {
             .push(go(sym::CHEVRON_LEFT, tab.can_back(), Message::Back))
             .push(go(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
             .spacing(2);
-        let title = lume_ui::text::emphasized(self.toolbar_title(), Style::Title3)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .ellipsize(iced::widget::text::Ellipsize::End(iced::widget::text::EllipsizeHeightLimit::Lines(1)))
-            .class(cosmic::style::Text::Color(ink));
-
         let menu_open = |kind| self.menu.as_ref().is_some_and(|m| m.kind == kind);
         let views = widget::row::with_capacity(2)
             .push(look::choices(vec![
@@ -4864,7 +4856,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.start(widget::Space::new().width(over_sidebar)).start(nav).tabs(title).end(tools).view()
+        bar.start(widget::Space::new().width(over_sidebar)).start(nav).title(self.toolbar_title()).end(tools).view()
     }
 
     /// Right edge of the `⋯` actions capsule in window coordinates.
@@ -5274,8 +5266,8 @@ impl Application for App {
         if self.chooser.is_none()
             && let Some(id) = self.core.main_window_id()
         {
-            // Nothing of the new look's window is see-through yet.
-            lume_ui::sidebar::declare(id, if new { 0.0 } else { sidebar_w }, self.focused);
+            // In the new look, with the bar over it: before that is made.
+            lume_ui::sidebar::declare(id, sidebar_w, self.focused);
         }
         // The Finder's sidebar: full-bleed left column with matching Settings 8 px horizontal gap.
         let sidebar = places::view(

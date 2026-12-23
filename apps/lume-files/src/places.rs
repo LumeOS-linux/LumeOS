@@ -487,7 +487,12 @@ pub fn view<'a>(
         return widget::container(list)
             .width(width)
             .height(Length::Fill)
-            .class(crate::view::fill(crate::chrome::sidebar_bg))
+            .class(cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(lume_ui::sidebar::sheet(&look::palette(), focused))),
+                    ..Default::default()
+                }
+            })))
             .into();
     }
     let body = widget::container(
