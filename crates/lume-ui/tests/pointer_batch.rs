@@ -8,6 +8,7 @@ use cosmic::iced::advanced::{Clipboard, Shell, clipboard, overlay};
 use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse, touch, window};
 use cosmic::{Element, Renderer};
+use std::time::Duration;
 
 const HERE: Point = Point::new(50.0, 50.0);
 const THERE: Point = Point::new(250.0, 50.0);
@@ -64,13 +65,18 @@ fn instants(events: &[Event]) -> Vec<mouse::Cursor> {
     instants.collect()
 }
 
-/// What is said of `events`, all found at once.
+/// What is said of `events`, all found at once, by a program that is never late.
 fn said(view: impl Fn() -> Element<'static, Said>, events: &[Event]) -> Vec<Said> {
+    said_after(Duration::MAX, view, events)
+}
+
+/// The same, by one that is late once the batch took `late`: with none, at once.
+fn said_after(late: Duration, view: impl Fn() -> Element<'static, Said>, events: &[Event]) -> Vec<Said> {
     let (mut renderer, mut messages) = (software(), Vec::new());
     let cursors = instants(events);
     let last = cursors.last().copied().unwrap_or_default();
     let mut ui = UserInterface::build(view(), WINDOW, Cache::default(), &mut renderer);
-    let (_, statuses) = ui.update_at(events, cursors, last, &mut renderer, &mut clipboard::Null, &mut messages);
+    let (_, statuses) = ui.update_at(events, cursors, last, &mut renderer, &mut clipboard::Null, &mut messages, late);
     assert_eq!(statuses.len(), events.len(), "each has its answer: the program's listeners are told by it");
     messages
 }
@@ -345,7 +351,7 @@ fn a_menu_opened_by_a_click_takes_the_next_batch() {
         messages.clear();
         let cursors = instants(events);
         let last = cursors.last().copied().unwrap_or_default();
-        let _ = ui.update_at(events, cursors, last, &mut renderer, &mut clipboard::Null, &mut messages);
+        let _ = ui.update_at(events, cursors, last, &mut renderer, &mut clipboard::Null, &mut messages, Duration::MAX);
         messages.clone()
     };
     let (on, below) = (moved(20.0, 12.0), moved(60.0, 60.0));
@@ -380,11 +386,8 @@ fn said_one_by_one(view: impl Fn() -> Element<'static, Said>, events: &[Event]) 
     messages
 }
 
-/// Found all at once or one by one, what is said is the same. (Not in which
-/// order: a menu hears of all of them before what is beneath it does. Nor for
-/// one that grows in the middle of a move, which one by one is entered first.)
-#[test]
-fn all_at_once_is_as_one_by_one() {
+/// Four hundred batches of whatever may come, always the same ones.
+fn batches() -> impl Iterator<Item = Vec<Event>> {
     let mut seed = 0x2545_F491_u32;
     let mut roll = move |n: u32| {
         seed ^= seed << 13;
@@ -392,14 +395,8 @@ fn all_at_once_is_as_one_by_one() {
         seed ^= seed << 5;
         seed % n
     };
-    let sorted = |said: Vec<Said>| {
-        let mut said: Vec<String> = said.iter().map(|s| format!("{s:?}")).collect();
-        said.sort();
-        said
-    };
-    let mut clicks = 0;
-    for round in 0..400 {
-        let events: Vec<Event> = (0..2 + roll(14))
+    (0..400).map(move |_| {
+        (0..2 + roll(14))
             .map(|_| {
                 let position = Point::new(roll(400) as f32, roll(190) as f32);
                 let id = touch::Finger(u64::from(roll(2)));
@@ -417,7 +414,23 @@ fn all_at_once_is_as_one_by_one() {
                     }),
                 }
             })
-            .collect();
+            .collect()
+    })
+}
+
+fn sorted(said: Vec<Said>) -> Vec<String> {
+    let mut said: Vec<String> = said.iter().map(|s| format!("{s:?}")).collect();
+    said.sort();
+    said
+}
+
+/// Found all at once or one by one, what is said is the same. (Not in which
+/// order: a menu hears of all of them before what is beneath it does. Nor for
+/// one that grows in the middle of a move, which one by one is entered first.)
+#[test]
+fn all_at_once_is_as_one_by_one() {
+    let mut clicks = 0;
+    for (round, events) in batches().enumerate() {
         for with_menu in [None, Some(Then::Stays), Some(Then::Goes(2))] {
             let view = || with_menu.map_or_else(all, |then| Element::new(Menu(all(), then)));
             let (at_once, by_one) = (said(view, &events), said_one_by_one(view, &events));
@@ -426,4 +439,145 @@ fn all_at_once_is_as_one_by_one() {
         }
     }
     assert!(clicks > 100, "it is of something: {clicks}");
+}
+
+/// Late, it is told only where each run of moves ended: no press, release,
+/// wheel, finger, or coming in or out is lost, and what it says again and
+/// again of the same place it says once.
+#[test]
+fn late_as_it_may_be_nothing_but_moves_is_left_out() {
+    let once = |said: Vec<Said>| {
+        let (mut menu, mut base): (Vec<Said>, Vec<Said>) = said.into_iter().partition(|said| matches!(said, Said::Row(_) | Said::Closed));
+        base.dedup_by(|b, a| a == b && matches!(a, Said::In(_) | Said::Out(_) | Said::Rolled(_) | Said::Slid(_)));
+        menu.append(&mut base);
+        sorted(menu)
+    };
+    for (round, events) in batches().enumerate() {
+        for with_menu in [false, true] {
+            let view = || if with_menu { menu(all()) } else { all() };
+            let (late, in_time) = (said_after(Duration::ZERO, view, &events), said(view, &events));
+            assert_eq!(once(late), once(in_time), "round {round}, menu: {with_menu}: {events:?}");
+        }
+    }
+}
+
+/// Dragged and let go while the program was late: it ends where it was let
+/// go, by a mouse and by a finger.
+#[test]
+fn a_drag_ends_where_it_was_let_go_however_late() {
+    let along = |i: u8| on_slider(20.0 + f32::from(i) * 10.0);
+    let id = touch::Finger(1);
+    let finger = |of: fn(touch::Finger, Point) -> touch::Event, at| Event::Touch(of(id, at));
+    let mouse = [vec![to(along(8)), PRESS], (0..16).map(|i| to(along(i))).collect(), vec![RELEASE], (0..8).map(|i| to(along(i))).collect()].concat();
+    let touch = [
+        vec![finger(|id, position| touch::Event::FingerPressed { id, position }, along(8))],
+        (0..16).map(|i| finger(|id, position| touch::Event::FingerMoved { id, position }, along(i))).collect(),
+        vec![finger(|id, position| touch::Event::FingerLifted { id, position }, along(15))],
+    ]
+    .concat();
+    for events in [mouse, touch] {
+        let (late, in_time) = (said_after(Duration::ZERO, all, &events), said(all, &events));
+        let last = |said: &[Said]| said.iter().rev().find(|said| matches!(said, Said::Slid(_))).cloned();
+        assert!(matches!(last(&late), Some(Said::Slid(x)) if x > 80.0), "{late:?}");
+        assert_eq!(last(&late), last(&in_time));
+    }
+}
+
+/// Tells where each move it hears of was, and keeps it to itself if `.0`.
+struct Heard(bool);
+
+impl Heard {
+    fn hears(&self, event: &Event, shell: &mut Shell<'_, Said>) {
+        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+            shell.publish(Said::Slid(position.x));
+            if self.0 {
+                shell.capture_event();
+            }
+        }
+    }
+}
+
+/// What tells of each move that gets to it, with another over it or not.
+struct Base(Option<Heard>);
+
+impl Widget<Said, cosmic::Theme, Renderer> for Base {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn update(
+        &mut self,
+        _: &mut Tree,
+        event: &Event,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Said>,
+        _: &Rectangle,
+    ) {
+        match &self.0 {
+            None => Heard(false).hears(event, shell),
+            Some(_) if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) => shell.publish(Said::In("beneath")),
+            Some(_) => {}
+        }
+    }
+
+    fn draw(&self, _: &Tree, _: &mut Renderer, _: &cosmic::Theme, _: &renderer::Style, _: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {}
+
+    fn overlay<'b>(
+        &'b mut self,
+        _: &'b mut Tree,
+        _: Layout<'b>,
+        _: &Renderer,
+        _: &Rectangle,
+        _: Vector,
+    ) -> Option<overlay::Element<'b, Said, cosmic::Theme, Renderer>> {
+        self.0.as_ref().map(|over| overlay::Element::new(Box::new(Veil(over))))
+    }
+}
+
+struct Veil<'a>(&'a Heard);
+
+impl overlay::Overlay<Said, cosmic::Theme, Renderer> for Veil<'_> {
+    fn layout(&mut self, _: &Renderer, _: Size) -> layout::Node {
+        layout::Node::new(WINDOW)
+    }
+
+    fn update(&mut self, event: &Event, _: Layout<'_>, _: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Said>) {
+        self.0.hears(event, shell);
+    }
+
+    fn draw(&self, _: &mut Renderer, _: &cosmic::Theme, _: &renderer::Style, _: Layout<'_>, _: mouse::Cursor) {}
+}
+
+/// Two sweeps, a click after each.
+fn sweeps() -> Vec<Event> {
+    let sweep = |from: f32| (0..300).map(move |i| moved(from + i as f32, 50.0));
+    sweep(0.0).chain([PRESS, RELEASE]).chain(sweep(50.0)).chain([PRESS, RELEASE]).collect()
+}
+
+#[test]
+fn late_it_hears_of_where_each_click_was_and_of_nothing_on_the_way() {
+    let late = said_after(Duration::ZERO, || Element::new(Base(None)), &sweeps());
+    assert_eq!(late, [Said::Slid(299.0), Said::Slid(349.0)]);
+}
+
+/// What draws where the hand goes needs each: in time, none is left out.
+#[test]
+fn in_time_it_hears_of_every_move() {
+    assert_eq!(said(|| Element::new(Base(None)), &sweeps()).len(), 600);
+}
+
+/// A menu that keeps the moves to itself keeps those left out, too.
+#[test]
+fn what_is_beneath_a_menu_is_not_told_of_the_moves_it_left_out() {
+    for late in [Duration::ZERO, Duration::MAX] {
+        let said = said_after(late, || Element::new(Base(Some(Heard(true)))), &sweeps());
+        assert!(!said.contains(&Said::In("beneath")), "late after {late:?}: {said:?}");
+    }
 }
