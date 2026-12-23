@@ -1512,12 +1512,13 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
                 }
                 shell.publish(Msg::Morph(told));
             }
-            // What the pill shows changed or is gone while the bar's takes its
-            // place: the two are no longer the same, and it is the bar's.
+            // While the bar's takes its place it is as wide as that is now. With
+            // something else in it, or gone, the two are no longer the same, and
+            // it is the bar's.
             if self.coat.glass && morph.is_closed() {
-                let shape = morph.shape(open.height);
-                let other = if self.coat.live { pill_w.is_some_and(|w| (w - shape.w).abs() > 1.5) } else { shape.h >= 16.0 };
-                if other {
+                let same = if self.coat.live { pill_w.is_none_or(|w| morph.stays_the_pill(w)) } else { morph.shape(open.height).h < 16.0 };
+                self.morph.set(morph);
+                if !same {
                     glass::opened();
                 }
             }
