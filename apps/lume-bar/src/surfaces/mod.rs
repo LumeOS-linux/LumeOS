@@ -1810,13 +1810,19 @@ impl Registry {
             }
             Request::Close(n) => {
                 let n = norm(n);
-                self.place_gen = self.place_gen.wrapping_add(1);
+                self.cancel_placing(n);
                 self.reach = Reach::Only(self.close_reach(n));
                 return self.close(n);
             }
             Request::Toggle(n, _) if self.is_open(norm(n)) => {
                 let n = norm(n);
-                self.place_gen = self.place_gen.wrapping_add(1);
+                // The click that came with the pointer's rest that opened it:
+                // it is the same opening, not a second click (F82).
+                if self.hovered.take().is_some_and(|(h, at)| h == n && at.elapsed() < HOVER_CLICK) {
+                    self.reach = Reach::Nothing;
+                    return Task::none();
+                }
+                self.cancel_placing(n);
                 if n == "island" {
                     // Back into its pill, as with a click outside: no state
                     // changes here; `Msg::Close` drives the morph and reach.
@@ -1831,7 +1837,12 @@ impl Registry {
                 self.reach = Reach::Nothing;
                 return Task::none();
             }
-            Request::Toggle(n, w) | Request::Open(n, w) => (norm(n), w),
+            Request::Toggle(n, w) => {
+                // A click opens it: the next one closes it.
+                self.hovered = None;
+                (norm(n), w)
+            }
+            Request::Open(n, w) => (norm(n), w),
         };
         if let Some(piece) = self.slot(name).and_then(|s| s.piece()).filter(|p| !self.pieces.owns(p)) {
             log::info!("lume-bar: {name} is the QML shell's (piece {piece} is not in settings.json rust_owns)");
@@ -2320,6 +2331,20 @@ impl Registry {
 
     /// With an applet's card open, the pointer over another applet's pill
     /// opens its card (`hover_switch` in `[applets]`).
+    /// The pointer rested on `name`'s pill, which is opened for it: a click
+    /// released on the pill within `HOVER_CLICK` is the same opening.
+    pub fn hovered(&mut self, name: &'static str) {
+        self.hovered = Some((name, Instant::now()));
+    }
+
+    /// `name` closes: if its bounds are in flight, they open nothing.
+    fn cancel_placing(&mut self, name: &'static str) {
+        if self.placing == Some(name) {
+            self.place_gen = self.place_gen.wrapping_add(1);
+            self.placing = None;
+        }
+    }
+
     pub fn hover_switch(&self, name: &str) -> bool {
         let applet = |s: &dyn AnySlot| is_applet(s.name(), s.placement(), s.modal(), s.menu());
         let Some(slot) = self.slot(name) else { return false };
@@ -2843,6 +2868,10 @@ fn press_of(event: &cosmic::iced::Event) -> Option<bool> {
     }
 }
 
+/// A click released this soon after the pointer's rest opened its pill's
+/// card does not close it: pressed as the card came, it is the same opening.
+const HOVER_CLICK: Duration = Duration::from_millis(300);
+
 /// How long a press may wait for its release before the host settles.
 const PRESS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -2891,11 +2920,17 @@ macro_rules! surfaces {
             reach: Reach,
             /// What each overlay's layers showed when they were drawn last.
             showing: Vec<overlay::Showing>,
-            /// Bumped on every placement/close so rapid sequential clicks drop
-            /// stale in-flight bounds measurements.
+            /// Bumped on every placement so rapid sequential clicks drop
+            /// stale in-flight bounds measurements, and by a close of what is
+            /// being placed. A close of another one leaves it (F82: the sound
+            /// card closing as the Control Center was measured took the
+            /// Control Center with it).
             place_gen: u64,
             /// Whose opening `place_gen` waits for (`Event::Placed`).
             placing: Option<&'static str>,
+            /// What the pointer's rest on its pill opened, and when
+            /// ([`Registry::hovered`]).
+            hovered: Option<(&'static str, Instant)>,
             /// Whether overlay layers may mount (deferred by Bar until after its first frame).
             overlays_ready: bool,
             /// The popups go without glass (`follow_material`).
@@ -2915,6 +2950,7 @@ macro_rules! surfaces {
                     showing: Vec::new(),
                     place_gen: 0,
                     placing: None,
+                    hovered: None,
                     overlays_ready: true,
                     bare: false,
                 }
@@ -4047,6 +4083,83 @@ mod popover_tests {
         assert_eq!(reg.scrims.len(), 1);
         assert!(reg.scrims[0].active);
         assert_eq!(reg.press.scrims, None);
+    }
+
+    /// F82: with the sound card open, a click on the Control Center's pill
+    /// closed the sound card and opened nothing, now and then. The pointer's
+    /// rest on the pill had opened the Control Center as the click came, and
+    /// the click's release closed it again.
+    #[test]
+    fn the_click_that_comes_with_the_rest_that_opened_a_card_keeps_it() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let toggle = |reg: &mut Registry| {
+            let _ = reg.event(Event::Request(Request::Toggle("cc", None)), &b.shared(), b.env());
+        };
+        let mut reg = Registry::default();
+        let _ = reg.open("sound", None, None, false, &b.shared(), b.env());
+        // The rest: asked, measured, open.
+        reg.hovered("cc");
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        assert!(reg.is_open("cc") && !reg.is_open("sound"));
+        toggle(&mut reg);
+        assert!(reg.is_open("cc"), "the click pressed as it came closed it");
+        // The next click is a click.
+        toggle(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // Rested on long before: the click closes it.
+        let mut reg = Registry::default();
+        reg.hovered("cc");
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        reg.hovered = reg.hovered.map(|(n, at)| (n, at - HOVER_CLICK - Duration::from_millis(1)));
+        toggle(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // Two clicks of its own open and close it, the rest's somewhere else.
+        let mut reg = Registry::default();
+        reg.hovered("wifi");
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        toggle(&mut reg);
+        assert!(!reg.is_open("cc"));
+    }
+
+    /// F82: what closes while a card's bounds are in flight takes only its
+    /// own opening with it: the sound card closing took the Control Center's.
+    #[test]
+    fn a_card_measured_opens_though_another_one_closed_meanwhile() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let ev = |reg: &mut Registry, e: Event| {
+            let _ = reg.event(e, &b.shared(), b.env());
+        };
+        let placed = |gen| Event::Placed(gen, "cc", None, None, false);
+
+        let mut reg = Registry::default();
+        let _ = reg.open("sound", None, None, false, &b.shared(), b.env());
+        ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+        let gen = reg.place_gen;
+        ev(&mut reg, Event::Request(Request::Close("sound")));
+        ev(&mut reg, placed(gen));
+        assert!(reg.is_open("cc"), "the sound card's close took the Control Center's opening");
+
+        // Its own close takes it.
+        let mut reg = Registry::default();
+        ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+        let gen = reg.place_gen;
+        ev(&mut reg, Event::Request(Request::Close("cc")));
+        ev(&mut reg, placed(gen));
+        assert!(!reg.is_open("cc"));
+
+        // So do a newer opening and a click outside.
+        for then in [Event::Request(Request::Toggle("wifi", None)), Event::Scrim] {
+            let mut reg = Registry::default();
+            ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+            let gen = reg.place_gen;
+            ev(&mut reg, then);
+            ev(&mut reg, placed(gen));
+            assert!(!reg.is_open("cc"));
+        }
     }
 
     /// The popups a tap outside closes (the Control Center, the pills'
