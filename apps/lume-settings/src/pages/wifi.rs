@@ -97,6 +97,9 @@ pub struct Page {
     connect_show_pw: bool,
     connecting_ssid: Option<String>,
     connect_error: Option<Why>,
+    /// The network, open or saved, that this user may not connect to: it says so in its row until
+    /// the next attempt, as no password would help.
+    denied: Option<String>,
     busy: bool,
     connect_gen: u64,
 
@@ -275,6 +278,7 @@ impl Page {
             connect_show_pw: false,
             connecting_ssid: None,
             connect_error: None,
+            denied: None,
             busy: false,
             connect_gen: 0,
             details_name: None,
@@ -412,6 +416,7 @@ impl Page {
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
                 self.connect_error = None;
+                self.denied = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
@@ -441,6 +446,7 @@ impl Page {
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
                 self.connect_error = None;
+                self.denied = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
@@ -470,6 +476,10 @@ impl Page {
                     self.modal_closing = None;
                     return Task::batch([self.trigger_refresh(), refresh_after(POST_ACTION_REFRESH)]);
                 };
+                if why == Some(Why::NotAllowed) && !used_password {
+                    self.denied = Some(ssid);
+                    return Task::none();
+                }
                 // The saved one it is not: nobody typed it, and the question already asks for another.
                 self.connect_error = why.filter(|why| used_password || *why != Why::WrongPassword);
                 if self.pending_ssid.as_deref() != Some(ssid.as_str()) {
@@ -906,6 +916,9 @@ impl Page {
         let mut right = widget::row::with_capacity(3).spacing(8).align_y(Alignment::Center);
         if is_connecting {
             right = right.push(label("Connecting…", 11.0, look.accent));
+        } else if self.denied.as_deref() == Some(net.ssid.as_str()) {
+            let words = said("Você não tem permissão para se conectar a esta rede.", Why::NotAllowed.words());
+            right = right.push(label(words, 11.0, look.palette.danger));
         }
         if !net.security.is_empty() {
             right = right.push(symbolic_icon("status/symbolic/changes-prevent-symbolic.svg", 12, look.fg_subtle));
@@ -1594,6 +1607,36 @@ mod tests {
         let store = lume_settings_core::store::Store::open(dir.join("settings.json"));
         let look = Look::new(true, Color::WHITE);
         Ctx { store, look, goto: None, page_scroll: Default::default() }
+    }
+
+    #[test]
+    fn each_way_of_not_connecting_is_told_as_it_is() {
+        let mut ctx = test_ctx("why");
+        let (mut page, _reads) = Page::new(&ctx);
+        let mut done = |page: &mut Page, used_password, ended| {
+            let generation = page.connect_gen;
+            let _ = page.update(Msg::ConnectDone { generation, ssid: "Home".into(), used_password, ended }, &mut ctx);
+        };
+        // Nothing was tried, or the saved password is what fails: it asks for one and blames nobody.
+        for why in [None, Some(Why::WrongPassword)] {
+            done(&mut page, false, Err(why));
+            assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), None), "{why:?}");
+            page.cancel_password();
+        }
+        done(&mut page, false, Err(Some(Why::Other)));
+        assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), Some(Why::Other)));
+        page.cancel_password();
+        // No password helps who may not connect: the row says it.
+        done(&mut page, false, Err(Some(Why::NotAllowed)));
+        assert_eq!((page.pending_ssid.as_deref(), page.denied.as_deref()), (None, Some("Home")));
+        // Of one typed, the sheet says each of the three and keeps what was typed.
+        page.pending_ssid = Some("Home".into());
+        page.password_input = Secret::new("hunter2".into());
+        for why in [Why::WrongPassword, Why::NotAllowed, Why::Other] {
+            done(&mut page, true, Err(Some(why)));
+            assert_eq!((page.pending_ssid.as_deref(), page.connect_error), (Some("Home"), Some(why)));
+            assert_eq!(page.password_input.as_str(), "hunter2");
+        }
     }
 
     fn only_hunter2(secret: &str) -> Result<Copied, CopyError> {

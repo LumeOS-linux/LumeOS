@@ -122,6 +122,9 @@ pub struct Wifi {
     password: String,
     connecting_ssid: Option<String>,
     connect_error: Option<Why>,
+    /// The network, open or saved, that this user may not connect to: it says so in its row until
+    /// the next attempt, as no password would help.
+    denied: Option<String>,
     /// Captive portal URL discovered by the one-shot probe on open.
     portal_url: Option<String>,
     scroll_vp: Option<fast_wheel::Viewport>,
@@ -145,6 +148,7 @@ impl Default for Wifi {
             password: String::new(),
             connecting_ssid: None,
             connect_error: None,
+            denied: None,
             portal_url: None,
             scroll_vp: None,
             spin_phase: 0,
@@ -191,6 +195,7 @@ impl Wifi {
         let used_password = password.is_some();
         self.connecting_ssid = Some(ssid.clone());
         self.connect_error = None;
+        self.denied = None;
         cosmic::task::future(async move {
             let result = net::connect(ssid.clone(), password).await;
             Msg::ConnectDone { ssid, used_password, result }
@@ -228,6 +233,11 @@ impl Wifi {
     /// something is typed.
     fn field_hint(&self) -> &'static str {
         if self.unclicked { "Click to type the password" } else { "Password" }
+    }
+
+    /// What the row of `ap` says when this user may not connect to it.
+    fn denied_words(&self, ap: &net::Ap) -> Option<&'static str> {
+        (self.denied.as_deref() == Some(ap.ssid.as_str())).then(|| Why::NotAllowed.words())
     }
 
     fn cancel_password(&mut self) {
@@ -282,6 +292,7 @@ impl Surface for Wifi {
 
     fn on_close(&mut self) {
         self.cancel_password();
+        self.denied = None;
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
@@ -359,7 +370,7 @@ impl Surface for Wifi {
                 for ap in &current_nets {
                     let sig = if net_state.wifi_connected { net_state.signal } else { ap.signal };
                     let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
-                    list_items.push(network_row(look, ap, sig, connecting, !busy, self.spin_phase));
+                    list_items.push(network_row(look, ap, sig, connecting, self.denied_words(ap), !busy, self.spin_phase));
                 }
 
                 // Captive portal sign-in row (shown when one-shot probe detected a portal).
@@ -434,7 +445,7 @@ impl Surface for Wifi {
                 } else {
                     for ap in &other_nets {
                         let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
-                        list_items.push(network_row(look, ap, ap.signal, connecting, !busy, self.spin_phase));
+                        list_items.push(network_row(look, ap, ap.signal, connecting, self.denied_words(ap), !busy, self.spin_phase));
                     }
                 }
 
@@ -579,9 +590,12 @@ impl Wifi {
     fn network<'a>(&'a self, look: &Look, ap: &net::Ap, signal: u8, busy: bool) -> Element<'a, Msg> {
         let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
         let mark = svg(glyphs::wifi(signal, kit::disc_ink(look, ap.in_use))).width(15).height(15);
-        let row = kit::disc_row(look, mark, ap.ssid.clone())
-            .on(ap.in_use)
-            .detail(state_of(ap, connecting))
+        let row = kit::disc_row(look, mark, ap.ssid.clone()).on(ap.in_use);
+        let row = match self.denied_words(ap) {
+            Some(words) => row.wrong(words).whole(),
+            None => row.detail(state_of(ap, connecting)),
+        };
+        let row = row
             .on_press_maybe((!busy).then(|| Msg::RowClick(ap.ssid.clone(), ap.secure)));
         if connecting {
             return row.trailing(spinner_svg(13.0, look.fg_subtle, self.spin_phase)).view();
@@ -750,6 +764,7 @@ fn network_row<'a>(
     ap: &net::Ap,
     signal: u8,
     connecting: bool,
+    denied: Option<&'static str>,
     enabled: bool,
     spin_phase: u8,
 ) -> Element<'a, Msg> {
@@ -775,7 +790,13 @@ fn network_row<'a>(
         })));
     let disc = kit::disc(look, 14.0, ap.in_use.then_some(look.accent), disc);
 
-    let sub = state_of(ap, connecting);
+    let sub = denied.unwrap_or_else(|| state_of(ap, connecting));
+    let sub_color = match denied {
+        Some(_) => look.danger,
+        // The current network sits on a bubble on the glass (R-F70b M2).
+        None if ap.in_use => look.subtle_on_bubble(),
+        None => look.fg_subtle,
+    };
     let label_lines: Vec<Element<'a, Msg>> = vec![
         text(ap.ssid.clone())
             .size(lume_ui::text::px(13.0))
@@ -785,9 +806,8 @@ fn network_row<'a>(
             .into(),
         text(sub)
             .size(lume_ui::text::px(11.0))
-            .wrapping(Wrapping::None)
-            // The current network sits on a bubble on the glass (R-F70b M2).
-            .class(cosmic::style::Text::Color(if ap.in_use { look.subtle_on_bubble() } else { look.fg_subtle }))
+            .wrapping(if denied.is_some() { Wrapping::Word } else { Wrapping::None })
+            .class(cosmic::style::Text::Color(sub_color))
             .into(),
     ];
     let ssid_label = container(widget::column::with_children(label_lines).spacing(1))
@@ -817,7 +837,10 @@ fn network_row<'a>(
     // in a bubble of the glass, a little taller (the approved preview).
     let radius = if glass { kit::GLASS_ROW_RADIUS } else { 10.0 };
     let height = if glass && ap.in_use { 48 } else { 44 };
-    let button = widget::button::custom(container(content).padding([0, 8]).height(height).align_y(Alignment::Center))
+    let content = container(content).align_y(Alignment::Center);
+    // All of what went wrong, on the lines it takes.
+    let content = if denied.is_some() { content.padding([6, 8]) } else { content.padding([0, 8]).height(height) };
+    let button = widget::button::custom(content)
         .width(Length::Fill)
         .padding(0)
         .class(kit::bare_button(look.fg, radius))
@@ -1050,6 +1073,11 @@ impl Wifi {
                     }
                     Err(err) => {
                         log::warn!("wifi connect to {ssid:?} failed: {err}");
+                        if err.why == Why::NotAllowed && !used_password {
+                            self.denied = Some(ssid);
+                            cx.remeasure();
+                            return Task::none();
+                        }
                         if !self.asks_again(&ssid, used_password) {
                             return Task::none();
                         }
@@ -1116,6 +1144,25 @@ mod tests {
     }
 
     #[test]
+    fn a_network_not_allowed_says_so_in_its_row_whole() {
+        let home = net::Ap { ssid: "Home".into(), signal: 80, secure: true, in_use: false, path: String::new() };
+        let on = Some((true, super::super::Services::default().net.wifi_enabled));
+        let mut wifi = Wifi { aps: vec![home], wifi_override: on, ..Wifi::default() };
+        let before = heights(&wifi).0;
+        wifi.denied = Some("Home".into());
+        // Two lines at least, and no prompt.
+        assert!(heights(&wifi).0 > before + 8.0, "{} over {before}", heights(&wifi).0);
+        assert!(wifi.pending_ssid.is_none() && !wifi.wants_keys());
+        assert_eq!(wifi.denied_words(&wifi.aps[0]), Some(Why::NotAllowed.words()));
+        // Until the next attempt, or until it is closed.
+        let _ = wifi.start_connect("Home".into(), None);
+        assert!(wifi.denied.is_none());
+        wifi.denied = Some("Home".into());
+        wifi.on_close();
+        assert!(wifi.denied.is_none());
+    }
+
+    #[test]
     fn a_cancelled_password_does_not_bring_the_prompt_back() {
         let mut wifi = Wifi { pending_ssid: Some("Home".into()), ..Wifi::default() };
         assert!(wifi.asks_again("Home", true));
@@ -1152,11 +1199,9 @@ mod tests {
         wifi.ask_again("Home".into(), true, Why::WrongPassword);
         assert!(!wifi.unclicked && wifi.connect_error == Some(Why::WrongPassword));
         assert_eq!(wifi.field_hint(), "Password");
-        // What is no password's fault is said of a saved network too.
-        for why in [Why::NotAllowed, Why::Other] {
-            wifi.ask_again("Home".into(), false, why);
-            assert!(wifi.unclicked && wifi.connect_error == Some(why));
-        }
+        // It may not be the password: that is said of a saved network too.
+        wifi.ask_again("Home".into(), false, Why::Other);
+        assert!(wifi.unclicked && wifi.connect_error == Some(Why::Other));
         // Closed, the next one starts anew.
         wifi.on_close();
         assert!(!wifi.unclicked && wifi.connect_error.is_none());

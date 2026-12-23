@@ -1533,7 +1533,7 @@ fn a_secret_is_only_drawn_under_the_private_title() {
     };
     // The network asks for its password, and one is typed.
     let typed = |b: &mut Bench| {
-        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ok: false }));
+        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ended: Err(None) }));
         tell(b, w(wifi::Msg::PasswordInput("hunter2-f98".into())));
         std::thread::sleep(Duration::from_millis(260));
     };
