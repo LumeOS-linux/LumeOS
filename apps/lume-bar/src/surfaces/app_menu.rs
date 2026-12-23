@@ -339,7 +339,7 @@ fn menu_row<'a>(
 
     if enabled {
         let row = mouse_area(body).interaction(cosmic::iced::mouse::Interaction::Pointer).on_release(Msg::Run(action));
-        kit::held_veil(look, row, kit::highlight_radius(look))
+        kit::held_veil_in(look, row, kit::highlight_radius(look), PAD)
     } else {
         body.into()
     }

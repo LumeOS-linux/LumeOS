@@ -739,7 +739,7 @@ impl App {
         if widgets::nevoa() {
             // On the sidebar itself, with a veil under the pointer.
             let row = widget::container(inner).width(Length::Fill).padding([8, 9]);
-            let row = widgets::hover_bg(row, look.palette.control.fill, lume_ui::tokens::now().side.radius);
+            let row = widgets::hover_bg(row, look.palette.control.row_lit, lume_ui::tokens::now().side.radius);
             return widget::container(
                 widget::mouse_area(row).interaction(iced::mouse::Interaction::Pointer).on_press(Message::Select(Section::About)),
             )

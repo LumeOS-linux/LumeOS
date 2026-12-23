@@ -143,7 +143,7 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         let (rest, hover, pressed) = match (self.chosen, self.focused) {
             (true, true) => (Some([c.row_on; 2]), [c.row_on_hover; 2], [c.row_on_pressed; 2]),
             (true, false) => (Some([c.fill; 2]), [c.fill; 2], [p.row_pressed(); 2]),
-            (false, _) => (None, [c.fill; 2], [p.row_pressed(); 2]),
+            (false, _) => (None, [c.row_lit; 2], [p.row_pressed(); 2]),
         };
         let style = move |plate: Option<[Color; 2]>, focused: bool| {
             let mut s = widget::button::Style::new();
