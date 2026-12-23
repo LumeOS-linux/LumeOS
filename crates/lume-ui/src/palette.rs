@@ -1246,7 +1246,10 @@ const FAINTEST: f32 = 1.0 / 3.0;
 ///
 /// Over `glass`, `under` is only the worst of what there may be, and `or` the
 /// whole ink: what reads there from its side of it reads on all the rest, and
-/// from the other side it would be lost on some of it.
+/// from the other side it would be lost on some of it. On a popup that worst
+/// is what lume-comp holds the glass to ([`Palette::worst_sheet`]), not white
+/// or black themselves: at 70 % and less, were its `ceiling` and `floor` let
+/// go, some of what is found here would not reach `least`.
 fn readable(ink: Color, under: &[Color], least: f64, or: Color, glass: bool) -> Color {
     let light = |c: Color| contrast(c, as_light(0.0));
     let sided = |c: Color, u: Color| !glass || (light(c) > light(u)) == (light(or) > light(u));
