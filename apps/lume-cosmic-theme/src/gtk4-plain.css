@@ -82,7 +82,28 @@ progressbar > trough > progress, levelbar > trough > block:not(.empty) {
 scale > trough > highlight {
   margin: 0;
 }
+/* With marks GTK draws a pin out of a picture, in a box of its own: the same
+   round knob as the rest. The :not() are only to come before its states. */
+scale.horizontal.marks-before:not(.marks-after) > trough > slider:not(.lume):not(.os),
+scale.horizontal.marks-after:not(.marks-before) > trough > slider:not(.lume):not(.os),
+scale.vertical.marks-before:not(.marks-after) > trough > slider:not(.lume):not(.os),
+scale.vertical.marks-after:not(.marks-before) > trough > slider:not(.lume):not(.os) {
+  margin: $(slider.track - slider.knob / 2)px;
+}
+notebook > stack:not(:only-child) {
+  background-color: var(--lume-page);
+}
 tooltip.background {
   color: var(--lume-ink);
   background-color: var(--lume-sheet);
+}
+/* What is off is the same, fainter: the colours of gtk4.css are over any that
+   is said here for it. Each once, and not again for what is inside. */
+button:disabled, entry:disabled, spinbutton:disabled, switch:disabled, check:disabled, radio:disabled,
+scale:disabled, progressbar:disabled, levelbar:disabled {
+  opacity: $(control.disabled);
+}
+spinbutton:disabled > button:disabled, entry:disabled button:disabled, button:disabled check:disabled,
+button:disabled radio:disabled {
+  opacity: 1;
 }

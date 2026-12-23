@@ -247,6 +247,7 @@ scale > trough > highlight {
   background-color: var(--lume-ink);
 }
 scale > trough > slider {
+  border-radius: 9999px;
   min-width: $(slider.knob)px;
   min-height: $(slider.knob)px;
   background: linear-gradient(to bottom, var(--lume-knob-top), var(--lume-knob-base));

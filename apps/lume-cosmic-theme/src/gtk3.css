@@ -133,6 +133,12 @@ button:disabled, button:backdrop:disabled, button:backdrop.flat:disabled {
   -gtk-icon-shadow: none;
   box-shadow: none;
 }
+button:checked:disabled, button:checked:backdrop:disabled, button:active:disabled, button:active:backdrop:disabled {
+  color: alpha(@lume_ink, $(control.disabled));
+  border-color: @lume_solid_line;
+  background-image: image(@lume_solid_chosen);
+  box-shadow: none;
+}
 button.titlebutton, button.sidebar-button, button.flat, button.flat:backdrop, button:backdrop.flat,
 button.flat:disabled, button.flat:backdrop:disabled,
 button.titlebutton:backdrop, button.sidebar-button:backdrop,
@@ -383,6 +389,10 @@ scale highlight, scale highlight:backdrop, scale fill, scale fill:backdrop {
 }
 scale highlight, scale highlight:backdrop {
   background-color: @lume_ink;
+}
+scale slider:disabled, scale slider:backdrop:disabled {
+  background-image: image(@lume_solid_pressed);
+  box-shadow: 0 0 0 1px @lume_line;
 }
 scale highlight:disabled {
   background-color: alpha(@lume_ink, $(control.disabled));
