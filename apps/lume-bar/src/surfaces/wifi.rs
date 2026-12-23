@@ -14,6 +14,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Padding, Shadow, Subscription, Vector, event, keyboard, mouse,
 };
 use cosmic::widget::{self, container, mouse_area, svg, text};
+use lume_settings_core::wifi_connect::{Failure, Why};
 use lume_shell_core::{captive, net, shell};
 use lume_ui::palette;
 use lume_ui::shell::button::{Kind, Size, button};
@@ -81,7 +82,7 @@ pub enum Msg {
     ConnectDone {
         ssid: String,
         used_password: bool,
-        result: Result<(), String>,
+        result: Result<(), Failure>,
     },
     /// One-shot `captive::probe()` result on open.
     CaptiveResult(Option<String>),
@@ -120,7 +121,7 @@ pub struct Wifi {
     checking: Option<String>,
     password: String,
     connecting_ssid: Option<String>,
-    connect_error: bool,
+    connect_error: Option<Why>,
     /// Captive portal URL discovered by the one-shot probe on open.
     portal_url: Option<String>,
     scroll_vp: Option<fast_wheel::Viewport>,
@@ -143,7 +144,7 @@ impl Default for Wifi {
             checking: None,
             password: String::new(),
             connecting_ssid: None,
-            connect_error: false,
+            connect_error: None,
             portal_url: None,
             scroll_vp: None,
             spin_phase: 0,
@@ -189,7 +190,7 @@ impl Wifi {
     fn start_connect(&mut self, ssid: String, password: Option<String>) -> Task<Msg> {
         let used_password = password.is_some();
         self.connecting_ssid = Some(ssid.clone());
-        self.connect_error = false;
+        self.connect_error = None;
         cosmic::task::future(async move {
             let result = net::connect(ssid.clone(), password).await;
             Msg::ConnectDone { ssid, used_password, result }
@@ -216,10 +217,11 @@ impl Wifi {
 
     /// The prompt for `ssid` after a failure: the one that is up, or, for a saved network, one
     /// that nobody clicked for just now.
-    fn ask_again(&mut self, ssid: String, used_password: bool) {
+    fn ask_again(&mut self, ssid: String, used_password: bool, why: Why) {
         self.unclicked = !used_password;
         self.pending_ssid = Some(ssid);
-        self.connect_error = used_password;
+        // The saved one it is not: nobody typed it, and the prompt already asks for another.
+        self.connect_error = Some(why).filter(|why| used_password || *why != Why::WrongPassword);
     }
 
     /// What the empty field says. Today's look has no word of the click: there it says so until
@@ -233,7 +235,7 @@ impl Wifi {
         self.unclicked = false;
         self.checking = None;
         self.password.clear();
-        self.connect_error = false;
+        self.connect_error = None;
     }
 
     fn height_signature(&self) -> (usize, usize, bool, bool) {
@@ -560,11 +562,10 @@ impl Wifi {
         let mut ask: Vec<Element<'a, Msg>> = vec![
             line("Connect to", TextStyle::Callout, false, look.fg_subtle),
             container(name).width(Length::Fill).clip(true).into(),
-            field::field(input, self.connect_error, *look).into(),
+            field::field(input, self.connect_error == Some(Why::WrongPassword), *look).into(),
         ];
-        if self.connect_error {
-            let words = "Wrong password or connection failed. Try again.";
-            ask.push(line(words, TextStyle::Subheadline, false, look.danger));
+        if let Some(why) = self.connect_error {
+            ask.push(line(why.words(), TextStyle::Subheadline, false, look.danger));
         }
         let can_join = !self.password.is_empty() && !busy;
         let join = button(if busy { "…" } else { "Join" }, *look).strong().kind(Kind::Primary).width(92);
@@ -631,9 +632,9 @@ impl Wifi {
             pw_input.into(),
         ];
 
-        if self.connect_error {
+        if let Some(why) = self.connect_error {
             dialog_items.push(
-                text("Wrong password or connection failed. Try again.")
+                text(why.words())
                     .size(lume_ui::text::px(11.0))
                     .wrapping(Wrapping::Word)
                     .class(cosmic::style::Text::Color(look.danger))
@@ -730,6 +731,10 @@ impl Wifi {
 
 fn focus_password() -> Task<Msg> {
     widget::text_input::focus(WidgetId::new(PW_INPUT_ID))
+}
+
+fn select_password() -> Task<Msg> {
+    widget::text_input::select_all(WidgetId::new(PW_INPUT_ID))
 }
 
 /// Hairline divider with 4 px vertical air above and below (QML height 9).
@@ -1010,7 +1015,7 @@ impl Wifi {
                 }
                 self.pending_ssid = Some(ssid);
                 self.password.clear();
-                self.connect_error = false;
+                self.connect_error = None;
                 cx.remeasure();
                 return focus_password();
             }
@@ -1048,9 +1053,14 @@ impl Wifi {
                         if !self.asks_again(&ssid, used_password) {
                             return Task::none();
                         }
-                        self.ask_again(ssid, used_password);
+                        self.ask_again(ssid, used_password, err.why);
                         cx.remeasure();
-                        return if self.unclicked { Task::none() } else { focus_password() };
+                        return match err.why {
+                            _ if self.unclicked => Task::none(),
+                            // To type over it.
+                            Why::WrongPassword => Task::batch([focus_password(), select_password()]),
+                            _ => focus_password(),
+                        };
                     }
                 }
             }
@@ -1097,11 +1107,11 @@ mod tests {
         let short = heights(&wifi).0;
         assert!(short < MODAL_MIN_H, "{short}");
         wifi.pending_ssid = Some("Home".into());
-        for wrong in [false, true] {
-            wifi.connect_error = wrong;
+        for why in [None, Some(Why::WrongPassword), Some(Why::NotAllowed), Some(Why::Other)] {
+            wifi.connect_error = why;
             let (panel, prompt) = heights(&wifi);
             assert_eq!(panel, MODAL_MIN_H);
-            assert!(prompt > 100.0 && prompt < panel, "wrong {wrong}: {prompt} in {panel}");
+            assert!(prompt > 100.0 && prompt < panel, "{why:?}: {prompt} in {panel}");
         }
     }
 
@@ -1135,17 +1145,21 @@ mod tests {
     fn a_prompt_nobody_clicked_for_asks_for_the_click() {
         // A saved network whose password no longer works: seconds after the click.
         let mut wifi = Wifi::default();
-        wifi.ask_again("Home".into(), false);
-        assert!(wifi.unclicked && !wifi.connect_error && wifi.wants_keys());
+        wifi.ask_again("Home".into(), false, Why::WrongPassword);
+        assert!(wifi.unclicked && wifi.connect_error.is_none() && wifi.wants_keys());
         assert_eq!(wifi.field_hint(), "Click to type the password");
         // A wrong password typed in the prompt that is up: it has the keyboard already.
-        wifi.ask_again("Home".into(), true);
-        assert!(!wifi.unclicked && wifi.connect_error);
+        wifi.ask_again("Home".into(), true, Why::WrongPassword);
+        assert!(!wifi.unclicked && wifi.connect_error == Some(Why::WrongPassword));
         assert_eq!(wifi.field_hint(), "Password");
+        // What is no password's fault is said of a saved network too.
+        for why in [Why::NotAllowed, Why::Other] {
+            wifi.ask_again("Home".into(), false, why);
+            assert!(wifi.unclicked && wifi.connect_error == Some(why));
+        }
         // Closed, the next one starts anew.
-        wifi.ask_again("Home".into(), false);
         wifi.on_close();
-        assert!(!wifi.unclicked);
+        assert!(!wifi.unclicked && wifi.connect_error.is_none());
     }
 
     #[test]

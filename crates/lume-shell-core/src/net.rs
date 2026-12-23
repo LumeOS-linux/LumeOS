@@ -14,6 +14,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use lume_settings_core::wifi_connect::{self, Failure};
+
 use crate::dbus::{self, Changes};
 use crate::hypr::publish;
 
@@ -807,9 +809,12 @@ pub async fn is_known_ssid(ssid: &str) -> bool {
 /// Connects to a Wi-Fi network, on an explicit user action only: with a
 /// password over D-Bus, never in the arguments of a process; an open or a
 /// saved one via `nmcli device wifi connect`.
-pub async fn connect(ssid: String, password: Option<String>) -> Result<(), String> {
+pub async fn connect(ssid: String, password: Option<String>) -> Result<(), Failure> {
     if let Some(pw) = password {
-        return lume_settings_core::wifi_connect::connect(&ssid, &pw).await;
+        return wifi_connect::connect(&ssid, &pw).await;
+    }
+    if let Some(ended) = wifi_connect::connect_known(&ssid).await {
+        return ended;
     }
     let out = Command::new("nmcli")
         .args(["device", "wifi", "connect", &ssid])
@@ -821,13 +826,13 @@ pub async fn connect(ssid: String, password: Option<String>) -> Result<(), Strin
     // It gives up after 90 s, unless NetworkManager does not answer it.
     let out = tokio::time::timeout(Duration::from_secs(120), out)
         .await
-        .map_err(|_| "nmcli took too long".to_string())?
-        .map_err(|e| format!("failed to run nmcli: {e}"))?;
+        .map_err(|_| Failure::from("nmcli took too long"))?
+        .map_err(|e| Failure::from(format!("failed to run nmcli: {e}")))?;
     if out.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if stderr.is_empty() { format!("nmcli exited with {}", out.status) } else { stderr })
+        Err(if stderr.is_empty() { format!("nmcli exited with {}", out.status) } else { stderr }.into())
     }
 }
 

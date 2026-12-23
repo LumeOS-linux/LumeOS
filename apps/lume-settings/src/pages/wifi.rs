@@ -22,7 +22,7 @@ use crate::look::{Look, mix};
 use crate::sections::Section;
 use crate::widgets::{self, RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, said, sized_button, switch, text, value_row};
 use lume_settings_core::clipboard::{self, Copied, CopyError};
-use lume_settings_core::wifi_connect;
+use lume_settings_core::wifi_connect::{self, Why};
 use lume_ui::shell::button::Kind;
 use lume_ui::text::Style;
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
@@ -96,7 +96,7 @@ pub struct Page {
     password_input: Secret,
     connect_show_pw: bool,
     connecting_ssid: Option<String>,
-    connect_error: bool,
+    connect_error: Option<Why>,
     busy: bool,
     connect_gen: u64,
 
@@ -143,7 +143,8 @@ pub enum Msg {
         generation: u64,
         ssid: String,
         used_password: bool,
-        ok: bool,
+        /// Without a reason it was not tried: it has to be asked for a password first.
+        ended: Result<(), Option<Why>>,
     },
     Disconnect,
     Forget(String),
@@ -181,12 +182,12 @@ impl fmt::Debug for Msg {
             Msg::PasswordInput(_) => f.write_str("PasswordInput(<redacted>)"),
             Msg::SubmitPassword => f.write_str("SubmitPassword"),
             Msg::CancelPassword => f.write_str("CancelPassword"),
-            Msg::ConnectDone { generation, ssid, used_password, ok } => f
+            Msg::ConnectDone { generation, ssid, used_password, ended } => f
                 .debug_struct("ConnectDone")
                 .field("generation", generation)
                 .field("ssid", ssid)
                 .field("used_password", used_password)
-                .field("ok", ok)
+                .field("ended", ended)
                 .finish(),
             Msg::Disconnect => f.write_str("Disconnect"),
             Msg::Forget(n) => f.debug_tuple("Forget").field(n).finish(),
@@ -273,7 +274,7 @@ impl Page {
             password_input: Secret::default(),
             connect_show_pw: false,
             connecting_ssid: None,
-            connect_error: false,
+            connect_error: None,
             busy: false,
             connect_gen: 0,
             details_name: None,
@@ -410,16 +411,24 @@ impl Page {
                 }
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
-                self.connect_error = false;
+                self.connect_error = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
                     if wifi_connect::needs_password(&ssid).await {
-                        return Msg::ConnectDone { generation, ssid, used_password: false, ok: false };
+                        return Msg::ConnectDone { generation, ssid, used_password: false, ended: Err(None) };
+                    }
+                    if let Some(ended) = wifi_connect::connect_known(&ssid).await {
+                        if let Err(e) = &ended {
+                            log::warn!("wifi: not connected: {e}");
+                        }
+                        let ended = ended.map_err(|e| Some(e.why));
+                        return Msg::ConnectDone { generation, ssid, used_password: false, ended };
                     }
                     let ssid_run = ssid.clone();
                     let ok = tokio::task::spawn_blocking(move || wifi::connect(&ssid_run)).await.unwrap_or(false);
-                    Msg::ConnectDone { generation, ssid, used_password: false, ok }
+                    let ended = if ok { Ok(()) } else { Err(Some(Why::Other)) };
+                    Msg::ConnectDone { generation, ssid, used_password: false, ended }
                 });
             }
             Msg::PasswordInput(s) => self.password_input = Secret::new(s),
@@ -431,7 +440,7 @@ impl Page {
                 let pw = self.password_input.clone();
                 self.busy = true;
                 self.connecting_ssid = Some(ssid.clone());
-                self.connect_error = false;
+                self.connect_error = None;
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
@@ -439,41 +448,44 @@ impl Page {
                     if let Err(e) = &done {
                         log::warn!("wifi: not connected: {e}");
                     }
-                    Msg::ConnectDone { generation, ssid, used_password: true, ok: done.is_ok() }
+                    Msg::ConnectDone { generation, ssid, used_password: true, ended: done.map_err(|e| Some(e.why)) }
                 });
             }
             Msg::CancelPassword => self.begin_modal_close(),
-            Msg::ConnectDone { generation, ssid, used_password, ok } => {
+            Msg::ConnectDone { generation, ssid, used_password, ended } => {
                 if generation != self.connect_gen {
-                    if ok {
+                    if ended.is_ok() {
                         return self.trigger_refresh();
                     }
                     return Task::none();
                 }
                 self.busy = false;
                 self.connecting_ssid = None;
-                if ok {
+                let Err(why) = ended else {
                     self.pending_ssid = None;
-                    self.connect_error = false;
+                    self.connect_error = None;
                     self.connect_show_pw = false;
                     self.password_input.clear();
                     self.modal_born = None;
                     self.modal_closing = None;
                     return Task::batch([self.trigger_refresh(), refresh_after(POST_ACTION_REFRESH)]);
-                } else {
-                    let opening_fresh = self.pending_ssid.as_deref() != Some(ssid.as_str());
-                    if opening_fresh {
-                        self.password_input.clear();
-                        self.forget_copy();
-                        self.connect_show_pw = false;
-                        self.pending_ssid = Some(ssid);
-                        self.connect_error = used_password;
-                        self.modal_born = Some(Instant::now());
-                        self.modal_closing = None;
-                        return widget::text_input::focus(PASSWORD_INPUT_ID.clone());
-                    }
-                    self.connect_error = used_password || !self.password_input.is_empty();
+                };
+                // The saved one it is not: nobody typed it, and the question already asks for another.
+                self.connect_error = why.filter(|why| used_password || *why != Why::WrongPassword);
+                if self.pending_ssid.as_deref() != Some(ssid.as_str()) {
+                    self.password_input.clear();
+                    self.forget_copy();
+                    self.connect_show_pw = false;
+                    self.pending_ssid = Some(ssid);
+                    self.modal_born = Some(Instant::now());
+                    self.modal_closing = None;
                 }
+                let focus = widget::text_input::focus(PASSWORD_INPUT_ID.clone());
+                if self.connect_error == Some(Why::WrongPassword) {
+                    // To type over it.
+                    return Task::batch([focus, widget::text_input::select_all(PASSWORD_INPUT_ID.clone())]);
+                }
+                return focus;
             }
             Msg::Disconnect => {
                 if self.active.ssid.is_empty() {
@@ -609,7 +621,12 @@ impl Page {
     /// A sheet of the page as it is asked for, for a picture of it.
     #[cfg(test)]
     pub(crate) fn stage(&mut self, which: &str) {
-        self.connect_error = which == "senha-erro";
+        self.connect_error = match which {
+            "senha-erro" => Some(Why::WrongPassword),
+            "senha-permissao" => Some(Why::NotAllowed),
+            "senha-falha" => Some(Why::Other),
+            _ => None,
+        };
         self.password_input = Secret::new(if which == "senha" { String::new() } else { "not a real one".into() });
         self.pending_ssid = which.starts_with("senha").then(|| {
             if which == "senha-longa" { "CoffeeShopGuestWithoutASingleSpc".to_string() } else { "Coffee Shop Guest".to_string() }
@@ -624,7 +641,7 @@ impl Page {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.pending_ssid = None;
         self.connecting_ssid = None;
-        self.connect_error = false;
+        self.connect_error = None;
         self.connect_show_pw = false;
         self.busy = false;
         self.password_input.clear();
@@ -932,14 +949,13 @@ impl Page {
     /// The question of a password, with the words of the bar's own.
     fn password_sheet<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
         let can_connect = !self.password_input.is_empty() && !self.busy;
-        let field = lume_ui::shell::field::field(self.password_field(), self.connect_error, look.palette);
+        let field = lume_ui::shell::field::field(self.password_field(), self.connect_error == Some(Why::WrongPassword), look.palette);
         let mut col = widget::column::with_capacity(3)
             .spacing(10)
             .width(Length::Fill)
             .push(with_reveal(field.into(), self.connect_show_pw, Msg::ToggleConnectReveal, look));
-        if self.connect_error {
-            let words = "Wrong password or connection failed. Try again.";
-            col = col.push(widgets::styled::<Msg>(words, Style::Subheadline, false, look.palette.danger));
+        if let Some(why) = self.connect_error {
+            col = col.push(widgets::styled::<Msg>(why.words(), Style::Subheadline, false, look.palette.danger));
         }
         if let Some((note, bad)) = self.copy_note() {
             let ink = if bad { look.palette.danger } else { look.fg_subtle };
@@ -1022,10 +1038,15 @@ impl Page {
             .push(widget::Space::new().height(15))
             .push(field_row);
 
-        if self.connect_error {
+        if let Some(why) = self.connect_error {
+            let words = match why {
+                Why::WrongPassword => "Senha incorreta. Tente de novo.",
+                Why::NotAllowed => "Você não tem permissão para se conectar a esta rede.",
+                Why::Other => "Não foi possível conectar. Tente de novo.",
+            };
             col = col
                 .push(widget::Space::new().height(8))
-                .push(note_line("Senha incorreta ou falha ao conectar.".into(), true, look));
+                .push(note_line(words.into(), true, look));
         }
 
         if let Some((note, bad)) = self.copy_note() {
