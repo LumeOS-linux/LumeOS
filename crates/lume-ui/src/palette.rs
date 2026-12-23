@@ -1246,6 +1246,11 @@ fn readable(ink: Color, under: &[Color], least: f64, or: Color) -> Color {
     }
 }
 
+/// As light as `v`, 0 to 1.
+fn gray(v: f32) -> Color {
+    Color::from_rgb(v, v, v)
+}
+
 /// `ink` with a contrast of `least` on all of `under`: itself if it has it,
 /// else as little of the way to `whole` as it takes, or `whole`.
 fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
@@ -1380,6 +1385,7 @@ impl Palette {
     /// that takes the veil under the pointer: at `least` ([`READS`] for words,
     /// [`SEEN`] for a mark) in both, as near to itself as that lets it be.
     /// Itself on a page, but for an accent the user picked, and always in `hoje`.
+    /// Not while the row is pressed, whose veil is a little stronger.
     pub fn on_row(&self, color: Color, least: f64) -> Color {
         self.on_plates(color, &[Color::TRANSPARENT], least, true)
     }
@@ -1402,7 +1408,15 @@ impl Palette {
             Place::Sheet => self.dark && color != self.accent,
             Place::Card => !self.dark,
         };
-        if reads { self.on_plates(color, &[plate], READS, pointed) } else { self.fg }
+        if reads {
+            return self.on_plates(color, &[plate], READS, pointed);
+        }
+        if !(self.nevoa && self.picked && color == self.accent) || self.turning() {
+            return self.fg;
+        }
+        // On the plate of an accent nearly as light as the whole ink (or as
+        // dark, on the light one), a little more than that.
+        toward(self.fg, gray(self.far()), &self.under(&[plate], true), READS)
     }
 
     /// The same of an icon. On a page it is the word's, as one; over glass,
@@ -1417,28 +1431,41 @@ impl Palette {
         let picked = self.picked && color == self.accent;
         // Today's are as they are, and so are the drawing's on a page. A sheet
         // that is turning is read when it gets there.
-        let turning = self.glass.is_some_and(|g| g.tone > 0.0 && g.tone < 1.0);
-        if !self.nevoa || (!picked && (self.place == Place::Solid || turning)) {
+        if !self.nevoa || (!picked && (self.place == Place::Solid || self.turning())) {
             return color;
         }
-        let under = |ground: Color| {
-            plates.iter().flat_map(move |plate| {
-                let rest = over(ground, *plate, plate.a);
-                let veiled = over(rest, self.control.fill, self.control.fill.a);
-                [rest, if pointed || (picked && least >= READS) { veiled } else { rest }]
-            })
-        };
+        let under = self.under(plates, pointed || (picked && least >= READS));
+        if picked { readable(color, &under, least, self.fg) } else { toward(color, self.fg, &under, least) }
+    }
+
+    /// Between the two tones of the glass.
+    fn turning(&self) -> bool {
+        self.glass.is_some_and(|g| g.tone > 0.0 && g.tone < 1.0)
+    }
+
+    /// What is seen under an ink on each of `plates`, where this palette
+    /// writes, at rest and, if it is `pointed` at, under the pointer.
+    fn under(&self, plates: &[Color], pointed: bool) -> Vec<Color> {
         let page = self.sheet.solid;
         let grounds = match self.place {
             // The page, and a card on it.
             Place::Solid => vec![page, over(page, self.sheet.card_solid, self.sheet.card_solid.a)],
-            Place::Sheet | Place::Card => {
-                let sheet = self.worst_sheet();
-                vec![if self.place == Place::Card { over(sheet, self.sheet.card, self.sheet.card.a) } else { sheet }]
-            }
+            Place::Sheet => vec![self.worst_sheet()],
+            Place::Card => vec![over(self.worst_sheet(), self.sheet.card, self.sheet.card.a)],
         };
-        let under = grounds.into_iter().flat_map(under).collect::<Vec<Color>>();
-        if picked { readable(color, &under, least, self.fg) } else { toward(color, self.fg, &under, least) }
+        let on = |ground: Color| {
+            plates.iter().flat_map(move |plate| {
+                let rest = over(ground, *plate, plate.a);
+                let veiled = over(rest, self.control.fill, self.control.fill.a);
+                [rest, if pointed { veiled } else { rest }]
+            })
+        };
+        grounds.into_iter().flat_map(on).collect()
+    }
+
+    /// The end of light this theme's ink is on: 1 in the dark, 0 in the light.
+    fn far(&self) -> f32 {
+        f32::from(u8::from(self.dark))
     }
 
     /// The sheet over what it reads worst on: white under a dark one, black
@@ -1447,10 +1474,8 @@ impl Palette {
     fn worst_sheet(&self) -> Color {
         use lume_tokens::values::popup_glass::{CEILING, FLOOR};
         let bg = self.card.bg;
-        let (behind, limit) = if self.dark { (Color::WHITE, CEILING) } else { (Color::BLACK, FLOOR) };
-        let sheet = over(behind, bg, bg.a);
-        let held = encode(f64::from(limit)) as f32;
-        let held = Color::from_rgb(held, held, held);
+        let sheet = over(gray(self.far()), bg, bg.a);
+        let held = gray(encode(f64::from(if self.dark { CEILING } else { FLOOR })) as f32);
         let past = if self.dark { sheet.r > held.r } else { sheet.r < held.r };
         if past { held } else { sheet }
     }
