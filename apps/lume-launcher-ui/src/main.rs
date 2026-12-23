@@ -341,6 +341,9 @@ struct Launcher {
     surface_focused: bool,
     animations_enabled: bool,
     needs_default_refresh: bool,
+    /// What was asked before the field's last change: a shortcut with a digit
+    /// is also typed by the field.
+    before_input: String,
     list_expanded: bool,
     scale: f32,
     monitor_metrics: (f64, f32),
@@ -1806,6 +1809,7 @@ impl Application for Launcher {
                 surface_focused: false,
                 animations_enabled,
                 needs_default_refresh: false,
+                before_input: String::new(),
                 list_expanded: false,
                 scale: 1.0,
                 monitor_metrics: (1080.0, 1.0),
@@ -2037,6 +2041,7 @@ impl Application for Launcher {
                 Task::none()
             }
             Message::Input(q) => {
+                self.before_input.clone_from(&self.query);
                 if q == self.query {
                     return Task::none();
                 }
@@ -2136,11 +2141,19 @@ impl Application for Launcher {
                 if (mods.alt() || mods.logo())
                     && let keyboard::Key::Character(c) = &key
                 {
-                    match c.as_str() {
-                        "1" => return self.update(Message::SetMode(Mode::Apps)),
-                        "2" => return self.update(Message::SetMode(Mode::Files)),
-                        "3" => return self.update(Message::SetMode(Mode::Running)),
-                        _ => {}
+                    let mode = match c.as_str() {
+                        "1" => Some(Mode::Apps),
+                        "2" => Some(Mode::Files),
+                        "3" => Some(Mode::Running),
+                        _ => None,
+                    };
+                    if let Some(mode) = mode {
+                        // The field has just typed the digit too.
+                        if status == event::Status::Captured {
+                            let before = std::mem::take(&mut self.before_input);
+                            self.set_query(before);
+                        }
+                        return self.update(Message::SetMode(mode));
                     }
                 }
 
@@ -4644,6 +4657,33 @@ mod tests {
             event::Status::Ignored,
         ));
         assert_eq!(app.mode, Mode::Apps);
+    }
+
+    #[test]
+    fn a_shortcut_with_a_digit_leaves_what_was_typed_alone() {
+        for (digit, mode) in [("1", Mode::Apps), ("2", Mode::Files), ("3", Mode::Running)] {
+            for typed in ["", "gar"] {
+                let mut app = launcher_of(Mode::Files, Vec::new());
+                app.set_query(typed.into());
+                // As it comes from the field: it types the digit first.
+                let _ = app.update(Message::Input(format!("{typed}{digit}")));
+                let _ = app.update(Message::Key(
+                    keyboard::Key::Character(digit.into()),
+                    keyboard::Modifiers::ALT,
+                    event::Status::Captured,
+                ));
+                assert_eq!((app.mode, app.query.as_str()), (mode, typed));
+            }
+        }
+        // Not taken by the field: nothing was typed.
+        let mut app = launcher_of(Mode::Apps, Vec::new());
+        let _ = app.update(Message::Input("gar".into()));
+        let _ = app.update(Message::Key(
+            keyboard::Key::Character("2".into()),
+            keyboard::Modifiers::ALT,
+            event::Status::Ignored,
+        ));
+        assert_eq!((app.mode, app.query.as_str()), (Mode::Files, "gar"));
     }
 
     #[test]
