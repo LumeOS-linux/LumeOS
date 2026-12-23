@@ -790,6 +790,10 @@ fn tab_and_enter_activates_button_in_settings() {
 
     // Close modal and also verify Tab + Enter activates a bordered `category_pill` (`Windows`).
     let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::CloseNewModal)));
+    // Until it has faded away the sheet keeps the keyboard.
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::ModalTick)));
+    assert!(!b.app.pages.has_modal(Section::Shortcuts));
     let _ = b.draw();
     // From `+ New Shortcut` (3): Edit Lua (4), All (5), Windows (6).
     b.focus_next();
