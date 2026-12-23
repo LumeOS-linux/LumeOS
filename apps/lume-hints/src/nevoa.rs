@@ -91,7 +91,7 @@ fn line<'a, M: Clone + 'static>(p: &Palette, mode: &'static str, said: Vec<Eleme
         .size(Pixels(t.mode_text))
         .font(Style::Headline.font_emphasized())
         .wrapping(Wrapping::None)
-        .class(cosmic::style::Text::Color(p.fg_on_accent));
+        .class(cosmic::style::Text::Color(p.control.on_accent));
     let radius = set.label.radius;
     let mode = container(mode).center_x(MODE.width).center_y(MODE.height).class(cosmic::style::Container::Custom(
         Box::new(move |_| container::Style {
@@ -217,7 +217,7 @@ impl Draw<'_> {
                 let (x, y) = (rect.x as f32 - canvas.origin_x, rect.y as f32 - canvas.origin_y);
                 let at = Rectangle::new(Point::new(x, y), Size::new(rect.w as f32, rect.h as f32));
                 if let Some(at) = at.intersection(&Rectangle::with_size(self.size)) {
-                    self.outlined(at, t.radius, Some(p.accent_soft), (t.line_w, p.accent));
+                    self.outlined(at, t.radius, Some(p.control.chosen), (t.line_w, p.accent));
                 }
             }
         }
@@ -241,7 +241,7 @@ impl Draw<'_> {
             for pill in order {
                 let target = &targets[pill.target_index];
                 let look = if picked {
-                    Look { plate: p.accent, ink: p.fg_on_accent, line: None }
+                    Look { plate: p.accent, ink: p.control.on_accent, line: None }
                 } else if target.focused_window {
                     Look { plate: p.sheet.solid, ink: p.fg, line: Some((t.line_w, p.accent)) }
                 } else {
@@ -272,8 +272,13 @@ impl Draw<'_> {
                     for (c, second) in GRID_COL_KEYS.iter().enumerate() {
                         let cell = at(r, c);
                         let look = if picked.is_some() {
-                            self.outlined(cell.shrink(1.0), t.radius, Some(p.accent_soft), (t.cell_line_w, p.accent));
-                            Look { plate: p.accent, ink: p.fg_on_accent, line: None }
+                            self.outlined(
+                                cell.shrink(1.0),
+                                t.radius,
+                                Some(p.control.chosen),
+                                (t.cell_line_w, p.accent),
+                            );
+                            Look { plate: p.accent, ink: p.control.on_accent, line: None }
                         } else {
                             Look { plate: p.sheet.solid, ink: p.fg, line: Some((t.key_line_w, p.sheet.line)) }
                         };
@@ -294,7 +299,7 @@ impl Draw<'_> {
         };
 
         let cell = at(row, col);
-        self.outlined(cell, t.radius, Some(p.accent_soft), (t.parts_line_w, p.accent));
+        self.outlined(cell, t.radius, Some(p.control.chosen), (t.parts_line_w, p.accent));
         self.lines(cell, (SUBGRID_KEYS.len(), SUBGRID_KEYS[0].len()), t.parts_line_w, p.accent);
         let part = Size::new(cell.width / SUBGRID_KEYS[0].len() as f32, cell.height / SUBGRID_KEYS.len() as f32);
         for (r, keys) in SUBGRID_KEYS.iter().enumerate() {
@@ -303,7 +308,7 @@ impl Draw<'_> {
                     Point::new(cell.x + (c as f32 + 0.5) * part.width, cell.y + (r as f32 + 0.5) * part.height);
                 // The one the pointer is in, until it is moved from there.
                 let look = if !is_nudging && (r, c) == (1, 1) {
-                    Look { plate: p.accent, ink: p.fg_on_accent, line: None }
+                    Look { plate: p.accent, ink: p.control.on_accent, line: None }
                 } else {
                     Look { plate: p.sheet.solid, ink: p.fg, line: Some((t.key_line_w, p.accent)) }
                 };
@@ -320,7 +325,7 @@ impl Draw<'_> {
     fn cursor(&mut self, at: Point) {
         let p = self.p;
         let ring = centred(at, Size::new(CURSOR, CURSOR));
-        self.outlined(ring, CURSOR / 2.0, None, (CURSOR_HALO, p.fg_on_accent));
+        self.outlined(ring, CURSOR / 2.0, None, (CURSOR_HALO, p.control.on_accent));
         let border = Border { radius: (CURSOR / 2.0).into(), width: CURSOR_W, color: p.accent };
         self.quad(ring, border, Color::TRANSPARENT);
         let border = Border { radius: (CURSOR_DOT / 2.0).into(), ..Border::default() };
@@ -331,8 +336,8 @@ impl Draw<'_> {
         let p = self.p;
         self.over(|draw| {
             let disc = centred(at, Size::new(DRAG, DRAG));
-            draw.outlined(disc, DRAG / 2.0, Some(p.accent), (DRAG_W, p.fg_on_accent));
-            draw.word(disc.center(), "A".into(), tokens::now().hint.mode_text, p.fg_on_accent);
+            draw.outlined(disc, DRAG / 2.0, Some(p.accent), (DRAG_W, p.control.on_accent));
+            draw.word(disc.center(), "A".into(), tokens::now().hint.mode_text, p.control.on_accent);
         });
     }
 

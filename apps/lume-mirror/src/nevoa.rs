@@ -4,16 +4,18 @@
 
 use std::time::Duration;
 
-use cosmic::iced::{Alignment, Background, Color, Length, Padding, Point, Rectangle, Size};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size};
 use cosmic::widget::{self, container, mouse_area};
 use cosmic::{Apply, Element};
 use lume_ui::palette::Palette;
 use lume_ui::shell::button::{Kind, Size as Tall, button};
+use lume_ui::shell::focus;
 use lume_ui::shell::sheet::sheet;
+use lume_ui::shell::window::reach;
 use lume_ui::text::{self as ui_text, Style};
 use lume_ui::{appear, sidebar, tokens};
 
-use crate::view::{self, ICON, Notice, Press, RADIUS, Tool, Who};
+use crate::view::{self, ICON, Notice, Press, Tool, Who};
 
 /// Whether the new look is on. The one place that asks, and it goes with the
 /// old one.
@@ -28,6 +30,8 @@ const TITLE_GAP: f32 = 24.0;
 const TEXT_GAP: f32 = 6.0;
 /// Two lines, so that the buttons are where they were with one.
 const TEXT_H: f32 = 36.0;
+/// The longest name that leaves all of a text in them, in letters.
+const NAME_MOST: usize = 26;
 const BUTTONS_GAP: f32 = 20.0;
 const BUTTON_GAP: f32 = 8.0;
 /// How much of the ring is seen under what is in it.
@@ -60,7 +64,9 @@ pub fn notice<'a, M: Clone + 'static>(
             cosmic::iced::widget::stack(vec![ring(), drawn(view::icon!("phone")), arc]).into()
         }
     };
-    let (title, text) = notice.words(who);
+    // One that is too long would push the last words out.
+    let name = view::short(who.name, NAME_MOST);
+    let (title, text) = notice.words(Who { name: &name, ..who });
     let title = ui_text::text(title, Style::Title2)
         .font(cosmic::iced::Font { weight: Style::Title3.emphasized_weight(), ..Style::Title2.font() })
         .align_x(Alignment::Center)
@@ -92,11 +98,11 @@ pub fn notice<'a, M: Clone + 'static>(
     appear(block, alpha, 0.0, 1.0)
 }
 
-/// The sheet the notices are on, `share` of itself: as clear as the windows'
-/// glass is.
-pub fn plate<'a, M: 'a>(look: &Palette, share: f32) -> Element<'a, M> {
-    let all = sheet(sidebar::on_glass(look), |_| widget::Space::new().width(Length::Fill).height(Length::Fill));
-    appear(all.width(Length::Fill).corners(RADIUS), share, 0.0, 1.0)
+/// What the notices are on, `share` of itself: as clear as the windows' glass
+/// is. All of the window, with no corner and no line of its own: those are the
+/// compositor's, and two of each would show what is behind between them.
+pub fn plate<'a, M: 'a>(look: &Palette, focused: bool, share: f32) -> Element<'a, M> {
+    view::fill(Some(view::faded(sidebar::sheet(look, focused), share)), Border::default())
 }
 
 /// How high the capsules are.
@@ -130,8 +136,9 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
     // On the popups' material, where there is one.
     let p = if look.popup_opacity.is_some() { look.popup_look(look.popup_tone()) } else { *look };
     let capsule = |keys: Vec<Element<'a, M>>, p: Palette| -> Element<'a, M> {
-        let keys = widget::row::with_children(keys).align_y(Alignment::Center);
-        mouse_area(sheet(p, |_| keys).padding(PAD).menu().low()).on_press(on(Tool::Grab)).into()
+        // Some are as high as the capsule: the room is only at its ends.
+        let keys = container(widget::row::with_children(keys).align_y(Alignment::Center)).center_y(bar_h());
+        mouse_area(sheet(p, |_| keys).padding([0.0, PAD]).menu().low()).on_press(on(Tool::Grab)).into()
     };
     let t = tokens::now();
     let inked = p.on_sheet();
@@ -145,15 +152,15 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
     let mut row = vec![
         capsule(
             vec![
-                key(view::icon!("minimize"), disc, own, &inked, on(Tool::Minimize)),
-                key(view::icon!("close"), disc, closes, &inked, on(Tool::Close)),
+                key(view::icon!("minimize"), "Minimize", disc, own, &inked, on(Tool::Minimize)),
+                key(view::icon!("close"), "Close", disc, closes, &inked, on(Tool::Close)),
             ],
             p,
         ),
         widget::Space::new().width(Length::Fill).into(),
     ];
     if live {
-        let phone = |bytes, tool| key(bytes, square, own, &inked, on(tool));
+        let phone = |bytes, name, tool| key(bytes, name, square, own, &inked, on(tool));
         let rule = inked.card.divider;
         let rule = container(widget::Space::new().width(RULE.width).height(RULE.height)).class(
             cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -163,11 +170,11 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
         );
         row.push(capsule(
             vec![
-                phone(view::icon!("back"), Tool::Back),
-                phone(view::icon!("home"), Tool::Home),
-                phone(view::icon!("recents"), Tool::Recents),
+                phone(view::icon!("back"), "Back", Tool::Back),
+                phone(view::icon!("home"), "Home", Tool::Home),
+                phone(view::icon!("recents"), "Recent Apps", Tool::Recents),
                 container(rule).padding([0.0, RULE_GAP]).into(),
-                phone(view::icon!("rotate"), Tool::Rotate),
+                phone(view::icon!("rotate"), "Rotate", Tool::Rotate),
             ],
             p,
         ));
@@ -175,8 +182,8 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
     container(widget::row::with_children(row)).padding(room()).into()
 }
 
-/// A button of a capsule: as wide as it is pressed, the plate seen under the
-/// pointer, and its glyph.
+/// A button of a capsule: what of it takes the press, a square, and in the
+/// middle of that the plate seen under the pointer, and its glyph.
 #[derive(Clone, Copy)]
 struct Shape {
     reach: f32,
@@ -195,23 +202,19 @@ struct Veils {
 
 fn key<'a, M: Clone + 'static>(
     bytes: &'static [u8],
+    name: &'static str,
     shape: Shape,
     veils: Veils,
     p: &Palette,
     press: M,
 ) -> Element<'a, M> {
-    let (rest, accent) = (p.fg, p.mark());
-    let focus_w = tokens::now().control.focus_w;
-    let style = move |plate: Option<Color>, ink: Color, focused: bool| {
+    let rest = p.fg;
+    let style = move |plate: Option<Color>, ink: Color| {
         let mut s = widget::button::Style::new();
         s.background = plate.map(Background::Color);
         s.border_radius = shape.radius.into();
         s.text_color = Some(ink);
         s.icon_color = Some(ink);
-        if focused {
-            s.outline_width = focus_w;
-            s.outline_color = accent;
-        }
         s
     };
     // Its colour is the button's, which changes under the pointer.
@@ -221,13 +224,14 @@ fn key<'a, M: Clone + 'static>(
     let plate = widget::button::custom(container(glyph).center(shape.plate))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(None, rest, focused)),
-            disabled: Box::new(move |_| style(None, rest, false)),
-            hovered: Box::new(move |focused, _| style(Some(veils.hover), veils.ink, focused)),
-            pressed: Box::new(move |focused, _| style(Some(veils.pressed), veils.ink, focused)),
+            active: Box::new(move |_, _| style(None, rest)),
+            disabled: Box::new(move |_| style(None, rest)),
+            hovered: Box::new(move |_, _| style(Some(veils.hover), veils.ink)),
+            pressed: Box::new(move |_, _| style(Some(veils.pressed), veils.ink)),
         })
         .on_press(press);
-    container(plate).center_x(shape.reach).center_y(tokens::now().control.height).into()
+    // The capsules' surface has no room for a tip.
+    reach(focus::named(plate, name, shape.radius, p).no_tip(), shape.reach)
 }
 
 #[cfg(test)]
@@ -240,6 +244,30 @@ mod tests {
         let room = room();
         assert_eq!((zone.width, zone.height), (374.0, bar_h()));
         assert_eq!((zone.x + zone.width + room.right, zone.y + zone.height + room.bottom), (size.width, size.height));
+    }
+
+    #[test]
+    fn the_window_s_buttons_take_the_press_as_any_window_s_do_and_fit() {
+        assert!(tokens::now().window.button <= bar_h());
+    }
+
+    #[test]
+    fn a_long_name_leaves_the_rest_of_the_text_in_two_lines() {
+        use crate::view::Why;
+        let name = view::short("Marina and Teo's Holiday Phone in the Kitchen", NAME_MOST);
+        let who = Who { name: &name, is_kept: false, others: &[] };
+        let wide = |s: &str| ui_text::width(s, Style::Body.font(), Style::Body.size());
+        for notice in [Why::Away, Why::Shizuku, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
+            // As they are laid out: a line takes the words that fit.
+            let (_, text) = notice.words(who);
+            let mut lines = vec![String::new()];
+            for word in text.split(' ') {
+                let line = lines.last_mut().unwrap();
+                let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                if wide(&longer) <= BLOCK_W { *line = longer } else { lines.push(word.to_string()) }
+            }
+            assert!(lines.len() <= 2, "{lines:?}");
+        }
     }
 
     #[test]

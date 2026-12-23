@@ -715,7 +715,6 @@ impl cosmic::Application for App {
 
     fn view(&self) -> Element<'_, Message> {
         let fade = self.fade();
-        let opacity = sidebar::alpha(self.focused);
         self.declare_glass();
         let time = self.connecting_since.elapsed();
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
@@ -739,7 +738,7 @@ impl cosmic::Application for App {
             _ => 1.0,
         };
         if plate > 0.0 {
-            layers.insert(0, view::plate(&self.look, opacity, plate));
+            layers.insert(0, view::plate(&self.look, self.focused, plate));
         }
         if plate < 1.0 {
             layers.insert(0, view::border());
