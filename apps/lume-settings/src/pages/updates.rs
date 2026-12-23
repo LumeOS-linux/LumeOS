@@ -20,7 +20,7 @@ use lume_ui::text::{self, Style};
 use super::Ctx;
 use crate::look::Look;
 use crate::widgets::{
-    RADIUS_CTL, RADIUS_GROUP, WEIGHT_ROW, WEIGHT_TITLE, accent_button, card, card_raw, fill, group,
+    self, RADIUS_CTL, RADIUS_GROUP, WEIGHT_ROW, WEIGHT_TITLE, accent_button, card, card_raw, fill, group,
     group_flush, page, row, small_button, switch_row,
 };
 
@@ -169,6 +169,9 @@ fn reboot_task() -> Task<Msg> {
         Msg::RestartResult(res)
     })
 }
+
+/// What is asked before a restart.
+const RESTART_NOW: (&str, &str) = ("Restart now?", "Open apps will close and any unsaved work may be lost.");
 
 impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
@@ -563,17 +566,50 @@ impl Page {
         )
     }
 
+    /// The question of the restart over the page, in the new look.
+    pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        use lume_ui::shell::button::Kind;
+        if !self.modal_open() {
+            return None;
+        }
+        let cancel = self.dismissal();
+        let (title, words) = RESTART_NOW;
+        let ask = widgets::question(crate::sections::Section::Updates, title, widgets::sheet_says(words, look), look)
+            .action(widgets::sheet_button("Cancel", Kind::Neutral, cancel.clone(), look))
+            .action(widgets::sheet_button(
+                if self.rebooting { "Restarting…" } else { "Confirm Restart" },
+                Kind::Primary,
+                cancel.is_some().then_some(Msg::ConfirmRestart),
+                look,
+            ));
+        Some(widgets::sheet(ask, cancel, 1.0, look))
+    }
+
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.confirm_reboot = which == "reiniciar";
+    }
+
+    /// What Escape does: the same as Cancel, while it can.
+    pub fn dismissal(&self) -> Option<Msg> {
+        (!self.rebooting && !self.applying()).then_some(Msg::CancelRestart)
+    }
+
+    /// The question is over the page, not in its card.
+    pub fn modal_open(&self) -> bool {
+        widgets::nevoa() && self.confirm_reboot
+    }
+
     fn reboot_banner<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let asks = self.confirm_reboot && !self.modal_open();
         let tint = Color { a: 0.12, ..look.palette.danger };
         let edge = Color { a: 0.34, ..look.palette.danger };
         let icon = symbol(sym::EXCLAMATIONMARK_TRIANGLE, 18.0, WEIGHT_TITLE)
             .class(cosmic::style::Text::Color(look.palette.danger));
 
-        let (title, desc) = if self.confirm_reboot {
-            (
-                "Restart now?",
-                "Open apps will close and any unsaved work may be lost.",
-            )
+        let (title, desc) = if asks {
+            RESTART_NOW
         } else {
             (
                 "Restart required",
@@ -589,7 +625,7 @@ impl Page {
         .width(Length::Fill);
 
         let busy = self.rebooting || self.applying();
-        let controls: Element<'a, Msg> = if self.confirm_reboot {
+        let controls: Element<'a, Msg> = if asks {
             widget::row::with_children(vec![
                 small_button("Cancel", (!busy).then_some(Msg::CancelRestart), look),
                 accent_button(

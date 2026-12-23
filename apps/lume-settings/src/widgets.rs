@@ -18,6 +18,8 @@ use cosmic::widget;
 
 use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
+use lume_ui::shell::dialog::{Dialog, dialog, scrim};
+use lume_ui::text::Style;
 use lume_ui::tokens;
 
 use crate::look::Look;
@@ -895,6 +897,44 @@ pub fn small_button<'a, M: Clone + 'static>(label: &'a str, on_press: Option<M>,
     .class(button_class(look, RADIUS_ROW_CTL))
     .on_press_maybe(on_press)
     .into()
+}
+
+/// The symbol of a sheet's question: its page's own.
+const SHEET_TILE: f32 = 40.0;
+
+/// A question over the window's page, in the new look: `title`, beside the
+/// symbol of the page that asks, and what `body` says. Its buttons are
+/// [`sheet_button`]s, and [`sheet`] puts it over the page.
+pub fn question<'a, M: Clone + 'static>(
+    asks: crate::sections::Section,
+    title: impl Into<Cow<'a, str>>,
+    body: impl Into<Element<'a, M>>,
+    look: &Look,
+) -> Dialog<'a, M> {
+    dialog(title, look.palette).icon(tile(asks.info(), SHEET_TILE, 0.0, look.dark)).body(body)
+}
+
+/// `dialog` over the page, `shown` of the way in. A press outside it sends
+/// `on_away`, or nothing. Always the same widgets: a field in it keeps its
+/// state when the coming in ends.
+pub fn sheet<'a, M: Clone + 'static>(dialog: Dialog<'a, M>, on_away: Option<M>, shown: f32, look: &Look) -> Element<'a, M> {
+    widget::motion(scrim(dialog, on_away, look.palette)).opacity(shown.clamp(0.0, 1.0)).into()
+}
+
+/// A button at a sheet's foot.
+pub fn sheet_button<'a, M: Clone + 'static>(label: &'a str, kind: Kind, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    button(label, look.palette).size(ButtonSize::Large).kind(kind).on_press_maybe(on_press).into()
+}
+
+/// What a sheet says under its title, on as many lines as it takes.
+pub fn sheet_says<'a, M: 'a>(words: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
+    styled::<M>(words, Style::Callout, false, look.fg_subtle).width(Length::Fill).into()
+}
+
+/// A field of a sheet's form, its name over it.
+pub fn sheet_field<'a, M: 'a>(name: &'a str, field: impl Into<Element<'a, M>>, look: &Look) -> Element<'a, M> {
+    let name = styled::<M>(name, Style::Subheadline, false, look.fg_subtle);
+    widget::column::with_children(vec![name.into(), field.into()]).spacing(4).width(Length::Fill).into()
 }
 
 /// The column every page returns: blocks 18 px apart.

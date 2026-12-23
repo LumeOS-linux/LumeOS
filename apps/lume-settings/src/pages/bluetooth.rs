@@ -24,10 +24,13 @@ use lume_settings_core::bluetooth::{
     self as core_bt, AdapterInfo, AgentReply, DeviceIconKind, PairEvent, PairPrompt, PairResponder, PromptKind,
 };
 use lume_shell_core::bluetooth::{self as shell_bt, Known};
+use lume_ui::shell::button::Kind;
+use lume_ui::text::Style;
 
 use super::Ctx;
 use crate::look::{Look, mix};
-use crate::widgets::{RADIUS_CTL, RADIUS_GROUP, card, card_pad, group, label, page, small_button, switch, switch_row, text};
+use crate::sections::Section;
+use crate::widgets::{self, RADIUS_CTL, RADIUS_GROUP, card, card_pad, group, label, page, small_button, switch, switch_row, text};
 
 /// Upper bound waiting for BlueZ properties to reflect a completed action (Bluetooth.qml `settleWatchdog`).
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -268,6 +271,21 @@ impl Page {
         }
         self.name_input = self.adapter.alias.clone();
         read_adapter_task()
+    }
+
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.power_pending = Some(true);
+        let mac = "00:11:22:33:44:55".to_string();
+        self.forget_target = (which == "esquecer").then(|| ForgetTarget { mac: mac.clone(), name: "Travel Keyboard".into() });
+        let kind = match which {
+            "parear-pin" => Some(PromptKind::Pin),
+            "parear-mostra" => Some(PromptKind::DisplayPasskey { passkey: "123456".into(), entered: 2 }),
+            "parear-confirma" => Some(PromptKind::Confirm { passkey: "123456".into() }),
+            _ => None,
+        };
+        self.pending_prompt = kind.map(|kind| PairPrompt { id: Some(1), device_mac: mac, kind });
     }
 
     fn powered(&self) -> bool {
@@ -661,7 +679,7 @@ impl Page {
         blocks.push(widget::container(self.hero_card(powered, look)).padding(Padding { top: 6.0, ..Padding::ZERO }).into());
 
         if powered {
-            if let Some(target) = &self.forget_target {
+            if let Some(target) = self.forget_target.as_ref().filter(|_| !widgets::nevoa()) {
                 blocks.push(self.forget_card(target, look));
             }
 
@@ -671,7 +689,7 @@ impl Page {
 
             if let Some(err) = &self.pair_error {
                 blocks.push(self.pair_error_card(err, look));
-            } else if let Some(prompt) = &self.pending_prompt {
+            } else if let Some(prompt) = self.pending_prompt.as_ref().filter(|_| !widgets::nevoa()) {
                 blocks.push(self.pair_prompt_card(prompt, look));
             }
 
@@ -922,7 +940,7 @@ impl Page {
     }
 
     fn forget_card<'a>(&'a self, target: &'a ForgetTarget, look: &Look) -> Element<'a, Msg> {
-        let message = format!("\"{}\" will be unpaired. You'll have to pair it again to use it.", target.name);
+        let message = forget_words(target);
         let buttons = widget::row::with_children(vec![
             widget::Space::new().width(Length::Fill).into(),
             small_button("Cancel", Some(Msg::CancelForget), look),
@@ -942,22 +960,13 @@ impl Page {
         highlighted_card(body, look.palette.danger, look)
     }
 
-    fn pair_prompt_card<'a>(&'a self, prompt: &'a PairPrompt, look: &Look) -> Element<'a, Msg> {
-        let heading = match &prompt.kind {
-            PromptKind::Pin => "Enter PIN",
-            PromptKind::Passkey => "Enter passkey",
-            PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. } => "Enter on device",
-            PromptKind::Confirm { .. } => "Confirm passkey",
-            PromptKind::Authorize => "Authorize pairing",
-        };
-        let device_title = self.device_name(&prompt.device_mac);
-
-        let mut col = widget::column::with_capacity(6)
-            .spacing(8)
-            .width(Length::Fill)
-            .push(text::<Msg>(heading, 12.0, look.fg_subtle, Weight::Normal))
-            .push(text::<Msg>(device_title, 14.0, look.fg, Weight::Semibold).wrapping(Wrapping::None));
-
+    /// What is asked of the user, or shown to be typed on the device.
+    fn prompt_content<'a>(
+        &'a self,
+        mut col: widget::Column<'a, Msg, cosmic::Theme>,
+        prompt: &'a PairPrompt,
+        look: &Look,
+    ) -> widget::Column<'a, Msg, cosmic::Theme> {
         match &prompt.kind {
             PromptKind::DisplayPin { pincode } => {
                 col = col.push(
@@ -1057,6 +1066,76 @@ impl Page {
             }
             PromptKind::Authorize => {}
         }
+        col
+    }
+
+    /// Whether what there is can be sent, and what the button that does says.
+    fn prompt_answer(&self, prompt: &PairPrompt) -> (bool, &'static str) {
+        let can_submit = match prompt.kind {
+            PromptKind::Pin => !self.prompt_input.is_empty(),
+            PromptKind::Passkey => core_bt::parse_passkey(&self.prompt_input).is_ok(),
+            PromptKind::Confirm { .. } | PromptKind::Authorize => true,
+            _ => false,
+        };
+        let asks = matches!(prompt.kind, PromptKind::Confirm { .. } | PromptKind::Authorize);
+        (can_submit, if asks { "Confirm" } else { "OK" })
+    }
+
+    /// The questions over the page, in the new look.
+    pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        if !self.modal_open() {
+            return None;
+        }
+        match self.prompt_shown() {
+            Some(prompt) => Some(self.pair_sheet(prompt, look)),
+            None => self.forget_target.as_ref().map(|target| forget_sheet(target, look)),
+        }
+    }
+
+    pub fn modal_open(&self) -> bool {
+        widgets::nevoa() && self.powered() && (self.prompt_shown().is_some() || self.forget_target.is_some())
+    }
+
+    /// What Escape does: the same as the button that says no.
+    pub fn dismissal(&self) -> Option<Msg> {
+        match self.prompt_shown().map(|p| &p.kind) {
+            Some(PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. }) => Some(Msg::PromptDismiss),
+            Some(_) => Some(Msg::PromptCancel),
+            None => self.forget_target.as_ref().map(|_| Msg::CancelForget),
+        }
+    }
+
+    /// A failure is said in its card, before any question.
+    fn prompt_shown(&self) -> Option<&PairPrompt> {
+        self.pending_prompt.as_ref().filter(|_| self.pair_error.is_none())
+    }
+
+    /// A press outside it answers nothing: the device is waiting.
+    fn pair_sheet<'a>(&'a self, prompt: &'a PairPrompt, look: &Look) -> Element<'a, Msg> {
+        let name = widgets::styled::<Msg>(self.device_name(&prompt.device_mac), Style::Callout, false, look.fg_subtle);
+        let col = widget::column::with_capacity(4).spacing(10).width(Length::Fill).push(name);
+        let ask = widgets::question(Section::Bluetooth, prompt_heading(&prompt.kind), self.prompt_content(col, prompt, look), look);
+        let ask = if matches!(prompt.kind, PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. }) {
+            ask.action(widgets::sheet_button("Close", Kind::Neutral, Some(Msg::PromptDismiss), look))
+        } else {
+            let (can_submit, ok) = self.prompt_answer(prompt);
+            ask.action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::PromptCancel), look))
+                .action(widgets::sheet_button(ok, Kind::Primary, can_submit.then_some(Msg::PromptSubmit), look))
+        };
+        widgets::sheet(ask, None, 1.0, look)
+    }
+
+    fn pair_prompt_card<'a>(&'a self, prompt: &'a PairPrompt, look: &Look) -> Element<'a, Msg> {
+        let heading = prompt_heading(&prompt.kind);
+        let device_title = self.device_name(&prompt.device_mac);
+
+        let mut col = widget::column::with_capacity(6)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(text::<Msg>(heading, 12.0, look.fg_subtle, Weight::Normal))
+            .push(text::<Msg>(device_title, 14.0, look.fg, Weight::Semibold).wrapping(Wrapping::None));
+
+        col = self.prompt_content(col, prompt, look);
 
         let is_display = matches!(prompt.kind, PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. });
         let mut buttons = widget::row::with_capacity(3)
@@ -1067,17 +1146,7 @@ impl Page {
         if is_display {
             buttons = buttons.push(small_button("Close", Some(Msg::PromptDismiss), look));
         } else {
-            let can_submit = match prompt.kind {
-                PromptKind::Pin => !self.prompt_input.is_empty(),
-                PromptKind::Passkey => core_bt::parse_passkey(&self.prompt_input).is_ok(),
-                PromptKind::Confirm { .. } | PromptKind::Authorize => true,
-                _ => false,
-            };
-            let ok_label = if matches!(prompt.kind, PromptKind::Confirm { .. } | PromptKind::Authorize) {
-                "Confirm"
-            } else {
-                "OK"
-            };
+            let (can_submit, ok_label) = self.prompt_answer(prompt);
             buttons = buttons
                 .push(small_button("Cancel", Some(Msg::PromptCancel), look))
                 .push(accent_button(ok_label, can_submit.then_some(Msg::PromptSubmit), look));
@@ -1129,6 +1198,29 @@ impl Page {
         }
         Subscription::batch(subs)
     }
+}
+
+fn prompt_heading(kind: &PromptKind) -> &'static str {
+    match kind {
+        PromptKind::Pin => "Enter PIN",
+        PromptKind::Passkey => "Enter passkey",
+        PromptKind::DisplayPin { .. } | PromptKind::DisplayPasskey { .. } => "Enter on device",
+        PromptKind::Confirm { .. } => "Confirm passkey",
+        PromptKind::Authorize => "Authorize pairing",
+    }
+}
+
+/// The words of the bar's own question.
+fn forget_sheet<'a>(target: &'a ForgetTarget, look: &Look) -> Element<'a, Msg> {
+    let words = forget_words(target);
+    let ask = widgets::question(Section::Bluetooth, "Forget this device?", widgets::sheet_says(words, look), look)
+        .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CancelForget), look))
+        .action(widgets::sheet_button("Forget", Kind::Danger, Some(Msg::ConfirmForget), look));
+    widgets::sheet(ask, Some(Msg::CancelForget), 1.0, look)
+}
+
+fn forget_words(target: &ForgetTarget) -> String {
+    format!("\"{}\" will be unpaired. You'll have to pair it again to use it.", target.name)
 }
 
 fn symbolic_icon<'a>(path: &'static str, size: u16, color: Color) -> Element<'a, Msg> {
