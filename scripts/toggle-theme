@@ -343,6 +343,13 @@ apply_kvantum() {
 
 ours() { [[ -z $1 || $1 == Adwaita || $1 == Adwaita-dark || $1 == adw-gtk3* || $1 == KvLibadwaita* || $1 == "$LOOK"* ]]; }
 
+# Whether $1 stays in ~/.config, or in LumeOS's own folder, links followed.
+own_settings() {
+    local to
+    to=$(readlink -m -- "$1")
+    [[ $to == "$(readlink -m -- "$HOME/.config")"/* || $to == "$(readlink -m -- "$HOME/.local/share")"/lumeos/* ]]
+}
+
 apply_names() {
     local gtk now f rc=0
     gtk=$(pick_gtk_theme)
@@ -354,7 +361,13 @@ apply_names() {
         now=$(sed -n 's/^[[:space:]]*gtk-theme-name[[:space:]]*=[[:space:]]*//p' "$f" 2>/dev/null | head -1)
         [[ $now == "$gtk" ]] || ! ours "$now" || [[ ! -f $f ]] || ini_set "$f" gtk-theme-name "$gtk" || rc=1
     done
+    # Not through a link out of the user's own settings, where lume-accent-sync
+    # writes nothing of the look either: X11 programs keep the name they had.
     f="$HOME/.config/xsettingsd/xsettingsd.conf"
+    [[ $gtk != "$LOOK" ]] || own_settings "$f" || {
+        printf 'toggle-theme: %s is a link to %s: the theme named there is left alone\n' "$f" "$(readlink -m -- "$f")" >&2
+        f=/dev/null
+    }
     now=$(sed -n 's/^Net\/ThemeName "\(.*\)"$/\1/p' "$f" 2>/dev/null | head -1)
     if [[ -n $now && $now != "$gtk" ]] && ours "$now"; then
         sed "s/^Net\/ThemeName \".*\"$/Net\/ThemeName \"$gtk\"/" "$f" > "$f.tmp" && mv -f -- "$f.tmp" "$f" || rc=1

@@ -28,6 +28,10 @@ exec 9>"${XDG_RUNTIME_DIR:-/tmp}/lume-accent-sync.$UID.lock" && flock -w 20 9 ||
 # and is only ever in a folder of its own.
 ours() { [[ "$1" == */Kvantum/LumeOS/*.svg ]] || grep -qs 'lume-accent-sync' "$1"; }
 
+# Whether it was written by the look, which says so in words of its own: the
+# accent alone, of today's builds, is ours and is not the look's.
+of_the_look() { [[ "$1" == */Kvantum/LumeOS/*.svg ]] || grep -qsF 'lume-cosmic-theme --file' "$1"; }
+
 # Without a choice in LumeOS, only what LumeOS wrote is written again: these
 # files may hold one made elsewhere.
 may_write() {
@@ -196,6 +200,20 @@ keep_before() {
     return 1
 }
 
+# Whether the look's $1 (from HOME) stays in the user's own settings, with its
+# links followed: ~/.config, ~/.local/share/lumeos (LumeOS's own), and the rest
+# of ~/.local/share for what goes there.
+at_home() {
+    local to data
+    to=$(readlink -m -- "$HOME/$1")
+    data=$(readlink -m -- "$HOME/.local/share")
+    case "$1" in
+        .config/*) [[ "$to" == "$(readlink -m -- "$HOME/.config")"/* || "$to" == "$data"/lumeos/* ]] ;;
+        *) [[ "$to" == "$data"/* ]] ;;
+    esac
+}
+through_link() { at_home "$1" || echo "lume-accent-sync: $HOME/$1 is a link: it is put back in $(readlink -m -- "$HOME/$1")"; }
+
 # Everything as it was. A file that somebody else wrote since is theirs, and
 # stays; the copy of what was there before it stays too, and is said. What
 # cannot be put back keeps the copy, for the next time.
@@ -204,6 +222,7 @@ undo() {
     local path to failed=0 left=0 place name css="$HOME/$GTK4_CSS" aside
     local looks=()
     if grep -qsxF -- "$LOOK_IMPORT" "$css"; then
+        through_link "$GTK4_CSS"
         put "$css" without_look "$css" || failed=1
         # Ours alone: there was no file.
         [[ -s "$css" ]] || ! grep -qxF -- "$GTK4_CSS" "$BEFORE/absent" || rm -f -- "$css" || failed=1
@@ -213,18 +232,19 @@ undo() {
         to="$HOME/$path"
         sweep "$to"
         [[ -e "$to" ]] || continue
-        if ours "$to"; then rm -f -- "$to" || failed=1; fi
+        if of_the_look "$to"; then through_link "$path"; rm -f -- "$to" || failed=1; fi
     done < "$BEFORE/absent"
     while IFS= read -r -d '' path; do
         path=${path#"$BEFORE/files/"}
         to="$HOME/$path"
         sweep "$to"
         cmp -s -- "$BEFORE/files/$path" "$to" && continue
-        if [[ -e "$to" ]] && ! ours "$to"; then
+        if [[ -e "$to" ]] && ! of_the_look "$to"; then
             echo "lume-accent-sync: $to was written since by somebody else: it stays"
             left=1
             continue
         fi
+        through_link "$path"
         put "$to" cat "$BEFORE/files/$path" || failed=1
     done < <(find "$BEFORE/files" -type f -print0)
     rmdir "$HOME"/.local/share/themes/LumeOS/{gtk-3.0,gtk-4.0,} "$HOME/.config/Kvantum/LumeOS" 2>/dev/null || true
@@ -267,17 +287,10 @@ undo() {
 # more than an accent there, and would go with it. ~/.local/share/lumeos is
 # LumeOS's own.
 stays_home() {
-    local name path to config data
-    config=$(readlink -m -- "$HOME/.config")
-    data=$(readlink -m -- "$HOME/.local/share")
+    local name path
     while read -r name path; do
-        [[ -n "$path" ]] || continue
-        to=$(readlink -m -- "$HOME/$path")
-        case "$path" in
-            .config/*) [[ "$to" != "$config"/* && "$to" != "$data"/lumeos/* ]] || continue ;;
-            *) [[ "$to" != "$data"/* ]] || continue ;;
-        esac
-        echo "lume-accent-sync: $HOME/$path is a link to $to, outside your own settings: the look is not written, there or anywhere. For it, make $(dirname "$HOME/$path") a folder of its own" >&2
+        [[ -n "$path" ]] && ! at_home "$path" || continue
+        echo "lume-accent-sync: $HOME/$path is a link to $(readlink -m -- "$HOME/$path"), outside your own settings: the look is not written, there or anywhere. For it, make $(dirname "$HOME/$path") a folder of its own" >&2
         return 1
     done <<< "$files
 gtk.css $GTK4_CSS"
