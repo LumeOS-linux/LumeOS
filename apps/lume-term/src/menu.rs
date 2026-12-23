@@ -1559,7 +1559,7 @@ mod tests {
                     // Card position in main-window coordinates must match the in-window menu
                     // (including libcosmic's 1 px view_main border inset when unmaximized).
                     let card_left = surf_left as f32 + z.x;
-                    let card_top = surf_top as f32 + z.y;
+                    let card_y = surf_top as f32 + z.y;
                     let expected_left = win_size.width - inset - CARD_RIGHT_MARGIN - menu_w();
                     let expected_top = card_top() + inset;
                     assert!(
@@ -1567,8 +1567,8 @@ mod tests {
                         "win={win_size:?} max={maximized}: card_left {card_left} vs {expected_left}"
                     );
                     assert!(
-                        (card_top - expected_top).abs() < 1e-4,
-                        "win={win_size:?} max={maximized}: card_top {card_top} vs {expected_top}"
+                        (card_y - expected_top).abs() < 1e-4,
+                        "win={win_size:?} max={maximized}: card_top {card_y} vs {expected_top}"
                     );
                     assert!((z.width - menu_w()).abs() < 1e-4);
 
