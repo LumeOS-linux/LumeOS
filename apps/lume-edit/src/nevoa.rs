@@ -86,15 +86,16 @@ fn flat<'a, M: Clone + 'static>(
     p: &Palette,
 ) -> focus::Named<'a, M> {
     let (set, p) = (tokens::now(), *p);
-    let over = if on { p.mark() } else { p.fg };
-    let c = p.control;
-    let (hover, pressed) = if on { (c.row_on_hover, c.row_on_pressed) } else { (c.fill, c.pressed) };
+    let (c, look) = (p.control, button::Look::new(Means::Chosen, &p));
+    let rest = on.then_some(look.rest[0]);
+    let (hover, pressed) = if on { (look.hover[0], look.pressed[0]) } else { (c.fill, c.pressed) };
+    let (over, sign) = if on { (look.ink, look.icon) } else { (p.fg, p.fg) };
     let style = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(Background::Color);
         s.border_radius = set.control.radius_small.into();
         s.text_color = Some(over);
-        s.icon_color = Some(over);
+        s.icon_color = Some(sign);
         s
     };
     let button = widget::button::custom(container(content).center_x(Length::Fill).center_y(Length::Fill))
@@ -102,8 +103,8 @@ fn flat<'a, M: Clone + 'static>(
         .height(height)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(on.then_some(c.row_on))),
-            disabled: Box::new(move |_| style(on.then_some(c.row_on))),
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
             hovered: Box::new(move |_, _| style(Some(hover))),
             pressed: Box::new(move |_, _| style(Some(pressed))),
         })
@@ -111,10 +112,16 @@ fn flat<'a, M: Clone + 'static>(
     focus::named(button, name, set.control.radius_small, &p)
 }
 
+/// A symbol for [`flat`]: it is a letter of a font, and is not to be read as
+/// words are: in the accent while it is `on`.
+pub fn sign<'a, M: 'a>(symbol: text::Text<'a>, on: bool, p: &Palette) -> Element<'a, M> {
+    if on { symbol.class(ink(button::Look::new(Means::Chosen, p).icon)).into() } else { symbol.into() }
+}
+
 /// One of the bar's, its sign as heavy as Files' are there.
 fn tool<'a>(icon: Symbol, name: &'static str, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
     let side = tokens::now().control.height;
-    flat(symbol(icon, size, Style::Body.weight()).into(), name, (side, side), on, press, p).in_bar().into()
+    flat(sign(symbol(icon, size, Style::Body.weight()), on, p), name, (side, side), on, press, p).in_bar().into()
 }
 
 /// A chevron for a button, which takes no character for its icon.
