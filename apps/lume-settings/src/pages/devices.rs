@@ -111,7 +111,7 @@ pub struct Page {
     /// page, out of sight of the button.
     token_note: Option<String>,
     token_failed: bool,
-    /// The last restart found no Lume Connect here.
+    /// There is no Lume Connect here: the last read, or the last restart, said so.
     absent: bool,
     token_gen: u64,
 
@@ -200,6 +200,7 @@ pub enum Msg {
 fn empty_connect() -> LumeConnectState {
     LumeConnectState {
         daemon_running: false,
+        absent: false,
         socket_exists: false,
         relay_url: String::new(),
         token_present: false,
@@ -404,7 +405,7 @@ impl Page {
             }
             Msg::SnapshotLoaded(Some(snap)) => {
                 self.connect = snap.connect;
-                self.absent &= !self.connect.daemon_running;
+                self.absent = self.connect.absent;
                 self.syncthing = snap.syncthing;
                 self.loaded = true;
             }
@@ -460,7 +461,7 @@ impl Page {
                             Msg::ActionDone { ok: true, message: format!("{name}: {reply}"), refresh: false }
                         }
                         Ok(_) => Msg::ActionDone { ok: true, message: format!("Pinged {name}"), refresh: false },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Ping {name} failed: {e}"), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Ping {name} failed: {}", why(e)), refresh: false },
                     }
                 });
             }
@@ -599,7 +600,7 @@ impl Page {
                     match res {
                         Ok(m) if !m.trim().is_empty() => Msg::ActionDone { ok: true, message: m, refresh: false },
                         Ok(_) => Msg::ActionDone { ok: true, message: "Sent test clipboard item".into(), refresh: false },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Test clip failed: {e}"), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Test clip failed: {}", why(e)), refresh: false },
                     }
                 });
             }
@@ -871,6 +872,8 @@ impl Page {
         } else if self.connect.daemon_running {
             let sock = if self.connect.socket_exists { "Socket ready" } else { "Socket missing" };
             format!("Running · {sock} · {online_count} of {total_count} online")
+        } else if nevoa() && self.absent {
+            "Not installed".to_string()
         } else {
             widgets::said(
                 "Daemon stopped · Start or restart lumed to accept peer connections",
@@ -879,7 +882,7 @@ impl Page {
             .to_string()
         };
 
-        let hub_header = widget::row::with_children(vec![
+        let mut hub_header = widget::row::with_children(vec![
             status_dot(dot_color, 9.0),
             widget::column::with_children(vec![
                 name(widgets::said("Desktop Hub (lumed)", "Desktop Hub"), 14.0, look),
@@ -889,11 +892,16 @@ impl Page {
             .width(Length::Fill)
             .into(),
             small_button("Refresh", Some(Msg::Refresh), look),
-            small_button(if self.busy { "Restarting…" } else { "Restart" }, (!self.busy).then_some(Msg::RestartLumed), look),
         ])
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill);
+
+        // Restarting what is not here is of no use.
+        if !(nevoa() && self.absent) {
+            let label = if self.busy { "Restarting…" } else { "Restart" };
+            hub_header = hub_header.push(small_button(label, (!self.busy).then_some(Msg::RestartLumed), look));
+        }
 
         // 3-card transport priority selector
         let transport_cards: Vec<Element<'a, Msg>> = TRANSPORTS
@@ -906,7 +914,11 @@ impl Page {
 
         let transport_section = widget::column::with_children(vec![
             text::<Msg>("Transport Priority", 12.0, look.fg_subtle, Weight::Medium).into(),
-            widget::row::with_children(transport_cards).spacing(8).width(Length::Fill).into(),
+            if nevoa() {
+                crate::even_row::even_row(transport_cards, 8.0)
+            } else {
+                widget::row::with_children(transport_cards).spacing(8).width(Length::Fill).into()
+            },
         ])
         .spacing(8)
         .width(Length::Fill);
@@ -1155,7 +1167,7 @@ impl Page {
                 self.syncthing.connected_peers, self.syncthing.total_peers
             )
         } else {
-            "Syncthing daemon is stopped".to_string()
+            widgets::said("Syncthing daemon is stopped", "Syncthing is not running").to_string()
         };
 
         let pause_label = if self.syncthing.all_paused { "Resume All" } else { "Pause All" };
@@ -1291,8 +1303,9 @@ impl Page {
         self.secret_allowed = true;
         // Of no computer: there is no token here, only that there would be one.
         self.loaded = which != "parear-lendo";
-        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou" | "parear-ausente");
-        self.absent = which == "parear-ausente";
+        self.connect.daemon_running = !matches!(which, "parear-parado" | "parado" | "parear-reiniciando" | "parear-falhou" | "parear-ausente" | "ausente");
+        self.connect.absent = matches!(which, "parear-ausente" | "ausente");
+        self.absent = self.connect.absent;
         self.connect.token_present = which != "parear-sem-token";
         self.connect.relay_url = if which == "parear-sem-relay" { String::new() } else { "wss://relay.example.net".into() };
         self.busy = which == "parear-reiniciando";
@@ -1980,10 +1993,10 @@ fn step<'a>(number: &'static str, words: &'static str, does: Option<Element<'a, 
 }
 
 fn address_row<'a>(name: &'static str, at: String, look: &Look) -> Element<'a, Msg> {
-    let at = lume_ui::text::code(at, Style::Callout, false).wrapping(Wrapping::WordOrGlyph);
+    let at = styled::<Msg>(at, Style::Callout, false, look.fg).wrapping(Wrapping::WordOrGlyph);
     let lines = widget::column::with_children(vec![
         styled::<Msg>(name, Style::Subheadline, false, look.fg_subtle).into(),
-        at.class(cosmic::style::Text::Color(look.fg)).into(),
+        at.into(),
     ]);
     crate::widgets::words(lines.spacing(3).width(Length::Fill))
 }
@@ -2134,6 +2147,16 @@ fn not_restarted(why: &str) -> String {
         return format!("Restart failed: {why}");
     }
     if why.contains("lumed.service not found") { NOT_INSTALLED } else { "Lume Connect didn't start. Try again." }.into()
+}
+
+/// Why Lume Connect could not do what it was asked, in the new look in words of
+/// the user's when it did not answer; the whole of it goes to the log.
+fn why(e: String) -> String {
+    if !(nevoa() && devices::unanswered(&e)) {
+        return e;
+    }
+    log::warn!("lumed did not answer: {e}");
+    "Lume Connect didn't answer.".into()
 }
 
 /// The first row of a part, a little taller than the others, and as tall as its
@@ -2453,6 +2476,13 @@ mod tests {
         } else {
             assert_eq!(failed, format!("Restart failed: {long}"));
         }
+    }
+
+    #[test]
+    fn a_silent_lume_connect_is_said_in_words_of_the_users() {
+        let (raw, told) = ("lumed closed connection without reply", "device did not respond");
+        assert_eq!(why(raw.into()), if nevoa() { "Lume Connect didn't answer." } else { raw });
+        assert_eq!(why(told.into()), told);
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub const DIRECT_PORT: u16 = 4780;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LumeConnectState {
     pub daemon_running: bool,
+    /// systemd said it knows of no such service: there is nothing to start.
+    pub absent: bool,
     pub socket_exists: bool,
     pub relay_url: String,
     pub token_present: bool,
@@ -409,6 +411,37 @@ fn systemctl_user_active(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether a unit of the user's is running, and whether there is none of that
+/// name. Nothing is said to be missing when systemd did not answer.
+fn unit_state(unit: &str) -> (bool, bool) {
+    let said = Command::new("systemctl")
+        .args(["--user", "show", "-p", "LoadState", "-p", "ActiveState", unit])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    parse_unit_state(&said)
+}
+
+fn parse_unit_state(said: &str) -> (bool, bool) {
+    let is = |line: &str| said.lines().any(|l| l.trim() == line);
+    let running = ["active", "reloading", "refreshing"].iter().any(|s| is(&format!("ActiveState={s}")));
+    (running, !running && is("LoadState=not-found"))
+}
+
+/// Whether what went wrong is that lumed could not be asked, and not something
+/// it answered.
+pub fn unanswered(why: &str) -> bool {
+    [NO_SOCKET, NO_WRITE, NO_READ, NO_REPLY, NO_JSON].iter().any(|s| why.starts_with(s))
+}
+
+const NO_SOCKET: &str = "cannot connect to ";
+const NO_WRITE: &str = "lumed write: ";
+const NO_READ: &str = "lumed read: ";
+const NO_REPLY: &str = "lumed closed connection without reply";
+const NO_JSON: &str = "lumed invalid JSON: ";
+
 fn read_env_var(path: &PathBuf, keys: &[&str]) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     for line in raw.lines() {
@@ -432,7 +465,7 @@ fn read_env_var(path: &PathBuf, keys: &[&str]) -> Option<String> {
 fn lumed_rpc(req: &Value, timeout: Duration) -> Result<Value, String> {
     let sock = lume_socket_path();
     let mut stream = UnixStream::connect(&sock)
-        .map_err(|e| format!("cannot connect to {}: {e}", sock.display()))?;
+        .map_err(|e| format!("{NO_SOCKET}{}: {e}", sock.display()))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -440,21 +473,21 @@ fn lumed_rpc(req: &Value, timeout: Duration) -> Result<Value, String> {
     payload.push('\n');
     stream
         .write_all(payload.as_bytes())
-        .map_err(|e| format!("lumed write: {e}"))?;
+        .map_err(|e| format!("{NO_WRITE}{e}"))?;
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
         .read_line(&mut line)
-        .map_err(|e| format!("lumed read: {e}"))?;
+        .map_err(|e| format!("{NO_READ}{e}"))?;
     if n == 0 {
-        return Err("lumed closed connection without reply".into());
+        return Err(NO_REPLY.into());
     }
-    serde_json::from_str(&line).map_err(|e| format!("lumed invalid JSON: {e}"))
+    serde_json::from_str(&line).map_err(|e| format!("{NO_JSON}{e}"))
 }
 
 fn read_lume_connect(store: &Store) -> LumeConnectState {
-    let daemon_running = systemctl_user_active("lumed.service");
+    let (daemon_running, absent) = unit_state("lumed.service");
     let socket_path = lume_socket_path();
     let socket_exists = socket_path.exists();
     let relay_url = read_env_var(&lume_env_path(), &["LUME_RELAY_URL", "RELAY_URL"]).unwrap_or_default();
@@ -510,6 +543,7 @@ fn read_lume_connect(store: &Store) -> LumeConnectState {
 
     LumeConnectState {
         daemon_running,
+        absent,
         socket_exists,
         relay_url,
         token_present,
@@ -1071,6 +1105,27 @@ mod tests {
         assert_eq!(port_of("0.0.0.0:4780"), Some(4780));
         assert_eq!(port_of("[::]:5000"), Some(5000));
         assert_eq!((port_of("0.0.0.0"), port_of("0.0.0.0:0"), port_of("host:port")), (None, None, None));
+    }
+
+    #[test]
+    fn a_service_is_missing_only_when_systemd_says_so() {
+        let said = |load: &str, active: &str| parse_unit_state(&format!("LoadState={load}\nActiveState={active}\n"));
+        assert_eq!(said("loaded", "active"), (true, false));
+        assert_eq!(said("loaded", "reloading"), (true, false));
+        assert_eq!(said("loaded", "failed"), (false, false));
+        assert_eq!(said("masked", "inactive"), (false, false));
+        assert_eq!(said("not-found", "inactive"), (false, true));
+        // Its file is gone and it still runs.
+        assert_eq!(said("not-found", "active"), (true, false));
+        assert_eq!(parse_unit_state(""), (false, false));
+    }
+
+    #[test]
+    fn what_lumed_answers_is_not_taken_for_silence() {
+        for why in ["cannot connect to /run/x.sock: refused", "lumed closed connection without reply", "lumed invalid JSON: eof", "lumed read: timed out"] {
+            assert!(unanswered(why), "{why}");
+        }
+        assert!(!unanswered("device did not respond") && !unanswered("missing device id"));
     }
 
     #[test]

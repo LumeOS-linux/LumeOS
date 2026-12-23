@@ -1794,6 +1794,61 @@ fn the_rows_of_a_card_are_as_tall_as_the_tokens_say_in_the_new_look() {
     }
 }
 
+/// Cards side by side are all as tall as the tallest, wherever it is.
+#[test]
+fn the_cards_of_an_even_row_are_as_tall_as_each_other() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    for heights in [[30.0, 20.0, 20.0], [20.0, 20.0, 30.0], [20.0, 30.0, 25.0]] {
+        let card = |h: f32| {
+            let inside = cosmic::widget::container(cosmic::widget::Space::new().width(10.0).height(h)).width(cosmic::iced::Length::Fill);
+            cosmic::widget::button::custom(inside).padding(0).width(cosmic::iced::Length::Fill).into()
+        };
+        let mut row: cosmic::Element<'_, ()> = crate::even_row::even_row(heights.map(card).into(), 8.0);
+        let mut tree = Tree::new(&row);
+        let whole = row.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(316.0, 900.0)));
+        let cards: Vec<_> = whole.children().iter().map(|card| card.bounds()).collect();
+        let at = |x: f32| Rectangle { x, y: 0.0, width: 100.0, height: 30.0 };
+        assert_eq!(cards, [at(0.0), at(108.0), at(216.0)], "{heights:?}");
+        assert_eq!(whole.size(), Size::new(316.0, 30.0));
+    }
+}
+
+/// Without Lume Connect here the page does not offer to restart it, and says
+/// why; stopped, it does.
+#[test]
+fn restart_is_offered_only_when_there_is_something_to_start() {
+    use cosmic::iced::core::widget::{Id, Operation, operation::Outcome};
+    if !widgets::nevoa() {
+        return;
+    }
+    struct Words(Vec<String>);
+    impl Operation<Vec<String>> for Words {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Vec<String>>)) {
+            on(self);
+        }
+        fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
+            self.0.push(text.to_string());
+        }
+        fn finish(&self) -> Outcome<Vec<String>> {
+            Outcome::Some(self.0.clone())
+        }
+    }
+    for (which, restart, says) in [
+        ("ausente", false, "Not installed"),
+        ("parado", true, "Not running · Press Restart to connect your devices"),
+    ] {
+        let mut b = Bench::new(Section::Devices);
+        b.app.pages.stage(Section::Devices, which);
+        let _ = b.draw();
+        let words = b.operate(Words(Vec::new())).expect("the words of the window");
+        let has = |of: &str| words.iter().any(|w| w == of);
+        assert!(has(says) && has("Refresh"), "{which}: {words:?}");
+        assert_eq!(has("Restart"), restart, "{which}");
+    }
+}
+
 /// The number of a slider has its room whatever it says, so that a card's
 /// sliders end together, and one that does not fit is still on one line.
 #[test]
