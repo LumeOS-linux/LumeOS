@@ -29,6 +29,7 @@ mod icons;
 mod motion;
 mod nevoa;
 mod pager;
+mod pointer;
 mod stage;
 mod tile;
 
@@ -36,13 +37,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-static LAST_CURSOR_XY: AtomicU64 = AtomicU64::new(0);
-static DRAGGING_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Where the left button was last pressed.
-static PRESSED_XY: AtomicU64 = AtomicU64::new(0);
 /// Where the pointer was when the surface came under it: where it was clicked
 /// to open, if it was.
 static CAME_UNDER: Mutex<Option<Point>> = Mutex::new(None);
@@ -57,23 +53,6 @@ const DOUBLE_CLICK_REACH: f32 = 8.0;
 
 fn came_under() -> std::sync::MutexGuard<'static, Option<Point>> {
     CAME_UNDER.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn store_cursor(pos: Point) {
-    came_under().get_or_insert(pos);
-    let packed = ((pos.x.to_bits() as u64) << 32) | (pos.y.to_bits() as u64);
-    LAST_CURSOR_XY.store(packed, Ordering::Relaxed);
-}
-
-fn load_cursor() -> Point {
-    unpack(LAST_CURSOR_XY.load(Ordering::Relaxed))
-}
-
-fn unpack(packed: u64) -> Point {
-    Point::new(
-        f32::from_bits((packed >> 32) as u32),
-        f32::from_bits((packed & 0xFFFF_FFFF) as u32),
-    )
 }
 
 use cosmic::app::{Core, Settings, Task};
@@ -109,6 +88,7 @@ use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
 use closes::Reason;
+use pointer::InOrder;
 use motion::{Entrance, FolderMotion};
 use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
 use stage::{EntranceLayer, LayerKind, Page, PageStrip, PartCard, Uncovered, Veil, VeilPaint};
@@ -443,9 +423,12 @@ pub enum Message {
     PagesTurned,
     Pinch(f32),
     Key(keyboard::Key, keyboard::Modifiers, event::Status),
+    /// Any button, before what it says to what is under it.
+    PointerPressed(Point),
+    /// Only while the left button is held.
     PointerMoved(Point),
-    /// `carried`: let go too far from where it was pressed to be a click.
-    PointerReleased { button: mouse::Button, carried: bool },
+    /// Of a press of the left button here. `None`: the pointer is gone.
+    PointerReleased(Option<Point>),
     /// The surface has this size, and the view was made for another.
     Surface(Size),
     WindowRescaled(window::Id, f32),
@@ -654,9 +637,6 @@ impl Application for Launchpad {
                 // The part turning to another tone draws every frame of it.
                 || lume_ui::tone::turning());
 
-        let is_dragging = self.drag.is_some();
-        DRAGGING_ACTIVE.store(is_dragging, Ordering::Relaxed);
-
         Subscription::batch([
             if needs_frames {
                 lume_ui::anim::frames().map(|_| Message::Frame)
@@ -678,7 +658,19 @@ impl Application for Launchpad {
             } else {
                 Subscription::none()
             },
-            event::listen_with(heard),
+            event::listen_with(|event, status, id| match event {
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    Some(Message::Key(key, modifiers, status))
+                }
+                Event::Mouse(mouse::Event::Pinched { delta, .. }) => Some(Message::Pinch(delta)),
+                Event::Window(window::Event::Rescaled(scale)) => {
+                    Some(Message::WindowRescaled(id, scale))
+                }
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    event::wayland::Event::Layer(ev, _, layer_id),
+                )) => map_layer_event(ev, layer_id),
+                _ => None,
+            }),
         ])
     }
 
@@ -852,10 +844,7 @@ impl Application for Launchpad {
         let fg_layer = EntranceLayer::new(fg_layers, Rc::clone(&self.entrance), LayerKind::Content)
             .laid_out_for(self.surface);
 
-        stack![bg_layer, fg_layer]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        InOrder::new(stack![bg_layer, fg_layer].width(Length::Fill).height(Length::Fill)).into()
     }
 }
 
@@ -1072,6 +1061,11 @@ impl Launchpad {
                 Task::none()
             }
 
+            Message::PointerPressed(pos) => {
+                self.cursor = pos;
+                Task::none()
+            }
+
             Message::PointerMoved(pos) => {
                 self.cursor = pos;
                 let now = Instant::now();
@@ -1135,11 +1129,15 @@ impl Launchpad {
                 Task::none()
             }
 
-            Message::PointerReleased { button: mouse::Button::Left, carried } => {
+            Message::PointerReleased(at) => {
                 let Some(drag) = self.drag.take() else {
                     return Task::none();
                 };
-                if !(drag.active || carried) {
+                // With nowhere to drop it, it goes back.
+                let Some(at) = at else {
+                    return Task::none();
+                };
+                if !drag.active {
                     // Treated as a normal click!
                     match drag.payload {
                         DragPayload::GridItem { page, index, .. } => {
@@ -1182,7 +1180,7 @@ impl Launchpad {
                 } else if let DragPayload::FolderApp { folder_id, app_id, .. } = drag.payload {
                     // Dropped outside the folder modal -> immediate eject even before dwell.
                     let mb = folder::modal_bounds(self.monitor.width, self.monitor.height);
-                    if !mb.contains(load_cursor()) {
+                    if !mb.contains(at) {
                         let target_page = self.pager.page();
                         let cap = self.metrics.capacity();
                         if self.store.eject_from_folder(&folder_id, &app_id, Some(target_page), cap) {
@@ -1195,8 +1193,6 @@ impl Launchpad {
                 }
                 Task::none()
             }
-
-            Message::PointerReleased { .. } => Task::none(),
 
             Message::TilePress { page, index } => {
                 self.context_menu = None;
@@ -1224,7 +1220,7 @@ impl Launchpad {
                                 label,
                                 app_id,
                             },
-                            load_cursor(),
+                            self.cursor,
                         ));
                         return Task::none();
                     }
@@ -1295,7 +1291,7 @@ impl Launchpad {
                 });
 
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { of: app_id, position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of: app_id, position: self.cursor, entries });
                 Task::none()
             }
 
@@ -1317,7 +1313,7 @@ impl Launchpad {
                     });
                 }
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { of, position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of, position: self.cursor, entries });
                 Task::none()
             }
 
@@ -1440,7 +1436,7 @@ impl Launchpad {
                             app_id: app_id.clone(),
                             label: row.map(|r| r.name.clone()).unwrap_or(app_id),
                         },
-                        load_cursor(),
+                        self.cursor,
                     ));
                     return Task::none();
                 }
@@ -1601,7 +1597,7 @@ impl Launchpad {
             }
 
             Message::Dismiss => {
-                if self.ends_a_double_click(load_cursor(), *came_under(), Instant::now()) {
+                if self.ends_a_double_click(self.cursor, *came_under(), Instant::now()) {
                     closes::double_click("the second press");
                     return Task::none();
                 }
@@ -3754,42 +3750,6 @@ mod tests {
         let delayed_self_done = map_layer_event(event::wayland::LayerEvent::Done, id3).unwrap();
         let _ = app.on_message(delayed_self_done);
         assert_eq!(app.window, Some(id4), "delayed Done from self-close must not close reopened window");
-    }
-}
-
-/// What the program hears of the events, besides its widgets.
-fn heard(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
-    match event {
-        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-            Some(Message::Key(key, modifiers, status))
-        }
-        Event::Mouse(mouse::Event::CursorMoved { position }) => {
-            store_cursor(position);
-            if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
-                Some(Message::PointerMoved(position))
-            } else {
-                None
-            }
-        }
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-            PRESSED_XY.store(LAST_CURSOR_XY.load(Ordering::Relaxed), Ordering::Relaxed);
-            None
-        }
-        // Always: a quick click's press and release come together, and
-        // then nobody has been told yet that something is held. Nor how far
-        // it was taken, which is measured here.
-        Event::Mouse(mouse::Event::ButtonReleased(button)) => {
-            let carried = load_cursor().distance(unpack(PRESSED_XY.load(Ordering::Relaxed))) >= pager::DRAG_THRESHOLD_PX;
-            Some(Message::PointerReleased { button, carried })
-        }
-        Event::Mouse(mouse::Event::Pinched { delta, .. }) => Some(Message::Pinch(delta)),
-        Event::Window(window::Event::Rescaled(scale)) => {
-            Some(Message::WindowRescaled(id, scale))
-        }
-        Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-            event::wayland::Event::Layer(ev, _, layer_id),
-        )) => map_layer_event(ev, layer_id),
-        _ => None,
     }
 }
 

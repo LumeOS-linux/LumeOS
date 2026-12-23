@@ -32,13 +32,6 @@ struct Bench {
     deaf: bool,
 }
 
-/// The app keeps one pointer for the whole process, and the tests run side by
-/// side: taken by who needs it to stay where it was put.
-fn the_pointer() -> std::sync::MutexGuard<'static, ()> {
-    static POINTER: Mutex<()> = Mutex::new(());
-    POINTER.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Nothing here may read or write the config of whoever runs the tests.
 fn sandbox() {
     static ONCE: Once = Once::new();
@@ -122,6 +115,13 @@ impl Bench {
 
     /// [`Self::send`], and whether the view took the event for itself.
     fn tell(&mut self, event: Event) -> (Vec<Message>, RedrawRequest, event::Status) {
+        self.tell_all(&[event])
+    }
+
+    /// Events that came together, as iced_winit hands them over: all with
+    /// where the pointer is by the end, and the app hears of none before the
+    /// last.
+    fn tell_all(&mut self, events: &[Event]) -> (Vec<Message>, RedrawRequest, event::Status) {
         let mut messages = Vec::new();
         let id = self.app.window.expect("a window");
         let mut ui = UserInterface::build(
@@ -131,7 +131,7 @@ impl Bench {
             &mut self.renderer,
         );
         let (state, taken) =
-            ui.update(&[event], self.cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
+            ui.update(events, self.cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
         self.cache = ui.into_cache();
         for message in messages.iter().filter(|_| !self.deaf) {
             let _ = self.app.update(message.clone());
@@ -227,15 +227,8 @@ impl Bench {
     }
 
     fn point(&mut self, x: f32, y: f32) -> (Vec<Message>, RedrawRequest) {
-        let _pointer = the_pointer();
-        self.point_held(x, y)
-    }
-
-    /// [`Self::point`], for who has [`the_pointer`].
-    fn point_held(&mut self, x: f32, y: f32) -> (Vec<Message>, RedrawRequest) {
         let position = Point::new(x, y);
         self.cursor = mouse::Cursor::Available(position);
-        store_cursor(position);
         self.meet_the_clock();
         self.send(Event::Mouse(mouse::Event::CursorMoved { position }))
     }
@@ -246,7 +239,6 @@ impl Bench {
         let (mut sent, _) = self.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
         let (more, _) = self.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
         sent.extend(more);
-        let _ = self.app.update(Message::PointerReleased { button: mouse::Button::Left, carried: false });
         sent
     }
 
@@ -453,67 +445,111 @@ fn a_double_click_on_the_dock_leaves_it_open() {
     assert_eq!(b.app.closed, Some(Reason::Escape));
 }
 
-/// What the pointer does in one go, before the program is asked again what it
-/// listens to: pressed at `from`, let go at `to`.
-fn in_one_go(b: &mut Bench, from: (f32, f32), to: (f32, f32)) {
-    let id = b.app.window.expect("a window");
-    let hear = |event: &Event| heard(event.clone(), cosmic::iced::event::Status::Ignored, id);
-    let _pointer = the_pointer();
-    b.point_held(from.0, from.1);
-    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-    assert!(hear(&press).is_none());
-    let _ = b.send(press);
-    b.point_held(to.0, to.1);
-    let release = hear(&Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))).expect("always heard");
-    let _ = b.app.update(release);
+const PRESS: Event = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+const RELEASE: Event = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+/// A press at `from` let go at `to`, cut into what comes together: all at
+/// once, or with the press, the way or the release on its own.
+fn press_to(b: &mut Bench, from: (f32, f32), to: (f32, f32), cut: &[usize]) {
+    let moved = |(x, y): (f32, f32)| Event::Mouse(mouse::Event::CursorMoved { position: Point::new(x, y) });
+    let events = [moved(from), PRESS, moved(to), RELEASE];
+    b.meet_the_clock();
+    let mut at = 0;
+    for together in cut {
+        let events = &events[at..at + together];
+        at += together;
+        // Where it is by the end of them.
+        for event in events {
+            if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+                b.cursor = mouse::Cursor::Available(*position);
+            }
+        }
+        b.tell_all(events);
+    }
+    assert_eq!(at, events.len());
 }
 
-/// A tap's press and release may both be there before the program is asked
-/// again what it listens to: the release is heard all the same, and the app
-/// under it opens. Let go of elsewhere, it is no click.
-#[test]
-fn a_click_as_quick_as_a_tap_is_not_lost() {
+const CUTS: [&[usize]; 6] = [&[4], &[1, 3], &[2, 2], &[3, 1], &[1, 2, 1], &[1, 1, 1, 1]];
+
+fn a_bench_with_a_folder() -> (Bench, usize) {
     let mut b = Bench::new(Some("tiny-skia"));
     b.settle();
     let folder = b.app.cached_pages[0].iter().position(|item| matches!(item, LaunchpadItem::Folder { .. })).expect("a folder");
-    let other = usize::from(folder == 0);
-    let (on, off) = (b.tile(folder), b.tile(other));
-    let kept = b.app.store.pages.clone();
+    (b, folder)
+}
 
-    // Let go of over another, or just past what a hand shakes.
-    for to in [off, (on.0 + pager::DRAG_THRESHOLD_PX + 1.0, on.1)] {
-        in_one_go(&mut b, on, to);
-        assert!(b.app.open_folder.is_none() && b.app.drag.is_none() && !b.entrance_closing());
-        assert_eq!(b.app.store.pages, kept);
+/// However the events come together, what was pressed and let go of opens, and
+/// nothing else: not what it is let go over, nor what it was pressed on if it
+/// is taken away.
+#[test]
+fn a_click_is_what_was_pressed_however_it_comes() {
+    for cut in CUTS {
+        let (mut b, folder) = a_bench_with_a_folder();
+        let app = usize::from(folder == 0);
+        let (on, off) = (b.tile(folder), b.tile(app));
+        press_to(&mut b, on, (on.0 + 3.0, on.1), cut);
+        assert!(b.app.open_folder.is_some() && b.app.drag.is_none(), "a click, {cut:?}");
+
+        // From the folder to the app and from the app to the folder.
+        for (from, to) in [(on, off), (off, on), (on, (on.0 + pager::DRAG_THRESHOLD_PX + 1.0, on.1))] {
+            let (mut b, _) = a_bench_with_a_folder();
+            press_to(&mut b, from, to, cut);
+            assert!(b.app.open_folder.is_none() && b.app.drag.is_none() && !b.entrance_closing(), "{from:?} to {to:?}, {cut:?}");
+        }
     }
-    // The same, slowly enough to be followed on the way.
-    b.point(on.0, on.1);
-    let _ = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
-    let _ = b.app.update(Message::PointerMoved(Point::new(off.0, off.1)));
-    let _ = b.app.update(Message::PointerReleased { button: mouse::Button::Left, carried: true });
-    assert!(b.app.open_folder.is_none() && b.app.drag.is_none() && !b.entrance_closing());
+}
 
-    let mut b = Bench::new(Some("tiny-skia"));
-    b.settle();
-    in_one_go(&mut b, on, (on.0 + 3.0, on.1));
-    assert!(b.app.open_folder.is_some() && b.app.drag.is_none());
+/// Out of its folder in one go, an app goes to the grid, once.
+#[test]
+fn an_app_leaves_its_folder_however_it_comes() {
+    for cut in CUTS {
+        let (mut b, folder) = a_bench_with_a_folder();
+        let on = b.tile(folder);
+        press_to(&mut b, on, on, &[4]);
+        b.settle();
+        let LaunchpadItem::Folder { apps, .. } = b.app.cached_pages[0][folder].clone() else { panic!("a folder") };
+        let modal = folder::modal_bounds(W, H);
+        let in_grid = |b: &Bench| {
+            b.app.store.pages.iter().flatten().filter(|i| matches!(i, LaunchpadItem::App { id } if *id == apps[0])).count()
+        };
+        assert_eq!(in_grid(&b), 0);
+        // Its first app, wherever the folder has it.
+        let steps = |from: f32, n: usize| (0..n).map(move |i| from + 12.0 * i as f32);
+        let first = steps(modal.y + 80.0, 12).flat_map(|y| steps(modal.x + 20.0, 12).map(move |x| (x, y))).find(|&(x, y)| {
+            b.deaf = true;
+            b.point(x, y);
+            let pressed = b.send(PRESS).0;
+            b.send(RELEASE);
+            b.deaf = false;
+            pressed.iter().any(|m| matches!(m, Message::FolderTilePress { app_id, .. } if *app_id == apps[0]))
+        });
+        press_to(&mut b, first.expect("its first app"), (modal.x - 60.0, modal.y + modal.height + 40.0), cut);
+        assert_eq!(in_grid(&b), 1, "{cut:?}");
+        assert!(b.app.drag.is_none() && !b.entrance_closing());
+    }
 }
 
 /// The button that opened it, from the Dock, is let go of over a tile: that
 /// was not pressed here and opens nothing.
 #[test]
 fn a_release_of_a_press_from_elsewhere_opens_nothing() {
-    let mut b = Bench::new(Some("tiny-skia"));
-    b.settle();
-    let folder = b.app.cached_pages[0].iter().position(|item| matches!(item, LaunchpadItem::Folder { .. })).expect("a folder");
+    let (mut b, folder) = a_bench_with_a_folder();
+    let (x, y) = b.tile(folder);
+    b.cursor = mouse::Cursor::Available(Point::new(x, y));
+    let (sent, ..) = b.tell_all(&[Event::Mouse(mouse::Event::CursorMoved { position: Point::new(x, y) }), RELEASE]);
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(b.app.open_folder.is_none() && b.app.drag.is_none() && !b.entrance_closing());
+}
+
+/// Pressed, let go of and gone from the surface, all at once: it was a click.
+#[test]
+fn a_click_before_the_pointer_is_gone_counts() {
+    let (mut b, folder) = a_bench_with_a_folder();
     let (x, y) = b.tile(folder);
     b.point(x, y);
-    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
-    let id = b.app.window.expect("a window");
-    let message = heard(release.clone(), cosmic::iced::event::Status::Ignored, id).expect("always heard");
-    let _ = b.send(release);
-    let _ = b.app.update(message);
-    assert!(b.app.open_folder.is_none() && b.app.drag.is_none() && !b.entrance_closing());
+    b.cursor = mouse::Cursor::Unavailable;
+    b.tell_all(&[PRESS, RELEASE, Event::Mouse(mouse::Event::CursorLeft)]);
+    assert!(b.app.open_folder.is_some() && b.app.drag.is_none());
 }
 
 /// What is behind a card is out of Tab's way, and lets go of the focus it had
@@ -815,7 +851,6 @@ fn pictures() {
     b.settle();
     b.shoot(&dir, "3-press");
     let _ = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
-    let _ = b.app.update(Message::PointerReleased { button: mouse::Button::Left, carried: false });
     b.frame(8);
     for n in 0..8 {
         b.shoot(&dir, &format!("4-folder-{n}"));
@@ -837,7 +872,7 @@ fn pictures() {
     let (x, y) = b.tile(9);
     b.point(x, y);
     let _ = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
-    let _ = b.app.update(Message::PointerMoved(Point::new(x + 180.0, y + 60.0)));
+    let _ = b.point(x + 180.0, y + 60.0);
     b.settle();
     b.shoot(&dir, "7-drag-folder");
     b.app.drag = None;
