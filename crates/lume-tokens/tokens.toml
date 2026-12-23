@@ -566,6 +566,23 @@ focus_gap = 1.0
 # The page's corner beside a sidebar.
 page_radius = 16.0
 
+# A tab (`shell::tabs`): as wide as its name, or an equal share of its strip.
+# In `hoje` the tabs are `header_tabs`'.
+[tab]
+height = 24.0
+radius = 12.0
+pad_x = 12.0
+# Between two that share a strip, and between two in a window's bar.
+gap = 4.0
+bar_gap = 0.0
+text = 11.0
+# Its × and where that is pressed, between it and the name, and from it to
+# the edge of a tab that shares its strip.
+close = 12.0
+close_button = 20.0
+close_gap = 8.0
+close_edge = 10.0
+
 # The fade at a scrolled list's edges (`shell::edge_fade`).
 [edge_fade]
 # Default fade band height (`EdgeFade.qml`: `height: 28`).
@@ -868,6 +885,12 @@ focus_w = 2.0
 
 [nevoa.window]
 bar_h = 40.0
+
+[nevoa.tab]
+height = 26.0
+radius = 13.0
+text = 12.0
+close = 11.0
 
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }

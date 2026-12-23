@@ -101,7 +101,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         self
     }
 
-    /// The window's tabs, in the place of its title.
+    /// The window's tabs ([`crate::shell::tabs`]), in the place of its title.
     #[must_use]
     pub fn tabs(mut self, tabs: impl Into<Element<'a, M>>) -> Self {
         self.tabs = Some(tabs.into());

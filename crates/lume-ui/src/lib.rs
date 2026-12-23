@@ -340,7 +340,7 @@ fn translucent_capsule_look(dark: bool, is_chip: bool) -> glass::Look {
     look
 }
 
-fn header_tabs_inner<'a, M: Clone + 'static, F>(
+pub(crate) fn header_tabs_inner<'a, M: Clone + 'static, F>(
     tabs: Vec<HeaderTab<'a, M>>,
     edges: (f32, f32),
     max_tab_w: Option<f32>,
