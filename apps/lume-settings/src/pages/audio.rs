@@ -559,7 +559,7 @@ impl Page {
                     look,
                 );
                 widget::row::with_children(vec![
-                    radio_circle(is_default, Msg::SetDefaultSink(sink.name.clone()), look),
+                    radio_circle(is_default, sink.description.as_str(), Msg::SetDefaultSink(sink.name.clone()), look),
                     glyph(sink_glyph(kind), 18.0, look.fg),
                     widget::container(text::<Msg>(sink.description.as_str(), 13.0, look.fg, name_weight).wrapping(Wrapping::None))
                         .width(Length::Fill)
@@ -612,7 +612,7 @@ impl Page {
                     (icon_button(mic_icon, 18, toggle), name)
                 };
                 let name = widget::row::with_children(vec![
-                    radio_circle(is_default, Msg::SetDefaultSource(src.name.clone()), look),
+                    radio_circle(is_default, src.description.as_str(), Msg::SetDefaultSource(src.name.clone()), look),
                     mic,
                     widget::container(name.wrapping(Wrapping::None))
                         .width(Length::Fill)
@@ -802,9 +802,9 @@ fn mute_button<'a>(icon: Element<'a, Msg>, plate: f32, muted: bool, on_press: Op
     crate::widgets::ghost_button(icon, plate, if muted { "Unmute" } else { "Mute" }, on_press, look)
 }
 
-fn radio_circle<'a>(selected: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
+fn radio_circle<'a>(selected: bool, name: &'a str, on_press: Msg, look: &Look) -> Element<'a, Msg> {
     if nevoa() {
-        return crate::widgets::radio(selected, on_press, look);
+        return crate::widgets::radio(selected, name, on_press, look);
     }
     // macOS Tahoe borderless neutral grey radio circle with crisp centered inner dot.
     let well = if look.dark { Color::from_rgb8(0x3A, 0x3A, 0x3E) } else { Color::from_rgb8(0xE5, 0xE5, 0xE7) };
