@@ -9,6 +9,7 @@ use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::{Background, Border, Color, Length, Shadow, Vector};
 use cosmic::widget::{self, container, text};
 use lume_ui::palette::Place;
+use lume_ui::shell::button;
 use lume_ui::shell::sheet::sheet;
 use lume_ui::text::{Style, Text};
 use lume_ui::{palette, tokens};
@@ -192,7 +193,8 @@ impl Skin {
         if self.drawn {
             let c = &p.control;
             let (fill, ink) = match (on, touch) {
-                (true, _) => (c.chosen, p.accent),
+                // An accent picked in Settings goes lighter or darker until it reads.
+                (true, _) => (c.chosen, button::Look::new(button::Kind::Chosen, p).ink),
                 (_, Touch::Rest) => (Color::TRANSPARENT, p.fg),
                 (_, Touch::Over) => (c.fill_2, p.fg),
                 (_, Touch::Held) => (c.fill, p.fg),
@@ -309,6 +311,24 @@ mod tests {
         for skin in skins(true).into_iter().chain(skins(false)) {
             assert_eq!(skin.solid().a, 1.0);
             assert!(contrast(skin.look.fg, skin.solid()) >= 4.5);
+        }
+    }
+
+    /// Before: 2.9:1 on the dark bar and 4.0:1 on the light one, with the
+    /// owner's accent.
+    #[test]
+    fn drawn_the_action_in_use_reads_with_an_accent_picked_in_settings() {
+        // Its colours are only in a build of its own (LUME_VISUAL).
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
+            for dark in [true, false] {
+                let skin = Skin::of(&Look::new(dark, accent, 1.0));
+                let (plate, ink) = skin.button(true, false, Touch::Rest, 28.0);
+                let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
+                assert!(c >= 4.5, "{accent:?}, dark {dark}: {c}");
+            }
         }
     }
 
