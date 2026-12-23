@@ -30,6 +30,7 @@ mod disk;
 mod close;
 mod doc;
 mod menu;
+mod nevoa;
 mod popup;
 mod portal;
 mod recent;
@@ -186,7 +187,7 @@ pub enum Message {
     WindowWidth(window::Id, f32),
     /// The popups' material (F70): its card at the theme's polarity and
     /// Popup transparency (`popup::material_of`), None while off.
-    Material(Option<popup::Material>),
+    Material(Option<popup::Material>, Box<lume_ui::palette::Palette>),
     ContextAction(context::Edit),
     Surface(cosmic::surface::Action<Message>),
     Quit,
@@ -246,6 +247,8 @@ pub struct App {
     /// lume-comp), at the theme's polarity, None otherwise. An open popup
     /// menu draws with it as it is now (`App::popup_view`).
     material: Option<lume_ui::palette::PopupGlass>,
+    /// The shell's palette, for the set `nevoa` (`nevoa.rs`).
+    palette: lume_ui::palette::Palette,
     /// Where the right button was last pressed on the text.
     context_at: Option<iced::Point>,
     /// The main window's width.
@@ -290,6 +293,15 @@ pub struct App {
 }
 
 impl App {
+    /// The window's colours, and which of the two looks its parts have.
+    fn look(&self) -> view::Look {
+        if lume_ui::tokens::now().nevoa() {
+            view::Look::of(&self.palette, self.lights.active)
+        } else {
+            view::Look::current()
+        }
+    }
+
     fn doc(&self) -> &Doc {
         &self.docs[self.active]
     }
@@ -860,6 +872,7 @@ impl Application for App {
             menu: false,
             popup: None,
             material: None,
+            palette: lume_ui::palette::Palette::current(),
             context_at: None,
             window_width: 0.0,
             tab_motion: lume_ui::TabMotion::with_timing(0, 1, lume_ui::anim::shell_animations(), TAB_SWITCH),
@@ -914,7 +927,7 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        self.close.view(&self.docs, Message::Close)
+        self.close.view(&self.docs, &self.look(), Message::Close)
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
@@ -953,7 +966,7 @@ impl Application for App {
 
     fn view(&self) -> Element<'_, Message> {
         let doc = self.doc();
-        let look = view::Look::current();
+        let look = self.look();
         let now = Instant::now();
         let tabs: Element<'_, Message> =
             if self.docs.len() > 1 { self.tabs(&look, now) } else { widget::Space::new().into() };
@@ -1042,28 +1055,34 @@ impl Application for App {
         // Each part always has its place in the column, empty or not, so the
         // text box keeps its own, and its state with it.
         let beside = self.sidebar.width(now);
-        let column = widget::column::with_children(vec![
-            self.toolbar(&look, beside),
+        let mut page = vec![
             tabs,
             self.find.view(&self.config, &look).map(Message::Find),
             banner,
             widget::container(text).width(Length::Fill).height(Length::Fill).into(),
             self.footer(&look),
-        ]);
-        let column = widget::container(column).width(Length::Fill).height(Length::Fill);
-        let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
-        let window =
-            widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
+        ];
+        let (window, lights) = if let Some(p) = &look.nevoa {
+            // The window's buttons are in the bar.
+            (self.nevoa_window(page, &look, p, now), widget::Space::new().into())
+        } else {
+            page.insert(0, self.toolbar(&look, beside));
+            let column = widget::container(widget::column::with_children(page)).width(Length::Fill).height(Length::Fill);
+            let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
+            let window =
+                widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
+            (window.into(), self.lights(&look))
+        };
         // Always a stack, a popover on top when open: the root never changes
         // kind, so the text box keeps its state (focus) when a popover goes.
         let overlay = if self.menu {
             self.menu_view()
         } else if self.recent.is_open() {
-            self.recent.view()
+            self.recent.view(&look)
         } else {
             widget::Space::new().into()
         };
-        iced::widget::Stack::with_children(vec![window.into(), self.lights(&look), overlay])
+        iced::widget::Stack::with_children(vec![window, lights, overlay])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -1100,7 +1119,7 @@ impl Application for App {
                 _ => None,
             }),
             watch::subscription().map(Message::Watch),
-            lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette))),
+            lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette), Box::new(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ];
         if self.close.is_open() {
@@ -1429,7 +1448,8 @@ impl App {
                     self.window_width = width;
                 }
             }
-            Message::Material(material) => {
+            Message::Material(material, palette) => {
+                self.palette = *palette;
                 // An open popup menu draws with it from its next frame.
                 self.material = material.map(popup::Material::glass);
                 if material.is_none() {

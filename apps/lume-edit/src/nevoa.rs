@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! What is around the text in the set `nevoa`: the window's bar, with the
+//! document's name over its folder, the tabs in a strip of the page, the
+//! sidebar, the find bar's field, the notices, the menus and the footer. Every
+//! one is `lume_ui::shell`'s, or drawn with its tokens; which of the two looks
+//! a part has is chosen where the part is ([`Look::nevoa`]), and nowhere else.
+
+use std::borrow::Cow;
+use std::time::Instant;
+
+use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::font::Weight;
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
+use cosmic::widget::{self, container};
+use lume_ui::HeaderTab;
+use lume_ui::palette::Palette;
+use lume_ui::relief::relief;
+use lume_ui::shell::button::{self, Kind as Means, Size, button, icon_button};
+use lume_ui::shell::menu::{self, Line, menu};
+use lume_ui::shell::{dialog, side, tabs, window};
+use lume_ui::symbol::{Symbol, sym, symbol};
+use lume_ui::text::{self, Style};
+use lume_ui::tokens;
+
+use crate::context::Edit;
+use crate::menu::Toggle;
+use crate::popup::Kind;
+use crate::view::Look;
+use crate::{App, Message, find, recent, sidebar};
+
+/// Where the menu and the list of recent documents end, from the window's
+/// right edge: under the bar's own controls, before the window's.
+pub const POPOVER_X: f32 = 130.0;
+/// From the bar to the menu under it.
+const MENU_GAP: f32 = 2.0;
+/// The room at the sides of the find bar and of a notice.
+const SIDE: f32 = 14.0;
+pub const FOOTER_H: f32 = 28.0;
+const TABS_H: f32 = 36.0;
+/// The find bar's first row to the page's top, a row to the next, the last one
+/// to the text.
+const FIND_ABOVE: f32 = 3.0;
+const FIND_GAP: f32 = 6.0;
+const FIND_UNDER: f32 = 7.0;
+const FIND_BUTTONS_W: f32 = 172.0;
+const MENU_W: f32 = 280.0;
+const CONTEXT_W: f32 = 232.0;
+const RECENT_W: f32 = 320.0;
+const RECENT_LIST_H: f32 = 320.0;
+const CLOSE_W: f32 = 440.0;
+
+/// How tall the find bar is with `rows` rows.
+pub fn find_height(rows: u8) -> f32 {
+    let rows = f32::from(rows);
+    FIND_ABOVE + rows * tokens::now().field.height + (rows - 1.0) * FIND_GAP + FIND_UNDER
+}
+
+fn ink(color: Color) -> cosmic::style::Text {
+    cosmic::style::Text::Color(color)
+}
+
+fn one_line<'a>(content: impl Into<Cow<'a, str>> + 'a, style: Style, bold: bool) -> text::Text<'a> {
+    text::styled(content, style, bold).wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+}
+
+/// A line from side to side.
+fn rule<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
+    let line = p.control.line;
+    container(widget::Space::new().width(Length::Fill).height(1))
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(line)),
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// A control with nothing under it until the pointer is there, or until it is
+/// on: the bar's, and the options at a field's end.
+fn flat<'a, M: Clone + 'static>(content: Element<'a, M>, (width, height): (f32, f32), on: bool, press: M, p: &Palette) -> Element<'a, M> {
+    let (set, p) = (tokens::now(), *p);
+    let chosen = button::Look::new(Means::Chosen, &p);
+    let over = if on { chosen.ink } else { p.fg };
+    let style = move |veil: Option<Color>, focused: bool| {
+        let mut s = widget::button::Style::new();
+        s.background = if on { Some(Background::Color(chosen.rest[0])) } else { veil.map(Background::Color) };
+        s.border_radius = set.control.radius_small.into();
+        s.text_color = Some(over);
+        s.icon_color = Some(over);
+        if focused {
+            s.border_width = set.control.focus_gap;
+            s.border_color = Color::TRANSPARENT;
+            s.outline_width = set.control.focus_w;
+            s.outline_color = p.accent;
+        }
+        s
+    };
+    widget::button::custom(container(content).center_x(Length::Fill).center_y(Length::Fill))
+        .width(width)
+        .height(height)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |focused, _| style(None, focused)),
+            disabled: Box::new(move |_| style(None, false)),
+            hovered: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
+            pressed: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
+        })
+        .on_press(press)
+        .into()
+}
+
+/// One of the bar's.
+fn tool<'a>(icon: Symbol, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
+    let side = tokens::now().control.height;
+    flat(symbol(icon, size, Weight::Medium).into(), (side, side), on, press, p)
+}
+
+/// A chevron for a button, which takes no character for its icon.
+fn chevron(left: bool) -> widget::icon::Handle {
+    const LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="#2e3436" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M10 3.2L5.2 8l4.8 4.8"/></svg>"##;
+    const RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="#2e3436" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M6 3.2L10.8 8 6 12.8"/></svg>"##;
+    let mut icon = widget::icon::from_svg_bytes(if left { LEFT } else { RIGHT });
+    icon.symbolic = true;
+    icon
+}
+
+impl App {
+    /// The window: its bar from side to side, under it the sidebar and the
+    /// page, with `page`'s parts one under the other.
+    pub(crate) fn nevoa_window<'a>(&'a self, page: Vec<Element<'a, Message>>, look: &Look, p: &Palette, now: Instant) -> Element<'a, Message> {
+        let beside = self.sidebar.width(now);
+        let page = window::page(widget::column::with_children(page), beside > 0.0, p);
+        let under = widget::row::with_children(vec![self.sidebar.view(self.doc().path(), look, now), page]);
+        let bar = self.nevoa_bar(p, beside);
+        let ground = p.window.page;
+        let ink = p.fg;
+        container(widget::column::with_children(vec![bar, under.height(Length::Fill).into()]))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(ground)),
+                text_color: Some(ink),
+                icon_color: Some(ink),
+                ..Default::default()
+            })))
+            .into()
+    }
+
+    fn nevoa_bar(&self, p: &Palette, beside: f32) -> Element<'_, Message> {
+        let doc = self.doc();
+        let of_name = if self.lights.active { p.fg } else { p.fg_subtle };
+        let mut name = widget::row::with_capacity(2).push(one_line(&doc.title, Style::Body, true).class(ink(of_name)));
+        if doc.dirty {
+            name = name.push(one_line(" — Edited", Style::Body, false).class(ink(p.fg_subtle)));
+        }
+        let mut heading = widget::column::with_capacity(2).push(name);
+        if !doc.folder.is_empty() {
+            heading = heading.push(one_line(&doc.folder, Style::Subheadline, false).class(ink(p.fg_subtle)));
+        }
+        let toggle = tool(sym::SIDEBAR_LEFT, 16.0, false, Message::Sidebar(sidebar::Message::Toggle), p);
+        // Beside the sidebar, in the page's corner; without one, by the
+        // window's menu.
+        let set = &tokens::now().window;
+        let after_menu = set.pad_x + set.button + set.gap;
+        let toggle = container(toggle).padding(Padding { left: (beside + 16.0 - after_menu).max(0.0), ..Padding::ZERO });
+        let room = || widget::Space::new().width(8);
+        let menu = self.menu || self.popup_is(|k| *k == Kind::Main);
+        let tools = widget::row::with_children(vec![
+            tool(sym::PLUS, 14.0, false, Message::NewTab, p),
+            tool(sym::FOLDER, 16.0, self.recent.is_open(), Message::Recent(recent::Message::Toggle), p),
+            tool(sym::SQUARE_AND_ARROW_DOWN, 16.0, false, Message::Save, p),
+            room().into(),
+            tool(sym::MAGNIFYINGGLASS, 14.5, self.find.is_open(), Message::FindToggle, p),
+            room().into(),
+            tool(sym::ELLIPSIS, 15.0, menu, Message::MenuToggle, p),
+        ])
+        .spacing(2);
+        window::bar(self.lights, *p, |event| match event {
+            window::Event::Lights(event) => Message::Lights(event),
+            window::Event::Menu => Message::WindowMenu,
+            window::Event::Drag => Message::Drag,
+            window::Event::Zoom => Message::ToggleMaximize,
+        })
+        .maximized(self.core.window.is_maximized)
+        .start(toggle)
+        // Its title is of one line: this goes where the tabs would.
+        .tabs(container(heading).padding(Padding { left: 6.0, ..Padding::ZERO }).width(Length::Fill))
+        .end(tools)
+        .view()
+    }
+
+    pub(crate) fn nevoa_tabs(&self, p: &Palette, now: Instant) -> Element<'_, Message> {
+        let set = &tokens::now().tab;
+        let items = self.docs.iter().enumerate().map(|(i, doc)| HeaderTab {
+            label: &doc.title,
+            active: i == self.active,
+            glow: self.tab_motion.name(i, now),
+            on_select: Message::TabActivate(i),
+            on_close: Message::TabClose(i),
+        });
+        let dirty: Vec<bool> = self.docs.iter().map(|doc| doc.dirty).collect();
+        let dot = p.control.ink_3;
+        let strip = tabs::tabs(items.collect(), self.tab_motion.edges(now), *p).shared().focused(self.lights.active).wrap(move |i, tab| {
+            // At its left end, what is not saved.
+            let mark: Element<'_, Message> = if dirty.get(i) == Some(&true) { dotted(dot) } else { widget::Space::new().into() };
+            let mark = container(mark).center_y(set.height).padding(Padding { left: set.pad_x, ..Padding::ZERO });
+            cosmic::iced::widget::Stack::with_children(vec![tab, mark.into()]).width(Length::Fill).into()
+        });
+        let strip = container(strip).center_y(TABS_H - 1.0).padding([0.0, 6.0]);
+        widget::column::with_children(vec![strip.into(), rule(p)]).into()
+    }
+
+    pub(crate) fn nevoa_footer<'a>(&'a self, position: Element<'a, Message>, p: &Palette) -> Element<'a, Message> {
+        let doc = self.doc();
+        let part = |label| Element::from(one_line(label, Style::Subheadline, false).class(ink(p.fg_subtle)));
+        let row = widget::row::with_children(vec![position, part(doc.language.as_str()), part("UTF-8"), part(doc.line_ending)])
+            .spacing(16)
+            .align_y(Alignment::Center);
+        let row = container(row).center_y(FOOTER_H - 1.0).padding([0.0, 13.0]);
+        widget::column::with_children(vec![rule(p), row.into()]).into()
+    }
+
+    /// The bar's ⋯ menu, for the window or for a popup of its own.
+    pub(crate) fn nevoa_menu(&self, p: Palette) -> menu::Menu<'_, Message> {
+        let (numbers, line) = self.shows();
+        let item = |label: &'static str, key: &'static str, message: Message| -> Line<'_, Message> {
+            menu::item(label, Message::FromMenu(Box::new(message))).key(key).into()
+        };
+        let check = |label: &'static str, on: bool, toggle: Toggle| -> Line<'_, Message> {
+            menu::item(label, Message::Toggle(toggle)).checked(on).into()
+        };
+        let height = tokens::now().stepper.height;
+        let zoom = container(self.nevoa_zoom(&p)).padding([4.0, 5.0, 0.0, 5.0]);
+        menu(
+            vec![
+                menu::separator(),
+                item("New Tab", "Ctrl+T", Message::NewTab),
+                item("Open…", "Ctrl+O", Message::OpenDialog),
+                item("Save As…", "Ctrl+Shift+S", Message::SaveAsDialog),
+                menu::separator(),
+                check("Wrap Text", self.config.word_wrap, Toggle::WordWrap),
+                check("Show Line Numbers", numbers, Toggle::LineNumbers),
+                check("Highlight Current Line", line, Toggle::HighlightLine),
+            ],
+            p,
+        )
+        .above(zoom, height + 8.0)
+        .width(MENU_W)
+    }
+
+    /// Smaller, how large it is (pressed: as at first), larger.
+    fn nevoa_zoom(&self, p: &Palette) -> Element<'_, Message> {
+        let set = tokens::now();
+        let t = &set.stepper;
+        let side = (t.button, t.height);
+        let sign = |icon: widget::icon::Handle| Element::from(widget::icon::icon(icon).size(12));
+        let percent = text::emphasized(format!("{}%", self.zoom_percent()), Style::Compact).wrapping(Wrapping::None);
+        let middle = MENU_W - 2.0 * (set.menu.card_pad + 5.0) - 2.0 * t.button;
+        let row = widget::row::with_children(vec![
+            flat(sign(lume_ui::icons::remove()), side, false, Message::ZoomOut, p),
+            flat(percent.into(), (middle, t.height), false, Message::ZoomReset, p),
+            flat(sign(lume_ui::icons::add()), side, false, Message::ZoomIn, p),
+        ]);
+        relief(row, button::raised(set, p, [p.control.top, p.control.base]), t.radius).into()
+    }
+
+}
+
+/// `card` under the bar's controls, over the window: a press beside it sends
+/// `close`, one on it `nop`.
+pub fn under_bar<'a>(card: Element<'a, Message>, close: Message, nop: Message) -> Element<'a, Message> {
+    let card = widget::mouse_area(card).on_press(nop);
+    widget::mouse_area(
+        container(card)
+            .padding(Padding { top: menu_y(), right: POPOVER_X, ..Padding::ZERO })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End),
+    )
+    .on_press(close)
+    .into()
+}
+
+/// From the window's top to the menu under its bar.
+pub fn menu_y() -> f32 {
+    window::height() + MENU_GAP
+}
+
+pub fn menu_width(kind: Kind) -> f32 {
+    match kind {
+        Kind::Main => MENU_W,
+        Kind::Context { .. } => CONTEXT_W,
+    }
+}
+
+/// The text's right-click menu.
+pub fn context_menu<'a>(has_selection: bool, p: Palette) -> menu::Menu<'a, Message> {
+    let item = |label: &'static str, key: &'static str, edit: Edit, enabled: bool| -> Line<'a, Message> {
+        menu::item(label, Message::ContextAction(edit)).key(key).enabled(enabled).into()
+    };
+    menu(
+        vec![
+            item("Undo", "Ctrl+Z", Edit::Undo, true),
+            item("Redo", "Ctrl+Shift+Z", Edit::Redo, true),
+            menu::separator(),
+            item("Cut", "Ctrl+X", Edit::Cut, has_selection),
+            item("Copy", "Ctrl+C", Edit::Copy, has_selection),
+            item("Paste", "Ctrl+V", Edit::Paste, true),
+            menu::separator(),
+            item("Select All", "Ctrl+A", Edit::SelectAll, true),
+        ],
+        p,
+    )
+    .width(CONTEXT_W)
+}
+
+fn dotted<'a, M: 'a>(color: Color) -> Element<'a, M> {
+    const SIZE: f32 = 6.0;
+    container(widget::Space::new().width(SIZE).height(SIZE))
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border { radius: (SIZE / 2.0).into(), ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// What the window has to say of the document, over the text.
+pub fn notice<'a, M: Clone + 'static>(what: Cow<'a, str>, buttons: Vec<(&'a str, M)>, p: &Palette) -> Element<'a, M> {
+    let glyph = symbol(sym::EXCLAMATIONMARK_TRIANGLE, 14.0, Weight::Medium).class(ink(p.fg_subtle));
+    let mut said = dialog::notice(what, *p).icon(glyph);
+    for (label, press) in buttons {
+        said = said.action(button(label, *p).size(Size::Small).on_press(press));
+    }
+    container(said.view()).padding([6.0, SIDE]).into()
+}
+
+/// Asked before a tab with changes closes, over the window dimmed.
+pub fn close_dialog<'a, M: Clone + 'static>(body: String, [cancel, discard, save]: [M; 3], p: &Palette) -> Element<'a, M> {
+    let said = dialog::dialog("Save Changes?", *p)
+        .width(CLOSE_W)
+        .body(text::body(body).class(ink(p.fg_subtle)))
+        .leading(button("Cancel", *p).on_press(cancel))
+        .action(button("Discard", *p).kind(Means::Danger).on_press(discard))
+        .action(button("Save", *p).kind(Means::Primary).on_press(save));
+    dialog::scrim(said, None, *p)
+}
+
+/// A row of the find bar: the field, with what is in it, and its buttons.
+pub fn find_row<'a>(field: Vec<Element<'a, find::Message>>, buttons: Vec<Element<'a, find::Message>>, first: bool, p: &Palette) -> Element<'a, find::Message> {
+    let field = container(boxed(field, p)).width(Length::Fill);
+    let buttons = widget::row::with_children(buttons).spacing(8).width(FIND_BUTTONS_W).align_y(Alignment::Center);
+    container(widget::row::with_children(vec![field.into(), buttons.into()]).spacing(8).align_y(Alignment::Center))
+        .padding(Padding { top: if first { FIND_ABOVE } else { FIND_GAP }, right: SIDE, bottom: 0.0, left: SIDE })
+        .into()
+}
+
+/// A field with more than its text in it, ringed while that has the keyboard.
+fn boxed<'a, M: 'a>(parts: Vec<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
+    let t = &tokens::now().field;
+    let (fill, line) = (p.control.fill, p.control.line);
+    let row = widget::row::with_children(parts).spacing(7).align_y(Alignment::Center);
+    let field = container(row).center_y(t.height).width(Length::Fill).padding(Padding { left: t.pad_x, right: 4.0, ..Padding::ZERO }).class(
+        cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border { radius: t.radius.into(), width: t.edge_w, color: line },
+            ..Default::default()
+        })),
+    );
+    crate::chrome::ringed(field, t.radius, t.focus_w, p.accent)
+}
+
+/// An option at a field's right end.
+pub fn option<'a>(content: Element<'a, find::Message>, on: bool, press: find::Message, p: &Palette) -> Element<'a, find::Message> {
+    flat(content, (28.0, 22.0), on, press, p)
+}
+
+pub fn steps<'a>(back: Option<find::Message>, on: Option<find::Message>, p: &Palette) -> Element<'a, find::Message> {
+    let step = |left: bool, press| icon_button(chevron(left), *p).width(38.0).on_press_maybe(press).view();
+    widget::row::with_children(vec![step(true, back), step(false, on)]).spacing(4).into()
+}
+
+/// A button of the find bar, sharing the room there is with the others.
+pub fn wide_button<'a>(label: &'a str, press: Option<find::Message>, p: &Palette) -> Element<'a, find::Message> {
+    button(label, *p).width(Length::Fill).on_press_maybe(press).view()
+}
+
+/// The sidebar's list: a title over each part of it, and its places.
+pub enum Entry<'a> {
+    Title(&'a str),
+    /// `folder`: open or not; none for a file.
+    Place { label: &'a str, folder: Option<bool>, depth: usize, on: bool, press: sidebar::Message },
+}
+
+pub fn side_list<'a>(entries: Vec<Entry<'a>>, focused: bool, p: &Palette) -> Element<'a, Message> {
+    let glyph = |icon: Symbol, size: f32| symbol(icon, size, Weight::Medium).class(ink(p.fg));
+    let mut parts: Vec<Element<'a, Message>> = Vec::new();
+    let mut places: Vec<side::Item<'a, Message>> = Vec::new();
+    let flush = |places: &mut Vec<side::Item<'a, Message>>, parts: &mut Vec<Element<'a, Message>>| {
+        if !places.is_empty() {
+            parts.push(side::list(std::mem::take(places), *p));
+        }
+    };
+    for entry in entries {
+        match entry {
+            Entry::Title(title) => {
+                flush(&mut places, &mut parts);
+                let title = one_line(title, Style::Subheadline, true).class(ink(p.control.ink_3));
+                parts.push(container(title).padding([12.0, 8.0, 5.0, 8.0]).into());
+            }
+            Entry::Place { label, folder, depth, on, press } => {
+                let icon: Element<'a, Message> = match folder {
+                    Some(open) => {
+                        let arrow = glyph(if open { sym::CHEVRON_DOWN } else { sym::CHEVRON_RIGHT }, 9.0);
+                        let row = widget::row::with_capacity(2).spacing(7).align_y(Alignment::Center);
+                        row.push(container(arrow).center_x(9.0)).push(glyph(sym::FOLDER, 15.0)).into()
+                    }
+                    None => container(glyph(sym::DOC_TEXT, 15.0)).center_x(15.0).into(),
+                };
+                let level = u8::try_from(depth).unwrap_or(u8::MAX);
+                places.push(side::item(label, Message::Sidebar(press)).icon(icon).level(level).chosen(on).focused(focused));
+            }
+        }
+    }
+    flush(&mut places, &mut parts);
+    widget::column::with_children(parts).into()
+}
+
+/// The list of recent documents: the search, what it finds (`none` when that
+/// is nothing), the way to all.
+pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a recent::Entry>, none: &'static str, p: &Palette) -> Element<'a, Message> {
+    let set = tokens::now();
+    let glass = symbol(sym::MAGNIFYINGGLASS, 14.5, Weight::Medium).class(ink(p.fg_subtle));
+    let search = container(boxed(vec![glass.into(), search.into()], p)).padding([2.0, 2.0, 6.0, 2.0]);
+    let above = search.width(Length::Fill);
+    let mut lines: Vec<Line<'a, Message>> = Vec::new();
+    if entries.is_empty() {
+        lines.push(menu::note(none));
+    }
+    lines.extend(entries.into_iter().map(|entry| {
+        let item = menu::item(entry.name.as_str(), Message::Recent(recent::Message::Open(entry.path.clone())));
+        if entry.folder.is_empty() { item.into() } else { item.detail(entry.folder.as_str()).into() }
+    }));
+    lines.push(menu::separator());
+    lines.push(menu::item("Browse Files…", Message::Recent(recent::Message::Browse)).key("Ctrl+O").into());
+    menu(lines, *p).above(above, set.field.height + 8.0).scroll(RECENT_LIST_H + 2.0 * set.menu.sep_gap + set.menu.sep_h + set.menu.row_h).width(RECENT_W).view()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the bar's menus are placed by, and the find bar slides to, is what
+    /// is drawn: worked out from the tokens, of whichever set.
+    #[test]
+    fn the_menus_and_the_find_bar_are_as_tall_as_their_rows() {
+        let p = Palette::current();
+        let (with, without) = (context_menu(true, p).height(), context_menu(false, p).height());
+        assert_eq!(with, without);
+        assert!(with > 6.0 * tokens::now().menu.row_h);
+        assert_eq!(find_height(2) - find_height(1), tokens::now().field.height + FIND_GAP);
+    }
+}

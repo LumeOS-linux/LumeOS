@@ -60,15 +60,15 @@ pub fn sunken<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look, radius
     relief(content, plate, radius).into()
 }
 
-/// `content`, a field with a text input in it, ringed in the accent while the
+/// `content`, a field with a text input in it, ringed in `color` while the
 /// input has the keyboard.
-pub fn ringed<'a, M: 'a>(content: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
-    Element::new(Ringed { content: content.into(), radius })
+pub fn ringed<'a, M: 'a>(content: impl Into<Element<'a, M>>, radius: f32, width: f32, color: Color) -> Element<'a, M> {
+    Element::new(Ringed { content: content.into(), ring: Border { radius: radius.into(), width, color } })
 }
 
 struct Ringed<'a, M> {
     content: Element<'a, M>,
-    radius: f32,
+    ring: Border,
 }
 
 /// Whether a text input anywhere in `tree` has the keyboard.
@@ -139,9 +139,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Ringed<'_, M> {
         use renderer::Renderer as _;
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
         if typing(tree) {
-            let ring = Border { radius: self.radius.into(), width: 2.0, color: Color { a: 0.65, ..crate::view::ACCENT_LINE } };
             renderer.fill_quad(
-                renderer::Quad { bounds: layout.bounds(), border: ring, ..Default::default() },
+                renderer::Quad { bounds: layout.bounds(), border: self.ring, ..Default::default() },
                 Color::TRANSPARENT,
             );
         }
@@ -161,11 +160,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Ringed<'_, M> {
 
 /// What the window has to say of the document, over the text: a plate from
 /// side to side, with its buttons at the right.
-pub fn notice<'a, M: Clone + 'a>(
+pub fn notice<'a, M: Clone + 'static>(
     what: impl Into<std::borrow::Cow<'a, str>> + 'a,
     buttons: Vec<(&'a str, M)>,
     look: &Look,
 ) -> Element<'a, M> {
+    if let Some(p) = &look.nevoa {
+        return crate::nevoa::notice(what.into(), buttons, p);
+    }
     let cap = capsule_look(look);
     let glyph = symbol(sym::EXCLAMATIONMARK_TRIANGLE, ICON, Weight::Medium).class(cosmic::style::Text::Color(look.subtle));
     let what = text::body(what).class(cosmic::style::Text::Color(look.fg)).width(Length::Fill);
@@ -282,6 +284,9 @@ impl App {
 
     /// The tabs, when there is more than one.
     pub(crate) fn tabs(&self, look: &Look, now: Instant) -> Element<'_, Message> {
+        if let Some(p) = &look.nevoa {
+            return self.nevoa_tabs(p, now);
+        }
         let n = self.docs.len();
         let (left, right) = self.tab_motion.edges(now);
         let part = |units: f32| (units.max(0.0) * 1000.0).round() as u16;
@@ -333,6 +338,9 @@ impl App {
     pub(crate) fn footer(&self, look: &Look) -> Element<'_, Message> {
         let doc = self.doc();
         let subtle = look.subtle;
+        if let Some(p) = &look.nevoa {
+            return self.nevoa_footer(Element::new(Position { doc, color: subtle }), p);
+        }
         let part = |label| Element::from(one_line(label, Style::Subheadline, false, subtle).width(Length::Shrink));
         let row = widget::row::with_children(vec![
             Element::new(Position { doc, color: look.subtle }),
