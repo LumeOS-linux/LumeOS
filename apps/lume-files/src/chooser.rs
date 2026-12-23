@@ -701,7 +701,7 @@ impl ChooserState {
 
         let content = widget::column::with_capacity(3)
             .push(lume_ui::text::headline("Replace existing file?"))
-            .push(lume_ui::text::body(body).class(cosmic::style::Text::Custom(lume_ui::dim)))
+            .push(lume_ui::text::body(body).class(cosmic::style::Text::Custom(crate::look::dim)))
             .push(actions)
             .spacing(14);
 

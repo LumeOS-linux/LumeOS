@@ -20,6 +20,8 @@ pub fn nevoa() -> bool {
 }
 
 thread_local! {
+    /// Whether the window has the focus: what is chosen is quieter without it.
+    static FOCUSED: Cell<bool> = const { Cell::new(true) };
     /// Making one reads the settings: a view asks for it many times.
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
 }
@@ -36,6 +38,10 @@ pub fn palette() -> Palette {
 /// The theme, the accent or the tokens changed: it is read again.
 pub fn changed() {
     PALETTE.set(None);
+}
+
+pub fn focus(focused: bool) {
+    FOCUSED.set(focused);
 }
 
 /// The palette of a menu, which has a surface of its own: of the popups'
@@ -113,6 +119,14 @@ impl<'a> Ask<'a> {
     }
 }
 
+/// The quieter ink.
+pub fn dim(theme: &cosmic::Theme) -> cosmic::iced::widget::text::Style {
+    if nevoa() {
+        return cosmic::iced::widget::text::Style { color: Some(palette().fg_subtle), ..Default::default() };
+    }
+    lume_ui::dim(theme)
+}
+
 /// What a dialog says, quieter than its title.
 pub fn said<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     quiet(lume_ui::text::body(text))
@@ -124,10 +138,7 @@ pub fn said_small<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message
 }
 
 fn quiet(text: widget::Text<'_, cosmic::Theme, cosmic::Renderer>) -> Element<'_, Message> {
-    if nevoa() {
-        return text.class(cosmic::style::Text::Color(palette().fg_subtle)).into();
-    }
-    text.class(cosmic::style::Text::Custom(lume_ui::dim)).into()
+    text.class(cosmic::style::Text::Custom(dim)).into()
 }
 
 /// A plate inside a dialog, with what it is about.
@@ -198,6 +209,16 @@ pub fn new_button<'a>(label: impl Into<Cow<'a, str>>, act: Act, message: Option<
 
 /// A button that is only its glyph until the pointer is on it, `side` square.
 pub fn glyph_button<'a>(glyph: impl Into<Element<'a, Message>>, side: f32, message: Option<Message>) -> Element<'a, Message> {
+    glyph_button_of(glyph, side, false, message)
+}
+
+/// The same; `open` while the menu it opens is.
+pub fn glyph_button_of<'a>(
+    glyph: impl Into<Element<'a, Message>>,
+    side: f32,
+    open: bool,
+    message: Option<Message>,
+) -> Element<'a, Message> {
     let p = palette();
     let radius = lume_ui::tokens::now().control.radius_small.min(side / 2.0);
     let ink = if message.is_some() { p.fg } else { p.control.ink_3 };
@@ -216,7 +237,7 @@ pub fn glyph_button<'a>(glyph: impl Into<Element<'a, Message>>, side: f32, messa
     widget::button::custom(widget::container(glyph).center_x(side).center_y(side))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(None, focused)),
+            active: Box::new(move |focused, _| style(open.then_some(p.control.fill_2), focused)),
             disabled: Box::new(move |_| style(None, false)),
             hovered: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
             pressed: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
@@ -235,14 +256,15 @@ pub fn close_button<'a>(message: Message) -> Element<'a, Message> {
 pub fn object(chosen: bool, drop: bool, hovered: bool) -> cosmic::iced::widget::container::Style {
     use cosmic::iced::{Background, Border, Color};
     let (p, set) = (palette(), lume_ui::tokens::now());
-    let fill = match (chosen || drop, hovered) {
-        (true, _) => Some(p.control.chosen),
-        (false, true) => Some(p.control.fill),
-        (false, false) => None,
+    let fill = match (drop, chosen, hovered) {
+        (true, ..) => Some(p.control.chosen),
+        (_, true, _) => Some(if FOCUSED.get() { p.control.chosen } else { p.control.fill_2 }),
+        (_, _, true) => Some(p.control.fill),
+        _ => None,
     };
     let (width, color) = if drop {
         (DROP_RING_W, p.accent)
-    } else if chosen && p.dark {
+    } else if chosen && p.dark && FOCUSED.get() {
         (1.0, p.control.chosen_line)
     } else {
         (0.0, Color::TRANSPARENT)
@@ -252,6 +274,38 @@ pub fn object(chosen: bool, drop: bool, hovered: bool) -> cosmic::iced::widget::
         border: Border { radius: set.control.radius.into(), width, color },
         ..Default::default()
     }
+}
+
+/// The corners of an item of the folder; `today` are today's.
+pub fn object_radius(today: f32) -> f32 {
+    if nevoa() { lume_ui::tokens::now().control.radius } else { today }
+}
+
+/// The plate and the edge drawn under an item, with its hover at `hover`
+/// (0 to 1) of the way.
+pub fn item(selected: bool, hover: f32) -> Option<(cosmic::iced::Color, cosmic::iced::Border)> {
+    let style = object(selected, false, hover > 0.0);
+    let Some(cosmic::iced::Background::Color(mut fill)) = style.background else { return None };
+    if !selected {
+        fill.a *= hover;
+    }
+    Some((fill, style.border))
+}
+
+/// The plate of the place shown, and what it casts, at `opacity`; flat in a
+/// window without the focus.
+pub fn raised(opacity: f32) -> (cosmic::iced::Background, [cosmic::iced::Shadow; 2]) {
+    use cosmic::iced::{Background, Color, Gradient, Radians, Shadow, gradient::Linear};
+    let (p, set) = (palette(), lume_ui::tokens::now());
+    let faded = |c: Color| Color { a: c.a * opacity, ..c };
+    if !FOCUSED.get() {
+        return (Background::Color(faded(p.control.fill)), [Shadow::default(); 2]);
+    }
+    let down = Linear::new(Radians(std::f32::consts::PI))
+        .add_stop(0.0, faded(p.control.top))
+        .add_stop(1.0, faded(p.control.base));
+    let shadows = lume_ui::shell::button::raised(set, &p, [p.control.top, p.control.base]).shadows;
+    (Background::Gradient(Gradient::Linear(down)), shadows.map(|s| Shadow { color: faded(s.color), ..s }))
 }
 
 /// Around what a drop would go into.
@@ -293,6 +347,89 @@ pub fn field(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
 /// The same; `wrong` when what is in it is.
 pub fn field_of(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
     if nevoa() { lume_ui::shell::field::field(input, wrong, palette()) } else { input }
+}
+
+/// The bar along the window's top, over the sidebar and the folder; none in
+/// today's look, whose toolbar is over the folder.
+pub fn bar_h() -> f32 {
+    if nevoa() { lume_ui::shell::window::height() } else { 0.0 }
+}
+
+/// The strip of the tabs, when there are any.
+pub fn tabs_h() -> f32 {
+    if nevoa() { 36.0 } else { lume_ui::tokens::TAB_H + 4.0 }
+}
+
+/// What is over the folder's items before the tabs.
+pub fn over_items() -> f32 {
+    if nevoa() { 0.0 } else { lume_ui::unified::STRIP_H }
+}
+
+/// What is chosen among a few, raised in the track of its group.
+pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message: Message) -> Element<'a, Message> {
+    use lume_ui::shell::button;
+    let (p, set) = (palette(), lume_ui::tokens::now());
+    let t = &set.segmented;
+    let (radius, h) = (t.thumb_radius, t.height - 2.0 * t.gap);
+    let ink = if chosen { p.fg } else { p.fg_subtle };
+    let style = move |over: bool| {
+        let mut s = widget::button::Style::new();
+        s.border_radius = radius.into();
+        s.text_color = Some(if over { p.fg } else { ink });
+        s
+    };
+    let button = widget::button::custom(widget::container(glyph).center_x(32.0).center_y(h))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
+        .on_press(message);
+    if !chosen {
+        return button.into();
+    }
+    lume_ui::relief::relief(button, button::raised(set, &p, [p.control.top, p.control.base]), radius).into()
+}
+
+/// The track of a group of [`choice`]s.
+pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
+    let (fill, radius, gap) = (p.control.fill_2, t.radius, t.gap);
+    widget::container(widget::row::with_children(items).spacing(gap))
+        .padding(gap)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(cosmic::iced::Background::Color(fill)),
+            border: cosmic::iced::Border { radius: radius.into(), ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// A field that is not typed in yet: pressing it opens it.
+pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, message: Message) -> Element<'a, Message> {
+    let (p, t) = (palette(), &lume_ui::tokens::now().field);
+    let style = move |_: bool| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(cosmic::iced::Background::Color(p.control.fill));
+        s.border_radius = t.radius.into();
+        s.border_width = t.edge_w;
+        s.border_color = p.control.line;
+        s.text_color = Some(p.fg_subtle);
+        s
+    };
+    widget::button::custom(widget::container(content).center_y(t.height).padding([0.0, t.pad_x]))
+        .padding(0)
+        .width(width)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |focused, _| style(focused)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |focused, _| style(focused)),
+            pressed: Box::new(move |focused, _| style(focused)),
+        })
+        .on_press(message)
+        .into()
 }
 
 #[cfg(test)]

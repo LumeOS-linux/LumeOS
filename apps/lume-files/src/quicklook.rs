@@ -172,7 +172,7 @@ impl QuickLook {
         };
         let foot = lume_ui::text::subheadline(info(item))
             .wrapping(cosmic::iced::advanced::text::Wrapping::None)
-            .class(cosmic::style::Text::Custom(lume_ui::dim));
+            .class(cosmic::style::Text::Custom(crate::look::dim));
         let foot = widget::container(foot).padding([0.0, 0.0, 0.0, if new { HEAD_PAD } else { 0.0 }]);
         let content = widget::column::with_capacity(3)
             .push(head)

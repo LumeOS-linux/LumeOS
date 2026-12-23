@@ -26,6 +26,7 @@ use cosmic_files::location::Location;
 use cosmic_files::mounter::{MounterItem, MounterItems, MounterKey};
 
 use crate::Message;
+use crate::look;
 use crate::layout::Layout;
 use crate::other::{FsUsage, normalize_uri};
 use crate::tab::{Listing, network_root};
@@ -436,14 +437,25 @@ pub fn view<'a>(
                 weight: cosmic::iced::font::Weight::Semibold,
                 ..cosmic::iced::Font::DEFAULT
             };
+            let new = look::nevoa();
+            let pad = match (new, first) {
+                (true, _) => [10.0, 8.0, 3.0, 8.0],
+                (false, true) => [2.0, 0.0, 4.0, 8.0],
+                (false, false) => [14.0, 0.0, 4.0, 8.0],
+            };
+            let ink = if new {
+                cosmic::style::Text::Color(look::palette().control.ink_3)
+            } else {
+                cosmic::style::Text::Custom(crate::look::dim)
+            };
             column = column.push(
                 widget::container(
                     widget::text(section.title)
                         .size(lume_ui::text::px(11.0))
                         .font(hdr_font)
-                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                        .class(ink),
                 )
-                .padding([if first { 2.0 } else { 14.0 }, 0.0, 4.0, 8.0]),
+                .padding(pad),
             );
             row_idx += 1;
         } else if !first {
@@ -456,7 +468,7 @@ pub fn view<'a>(
             let mut el = row(place, bookmark_rename, is_active);
             if droppable && let Some(to) = drop_to(place) {
                 let key = crate::DropHover::Sidebar(row_idx);
-                el = crate::view::drop_target(el, to, key, drop_hover == Some(row_idx), ROW_RADIUS);
+                el = crate::view::drop_target(el, to, key, drop_hover == Some(row_idx), row_radius());
             }
             column = column.push(el);
             row_idx += 1;
@@ -465,10 +477,19 @@ pub fn view<'a>(
 
     // The current place's accent pill is drawn under the column and slides
     // smoothly from row to row.
-    let column = crate::motion::Plate::new(column, plate).radius(ROW_RADIUS);
-    let list = lume_ui::shell::fast_wheel::fast_wheel(widget::container(column).padding([6.0, PAD, PAD, PAD]))
+    let column = crate::motion::Plate::new(column, plate).radius(row_radius());
+    let top = if look::nevoa() { 2.0 } else { 6.0 };
+    let list = lume_ui::shell::fast_wheel::fast_wheel(widget::container(column).padding([top, PAD, PAD, PAD]))
         .locked(locked)
         .height(Length::Fill);
+    if look::nevoa() {
+        // The window's bar is over it, with the window's buttons.
+        return widget::container(list)
+            .width(width)
+            .height(Length::Fill)
+            .class(crate::view::fill(crate::chrome::sidebar_bg))
+            .into();
+    }
     let body = widget::container(
         widget::column::with_capacity(2)
             .push(
@@ -533,6 +554,15 @@ const PAD: f32 = 8.0;
 /// Compact macOS Tahoe Finder sidebar row rhythm (matches Settings `13 px` + compact icons).
 const ROW_H: f32 = 29.0;
 const ROW_RADIUS: f32 = 8.0;
+
+/// A row's height and corners, which in the new look are every sidebar's.
+fn row_h() -> f32 {
+    if look::nevoa() { lume_ui::tokens::now().side.item_h } else { ROW_H }
+}
+
+fn row_radius() -> f32 {
+    if look::nevoa() { lume_ui::tokens::now().side.radius } else { ROW_RADIUS }
+}
 const SYMBOL_W: f32 = 18.0;
 
 /// The line between sections when they have no titles.
@@ -543,7 +573,7 @@ fn separator<'a>() -> Element<'a, Message> {
             .height(1.0)
             .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
                 cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(crate::chrome::fg_a(t, 0.10))),
+                    background: Some(Background::Color(if look::nevoa() { look::palette().control.line } else { crate::chrome::fg_a(t, 0.10) })),
                     ..Default::default()
                 }
             }))),
@@ -556,7 +586,7 @@ fn separator<'a>() -> Element<'a, Message> {
 fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
     let class = if active {
         cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(t.cosmic().accent_text_color().into()),
+            color: Some(if look::nevoa() { look::palette().fg } else { t.cosmic().accent_text_color().into() }),
             ..Default::default()
         })
     } else {
@@ -604,6 +634,9 @@ fn usage_bar<'a>(ratio: f32) -> Element<'a, Message> {
         .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
             let mut track: Color = t.cosmic().on_bg_color().into();
             track.a = 0.12;
+            if look::nevoa() {
+                track = look::palette().control.fill_2;
+            }
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(track)),
                 border: Border { radius: 1.5.into(), ..Default::default() },
@@ -624,10 +657,10 @@ fn row<'a>(
     {
         let input = widget::text_input("", rename.text.as_str())
             .id(rename.id.clone())
-            .padding([2, 6])
             .on_input(Message::BookmarkRenameInput)
             .on_submit(|_| Message::BookmarkRenameSubmit)
             .width(Length::Fill);
+        let input = look::field(input).padding([2, 6]);
         let content = widget::row::with_capacity(2)
             .push(symbol(place.symbol, active))
             .push(input)
@@ -635,7 +668,7 @@ fn row<'a>(
             .align_y(Alignment::Center);
         return widget::container(content)
             .width(Length::Fill)
-            .height(ROW_H)
+            .height(row_h())
             .align_y(Alignment::Center)
             .padding([0.0, 6.0, 0.0, 10.0])
             .into();
@@ -649,7 +682,7 @@ fn row<'a>(
 
     let name_class = if active {
         cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(t.cosmic().accent_text_color().into()),
+            color: Some(if look::nevoa() { look::palette().fg } else { t.cosmic().accent_text_color().into() }),
             ..Default::default()
         })
     } else {
@@ -690,14 +723,14 @@ fn row<'a>(
         .push(label)
         .spacing(8)
         .align_y(Alignment::Center);
-    if place.usage.is_none() {
-        content = content.height(Length::Fixed(ROW_H));
+    if place.usage.is_none() || look::nevoa() {
+        content = content.height(Length::Fixed(row_h()));
     }
     if let Some((key, item)) = &place.eject {
         content = content.push(
             widget::button::custom(
                 lume_ui::symbol::symbol(sf("eject"), 12.0, cosmic::iced::font::Weight::Normal)
-                    .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                    .class(cosmic::style::Text::Custom(crate::look::dim)),
             )
                 .padding([2.0, 4.0])
                 .class(lume_ui::flat_class(0.0, 6.0))
@@ -708,7 +741,7 @@ fn row<'a>(
     let button = widget::button::custom(content)
         .width(Length::Fill)
         .padding([0.0, 8.0, 0.0, 8.0])
-        .class(crate::chrome::flat(false, ROW_RADIUS))
+        .class(crate::chrome::flat(false, row_radius()))
         .on_press(on_press);
 
     if let Some(bm_path) = &place.bookmark {

@@ -1177,7 +1177,7 @@ impl Ops {
                     let notice = widget::row::with_capacity(2)
                         .push(
                             lume_ui::text::subheadline("Closing when finished…")
-                                .class(cosmic::style::Text::Custom(lume_ui::dim))
+                                .class(cosmic::style::Text::Custom(crate::look::dim))
                                 .width(Length::Fill),
                         )
                         .push(look::small_button("Keep Open", false, Message::ClosePromptDismiss))
@@ -1195,7 +1195,7 @@ impl Ops {
                     let notice = widget::row::with_capacity(1)
                         .push(
                             lume_ui::text::subheadline(label)
-                                .class(cosmic::style::Text::Custom(lume_ui::dim))
+                                .class(cosmic::style::Text::Custom(crate::look::dim))
                                 .width(Length::Fill),
                         )
                         .align_y(Alignment::Center);
@@ -1209,7 +1209,7 @@ impl Ops {
                         lume_ui::text::subheadline(
                             "No progress — force closing may leave partial files.",
                         )
-                        .class(cosmic::style::Text::Custom(lume_ui::dim))
+                        .class(cosmic::style::Text::Custom(crate::look::dim))
                         .width(Length::Fill),
                     )
                     .push(look::small_button("Close Anyway", true, Message::CloseForceExit))
@@ -1238,6 +1238,10 @@ impl Ops {
                     ..Default::default()
                 }
             })));
+        if look::nevoa() {
+            let body = body.class(crate::view::fill(crate::view::content_bg));
+            return Some(widget::column::with_capacity(2).push(look::rule()).push(body).width(Length::Fill).into());
+        }
         Some(
             widget::column::with_capacity(2)
                 .push(widget::divider::horizontal::light())

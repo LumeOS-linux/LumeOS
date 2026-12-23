@@ -562,7 +562,7 @@ fn prop_row<'a>(label: &'static str, value: String) -> Element<'a, Message> {
     widget::row::with_capacity(2)
         .push(
             lume_ui::text::body(label)
-                .class(cosmic::style::Text::Custom(lume_ui::dim))
+                .class(cosmic::style::Text::Custom(crate::look::dim))
                 .width(Length::Fixed(LABEL_W)),
         )
         .push(

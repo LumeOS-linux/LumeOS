@@ -1615,6 +1615,7 @@ impl App {
             Message::WindowFocus(id, focused) => {
                 if self.core.main_window_id() == Some(id) {
                     self.focused = focused;
+                    look::focus(focused);
                     // Keys let go elsewhere are never told here. Not in the
                     // middle of our drag: the drop moves the keyboard to the
                     // window it lands on before that one asks for our data,
@@ -3704,12 +3705,12 @@ impl App {
                     match m.kind {
                         menu::Kind::View => {
                             let right = self.view_menu_right().round() as i32;
-                            let y = (lume_ui::unified::STRIP_H - 6.0).round() as i32;
+                            let y = (if look::nevoa() { look::bar_h() } else { lume_ui::unified::STRIP_H } - 6.0).round() as i32;
                             (w, h, iced::Rectangle { x: right, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomLeft, (0, 6))
                         }
                         menu::Kind::Folder => {
                             let right = self.folder_menu_right().round() as i32;
-                            let y = (lume_ui::unified::STRIP_H - 6.0).round() as i32;
+                            let y = (if look::nevoa() { look::bar_h() } else { lume_ui::unified::STRIP_H } - 6.0).round() as i32;
                             (w, h, iced::Rectangle { x: right, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomLeft, (0, 6))
                         }
                         menu::Kind::Item | menu::Kind::Empty => {
@@ -4133,9 +4134,9 @@ impl App {
     }
 
     fn header_h(&self) -> f32 {
-        let mut h = lume_ui::unified::STRIP_H;
+        let mut h = look::over_items();
         if self.tabs.len() > 1 {
-            h += lume_ui::tokens::TAB_H + 4.0;
+            h += look::tabs_h();
         }
         h
     }
@@ -4573,12 +4574,29 @@ impl App {
 
     /// The sidebar is see-through, over the compositor's blur.
     fn is_glass(&self) -> bool {
-        self.chooser.is_none() && lume_ui::sidebar::alpha(self.focused) < 1.0
+        // In the new look the bar over it is solid, and so is it.
+        !look::nevoa() && self.chooser.is_none() && lume_ui::sidebar::alpha(self.focused) < 1.0
     }
 
     /// Where the content starts: past the floating sidebar and its insets.
     fn content_x(&self) -> f32 {
         self.sidebar_w() + 2.0 * places::INSET
+    }
+
+    /// The folder's name, after what the chooser is for.
+    fn toolbar_title(&self) -> String {
+        let tab = self.tab();
+        match &self.chooser {
+            Some(ch) => {
+                let sheet_title = ch.title();
+                if sheet_title.eq_ignore_ascii_case(&tab.title) {
+                    tab.title.clone()
+                } else {
+                    format!("{sheet_title} — {}", tab.title)
+                }
+            }
+            None => tab.title.clone(),
+        }
     }
 
     /// The Finder's unified toolbar (macOS Tahoe) over the content, right
@@ -4744,33 +4762,124 @@ impl App {
         // Transparent strip so scrolled items pass under the floating toolbar
         // and dissolve through the Tahoe Suave cubic gradient fade.
         colors.strip = Color::TRANSPARENT;
-        let toolbar_title = match &self.chooser {
-            Some(ch) => {
-                let sheet_title = ch.title();
-                if sheet_title.eq_ignore_ascii_case(&tab.title) {
-                    tab.title.clone()
-                } else {
-                    format!("{sheet_title} — {}", tab.title)
-                }
-            }
-            None => tab.title.clone(),
-        };
         let bar = lume_ui::Toolbar {
             lights: false,
             start: vec![nav.into()],
             trailing: vec![trailing.into()],
-            ..lume_ui::Toolbar::new(toolbar_title, colors)
+            ..lume_ui::Toolbar::new(self.toolbar_title(), colors)
         };
         lume_ui::unified_toolbar(bar, Message::Drag, Message::ToggleMaximize)
     }
 
+    /// Where the three buttons of the window begin, in the new look.
+    fn window_buttons_x(&self) -> f32 {
+        let t = &lume_ui::tokens::now().window;
+        self.window_w - t.pad_x - 3.0 * t.button - t.gap
+    }
+
+    /// The search field's width: it gives way to a long title.
+    fn search_w(&self) -> f32 {
+        let gap = lume_ui::tokens::now().window.gap;
+        let title = view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true);
+        let before = self.sidebar_w() + 16.0 + 2.0 * BAR_GLYPH + 2.0 + gap + title + gap;
+        let tools = VIEWS_W + 2.0 * TOOLBAR_GAP + BAR_GLYPH;
+        (self.window_buttons_x() - before - tools).clamp(SEARCH_MIN_W, SEARCH_W)
+    }
+
+    /// The bar of the new look, along the whole of the window: its menu, back
+    /// and forward at the folder's edge, the title, the view and the folder's
+    /// actions, the search and the window's buttons.
+    fn window_bar(&self) -> Element<'_, Message> {
+        use cosmic::iced::font::Weight;
+        use lume_ui::shell::window as frame;
+        use lume_ui::symbol::{sym, symbol};
+        use lume_ui::text::Style;
+        let tab = self.tab();
+        let p = look::palette();
+        let set = lume_ui::tokens::now();
+        let ink = if self.focused { p.fg } else { p.fg_subtle };
+        let glyph = |s, size: f32| symbol(s, size, Weight::Normal);
+        let named = |name: &str, size: f32| symbol(symbol_or_dot(name), size, Weight::Normal);
+
+        // The menu's button and the two gaps are of the sidebar's width too.
+        let over_sidebar = (self.sidebar_w() + 16.0 - set.window.pad_x - set.window.button - 2.0 * set.window.gap).max(0.0);
+        let go = |s, on: bool, message| look::glyph_button(glyph(s, 13.0), BAR_GLYPH, on.then_some(message));
+        let nav = widget::row::with_capacity(2)
+            .push(go(sym::CHEVRON_LEFT, tab.can_back(), Message::Back))
+            .push(go(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
+            .spacing(2);
+        let title = lume_ui::text::emphasized(self.toolbar_title(), Style::Title3)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .ellipsize(iced::widget::text::Ellipsize::End(iced::widget::text::EllipsizeHeightLimit::Lines(1)))
+            .class(cosmic::style::Text::Color(ink));
+
+        let menu_open = |kind| self.menu.as_ref().is_some_and(|m| m.kind == kind);
+        let views = widget::row::with_capacity(2)
+            .push(look::choices(vec![
+                look::choice(named("list.bullet", 16.0), tab.view == View::List, Message::SetView(View::List)),
+                look::choice(named("square.grid.2x2", 15.0), tab.view == View::Grid, Message::SetView(View::Grid)),
+            ]))
+            .push(look::glyph_button_of(
+                glyph(sym::CHEVRON_DOWN, 12.0),
+                BAR_GLYPH,
+                menu_open(menu::Kind::View),
+                Some(Message::ViewMenuToggle),
+            ))
+            .spacing(2);
+        let more = look::glyph_button_of(
+            named("ellipsis", 16.0),
+            BAR_GLYPH,
+            menu_open(menu::Kind::Folder),
+            Some(Message::FolderMenuToggle),
+        );
+        let search_w = self.search_w();
+        let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
+            look::field(
+                widget::text_input::search_input("Search", query)
+                    .id(self.search_id.clone())
+                    .on_input(Message::SearchInput)
+                    .on_submit(|_| Message::SearchSubmit)
+                    .on_clear(Message::SearchInput(String::new())),
+            )
+            .width(search_w)
+            .into()
+        } else {
+            let label = widget::row::with_capacity(2)
+                .push(named("magnifyingglass", 13.0))
+                .push(lume_ui::text::body("Search"))
+                .spacing(7)
+                .align_y(Alignment::Center);
+            look::closed_field(label, search_w, Message::SearchToggle)
+        };
+        let tools = widget::row::with_capacity(3)
+            .push(views)
+            .push(more)
+            .push(search)
+            .spacing(TOOLBAR_GAP)
+            .align_y(Alignment::Center);
+
+        let bar = frame::bar(self.lights, p, |event| match event {
+            frame::Event::Lights(event) => Message::Lights(event),
+            frame::Event::Menu => Message::WindowMenu,
+            frame::Event::Drag => Message::Drag,
+            frame::Event::Zoom => Message::ToggleMaximize,
+        });
+        bar.start(widget::Space::new().width(over_sidebar)).start(nav).tabs(title).end(tools).view()
+    }
+
     /// Right edge of the `⋯` actions capsule in window coordinates.
     fn folder_menu_right(&self) -> f32 {
+        if look::nevoa() {
+            return self.window_buttons_x() - self.search_w() - TOOLBAR_GAP;
+        }
         self.window_w - TOOLBAR_END - 20.0 - TOOLBAR_GAP - SEARCH_W - TOOLBAR_GAP
     }
 
     /// Right edge of the view-options capsule in window coordinates.
     fn view_menu_right(&self) -> f32 {
+        if look::nevoa() {
+            return self.folder_menu_right() - BAR_GLYPH - TOOLBAR_GAP;
+        }
         self.folder_menu_right() - (lume_ui::glass::ITEM + 2.0 * lume_ui::glass::CAPSULE_PAD) - TOOLBAR_GAP
     }
 }
@@ -4779,6 +4888,11 @@ impl App {
 /// strip's right end (`lume_ui::unified`).
 const TOOLBAR_GAP: f32 = 10.0;
 const SEARCH_W: f32 = 176.0;
+/// In the new look's bar: a button that is a glyph, the group of the views
+/// with its options, and what is left of the search by a long title.
+const BAR_GLYPH: f32 = 30.0;
+const VIEWS_W: f32 = 102.0;
+const SEARCH_MIN_W: f32 = 96.0;
 const TOOLBAR_END: f32 = 14.0;
 
 /// An SF Symbol by name, or a dot where F12's map lacks it.
@@ -5076,8 +5190,12 @@ impl Application for App {
         let tab = self.tab();
         let now = Instant::now();
         let popup_open = self.popup_open();
-        let mut header_col = widget::column::with_capacity(2).push(self.content_header());
-        let mut header_h = lume_ui::unified::STRIP_H;
+        let new = look::nevoa();
+        let mut header_col = widget::column::with_capacity(2);
+        if !new {
+            header_col = header_col.push(self.content_header());
+        }
+        let header_h = self.header_h();
         if self.tabs.len() > 1 {
             let tabs = self
                 .tabs
@@ -5091,21 +5209,22 @@ impl Application for App {
                     on_close: Message::TabClose(i),
                 })
                 .collect();
-            let tab_h = lume_ui::tokens::TAB_H + 4.0;
-            header_h += tab_h;
+            let tab_h = look::tabs_h();
             let targets: Vec<Option<dnd::DropTo>> =
                 if self.chooser.is_none() { self.tabs.iter().map(view::pane_drop).collect() } else { Vec::new() };
             let hover = self.drop_hover;
-            header_col = header_col.push(
-                widget::container(lume_ui::header_tabs_wrapped(tabs, self.tab_motion.edges(now), move |i, pill| {
-                    match targets.get(i).cloned().flatten() {
-                        Some(to) => view::drop_target(pill, to, DropHover::Tab(i), hover == Some(DropHover::Tab(i)), 8.0),
-                        None => pill,
-                    }
-                }))
-                    .padding([0, 6, 4, 6])
-                    .height(tab_h),
-            );
+            let wrap = move |i: usize, pill| match targets.get(i).cloned().flatten() {
+                Some(to) => view::drop_target(pill, to, DropHover::Tab(i), hover == Some(DropHover::Tab(i)), 8.0),
+                None => pill,
+            };
+            let edges = self.tab_motion.edges(now);
+            header_col = header_col.push(if new {
+                let strip = lume_ui::shell::tabs::tabs(tabs, edges, look::palette()).shared().focused(self.focused).wrap(wrap);
+                // The items go under it as they scroll.
+                widget::container(strip).padding([4, 6]).height(tab_h).width(Length::Fill).class(view::fill(view::content_bg))
+            } else {
+                widget::container(lume_ui::header_tabs_wrapped(tabs, edges, wrap)).padding([0, 6, 4, 6]).height(tab_h)
+            });
         }
         let eff = self.effective_layout();
         icons::begin_view(self.zoom_from.is_some());
@@ -5155,7 +5274,8 @@ impl Application for App {
         if self.chooser.is_none()
             && let Some(id) = self.core.main_window_id()
         {
-            lume_ui::sidebar::declare(id, sidebar_w, self.focused);
+            // Nothing of the new look's window is see-through yet.
+            lume_ui::sidebar::declare(id, if new { 0.0 } else { sidebar_w }, self.focused);
         }
         // The Finder's sidebar: full-bleed left column with matching Settings 8 px horizontal gap.
         let sidebar = places::view(
@@ -5177,8 +5297,9 @@ impl Application for App {
         // compositor's glass (the folder has its own ground).
         let under: fn(&cosmic::Theme) -> cosmic::iced::Color =
             if self.is_glass() { |_| cosmic::iced::Color::TRANSPARENT } else { view::content_bg };
+        let pane = lume_ui::shell::window::page(pane, true, &look::palette());
         let content = widget::container(pane)
-            .padding([0.0, 0.0, 0.0, self.content_x()])
+            .padding([look::bar_h(), 0.0, 0.0, self.content_x()])
             .width(Length::Fill)
             .height(Length::Fill);
         let ground = widget::container(widget::Space::new().width(Length::Fill).height(Length::Fill))
@@ -5188,20 +5309,29 @@ impl Application for App {
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
         layers.push(ground.into());
         layers.push(float::mute_cursor(content, popup_open));
-        layers.push(float::mute_cursor(widget::container(sidebar).width(Length::Shrink).height(Length::Fill), popup_open));
+        let sidebar = widget::container(sidebar).padding([look::bar_h(), 0.0, 0.0, 0.0]);
+        layers.push(float::mute_cursor(sidebar.width(Length::Shrink).height(Length::Fill), popup_open));
+        if new {
+            layers.push(float::mute_cursor(self.window_bar(), popup_open));
+        }
         // Typing a path (Go to Folder): the field over the toolbar's middle,
         // its suggestions hanging under it over the folder.
         if let Some(edit) = &self.path_edit {
-            let top = (lume_ui::unified::STRIP_H - lume_ui::glass::CAPSULE_H) / 2.0;
-            let mut col = widget::column::with_capacity(2)
-                .push(widget::container(edit.field()).height(lume_ui::glass::CAPSULE_H));
+            let field_h = if new { lume_ui::tokens::now().field.height } else { lume_ui::glass::CAPSULE_H };
+            let bar_h = if new { look::bar_h() } else { lume_ui::unified::STRIP_H };
+            let top = (bar_h - field_h) / 2.0;
+            // The new one leaves the window's buttons in sight, and is solid.
+            let right = if new { self.window_w - self.window_buttons_x() } else { 0.0 };
+            let field = widget::container(edit.field()).height(field_h);
+            let field = if new { field.class(view::fill(view::content_bg)) } else { field };
+            let mut col = widget::column::with_capacity(2).push(field);
             if let Some(list) = edit.list_view() {
                 col = col.push(list);
             }
             layers.push(
                 widget::container(widget::container(col).max_width(chrome::PATH_GROUP_MAX_W))
                     .center_x(Length::Fill)
-                    .padding([top, 0.0, 0.0, self.content_x()])
+                    .padding([top, right, 0.0, self.content_x()])
                     .into(),
             );
         }
