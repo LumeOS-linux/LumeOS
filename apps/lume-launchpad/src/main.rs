@@ -19,6 +19,7 @@
 //!   lume-launchpad quit       terminate daemon
 
 mod backend;
+mod closes;
 mod feel;
 mod folder;
 #[cfg(test)]
@@ -86,6 +87,7 @@ use lume_ui::shell::menu_plate::MenuPlate;
 use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
+use closes::Reason;
 use motion::{Entrance, FolderMotion};
 use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
 use stage::{EntranceLayer, LayerKind, Page, PageStrip, PartCard, Uncovered, Veil, VeilPaint};
@@ -157,6 +159,7 @@ fn main() -> cosmic::iced::Result {
         eprintln!("[lume-launchpad] fatal: cannot bind control socket {}: {e}", backend::control_socket());
         std::process::exit(1);
     }
+    closes::started();
     let settings = lume_ui::settings(
         Settings::default()
             .no_main_window(true)
@@ -528,6 +531,9 @@ struct Launchpad {
     show_hidden_sheet: bool,
     pinch_accum: f32,
     hide_epoch: u64,
+    shown_at: Option<Instant>,
+    /// Why it closed last.
+    closed: Option<Reason>,
     animations_enabled: bool,
 }
 
@@ -604,6 +610,8 @@ impl Application for Launchpad {
             show_hidden_sheet: false,
             pinch_accum: 0.0,
             hide_epoch: 0,
+            shown_at: None,
+            closed: None,
             animations_enabled,
         };
         (app, Task::none())
@@ -764,7 +772,8 @@ impl Application for Launchpad {
         let main_col = Uncovered::new(
             column![top_bar, center_body, bottom_bar].width(Length::Fill).height(Length::Fill),
             covered,
-        );
+        )
+        .out_of_reach(self.covered());
 
         // Every layer has its place in the stack whether it is up or not: were
         // they pushed only when needed, the grid under them would change
@@ -853,15 +862,18 @@ impl Launchpad {
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
                     if self.window.is_some() && !self.entrance.is_closing() && self.window_drawn {
-                        self.begin_hide()
+                        self.begin_hide(Reason::Toggle)
                     } else {
                         self.show()
                     }
                 }
                 "open" => self.show(),
-                "close" | "hide" => self.begin_hide(),
+                "close" | "hide" => self.begin_hide(Reason::Asked),
                 "reload" => self.reload_state(),
-                "quit" => iced::exit(),
+                "quit" => {
+                    closes::ending(Reason::Quit);
+                    iced::exit()
+                }
                 // Turns a page as the arrows on screen do (`lume-prova`'s demo).
                 "next" | "previous" if self.window.is_some() && !self.entrance.is_closing() => {
                     self.update(Message::StepPage(if cmd.trim() == "next" { 1 } else { -1 }))
@@ -1019,7 +1031,7 @@ impl Launchpad {
                     self.pinch_accum += delta;
                     if self.pinch_accum >= PINCH_DISMISS_THRESHOLD {
                         self.pinch_accum = 0.0;
-                        return self.begin_hide();
+                        return self.begin_hide(Reason::Pinch);
                     }
                 } else {
                     self.pinch_accum = (self.pinch_accum + delta).max(0.0);
@@ -1497,7 +1509,7 @@ impl Launchpad {
                 if let Some(parent) = Path::new(&path).parent().and_then(|p| p.to_str()) {
                     spawn(&["xdg-open", parent]);
                 }
-                self.begin_hide()
+                self.begin_hide(Reason::ShowFile)
             }
 
             Message::ToggleHiddenSheet => {
@@ -1534,6 +1546,7 @@ impl Launchpad {
             Message::IdleExitCheck(epoch) => {
                 if self.window.is_none() && self.hide_epoch == epoch {
                     self.icons.clear();
+                    closes::ending(Reason::Idle);
                     return iced::exit();
                 }
                 Task::none()
@@ -1556,12 +1569,15 @@ impl Launchpad {
                     self.warm = None;
                 }
                 if self.window == Some(id) {
+                    if !self.entrance.is_closing() {
+                        self.note_closed(Reason::Compositor);
+                    }
                     return self.finish_hide();
                 }
                 Task::none()
             }
 
-            Message::Dismiss => self.begin_hide(),
+            Message::Dismiss => self.begin_hide(Reason::EmptySpace),
 
             Message::Hidden => {
                 if self.entrance.is_closing() { self.finish_hide() } else { Task::none() }
@@ -2000,6 +2016,7 @@ impl Launchpad {
         if self.window.is_some() && !self.entrance.is_closing() {
             return Task::none();
         }
+        self.shown_at = Some(Instant::now());
         // Cancel any pending idle exit.
         self.hide_epoch = self.hide_epoch.wrapping_add(1);
 
@@ -2126,13 +2143,29 @@ impl Launchpad {
         }))
     }
 
+    fn note_closed(&mut self, why: Reason) {
+        self.closed = Some(why);
+        closes::closed(why, self.shown_at.take().map(|at| at.elapsed()));
+    }
+
+    /// Whether a card, a folder or a menu is over the grid and its bar.
+    fn covered(&self) -> bool {
+        self.context_menu.is_some()
+            || self.info_app_id.is_some()
+            || self.show_hidden_sheet
+            || self.open_folder.is_some()
+    }
+
     /// Starts fading out. The pointer and the keyboard go back to the desktop
     /// at once, not when the last frame is gone.
-    fn begin_hide(&mut self) -> Task<Message> {
+    fn begin_hide(&mut self, why: Reason) -> Task<Message> {
         self.open_at_boot = false;
         let Some(id) = self.window else {
             return Task::none();
         };
+        if !self.entrance.is_closing() {
+            self.note_closed(why);
+        }
         if !self.animations_enabled || !self.window_drawn {
             return self.finish_hide();
         }
@@ -2201,17 +2234,13 @@ impl Launchpad {
             spawn(&["gtk-launch", app_id]);
             self.record_open(app_id);
         }
-        self.begin_hide()
+        self.begin_hide(Reason::App)
     }
 
     /// Opens what is chosen in the search or in the grid; nothing while a
     /// card is over them.
     fn activate_chosen(&mut self) -> Task<Message> {
-        let covered = self.context_menu.is_some()
-            || self.info_app_id.is_some()
-            || self.show_hidden_sheet
-            || self.open_folder.is_some();
-        if covered || self.window.is_none() || self.entrance.is_closing() {
+        if self.covered() || self.window.is_none() || self.entrance.is_closing() {
             return Task::none();
         }
         if !self.query.trim().is_empty() {
@@ -2393,7 +2422,7 @@ impl Launchpad {
             if !self.query.is_empty() {
                 return self.update(Message::ClearSearch);
             }
-            return self.begin_hide();
+            return self.begin_hide(Reason::Escape);
         }
 
         // Alt + 1..9 jumps directly to page 1..9.

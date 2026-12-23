@@ -389,6 +389,70 @@ fn enter_on_a_button_does_only_what_the_button_does() {
     assert_eq!(on_buttons > 0, nevoa::is_on(), "today's are not in the focus's way");
 }
 
+/// What is behind a card is out of Tab's way, and lets go of the focus it had
+/// when the card came.
+#[test]
+fn tab_stays_out_of_what_a_card_covers() {
+    let info: fn(&mut Launchpad) = |a| a.info_app_id = Some("test.app3".into());
+    let hidden: fn(&mut Launchpad) = |a| a.show_hidden_sheet = true;
+    let menu: fn(&mut Launchpad) = |a| {
+        let _ = a.update(Message::OpenAppContextMenu { app_id: "test.app3".into(), in_folder: None });
+    };
+    let behind = |sent: &[Message]| sent.iter().any(|m| matches!(m, Message::SetSort(_) | Message::ActivateChosen));
+    for (what, open) in [("nothing", None), ("App Info", Some(info)), ("the hidden", Some(hidden)), ("a menu", Some(menu))] {
+        for before in [0, 1, 2] {
+            let mut b = Bench::new(Some("tiny-skia"));
+            b.app.store.hidden = vec!["test.app3".into()];
+            b.app.rebuild_pages();
+            b.app.entrance = Entrance::open(false);
+            b.frame(8);
+            (0..before).for_each(|_| b.tab());
+            if let Some(open) = open {
+                open(&mut b.app);
+            }
+            b.deaf = true;
+            let mut reached = false;
+            for _ in 0..8 {
+                b.tab();
+                reached |= behind(&b.key(enter()));
+            }
+            assert_eq!(reached, open.is_none(), "{what}, {before} Tabs before it");
+        }
+    }
+}
+
+/// The log's reason is that of the way out taken, and only the first one's.
+#[test]
+fn each_way_out_says_which_it_was() {
+    let escape = || Message::Key(
+        keyboard::Key::Named(keyboard::key::Named::Escape),
+        keyboard::Modifiers::empty(),
+        cosmic::iced::event::Status::Ignored,
+    );
+    for (message, why) in [
+        (Message::Ipc("toggle".into()), Reason::Toggle),
+        (Message::Ipc("close".into()), Reason::Asked),
+        (escape(), Reason::Escape),
+        (Message::Dismiss, Reason::EmptySpace),
+        (Message::Pinch(10.0), Reason::Pinch),
+    ] {
+        let mut b = Bench::new(Some("tiny-skia"));
+        b.settle();
+        b.app.window_drawn = true;
+        assert_eq!(b.app.closed, None);
+        let _ = b.app.update(message);
+        assert_eq!(b.app.closed, Some(why));
+        // On its way out: what comes meanwhile is no other reason.
+        let _ = b.app.update(Message::Dismiss);
+        assert_eq!(b.app.closed, Some(why));
+    }
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.settle();
+    let id = b.app.window.expect("a window");
+    let _ = b.app.update(Message::SurfaceClosed(id));
+    assert_eq!(b.app.closed, Some(Reason::Compositor));
+}
+
 /// The display it opens on is the pointer's, the one it can ask about is the
 /// keyboard's: the grid is the surface's, from the first frame it is seen in.
 #[test]
@@ -461,7 +525,7 @@ fn a_press_in_a_card_still_flying_launches_nothing() {
 fn closing_is_told_once_and_turns_around() {
     let mut b = Bench::new(Some("tiny-skia"));
     b.settle();
-    let _ = b.app.begin_hide();
+    let _ = b.app.begin_hide(Reason::Asked);
     for _ in 0..5 {
         assert!(b.frame(8));
     }
@@ -476,7 +540,7 @@ fn closing_is_told_once_and_turns_around() {
     b.settle();
     assert_eq!(b.app.entrance.content(), 1.0);
 
-    let _ = b.app.begin_hide();
+    let _ = b.app.begin_hide(Reason::Asked);
     b.settle();
     assert!(b.app.window.is_none(), "gone once it faded out");
 }
@@ -487,7 +551,7 @@ fn the_compositor_moves_a_picture_at_rest() {
     b.app.entrance = Entrance::moved_by_compositor();
     b.settle();
     assert!(!b.frame(8), "drawn at rest from the first frame");
-    let _ = b.app.begin_hide();
+    let _ = b.app.begin_hide(Reason::Asked);
     b.frame(8);
     assert!(!b.frame(8), "not one frame on its way out");
     assert_eq!((b.app.entrance.content(), b.app.entrance.veil(), b.app.entrance.zoom()), (1.0, 1.0, 1.0));
@@ -498,7 +562,7 @@ fn the_compositor_moves_a_picture_at_rest() {
     let _ = b.app.update(Message::Hidden);
     assert!(b.app.window.is_some());
 
-    let _ = b.app.begin_hide();
+    let _ = b.app.begin_hide(Reason::Asked);
     let _ = b.app.update(Message::Hidden);
     assert!(b.app.window.is_none());
 }

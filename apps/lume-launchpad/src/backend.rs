@@ -180,10 +180,12 @@ pub fn ipc_server() -> impl Stream<Item = Message> {
         };
         loop {
             let Ok((stream, _)) = listener.accept().await else { continue };
+            let pid = stream.peer_cred().ok().and_then(|who| who.pid());
             let mut lines = BufReader::new(stream).lines();
             let mut quitting = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
+                    crate::closes::asked(&line, pid);
                     if line.trim() == "quit" {
                         quitting = true;
                     }

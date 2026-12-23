@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use cosmic::Element;
-use cosmic::iced::core::widget::{Operation, Tree, tree};
+use cosmic::iced::core::widget::{Operation, Tree, operation, tree};
 use cosmic::iced::core::{
     Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer,
 };
@@ -638,11 +638,19 @@ pub fn cut(rect: Rectangle, holes: &[Rectangle]) -> Vec<Rectangle> {
 pub struct Uncovered<'a> {
     content: Element<'a, Message>,
     cards: Vec<PartCard>,
+    out_of_reach: bool,
 }
 
 impl<'a> Uncovered<'a> {
     pub fn new(content: impl Into<Element<'a, Message>>, cards: Vec<PartCard>) -> Self {
-        Self { content: content.into(), cards }
+        Self { content: content.into(), cards, out_of_reach: false }
+    }
+
+    /// With something over it, Tab does not go through it: nothing in it takes
+    /// the focus, and what had it lets go.
+    pub fn out_of_reach(mut self, out_of_reach: bool) -> Self {
+        self.out_of_reach = out_of_reach;
+        self
     }
 }
 
@@ -682,6 +690,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Uncovered<'_> {
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
+        if self.out_of_reach {
+            let mut unfocus = operation::focusable::unfocus();
+            self.content.as_widget_mut().operate(tree, layout, renderer, &mut unfocus);
+            return;
+        }
         self.content.as_widget_mut().operate(tree, layout, renderer, operation);
     }
 
