@@ -1317,6 +1317,13 @@ pub fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
     at(far)
 }
 
+/// [`toward`] on `glass`, the colour and the opacity a program draws over what
+/// it does not know: `ink` as it reads (`least`) with black behind it and with
+/// white. `whole` is the ink of that glass's tone, and `ink` is of the same.
+pub fn on_any_ground(ink: Color, whole: Color, glass: Color, least: f64) -> Color {
+    toward(ink, whole, &[0.0, 1.0].map(|behind| over(as_light(behind), glass, glass.a)), least)
+}
+
 /// The colour of OKLCH lightness `l` and hue `hue`, with `chroma` or as much
 /// of it as sRGB has at that lightness, in linear sRGB.
 fn in_gamut(l: f64, chroma: f64, hue: f64) -> [f64; 3] {
@@ -1733,6 +1740,7 @@ mod popup_material {
             assert!((READS..READS + 0.15).contains(&least(ink)), "dark {dark}: {ink:?} is {:.2}", least(ink));
             assert_eq!(toward(ink, p.fg, &under, READS), ink);
             assert_eq!(toward(p.success, p.fg, &under, 21.0), p.fg);
+            assert_eq!(on_any_ground(p.success, p.fg, Color { a: 0.74, ..gray }, READS), ink, "the same, of the glass");
         }
     }
 
