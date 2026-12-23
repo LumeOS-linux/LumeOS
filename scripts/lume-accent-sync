@@ -261,11 +261,34 @@ undo() {
     echo "lume-accent-sync: GTK and Qt are as they were before the look"
 }
 
+# Whether all the look writes (GTK's gtk.css too) stays in the user's own
+# settings. A folder or a file that is a link to somewhere else is somebody's
+# collection of files, a repository or another program's: the look changes
+# more than an accent there, and would go with it. ~/.local/share/lumeos is
+# LumeOS's own.
+stays_home() {
+    local name path to config data
+    config=$(readlink -m -- "$HOME/.config")
+    data=$(readlink -m -- "$HOME/.local/share")
+    while read -r name path; do
+        [[ -n "$path" ]] || continue
+        to=$(readlink -m -- "$HOME/$path")
+        case "$path" in
+            .config/*) [[ "$to" != "$config"/* && "$to" != "$data"/lumeos/* ]] || continue ;;
+            *) [[ "$to" != "$data"/* ]] || continue ;;
+        esac
+        echo "lume-accent-sync: $HOME/$path is a link to $to, outside your own settings: the look is not written, there or anywhere. For it, make $(dirname "$HOME/$path") a folder of its own" >&2
+        return 1
+    done <<< "$files
+gtk.css $GTK4_CSS"
+}
+
 # write_look <tool>: the look's files, all of them or none. Each is made in
 # full beside its place first; only then do they take their places.
 write_look() {
     local tool=$1 name path to tmp i ok=1
     local paths=() tos=() tmps=()
+    stays_home || return 1
     while read -r name path; do
         [[ "$name" =~ ^[a-z0-9-]+$ && "$path" == .* && "$path" != *..* ]] || continue
         may_write "$HOME/$path" || continue

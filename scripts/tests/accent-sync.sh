@@ -37,7 +37,7 @@ everywhere() {
     grep -qx "highlight.color=$1" "$kv" || fail "$2: Kvantum"
     [[ $(wc -l < "$kv") == 3 ]] || fail "$2: Kvantum's other lines"
 }
-picture() { (cd "$home" && find . -type f -o -type l | sort | while read -r f; do echo "$f $(readlink "$f" || true) $(md5sum < "$f")"; done); }
+picture() { (cd "$home" && find . -type f -o -type l | sort | while read -r f; do echo "$f $(readlink "$f" || true) $([[ -d "$f" ]] || md5sum < "$f")"; done); }
 untouched() { [[ "$before" == "$(picture)" ]] || fail "$1: $(diff <(echo "$before") <(picture) || true)"; ok "$1"; }
 
 fresh; tool "$tmp/bin" '#4DA7F5'; settings '{"accent":"#006ECE"}'; run; everywhere '#006ece' "a choice wins"; ok "a choice wins"
@@ -270,11 +270,23 @@ again; look; touch -d '1 hour ago' "$gtk4.lume-abc123" "$gtk4.backup"; run
 desktop; look; settings '{"accent":"#006ECE"}'; mkdir -p "$state.backup" "$state.lume-abc123"; touch -d '1 hour ago' "$state.backup" "$state.lume-abc123"; run
 [[ -d "$state" && -d "$state.backup" && ! -e "$state.lume-abc123" ]] || fail "a copy of one's own beside look-before"; ok "a copy of one's own beside look-before stays"
 
-# A link of the user's stays one, both ways.
-desktop; look; settings '{"accent":"#006ECE"}'; mkdir -p "$home/dots"
-echo ':root { --accent-bg-color: #111111; }' > "$home/dots/accent"; ln -s ../../dots/accent "$gtk4"; before=$(picture); run
-[[ -L "$gtk4" ]] && grep -q 'lume-accent-sync' "$home/dots/accent" || fail "a link: not written through"
+# A link inside the user's own settings, or to LumeOS's folder, stays one, both
+# ways.
+desktop; look; settings '{"accent":"#006ECE"}'; own="$home/.local/share/lumeos/look"; mkdir -p "$own"
+mv "$home/.config/gtk-4.0" "$own/gtk-4.0"; ln -s "$own/gtk-4.0" "$home/.config/gtk-4.0"
+echo ':root { --accent-bg-color: #111111; }' > "$home/.config/mine"; ln -s ../../../../../.config/mine "$own/gtk-4.0/accent.css"; before=$(picture); run
+[[ -L "$home/.config/gtk-4.0" && -L "$gtk4" ]] && grep -q 'lume-accent-sync' "$home/.config/mine" || fail "a link: not written through"
 undo || fail "undo ended in error"; untouched "a link stays one, and its file comes back"
+
+# A link to anywhere else is somebody's repository: nothing of the look is
+# written, there or here, and it is said. A folder, or only a file.
+for linked in .config/gtk-4.0 .config/gtk-3.0 .config/Kvantum .config/gtk-4.0/gtk.css; do
+    desktop; look; settings '{"accent":"#006ECE"}'; mkdir -p "$home/repository"
+    mv "$home/$linked" "$home/repository/it"; ln -s "$home/repository/it" "$home/$linked"
+    before=$(picture); run; untouched "$linked linked to a repository: nothing written"
+    grep -q "$linked.* is a link to $home/repository/it" "$tmp/out" || fail "$linked linked to a repository: not said"
+    [[ ! -e "$state" ]] || fail "$linked linked to a repository: a copy was made"
+done
 
 # toggle-theme over the look, both sides, and what it leaves alone.
 again
