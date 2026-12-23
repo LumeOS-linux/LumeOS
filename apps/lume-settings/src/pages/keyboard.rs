@@ -323,7 +323,7 @@ impl Page {
         } else {
             crate::widgets::select(&self.layout_options, selected, Msg::Layout, look)
         };
-        let variant_input = widget::text_input("Default (e.g. abnt2, backslash_p)", &self.kb_variant)
+        let variant_input = widget::text_input("Default", &self.kb_variant)
             .on_input(Msg::VariantInput)
             .on_submit(|_| Msg::VariantSubmit)
             .width(Length::Fixed(210.0));

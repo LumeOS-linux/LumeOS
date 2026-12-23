@@ -879,7 +879,10 @@ impl Page {
             let popup_max = ((1.0 - popup_glass::TRANSPARENCY_MIN) * 100.0).round();
             rows.push(slider_row(
                 "Popup transparency",
-                Some("Control Center, popovers, notifications, Spotlight, OSDs and menus"),
+                Some(crate::widgets::said(
+                    "Control Center, popovers, notifications, Spotlight, OSDs and menus",
+                    "Control Center, popovers, notifications, search, OSDs and menus",
+                )),
                 format!("{}%", popup_transparency.round()),
                 slider(
                     0.0..=popup_max,
@@ -912,8 +915,11 @@ impl Page {
                 let spotlight_blur =
                     self.spotlight_blur.unwrap_or(f32::from(popup_cfg.spotlight_blur_strength));
                 rows.push(slider_row(
-                    "Spotlight blur",
-                    Some("How much the Spotlight frosts what is behind it"),
+                    crate::widgets::said("Spotlight blur", "Search blur"),
+                    Some(crate::widgets::said(
+                        "How much the Spotlight frosts what is behind it",
+                        "How much the search window frosts what is behind it",
+                    )),
                     format!("{}%", spotlight_blur.round() * 10.0),
                     slider(
                         1.0..=f32::from(popup_glass::BLUR_STRENGTH_MAX),
@@ -934,7 +940,7 @@ impl Page {
             let island_max = ((1.0 - island_glass::TRANSPARENCY_MIN) * 100.0).round();
             rows.push(slider_row(
                 "Island transparency",
-                Some("The island's Liquid Glass: clearer bends more at its edge"),
+                Some(crate::widgets::said("The island's Liquid Glass: clearer bends more at its edge", "How much shows through the island")),
                 format!("{}%", island_transparency.round()),
                 slider(
                     0.0..=island_max,

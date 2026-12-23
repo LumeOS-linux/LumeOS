@@ -172,6 +172,11 @@ pub fn group_title_height() -> f32 {
     Form::now().title_top + line_px(scaled_px(FONT_GROUP))
 }
 
+/// Words that are others in the new look.
+pub fn said(today: &'static str, new: &'static str) -> &'static str {
+    if nevoa() { new } else { today }
+}
+
 /// The title's text: as it is written in the new look, in capitals today.
 fn title_text<'a, M: 'a>(title: String, look: &Look) -> widget::Text<'a, cosmic::Theme> {
     let title = if nevoa() { title } else { title.to_uppercase() };

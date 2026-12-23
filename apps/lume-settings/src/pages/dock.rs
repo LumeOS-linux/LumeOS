@@ -325,9 +325,9 @@ impl Page {
         let lp_card = card(lp_rows, look);
 
         page(vec![
-            group_flush("DOCK", dock_card, look),
-            group("LAUNCHPAD", lp_card, look),
-            group("DISPLAYS & EDGE ZONES", displays_card, look),
+            group_flush("Dock", dock_card, look),
+            group("Launchpad", lp_card, look),
+            group("Displays & Edge Zones", displays_card, look),
             widget::Space::new().height(Length::Fixed(8.0)).into(),
         ])
     }

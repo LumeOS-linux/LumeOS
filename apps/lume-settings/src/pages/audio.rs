@@ -13,6 +13,7 @@ use std::time::Duration;
 use cosmic::Element;
 use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::font::Weight;
+use cosmic::iced::widget::Stack;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, mouse};
 use cosmic::widget;
@@ -703,7 +704,10 @@ fn sound_slider_bar<'a>(
     let low_icon = sf(if muted { "speaker.slash.fill" } else { "speaker.fill" }, volume_glyph(muted), 12.5);
     let high_icon = sf("speaker.wave.3.fill", "volume_up", 13.0);
 
-    let tick_color = Color { a: 0.30, ..look.fg_subtle };
+    // The new look's are nearer the track and darker, as a stepped slider's.
+    let new = crate::widgets::nevoa().then(|| &lume_ui::tokens::now().slider);
+    let tick_color = if new.is_some() { look.palette.control.ink_3 } else { Color { a: 0.30, ..look.fg_subtle } };
+    let tick = new.map_or(2.0, |t| t.tahoe_tick);
     let mut tick_items: Vec<Element<'a, Msg>> = Vec::with_capacity(13);
     for i in 0..7 {
         if i > 0 {
@@ -711,12 +715,12 @@ fn sound_slider_bar<'a>(
         }
         tick_items.push(
             widget::container(widget::Space::new())
-                .width(2)
-                .height(2)
+                .width(tick)
+                .height(tick)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| {
                     cosmic::iced::widget::container::Style {
                         background: Some(Background::Color(tick_color)),
-                        border: Border { radius: 1.0.into(), ..Default::default() },
+                        border: Border { radius: (tick / 2.0).into(), ..Default::default() },
                         ..Default::default()
                     }
                 })))
@@ -727,9 +731,15 @@ fn sound_slider_bar<'a>(
         .padding([0.0, 10.0])
         .width(Length::Fill);
 
-    let track_col = widget::column::with_children(vec![s, ticks.into()])
-        .spacing(2)
-        .width(Length::Fixed(204.0));
+    let track: Element<'a, Msg> = match new {
+        Some(t) => {
+            let top = t.tahoe_height / 2.0 + t.tahoe_tick_drop - tick / 2.0;
+            let ticks = widget::container(ticks).padding(Padding { top, ..Padding::ZERO });
+            Stack::with_children(vec![s, ticks.into()]).into()
+        }
+        None => widget::column::with_children(vec![s, ticks.into()]).spacing(2).into(),
+    };
+    let track_col = widget::container(track).width(Length::Fixed(204.0));
 
     widget::row::with_children(vec![
         icon_button(low_icon, 18, on_mute),

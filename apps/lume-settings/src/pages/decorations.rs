@@ -724,9 +724,9 @@ impl Page {
         );
 
         vec![
-            widgets::group_flush("HOVER FOCUS SANDBOX", sandbox_card, look),
-            group("HOVER FOCUS", hover_card, look),
-            group("WINDOW PLACEMENT & CURSOR", placement_card, look),
+            widgets::group_flush("Hover Focus Sandbox", sandbox_card, look),
+            group("Hover Focus", hover_card, look),
+            group("Window Placement & Cursor", placement_card, look),
         ]
     }
 
@@ -746,7 +746,7 @@ impl Page {
         let mut items: Vec<Element<'a, Msg>> = Vec::new();
         if !is_lume {
             items.push(widgets::group_flush(
-                "GAPS",
+                "Gaps",
                 card(
                     vec![
                         row("Inner gap", None, px("gapsIn", c.gaps_in, 30.0), look),
@@ -761,7 +761,7 @@ impl Page {
         let mut appearance_rows = vec![row("Corner radius", None, px("rounding", c.rounding, 40.0), look)];
         if is_lume {
             appearance_rows.push(switch_row(
-                "Window titlebars (macOS SSD)",
+                crate::widgets::said("Window titlebars (macOS SSD)", "Window titlebars"),
                 Some("Draw native LumeOS titlebars with traffic-light controls on windows".into()),
                 c.ssd_enabled,
                 Msg::SsdEnabled,
@@ -769,9 +769,9 @@ impl Page {
             ));
         }
         items.push(if is_lume {
-            widgets::group_flush("APPEARANCE", card(appearance_rows, look), look)
+            widgets::group_flush("Appearance", card(appearance_rows, look), look)
         } else {
-            group("APPEARANCE", card(appearance_rows, look), look)
+            group("Appearance", card(appearance_rows, look), look)
         });
 
         let mut shadow_rows = vec![switch_row(
@@ -807,11 +807,11 @@ impl Page {
                 look,
             ));
         }
-        items.push(group("SHADOW", card(shadow_rows, look), look));
+        items.push(group("Shadow", card(shadow_rows, look), look));
 
         if !is_lume {
             items.push(group(
-                "OPACITY",
+                "Opacity",
                 card(
                     if OPACITY_LOCKED {
                         let locked = |key: &'static str| -> Element<'a, Msg> {
@@ -836,9 +836,9 @@ impl Page {
                 ),
                 look,
             ));
-            items.push(group("OPACITY EXCEPTIONS", self.exceptions_card(ctx), look));
+            items.push(group("Opacity Exceptions", self.exceptions_card(ctx), look));
         } else {
-            items.push(group("OPACITY", Self::sidebars_card(ctx), look));
+            items.push(group("Opacity", Self::sidebars_card(ctx), look));
         }
 
         let mode = if look.dark { "dark" } else { "light" };
@@ -876,7 +876,7 @@ impl Page {
                 border_rows.push(row(*title, Some(sub.into()), suffix, look));
             }
         }
-        items.push(group("BORDER", card(border_rows, look), look));
+        items.push(group("Border", card(border_rows, look), look));
 
         if !Self::overrides(ctx).is_empty() || !self.staged.is_empty() {
             let reset_sub = if is_lume {

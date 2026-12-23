@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::widget::{Stack, mouse_area};
 use cosmic::iced::{Alignment, Background, Border, Color, Event, Font, Length, Shadow, Subscription, Task, Vector, event};
@@ -34,6 +35,8 @@ const STATUS_TTL: Duration = Duration::from_secs(4);
 const MODAL_RECORD_ID: &str = "__new_shortcut_modal__";
 /// Uniform single-line shortcut row height: `padding([8, 2])` + 26 px key pill.
 const SHORTCUT_ROW_H: f32 = 42.0;
+/// What does not fit in a row, of one height for all, ends in «…».
+const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 const SHORTCUT_DIVIDER_H: f32 = 1.0;
 const SHORTCUT_PITCH: f32 = SHORTCUT_ROW_H + SHORTCUT_DIVIDER_H;
 /// Overscan margin (2 rows) before mounting/unmounting adjacent group cards.
@@ -1198,7 +1201,8 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
         .align_y(Alignment::Center)
         .push(
             text::<Msg>(entry.title.clone(), 13.0, look.fg, Weight::Medium)
-                .wrapping(Wrapping::None),
+                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE),
         );
 
     if entry.repeating {
@@ -1216,6 +1220,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
             left_top.into(),
             text::<Msg>(entry.action.clone(), 11.0, look.fg_subtle, Weight::Normal)
                 .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .into(),
         ])
         .spacing(2)
@@ -1225,6 +1230,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
             left_top.into(),
             text::<Msg>(format!("Default: {}", entry.original_keys), 11.0, look.fg_subtle, Weight::Normal)
                 .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .into(),
         ])
         .spacing(2)

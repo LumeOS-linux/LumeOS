@@ -236,7 +236,10 @@ impl Page {
         let page = Page {
             state: MultitaskingState::default(),
             force_split_labels: mt::FORCE_SPLIT_LABELS.iter().map(|s| (*s).to_string()).collect(),
-            topbar_style_labels: TOPBAR_STYLE_LABELS.iter().map(|s| (*s).to_string()).collect(),
+            topbar_style_labels: TOPBAR_STYLE_LABELS
+                .iter()
+                .map(|s| (if *s == "Transparent (Tahoe)" { crate::widgets::said(s, "Transparent") } else { *s }).to_string())
+                .collect(),
             tahoe_ink_labels: TAHOE_INK_KEYS
                 .iter()
                 .enumerate()
@@ -476,7 +479,13 @@ impl Page {
         let mut topbar_rows: Vec<Element<'a, Msg>> = vec![
             row(
                 "Topbar style",
-                Some("Choose Tahoe bar-less, frosted glass, separated islands, floating or solid".into()),
+                Some(
+                    crate::widgets::said(
+                        "Choose Tahoe bar-less, frosted glass, separated islands, floating or solid",
+                        "Choose bar-less, frosted glass, separated islands, floating or solid",
+                    )
+                    .into(),
+                ),
                 bar_select,
                 look,
             ),
@@ -491,7 +500,7 @@ impl Page {
             let ink_select =
                 crate::widgets::select(&self.tahoe_ink_labels, Some(tahoe_ink_idx), Msg::TahoeInk, look);
             topbar_rows.push(row(
-                "Tahoe text & icon ink",
+                crate::widgets::said("Tahoe text & icon ink", "Text & icon color"),
                 Some("Auto adapts to the top band of your current wallpaper".into()),
                 ink_select,
                 look,
@@ -723,16 +732,16 @@ impl Page {
         let scratchpad_card = card(vec![row("Special workspace opacity", None, dim_stepper, look)], look);
 
         let mut blocks = vec![
-            crate::widgets::group_flush("TOPBAR", topbar_card, look),
-            group("TOPBAR MODULES", topbar_modules_card, look),
-            group("WORKSPACES", workspaces_card, look),
+            crate::widgets::group_flush("Topbar", topbar_card, look),
+            group("Topbar Modules", topbar_modules_card, look),
+            group("Workspaces", workspaces_card, look),
         ];
         if !hypr::is_lume_comp() {
-            blocks.push(group("LAYOUT", layout_card, look));
+            blocks.push(group("Layout", layout_card, look));
         }
-        blocks.push(group("ALWAYS ON EVERY WORKSPACE", pin_card, look));
+        blocks.push(group("Always on Every Workspace", pin_card, look));
         if !hypr::is_lume_comp() {
-            blocks.push(group("SCRATCHPAD", scratchpad_card, look));
+            blocks.push(group("Scratchpad", scratchpad_card, look));
         }
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
         page(blocks)

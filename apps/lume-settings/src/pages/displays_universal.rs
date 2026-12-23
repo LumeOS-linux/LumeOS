@@ -2520,7 +2520,10 @@ impl Arrange {
         );
         art::label(
             frame,
-            tr("APARELHOS DISPONÍVEIS", "AVAILABLE DEVICES"),
+            crate::widgets::said(
+                tr("APARELHOS DISPONÍVEIS", "AVAILABLE DEVICES"),
+                tr("Aparelhos disponíveis", "Available devices"),
+            ),
             Point::new(16.0, tray.y + 15.0),
             9.5,
             pal.fg_subtle,
