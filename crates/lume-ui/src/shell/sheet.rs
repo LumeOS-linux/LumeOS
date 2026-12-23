@@ -91,8 +91,9 @@ pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, 
             None => framed(content, bg, radius, p.card.frame, shadow(t.shadow_y, t.shadow_blur, p.card.shadow)).into(),
         };
     }
-    // The line is laid over the panel, never see-through on its own.
-    let frame = FrameColors { outer: atop(c.line, bg), inner: bg };
+    // The line has no panel under it, and is never see-through on its own. No
+    // rim: over the panel it would be a second line, more opaque than the sheet.
+    let frame = FrameColors { outer: atop(c.line, bg), inner: Color::TRANSPARENT };
     let k = p.glass.map_or(1.0, |g| shade_share(g.opacity / set.popup_glass.opacity, popup_shadow_ceiling(g.opacity), c.shadow.a, c.contact.a));
     let shade = |color: Color| Color { a: color.a * k, ..color };
     framed(content, bg, radius, frame, shadow(t.shadow_y, t.shadow_blur, shade(c.shadow)))
@@ -204,6 +205,41 @@ mod tests {
                 let k = shade_share(opacity / set.popup_glass.opacity, ceiling, large, contact);
                 assert!(at_edge(k * large, k * contact) <= ceiling + 1e-4, "dark {dark} at {opacity}");
                 assert_eq!(k == 1.0, opacity >= set.popup_glass.opacity, "as the drawing has them: {opacity}");
+            }
+        }
+    }
+
+    /// Over a bright ground and a dark one, from the middle of a side in to the
+    /// middle of the sheet, but for the line: the ground is seen through each
+    /// pixel as much as through any other.
+    #[test]
+    fn a_sheet_of_glass_is_as_opaque_at_its_edge_as_in_its_middle() {
+        use cosmic::iced::advanced::renderer::{Headless, Style};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Size, mouse};
+        const AT: usize = 40;
+        let room = Size::new(240.0, 160.0);
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let base = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true).with_popup_material(Some(set.popup_glass.opacity));
+            let p = base.popup_look_of(&set, base.popup_tone()).on_sheet();
+            assert!(p.card.bg.a < 1.0);
+            for ground in [Color::WHITE, Color::BLACK] {
+                let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+                let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+                let hole = cosmic::widget::Space::new().width(160).height(80);
+                let sheet: Element<'_, ()> = container(drawn(&set, &p, hole.into(), 24.0, p.card.bg)).padding(AT as f32).into();
+                let mut ui = UserInterface::build(sheet, room, Cache::default(), &mut renderer);
+                let style = Style { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
+                ui.draw(&mut renderer, &cosmic::theme::Theme::dark(), &style, mouse::Cursor::Unavailable);
+                let rgba = renderer.screenshot(Size::new(240, 160), 1.0, ground);
+                let at = |x: usize| <[u8; 3]>::try_from(&rgba[(80 * 240 + x) * 4..][..3]).unwrap();
+                let middle = at(120);
+                for x in AT + 1..120 {
+                    let off = at(x).iter().zip(middle).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                    assert!(off <= 2, "dark {dark}, on {ground:?}, {} px in: {:?}, the sheet is {middle:?}", x - AT, at(x));
+                }
+                assert_ne!(at(AT), middle, "the line");
             }
         }
     }

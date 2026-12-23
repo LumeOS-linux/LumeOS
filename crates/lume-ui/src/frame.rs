@@ -157,20 +157,22 @@ pub fn draw_panel<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, ba
 }
 
 /// Draws a card's frame, over what it holds, in the window's logical pixels.
+/// With no rim to cover the half pixel under it, the line has only its own.
 pub fn draw_lines<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, colors: FrameColors) {
+    let line = if colors.inner.a > 0.0 { g.line_width } else { g.line_width.min(g.rim_width) };
     // Its own layer, after the card's: a layer is drawn over the ones before
     // it, whatever they hold. A pixel of room for the snapping.
     renderer.with_layer(g.outer.expand(1.0), |renderer| {
         renderer.fill_quad(
             renderer::Quad {
                 bounds: g.outer,
-                border: Border { radius: g.outer_radius.into(), width: g.line_width, color: colors.outer },
+                border: Border { radius: g.outer_radius.into(), width: line, color: colors.outer },
                 shadow: Shadow::default(),
                 snap: true,
             },
             Background::Color(Color::TRANSPARENT),
         );
-        if g.inner.width > 0.0 && g.inner.height > 0.0 {
+        if colors.inner.a > 0.0 && g.inner.width > 0.0 && g.inner.height > 0.0 {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: g.inner,

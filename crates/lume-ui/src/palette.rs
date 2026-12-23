@@ -37,7 +37,8 @@ const fn plain(p: Paint) -> Color {
 }
 
 /// The frame of the shell's cards (`frame.rs`): the line, and the rim
-/// inside it, both opaque whatever the panel's opacity.
+/// inside it, both opaque whatever the panel's opacity. A sheet of `nevoa`
+/// has a line and no rim: `inner` is clear.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameColors {
     pub outer: Color,
@@ -1492,7 +1493,7 @@ impl Palette {
         let p = if g.tone >= 0.5 { dark } else { light };
         let card = CardColors {
             bg,
-            frame: FrameColors { outer: atop(p.sheet.line, bg), inner: bg },
+            frame: FrameColors { outer: atop(p.sheet.line, bg), inner: Color::TRANSPARENT },
             shadow: p.sheet.shadow,
             ..p.card
         };
@@ -1529,6 +1530,7 @@ mod popup_material {
                 // The line is laid on the sheet: as opaque as it at least.
                 assert_eq!(look.card.frame.outer, atop(theme.sheet.line, look.card.bg));
                 assert!(look.card.frame.outer.a > look.card.bg.a);
+                assert_eq!(look.card.frame.inner.a, 0.0, "no rim: one over the sheet would be more opaque than it");
             }
             let half = p.popup_look_of(&set, 0.5);
             assert!(half.card.bg.r > 0.2 && half.card.bg.r < 0.9);
