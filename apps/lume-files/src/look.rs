@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 
 use cosmic::Element;
-use cosmic::iced::{Alignment, Length};
+use cosmic::iced::{Alignment, Color, Length};
 use cosmic::widget::{self, TextInput};
 use lume_ui::palette::Palette;
 use lume_ui::shell::button::{Kind, Size, button as shell_button};
@@ -46,10 +46,18 @@ pub fn focus(focused: bool) {
 
 /// The palette of a menu, which has a surface of its own: of the popups'
 /// material while lume-comp has it (its tone is the theme's there), solid
-/// otherwise.
+/// otherwise. It has no shadow (`unshadowed`).
 pub fn popup_palette() -> Palette {
     let p = palette();
-    if p.popup_opacity.is_some() { p.popup_look(p.popup_tone()).on_sheet() } else { p }
+    unshadowed(if p.popup_opacity.is_some() { p.popup_look(p.popup_tone()).on_sheet() } else { p })
+}
+
+/// A sheet that is all of its surface: the shadow it throws would have but its
+/// corners to be seen in, as dark squares.
+pub fn unshadowed(mut p: Palette) -> Palette {
+    p.sheet.shadow = Color::TRANSPARENT;
+    p.sheet.contact = Color::TRANSPARENT;
+    p
 }
 
 /// A dialog: its title, what it says one part under the other, a button apart

@@ -327,7 +327,7 @@ fn new_card<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<u8>, max_height: O
     let left = on_hover(Hover::Exit);
     // The row there is over the lines is no line.
     let over = rows.iter().filter(|r| matches!(r, Row::Widget(..))).count();
-    let menu = new_menu(rows, width, hover.and_then(|row| usize::from(row).checked_sub(over)), max_height)
+    let menu = new_menu(rows, look::popup_palette(), width, hover.and_then(|row| usize::from(row).checked_sub(over)), max_height)
         .on_pointer(move |line| on_hover(Hover::Enter((line + over) as u8, None)));
     widget::mouse_area(menu)
         .on_press(Message::None)
@@ -337,7 +337,7 @@ fn new_card<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<u8>, max_height: O
         .into()
 }
 
-fn new_menu<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<usize>, max_height: Option<f32>) -> lume_ui::shell::menu::Menu<'a, Message> {
+fn new_menu<'a>(rows: Vec<Row<'a>>, palette: lume_ui::palette::Palette, width: f32, hover: Option<usize>, max_height: Option<f32>) -> lume_ui::shell::menu::Menu<'a, Message> {
     use lume_ui::shell::menu;
     let glyph = |s| lume_ui::symbol::symbol(s, 14.0, cosmic::iced::font::Weight::Normal);
     let mut above = None;
@@ -376,7 +376,7 @@ fn new_menu<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<usize>, max_height
         });
     }
     let over = above.as_ref().map_or(0.0, |(_, height)| *height);
-    let mut menu = menu::menu(lines, look::popup_palette()).width(width).marks_left().lit(hover.or(open_row));
+    let mut menu = menu::menu(lines, palette).width(width).marks_left().lit(hover.or(open_row));
     if let Some((content, height)) = above {
         menu = menu.above(content, height);
     }
@@ -448,13 +448,13 @@ mod tests {
         if !look::nevoa() {
             return;
         }
-        let (all, menu) = (rows(), new_menu(rows(), NEW_W, None, None));
+        let (all, menu) = (rows(), new_menu(rows(), look::popup_palette(), NEW_W, None, None));
         assert_eq!(menu.height(), row_top(&all, all.len()) + CARD_PAD);
         // The widget is over the lines: they are one place earlier.
         for i in 1..all.len() {
             assert_eq!(menu.line_y(i - 1), row_top(&all, i), "row {i}");
         }
-        assert_eq!(new_menu(rows(), NEW_W, None, Some(120.0)).height(), 120.0);
+        assert_eq!(new_menu(rows(), look::popup_palette(), NEW_W, None, Some(120.0)).height(), 120.0);
     }
 
     /// What the card sends for `events`, each with the pointer where it is.
@@ -526,6 +526,36 @@ mod tests {
         // The one whose submenu is open is lit already.
         let at = Point::new(NEW_W / 2.0, row_top(&all, 5) + ROW_H / 2.0);
         assert!(sent_by(&[(Event::Mouse(CursorMoved { position: at }), at)], |h| Message::MenuHover(crate::menu::Pane::Main, h)).is_empty());
+    }
+
+    /// The card is all of its popup: out of its round corners there is
+    /// nothing, not even a shadow.
+    #[test]
+    fn a_menu_s_corners_are_see_through() {
+        use cosmic::iced::core::renderer::{Headless, Style};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Size, mouse};
+        if !look::nevoa() {
+            return;
+        }
+        let accent = Color::from_rgb8(0x00, 0x6E, 0xCE);
+        for (dark, lit) in [(false, None), (false, Some(5)), (true, None), (true, Some(5))] {
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+            let palette = look::unshadowed(lume_ui::palette::Palette::new(dark, accent, 1.0));
+            let menu = new_menu(rows(), palette, NEW_W, lit, None);
+            let size = Size::new(NEW_W, menu.height());
+            let mut ui = UserInterface::build(menu.view(), size, Cache::default(), &mut renderer);
+            let ink = Style { text_color: Color::BLACK, ..Default::default() };
+            ui.draw(&mut renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+            let (w, h) = (size.width as u32, size.height as u32);
+            let shot = Headless::screenshot(&mut renderer, Size::new(w, h), 1.0, Color::TRANSPARENT);
+            let alpha = |x: u32, y: u32| shot[((y * w + x) * 4 + 3) as usize];
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                assert_eq!(alpha(x, y), 0, "dark {dark}, lit {lit:?}, at {x}, {y}");
+            }
+            assert_eq!(alpha(w / 2, h / 2), 255, "dark {dark}: the card");
+        }
     }
 
     #[test]
