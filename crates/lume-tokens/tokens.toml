@@ -1295,6 +1295,14 @@ text = 13.0
 edge_w = 1.0
 focus_w = 2.0
 
+# Black over any wallpaper: 4.5:1 for what is written on it, on a white one
+# and on the lightest that is taken for dark, and no lighter with nobody there.
+[nevoa.wall]
+veil_dark = [0.35, 0.35, 0.40]
+veil_dark_idle = [0.35, 0.35, 0.40]
+veil_light = [0.56, 0.56, 0.60]
+veil_light_idle = [0.56, 0.56, 0.60]
+
 [nevoa.window]
 bar_h = 40.0
 page_radius = 0.0
