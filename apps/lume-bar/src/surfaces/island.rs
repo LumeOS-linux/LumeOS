@@ -4560,6 +4560,7 @@ mod tests {
                 // What is chosen, held and under the pointer are three, and so is
                 // a button held, under the pointer and at rest.
                 let (on, c) = (t.row_on(), &t.p.control);
+                println!("dark {dark}, {opacity}: chosen {:.4}, held {:.4}, pointed {:.4}; button {:.4} {:.4} {:.4}", on[0].a, t.veil_pressed.a, t.veil_hover.a, c.top.a, c.hover.a, c.pressed.a);
                 for (what, [most, some, least]) in [("a row", [on[0], t.veil_pressed, t.veil_hover]), ("a button", [c.pressed, c.hover, c.top])] {
                     let apart = [(most, some), (some, least), (most, least)].map(|(a, b)| (a.a - b.a).abs());
                     assert!(least.a > 0.009 && apart.iter().all(|d| *d > 0.009), "{what}, dark {dark}, {opacity}: {apart:?}");
