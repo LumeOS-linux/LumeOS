@@ -223,6 +223,7 @@ pub struct TextInput<'a, Message> {
     align_right: bool,
     steady_caret: bool,
     caret_color: Option<Color>,
+    caret_gap: f32,
 }
 
 impl<'a, Message> TextInput<'a, Message>
@@ -278,6 +279,7 @@ where
             align_right: false,
             steady_caret: false,
             caret_color: None,
+            caret_gap: 0.0,
         }
     }
 
@@ -319,6 +321,13 @@ where
     #[inline]
     pub const fn caret_color(mut self, color: Color) -> Self {
         self.caret_color = Some(color);
+        self
+    }
+
+    /// How far past the last character of a right-aligned text the caret is.
+    #[inline]
+    pub const fn caret_gap(mut self, gap: f32) -> Self {
+        self.caret_gap = gap;
         self
     }
 
@@ -868,6 +877,7 @@ where
             state.align_right = self.align_right;
             state.steady_caret = self.steady_caret;
             state.caret_color = self.caret_color;
+            state.caret_gap = self.caret_gap;
             // The same text at another size is measured again.
             if state.dirty || state.laid_size != size {
                 state.dirty = false;
@@ -2862,12 +2872,18 @@ pub fn draw<'a, Message>(
                     || ((focus.now - focus.updated_at).as_millis() / CURSOR_BLINK_INTERVAL_MILLIS)
                         .is_multiple_of(2);
 
+                let gap = if state.align_right && position > 0 && position >= value.len() {
+                    state.caret_gap
+                } else {
+                    0.0
+                };
+
                 if is_cursor_visible && !dnd_icon {
                     (
                         vec![(
                             renderer::Quad {
                                 bounds: Rectangle {
-                                    x: (text_bounds.x + text_value_width).floor(),
+                                    x: (text_bounds.x + text_value_width).floor() + gap,
                                     y: text_bounds.y,
                                     width: 1.0,
                                     height: text_bounds.height,
@@ -3043,7 +3059,7 @@ pub fn draw<'a, Message>(
     // Otherwise overflowing text escapes the bounds of the input.
     // Right-aligned, the caret after the last character is on the edge: it has its room.
     let clip = Rectangle {
-        width: text_bounds.width + if state.align_right { 2.0 } else { 0.0 },
+        width: text_bounds.width + if state.align_right { 2.0 + state.caret_gap } else { 0.0 },
         ..text_bounds
     };
     renderer.with_layer(clip, render);
@@ -3187,6 +3203,7 @@ pub struct State {
     align_right: bool,
     steady_caret: bool,
     caret_color: Option<Color>,
+    caret_gap: f32,
     /// The size `value` was last measured at.
     laid_size: f32,
     context_menu_position: Option<iced_core::Point>,
@@ -3287,6 +3304,7 @@ impl State {
             align_right: false,
             steady_caret: false,
             caret_color: None,
+            caret_gap: 0.0,
             laid_size: 0.0,
             dirty: false,
             context_menu_position: None,

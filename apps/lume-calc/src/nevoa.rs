@@ -75,6 +75,11 @@ fn keys(size: Size, aside: f32, cols: usize) -> Size {
     Size::new(w, h)
 }
 
+/// How large the figures get: past it a `g` would not fit in their line.
+pub const FIGURES_MAX: f32 = 53.0;
+/// Between the figures and the caret after them.
+pub const CARET_GAP: f32 = 2.0;
+
 /// How large a label is on a key of `size`, of its own.
 fn share(size: Size) -> f32 {
     (size.width / WHOLE.width).min(size.height / WHOLE.height).min(1.0)
@@ -259,7 +264,7 @@ impl App {
             None => widget::Space::new().width(Length::Fill).into(),
         });
         let line = widget::row::with_children(line).spacing(6).height(LINE_H).align_y(Alignment::Center);
-        let field = container(self.field_view(room, mark(&p))).height(FIGURES_H);
+        let field = container(self.field_view(room, p.fg)).height(FIGURES_H);
         widget::column::with_children(vec![line.into(), field.into()])
             .padding(Padding { top: DISPLAY_TOP, right: TEXT_IN, bottom: 0.0, left: TEXT_IN })
             .height(DISPLAY_H)
@@ -318,7 +323,13 @@ impl App {
             let figures = text::tabular(Style::Title2.font());
             let rows = self.history.iter().enumerate().map(|(i, entry)| {
                 let lines = widget::column::with_children(vec![
-                    one_line(&entry.expression, Style::Body, p.fg_subtle).into(),
+                    // Whole, on as many lines as it takes.
+                    text::text(&entry.expression, Style::Body)
+                        .class(cosmic::theme::Text::Color(p.fg_subtle))
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .align_x(Alignment::End)
+                        .into(),
                     one_line(&entry.result, Style::Title2, p.fg).font(figures).into(),
                 ]);
                 widget::button::custom(lines)
@@ -384,6 +395,14 @@ mod tests {
             let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
             assert_eq!(mark(&Palette::of(&set, dark, accent, 1.0, false)), accent);
         }
+    }
+
+    /// From the top of a letter to the foot of a `g`, in the interface's fonts,
+    /// is less than 1.22 of its size; and the caret's room is the display's own.
+    #[test]
+    fn the_largest_figures_are_whole() {
+        assert!(FIGURES_MAX * 1.22 <= FIGURES_H);
+        assert!(CARET_GAP + 1.0 < TEXT_IN);
     }
 
     #[test]
