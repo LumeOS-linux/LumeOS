@@ -322,6 +322,8 @@ struct Launcher {
     query: String,
     calc_val: Option<String>,
     rows: Arc<Response>,
+    /// The id of a query nobody typed.
+    quiet_query: Option<u64>,
     row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
     hovered: Option<usize>,
@@ -354,6 +356,8 @@ struct Launcher {
 }
 
 const BAR_WARM_TIMEOUT: Duration = Duration::from_secs(2);
+/// A window told to close is gone by then, or stays.
+const CLOSING_TIME: Duration = Duration::from_secs(1);
 const ANIM_EPS: f32 = 0.5;
 const SCROLL_TAU: f32 = 0.036;
 const PLATE_TAU: f32 = 0.022;
@@ -1741,6 +1745,8 @@ enum Message {
     RunAction(ActionKind),
     RevealRow(usize),
     CloseWindowRow(usize),
+    /// A window was told to close a while ago: see whether it did.
+    ClosedWindowDue,
     Hover(usize),
     Unhover(usize),
     Activate(usize),
@@ -1794,6 +1800,7 @@ impl Application for Launcher {
                 query: String::new(),
                 calc_val: None,
                 rows: Arc::new(Response::default()),
+                quiet_query: None,
                 row_bespoke_icons: Vec::new(),
                 selected: 0,
                 hovered: None,
@@ -1993,6 +2000,17 @@ impl Application for Launcher {
                         t.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                // Asked by no one's hand: it moves nothing of what the person has under it.
+                let mut selected = 0;
+                if self.quiet_query.take() == Some(resp.id) {
+                    let is = |a: &Row, b: &Row| a.address == b.address && a.name == b.name;
+                    let had = &self.rows.rows;
+                    if had.len() == resp.rows.len() && had.iter().zip(&resp.rows).all(|(a, b)| is(a, b)) {
+                        return Task::none();
+                    }
+                    let at = had.get(self.selected).and_then(|r| r.address.as_ref());
+                    selected = resp.rows.iter().position(|r| at.is_some() && r.address.as_ref() == at).unwrap_or(0);
+                }
                 self.row_bespoke_icons = resp
                     .rows
                     .iter()
@@ -2010,7 +2028,7 @@ impl Application for Launcher {
                 if self.popover == Popover::Actions {
                     self.popover = Popover::None;
                 }
-                self.selected = 0;
+                self.selected = selected;
                 self.hovered = None;
                 self.reset_scroll();
                 self.prune_icons();
@@ -2126,6 +2144,13 @@ impl Application for Launcher {
             }
             Message::RevealRow(i) => self.reveal_row(i),
             Message::CloseWindowRow(i) => self.close_window_row(i),
+            Message::ClosedWindowDue => {
+                if self.window.is_some() && self.mode == Mode::Running {
+                    self.quiet_query = Some(self.next_id);
+                    self.send_query();
+                }
+                Task::none()
+            }
             Message::Key(key, mods, status) => {
                 if self.window.is_none() {
                     return Task::none();
@@ -3529,12 +3554,35 @@ impl Launcher {
                 lume_wm::WmAction::CloseWindow { id: addr.clone() },
                 format!("hl.dsp.close({{ window = \"address:{addr}\" }})"),
             );
-            self.send_query();
+            self.drop_row(index);
         }
+        let due = cosmic::task::future(async {
+            tokio::time::sleep(CLOSING_TIME).await;
+            Message::ClosedWindowDue
+        });
         if self.window.is_some() {
-            widget::text_input::focus(INPUT_ID.clone())
+            Task::batch([widget::text_input::focus(INPUT_ID.clone()), due])
         } else {
             Task::none()
+        }
+    }
+
+    /// Its program takes a while to go, or asks first and stays: the row goes
+    /// now, and comes back if the window is there after that.
+    fn drop_row(&mut self, index: usize) {
+        let mut rows = Response::clone(&self.rows);
+        rows.rows.remove(index);
+        let left = rows.rows.len();
+        self.rows = Arc::new(rows);
+        if index < self.row_bespoke_icons.len() {
+            self.row_bespoke_icons.remove(index);
+        }
+        if self.selected > index || self.selected >= left {
+            self.selected = self.selected.saturating_sub(1);
+        }
+        self.hovered = self.hovered.filter(|h| *h < left);
+        if self.popover == Popover::Actions {
+            self.popover = Popover::None;
         }
     }
 
@@ -4637,6 +4685,54 @@ mod tests {
 
     fn press(app: &mut Launcher, named: keyboard::key::Named, mods: keyboard::Modifiers) {
         let _ = app.update(Message::Key(keyboard::Key::Named(named), mods, event::Status::Ignored));
+    }
+
+    #[test]
+    fn a_window_told_to_close_leaves_the_list_and_is_back_if_it_stays() {
+        let window = |n: usize| Row { address: Some(n.to_string()), ..row_of("running", &format!("window {n}"), None) };
+        let of = |ns: &[usize]| ns.iter().map(|n| window(*n)).collect::<Vec<_>>();
+        let listed = |app: &Launcher| {
+            app.rows.rows.iter().map(|r| r.address.clone().unwrap().parse().unwrap()).collect::<Vec<usize>>()
+        };
+        let mut app = launcher_of(Mode::Running, of(&[1, 2, 3, 4]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+        while rx.try_recv().is_ok() {}
+        assert!(app.window.is_some());
+
+        // The one chosen goes, and what was under it takes its place.
+        app.selected = 1;
+        app.drop_row(1);
+        assert_eq!((listed(&app), app.selected, app.row_bespoke_icons.len()), (vec![1, 3, 4], 1, 3));
+        // One above it goes, and the same window stays chosen.
+        app.drop_row(0);
+        assert_eq!((listed(&app), app.selected), (vec![3, 4], 0));
+
+        let mut later = |app: &mut Launcher, rows: Vec<Row>| {
+            let _ = app.update(Message::ClosedWindowDue);
+            let asked: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("it asks again")).unwrap();
+            assert_eq!((asked["op"].as_str(), asked["mode"].as_str()), (Some("query"), Some("running")));
+            let id = asked["id"].as_u64().unwrap();
+            let _ = app.update(Message::Results(Arc::new(Response { id, rows, ..Response::default() })));
+        };
+        // They went: nothing moves of what the person did since.
+        app.selected = 1;
+        later(&mut app, of(&[3, 4]));
+        assert_eq!((listed(&app), app.selected), (vec![3, 4], 1));
+        // One asked first, and stayed.
+        later(&mut app, of(&[2, 3, 4]));
+        assert_eq!((listed(&app), app.selected), (vec![2, 3, 4], 2));
+
+        // The last of all, and in another mode nobody asks.
+        let mut app = launcher_of(Mode::Running, of(&[1]));
+        app.drop_row(0);
+        assert_eq!((listed(&app).len(), app.selected), (0, 0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+        app.mode = Mode::Apps;
+        while rx.try_recv().is_ok() {}
+        let _ = app.update(Message::ClosedWindowDue);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
