@@ -868,10 +868,10 @@ where
             state.align_right = self.align_right;
             state.steady_caret = self.steady_caret;
             state.caret_color = self.caret_color;
-            // The same text at another size is measured again.
-            if state.dirty || state.laid_size != size {
+            // The same text at another size or in another font is measured again.
+            if state.dirty || state.laid != Some((size, font)) {
                 state.dirty = false;
-                state.laid_size = size;
+                state.laid = Some((size, font));
                 let value = if self.is_secure {
                     &self.value.secure()
                 } else {
@@ -3022,10 +3022,11 @@ pub fn draw<'a, Message>(
             wrapping: text::Wrapping::None,
             ellipsize: text::Ellipsize::None,
         };
-        // Large figures are drawn as they are measured, with the size's own
-        // tracking, which `fill_text` has not: the end stays where it is.
+        // lume: what is typed is drawn as it is measured, with the size's own
+        // tracking, which `fill_text` has not: the caret and the selection are
+        // where its letters are.
         let fill = |renderer: &mut crate::Renderer, color, clip| {
-            if state.align_right && !placeholder_right {
+            if !text.content.is_empty() && !value.is_empty() && !dnd_icon {
                 let middle = (text_bounds.height - state.value.raw().min_height()) / 2.0;
                 let at = Point::new(bounds.x, text_bounds.y + middle);
                 renderer.fill_paragraph(state.value.raw(), at, color, clip);
@@ -3195,8 +3196,8 @@ pub struct State {
     align_right: bool,
     steady_caret: bool,
     caret_color: Option<Color>,
-    /// The size `value` was last measured at.
-    laid_size: f32,
+    /// The size and the font `value` was last measured in.
+    laid: Option<(f32, iced_core::Font)>,
     context_menu_position: Option<iced_core::Point>,
     clipboard_has_text: bool,
     pub(crate) menu_bar_state: crate::widget::menu::MenuBarState,
@@ -3295,7 +3296,7 @@ impl State {
             align_right: false,
             steady_caret: false,
             caret_color: None,
-            laid_size: 0.0,
+            laid: None,
             dirty: false,
             context_menu_position: None,
             clipboard_has_text: false,
