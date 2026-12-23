@@ -296,7 +296,7 @@ pub fn input_style(p: Palette) -> theme::TextInput {
         border_width: 0.0,
         border_color: Color::TRANSPARENT,
         label_color: p.fg,
-        placeholder_color: p.fg_subtle,
+        placeholder_color: p.subtle_on(p.control.fill),
         selected_text_color: p.control.on_accent,
         icon_color: Some(p.fg),
         text_color: Some(p.fg),
