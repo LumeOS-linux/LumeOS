@@ -274,6 +274,25 @@ impl PickerState {
             .spacing(10)
             .align_y(Alignment::Center);
 
+        if widgets::nevoa() {
+            use lume_ui::shell::button::Kind;
+            let body = widget::column::with_children(vec![
+                sv_box.into(),
+                hue_box.into(),
+                hex_row.into(),
+                widget::container(preset_row).center_x(SV_W).into(),
+            ])
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .width(Length::Fill);
+            let ask = lume_ui::shell::dialog::dialog(self.title, look.palette)
+                .width(SV_W + 2.0 * lume_ui::tokens::now().dialog.pad)
+                .body(body)
+                .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(map(PickerMsg::Cancel)), look))
+                .action(widgets::sheet_button("Apply", Kind::Primary, Some(map(PickerMsg::Apply)), look));
+            return widgets::sheet(ask, Some(map(PickerMsg::Cancel)), 1.0, look);
+        }
+
         // 5. Cancel / Apply buttons (Apply tinted with live color!)
         let cancel_btn = widget::button::custom(
             widget::container(text::<M>("Cancel", 13.0, look.fg, Weight::Medium))

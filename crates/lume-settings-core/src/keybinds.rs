@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use crate::store::Store;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bind {
     pub keys: String,
@@ -23,30 +25,70 @@ pub fn path() -> PathBuf {
     PathBuf::from(home).join(".config/hypr/config/keybinds.lua")
 }
 
+/// Between two shortcuts of one action, in [`Bind::keys`].
+pub const OR: &str = " or ";
+
+/// What `lume-comp`'s shortcuts depend on that is not `lume-comp`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Here {
+    /// Super+Tab opens the Desktop Overview, not the switcher.
+    pub super_tab_overview: bool,
+    pub plume: bool,
+    pub dive: bool,
+}
+
+impl Here {
+    /// This user's.
+    pub fn now() -> Here {
+        let store = Store::open(crate::store::default_path());
+        Here {
+            super_tab_overview: store.get("super_tab_action").and_then(|v| v.as_str()) == Some("overview"),
+            plume: installed("plume"),
+            dive: installed("lume-dive"),
+        }
+    }
+}
+
+/// Whether `lume-comp` would find the program: in `~/.local/bin`, or on the
+/// path.
+fn installed(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    home.into_iter().chain(std::env::split_paths(&path)).any(|dir| {
+        std::fs::metadata(dir.join(program)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
 /// Native `lume-comp` default keyboard shortcuts (matching `lume-comp/src/lume/keybinds.rs`).
 pub fn lume_comp_defaults() -> Vec<BindGroup> {
+    lume_comp_binds(Here::default())
+}
+
+/// The shortcuts of `lume-comp`, each action once with all its keys.
+pub fn lume_comp_binds(here: Here) -> Vec<BindGroup> {
     let bind = |keys: &str, action: &str, repeating: bool| Bind {
         keys: keys.to_string(),
         action: action.to_string(),
         flags: if repeating { "repeating = true".to_string() } else { String::new() },
         repeating,
     };
-    vec![
+    let mut groups = vec![
         BindGroup {
             title: "WINDOW MANAGEMENT".to_string(),
             binds: vec![
-                bind("Super + Q", "Close focused window", false),
+                bind("Super + Q or Alt + F4", "Close focused window", false),
                 bind("Super + R", "Toggle maximize", false),
                 bind("Super + M", "Minimize focused window", false),
                 bind("Super + F", "Toggle fullscreen", false),
-                bind("Super + T", "Toggle floating window", false),
+                bind("Super + T or Super + Alt + Space", "Toggle floating window", false),
                 bind("Super + V", "Toggle split orientation", false),
                 bind("Super + Alt + T", "Toggle auto-tiling", false),
                 bind("Super + Y", "Pin window on all workspaces", false),
                 bind("Super + U", "Toggle window tabs (stack)", false),
                 bind("Super + Alt + J / L", "Previous / next tab in stack", false),
-                bind("Super + I / J / K / L", "Focus window (up / left / down / right)", false),
-                bind("Super + Shift + I / J / K / L", "Move window (up / left / down / right), past the edge to the next display", true),
+                bind("Super + I / J / K / L or Super + Arrows", "Focus window (up / left / down / right)", false),
+                bind("Super + Shift + I / J / K / L or Super + Shift + Arrows", "Move window (up / left / down / right), past the edge to the next display", true),
                 bind("Super + - / +", "Resize window height (shrink / grow)", true),
                 bind("Super + Shift + - / +", "Resize window width (shrink / grow)", true),
                 bind("Alt + Space", "Open window actions menu", false),
@@ -67,7 +109,6 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
                     false,
                 ),
                 bind("Super + Ctrl + Shift + Left / Right", "Move window to previous / next workspace", false),
-                bind("Super + Tab", "Toggle Desktop Overview", false),
             ],
         },
         BindGroup {
@@ -102,12 +143,17 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
         BindGroup {
             title: "UTILITIES".to_string(),
             binds: vec![
-                bind("Super + Shift + S", "Screenshot (region)", false),
+                bind("Super + Shift + S or Print", "Screenshot (region)", false),
                 bind("Super + Shift + X", "Annotate screenshot", false),
                 bind("Super + Ctrl + S", "Annotate clipboard image", false),
                 bind("Super + Alt + S", "OCR text from region", false),
                 bind("Super + Shift + C", "Color picker", false),
                 bind("Super + Shift + G", "Record screen region", false),
+                bind("Super + H", "Click with the keyboard: labels", false),
+                bind("Super + Shift + H", "Click with the keyboard: grid", false),
+                bind("Super + Alt + H", "Move the pointer with the keyboard", false),
+                bind("Super + Alt + -", "Zoom out", true),
+                bind("Super + Alt + +", "Zoom in", true),
             ],
         },
         BindGroup {
@@ -124,14 +170,51 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
                 bind("XF86AudioPrev", "Previous media track", false),
             ],
         },
-    ]
+    ];
+    let overview = "Toggle Desktop Overview";
+    let mut to = |title: &str, binds: Vec<Bind>| {
+        if let Some(g) = groups.iter_mut().find(|g| g.title == title) {
+            g.binds.extend(binds);
+        }
+    };
+    to(
+        "WORKSPACES",
+        if here.super_tab_overview {
+            vec![bind("Super + Tab or Super + Shift + Tab or Super + Alt + O", overview, false)]
+        } else {
+            vec![
+                bind("Super + Tab", "Switch windows", false),
+                bind("Super + Shift + Tab", "Switch windows, backwards", false),
+                bind("Super + Alt + O", overview, false),
+            ]
+        },
+    );
+    if here.plume {
+        to(
+            "APPLICATIONS & SHELL",
+            vec![
+                bind("Super + Shift + Space", "Show or hide Plume", false),
+                bind("Super + Alt + A", "Plume: What should I say?", false),
+                bind("Super + Alt + E", "Plume: Explain screen", false),
+                bind("Super + Alt + G", "Plume: Ghost mode (clicks pass through)", false),
+                bind("Super + Alt + R", "Plume: Start or stop listening", false),
+            ],
+        );
+    }
+    if here.dive {
+        to(
+            "APPLICATIONS & SHELL",
+            vec![bind("Super + Alt + D", "Toggle Dive", false), bind("Super + Alt + V", "Talk to Dive", false)],
+        );
+    }
+    groups
 }
 
 /// Reads shortcuts for the active compositor: native `lume-comp` defaults on
 /// `lume-comp`, or `~/.config/hypr/config/keybinds.lua` on Hyprland.
 pub fn read() -> Vec<BindGroup> {
     if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
-        return lume_comp_defaults();
+        return lume_comp_binds(Here::now());
     }
     std::fs::read_to_string(path()).map(|raw| parse(&raw)).unwrap_or_default()
 }
@@ -576,6 +659,29 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
         for b in groups.iter().flat_map(|g| &g.binds) {
             assert!(actions.insert(b.action.to_lowercase()), "duplicate action: {}", b.action);
             assert!(keys.insert(b.keys.to_lowercase()), "duplicate keys: {}", b.keys);
+        }
+    }
+
+    #[test]
+    fn lume_comp_binds_follow_what_is_here() {
+        for n in 0..8 {
+            let here = Here { super_tab_overview: n & 1 != 0, plume: n & 2 != 0, dive: n & 4 != 0 };
+            let binds: Vec<Bind> = lume_comp_binds(here).into_iter().flat_map(|g| g.binds).collect();
+            // No key does two things, and no action is told twice.
+            let mut keys = std::collections::HashSet::new();
+            let mut actions = std::collections::HashSet::new();
+            for b in &binds {
+                assert!(actions.insert(b.action.as_str()), "duplicate action: {}", b.action);
+                for k in b.keys.split(OR) {
+                    assert!(keys.insert(k), "duplicate keys: {k}");
+                }
+            }
+            let does = |keys: &str| binds.iter().find(|b| b.keys.split(OR).any(|k| k == keys)).map(|b| b.action.as_str());
+            let overview = Some("Toggle Desktop Overview");
+            assert_eq!(does("Super + Alt + O"), overview);
+            assert_eq!(does("Super + Tab"), if here.super_tab_overview { overview } else { Some("Switch windows") });
+            assert_eq!(does("Super + Shift + Space").is_some(), here.plume);
+            assert_eq!(does("Super + Alt + D").is_some(), here.dive);
         }
     }
 
