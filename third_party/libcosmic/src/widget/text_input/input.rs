@@ -868,10 +868,12 @@ where
             state.align_right = self.align_right;
             state.steady_caret = self.steady_caret;
             state.caret_color = self.caret_color;
-            // The same text at another size is measured again.
-            if state.dirty || state.laid_size != size {
+            // The same text at another size, or in another font or line, is
+            // measured again.
+            let laid = Some((size, font, line_height));
+            if state.dirty || state.laid != laid {
                 state.dirty = false;
-                state.laid_size = size;
+                state.laid = laid;
                 let value = if self.is_secure {
                     &self.value.secure()
                 } else {
@@ -2981,7 +2983,8 @@ pub fn draw<'a, Message>(
         }
 
         // Nothing typed is no width: the placeholder is set back from the end.
-        let placeholder_right = state.align_right && text.is_empty();
+        let text_is_empty = text.is_empty();
+        let placeholder_right = state.align_right && text_is_empty;
         let bounds = Rectangle {
             x: text_bounds.x + alignment_offset - offset,
             y: text_bounds.center_y(),
@@ -3014,10 +3017,11 @@ pub fn draw<'a, Message>(
             wrapping: text::Wrapping::None,
             ellipsize: text::Ellipsize::None,
         };
-        // Large figures are drawn as they are measured, with the size's own
-        // tracking, which `fill_text` has not: the end stays where it is.
+        // lume: what is typed is drawn as it is measured, with the size's own
+        // tracking, which `fill_text` has not: the caret, the selection and a
+        // click are where the letters are, and the end stays where it is.
         let fill = |renderer: &mut crate::Renderer, color, clip| {
-            if state.align_right && !placeholder_right {
+            if !text_is_empty {
                 let middle = (text_bounds.height - state.value.raw().min_height()) / 2.0;
                 let at = Point::new(bounds.x, text_bounds.y + middle);
                 renderer.fill_paragraph(state.value.raw(), at, color, clip);
@@ -3187,8 +3191,12 @@ pub struct State {
     align_right: bool,
     steady_caret: bool,
     caret_color: Option<Color>,
-    /// The size `value` was last measured at.
-    laid_size: f32,
+    /// The size, font and line `value` was last measured at.
+    laid: Option<(
+        f32,
+        <crate::Renderer as iced_core::text::Renderer>::Font,
+        text::LineHeight,
+    )>,
     context_menu_position: Option<iced_core::Point>,
     clipboard_has_text: bool,
     pub(crate) menu_bar_state: crate::widget::menu::MenuBarState,
@@ -3287,7 +3295,7 @@ impl State {
             align_right: false,
             steady_caret: false,
             caret_color: None,
-            laid_size: 0.0,
+            laid: None,
             dirty: false,
             context_menu_position: None,
             clipboard_has_text: false,
