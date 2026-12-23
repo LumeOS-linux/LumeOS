@@ -491,7 +491,13 @@ impl Page {
             ),
             row(
                 "Dynamic Island",
-                Some("Toggle visibility, Obsidian appearance, spring physics, orbs and modules".into()),
+                Some(
+                crate::widgets::said(
+                    "Toggle visibility, Obsidian appearance, spring physics, orbs and modules",
+                    "Toggle visibility, appearance, spring physics, orbs and modules",
+                )
+                .into(),
+            ),
                 island_btn,
                 look,
             ),

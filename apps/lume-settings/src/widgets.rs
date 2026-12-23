@@ -46,7 +46,7 @@ impl Form {
     fn now() -> Form {
         if nevoa() {
             let t = &tokens::now().group;
-            Form { title_top: t.title_pad[0], row_pad: t.row_pad[0], row_gap: t.row_gap, lines_gap: 0.0, slider_w: 210.0, number_w: 60.0 }
+            Form { title_top: t.title_pad[0], row_pad: t.row_pad[0], row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
         } else {
             Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
         }
@@ -57,6 +57,18 @@ impl Form {
 #[allow(dead_code)] // for the pages still to be moved to the new look
 pub fn row_pad() -> f32 {
     Form::now().row_pad
+}
+
+/// Beside what a row has, inside its padding: it holds the row at its least
+/// height. Of no width said as such: a row drops a child that is 0 wide, and
+/// so today's rows are as tall as what is in them.
+pub fn row_strut<'a, M: 'a>() -> Element<'a, M> {
+    let strut = widget::Space::new();
+    if nevoa() {
+        let t = &tokens::now().group;
+        return strut.width(Length::Shrink).height(t.row_min_h - 2.0 * t.row_pad[0]).into();
+    }
+    strut.width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into()
 }
 
 /// Card radius.
@@ -290,11 +302,11 @@ pub fn card<'a, M: 'a>(rows: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M>
     let row_pad = Form::now().row_pad;
     let mut col = widget::column::with_capacity(n * 2);
     for (i, r) in rows.into_iter().enumerate() {
-        // A strut holds the row at its least height.
-        let strut = widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * row_pad);
-        let r = widget::row::with_children(vec![strut.into(), widget::container(r).width(Length::Fill).into()])
+        let r = widget::row::with_children(vec![row_strut(), widget::container(r).width(Length::Fill).into()])
             .align_y(Alignment::Center);
-        col = col.push(widget::container(r).padding([row_pad, 0.0]).width(Length::Fill));
+        // In the new look the line over a row is of its height.
+        let top = if nevoa() && i > 0 { row_pad - 1.0 } else { row_pad };
+        col = col.push(widget::container(r).padding(Padding { top, bottom: row_pad, ..Padding::ZERO }).width(Length::Fill));
         if i + 1 < n {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
         }
@@ -976,7 +988,7 @@ pub fn slider_column<'a, M: 'a>(
     ])
     .spacing(8)
     .align_y(Alignment::Center);
-    let tick_color = Color { a: 0.35, ..look.fg_subtle };
+    let tick_color = if nevoa() { look.palette.control.ink_3 } else { Color { a: 0.35, ..look.fg_subtle } };
     let tick = || plain(widget::Space::new(), tick_color, Border { radius: 1.0.into(), ..Default::default() }).width(2).height(2);
     let ticks = widget::row::with_children(vec![
         tick().into(),
