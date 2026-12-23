@@ -11,7 +11,6 @@
 //! ```
 
 use std::borrow::Cow;
-use std::rc::Rc;
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
@@ -20,7 +19,7 @@ use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size, Vector};
-use cosmic::widget::{self, svg};
+use cosmic::widget;
 
 use crate::lights::{self, Light};
 use crate::palette::Palette;

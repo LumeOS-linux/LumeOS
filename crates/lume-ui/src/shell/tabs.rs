@@ -8,7 +8,7 @@ use cosmic::iced::advanced::widget::{Operation, Tree, Widget};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Color, Event, Length, Pixels, Point, Rectangle, Size, Vector};
+use cosmic::iced::{Background, Color, Event, Length, Pixels, Point, Rectangle, Size, Vector};
 use cosmic::widget::{self, svg};
 use lume_tokens::Set;
 
