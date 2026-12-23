@@ -790,6 +790,10 @@ fn tab_and_enter_activates_button_in_settings() {
 
     // Close modal and also verify Tab + Enter activates a bordered `category_pill` (`Windows`).
     let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::CloseNewModal)));
+    // Until it has faded away the sheet keeps the keyboard.
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::ModalTick)));
+    assert!(!b.app.pages.has_modal(Section::Shortcuts));
     let _ = b.draw();
     // From `+ New Shortcut` (3): Edit Lua (4), All (5), Windows (6).
     b.focus_next();
@@ -1853,10 +1857,14 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
     };
     let enter = || key(Key::Named(Named::Enter), keyboard::key::Code::Enter);
     let space = || key(Key::Character(" ".into()), keyboard::key::Code::Space);
-    for (section, which, cancels) in [
-        (Section::Updates, "reiniciar", "CancelRestart"),
-        (Section::Bluetooth, "esquecer", ""),
-        (Section::Displays, "telas", "Revert"),
+    // How many buttons the sheet ends with, and what the first of them says.
+    for (section, which, foot, cancels) in [
+        (Section::Updates, "reiniciar", 2, "CancelRestart"),
+        (Section::Bluetooth, "esquecer", 2, "CancelForget"),
+        (Section::Bluetooth, "parear-mostra", 1, "PromptDismiss"),
+        (Section::Displays, "telas", 2, "Revert"),
+        (Section::Wifi, "rede", 2, "CloseDetails"),
+        (Section::Wifi, "rede-aberta", 1, "CloseDetails"),
     ] {
         let mut b = Bench::new(section);
         let _ = b.draw();
@@ -1874,9 +1882,9 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         }
         let _ = b.operate::<()>(sheet_focus::first());
         let all = b.operate(count()).unwrap();
-        assert_eq!(all.focused, Some(all.total - 2), "{which}");
+        assert_eq!(all.focused, Some(all.total - foot), "{which}");
         let (msgs, _) = b.send(enter());
-        assert!(!msgs.is_empty() && format!("{msgs:?}").contains(cancels), "{which}: {msgs:?}");
+        assert!(format!("{msgs:?}").contains(cancels), "{which}: {msgs:?}");
     }
     // The field has it.
     let mut b = Bench::new(Section::Wifi);
