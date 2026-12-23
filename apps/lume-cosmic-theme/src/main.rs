@@ -346,7 +346,9 @@ fn on_disk() -> Option<Files> {
 /// Writes in `base` those of `files` that are not there as they are, all of
 /// them if `all`: every one that changes is read again by every COSMIC app
 /// that is open. Each is whole or not there; none is waited for on the disk,
-/// because one that is lost is seen by the stamp and written again.
+/// because one that is lost with the power is seen by the stamp and written
+/// again at the next login: that holds while `lume-session-comp` runs this
+/// program there (the path unit only follows changes).
 fn write_changed(base: &Path, wanted: &Files, all: bool) -> std::io::Result<()> {
     for (name, text) in wanted {
         let path = base.join("cosmic").join(name);
