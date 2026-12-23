@@ -7,6 +7,7 @@ use crate::ext::ColorExt;
 use crate::widget::text_input::{Appearance, StyleSheet};
 use iced_core::Color;
 use palette::WithAlpha;
+use palette::color_difference::Wcag21RelativeContrast;
 
 #[derive(Default)]
 pub enum TextInput {
@@ -23,6 +24,19 @@ pub enum TextInput {
         focused: Box<dyn Fn(&crate::Theme) -> Appearance>,
         disabled: Box<dyn Fn(&crate::Theme) -> Appearance>,
     },
+}
+
+/// lume: what is written on the selection, which is of the accent: the theme's
+/// own colour for it while it reads there (4.5:1), else white or black,
+/// whichever reads better. One of the two always does.
+fn on_selection(theme: &cosmic_theme::Theme) -> Color {
+    let fill = theme.accent_color().color;
+    let on = theme.on_accent_color();
+    if on.color.relative_contrast(fill) >= 4.5 {
+        return on.into();
+    }
+    let reads = |c: Color| palette::Srgb::new(c.r, c.g, c.b).relative_contrast(fill);
+    if reads(Color::WHITE) >= reads(Color::BLACK) { Color::WHITE } else { Color::BLACK }
 }
 
 impl StyleSheet for crate::Theme {
@@ -49,7 +63,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -65,7 +79,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -81,7 +95,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -97,7 +111,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -113,7 +127,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -144,7 +158,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -160,7 +174,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -176,7 +190,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -207,7 +221,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -223,7 +237,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -239,7 +253,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -255,7 +269,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -271,7 +285,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -302,7 +316,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -318,7 +332,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -334,7 +348,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
@@ -350,7 +364,7 @@ impl StyleSheet for crate::Theme {
                     let color: Color = container.on.into();
                     color.blend_alpha(background, 0.7)
                 },
-                selected_text_color: palette.on_accent_color().into(),
+                selected_text_color: on_selection(palette),
                 selected_fill: palette.accent_color().into(),
                 label_color: label_color.into(),
             },
