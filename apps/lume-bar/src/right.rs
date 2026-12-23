@@ -27,14 +27,13 @@ const MOUSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 static MOUSE_HANDLE: std::sync::LazyLock<svg::Handle> =
     std::sync::LazyLock::new(|| svg::Handle::from_memory(MOUSE_SVG));
 
-static IS_PT_LOCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var("LC_ALL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
-        .or_else(|| std::env::var("LANG").ok())
-        .is_some_and(|l| l.starts_with("pt"))
-});
+/// The names of the days and the months are words, so they follow the
+/// interface's language, not `LC_TIME`: that one says how a date is written.
+static IS_PT_LOCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| words_in_pt(|k| std::env::var(k).ok()));
+
+fn words_in_pt(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|k| var(k).filter(|s| !s.is_empty())).is_some_and(|l| l.starts_with("pt"))
+}
 
 static TRAY_OVERRIDE_SVGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<&'static str, svg::Handle>>> =
     std::sync::LazyLock::new(Default::default);
@@ -1247,6 +1246,17 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn the_days_are_named_in_the_interfaces_language() {
+        let says = |set: &[(&str, &str)]| words_in_pt(|k| set.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()));
+        assert!(!says(&[("LANG", "en_GB.UTF-8"), ("LC_TIME", "pt_BR.UTF-8")]), "LC_TIME is of the format");
+        assert!(says(&[("LANG", "pt_BR.UTF-8")]));
+        assert!(says(&[("LANG", "en_GB.UTF-8"), ("LC_MESSAGES", "pt_BR.UTF-8")]));
+        assert!(!says(&[("LC_ALL", "en_GB.UTF-8"), ("LC_MESSAGES", "pt_BR.UTF-8")]));
+        assert!(says(&[("LC_ALL", ""), ("LANG", "pt_BR.UTF-8")]), "an empty one says nothing");
+        assert!(!says(&[]));
     }
 
     #[test]

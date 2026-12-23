@@ -1213,7 +1213,7 @@ impl Topbar {
         } else if s.sv.sys.transcribing {
             let el = row![
                 make_dot(7.0, ink),
-                ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
+                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
             ]
@@ -1251,7 +1251,7 @@ impl Topbar {
             (Primary::Activity, el, Msg::OpenIslandTab("live"), Msg::Noop)
         } else if scrolled_view == Some("shelf") {
             let n = s.island.shelf_count;
-            let cnt = if n == 1 { "1 arquivo".to_string() } else { format!("{n} arquivos") };
+            let cnt = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
             let el = row![
                 right::sym("folder_open", 12.0, Color::from_rgb8(0x60, 0xA5, 0xFA)),
                 ui_text::emphasized("Shelf", TextStyle::Subheadline)
@@ -1286,7 +1286,7 @@ impl Topbar {
                 ui_text::emphasized("Mirror", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline("Câmera")
+                ui_text::subheadline("Camera")
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg_muted)),
             ]
