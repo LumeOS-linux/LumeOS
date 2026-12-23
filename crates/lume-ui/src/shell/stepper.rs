@@ -23,6 +23,11 @@ use crate::tokens::{self, Set, color};
 const MINUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x="0" y="4" width="10" height="2" rx="1" fill="#2e3436"/></svg>"##;
 const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x="0" y="4" width="10" height="2" rx="1" fill="#2e3436"/><rect x="4" y="0" width="2" height="10" rx="1" fill="#2e3436"/></svg>"##;
 
+/// `nevoa`'s, as drawn: lines of 1 px and round ends at a sign of 12.
+/// Their colour is given where they are drawn.
+const MINUS_THIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="2" rx="1"/></svg>"##;
+const PLUS_THIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="2" rx="1"/><rect x="11" y="5" width="2" height="14" rx="1"/></svg>"##;
+
 /// The colours of the control.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Look {
@@ -179,8 +184,9 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
             .class(cosmic::style::Text::Color(look.ink));
         let value = container(at_least(t.value_min_w, value)).center_y(t.button).padding([0.0, t.value_pad_x]);
 
+        let (minus, plus) = if nevoa { (MINUS_THIN_SVG, PLUS_THIN_SVG) } else { (MINUS_SVG, PLUS_SVG) };
         let mut parts: Vec<Element<'a, M>> =
-            vec![step_button(MINUS_SVG, "Decrease", dec_msg, look, p, set), value.into(), step_button(PLUS_SVG, "Increase", inc_msg, look, p, set)];
+            vec![step_button(minus, "Decrease", dec_msg, look, p, set), value.into(), step_button(plus, "Increase", inc_msg, look, p, set)];
         if !nevoa {
             for at in [2, 1] {
                 parts.insert(at, container(widget::Space::new().width(1).height(t.divider_h)).class(filled(look.divider)).into());
