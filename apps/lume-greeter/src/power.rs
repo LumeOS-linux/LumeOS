@@ -45,12 +45,53 @@ pub async fn execute_power_action(action: PowerAction) -> Result<(), String> {
     .await
     .map_err(|e| format!("Failed to bind login1 manager proxy: {e}"))?;
 
-    proxy
-        .call_method(action.login1_method(), &(true,))
-        .await
-        .map_err(|e| format!("Failed to trigger {}: {e}", action.label()))?;
+    let Err(err) = proxy.call_method(action.login1_method(), &(true,)).await else {
+        return Ok(());
+    };
+    let err = format!("Failed to trigger {}: {err}", action.label());
+    if !err.contains("nhibit") {
+        return Err(err);
+    }
+    // logind may not say who is in the way; without an answer soon, its own words.
+    let held = tokio::time::timeout(std::time::Duration::from_secs(1), proxy.call("ListInhibitors", &())).await;
+    let held: Vec<Inhibitor> = held.ok().and_then(Result::ok).unwrap_or_default();
+    Err(held_up_by(action, &held).unwrap_or(err))
+}
 
-    Ok(())
+/// What, who, why, mode, user and process.
+type Inhibitor = (String, String, String, String, u32, u32);
+
+/// Who does not let `action` happen, of what logind lists. The names are the
+/// programs' own: a short line of plain text here, whatever they hold.
+fn held_up_by(action: PowerAction, held: &[Inhibitor]) -> Option<String> {
+    const LONGEST: usize = 40;
+    let what = if action == PowerAction::Sleep { "sleep" } else { "shutdown" };
+    let mut names: Vec<String> = Vec::new();
+    for (whats, who, _, mode, ..) in held {
+        if !mode.starts_with("block") || !whats.split(':').any(|w| w == what) {
+            continue;
+        }
+        // No control nor direction marks, which would write over the rest.
+        let plain = |c: &char| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+        let clean: String = who.chars().filter(plain).collect();
+        let clean = clean.trim();
+        let mut name: String = clean.chars().take(LONGEST).collect();
+        if clean.chars().count() > LONGEST {
+            name.push('…');
+        }
+        if name.is_empty() {
+            name = "A program without a name".to_string();
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let first = names.first()?;
+    let more = match names.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Some(format!("{first}{more} does not allow {} now", action.label()))
 }
 
 /// Who has a desktop or a text login open: the full name is the caller's to
@@ -219,6 +260,25 @@ mod tests {
         assert_eq!(PowerAction::Sleep.login1_method(), "Suspend");
         assert_eq!(PowerAction::Restart.login1_method(), "Reboot");
         assert_eq!(PowerAction::ShutDown.login1_method(), "PowerOff");
+    }
+
+    #[test]
+    fn who_is_in_the_way_is_said_in_a_short_line() {
+        let held = |what: &str, who: &str, mode: &str| (what.to_string(), who.to_string(), "why".to_string(), mode.to_string(), 0, 1);
+        let say = |action, held: &[Inhibitor]| held_up_by(action, held);
+        let updating = held("shutdown:sleep", "Package manager", "block");
+        assert_eq!(say(PowerAction::ShutDown, &[updating.clone()]).unwrap(), "Package manager does not allow Shut Down now");
+        assert_eq!(say(PowerAction::Sleep, &[updating.clone()]).unwrap(), "Package manager does not allow Sleep now");
+        let two = [updating.clone(), updating, held("shutdown", "backup", "block")];
+        assert_eq!(say(PowerAction::Restart, &two).unwrap(), "Package manager and 1 more does not allow Restart now");
+        // Those that only delay it, or hold something else, are not in the way.
+        let others = [held("sleep:shutdown", "NetworkManager", "delay"), held("handle-lid-switch", "desktop", "block")];
+        assert_eq!(say(PowerAction::ShutDown, &others), None);
+        assert_eq!(say(PowerAction::ShutDown, &[]), None);
+        // What a program calls itself is its own affair.
+        let odd = say(PowerAction::ShutDown, &[held("shutdown", &format!("a\n\u{202E}{}", "b".repeat(5000)), "block")]).unwrap();
+        assert!(odd.starts_with("abbb") && odd.chars().count() < 80 && !odd.contains(['\n', '\u{202E}']), "{odd}");
+        assert!(say(PowerAction::ShutDown, &[held("shutdown", "\u{200B} ", "block")]).unwrap().starts_with("A program without a name"));
     }
 
     #[test]
