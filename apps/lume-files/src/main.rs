@@ -3899,8 +3899,8 @@ impl App {
         tab.folder_columns = match (&meta.visible_columns, &meta.column_order) {
             (None, None) => None,
             (visible, order) => Some(viewprefs::Columns::from_names(
-                visible.as_deref().unwrap_or(&defaults.visible_names(Place::Folder)),
-                order.as_deref().unwrap_or(&defaults.order_names(Place::Folder)),
+                visible.as_deref().unwrap_or(&defaults.visible_names(viewprefs::Place::Folder)),
+                order.as_deref().unwrap_or(&defaults.order_names(viewprefs::Place::Folder)),
             )),
         };
         let mut sort = default_sort;
