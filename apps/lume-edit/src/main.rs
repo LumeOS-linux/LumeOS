@@ -1829,6 +1829,57 @@ mod tests {
         assert!(app.unkept.is_none());
     }
 
+    /// The notice opens with the keyboard on Cancel: Enter, for who did not
+    /// read it, stays and loses nothing.
+    #[test]
+    fn enter_on_the_notice_of_what_would_be_lost_stays() {
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::core::{clipboard, mouse};
+        use cosmic::iced::futures::{StreamExt, executor::block_on};
+        use cosmic::iced::keyboard::{Event as Keys, Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::runtime::{Action, task};
+        use cosmic::iced::{Event, Size};
+
+        let size = Size::new(1000.0, 700.0);
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = block_on(new).expect("tiny-skia renderer");
+        let mut cache = Cache::default();
+        // The one with something to lose in front, and behind another.
+        for texts in [&["typed\n"][..], &["", "typed\n"]] {
+            let mut app = app_with_typed(texts);
+            app.session.broken = Some(ErrorKind::StorageFull);
+            let asked = app.update(Message::Quit);
+            assert!(matches!(app.banner(), Banner::Unkept(_, false)));
+            let mut messages = Vec::new();
+            let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+            if let Some(mut stream) = task::into_stream(asked) {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                while let std::task::Poll::Ready(Some(action)) = stream.poll_next_unpin(&mut cx) {
+                    if let Action::Widget(mut operation) = action {
+                        ui.operate(&renderer, operation.as_mut());
+                    }
+                }
+            }
+            let enter = Key::Named(key::Named::Enter);
+            let press = Event::Keyboard(Keys::KeyPressed {
+                key: enter.clone(),
+                modified_key: enter,
+                physical_key: key::Physical::Code(key::Code::Enter),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            let _ = ui.update(&[press], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+            cache = ui.into_cache();
+            assert!(matches!(messages[..], [Message::Stay]), "{} tabs: {messages:?}", texts.len());
+            let _ = app.update(Message::Stay);
+            assert!(!app.session.quitting() && !matches!(app.banner(), Banner::Unkept(..)));
+            assert_eq!(app.doc().text(), "typed\n");
+        }
+    }
+
     #[test]
     fn it_never_says_that_what_is_not_kept_is() {
         let mut app = app_with_typed(&["typed\n"]);
