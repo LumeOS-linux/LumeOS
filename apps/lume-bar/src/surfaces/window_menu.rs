@@ -37,6 +37,7 @@ use lume_ui::shell::menu_plate::{self, Glow, MenuPlate};
 use lume_ui::tokens::menu as tm;
 
 use super::kit;
+use super::system_menu::inks;
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::Look;
 
@@ -467,12 +468,22 @@ impl Surface for WindowMenu {
         col.push(
             mouse_area(stack![
                 widget::Space::new().width(rows_w).height(rows_h),
-                self.plate.view(now, 0.0, rows_w, kit::highlight_radius(&look), plate_color),
+                if kit::nevoa() {
+                    kit::menu_plate(&look, &self.plate, now, 0.0, rows_w, hovered_close)
+                } else {
+                    self.plate.view(now, 0.0, rows_w, kit::highlight_radius(&look), plate_color)
+                },
                 widget::column::with_children(rows).width(rows_w),
             ])
             .on_exit(Msg::LeaveRows)
             .into(),
         );
+
+        if kit::nevoa() {
+            let content = container(widget::column::with_children(col).padding(INSET)).height(self.card_h());
+            let card = kit::card_frame(CARD_W, Self::corners(look.glass.is_some()), &look, content.into());
+            return lume_ui::pace::paced(card, self.moving_at(now), |_| Msg::Frame);
+        }
 
         // Follow unified Palette surface opacity: 100% opaque when blur is disabled
         // (zero background text bleed), frosted glass when blur is enabled.
@@ -529,7 +540,12 @@ fn tile<'a>(look: &Look, i: usize, side: Option<Side>, w: f32, lit: f32) -> Elem
         Some(Side::Fill) => (0.0, 0.0, iw, ih),
         None => (iw / 4.0, ih / 4.0, iw / 2.0, ih / 2.0),
     };
-    let (frame, fill, ground) = if look.dark {
+    let (frame, fill, ground) = if kit::nevoa() {
+        let c = &look.control;
+        // The faintest ink does not read over the light glass.
+        let rest = if look.dark || look.place == palette::Place::Solid { c.ink_3 } else { look.fg_subtle };
+        (c.line, palette::over(rest, look.accent, lit), if lit > 0.5 { c.fill_2 } else { c.fill })
+    } else if look.dark {
         (
             Color::from_rgba(1.0, 1.0, 1.0, 0.22 + 0.16 * lit),
             Color::from_rgba(1.0, 1.0, 1.0, 0.45 + 0.50 * lit),
@@ -569,7 +585,9 @@ fn tile<'a>(look: &Look, i: usize, side: Option<Side>, w: f32, lit: f32) -> Elem
 }
 
 fn separator<'a>(look: &Look) -> Element<'a, Msg> {
-    let line = if look.dark {
+    let line = if kit::nevoa() {
+        look.control.line
+    } else if look.dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.11)
     } else {
         Color::from_rgba(0.059, 0.090, 0.165, 0.10)
@@ -611,10 +629,16 @@ fn menu_row<'a>(
         Color::from_rgb8(0x11, 0x13, 0x19)
     };
     let ink = fade(palette::over(look.fg, target_ink, lit));
+    let (ink, ic_ink) = if kit::nevoa() {
+        let inks = inks(look, enabled, lit, matches!(action, Action::Close));
+        (inks.text, inks.icon)
+    } else {
+        (ink, ink)
+    };
     // The mac glyphs (Framework7) draw at 0.9 of the Material size.
     let (glyph, size) = if active { ("checkmark_alt", 14.4) } else if icon == "xmark" { ("xmark", 14.4) } else { (icon, 16.0) };
     let row = widget::row::with_children(vec![
-        container(kit::icon(glyph, size, ink)).width(tm::ICON_COL).align_x(Alignment::Center).into(),
+        container(kit::icon(glyph, size, ic_ink)).width(tm::ICON_COL).align_x(Alignment::Center).into(),
         text(title.to_string())
             .size(lume_ui::text::px(tm::FONT))
             .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })

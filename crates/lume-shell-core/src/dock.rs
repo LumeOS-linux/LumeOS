@@ -875,8 +875,10 @@ pub const GAP: f32 = 13.0;
 pub const PAD_X: f32 = 12.0;
 /// The room the separator takes, its line in the middle. With GAP, a third
 /// of an icon between two and three quarters across a separator: the owner's
-/// macOS reference (21/12).
-pub const SEPARATOR: f32 = 15.0;
+/// macOS reference (21/12); one more in the new look's drawing.
+pub fn separator() -> f32 {
+    if lume_tokens::now().nevoa() { 16.0 } else { 15.0 }
+}
 // The owner's pick, "macOS" in docs/laboratorio-de-animacoes.html.
 /// How far the magnifying glass reaches on each side, from the pointer to an
 /// icon's centre, in icons (one and a gap): the owner's macOS reference,
@@ -888,12 +890,15 @@ const REACH: f32 = 3.75;
 pub const MAGNIFY: f32 = 0.25;
 /// The plate's depth at rest is an icon and the room above it ...
 pub const PLATE_PAD_TOP: f32 = 12.0;
-/// ... and below it, for the running dots: the owner's macOS reference (21/12).
-pub const PLATE_DOT_ROOM: f32 = 12.0;
+/// ... and below it, for the running dots: the owner's macOS reference
+/// (21/12); one more in the new look's drawing.
+pub fn plate_dot_room() -> f32 {
+    if lume_tokens::now().nevoa() { 13.0 } else { 12.0 }
+}
 
 /// The plate's depth at rest for icons of `icon`.
 pub fn plate_depth(icon: f32) -> f32 {
-    PLATE_PAD_TOP + icon + PLATE_DOT_ROOM
+    PLATE_PAD_TOP + icon + plate_dot_room()
 }
 /// The narrowest the glass makes a gap between two icons, ...
 const GAP_MIN: f32 = 2.0;
@@ -953,10 +958,10 @@ pub fn glass_at(groups: &[usize], room: f32, icon: f32, x: f32, i: usize) -> f32
         }
         seen += g;
     }
-    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps as f32;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + separator() * seps as f32;
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
     let left = ((room - (fixed + icon * n as f32)) / 2.0).round();
-    let centre = (left + PAD_X + i as f32 * (icon + GAP) + SEPARATOR * before as f32).round() + icon / 2.0;
+    let centre = (left + PAD_X + i as f32 * (icon + GAP) + separator() * before as f32).round() + icon / 2.0;
     let d = (x - centre).abs() / (REACH * (icon + GAP));
     if d < 1.0 { 0.5 * (1.0 + (std::f32::consts::PI * d).cos()) } else { 0.0 }
 }
@@ -1028,7 +1033,7 @@ pub fn layout_groups(
         seen += g;
     }
     let seps = breaks.len() as f32;
-    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + separator() * seps;
     // Too many apps for the screen: smaller icons.
     let rest_depth = plate_depth(icon);
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
@@ -1038,14 +1043,14 @@ pub fn layout_groups(
     let left = whole((room - width) / 2.0);
 
     let base = |i: usize| {
-        whole(left + PAD_X + i as f32 * (icon + GAP) + SEPARATOR * breaks.iter().filter(|&&b| b <= i).count() as f32)
+        whole(left + PAD_X + i as f32 * (icon + GAP) + separator() * breaks.iter().filter(|&&b| b <= i).count() as f32)
     };
     let rest: Vec<f32> = (0..n).map(|i| base(i) + icon / 2.0).collect();
     let open = glass.unwrap_or(&[]);
     let grow: Vec<f32> =
         (0..n).map(|i| icon * magnify * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)).collect();
     // All the room there is to grow into, in the plate as it rests.
-    let slack = (GAP - GAP_MIN) * (n - 1) as f32 + (SEPARATOR - SEPARATOR_MIN) * seps + (PAD_X - PAD_MIN) * 2.0;
+    let slack = (GAP - GAP_MIN) * (n - 1) as f32 + (separator() - SEPARATOR_MIN) * seps + (PAD_X - PAD_MIN) * 2.0;
     let total: f32 = grow.iter().sum();
     // More than that (a strong glass over a short dock, or a full one): every icon a little less.
     let fit = if total > slack { slack / total } else { 1.0 };
@@ -1062,7 +1067,7 @@ pub fn layout_groups(
             let a = b - 1;
             let now = (slots[a].x + slots[a].size + slots[b].x) / 2.0;
             let then = (base(a) + icon + base(b)) / 2.0;
-            whole(base(b) - (GAP + SEPARATOR) / 2.0) + now - then
+            whole(base(b) - (GAP + separator()) / 2.0) + now - then
         })
         .collect();
     Layout { x, width, depth: rest_depth, icon, slots, separators }
@@ -1076,7 +1081,7 @@ pub fn plate_span(groups: &[usize], room: f32, icon: f32, px: f32) -> (f32, f32,
         return (0.0, 0.0, 0.0);
     }
     let seps = groups.iter().filter(|&&g| g > 0).count().saturating_sub(1) as f32;
-    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + separator() * seps;
     let rest_depth = plate_depth(icon);
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
     let width = fixed + icon * n as f32;
@@ -1255,8 +1260,14 @@ mod tests {
                         let grown: f32 = open.iter().map(|o| rest.icon * magnify * o).sum();
                         let slack = (GAP - GAP_MIN) * (n - 1) as f32 + (PAD_X - PAD_MIN) * 2.0;
                         if grown <= slack {
+                            // Where an icon rests is rounded to the screen's pixels in the layout and
+                            // to whole logical ones in the glass: `at(mid)` is up to 1 px off the
+                            // glass's centre (1289 and 1290 with [10, 2, 2] at 1.5 in the new look,
+                            // 0.67 at most in the old one), where the glass is that much short of
+                            // all of it: 0.0018 px of an icon 38 at 0.7.
+                            let short = 0.5 * (1.0 - (std::f32::consts::PI / (REACH * (rest.icon + GAP))).cos());
                             assert!(
-                                (full.slots[mid].size - rest.icon * (1.0 + magnify)).abs() < 1e-3,
+                                (full.slots[mid].size - rest.icon * (1.0 + magnify)).abs() < 1e-3 + rest.icon * magnify * short,
                                 "{groups:?} {room} {icon} {magnify}: the peak is {} for {}",
                                 full.slots[mid].size,
                                 rest.icon * (1.0 + magnify)
@@ -1747,7 +1758,7 @@ mod tests {
         for (&sep, b) in three.separators.iter().zip([5, 7]) {
             let (a, b) = (&three.slots[b - 1], &three.slots[b]);
             assert!((sep - (a.x + a.size + b.x) / 2.0).abs() < 0.51, "{sep}");
-            assert!((b.x - (a.x + a.size) - (GAP + SEPARATOR)).abs() < 0.01);
+            assert!((b.x - (a.x + a.size) - (GAP + separator())).abs() < 0.01);
         }
         // No others: one separator, before the places. No places: as before.
         assert_eq!(layout_groups(&[5, 0, 2], 1920.0, 38.0, 0.35, 1.0, None).separators.len(), 1);

@@ -62,6 +62,11 @@ pub struct State {
 }
 
 impl State {
+    /// What is being said, and whether it can be undone.
+    pub fn notice(&self) -> Option<(&str, bool)> {
+        self.toast.as_ref().map(|t| (t.text.as_str(), t.undo.is_some()))
+    }
+
     fn show_toast(&mut self, text: String, undo: Option<Trashed>) -> Task<crate::Message> {
         let delay = if undo.is_some() { TOAST_UNDO } else { TOAST_SHORT };
         self.generation = self.generation.wrapping_add(1);

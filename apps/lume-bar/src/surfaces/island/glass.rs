@@ -142,6 +142,42 @@ impl LensAsk {
 const LIGHT_INK: f32 = 246.0 / 255.0;
 const DARK_INK: f32 = 34.0 / 255.0;
 
+/// The colours of the shell's palette on one side.
+fn side(dark: bool) -> crate::Look {
+    crate::Look::of(lume_ui::tokens::now(), dark, Color::default(), 1.0, true)
+}
+
+/// The dormant handle, which has no lens: opaque, and what it says woken.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Handle {
+    pub fill: Color,
+    pub edge: Color,
+    pub ink: Color,
+}
+
+impl Handle {
+    /// Black in either theme.
+    pub(crate) const TODAY: Handle = Handle {
+        fill: Color { r: 0.020, g: 0.024, b: 0.035, a: 1.0 },
+        edge: Color { r: 0.22, g: 0.24, b: 0.29, a: 1.0 },
+        ink: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.94 },
+    };
+
+    /// In the set `nevoa` it is of the pill's own material, made opaque:
+    /// `glass`'s, or without one the `dark` side's card.
+    pub(crate) fn of(glass: Option<IslandGlass>, dark: bool) -> Handle {
+        if !crate::surfaces::kit::nevoa() {
+            return Self::TODAY;
+        }
+        let p = side(glass.map_or(dark, |g| g.dark()));
+        let fill = Color { a: 1.0, ..glass.map_or(p.sheet.solid, |g| g.card(0.0)) };
+        Handle { fill, edge: lume_ui::palette::atop(p.sheet.line, fill), ink: glass.map_or(p.fg, |g| g.fg()) }
+    }
+}
+
+/// From this opacity on, the secondary ink reads on a sheet over anything.
+const SECONDARY_READS: f32 = 0.86;
+
 impl IslandGlass {
     /// The island's glass where it has one: `config` as Settings has it
     /// (`None` without blur), its lens told its tone by `namespace`, the
@@ -164,6 +200,20 @@ impl IslandGlass {
         tone.clamp(0.0, 1.0)
     }
 
+    /// The open island's sheet, in the set `nevoa`. It is to be more opaque
+    /// than the pill, 0.86; until lume-comp can be told so it is as clear as
+    /// the pill, and there the secondary ink does not read over what is dark:
+    /// all of it is written in the main one ([`Self::open_muted`]). Both go
+    /// back to the drawing here, at once.
+    pub(crate) fn open_sheet(self) -> Self {
+        self
+    }
+
+    /// The secondary ink on [`Self::open_sheet`], and the faint one.
+    pub(crate) fn open_muted(&self) -> (Color, Color) {
+        if self.opacity < SECONDARY_READS { (self.fg(), self.fg()) } else { (self.fg_muted(), self.fg_faint()) }
+    }
+
     pub(crate) fn dark(&self) -> bool {
         self.tone >= 0.5
     }
@@ -171,6 +221,15 @@ impl IslandGlass {
     /// From the light glass's `light` to the dark one's `dark`, as the tone.
     pub(crate) fn mix(&self, light: Color, dark: Color) -> Color {
         mix(light, dark, self.tone)
+    }
+
+    /// A colour of the shell's palette, in its tone.
+    fn of(&self, pick: impl Fn(&crate::Look) -> Color) -> Color {
+        match self.tone {
+            t if t <= 0.0 => pick(&side(false)),
+            t if t >= 1.0 => pick(&side(true)),
+            t => mix(pick(&side(false)), pick(&side(true)), t),
+        }
     }
 
     /// The card over the lens, `extra` more opaque (a hover).
@@ -181,18 +240,35 @@ impl IslandGlass {
 
     /// The light rim inside its edge, as in the preview: a physical pixel of
     /// white, stronger on the light glass.
+    ///
+    /// In the set `nevoa`, the neutral line of every sheet, over the card: by
+    /// itself it would show black or coloured on the glass.
     pub(crate) fn rim(&self) -> Color {
+        if crate::surfaces::kit::nevoa() {
+            return lume_ui::palette::atop(self.line(), self.card(0.0));
+        }
         Color::from_rgba(1.0, 1.0, 1.0, 0.34 + (0.22 - 0.34) * self.tone)
+    }
+
+    /// The new look's line by itself, for a frame that lays it on its panel.
+    pub(crate) fn line(&self) -> Color {
+        self.of(|p| p.sheet.line)
     }
 
     /// What is written on it: the main text, the secondary (74 % on the light
     /// glass, 70 % on the dark, measured at 4.8:1 at least in the preview) and
     /// the faint.
     pub(crate) fn fg(&self) -> Color {
+        if crate::surfaces::kit::nevoa() {
+            return self.of(|p| p.fg);
+        }
         self.mix(Color::from_rgb8(0x12, 0x15, 0x1C), Color::WHITE)
     }
 
     pub(crate) fn fg_muted(&self) -> Color {
+        if crate::surfaces::kit::nevoa() {
+            return self.of(|p| p.fg_subtle);
+        }
         self.mix(Color::from_rgba(0.071, 0.082, 0.110, 0.74), Color::from_rgba(1.0, 1.0, 1.0, 0.70))
     }
 
@@ -209,6 +285,9 @@ impl IslandGlass {
     }
 
     pub(crate) fn fg_faint(&self) -> Color {
+        if crate::surfaces::kit::nevoa() {
+            return self.of(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle });
+        }
         self.mix(Color::from_rgba(0.071, 0.082, 0.110, 0.50), Color::from_rgba(1.0, 1.0, 1.0, 0.48))
     }
 }
@@ -260,7 +339,8 @@ pub(crate) fn draw_edge<R>(
     R: cosmic::iced::core::renderer::Renderer
         + cosmic::iced::core::image::Renderer<Handle = cosmic::iced::core::image::Handle>,
 {
-    if !(grown > 0.0) {
+    // The set `nevoa` has no light on any edge.
+    if !(grown > 0.0) || crate::surfaces::kit::nevoa() {
         return;
     }
     let radius = if moving { on_grid(radius, scale) } else { radius };
@@ -360,8 +440,17 @@ mod tests {
         assert_eq!(light.card(0.0), Color::from_rgba(LIGHT_INK, LIGHT_INK, LIGHT_INK, 0.26));
         let card = dark.card(0.0);
         assert!((card.r - DARK_INK).abs() < 1e-6 && (card.a - 0.26).abs() < 1e-6);
-        assert_eq!(dark.fg(), Color::WHITE);
-        assert!((dark.fg_muted().a - 0.70).abs() < 1e-6 && (light.fg_muted().a - 0.74).abs() < 1e-6);
+        if crate::surfaces::kit::nevoa() {
+            // The palette's, whole, each of its side.
+            for (glass, dark) in [(light, false), (dark, true)] {
+                let p = side(dark);
+                assert_eq!((glass.fg(), glass.fg_muted()), (p.fg, p.fg_subtle), "dark {dark}");
+                assert_eq!((p.fg.a, p.fg_subtle.a), (1.0, 1.0));
+            }
+        } else {
+            assert_eq!(dark.fg(), Color::WHITE);
+            assert!((dark.fg_muted().a - 0.70).abs() < 1e-6 && (light.fg_muted().a - 0.74).abs() < 1e-6);
+        }
         assert!(!light.dark() && dark.dark());
         let half = IslandGlass { opacity: 0.26, tone: 0.5 };
         assert!((half.fg().r - (light.fg().r + dark.fg().r) / 2.0).abs() < 1e-6);
@@ -396,6 +485,29 @@ mod tests {
         let (lit, _) = edge_of(rect(100.3, 4.1, 220.45, 32.2), 15.37, false, 1.6);
         for v in [lit.x, lit.y, lit.x + lit.width, lit.y + lit.height] {
             assert!(((v * 1.6) - (v * 1.6).round()).abs() < 1e-3, "{v}");
+        }
+    }
+
+    /// In the set `nevoa` the pill, the open island and the dormant handle
+    /// have the line of every sheet, laid over their card, and not the white
+    /// rim of today's; and no light is drawn on it ([`draw_edge`]).
+    #[test]
+    fn in_nevoa_the_edge_is_the_sheets_line() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for (tone, dark) in [(0.0, false), (1.0, true)] {
+            let line = side(dark).sheet.line;
+            let glass = IslandGlass { opacity: 0.74, tone };
+            let card = glass.card(0.0);
+            let rim = glass.rim();
+            assert_eq!(rim, lume_ui::palette::atop(line, card), "dark {dark}");
+            assert!(dark || rim.r < card.r, "on the light glass it is darker than the card");
+            let handle = Handle::of(Some(glass), dark);
+            assert_eq!(handle.edge, lume_ui::palette::atop(line, handle.fill), "the handle, dark {dark}");
+            let mut r = Recorder::default();
+            draw_edge(&mut r, rect(300.0, 4.0, 220.0, 32.0), 15.0, false, tone, 1.6, false, 1.0);
+            assert_eq!((r.images, r.opacities.len()), (0, 0));
         }
     }
 
@@ -468,6 +580,12 @@ mod tests {
     /// the second time it is all kept, and so are a popup's pieces.
     #[test]
     fn the_island_rasterizes_its_edge_once() {
+        if crate::surfaces::kit::nevoa() {
+            let mut r = Recorder::default();
+            open_and_close(&mut r, &mut std::time::Instant::now());
+            assert_eq!(r.images, 0, "no light on any edge");
+            return;
+        }
         let mut r = Recorder::default();
         let mut now = std::time::Instant::now();
         let soft = lume_ui::relief::Lens::raised(1.0).with_edge(lume_ui::relief::Edge::Soft);
@@ -493,6 +611,9 @@ mod tests {
     /// and a notch's top corners, above the screen, are not even made.
     #[test]
     fn the_edge_grows_out_of_the_handle_and_hangs_from_the_top() {
+        if crate::surfaces::kit::nevoa() {
+            return;
+        }
         let soft = |r: &mut Recorder, notch: bool, grown: f32| {
             let before = r.images;
             draw_edge(r, rect(300.0, 0.0, 220.0, 32.0), 15.0, notch, 1.0, 1.6, false, grown);

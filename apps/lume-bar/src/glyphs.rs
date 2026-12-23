@@ -59,6 +59,11 @@ pub fn speaker(level: f32, ink: Color) -> svg::Handle {
 /// nub, and a charging bolt or AC plug cut out of the middle with a true SVG
 /// mask so transparent / adaptive-ink topbars show through cleanly (25x12).
 pub fn battery(level: f64, charging: bool, plugged: bool, ink: Color, _knockout: Color) -> svg::Handle {
+    battery_in(level, charging, plugged, ink, None)
+}
+
+/// The same, in this red when it is low; None: its own.
+pub fn battery_in(level: f64, charging: bool, plugged: bool, ink: Color, low: Option<Color>) -> svg::Handle {
     let level = level.clamp(0.0, 1.0) as f32;
     let (w, h, r, t, inset) = (22.0f32, 12.0f32, 3.8f32, 1.1f32, 2.2f32);
     let c = hex(ink);
@@ -71,7 +76,7 @@ pub fn battery(level: f64, charging: bool, plugged: bool, ink: Color, _knockout:
         inner = rrect(t, t, w - 2.0 * t, h - 2.0 * t, r - t),
     );
     let bar_hex = if !charging && !plugged && level <= 0.20 {
-        "#ff3b30".to_string()
+        low.map_or_else(|| "#ff3b30".to_string(), hex)
     } else {
         c.clone()
     };
