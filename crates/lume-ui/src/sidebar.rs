@@ -265,9 +265,11 @@ fn regions_top(height: f32) -> Glass {
 }
 
 /// Where the glass is and where the window is opaque. Neither ends where the
-/// window does: past it there is nothing.
+/// window does: past it there is nothing. In `nevoa` the sidebar ends on the
+/// nearest whole pixel, which may be past `width`: it is glass all the same,
+/// and the page over the rest of it is solid.
 fn regions(width: f32) -> Glass {
-    let width = width.ceil();
+    let width = width.ceil() + if tokens::now().nevoa() { 1.0 } else { 0.0 };
     Glass {
         blur: vec![Rectangle { x: 0.0, y: 0.0, width, height: FAR }],
         opaque: vec![Rectangle { x: width, y: 0.0, width: FAR, height: FAR }],
@@ -435,7 +437,8 @@ mod tests {
             let Glass { blur, opaque } = regions(width);
             let ([blur], [opaque]) = (&blur[..], &opaque[..]) else { panic!() };
             assert_eq!(blur.x + blur.width, opaque.x);
-            assert!(opaque.x >= width && opaque.x - width < 1.0 && opaque.x.fract() == 0.0);
+            let past = if tokens::now().nevoa() { 1.0..2.0 } else { 0.0..1.0 };
+            assert!(past.contains(&(opaque.x - width)) && opaque.x.fract() == 0.0);
             assert!(blur.height >= 16384.0 && opaque.width >= 16384.0);
         }
     }
@@ -459,6 +462,20 @@ mod tests {
             }
         }
         assert_eq!(whole(260.0, 1.6), 260.0);
+    }
+
+    #[test]
+    fn all_of_the_sidebar_drawn_is_glass() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for scale in [1.0, 16.0 / 15.0, 1.25, 4.0 / 3.0, 1.5, 2.0] {
+            for width in [71.37, 215.6, 232.0, 248.0] {
+                let Glass { blur, opaque } = regions(width);
+                let drawn = crate::frame::on_grid(width, scale);
+                assert!(blur[0].width >= drawn && opaque[0].x >= drawn, "{width} at {scale}");
+            }
+        }
     }
 
     #[test]
