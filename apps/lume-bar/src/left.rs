@@ -160,7 +160,7 @@ impl Topbar {
     pub(crate) fn workspace_pill<'a>(&'a self, s: &Ctx<'a>, id: i32, look: Look, act: f32) -> Element<'a, Msg> {
         let windows = s.sv.hypr.windows_of(id);
         let has = !windows.is_empty();
-        let idle_ink = idle_ink(&look, has);
+        let idle_ink = idle_ink(&look, has, s.least);
         let active_ink = active_ink(&look);
         let num_color = mix(idle_ink, active_ink, act);
         let num_text = widget::text(id.to_string())
@@ -268,7 +268,7 @@ impl Topbar {
         let has = !windows.is_empty();
         let open = s.sv.hypr.special_open();
         let act = if open { 1.0_f32 } else { 0.0_f32 };
-        let idle_ink = idle_ink(&look, has);
+        let idle_ink = idle_ink(&look, has, s.least);
         let active_ink = active_ink(&look);
         let label_color = mix(idle_ink, active_ink, act);
         let badge_text: Element<'a, Msg> = widget::text("S")
@@ -353,9 +353,9 @@ impl Topbar {
 }
 
 /// A desk's number and letter at rest: fainter with no window in it.
-fn idle_ink(look: &Look, has: bool) -> Color {
+fn idle_ink(look: &Look, has: bool, least: f32) -> Color {
     let t = &tokens::now().bar;
-    Color { a: if has { t.ws_idle } else { t.ws_empty }, ..look.fg }
+    kit::no_fainter(Color { a: if has { t.ws_idle } else { t.ws_empty }, ..look.fg }, least)
 }
 
 /// And on the desk in use.

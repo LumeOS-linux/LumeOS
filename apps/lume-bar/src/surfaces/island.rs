@@ -27,6 +27,7 @@ use cosmic::widget::text_editor::{self, Binding};
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use lume_shell_core::{audio, caffeine, detached, hypr, media, notifications};
 use lume_ui::palette;
+use lume_ui::shell::label::{Kind as LabelKind, label};
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 use serde::{Deserialize, Serialize};
 
@@ -452,11 +453,108 @@ struct Tokens {
     /// header) under the pointer, and pressed.
     veil_hover: Color,
     veil_pressed: Color,
+    /// What is off or still empty, on a card.
+    quiet: Color,
+    corners: Corners,
+    /// The colours the shell's own controls are drawn in here.
+    p: Look,
+    /// Drawn with the shell's own controls (the set `nevoa`).
+    drawn_anew: bool,
 }
 
+/// The corners of what is on the island's cards.
+#[derive(Clone, Copy)]
+struct Corners {
+    /// The box of the outputs, a file of the shelf.
+    inner: f32,
+    camera: f32,
+    /// The scratchpad and the focus session.
+    note: f32,
+    /// A row of the outputs.
+    row: f32,
+}
+
+const CORNERS: Corners = Corners { inner: 10.0, camera: 11.0, note: 9.0, row: 7.0 };
+
 impl Tokens {
+    /// The island's colours: the one place that tells the two looks apart.
+    fn of(look: &Look, skin: IslandSkin, glass: Option<glass::IslandGlass>) -> Self {
+        match glass {
+            Some(g) => Self::glass(look, g),
+            None => Self::new(look, skin),
+        }
+    }
+
+    /// The set `nevoa`: the shell's palette on the `dark` side, with nothing
+    /// of the island's own. A line only where the approved screens have one.
+    fn nevoa(look: &Look, dark: bool, glass: Option<glass::IslandGlass>) -> Self {
+        let set = lume_ui::tokens::now();
+        let mut p = Look::of(set, dark, look.accent, 1.0, true);
+        if glass.is_some() {
+            p.place = palette::Place::Sheet;
+        }
+        let c = &p.control;
+        let clear = Color::TRANSPARENT;
+        let ink = palette::accent_text(p.accent, dark);
+        let card = glass.map_or(p.sheet.solid, |g| g.card(0.0));
+        let shadow_most = palette::popup_shadow_ceiling(card.a);
+        Self {
+            dark,
+            obsidian: false,
+            shell_bg: card,
+            shell_edge: glass.map_or(palette::atop(p.sheet.line, card), |g| g.rim()),
+            shell_shadow: Color { a: p.sheet.shadow.a.min(shadow_most), ..p.sheet.shadow },
+            card_bg: if glass.is_some() { p.sheet.card } else { p.sheet.card_solid },
+            card_hover: c.fill_2,
+            ctl_bg: c.fill,
+            ctl_hover: c.fill_2,
+            well: c.fill,
+            edge: clear,
+            edge_soft: clear,
+            divider: clear,
+            sh_card: Shadow::default(),
+            sh_btn: Shadow::default(),
+            sh_play: Shadow::default(),
+            fg: p.fg,
+            sec: p.fg_subtle,
+            // Over glass the faintest ink does not read in the light.
+            ter: if dark { c.ink_3 } else { p.fg_subtle },
+            track: c.fill_2,
+            fill: p.fg,
+            play_bg: clear,
+            play_fg: c.on_accent,
+            accent: p.accent,
+            ink,
+            accent_soft: c.chosen,
+            accent_edge: clear,
+            good: p.success,
+            good_soft: c.success_soft,
+            good_edge: clear,
+            red: p.danger,
+            red_soft: c.danger_soft,
+            red_edge: clear,
+            veil_hover: c.fill,
+            veil_pressed: c.fill_2,
+            quiet: if dark { c.ink_3 } else { p.fg_subtle },
+            corners: Corners {
+                inner: set.sheet.inset_radius,
+                camera: set.sheet.inset_radius,
+                note: set.control.radius_small,
+                row: set.control.radius_tiny,
+            },
+            p,
+            drawn_anew: true,
+        }
+    }
+
     fn new(look: &Look, skin: IslandSkin) -> Self {
+        if kit::nevoa() {
+            // The theme's side, as the pill it comes out of (`topbar.rs`): the
+            // skin, always the obsidian one, has no say in it.
+            return Self::nevoa(look, look.dark, None);
+        }
         let mut t = Self::skin(look, skin);
+        t.quiet = t.sec;
         // As the opaque skins always had it: a control's fill, a little of it.
         t.veil_hover = Color { a: 0.45 * t.fg.a, ..t.ctl_bg };
         t.veil_pressed = Color { a: 0.72 * t.fg.a, ..t.ctl_hover };
@@ -502,6 +600,10 @@ impl Tokens {
                 red_edge: rgba(1.0, 0.271, 0.227, 0.34),
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
+                quiet: Color::TRANSPARENT,
+                corners: CORNERS,
+                p: *look,
+                drawn_anew: false,
             };
         }
         if look.dark {
@@ -541,6 +643,10 @@ impl Tokens {
                 red_edge: rgba(1.0, 0.271, 0.227, 0.32),
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
+                quiet: Color::TRANSPARENT,
+                corners: CORNERS,
+                p: *look,
+                drawn_anew: false,
             }
         } else {
             Self {
@@ -579,6 +685,10 @@ impl Tokens {
                 red_edge: rgba(0.898, 0.224, 0.208, 0.32),
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
+                quiet: Color::TRANSPARENT,
+                corners: CORNERS,
+                p: *look,
+                drawn_anew: false,
             }
         }
     }
@@ -604,6 +714,13 @@ impl Tokens {
     /// (the obsidian island's colors) and white bubbles on the light one, as
     /// the popups' (F70), in the colors of the tone lume-comp chose.
     fn glass(look: &Look, g: glass::IslandGlass) -> Self {
+        if kit::nevoa() {
+            let g = g.open_sheet();
+            let mut t = Self::nevoa(look, g.dark(), Some(g)).toned(look, g);
+            (t.sec, t.ter) = g.open_muted();
+            t.quiet = t.ter;
+            return t;
+        }
         let rgba = Color::from_rgba;
         let mut t = if g.dark() {
             let mut t = Self::new(look, IslandSkin::Obsidian);
@@ -646,9 +763,15 @@ impl Tokens {
         t.veil_pressed = pressed;
         t.shell_bg = g.card(0.0);
         t.shell_edge = g.rim();
+        t.ter = g.fg_faint();
+        t.toned(look, g)
+    }
+
+    /// What is written on the glass, in its tone's colours, also while it turns.
+    fn toned(self, look: &Look, g: glass::IslandGlass) -> Self {
+        let mut t = self;
         t.fg = g.fg();
         t.sec = g.fg_muted();
-        t.ter = g.fg_faint();
         t.ink = g.accent_text(look.accent);
         // A deep accent (a violet, a navy, black) is lost on the dark glass as
         // a soft fill: a button that is on would not look on. As deep as it is
@@ -658,7 +781,11 @@ impl Tokens {
         let deep = deep(look.accent) * g.tone.clamp(0.0, 1.0);
         let toward = |c: Color| glass::mix(Color { a: c.a, ..look.accent }, Color { a: c.a, ..t.ink }, deep);
         t.accent_soft = toward(t.accent_soft);
+        if t.drawn_anew {
+            return t;
+        }
         t.accent_edge = Color { a: t.accent_edge.a + DEEP_EDGE * deep, ..toward(t.accent_edge) };
+        t.quiet = t.sec;
         t
     }
 }
@@ -681,22 +808,21 @@ enum BtnKind {
 pub(crate) fn media_ink(look: &Look, skin: IslandSkin, glass: Option<glass::IslandGlass>) -> Color {
     match glass {
         Some(g) => g.accent_text(look.accent),
+        None if kit::nevoa() => palette::accent_text(look.accent, look.dark),
         None if skin == IslandSkin::Obsidian || look.dark => Color::from_rgb8(0xFF, 0x6B, 0x63),
         None => look.accent,
     }
 }
 
-fn inline_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
+fn drawn_here(bytes: &'static [u8]) -> svg::Handle {
     static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<(usize, usize), svg::Handle>>> =
         std::sync::LazyLock::new(Default::default);
-    let handle = {
-        let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache
-            .entry((bytes.as_ptr() as usize, bytes.len()))
-            .or_insert_with(|| svg::Handle::from_memory(bytes))
-            .clone()
-    };
-    svg(handle)
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.entry((bytes.as_ptr() as usize, bytes.len())).or_insert_with(|| svg::Handle::from_memory(bytes)).clone()
+}
+
+fn inline_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
+    svg(drawn_here(bytes))
         .width(size)
         .height(size)
         .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(color) })))
@@ -704,25 +830,143 @@ fn inline_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, 
 }
 
 fn sub_card<'a>(t: Tokens, radius: f32, pad: impl Into<Padding>, content: Element<'a, Msg>) -> Element<'a, Msg> {
+    if t.drawn_anew {
+        return lume_ui::shell::sheet::card(t.p, |_| content).padding(pad).width(Length::Fill).view();
+    }
     container(content)
         .padding(pad)
         .width(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(t.card_bg.into()),
-            border: Border { radius: radius.into(), width: 1.0, color: t.edge },
+            border: line(radius, t.edge),
             shadow: t.sh_card,
             ..Default::default()
         })))
         .into()
 }
 
-fn lume_btn<'a>(
-    t: Tokens,
-    kind: BtnKind,
-    small: bool,
-    content: Element<'a, Msg>,
-    on_press: Msg,
-) -> Element<'a, Msg> {
+/// A line inside a plate's edge, where it has one (a clear one would eat a
+/// pixel of the plate).
+fn line(radius: f32, color: Color) -> Border {
+    Border { radius: radius.into(), width: if color.a > 0.0 { 1.0 } else { 0.0 }, color }
+}
+
+/// `content` on a raised plate, from `top` to `base`.
+fn raised<'a>(p: &Look, plate: [Color; 2], content: Element<'a, Msg>, radius: f32) -> Element<'a, Msg> {
+    lume_ui::relief::relief(content, lume_ui::shell::button::raised(lume_ui::tokens::now(), p, plate), radius).into()
+}
+
+/// A symbol of the shell's, or one drawn here.
+#[derive(Clone, Copy)]
+enum Mark {
+    Symbol(&'static str),
+    Drawn(&'static [u8]),
+}
+
+/// What a button of the island says.
+struct Face {
+    label: String,
+    style: TextStyle,
+    strong: bool,
+    mark: Option<(Mark, f32)>,
+    /// Between the mark and the label.
+    gap: f32,
+    /// It opens a list or goes round one: how large its two chevrons are.
+    updown: Option<f32>,
+    /// In the secondary ink.
+    muted: bool,
+    one_line: bool,
+    /// As wide as its place, where the shell's own button is drawn.
+    fill: bool,
+    /// Two in a narrow column: the least inset.
+    tight: bool,
+}
+
+impl Face {
+    fn new(label: impl Into<String>, style: TextStyle) -> Self {
+        Face { label: label.into(), style, strong: false, mark: None, gap: 6.0, updown: None, muted: false, one_line: false, fill: false, tight: false }
+    }
+
+    fn strong(self) -> Self {
+        Face { strong: true, ..self }
+    }
+
+    fn mark(self, mark: Mark, size: f32, gap: f32) -> Self {
+        Face { mark: Some((mark, size)), gap, ..self }
+    }
+
+    fn symbol(self, name: &'static str, size: f32, gap: f32) -> Self {
+        self.mark(Mark::Symbol(name), size, gap)
+    }
+
+    /// The label and its symbol, in `ink` (without one, the button's) and
+    /// `mark_ink`.
+    fn drawn<'a>(self, ink: Option<Color>, mark_ink: Color, quiet: Color) -> Element<'a, Msg> {
+        let mut label = ui_text::styled(self.label, self.style, self.strong);
+        if self.one_line {
+            label = label.wrapping(Wrapping::None);
+        }
+        let label: Element<'a, Msg> = match ink {
+            Some(ink) => label.class(cosmic::style::Text::Color(ink)).into(),
+            None => label.into(),
+        };
+        if self.mark.is_none() && self.updown.is_none() {
+            return label;
+        }
+        let mut parts: Vec<Element<'a, Msg>> = Vec::with_capacity(3);
+        match self.mark {
+            Some((Mark::Symbol(name), size)) => parts.push(kit::icon(name, size, mark_ink)),
+            Some((Mark::Drawn(svg), size)) => parts.push(inline_svg(svg, size, mark_ink)),
+            None => {}
+        }
+        parts.push(label);
+        if let Some(size) = self.updown {
+            parts.push(inline_svg(CHEV_UD_SVG, size, quiet));
+        }
+        row(parts).spacing(self.gap).align_y(Alignment::Center).into()
+    }
+
+    /// The shell's own button that says it.
+    fn button<'a>(self, t: Tokens, kind: BtnKind, small: bool, on_press: Msg) -> Element<'a, Msg> {
+        use lume_ui::shell::button::{Kind, Size, button};
+        let kind = match kind {
+            BtnKind::Normal => Kind::Neutral,
+            BtnKind::Active => Kind::Chosen,
+            BtnKind::Primary => Kind::Primary,
+            BtnKind::Good => Kind::Good,
+            BtnKind::Danger => Kind::Stop,
+        };
+        let mark = match self.mark {
+            Some((Mark::Symbol(name), _)) => Some(crate::symbols::get(name)),
+            Some((Mark::Drawn(svg), _)) => Some(drawn_here(svg)),
+            None if self.updown.is_some() => Some(drawn_here(CHEV_UD_SVG)),
+            None => None,
+        };
+        // A number that goes round its list is no title.
+        let strong = self.strong && self.updown.is_none();
+        let size = match small {
+            _ if self.tight => Size::Tight,
+            true => Size::Small,
+            false => Size::Normal,
+        };
+        let mut b = button(self.label, t.p.on_card()).kind(kind).size(size).on_press(on_press);
+        if let Some(mark) = mark {
+            b = b.icon(widget::icon::Handle::new(true, widget::icon::Data::Svg(mark)));
+        }
+        if strong {
+            b = b.strong();
+        }
+        if self.fill || self.tight {
+            b = b.width(Length::Fill);
+        }
+        b.view()
+    }
+}
+
+fn lume_btn<'a>(t: Tokens, kind: BtnKind, small: bool, face: Face, on_press: Msg) -> Element<'a, Msg> {
+    if t.drawn_anew {
+        return face.button(t, kind, small, on_press);
+    }
     let (bg, hover, edge, fg) = match kind {
         BtnKind::Normal => (t.ctl_bg, t.ctl_hover, t.edge, t.fg),
         BtnKind::Active => (t.accent_soft, t.accent_soft, t.accent_edge, t.ink),
@@ -733,6 +977,12 @@ fn lume_btn<'a>(
     let h = if small { 26.0 } else { 30.0 };
     let r = if small { 8.0 } else { CTL_RADIUS };
     let pad = if small { [0, 9] } else { [0, 11] };
+    let ink = match kind {
+        // The button's own, on the accent.
+        BtnKind::Primary => None,
+        _ if face.muted => Some(t.sec),
+        _ => Some(fg),
+    };
 
     let mk = move |c: Color| {
         let mut s = widget::button::Style::new();
@@ -747,7 +997,7 @@ fn lume_btn<'a>(
 
     container(
         widget::button::custom(
-            container(content)
+            container(face.drawn(ink, fg, t.sec))
                 .padding(pad)
                 .height(h)
                 .align_x(Alignment::Center)
@@ -772,7 +1022,8 @@ fn lume_btn<'a>(
 
 fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_press: Msg) -> Element<'a, Msg> {
     let (side, r, bg, hover, edge, edge_h, fg, sh) = if play {
-        (42.0, 21.0, t.play_bg, t.play_bg, Color::TRANSPARENT, Color::TRANSPARENT, t.play_fg, t.sh_play)
+        let hover = if t.drawn_anew { t.p.control.accent_hover } else { t.play_bg };
+        (42.0, 21.0, t.play_bg, hover, Color::TRANSPARENT, Color::TRANSPARENT, t.play_fg, t.sh_play)
     } else {
         (34.0, 17.0, Color::TRANSPARENT, t.ctl_hover, Color::TRANSPARENT, t.edge_soft, t.fg, Shadow::default())
     };
@@ -786,23 +1037,25 @@ fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_
         s.icon_color = Some(fg);
         s
     };
-    container(
-        widget::button::custom(
-            container(inline_svg(bytes, size, fg))
-                .width(side)
-                .height(side)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .padding(0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| mk(bg, edge)),
-            disabled: Box::new(move |_| mk(bg, edge)),
-            hovered: Box::new(move |_, _| mk(hover, edge_h)),
-            pressed: Box::new(move |_, _| mk(hover, edge_h)),
-        })
-        .on_press(on_press),
+    let button = widget::button::custom(
+        container(inline_svg(bytes, size, fg))
+            .width(side)
+            .height(side)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
     )
+    .padding(0)
+    .class(cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| mk(bg, edge)),
+        disabled: Box::new(move |_| mk(bg, edge)),
+        hovered: Box::new(move |_, _| mk(hover, edge_h)),
+        pressed: Box::new(move |_, _| mk(hover, edge_h)),
+    })
+    .on_press(on_press);
+    if play && t.drawn_anew {
+        return raised(&t.p, [t.p.control.accent_top, t.accent], button.into(), r);
+    }
+    container(button)
     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         border: Border { radius: r.into(), ..Default::default() },
         shadow: sh,
@@ -842,6 +1095,10 @@ struct Coat {
     glass: bool,
     /// Its glass's tone (0 light, 1 dark): the light of its edge.
     tone: f32,
+    /// Its line is a physical pixel, and neutral whatever is playing.
+    neutral: bool,
+    /// The dormant handle it grows out of.
+    handle: glass::Handle,
 }
 
 impl Coat {
@@ -854,21 +1111,22 @@ impl Coat {
             Color::from_rgba(of(a.r, b.r), of(a.g, b.g), of(a.b, b.b), of(a.a, b.a))
         };
         let mut edge = self.edge;
-        if self.ambient {
+        if self.ambient && !self.neutral {
             edge = mix(edge, Color { a: if self.obsidian { 0.10 } else { 0.16 }, ..self.accent }, open);
         }
         let mut bg = self.bg;
         if self.ambient && self.obsidian {
             bg = Color::from_rgb(0.020 + 0.012 * open, 0.024, 0.035 + 0.002 * open);
         }
-        let mut width = if self.glass { px } else { 0.5 };
+        let lined = self.glass || self.neutral;
+        let mut width = if lined { px } else { 0.5 };
         if !self.live {
             // The dormant handle's own colors (`topbar.rs`), opaque, so the one
             // takes the other's place without a blink; the glass's card keeps
             // its own opacity once grown.
             let grown = if self.glass { bg } else { Color { a: 1.0, ..bg } };
-            bg = mix(Color::from_rgb(0.020, 0.024, 0.035), grown, p);
-            edge = mix(Color::from_rgb(0.22, 0.24, 0.29), edge, p);
+            bg = mix(self.handle.fill, grown, p);
+            edge = mix(self.handle.edge, edge, p);
             width = 0.75 + (width - 0.75) * p;
         }
         let (pill_alpha, pill_y, pill_blur) = match () {
@@ -890,7 +1148,7 @@ impl Coat {
                 bottom_left: shape.r,
             };
             // The glass notch has its rim, the opaque one none.
-            Border { radius, width: if self.glass { width } else { 0.0 }, color: if self.glass { edge } else { Color::TRANSPARENT } }
+            Border { radius, width: if lined { width } else { 0.0 }, color: if lined { edge } else { Color::TRANSPARENT } }
         } else {
             Border { radius: shape.r.into(), width, color: edge }
         };
@@ -1254,6 +1512,8 @@ struct ScrubBar {
     can_seek: bool,
     track: Color,
     fill: Color,
+    /// How tall it is with the pointer elsewhere.
+    rest: f32,
 }
 
 #[derive(Default)]
@@ -1352,7 +1612,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ScrubBar {
         let state = tree.state.downcast_ref::<ScrubState>();
         let b = layout.bounds();
         let hot = self.can_seek && (state.hovered || state.dragging);
-        let h = if hot { 6.0 } else { 4.0 };
+        let h = if hot { 6.0 } else { self.rest };
         let y = b.y + (b.height - h) / 2.0;
         renderer.fill_quad(
             renderer::Quad {
@@ -1410,14 +1670,20 @@ impl Island {
         } else {
             Color::from_rgb(0.898, 0.224, 0.208)
         };
-        let amber = Color::from_rgb(0.961, 0.620, 0.043);
+        let amber = shared.look.mark.focus;
         // On the island's Liquid Glass (F73), in the colors of its tone.
         let glass = glass::IslandGlass::now(shared.config.island_glass, glass::ISLAND_LENS, shared.look.dark);
         let (dark, fg, fg_muted) = match glass {
             Some(g) => (g.dark(), g.fg(), g.fg_muted()),
+            None if kit::nevoa() => {
+                let t = Tokens::of(&shared.look, shared.config.island_skin, None);
+                (t.dark, t.fg, t.sec)
+            }
             None => (dark, fg, fg_muted),
         };
-        let red = if glass.is_some() {
+        let red = if kit::nevoa() {
+            shared.look.mark.recording
+        } else if glass.is_some() {
             if dark { Color::from_rgb(1.0, 0.271, 0.227) } else { Color::from_rgb(0.898, 0.224, 0.208) }
         } else {
             red
@@ -1443,7 +1709,7 @@ impl Island {
                 // The accent written with: on the glass, its variant for the glass's tone
                 // (a black accent would be lost on the dark glass).
                 dot(7.0, glass.map_or(shared.look.accent, |g| g.accent_text(shared.look.accent))),
-                ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
+                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
             ]
@@ -1457,7 +1723,7 @@ impl Island {
             let artist = if is_compact { String::new() } else { truncate_chars(p.artist.trim(), 12) };
             let art_side = if is_compact { 16.0 } else { 19.0 };
             let art_note = if is_compact { 9.0 } else { 10.0 };
-            let art_bg = Color::from_rgb(0.576, 0.145, 0.114);
+            let art_bg = shared.look.mark.music;
             let art = container(kit::icon("music_note", art_note, Color::WHITE))
                 .width(art_side)
                 .height(art_side)
@@ -1505,7 +1771,7 @@ impl Island {
         } else if self.opened_from_idle_hover && self.morph.get().is_open() {
             ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                 .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(if glass.is_some() { fg } else { Color::from_rgba(1.0, 1.0, 1.0, 0.94) }))
+                .class(cosmic::style::Text::Color(if glass.is_some() || kit::nevoa() { fg } else { Color::from_rgba(1.0, 1.0, 1.0, 0.94) }))
                 .into()
         } else {
             widget::Space::new().width(0).height(0).into()
@@ -1542,10 +1808,11 @@ impl Island {
 
         let tab_items: Vec<Element<'a, Msg>> = tabs
             .into_iter()
-            .map(|(tab, label, show_dot, badge)| {
+            .map(|(tab, name, show_dot, badge)| {
                 let active = active_tab == tab;
                 let ink = if active { t.fg } else { t.sec };
-                let bg = if active {
+                // Drawn anew, its plate is under the button.
+                let bg = if active && !t.drawn_anew {
                     if t.obsidian {
                         Color::from_rgba(1.0, 1.0, 1.0, 0.16 * t.fg.a)
                     } else {
@@ -1557,15 +1824,17 @@ impl Island {
                 let tab_edge = if active && !t.obsidian { t.edge } else { Color::TRANSPARENT };
                 let mut parts: Vec<Element<'a, Msg>> = Vec::new();
                 if show_dot {
-                    parts.push(dot(6.0, Color::from_rgba(0.961, 0.620, 0.043, t.fg.a)));
+                    parts.push(dot(6.0, t.p.mark.focus));
                 }
                 parts.push(
-                    ui_text::styled(label, TextStyle::Callout, active)
+                    ui_text::styled(name, TextStyle::Callout, active)
                         .wrapping(Wrapping::None)
                         .class(cosmic::style::Text::Color(ink))
                         .into(),
                 );
-                if let Some(b) = badge {
+                if let Some(b) = badge.as_ref().filter(|_| t.drawn_anew) {
+                    parts.push(label(b.clone(), LabelKind::Accent, t.p).view());
+                } else if let Some(b) = badge {
                     let b_bg = t.accent_soft;
                     let b_fg = t.ink;
                     parts.push(
@@ -1592,7 +1861,7 @@ impl Island {
                     s.border_color = tab_edge;
                     s.background = if bg.a > 0.0 {
                         Some(Background::Color(bg))
-                    } else if is_hover {
+                    } else if is_hover && !active {
                         Some(Background::Color(t.well))
                     } else {
                         None
@@ -1600,7 +1869,7 @@ impl Island {
                     s.text_color = Some(if active || is_hover { t.fg } else { t.sec });
                     s
                 };
-                widget::button::custom(
+                let button = widget::button::custom(
                     container(row(parts).spacing(5).align_y(Alignment::Center))
                         .height(26)
                         .padding([0, 11])
@@ -1613,8 +1882,11 @@ impl Island {
                     hovered: Box::new(move |_, _| mk(true)),
                     pressed: Box::new(move |_, _| mk(true)),
                 })
-                .on_press(Msg::SelectTab(tab))
-                .into()
+                .on_press(Msg::SelectTab(tab));
+                if active && t.drawn_anew {
+                    return raised(&t.p, [t.p.control.top, t.p.control.base], button.into(), 13.0);
+                }
+                button.into()
             })
             .collect();
 
@@ -1622,7 +1894,7 @@ impl Island {
             .padding(3)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(t.well.into()),
-                border: Border { radius: 999.0.into(), width: 1.0, color: t.edge_soft },
+                border: line(999.0, t.edge_soft),
                 ..Default::default()
             })));
 
@@ -1702,7 +1974,7 @@ impl Island {
                 .width(54)
                 .height(54)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    border: Border { radius: 11.0.into(), width: 1.0, color: t.edge },
+                    border: line(11.0, t.edge),
                     ..Default::default()
                 })))
                 .into(),
@@ -1719,29 +1991,35 @@ impl Island {
                         .align_y(Alignment::Center)
                         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                             background: Some(art_bg.into()),
-                            border: Border { radius: 11.0.into(), width: 1.0, color: t.edge },
+                            border: line(11.0, t.edge),
                             ..Default::default()
                         })))
                         .into()
                 }
             };
 
-            let source_chip = container(
-                row![
-                    dot(6.0, if p.playing { t.good } else { t.ter }),
-                    ui_text::footnote(source_label)
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(t.sec)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([2, 7])
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(t.ctl_bg.into()),
-                border: Border { radius: 6.0.into(), width: 1.0, color: t.divider },
-                ..Default::default()
-            })));
+            let playing = if p.playing { t.good } else { t.ter };
+            let source_chip: Element<'a, Msg> = if t.drawn_anew {
+                label(source_label, LabelKind::Neutral, t.p.on_card()).icon(dot(6.0, playing)).view()
+            } else {
+                container(
+                    row![
+                        dot(6.0, playing),
+                        ui_text::footnote(source_label)
+                            .wrapping(Wrapping::None)
+                            .class(cosmic::style::Text::Color(t.sec)),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 7])
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(t.ctl_bg.into()),
+                    border: line(6.0, t.divider),
+                    ..Default::default()
+                })))
+                .into()
+            };
 
             // Its veil the popups' over their bubbles in glass (Tokens::veil_hover),
             // faded in and out by the veil itself, its corners the cover's (11)
@@ -1783,15 +2061,7 @@ impl Island {
                     t,
                     BtnKind::Normal,
                     true,
-                    row![
-                        ui_text::emphasized(format!("{idx}/{n_players}"), TextStyle::Footnote)
-                            .wrapping(Wrapping::None)
-                            .class(cosmic::style::Text::Color(t.fg)),
-                        inline_svg(CHEV_UD_SVG, 9.5, t.sec),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center)
-                    .into(),
+                    Face { updown: Some(9.5), gap: 4.0, one_line: true, ..Face::new(format!("{idx}/{n_players}"), TextStyle::Footnote).strong() },
                     Msg::MediaCyclePlayer,
                 ));
             }
@@ -1817,6 +2087,7 @@ impl Island {
                     can_seek: p.can_seek && dur_us > 0,
                     track: t.track,
                     fill: t.fill,
+                    rest: if t.drawn_anew { 5.0 } else { 4.0 },
                 }),
                 ui_text::footnote(
                     if dur_us > 0 { format!("-{}", fmt_mmss(rem_s)) } else { "--:--".to_string() },
@@ -1839,16 +2110,11 @@ impl Island {
                 t,
                 if self.out_menu_open { BtnKind::Active } else { BtnKind::Normal },
                 false,
-                row![
-                    kit::icon("headphones", 13.0, if self.out_menu_open { t.ink } else { t.fg }),
-                    ui_text::subheadline(truncate_chars(&cur_sink_label, 14))
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(if self.out_menu_open { t.ink } else { t.fg })),
-                    inline_svg(CHEV_UD_SVG, 10.0, t.sec),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
+                Face {
+                    updown: Some(10.0),
+                    one_line: true,
+                    ..Face::new(truncate_chars(&cur_sink_label, 14), TextStyle::Subheadline).symbol("headphones", 13.0, 6.0)
+                },
                 Msg::ToggleOutputMenu,
             );
 
@@ -1865,14 +2131,8 @@ impl Island {
                 t,
                 if voice_on { BtnKind::Danger } else { BtnKind::Normal },
                 false,
-                row![
-                    kit::icon(if voice_on { "stop_fill" } else { "mic_fill" }, 12.0, if voice_on { t.red } else { t.fg }),
-                    ui_text::subheadline(if voice_on { "Stop" } else { "Whisper" })
-                        .class(cosmic::style::Text::Color(if voice_on { t.red } else { t.fg })),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
+                Face::new(if voice_on { "Stop" } else { "Whisper" }, TextStyle::Subheadline)
+                    .symbol(if voice_on { "stop_fill" } else { "mic_fill" }, 12.0, 6.0),
                 Msg::ToggleWhisper,
             );
 
@@ -1904,7 +2164,7 @@ impl Island {
                         .align_x(Alignment::Center),
                         ui_text::styled(truncate_chars(&label, 38), TextStyle::Callout, selected)
                             .wrapping(Wrapping::None)
-                            .class(cosmic::style::Text::Color(if selected { t.ink } else { t.fg })),
+                            .class(cosmic::style::Text::Color(if selected && !t.drawn_anew { t.ink } else { t.fg })),
                         widget::Space::new().width(Length::Fill),
                         ui_text::footnote(if selected { "Active" } else { "" })
                             .class(cosmic::style::Text::Color(t.sec)),
@@ -1914,7 +2174,7 @@ impl Island {
 
                     let mk = move |is_hover: bool| {
                         let mut s = widget::button::Style::new();
-                        s.border_radius = 7.0.into();
+                        s.border_radius = t.corners.row.into();
                         s.background = if is_hover {
                             Some(Background::Color(t.ctl_hover))
                         } else if selected {
@@ -1944,7 +2204,7 @@ impl Island {
                         .width(Length::Fill)
                         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                             background: Some(t.ctl_bg.into()),
-                            border: Border { radius: 10.0.into(), width: 1.0, color: t.edge },
+                            border: line(t.corners.inner, t.edge),
                             ..Default::default()
                         })))
                         .into(),
@@ -2007,28 +2267,15 @@ impl Island {
                         t,
                         BtnKind::Normal,
                         false,
-                        row![
-                            kit::icon("headphones", 12.5, t.fg),
-                            ui_text::subheadline(truncate_chars(&cur_sink_label, 16))
-                                .class(cosmic::style::Text::Color(t.fg)),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .into(),
+                        Face::new(truncate_chars(&cur_sink_label, 16), TextStyle::Subheadline).symbol("headphones", 12.5, 6.0),
                         Msg::OpenSurface("sound"),
                     ),
                     lume_btn(
                         t,
                         if voice_on { BtnKind::Danger } else { BtnKind::Normal },
                         false,
-                        row![
-                            kit::icon(if voice_on { "stop_fill" } else { "mic_fill" }, 12.0, if voice_on { t.red } else { t.fg }),
-                            ui_text::subheadline(if voice_on { "Stop Whisper" } else { "Whisper" })
-                                .class(cosmic::style::Text::Color(if voice_on { t.red } else { t.fg })),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .into(),
+                        Face::new(if voice_on { "Stop Whisper" } else { "Whisper" }, TextStyle::Subheadline)
+                            .symbol(if voice_on { "stop_fill" } else { "mic_fill" }, 12.0, 6.0),
                         Msg::ToggleWhisper,
                     ),
                     widget::Space::new().width(Length::Fill),
@@ -2036,13 +2283,7 @@ impl Island {
                         t,
                         BtnKind::Normal,
                         false,
-                        row![
-                            kit::icon("grid_view", 12.0, t.fg),
-                            ui_text::subheadline("Control Center").class(cosmic::style::Text::Color(t.fg)),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .into(),
+                        Face::new("Control Center", TextStyle::Subheadline).symbol("grid_view", 12.0, 6.0),
                         Msg::OpenSurface("cc"),
                     ),
                 ]
@@ -2062,12 +2303,14 @@ impl Island {
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(t.accent_soft.into()),
-                    border: Border { radius: 8.0.into(), width: 1.0, color: t.accent_edge },
+                    border: line(8.0, t.accent_edge),
                     ..Default::default()
                 })));
 
             let mut right_acts: Vec<Element<'a, Msg>> = Vec::new();
-            if !act.badge.is_empty() {
+            if !act.badge.is_empty() && t.drawn_anew {
+                right_acts.push(label(truncate_chars(&act.badge, 12), LabelKind::Accent, t.p.on_card()).view());
+            } else if !act.badge.is_empty() {
                 right_acts.push(
                     container(
                         ui_text::emphasized(truncate_chars(&act.badge, 12), TextStyle::Footnote)
@@ -2076,7 +2319,7 @@ impl Island {
                     .padding([3, 7])
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                         background: Some(t.accent_soft.into()),
-                        border: Border { radius: 6.0.into(), width: 1.0, color: t.accent_edge },
+                        border: line(6.0, t.accent_edge),
                         ..Default::default()
                     })))
                     .into(),
@@ -2086,7 +2329,7 @@ impl Island {
                 t,
                 BtnKind::Normal,
                 true,
-                ui_text::subheadline("Dismiss").class(cosmic::style::Text::Color(t.fg)).into(),
+                Face::new("Dismiss", TextStyle::Subheadline),
                 Msg::ClearActivity,
             ));
 
@@ -2119,7 +2362,7 @@ impl Island {
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(t.red_soft.into()),
-                    border: Border { radius: 8.0.into(), width: 1.0, color: t.red_edge },
+                    border: line(8.0, t.red_edge),
                     ..Default::default()
                 })));
             let strip = row![
@@ -2136,13 +2379,7 @@ impl Island {
                     t,
                     BtnKind::Danger,
                     true,
-                    row![
-                        kit::icon("stop_fill", 10.0, t.red),
-                        ui_text::emphasized("Stop", TextStyle::Subheadline).class(cosmic::style::Text::Color(t.red)),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
-                    .into(),
+                    Face::new("Stop", TextStyle::Subheadline).strong().symbol("stop_fill", 10.0, 5.0),
                     Msg::StopScreenRec,
                 ),
             ]
@@ -2162,7 +2399,7 @@ impl Island {
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(t.red_soft.into()),
-                    border: Border { radius: 8.0.into(), width: 1.0, color: t.red_edge },
+                    border: line(8.0, t.red_edge),
                     ..Default::default()
                 })));
             let strip = row![
@@ -2178,13 +2415,7 @@ impl Island {
                     t,
                     BtnKind::Danger,
                     true,
-                    row![
-                        kit::icon("stop_fill", 10.0, t.red),
-                        ui_text::emphasized("Stop", TextStyle::Subheadline).class(cosmic::style::Text::Color(t.red)),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
-                    .into(),
+                    Face::new("Stop", TextStyle::Subheadline).strong().symbol("stop_fill", 10.0, 5.0),
                     Msg::StopVoice,
                 ),
             ]
@@ -2196,7 +2427,7 @@ impl Island {
         // Live Focus Timer companion strip when Pomodoro is running alongside Now Playing.
         if self.pomo_running {
             let focus_strip = row![
-                dot(7.0, Color::from_rgb8(0xF5, 0x9E, 0x0B)),
+                dot(7.0, t.p.mark.focus),
                 ui_text::emphasized("Focus Timer", TextStyle::Subheadline)
                     .class(cosmic::style::Text::Color(t.fg)),
                 ui_text::subheadline(format!("· {}", fmt_mmss(self.pomo_secs)))
@@ -2206,7 +2437,7 @@ impl Island {
                     t,
                     BtnKind::Normal,
                     true,
-                    ui_text::footnote("Open").class(cosmic::style::Text::Color(t.fg)).into(),
+                    Face::new("Open", TextStyle::Footnote),
                     Msg::SelectTab(Tab::Focus),
                 ),
             ]
@@ -2223,13 +2454,7 @@ impl Island {
             t,
             BtnKind::Normal,
             true,
-            row![
-                kit::icon("plus", 10.5, t.fg),
-                ui_text::subheadline("From Clipboard").class(cosmic::style::Text::Color(t.fg)),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
+            Face::new("From Clipboard", TextStyle::Subheadline).symbol("plus", 10.5, 4.0),
             Msg::ShelfAddFromClipboard,
         )];
         if !self.shelf.is_empty() {
@@ -2237,7 +2462,7 @@ impl Island {
                 t,
                 BtnKind::Normal,
                 true,
-                ui_text::subheadline("Clear").class(cosmic::style::Text::Color(t.sec)).into(),
+                Face { muted: true, ..Face::new("Clear", TextStyle::Subheadline) },
                 Msg::ShelfClear,
             ));
         }
@@ -2279,7 +2504,7 @@ impl Island {
                     .align_y(Alignment::Center)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                         background: Some(t.card_hover.into()),
-                        border: Border { radius: 7.5.into(), width: 1.0, color: t.divider },
+                        border: line(7.5, t.divider),
                         ..Default::default()
                     })));
 
@@ -2293,7 +2518,11 @@ impl Island {
                     .interaction(mouse::Interaction::Pointer)
                     .on_press(Msg::ShelfRemove(item.path.clone()));
 
-                    let mini_btn = |label: &'static str, msg: Msg| -> Element<'a, Msg> {
+                    let mini_btn = |name: &'static str, msg: Msg| -> Element<'a, Msg> {
+                        if t.drawn_anew {
+                            use lume_ui::shell::button::{Size, button};
+                            return button(name, t.p.on_card()).size(Size::Tiny).width(Length::Fill).on_press(msg).view();
+                        }
                         let mk = move |is_hover: bool| {
                             let mut s = widget::button::Style::new();
                             s.border_radius = 6.0.into();
@@ -2307,7 +2536,7 @@ impl Island {
                             container(
                                 // No color of its own: it is the button's, on_accent on
                                 // the accent under the pointer.
-                                ui_text::footnote(label).wrapping(Wrapping::None),
+                                ui_text::footnote(name).wrapping(Wrapping::None),
                             )
                             .height(22)
                             .width(Length::Fill)
@@ -2348,7 +2577,7 @@ impl Island {
                     .width(Length::Fill)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                         background: Some(t.ctl_bg.into()),
-                        border: Border { radius: 10.0.into(), width: 1.0, color: t.divider },
+                        border: line(t.corners.inner, t.divider),
                         ..Default::default()
                     })));
                     r.push(card.into());
@@ -2361,14 +2590,20 @@ impl Island {
             column(rows_el).spacing(8).width(Length::Fill).into()
         };
 
-        let shelf_card = container(column![shelf_head, shelf_body].spacing(8))
-            .padding(11)
-            .width(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(t.card_bg.into()),
-                border: Border { radius: CARD_RADIUS.into(), width: 1.0, color: t.edge },
-                ..Default::default()
-            })));
+        let shelf: Element<'a, Msg> = column![shelf_head, shelf_body].spacing(8).into();
+        let shelf_card = if t.drawn_anew {
+            sub_card(t, CARD_RADIUS, 11, shelf)
+        } else {
+            container(shelf)
+                .padding(11)
+                .width(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(t.card_bg.into()),
+                    border: line(CARD_RADIUS, t.edge),
+                    ..Default::default()
+                })))
+                .into()
+        };
 
         // Recent Clipboard strip (on-demand `cliphist list`)
         let clip_head = row![
@@ -2379,7 +2614,7 @@ impl Island {
                 t,
                 BtnKind::Normal,
                 true,
-                ui_text::footnote("Full History").class(cosmic::style::Text::Color(t.sec)).into(),
+                Face { muted: true, ..Face::new("Full History", TextStyle::Footnote) },
                 Msg::OpenSurface("clipboard"),
             ),
         ]
@@ -2387,7 +2622,7 @@ impl Island {
 
         let clip_body: Element<'a, Msg> = if self.clips.is_empty() {
             ui_text::subheadline("Clipboard history empty")
-                .class(cosmic::style::Text::Color(t.sec))
+                .class(cosmic::style::Text::Color(t.quiet))
                 .into()
         } else {
             let mut r1: Vec<Element<'a, Msg>> = Vec::new();
@@ -2397,10 +2632,7 @@ impl Island {
                     t,
                     BtnKind::Normal,
                     true,
-                    ui_text::footnote(truncate_chars(&c.preview, 18))
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(t.fg))
-                        .into(),
+                    Face { one_line: true, ..Face::new(truncate_chars(&c.preview, 18), TextStyle::Footnote) },
                     Msg::ClipCopy(c.raw.clone()),
                 );
                 if idx < 3 { r1.push(chip); } else { r2.push(chip); }
@@ -2414,7 +2646,7 @@ impl Island {
 
         let clip_card = sub_card(t, CARD_RADIUS, [10, 12], column![clip_head, clip_body].spacing(7).into());
 
-        let mut all: Vec<Element<'a, Msg>> = vec![shelf_card.into(), clip_card];
+        let mut all: Vec<Element<'a, Msg>> = vec![shelf_card, clip_card];
         if let Some(hint) = &self.status_hint {
             all.push(
                 ui_text::footnote(hint)
@@ -2441,7 +2673,7 @@ impl Island {
                         .class(cosmic::style::Text::Color(t.ter)),
                     widget::Space::new().width(Length::Fill),
                     ui_text::footnote(if dnd { "DND On" } else { "Alerts On" })
-                        .class(cosmic::style::Text::Color(if dnd { t.ink } else { t.ter })),
+                        .class(cosmic::style::Text::Color(if dnd && !t.drawn_anew { t.ink } else { t.ter })),
                 ]
                 .align_y(Alignment::Center),
                 container(
@@ -2466,7 +2698,7 @@ impl Island {
                             t,
                             BtnKind::Good,
                             true,
-                            ui_text::emphasized("Start", TextStyle::Footnote).class(cosmic::style::Text::Color(t.good)).into(),
+                            Face::new("Start", TextStyle::Footnote).strong(),
                             Msg::FocusModeWorkflow,
                         ),
                     ]
@@ -2477,7 +2709,7 @@ impl Island {
                 .width(Length::Fill)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(t.ctl_bg.into()),
-                    border: Border { radius: 9.0.into(), width: 1.0, color: t.divider },
+                    border: line(t.corners.note, t.divider),
                     ..Default::default()
                 }))),
                 row![
@@ -2485,26 +2717,14 @@ impl Island {
                         t,
                         if dnd { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        row![
-                            kit::icon("moon_fill", 11.0, if dnd { t.ink } else { t.fg }),
-                            ui_text::footnote("DND").class(cosmic::style::Text::Color(if dnd { t.ink } else { t.fg })),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center)
-                        .into(),
+                        Face::new("DND", TextStyle::Footnote).symbol("moon_fill", 11.0, 5.0),
                         Msg::ToggleDnd,
                     ),
                     lume_btn(
                         t,
                         if awake { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        row![
-                            kit::icon("coffee", 11.0, if awake { t.ink } else { t.fg }),
-                            ui_text::footnote("Caffeine").class(cosmic::style::Text::Color(if awake { t.ink } else { t.fg })),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center)
-                        .into(),
+                        Face::new("Caffeine", TextStyle::Footnote).symbol("coffee", 11.0, 5.0),
                         Msg::ToggleCaffeine,
                     ),
                 ]
@@ -2526,7 +2746,11 @@ impl Island {
                         .class(cosmic::style::Text::Color(t.ter)),
                     widget::Space::new().width(Length::Fill),
                     ui_text::emphasized(pomo_status, TextStyle::Footnote)
-                        .class(cosmic::style::Text::Color(if self.pomo_running { t.ink } else { t.ter })),
+                        .class(cosmic::style::Text::Color(match self.pomo_running {
+                            true if t.drawn_anew => t.good,
+                            true => t.ink,
+                            false => t.ter,
+                        })),
                 ]
                 .align_y(Alignment::Center),
                 container(
@@ -2540,21 +2764,21 @@ impl Island {
                         t,
                         if self.pomo_preset == 5 * 60 { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        ui_text::footnote("5m").class(cosmic::style::Text::Color(if self.pomo_preset == 5 * 60 { t.ink } else { t.fg })).into(),
+                        Face::new("5m", TextStyle::Footnote),
                         Msg::PomoPreset(5 * 60),
                     ),
                     lume_btn(
                         t,
                         if self.pomo_preset == 15 * 60 { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        ui_text::footnote("15m").class(cosmic::style::Text::Color(if self.pomo_preset == 15 * 60 { t.ink } else { t.fg })).into(),
+                        Face::new("15m", TextStyle::Footnote),
                         Msg::PomoPreset(15 * 60),
                     ),
                     lume_btn(
                         t,
                         if self.pomo_preset == 25 * 60 { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        ui_text::footnote("25m").class(cosmic::style::Text::Color(if self.pomo_preset == 25 * 60 { t.ink } else { t.fg })).into(),
+                        Face::new("25m", TextStyle::Footnote),
                         Msg::PomoPreset(25 * 60),
                     ),
                 ]
@@ -2566,14 +2790,14 @@ impl Island {
                         BtnKind::Primary,
                         true,
                         // No color of its own: the Primary button's, on the accent.
-                        ui_text::emphasized(if self.pomo_running { "Pause" } else { "Start" }, TextStyle::Subheadline).into(),
+                        Face::new(if self.pomo_running { "Pause" } else { "Start" }, TextStyle::Subheadline).strong(),
                         Msg::PomoToggle,
                     ),
                     lume_btn(
                         t,
                         BtnKind::Normal,
                         true,
-                        ui_text::subheadline("Reset").class(cosmic::style::Text::Color(t.fg)).into(),
+                        Face::new("Reset", TextStyle::Subheadline),
                         Msg::PomoReset,
                     ),
                 ]
@@ -2605,7 +2829,7 @@ impl Island {
             .key_binding(note_key_binding)
             .style(move |_, _| text_editor::Style {
                 background: Background::Color(t.ctl_bg),
-                border: Border { radius: 9.0.into(), width: 1.0, color: t.divider },
+                border: line(t.corners.note, t.divider),
                 placeholder: t.ter,
                 value: t.fg,
                 selection,
@@ -2641,11 +2865,13 @@ impl Island {
 
         let frame_border = if self.ring_light {
             Color::from_rgba(1.0, 0.988, 0.941, 0.96)
+        } else if t.drawn_anew {
+            t.p.sheet.line
         } else {
             t.edge
         };
         let frame_bg = if self.ring_light {
-            if t.dark {
+            if t.dark && !t.drawn_anew {
                 Color::from_rgba(1.0, 0.98, 0.92, 0.16)
             } else {
                 Color::from_rgba(1.0, 0.98, 0.92, 0.92)
@@ -2654,32 +2880,51 @@ impl Island {
             t.ctl_bg
         };
 
-        let cam_well = container(inline_svg(CAM_SVG, 22.0, if self.ring_light { t.fg } else { t.sec }))
+        // Lit, the frame is as light in the dark: so is what is written on it.
+        let (cam_fg, cam_sec, cam_mark) = match self.ring_light {
+            true if t.drawn_anew => {
+                let light = Look::of(lume_ui::tokens::now(), false, t.accent, 1.0, true);
+                (light.fg, light.fg_subtle, light.fg)
+            }
+            true => (t.fg, t.sec, t.fg),
+            false if t.drawn_anew => (t.fg, t.sec, t.fg),
+            false => (t.fg, t.sec, t.sec),
+        };
+        let cam_well = container(inline_svg(CAM_SVG, 22.0, cam_mark))
             .width(44)
             .height(44)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(t.card_hover.into()),
-                border: Border { radius: 11.0.into(), width: 1.0, color: t.divider },
+                border: line(11.0, t.divider),
                 ..Default::default()
             })));
 
-        let badge = container(
-            row![
-                dot(6.0, if cam_ready { t.good } else { t.ter }),
-                ui_text::emphasized(if cam_ready { "Camera Ready" } else { "Standby" }, TextStyle::Footnote)
-                    .class(cosmic::style::Text::Color(Color::from_rgb8(0xF5, 0xF7, 0xFC))),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        )
-        .padding([2, 7])
-        .class(cosmic::style::Container::Custom(Box::new(|_| container::Style {
-            background: Some(Color::from_rgba(0.059, 0.067, 0.090, 0.76).into()),
-            border: Border { radius: 6.0.into(), ..Default::default() },
-            ..Default::default()
-        })));
+        let state = if cam_ready { "Camera Ready" } else { "Standby" };
+        let badge: Element<'a, Msg> = if t.drawn_anew {
+            // Its plate is dark in either theme.
+            let dark = Look::of(lume_ui::tokens::now(), true, t.accent, 1.0, true);
+            let mark = if cam_ready { dark.success } else { dark.control.ink_3 };
+            label(state, LabelKind::OnPicture, t.p).icon(dot(6.0, mark)).view()
+        } else {
+            container(
+                row![
+                    dot(6.0, if cam_ready { t.good } else { t.ter }),
+                    ui_text::emphasized(state, TextStyle::Footnote)
+                        .class(cosmic::style::Text::Color(Color::from_rgb8(0xF5, 0xF7, 0xFC))),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 7])
+            .class(cosmic::style::Container::Custom(Box::new(|_| container::Style {
+                background: Some(Color::from_rgba(0.059, 0.067, 0.090, 0.76).into()),
+                border: Border { radius: 6.0.into(), ..Default::default() },
+                ..Default::default()
+            })))
+            .into()
+        };
 
         let preview_frame = container(
             column![
@@ -2688,9 +2933,9 @@ impl Island {
                 column![
                     cam_well,
                     ui_text::emphasized("Camera Mirror", TextStyle::Callout)
-                        .class(cosmic::style::Text::Color(t.fg)),
+                        .class(cosmic::style::Text::Color(cam_fg)),
                     ui_text::footnote(cam_label)
-                        .class(cosmic::style::Text::Color(t.sec)),
+                        .class(cosmic::style::Text::Color(cam_sec)),
                 ]
                 .spacing(5)
                 .align_x(Alignment::Center)
@@ -2701,12 +2946,12 @@ impl Island {
             .height(Length::Fill),
         )
         .padding(8)
-        .width(214)
+        .width(if t.drawn_anew { 200 } else { 214 })
         .height(148)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(frame_bg.into()),
             border: Border {
-                radius: 11.0.into(),
+                radius: t.corners.camera.into(),
                 width: if self.ring_light { 2.5 } else { 1.0 },
                 color: frame_border,
             },
@@ -2717,21 +2962,12 @@ impl Island {
             t,
             if self.mic_muted { BtnKind::Danger } else { BtnKind::Good },
             false,
-            row![
-                if self.mic_muted {
-                    inline_svg(MIC_OFF_SVG, 13.0, t.red)
-                } else {
-                    kit::icon("mic_fill", 13.0, t.good)
-                },
-                ui_text::emphasized(
-                    if self.mic_muted { "Microphone Muted" } else { "Microphone Live" },
-                    TextStyle::Subheadline,
-                )
-                .class(cosmic::style::Text::Color(if self.mic_muted { t.red } else { t.good })),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
+            Face {
+                fill: true,
+                ..Face::new(if self.mic_muted { "Microphone Muted" } else { "Microphone Live" }, TextStyle::Subheadline)
+                    .strong()
+                    .mark(if self.mic_muted { Mark::Drawn(MIC_OFF_SVG) } else { Mark::Symbol("mic_fill") }, 13.0, 6.0)
+            },
             Msg::ToggleMicMute,
         );
 
@@ -2740,14 +2976,7 @@ impl Island {
                 t,
                 if self.ring_light { BtnKind::Active } else { BtnKind::Normal },
                 false,
-                row![
-                    kit::icon("sun_max_fill", 12.5, if self.ring_light { t.ink } else { t.fg }),
-                    ui_text::subheadline("Ring Light")
-                        .class(cosmic::style::Text::Color(if self.ring_light { t.ink } else { t.fg })),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-                .into(),
+                Face { tight: true, ..Face::new("Ring Light", TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) },
                 Msg::ToggleRingLight,
             ))
             .width(Length::Fill),
@@ -2755,13 +2984,7 @@ impl Island {
                 t,
                 BtnKind::Normal,
                 false,
-                row![
-                    inline_svg(VIDEO_SVG, 12.5, t.fg),
-                    ui_text::subheadline("Camera Test").class(cosmic::style::Text::Color(t.fg)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-                .into(),
+                Face { tight: true, ..Face::new("Camera Test", TextStyle::Subheadline).mark(Mark::Drawn(VIDEO_SVG), 12.5, 5.0) },
                 Msg::OpenCameraPreview,
             ))
             .width(Length::Fill),
@@ -3222,10 +3445,7 @@ impl Surface for Island {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         trace::mark("view", format_args!(""));
         let glass = glass::IslandGlass::now(shared.config.island_glass, glass::ISLAND_LENS, shared.look.dark);
-        let t = match glass {
-            Some(g) => Tokens::glass(&shared.look, g),
-            None => Tokens::new(&shared.look, shared.config.island_skin),
-        };
+        let t = Tokens::of(&shared.look, shared.config.island_skin, glass);
         let tab = self.effective_tab(shared);
         let body = match tab {
             Tab::Live => self.live_tab(shared, t),
@@ -3255,6 +3475,8 @@ impl Surface for Island {
                 notch: shared.config.island_style == IslandStyle::Notch,
                 glass: glass.is_some(),
                 tone: glass.map_or(0.0, |g| g.tone),
+                neutral: t.drawn_anew,
+                handle: glass::Handle::of(glass, t.dark),
             },
             morph: &self.morph,
         });
@@ -3779,13 +4001,24 @@ mod tests {
             for tone in [0.0, 1.0] {
                 let t = Tokens::glass(&look, glass::IslandGlass { opacity: 0.71, tone });
                 let user = look.accent;
-                assert_eq!((t.accent, t.fill), (user, user), "theme dark {theme_dark}, tone {tone}");
+                assert_eq!(t.accent, user, "theme dark {theme_dark}, tone {tone}");
                 assert_eq!(Color { a: user.a, ..t.accent_soft }, user);
-                assert_eq!(Color { a: user.a, ..t.accent_edge }, user);
+                if t.drawn_anew {
+                    // What is played is in the ink, and a soft plate has no line.
+                    assert_eq!((t.fill, t.accent_edge.a), (t.fg, 0.0));
+                } else {
+                    assert_eq!(t.fill, user);
+                    assert_eq!(Color { a: user.a, ..t.accent_edge }, user);
+                }
             }
         }
         let look = Look::new(false, accent, 0.84);
         let opaque = Tokens::new(&look, IslandSkin::Obsidian);
+        if opaque.drawn_anew {
+            assert!(!opaque.dark, "the theme's side, in the user's accent");
+            assert_eq!(opaque.accent, look.accent);
+            return;
+        }
         assert_ne!(opaque.accent, look.accent, "the obsidian skin's own, opaque");
     }
 
@@ -3809,16 +4042,29 @@ mod tests {
                         assert_eq!(media_ink(&look, skin, Some(g)), t.ink, "{skin:?}, tone {tone}, theme dark {theme_dark}");
                     }
                     assert_eq!(t.ink, palette::accent_text(look.accent, g.dark()));
+                    // The glass's tone says the side, whatever the theme's is.
                     let skin = if g.dark() {
-                        Tokens::new(&look, IslandSkin::Obsidian)
+                        Tokens::new(&Look { dark: true, ..look }, IslandSkin::Obsidian)
                     } else {
                         Tokens::new(&Look { dark: false, ..look }, IslandSkin::Frosted)
                     };
                     assert_eq!(signals(&t), signals(&skin), "tone {tone}, theme dark {theme_dark}");
+                    if t.drawn_anew {
+                        let gray = Color { a: 1.0, ..t.shell_bg };
+                        for (ink, what) in [(t.red, "red"), (t.good, "green")] {
+                            let c = palette::contrast(ink, gray);
+                            assert!(c >= 4.5, "{what} at tone {tone}, theme dark {theme_dark}: {c:.2}");
+                        }
+                    }
                     by_accent.push(signals(&t));
                 }
                 for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
-                    let opaque = if skin == IslandSkin::Obsidian || theme_dark { coral } else { look.accent };
+                    let dark = skin == IslandSkin::Obsidian || theme_dark;
+                    let opaque = match dark {
+                        _ if kit::nevoa() => palette::accent_text(look.accent, theme_dark),
+                        true => coral,
+                        false => look.accent,
+                    };
                     assert_eq!(media_ink(&look, skin, None), opaque, "{skin:?} opaque, theme dark {theme_dark}");
                 }
             }
@@ -3861,18 +4107,19 @@ mod tests {
             let t = Tokens::glass(&Look::new(true, accent, 0.84), glass::IslandGlass { opacity: 0.71, tone });
             (t.accent_soft, t.accent_edge, t.ink)
         };
+        let anew = kit::nevoa();
         // The owner's blue and the factory swatches: their own, at any tone.
         for h in [0x077EE4, 0x7E57C2, 0x0088FF, 0x3E86BE, 0xE91E63, 0x607D8B] {
             for i in 0..=50 {
                 let (soft, edge, _) = on(rgb(h), i as f32 / 50.0);
                 assert_eq!(Color { a: 1.0, ..soft }, rgb(h), "#{h:06X}");
-                assert_eq!(Color { a: 1.0, ..edge }, rgb(h), "#{h:06X}");
+                assert!(anew || Color { a: 1.0, ..edge } == rgb(h), "#{h:06X}");
             }
         }
         // All deep and on the dark glass: the ink's, with a stronger edge.
         let (soft, edge, ink) = on(rgb(0x4A2C82), 1.0);
         assert_eq!(Color { a: 1.0, ..soft }, Color { a: 1.0, ..ink });
-        assert!(far(Color { a: 1.0, ..edge }, Color { a: 1.0, ..ink }) < 1e-6 && edge.a > 0.34 + 0.39);
+        assert!(anew || far(Color { a: 1.0, ..edge }, Color { a: 1.0, ..ink }) < 1e-6 && edge.a > 0.34 + 0.39);
         let (black_soft, _, _) = on(rgb(0x000000), 1.0);
         assert!(far(Color { a: 1.0, ..black_soft }, Color::BLACK) > 0.4, "black's on buttons show");
         // No jump: along the tone, and along ramps of accents. The violet
@@ -3897,6 +4144,111 @@ mod tests {
         }
     }
 
+    /// In the set `nevoa`, all that is written on the island and on its cards
+    /// reads on either side, over the card made opaque; no edge of it has a
+    /// colour, whatever is playing; and none of its plates has a line of its own.
+    #[test]
+    fn in_nevoa_the_island_reads_and_its_edge_is_neutral() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            let g = glass::IslandGlass { opacity: 0.74, tone: if dark { 1.0 } else { 0.0 } };
+            for (t, name) in [(Tokens::of(&look, IslandSkin::Frosted, Some(g)), "glass"), (Tokens::of(&look, IslandSkin::Frosted, None), "whole")] {
+                let sheet = Color { a: 1.0, ..t.shell_bg };
+                let grounds = [sheet, palette::atop(t.card_bg, sheet), palette::atop(t.ctl_bg, palette::atop(t.card_bg, sheet))];
+                for (ink, least, what) in [(t.fg, 4.5, "fg"), (t.sec, 4.4, "sec"), (t.ter, 4.4, "ter"), (t.quiet, 4.4, "quiet")] {
+                    for (n, ground) in grounds.iter().enumerate() {
+                        let c = palette::contrast(ink, *ground);
+                        assert!(c >= least, "{name}, dark {dark}: {what} on ground {n}: {c:.2}");
+                    }
+                }
+                let edge = t.shell_edge;
+                assert!((edge.r - edge.g).abs() < 0.03 && (edge.g - edge.b).abs() < 0.03, "{name}, dark {dark}: {edge:?}");
+                assert_eq!([t.edge.a, t.edge_soft.a, t.divider.a, t.accent_edge.a, t.good_edge.a, t.red_edge.a], [0.0; 6]);
+                let shape = Shape { w: 468.0, h: 236.0, r: 26.0, y: 0.0, dx: 0.0, p: 1.0 };
+                let coat = Coat {
+                    bg: t.shell_bg,
+                    edge,
+                    shadow: t.shell_shadow,
+                    accent: t.accent,
+                    dark,
+                    ambient: true,
+                    notch: false,
+                    tone: g.tone,
+                    neutral: true,
+                    handle: glass::Handle::of(Some(g), dark),
+                    ..glass_coat(true)
+                };
+                assert_eq!(coat.at(&shape, 1.0, 0.625).1, Border { radius: 26.0.into(), width: 0.625, color: edge });
+            }
+        }
+    }
+
+    /// In the set `nevoa` without the glass, the island is on the side of the
+    /// pill it comes out of (`Topbar::dynamic_island`), the theme's, in either
+    /// skin: the sheet, its line, what is written, the bars of the sound and
+    /// the dormant handle.
+    #[test]
+    fn in_nevoa_without_glass_the_island_is_on_its_pill_s_side() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
+                let t = Tokens::of(&look, skin, None);
+                assert_eq!(t.dark, dark, "{skin:?}");
+                assert_eq!((t.shell_bg, t.shell_edge), (look.sheet.solid, palette::atop(look.sheet.line, look.sheet.solid)));
+                assert_eq!((t.fg, t.sec), (look.fg, look.fg_subtle));
+                assert_eq!(media_ink(&look, skin, None), t.ink);
+                assert_eq!(glass::Handle::of(None, t.dark).fill, t.shell_bg);
+            }
+        }
+    }
+
+    /// On the glass as clear as the pill, what is written on the open island
+    /// reads over anything behind it, on the sheet and on its cards, before
+    /// lume-comp does a thing for it.
+    #[test]
+    fn in_nevoa_the_open_island_reads_over_black_and_white() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            let g = glass::IslandGlass { opacity: 0.74, tone: if dark { 1.0 } else { 0.0 } };
+            let t = Tokens::of(&look, IslandSkin::Obsidian, Some(g));
+            for behind in [Color::BLACK, Color::WHITE] {
+                let sheet = palette::atop(t.shell_bg, behind);
+                for (ground, on) in [(sheet, "the sheet"), (palette::atop(t.card_bg, sheet), "a card")] {
+                    for (ink, what) in [(t.fg, "fg"), (t.sec, "sec"), (t.ter, "ter"), (t.quiet, "quiet")] {
+                        let c = palette::contrast(ink, ground);
+                        assert!(c >= 4.5, "dark {dark}, over {behind:?}: {what} on {on}: {c:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Out of the dormant handle the capsule starts with the very colours the
+    /// handle is drawn in (`idle_pill.rs`), so that the one takes the other's
+    /// place without a blink.
+    #[test]
+    fn the_capsule_starts_in_the_handle_s_colours() {
+        let shape = Shape { w: 48.0, h: 8.0, r: 4.0, y: 0.0, dx: 0.0, p: 0.0 };
+        for tone in [0.0, 1.0] {
+            let g = glass::IslandGlass { opacity: 0.74, tone };
+            let handle = glass::Handle::of(Some(g), tone >= 0.5);
+            assert_eq!(handle.fill.a, 1.0);
+            assert!(palette::contrast(palette::atop(handle.ink, handle.fill), handle.fill) >= 4.5);
+            let coat = Coat { notch: false, bg: g.card(0.0), edge: g.rim(), tone, handle, ..glass_coat(false) };
+            let (bg, border, shadow) = coat.at(&shape, 0.0, 0.625);
+            assert_eq!((bg, border.color, border.width, shadow.color.a), (handle.fill, handle.edge, 0.75, 0.0));
+        }
+    }
+
     fn glass_coat(live: bool) -> Coat {
         let g = glass::IslandGlass { opacity: 0.26, tone: 1.0 };
         Coat {
@@ -3911,6 +4263,8 @@ mod tests {
             notch: true,
             glass: true,
             tone: g.tone,
+            neutral: false,
+            handle: glass::Handle::TODAY,
         }
     }
 
@@ -3929,4 +4283,59 @@ mod tests {
         assert!((bg.a - 0.26).abs() < 1e-6);
         assert!((border.width - 1.0 / 1.5).abs() < 1e-6);
     }
+
+    /// The owner's motion (F73), frame by frame at 60 Hz: opening, folding
+    /// back, and the pill out of the handle and into it, in every physics.
+    /// The look has no say in it: the same in either set, and as it was before
+    /// `nevoa`. How many frames, and the sum of what is drawn along them.
+    #[test]
+    fn the_island_moves_as_approved_in_either_look() {
+        let mut got = Vec::new();
+        for physics in [IslandPhysics::Ios, IslandPhysics::Snappy, IslandPhysics::Reduced] {
+            for notch in [false, true] {
+                let (dormant, live) = (Pill::dormant(notch), Pill::live(notch));
+                for (mut morph, back) in [
+                    (Morph::open(live, 468.0, 5.0, physics, Feel::of(physics), true), live),
+                    (Morph::open(dormant, 448.0, 5.0, physics, Feel::of(physics), true), dormant),
+                    (Morph::grow(dormant, live, Feel::pill(physics), true), dormant),
+                ] {
+                    let mut now = std::time::Instant::now();
+                    for closing in [false, true] {
+                        if closing {
+                            morph.close(back);
+                        }
+                        let (mut frames, mut sum) = (0, [0.0f64; 4]);
+                        while morph.is_moving() {
+                            now += Duration::from_secs_f64(1.0 / 60.0);
+                            morph.advance(now, 236.0);
+                            let s = morph.shape(236.0);
+                            for (of, v) in sum.iter_mut().zip([s.w, s.h, s.r + s.y + s.p, morph.fades().0 + morph.fades().1]) {
+                                *of += f64::from(v);
+                            }
+                            frames += 1;
+                            assert!(frames < 600, "never at rest");
+                        }
+                        got.push((frames, sum.map(|v| v.round() as i64)));
+                    }
+                }
+            }
+        }
+        assert_eq!(got, APPROVED, "{got:?}");
+    }
+
+    /// Taken on 651e1083, before any of `nevoa` was here.
+    const APPROVED: &[(i32, [i64; 4])] = &[
+        (44, [18918, 8915, 1321, 41]), (23, [6048, 1510, 488, 19]), (45, [17460, 8994, 1353, 42]),
+        (25, [2794, 1108, 526, 21]), (38, [7609, 7972, 757, 33]), (25, [1951, 1195, 478, 19]),
+        (44, [18918, 8915, 1294, 41]), (23, [6048, 1510, 412, 19]), (45, [17501, 8994, 1272, 42]),
+        (25, [2920, 1108, 274, 21]), (38, [7635, 7972, 570, 33]), (25, [2074, 1195, 213, 19]),
+        (44, [19213, 9182, 1332, 40]), (28, [7119, 1619, 584, 24]), (44, [17446, 9051, 1332, 40]),
+        (24, [3134, 1328, 521, 19]), (38, [7621, 7989, 757, 33]), (25, [1943, 1186, 478, 19]),
+        (44, [19213, 9182, 1309, 40]), (28, [7119, 1619, 489, 24]), (44, [17481, 9051, 1262, 40]),
+        (24, [3247, 1328, 294, 19]), (38, [7647, 7989, 570, 33]), (25, [2067, 1186, 213, 19]),
+        (2, [936, 472, 64, 2]), (1, [220, 30, 19, 1]), (2, [896, 472, 64, 2]),
+        (1, [48, 8, 19, 1]), (38, [7609, 7972, 757, 33]), (25, [1951, 1195, 478, 19]),
+        (2, [936, 472, 64, 2]), (1, [220, 30, 15, 1]), (2, [896, 472, 64, 2]),
+        (1, [54, 8, 7, 1]), (38, [7635, 7972, 570, 33]), (25, [2074, 1195, 213, 19]),
+    ];
 }

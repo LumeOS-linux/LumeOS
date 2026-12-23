@@ -562,6 +562,11 @@ pub struct Ctx<'a> {
     pub island_morph: Option<&'a Cell<surfaces::island::Morph>>,
     /// Effective look for bare items sitting on the topbar (may have adaptive Tahoe ink).
     pub look: Look,
+    /// The ink of a sign on the bar that is off.
+    pub off: Color,
+    /// How faint a text on the bar can be (`kit::no_fainter`); 0 but over the
+    /// wallpaper, in the new look.
+    pub least: f32,
     /// Base system palette for self-backed Tactile Card surfaces (Dynamic Island pill, floating islands).
     pub base_look: Look,
     pub config: TopbarConfig,
@@ -1463,16 +1468,18 @@ impl Topbar {
         };
 
         let capsule: Element<'a, Msg> = if is_idle {
+            let handle = surfaces::island::glass::Handle::of(glass, dark);
             crate::idle_pill::IdlePill {
                 id: Seg::Island.id(),
                 label: ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)))
+                    .class(cosmic::style::Text::Color(handle.ink))
                     .into(),
                 awake: hovered && !s.island_open,
                 animated: self.animations,
                 notch: is_notch,
                 swell: absorb_swell,
+                handle,
             }
             .into()
         } else {

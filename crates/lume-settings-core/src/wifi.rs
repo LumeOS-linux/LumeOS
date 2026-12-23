@@ -273,24 +273,10 @@ pub fn set_radio(enabled: bool) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// An open network or a saved one. With a password it is [`crate::wifi_connect::connect`].
 pub fn connect(ssid: &str) -> bool {
     Command::new("nmcli")
         .args(["device", "wifi", "connect", ssid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-/// Connects to `ssid` using `password` via `nmcli device wifi connect`.
-///
-/// `nmcli device wifi connect` has no `passwd-file` or stdin secret option
-/// (only `connection up` for pre-existing profiles does), so this matches
-/// `WifiPage.qml`. The password is never logged.
-pub fn connect_with_password(ssid: &str, password: &str) -> bool {
-    Command::new("nmcli")
-        .args(["device", "wifi", "connect", ssid, "password", password])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

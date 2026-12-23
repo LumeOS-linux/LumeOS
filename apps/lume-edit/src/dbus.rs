@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use cosmic::iced::{Subscription, futures::SinkExt, stream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 pub const APP_BUS_NAME: &str = "org.lumeos.Edit";
@@ -28,6 +28,19 @@ pub enum Event {
 /// Hands the event receiver from `start_or_forward` (in `main`) to the iced
 /// `Subscription` once the UI runtime starts.
 static RECEIVER: OnceLock<Mutex<Option<mpsc::UnboundedReceiver<Event>>>> = OnceLock::new();
+
+/// Tells the D-Bus thread to give the name back, and hears when it did.
+static STOP: OnceLock<Mutex<Option<(oneshot::Sender<()>, std::thread::JoinHandle<()>)>>> = OnceLock::new();
+
+/// Gives the bus name back. Does nothing if it was never ours.
+pub fn stop() {
+    let running = STOP.get().and_then(|stop| stop.lock().unwrap().take());
+    if let Some((tell, thread)) = running
+        && tell.send(()).is_ok()
+    {
+        let _ = thread.join();
+    }
+}
 
 struct EditService {
     tx: mpsc::UnboundedSender<Event>,
@@ -54,17 +67,22 @@ pub fn start_or_forward(paths: &[PathBuf]) -> bool {
 
     let (ready_tx, ready_rx) =
         std::sync::mpsc::sync_channel::<Result<Option<mpsc::UnboundedReceiver<Event>>, ()>>(1);
+    let (stop_tx, stop_rx) = oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("lume-edit-dbus".into())
-        .spawn(move || run_dbus_thread(open_paths, ready_tx));
-    if let Err(err) = spawned {
-        log::warn!("failed to spawn D-Bus thread: {err}");
-        return false;
-    }
+        .spawn(move || run_dbus_thread(open_paths, ready_tx, stop_rx));
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(err) => {
+            log::warn!("failed to spawn D-Bus thread: {err}");
+            return false;
+        }
+    };
 
     match ready_rx.recv() {
         Ok(Ok(Some(rx))) => {
             let _ = RECEIVER.set(Mutex::new(Some(rx)));
+            let _ = STOP.set(Mutex::new(Some((stop_tx, thread))));
             false
         }
         Ok(Ok(None)) => true,
@@ -75,6 +93,7 @@ pub fn start_or_forward(paths: &[PathBuf]) -> bool {
 fn run_dbus_thread(
     open_paths: Vec<String>,
     ready_tx: std::sync::mpsc::SyncSender<Result<Option<mpsc::UnboundedReceiver<Event>>, ()>>,
+    stop: oneshot::Receiver<()>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -116,9 +135,10 @@ fn run_dbus_thread(
         match conn.request_name_with_flags(APP_BUS_NAME, no_queue).await {
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
                 let _ = ready_tx.send(Ok(Some(rx)));
-                // Stay parked on the reactor until process exit; zbus reacts
+                // Stay parked on the reactor until the app is done; zbus reacts
                 // directly to incoming messages on the socket fd.
-                std::future::pending::<()>().await;
+                let _ = stop.await;
+                let _ = conn.release_name(APP_BUS_NAME).await;
             }
             // zbus 5 reports a taken name under DoNotQueue as Err(NameTaken),
             // not Ok(Exists): both mean another instance is running.
