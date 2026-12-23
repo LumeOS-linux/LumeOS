@@ -11,6 +11,23 @@ pub fn whitesur(relative: &str) -> cosmic::widget::icon::Handle {
     h
 }
 
+/// The program's own glyph for a WhiteSur one, which is not always installed:
+/// what the new look draws.
+pub fn own_glyph(relative: &str) -> &'static str {
+    match relative.rsplit('/').next().unwrap_or(relative) {
+        "network-wireless-signal-good-symbolic.svg" => "wifi_2",
+        "network-wireless-signal-weak-symbolic.svg" => "wifi_1",
+        "changes-prevent-symbolic.svg" => "lock_fill",
+        "view-reveal-symbolic.svg" => "eye",
+        "view-conceal-symbolic.svg" => "eye_slash",
+        "go-up-symbolic.svg" => "chevron_up",
+        "go-down-symbolic.svg" => "chevron_down",
+        "content-loading-symbolic.svg" => "search",
+        "dialog-error-symbolic.svg" => "exclamationmark_circle_fill",
+        _ => "wifi",
+    }
+}
+
 /// The glyph of a section with no SF Symbol: in the new look one of the
 /// program's own, and today WhiteSur's, which has to be installed.
 pub fn section_glyph(info: &crate::sections::Info) -> cosmic::widget::icon::Handle {
@@ -134,6 +151,15 @@ mod tests {
             "settings_ethernet",
             "vpn_key",
             "file_download",
+            "wifi",
+            "wifi_1",
+            "wifi_2",
+            "lock_fill",
+            "eye",
+            "eye_slash",
+            "chevron_up",
+            "chevron_down",
+            "exclamationmark_circle_fill",
         ])
         .chain(crate::sections::ALL.iter().filter(|i| i.sf.is_empty()).map(|i| i.glyph()))
         {

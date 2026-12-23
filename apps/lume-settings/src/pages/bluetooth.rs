@@ -1290,6 +1290,9 @@ fn forget_words(target: &ForgetTarget) -> String {
 }
 
 fn symbolic_icon<'a>(path: &'static str, size: u16, color: Color) -> Element<'a, Msg> {
+    if crate::widgets::nevoa() {
+        return crate::icons::glyph(crate::icons::own_glyph(path), f32::from(size), color);
+    }
     widget::icon::icon(crate::icons::whitesur(path))
         .size(size)
         .class(cosmic::theme::Svg::custom(move |_| cosmic::iced::widget::svg::Style { color: Some(color) }))
