@@ -20,7 +20,7 @@ use cosmic::widget;
 use super::Ctx;
 use crate::look::{Look, mix};
 use crate::sections::Section;
-use crate::widgets::{self, RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, said, sized_button, switch, text, value_row};
+use crate::widgets::{self, RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
 use lume_settings_core::clipboard::{self, Copied, CopyError};
 use lume_settings_core::wifi_connect::{self, Failure, Why};
 use lume_ui::shell::button::Kind;
@@ -708,26 +708,26 @@ impl Page {
 
     fn copy_label(&self) -> &'static str {
         if self.details_copied {
-            said("Copiado ✓", "Copied")
+            "Copied"
         } else if matches!(self.copy_ended, Some(Err(_))) {
-            said("Não copiado", "Not Copied")
+            "Not Copied"
         } else {
-            said("Copiar Senha", "Copy Password")
+            "Copy Password"
         }
     }
 
     /// What there is to know of the last copy, and whether it is bad news.
     fn copy_note(&self) -> Option<(String, bool)> {
         match self.copy_ended.as_ref()? {
-            Ok(Copied::ForAMinute) => Some((said("A senha copiada some em 1 minuto.", "The copied password goes away in 1 minute.").into(), false)),
+            Ok(Copied::ForAMinute) => Some(("The copied password goes away in 1 minute.".into(), false)),
             Ok(Copied::UntilTheNextCopy) => None,
             Err(e) => {
                 let why = match e {
-                    CopyError::NoWlCopy => said("o wl-copy não está instalado", "wl-copy is not installed"),
-                    CopyError::Refused(_) => said("o wl-copy falhou; é preciso a versão 2.3 ou mais nova", "wl-copy failed; version 2.3 or newer is needed"),
+                    CopyError::NoWlCopy => "wl-copy is not installed",
+                    CopyError::Refused(_) => "wl-copy failed; version 2.3 or newer is needed",
                     CopyError::Other(why) => why,
                 };
-                Some((format!("{}: {why}.", said("Senha não copiada", "Password not copied")), true))
+                Some((format!("Password not copied: {why}."), true))
             }
         }
     }
@@ -934,7 +934,7 @@ impl Page {
         }
         right = right.push(label(format!("{}%", net.signal), 11.0, look.fg_subtle));
 
-        let failed = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid).map(|(_, why)| failed_words(*why));
+        let failed = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid).map(|(_, why)| why.words());
         let name = text::<Msg>(net.ssid.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None);
         let mut name = widget::column::with_capacity(2).spacing(2).push(name);
         if let Some(words) = failed {
@@ -972,7 +972,7 @@ impl Page {
 
     /// Shown, its text can be copied: as the secret it is.
     fn password_field(&self) -> widget::TextInput<'_, Msg> {
-        let input = widget::text_input(said("Digite a senha", "Password"), self.password_input.as_str())
+        let input = widget::text_input("Password", self.password_input.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .on_input(Msg::PasswordInput)
             .on_submit(|_| Msg::SubmitPassword)
@@ -1062,35 +1062,30 @@ impl Page {
             .push(wifi_sheet_badge(false, look))
             .push(widget::Space::new().height(13))
             .push(
-                text::<Msg>(format!("Conectar a \"{ssid}\""), 15.0, look.fg, Weight::Bold)
+                text::<Msg>(format!("Connect to \"{ssid}\""), 15.0, look.fg, Weight::Bold)
                     .align_x(cosmic::iced::alignment::Horizontal::Center),
             )
             .push(widget::Space::new().height(4))
             .push(
-                text::<Msg>("A rede Wi-Fi exige uma senha.", 12.0, look.fg_subtle, Weight::Normal)
+                text::<Msg>("This Wi-Fi network needs a password.", 12.0, look.fg_subtle, Weight::Normal)
                     .align_x(cosmic::iced::alignment::Horizontal::Center),
             )
             .push(widget::Space::new().height(15))
             .push(field_row);
 
         if let Some(why) = self.connect_error {
-            let words = match why {
-                Why::WrongPassword => "Senha incorreta. Tente de novo.",
-                Why::NotAllowed => "Você não tem permissão para se conectar a esta rede.",
-                Why::Other => "Não foi possível conectar. Tente de novo.",
-            };
             col = col
                 .push(widget::Space::new().height(8))
-                .push(note_line(words.into(), true, look));
+                .push(note_line(why.words().into(), true, look));
         }
 
         if let Some((note, bad)) = self.copy_note() {
             col = col.push(widget::Space::new().height(8)).push(note_line(note, bad, look));
         }
 
-        let connect_label = if self.busy { "Conectando…" } else { "Conectar" };
+        let connect_label = if self.busy { "Joining…" } else { "Join" };
         let buttons = widget::row::with_children(vec![
-            tahoe_sheet_btn("Cancelar", false, false, Some(Msg::CancelPassword), look),
+            tahoe_sheet_btn("Cancel", false, false, Some(Msg::CancelPassword), look),
             tahoe_sheet_btn(connect_label, true, false, can_connect.then_some(Msg::SubmitPassword), look),
         ])
         .spacing(8)
@@ -1107,11 +1102,11 @@ impl Page {
         }
         let is_open_net = !self.details_loading && !self.details_has_pw;
         let subtitle = if self.details_loading {
-            "Carregando senha salva…"
+            "Loading the saved password…"
         } else if is_open_net {
-            "Rede aberta · Sem proteção por senha"
+            "Open network · Not protected by a password"
         } else {
-            "Senha salva · WPA2/WPA3 Pessoal"
+            "Password saved · WPA2/WPA3 Personal"
         };
 
         let mut col = widget::column::with_capacity(8)
@@ -1133,7 +1128,7 @@ impl Page {
         let buttons: Element<'a, Msg> = if self.details_loading {
             let field_bg = sheet_field_bg(look);
             let field_edge = sheet_field_edge(look);
-            let loading_box = widget::container(label("Carregando…", 12.0, look.fg_subtle))
+            let loading_box = widget::container(label("Loading…", 12.0, look.fg_subtle))
                 .width(Length::Fill)
                 .height(38)
                 .center(Length::Fill)
@@ -1145,7 +1140,7 @@ impl Page {
                     }
                 })));
             col = col.push(loading_box);
-            tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look)
+            tahoe_sheet_btn("Close", false, false, Some(Msg::CloseDetails), look)
         } else if is_open_net {
             let field_bg = sheet_field_bg(look);
             let field_edge = sheet_field_edge(look);
@@ -1153,7 +1148,7 @@ impl Page {
                 widget::row::with_children(vec![
                     symbolic_icon("status/symbolic/changes-allow-symbolic.svg", 16, look.fg_subtle),
                     text::<Msg>(
-                        "Esta rede não possui senha salva porque é uma rede aberta.",
+                        "There is no saved password because this is an open network.",
                         12.0,
                         look.fg_subtle,
                         Weight::Normal,
@@ -1225,7 +1220,7 @@ impl Page {
             }
 
             widget::row::with_children(vec![
-                tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look),
+                tahoe_sheet_btn("Close", false, false, Some(Msg::CloseDetails), look),
                 tahoe_sheet_btn(self.copy_label(), true, self.details_copied, Some(Msg::CopyPassword), look),
             ])
             .spacing(8)
@@ -1546,15 +1541,6 @@ fn icon_button<'a>(
         .into()
 }
 
-/// Today's look keeps its own language.
-fn failed_words(why: Why) -> &'static str {
-    let today = match why {
-        Why::NotAllowed => "Você não tem permissão para se conectar a esta rede.",
-        _ => "Não foi possível conectar. Tente de novo.",
-    };
-    said(today, why.words())
-}
-
 fn row_button<'a>(content: Element<'a, Msg>, on_press: Option<Msg>, look: &Look) -> Element<'a, Msg> {
     // Theme.rowHoverBg, rowHoverBgPressed while pressed, radiusRow.
     let hover = crate::widgets::row_hover_color(look);
@@ -1703,13 +1689,13 @@ mod tests {
         let mut page = page_with_password(&ctx, only_hunter2);
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         // Not before it is so.
-        assert_eq!(page.copy_label(), said("Copiar Senha", "Copy Password"));
+        assert_eq!(page.copy_label(), "Copy Password");
         let _flash = page.update(done, &mut ctx);
-        assert_eq!(page.copy_label(), said("Copiado ✓", "Copied"));
-        assert_eq!(page.copy_note(), Some((said("A senha copiada some em 1 minuto.", "The copied password goes away in 1 minute.").into(), false)));
+        assert_eq!(page.copy_label(), "Copied");
+        assert_eq!(page.copy_note(), Some(("The copied password goes away in 1 minute.".into(), false)));
         let generation = page.copy_gen;
         let _over = page.update(Msg::CopyFlashDone(generation), &mut ctx);
-        assert_eq!(page.copy_label(), said("Copiar Senha", "Copy Password"));
+        assert_eq!(page.copy_label(), "Copy Password");
         assert!(page.copy_note().is_some());
         let _ = page.update(Msg::CopyOver(generation), &mut ctx);
         assert_eq!(page.copy_note(), None);
@@ -1722,8 +1708,8 @@ mod tests {
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _ = page.update(done, &mut ctx);
         assert!(!page.details_copied);
-        assert_eq!(page.copy_note(), Some((said("Senha não copiada: o wl-copy não está instalado.", "Password not copied: wl-copy is not installed.").into(), true)));
-        assert_eq!(page.copy_label(), said("Não copiado", "Not Copied"));
+        assert_eq!(page.copy_note(), Some(("Password not copied: wl-copy is not installed.".into(), true)));
+        assert_eq!(page.copy_label(), "Not Copied");
     }
 
     #[test]
@@ -1733,7 +1719,7 @@ mod tests {
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _read = page.update(Msg::ShowPassword("Office".into()), &mut ctx);
         let _ = page.update(done, &mut ctx);
-        assert_eq!(page.copy_label(), said("Copiar Senha", "Copy Password"));
+        assert_eq!(page.copy_label(), "Copy Password");
     }
 
     /// What was written on iced's clipboard, where a secret must never be.
@@ -1798,7 +1784,7 @@ mod tests {
             assert!(matches!(&messages[0], Msg::CopyTyped(s) if s.as_str() == "hunter2"), "{key}: {messages:?}");
             let done = first_message(page.update(messages[0].clone(), &mut ctx));
             let _flash = page.update(done, &mut ctx);
-            assert_eq!(page.copy_note(), Some((said("A senha copiada some em 1 minuto.", "The copied password goes away in 1 minute.").into(), false)));
+            assert_eq!(page.copy_note(), Some(("The copied password goes away in 1 minute.".into(), false)));
         }
         let _ = page.update(Msg::CopyDone { generation: 0, ended: Err(CopyError::NoWlCopy) }, &mut ctx);
         assert!(page.copy_note().is_some_and(|(_, bad)| !bad), "an old copy says nothing");

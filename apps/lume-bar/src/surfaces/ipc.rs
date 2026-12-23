@@ -9,13 +9,17 @@
 //! the arguments after the second are joined to it by tabs, so each keeps
 //! its own spaces (`lume-bar msg phone send "/a b.png" /c.png`).
 //!
+//! `leave` is answered with a line, `ok`: whoever asks for it learns that the
+//! Log Out card is coming, and asks by itself when this bar is hung or older.
+//!
 //! Waits on the socket: nothing runs while nobody writes.
 
 use std::io::Write;
 use std::path::PathBuf;
 
+use cosmic::iced::futures::channel::mpsc::Sender;
 use cosmic::iced::futures::{SinkExt, Stream};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use super::Event;
 use crate::Message;
@@ -54,19 +58,55 @@ pub fn stream() -> impl Stream<Item = Message> {
         };
         loop {
             let Ok((sock, _)) = listener.accept().await else { continue };
-            let mut lines = tokio::io::BufReader::new(sock).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let line = line.trim_start();
-                let (verb, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-                if verb.is_empty() {
-                    continue;
-                }
-                // Only a CR comes off the end: a path may end in a space.
-                let name = name.trim_start_matches(' ').trim_end_matches('\r');
-                if out.send(Message::Surfaces(Event::Ipc(verb.to_string(), name.to_string()))).await.is_err() {
-                    return;
-                }
+            if !serve(sock, &mut out).await {
+                return;
             }
         }
     })
+}
+
+/// One client's requests, until it leaves. Whether anybody still wants them.
+async fn serve(sock: tokio::net::UnixStream, out: &mut Sender<Message>) -> bool {
+    let (read, mut write) = sock.into_split();
+    let mut lines = tokio::io::BufReader::new(read).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim_start();
+        let (verb, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if verb.is_empty() {
+            continue;
+        }
+        // Only a CR comes off the end: a path may end in a space.
+        let name = name.trim_start_matches(' ').trim_end_matches('\r');
+        if out.send(Message::Surfaces(Event::Ipc(verb.to_string(), name.to_string()))).await.is_err() {
+            return false;
+        }
+        if verb == "leave" {
+            // `lume-bar msg` is gone already: it doesn't read.
+            let _ = write.write_all(b"ok\n").await;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::futures::StreamExt;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn only_leave_is_answered() {
+        for (line, answer) in [("leave restart\n", "ok\n"), ("open sound\n", "")] {
+            let (mut client, bar) = tokio::net::UnixStream::pair().unwrap();
+            let (mut out, mut asked) = cosmic::iced::futures::channel::mpsc::channel(8);
+            client.write_all(line.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(serve(bar, &mut out).await);
+            let mut said = String::new();
+            client.read_to_string(&mut said).await.unwrap();
+            assert_eq!(said, answer, "{line}");
+            let Some(Message::Surfaces(Event::Ipc(verb, name))) = asked.next().await else { panic!("{line}: not passed on") };
+            assert_eq!(format!("{verb} {name}\n"), line);
+        }
+    }
 }

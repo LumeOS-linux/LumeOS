@@ -2,6 +2,8 @@
 //! directly (the QML shell and its `qs ipc` are gone):
 //! - Do Not Disturb: a `dnd <true|false>` line on lume-bar's socket
 //!   (`$XDG_RUNTIME_DIR/lume-bar.sock`, the one `lume-bar msg` writes to).
+//! - A restart: `leave restart` on the same socket opens the shell's card, which says
+//!   what is unsaved.
 //! - The lid override: the file `$XDG_RUNTIME_DIR/lumeos/lid-override`,
 //!   which lume-bar's lid switch consumes.
 //!
@@ -9,8 +11,16 @@
 //! writes the override and only then changes the layout, so the lid policy
 //! never sees the change without it.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long lume-bar has to answer before the caller asks instead.
+const ANSWER_MAX: Duration = Duration::from_millis(500);
+
+/// How long a late answer is waited for: a bar that hung opens its card when it is back.
+const LATE_MAX: Duration = Duration::from_secs(10);
 
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
@@ -91,6 +101,47 @@ pub fn set_dnd(on: bool) {
     }
 }
 
+/// Asks the shell to restart the computer, which it asks the user first. `says` hears whether it
+/// does: without a bar, or with one that hangs or is older than the request (it was updated, and runs
+/// still), it is for the caller to ask. It hears `true` after a `false` if the bar answers late, and
+/// asks as well. Waits for the answer.
+pub fn ask_restart(says: impl FnMut(bool)) {
+    ask_restart_at(&bar_socket(), LATE_MAX, says)
+}
+
+fn ask_restart_at(socket: &Path, late: Duration, mut says: impl FnMut(bool)) {
+    let asked = UnixStream::connect(socket).and_then(|mut s| {
+        s.set_read_timeout(Some(ANSWER_MAX))?;
+        s.set_write_timeout(Some(ANSWER_MAX))?;
+        s.write_all(b"leave restart\n")?;
+        // An older bar says nothing and waits for more: it sees the end.
+        s.shutdown(std::net::Shutdown::Write)?;
+        Ok(s)
+    });
+    let answer = |s: &UnixStream| {
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).map(|_| line.trim_end() == "ok")
+    };
+    let failed = |e| log::warn!("lume-bar leave restart: {e}");
+    let bar = match asked {
+        Ok(bar) => bar,
+        Err(e) => {
+            failed(e);
+            return says(false);
+        }
+    };
+    match answer(&bar) {
+        Ok(asks) => says(asks),
+        Err(e) => {
+            failed(e);
+            says(false);
+            if bar.set_read_timeout(Some(late)).is_ok() && answer(&bar).unwrap_or(false) {
+                says(true);
+            }
+        }
+    }
+}
+
 /// The user changed the displays by hand: the shell's lid policy must not
 /// undo it.
 pub fn lid_override() {
@@ -113,6 +164,47 @@ mod tests {
         let rt = runtime_dir();
         assert_eq!(lid_override_path(), rt.join("lumeos").join("lid-override"));
         assert_eq!(bar_socket(), rt.join("lume-bar.sock"));
+    }
+
+    #[test]
+    fn a_restart_is_the_shells_to_ask_only_if_it_says_so() {
+        let dir = std::env::temp_dir().join(format!("lume-settings-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("bar.sock");
+        let late = Duration::from_millis(700);
+        let said = || {
+            let mut said = Vec::new();
+            ask_restart_at(&socket, late, |asks| said.push(asks));
+            said
+        };
+        assert_eq!(said(), [false], "no bar");
+
+        let bar = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for (after, answer, asks) in [
+            (0, "ok\n", &[true][..]),
+            (0, "", &[false]),
+            // It hung, and is back.
+            (800, "ok\n", &[false, true]),
+            (800, "", &[false]),
+        ] {
+            let bar = bar.try_clone().unwrap();
+            let served = std::thread::spawn(move || {
+                let (mut sock, _) = bar.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(sock.try_clone().unwrap()).read_line(&mut line).unwrap();
+                std::thread::sleep(Duration::from_millis(after));
+                sock.write_all(answer.as_bytes()).unwrap();
+                line
+            });
+            assert_eq!(said(), asks, "{answer:?} after {after} ms");
+            assert_eq!(served.join().unwrap(), "leave restart\n");
+        }
+        // Hung: it takes the connection and nothing more.
+        let start = std::time::Instant::now();
+        assert_eq!(said(), [false]);
+        assert!(start.elapsed() < 2 * (ANSWER_MAX + late));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

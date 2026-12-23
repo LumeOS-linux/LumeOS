@@ -649,6 +649,7 @@ impl NotificationCenter {
                 spring,
                 ROW_SPACING,
                 look.dark,
+                look.sheet.shadow,
                 look.card.bg.a,
                 Some(Msg::ToggleGroup(g.key.clone())),
             )

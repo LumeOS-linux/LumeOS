@@ -908,6 +908,34 @@ fn raised<'a>(p: &Look, plate: [Color; 2], content: Element<'a, Msg>, radius: f3
     lume_ui::relief::relief(content, lume_ui::shell::button::raised(lume_ui::tokens::now(), p, plate), radius).into()
 }
 
+/// The Mirror tab's card: how tall it is, its camera's width, what is between
+/// its buttons, and the two under the microphone's, each with its share of
+/// the 178 px they have beside one another.
+const MIRROR_H: f32 = 148.0;
+const MIRROR_FRAME_W: f32 = 200.0;
+const MIRROR_GAP: f32 = 6.0;
+const MIRROR_SHARES: [u16; 2] = [81, 97];
+const MIRROR_BUTTONS: [&str; 2] = ["Ring Light", "Camera Test"];
+/// The least around a button's label, and between the text and the buttons.
+const MIRROR_AIR: f32 = 8.0;
+
+/// In `nevoa`, whether those two are beside one another, and how tall the card
+/// is: with larger letters one goes under the other, and it takes what the
+/// text, of three lines at most, and the buttons need.
+fn mirror_room(scale: f32) -> (bool, f32) {
+    let set = lume_ui::tokens::now();
+    let c = &set.control;
+    let letters = c.text_tight * scale;
+    let line = |style: TextStyle| (style.token(set).line * scale).round();
+    let fits = |(says, share): (&str, u16)| ui_text::width(says, TextStyle::Control.font(), letters) + 2.0 * MIRROR_AIR <= f32::from(share);
+    // At the size they are drawn for they have their symbols too.
+    let abreast = scale <= 1.0 || MIRROR_BUTTONS.into_iter().zip(MIRROR_SHARES).all(fits);
+    let rows = if abreast { 2.0 } else { 3.0 };
+    let text = line(TextStyle::Headline) + 4.0 + 3.0 * line(TextStyle::Subheadline);
+    let need = text + MIRROR_AIR + rows * c.height + (rows - 1.0) * MIRROR_GAP;
+    (abreast, MIRROR_H.max(need.ceil()))
+}
+
 /// A symbol of the shell's, or one drawn here.
 #[derive(Clone, Copy)]
 enum Mark {
@@ -2920,6 +2948,7 @@ impl Island {
     }
 
     fn mirror_tab<'a>(&'a self, t: Tokens) -> Element<'a, Msg> {
+        let (abreast, height) = if t.drawn_anew { mirror_room(ui_text::scale()) } else { (true, MIRROR_H) };
         let cam_label = self
             .camera_dev
             .as_deref()
@@ -3009,8 +3038,8 @@ impl Island {
             .height(Length::Fill),
         )
         .padding(8)
-        .width(if t.drawn_anew { 200 } else { 214 })
-        .height(148)
+        .width(if t.drawn_anew { MIRROR_FRAME_W } else { 214.0 })
+        .height(height)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(frame_bg.into()),
             border: Border {
@@ -3038,30 +3067,31 @@ impl Island {
         let bare = |face: Face| if t.drawn_anew && ui_text::scale() > 1.0 { Face { mark: None, ..face } } else { face };
         // One line each: the room goes by the length of what they say.
         let (ring_w, camera_w) = if t.drawn_anew {
-            (Length::FillPortion(81), Length::FillPortion(97))
+            (Length::FillPortion(MIRROR_SHARES[0]), Length::FillPortion(MIRROR_SHARES[1]))
         } else {
             (Length::Fill, Length::Fill)
         };
-        let bottom_btns = row![
-            container(lume_btn(
-                t,
-                if self.ring_light { BtnKind::Active } else { BtnKind::Normal },
-                false,
-                bare(Face { tight: true, ..Face::new("Ring Light", TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) }),
-                Msg::ToggleRingLight,
-            ))
-            .width(ring_w),
-            container(lume_btn(
-                t,
-                BtnKind::Normal,
-                false,
-                bare(Face { tight: true, ..Face::new("Camera Test", TextStyle::Subheadline).mark(Mark::Drawn(VIDEO_SVG), 12.5, 5.0) }),
-                Msg::OpenCameraPreview,
-            ))
-            .width(camera_w),
-        ]
-        .spacing(6)
-        .width(Length::Fill);
+        let ring = container(lume_btn(
+            t,
+            if self.ring_light { BtnKind::Active } else { BtnKind::Normal },
+            false,
+            bare(Face { tight: true, ..Face::new(MIRROR_BUTTONS[0], TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) }),
+            Msg::ToggleRingLight,
+        ))
+        .width(if abreast { ring_w } else { Length::Fill });
+        let camera = container(lume_btn(
+            t,
+            BtnKind::Normal,
+            false,
+            bare(Face { tight: true, ..Face::new(MIRROR_BUTTONS[1], TextStyle::Subheadline).mark(Mark::Drawn(VIDEO_SVG), 12.5, 5.0) }),
+            Msg::OpenCameraPreview,
+        ))
+        .width(if abreast { camera_w } else { Length::Fill });
+        let bottom_btns: Element<'a, Msg> = if abreast {
+            row![ring, camera].spacing(MIRROR_GAP).width(Length::Fill).into()
+        } else {
+            column![ring, camera].spacing(MIRROR_GAP).into()
+        };
 
         let right_col = column![
             column![
@@ -3077,9 +3107,9 @@ impl Island {
             ]
             .spacing(4),
             widget::Space::new().height(Length::Fill),
-            column![container(mic_btn).width(Length::Fill), bottom_btns].spacing(6),
+            column![container(mic_btn).width(Length::Fill), bottom_btns].spacing(MIRROR_GAP),
         ]
-        .height(148)
+        .height(height)
         .width(Length::Fill);
 
         sub_card(
@@ -4350,6 +4380,24 @@ mod tests {
             assert_eq!(t.on_tab(false), t.p, "dark {dark}");
             assert_eq!(t.on_tab(true).place, if dark { palette::Place::Sheet } else { palette::Place::Solid });
         }
+    }
+
+    /// At 13 px it is as tall as it was, and it grows with the letters: a
+    /// surface's height at rest is not of its motion.
+    #[test]
+    fn in_nevoa_the_mirror_grows_only_for_larger_letters() {
+        if !kit::nevoa() {
+            return;
+        }
+        assert_eq!(mirror_room(1.0), (true, MIRROR_H), "as it is at 13");
+        let mut last = MIRROR_H;
+        for size in [14.0, 15.0, 16.0, 17.0, 18.0, 20.0] {
+            let (abreast, tall) = mirror_room(size / 13.0);
+            println!("letters of {size}: abreast {abreast}, {tall} tall");
+            assert!(tall >= last && tall <= 230.0, "{size}: {tall}");
+            last = tall;
+        }
+        assert!(!mirror_room(18.0 / 13.0).0, "one under the other");
     }
 
     /// Out of the dormant handle the capsule starts with the very colours the

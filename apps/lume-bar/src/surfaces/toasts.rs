@@ -36,6 +36,14 @@ const DEFAULT_WIDTH: f32 = pill::CARD_W + CLOSE_OVERHANG;
 const SIDE: f32 = 10.0;
 /// Between two groups; inside each box, so it collapses with the toast.
 const GAP: f32 = 4.0;
+/// The older cards an expanded group shows under its front one.
+const OLDER_SHOWN: usize = 2;
+
+/// Whether an expanded group of `count`, `kept` of them here, shows them all.
+fn all_in_sight(count: usize, kept: usize) -> bool {
+    count <= kept.min(1 + OLDER_SHOWN)
+}
+
 /// Between the cards of an expanded group.
 const OLDER_GAP: f32 = 4.0;
 const DEFAULT_LIFE: Duration = Duration::from_millis(5000);
@@ -425,7 +433,8 @@ impl Overlay for Toasts {
                 &t,
                 Opts {
                     card_w: self.card_w,
-                    loose: alone,
+                    // Open, its cards stand one under another too.
+                    loose: alone && !toast.expanded,
                     count,
                     expanded: false,
                     can_expand: false,
@@ -433,7 +442,9 @@ impl Overlay for Toasts {
                     hovered: !toast.hovered.is_empty(),
                     hover_veil: false,
                     color_copied: copied(toast, latest.id),
-                    stack_hint: None,
+                    // No count of the others once it opens with all of them in
+                    // sight. Today's look keeps it.
+                    stack_hint: (super::kit::nevoa() && all_in_sight(count, popup.members.len())).then_some((count, 1.0 - expand)),
                 },
                 Msgs {
                     activate: Msg::Activate { key: key.clone(), id: latest.id },
@@ -449,7 +460,7 @@ impl Overlay for Toasts {
             let mut stack: Vec<Element<'a, Msg>> =
                 vec![pill::with_deck(front, pill::card_inner_height(latest), &t, look, count, peek_f)];
             if expand > 0.0 {
-                for older in popup.members.iter().skip(1).take(2) {
+                for older in popup.members.iter().skip(1).take(OLDER_SHOWN) {
                     let card = pill::pill(
                         older,
                         look,
@@ -663,7 +674,7 @@ impl Toasts {
             p.members
                 .iter()
                 .skip(1)
-                .take(2)
+                .take(OLDER_SHOWN)
                 .map(|n| pill::card_height(n) + OLDER_GAP)
                 .sum()
         });
@@ -921,6 +932,13 @@ mod tests {
         let mut t = Toasts { animations: true, monitors: vec!["DP-1".into()], ..Toasts::default() };
         t.state.popups = popups;
         t
+    }
+
+    #[test]
+    fn an_open_group_drops_its_count_only_with_every_card_in_sight() {
+        for (count, kept, all) in [(1, 1, true), (2, 2, true), (3, 3, true), (4, 4, false), (5, 20, false), (3, 1, false)] {
+            assert_eq!(all_in_sight(count, kept), all, "{kept} kept of {count}");
+        }
     }
 
     #[test]
