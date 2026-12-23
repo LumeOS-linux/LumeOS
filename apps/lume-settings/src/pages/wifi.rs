@@ -19,9 +19,12 @@ use cosmic::widget;
 
 use super::Ctx;
 use crate::look::{Look, mix};
-use crate::widgets::{RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
+use crate::sections::Section;
+use crate::widgets::{self, RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, said, sized_button, switch, text, value_row};
 use lume_settings_core::clipboard::{self, Copied, CopyError};
 use lume_settings_core::wifi_connect;
+use lume_ui::shell::button::Kind;
+use lume_ui::text::Style;
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
 
 const NM_BUS: &str = "org.freedesktop.NetworkManager";
@@ -603,6 +606,20 @@ impl Page {
         1.0 - (1.0 - u).powi(3)
     }
 
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.connect_error = which == "senha-erro";
+        self.password_input = Secret::new(if which == "senha" { String::new() } else { "not a real one".into() });
+        self.pending_ssid = which.starts_with("senha").then(|| {
+            if which == "senha-longa" { "CoffeeShopGuestWithoutASingleSpc".to_string() } else { "Coffee Shop Guest".to_string() }
+        });
+        self.details_name = which.starts_with("rede").then(|| "Coffee Shop Guest".to_string());
+        self.details_password = Secret::new("not a real one".into());
+        self.details_has_pw = which != "rede-aberta";
+        (self.modal_born, self.modal_closing) = (None, None);
+    }
+
     fn cancel_password(&mut self) {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.pending_ssid = None;
@@ -652,26 +669,26 @@ impl Page {
 
     fn copy_label(&self) -> &'static str {
         if self.details_copied {
-            "Copiado ✓"
+            said("Copiado ✓", "Copied")
         } else if matches!(self.copy_ended, Some(Err(_))) {
-            "Não copiado"
+            said("Não copiado", "Not Copied")
         } else {
-            "Copiar Senha"
+            said("Copiar Senha", "Copy Password")
         }
     }
 
     /// What there is to know of the last copy, and whether it is bad news.
     fn copy_note(&self) -> Option<(String, bool)> {
         match self.copy_ended.as_ref()? {
-            Ok(Copied::ForAMinute) => Some(("A senha copiada some em 1 minuto.".into(), false)),
+            Ok(Copied::ForAMinute) => Some((said("A senha copiada some em 1 minuto.", "The copied password goes away in 1 minute.").into(), false)),
             Ok(Copied::UntilTheNextCopy) => None,
             Err(e) => {
                 let why = match e {
-                    CopyError::NoWlCopy => "o wl-copy não está instalado",
-                    CopyError::Refused(_) => "o wl-copy falhou; é preciso a versão 2.3 ou mais nova",
+                    CopyError::NoWlCopy => said("o wl-copy não está instalado", "wl-copy is not installed"),
+                    CopyError::Refused(_) => said("o wl-copy falhou; é preciso a versão 2.3 ou mais nova", "wl-copy failed; version 2.3 or newer is needed"),
                     CopyError::Other(why) => why,
                 };
-                Some((format!("Senha não copiada: {why}."), true))
+                Some((format!("{}: {why}.", said("Senha não copiada", "Password not copied")), true))
             }
         }
     }
@@ -903,7 +920,7 @@ impl Page {
 
     /// Shown, its text can be copied: as the secret it is.
     fn password_field(&self) -> widget::TextInput<'_, Msg> {
-        let input = widget::text_input("Digite a senha", self.password_input.as_str())
+        let input = widget::text_input(said("Digite a senha", "Password"), self.password_input.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .on_input(Msg::PasswordInput)
             .on_submit(|_| Msg::SubmitPassword)
@@ -912,7 +929,67 @@ impl Page {
         if self.draws_secret() { input } else { input.password() }
     }
 
+    /// The question of a password, with the words of the bar's own.
+    fn password_sheet<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
+        let can_connect = !self.password_input.is_empty() && !self.busy;
+        let field = lume_ui::shell::field::field(self.password_field(), self.connect_error, look.palette);
+        let mut col = widget::column::with_capacity(3)
+            .spacing(10)
+            .width(Length::Fill)
+            .push(with_reveal(field.into(), self.connect_show_pw, Msg::ToggleConnectReveal, look));
+        if self.connect_error {
+            let words = "Wrong password or connection failed. Try again.";
+            col = col.push(widgets::styled::<Msg>(words, Style::Subheadline, false, look.palette.danger));
+        }
+        if let Some((note, bad)) = self.copy_note() {
+            let ink = if bad { look.palette.danger } else { look.fg_subtle };
+            col = col.push(widgets::styled::<Msg>(note, Style::Subheadline, false, ink));
+        }
+        let join = if self.busy { "Joining…" } else { "Join" };
+        let ask = widgets::question(Section::Wifi, ssid, col, look)
+            .over("Connect to")
+            .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CancelPassword), look))
+            .action(widgets::sheet_button(join, Kind::Primary, can_connect.then_some(Msg::SubmitPassword), look));
+        widgets::sheet(ask, Some(Msg::CancelPassword), self.modal_progress(), look)
+    }
+
+    /// A saved network, and its password.
+    fn details_sheet<'a>(&'a self, name: &'a str, look: &Look) -> Element<'a, Msg> {
+        let open = !self.details_loading && !self.details_has_pw;
+        let says = if self.details_loading {
+            "Loading the saved password…"
+        } else if open {
+            "Open network, with no password saved."
+        } else {
+            "Password saved · WPA2/WPA3 Personal"
+        };
+        let mut col = widget::column::with_capacity(3).spacing(10).width(Length::Fill).push(widgets::sheet_says(says, look));
+        if !self.details_loading && !open {
+            let shown = self.draws_secret();
+            let words = if shown { self.details_password.as_str().to_string() } else { self.details_password.masked_bullets() };
+            let words = lume_ui::text::code(words, Style::Body, Weight::Normal)
+                .class(cosmic::style::Text::Color(if shown { look.fg } else { look.fg_subtle }))
+                .wrapping(Wrapping::None);
+            let words = widget::container(words).width(Length::Fill).clip(true).into();
+            col = col.push(with_reveal(words, self.details_show_pw, Msg::ToggleRevealPassword, look));
+            if let Some((note, bad)) = self.copy_note() {
+                let ink = if bad { look.palette.danger } else { look.fg_subtle };
+                col = col.push(widgets::styled::<Msg>(note, Style::Subheadline, false, ink));
+            }
+        }
+        let close = widgets::sheet_button("Close", Kind::Neutral, Some(Msg::CloseDetails), look);
+        let mut ask = widgets::question(Section::Wifi, name, col, look).action(close);
+        if !self.details_loading && !open {
+            let kind = if self.details_copied { Kind::Good } else { Kind::Primary };
+            ask = ask.action(widgets::sheet_button(self.copy_label(), kind, Some(Msg::CopyPassword), look));
+        }
+        widgets::sheet(ask, Some(Msg::CloseDetails), self.modal_progress(), look)
+    }
+
     fn password_dialog<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return self.password_sheet(ssid, look);
+        }
         let can_connect = !self.password_input.is_empty() && !self.busy;
         let input = self.password_field();
         let reveal_icon = if self.connect_show_pw {
@@ -969,6 +1046,9 @@ impl Page {
     }
 
     fn details_dialog<'a>(&'a self, name: &'a str, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return self.details_sheet(name, look);
+        }
         let is_open_net = !self.details_loading && !self.details_has_pw;
         let subtitle = if self.details_loading {
             "Carregando senha salva…"
@@ -1113,6 +1193,13 @@ impl Page {
         }
         Subscription::batch(subs)
     }
+}
+
+/// A password, or the field of one, and the button that shows it.
+fn with_reveal<'a>(password: Element<'a, Msg>, shown: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
+    // Of one width with either word: the field beside it does not move.
+    let reveal = lume_ui::shell::button::button(if shown { "Hide" } else { "Show" }, look.palette).width(60.0 * lume_ui::text::scale()).on_press(on_press).view();
+    widget::row::with_children(vec![password, reveal]).spacing(8).align_y(Alignment::Center).width(Length::Fill).into()
 }
 
 fn sheet_field_bg(look: &Look) -> Color {
@@ -1512,13 +1599,13 @@ mod tests {
         let mut page = page_with_password(&ctx, only_hunter2);
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         // Not before it is so.
-        assert_eq!(page.copy_label(), "Copiar Senha");
+        assert_eq!(page.copy_label(), said("Copiar Senha", "Copy Password"));
         let _flash = page.update(done, &mut ctx);
-        assert_eq!(page.copy_label(), "Copiado ✓");
-        assert_eq!(page.copy_note(), Some(("A senha copiada some em 1 minuto.".into(), false)));
+        assert_eq!(page.copy_label(), said("Copiado ✓", "Copied"));
+        assert_eq!(page.copy_note(), Some((said("A senha copiada some em 1 minuto.", "The copied password goes away in 1 minute.").into(), false)));
         let generation = page.copy_gen;
         let _over = page.update(Msg::CopyFlashDone(generation), &mut ctx);
-        assert_eq!(page.copy_label(), "Copiar Senha");
+        assert_eq!(page.copy_label(), said("Copiar Senha", "Copy Password"));
         assert!(page.copy_note().is_some());
         let _ = page.update(Msg::CopyOver(generation), &mut ctx);
         assert_eq!(page.copy_note(), None);
@@ -1531,8 +1618,8 @@ mod tests {
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _ = page.update(done, &mut ctx);
         assert!(!page.details_copied);
-        assert_eq!(page.copy_note(), Some(("Senha não copiada: o wl-copy não está instalado.".into(), true)));
-        assert_eq!(page.copy_label(), "Não copiado");
+        assert_eq!(page.copy_note(), Some((said("Senha não copiada: o wl-copy não está instalado.", "Password not copied: wl-copy is not installed.").into(), true)));
+        assert_eq!(page.copy_label(), said("Não copiado", "Not Copied"));
     }
 
     #[test]
@@ -1542,7 +1629,7 @@ mod tests {
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _read = page.update(Msg::ShowPassword("Office".into()), &mut ctx);
         let _ = page.update(done, &mut ctx);
-        assert_eq!(page.copy_label(), "Copiar Senha");
+        assert_eq!(page.copy_label(), said("Copiar Senha", "Copy Password"));
     }
 
     /// What was written on iced's clipboard, where a secret must never be.
@@ -1607,7 +1694,7 @@ mod tests {
             assert!(matches!(&messages[0], Msg::CopyTyped(s) if s.as_str() == "hunter2"), "{key}: {messages:?}");
             let done = first_message(page.update(messages[0].clone(), &mut ctx));
             let _flash = page.update(done, &mut ctx);
-            assert_eq!(page.copy_note(), Some(("A senha copiada some em 1 minuto.".into(), false)));
+            assert_eq!(page.copy_note(), Some((said("A senha copiada some em 1 minuto.", "The copied password goes away in 1 minute.").into(), false)));
         }
         let _ = page.update(Msg::CopyDone { generation: 0, ended: Err(CopyError::NoWlCopy) }, &mut ctx);
         assert!(page.copy_note().is_some_and(|(_, bad)| !bad), "an old copy says nothing");
