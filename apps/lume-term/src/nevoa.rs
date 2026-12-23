@@ -630,30 +630,64 @@ pub struct More {
     pub(crate) focused: Option<MenuItem>,
 }
 
+/// What a row of the menu says, and what its shortcut is of.
+fn said(kind: MenuItem, maximized: bool) -> (&'static str, Option<KeyBindAction>) {
+    match kind {
+        MenuItem::TabNew => ("New Tab", Some(KeyBindAction::TabNew)),
+        MenuItem::SplitVertical => ("Split Right", Some(KeyBindAction::PaneSplitVertical)),
+        MenuItem::SplitHorizontal => ("Split Down", Some(KeyBindAction::PaneSplitHorizontal)),
+        MenuItem::Find => ("Find in Pane…", Some(KeyBindAction::Find)),
+        MenuItem::PaneToggleMaximized if maximized => ("Restore Layout", Some(KeyBindAction::PaneToggleMaximized)),
+        MenuItem::PaneToggleMaximized => ("Expand Pane", Some(KeyBindAction::PaneToggleMaximized)),
+        MenuItem::TabClose => ("Close Tab", Some(KeyBindAction::TabClose)),
+        MenuItem::PaneClose => ("Close Pane", None),
+        MenuItem::Prefs => ("Settings…", Some(KeyBindAction::Settings)),
+        MenuItem::Shortcuts => ("Keyboard Shortcuts", None),
+        // Drawn here, and not rows with a name.
+        MenuItem::Theme(_) | MenuItem::Zoom(_) => ("", None),
+    }
+}
+
+fn key_of(config: &shortcuts::ShortcutsConfig, action: Option<KeyBindAction>) -> Option<String> {
+    action.and_then(|action| prefs::keys(config, action).into_iter().next())
+}
+
+/// How much wider than [`MENU_W`] the menu has to be for its longest row, of
+/// all there may be: it is not to change with the tabs and the panes. A
+/// multiple of 4, as its surface is.
+pub(crate) fn menu_wider(config: &shortcuts::ShortcutsConfig) -> u16 {
+    use MenuItem::{Find, PaneClose, PaneToggleMaximized, Prefs, Shortcuts, SplitHorizontal, SplitVertical, TabClose, TabNew};
+    let rows = [TabNew, SplitVertical, SplitHorizontal, Find, PaneToggleMaximized, TabClose, PaneClose, Prefs, Shortcuts];
+    let widest = rows.into_iter().flat_map(|kind| [said(kind, false), said(kind, true)]);
+    let widest = widest.map(|(label, action)| menu::width_for(label, key_of(config, action).as_deref())).fold(MENU_W, f32::max);
+    ((widest - MENU_W) / 4.0).ceil() as u16 * 4
+}
+
 /// The ⋯ menu. `p` is the look of its popup.
 pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: Palette) -> Menu<'a, Message> {
-    let item = |kind: MenuItem, glyph: icon::Handle, label: &'static str, action: Option<KeyBindAction>| -> Line<'a, Message> {
+    let item = |kind: MenuItem, glyph: icon::Handle| -> Line<'a, Message> {
+        let (label, action) = said(kind, more.maximized);
         let item = menu::item(label, kind.message()).icon(icon::icon(glyph).size(MENU_GLYPH as u16)).lit(more.focused == Some(kind));
-        match action.and_then(|action| prefs::keys(config, action).into_iter().next()) {
+        match key_of(config, action) {
             Some(keys) => item.key(keys).into(),
             None => item.into(),
         }
     };
     let mut lines = vec![
-        item(MenuItem::TabNew, icons::add(), "New Tab", Some(KeyBindAction::TabNew)),
-        item(MenuItem::SplitVertical, icons::split(), "Split Right", Some(KeyBindAction::PaneSplitVertical)),
-        item(MenuItem::SplitHorizontal, icons::split_h(), "Split Down", Some(KeyBindAction::PaneSplitHorizontal)),
-        item(MenuItem::Find, icons::find(), "Find in Pane…", Some(KeyBindAction::Find)),
+        item(MenuItem::TabNew, icons::add()),
+        item(MenuItem::SplitVertical, icons::split()),
+        item(MenuItem::SplitHorizontal, icons::split_h()),
+        item(MenuItem::Find, icons::find()),
     ];
     if more.shape.panes {
-        let (glyph, label) = if more.maximized { (icons::restore(), "Restore Layout") } else { (icons::maximize(), "Expand Pane") };
-        lines.push(item(MenuItem::PaneToggleMaximized, glyph, label, Some(KeyBindAction::PaneToggleMaximized)));
+        let glyph = if more.maximized { icons::restore() } else { icons::maximize() };
+        lines.push(item(MenuItem::PaneToggleMaximized, glyph));
     }
     if more.shape.tabs {
-        lines.push(item(MenuItem::TabClose, icons::close(), "Close Tab", Some(KeyBindAction::TabClose)));
+        lines.push(item(MenuItem::TabClose, icons::close()));
     }
     if more.shape.panes {
-        lines.push(item(MenuItem::PaneClose, icons::close(), "Close Pane", None));
+        lines.push(item(MenuItem::PaneClose, icons::close()));
     }
     let on_sheet = p.on_sheet();
     lines.extend([
@@ -661,10 +695,10 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
         menu::own(menu_theme(more, &on_sheet), theme_h()),
         menu::own(menu_zoom(more, &on_sheet), MENU_ZOOM_H),
         menu::separator(),
-        item(MenuItem::Prefs, icons::prefs(), "Settings…", Some(KeyBindAction::Settings)),
-        item(MenuItem::Shortcuts, crate::menu::icon_keyboard(), "Keyboard Shortcuts", None),
+        item(MenuItem::Prefs, icons::prefs()),
+        item(MenuItem::Shortcuts, crate::menu::icon_keyboard()),
     ]);
-    menu(lines, p).width(MENU_W)
+    menu(lines, p).width(MENU_W + f32::from(more.shape.wider))
 }
 
 fn menu_theme<'a>(more: More, p: &Palette) -> Element<'a, Message> {
@@ -1016,11 +1050,32 @@ mod tests {
     fn the_menu_is_as_tall_as_its_surface_was_made_for() {
         let config = shortcuts::ShortcutsConfig::new(Default::default());
         for (panes, tabs) in [(false, false), (true, false), (false, true), (true, true)] {
-            let shape = Shape { panes, tabs };
+            let shape = Shape { panes, tabs, wider: 0 };
             let more = More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused: None };
             let menu = more_menu(&config, more, Palette::current());
             assert!((menu.height() - menu_height(shape)).abs() < 0.01, "{shape:?}: {} and {}", menu.height(), menu_height(shape));
         }
+    }
+
+    #[test]
+    fn the_menu_is_as_wide_as_it_was_drawn_in_its_own_letters() {
+        assert_eq!(menu_wider(&shortcuts::ShortcutsConfig::new(Default::default())), 0);
+    }
+
+    /// In a process of its own: how large the letters are is the program's.
+    #[test]
+    fn the_menu_is_as_wide_as_its_longest_row_in_large_letters() {
+        const HERE: &str = "LUME_TERM_TEST_LARGE_LETTERS";
+        if std::env::var_os(HERE).is_none() {
+            let name = "nevoa::tests::the_menu_is_as_wide_as_its_longest_row_in_large_letters";
+            let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(HERE, "1").status().unwrap();
+            assert!(run.success());
+            return;
+        }
+        lume_ui::text::set_scale(18.0 / 13.0);
+        let (wider, find) = (menu_wider(&shortcuts::ShortcutsConfig::new(Default::default())), menu::width_for("Find in Pane…", Some("Ctrl+Shift+F")));
+        assert!(wider > 0 && wider % 4 == 0, "{wider} more");
+        assert!(MENU_W + f32::from(wider) >= find, "{wider} more, and a row takes {find}");
     }
 
     #[test]
