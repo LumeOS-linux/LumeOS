@@ -206,15 +206,22 @@ pub(crate) fn beside() -> f32 {
     sidebar().beside
 }
 
-/// In `nevoa`, what the sidebar is drawn on: the sheet's gray, as
+/// In `nevoa`, what the sidebar is drawn on: its own tone, or its gray, as
 /// clear as they are now; solid where the glass is not, or was not declared.
 /// One layer of it under each: two would be darker.
 pub fn sheet(palette: &Palette, focused: bool) -> Color {
-    let opacity = if sidebar().bar.is_some() { alpha(focused) } else { 1.0 };
+    let (declared, side) = {
+        let sidebar = sidebar();
+        (sidebar.bar.is_some(), sidebar.beside > 0.0)
+    };
+    let opacity = if declared { alpha(focused) } else { 1.0 };
     if opacity >= 1.0 {
-        return palette.sheet.solid;
+        return if side { palette.window.side } else { palette.sheet.solid };
     }
-    let gray = tokens::now().popup_glass.gray.get(palette.dark) / 255.0;
+    let set = tokens::now();
+    // A window that is all glass is of the sheets'.
+    let gray = if side { &set.window.side_gray } else { &set.popup_glass.gray };
+    let gray = gray.get(palette.dark) / 255.0;
     Color { r: gray, g: gray, b: gray, a: opacity }
 }
 
@@ -228,7 +235,7 @@ pub(crate) fn sheet_declared(palette: &Palette) -> Color {
 /// on the bar over it; it reads on the rest of the bar too, which is of the
 /// page. What `shell::side` and `shell::window` draw takes it by itself; an
 /// app's own words there, and a `shell::field`, are given it.
-/// `palette` itself where they are solid, and in `hoje`.
+/// `palette` itself with no sidebar, and in `hoje`.
 ///
 /// For what is written there and nothing else: its `card.bg` is the glass's, and
 /// a menu, a sheet or a page made with it would show what is under them.
@@ -241,7 +248,7 @@ pub fn on_glass(palette: &Palette) -> Palette {
 pub fn over_glass(palette: &Palette, tint: Color) -> Palette {
     // Every row of a side asks for the same one.
     thread_local!(static LAST: Cell<Option<(Palette, Color, Palette)>> = const { Cell::new(None) });
-    if !palette.nevoa || tint.a >= 1.0 {
+    if !palette.nevoa || (tint.a >= 1.0 && tint == palette.sheet.solid) {
         return *palette;
     }
     if let Some((.., made)) = LAST.get().filter(|(of, on, _)| of == palette && *on == tint) {
@@ -343,6 +350,19 @@ mod tests {
         assert_eq!(of(json!({"blur_enabled": false})), Opacity::SOLID);
     }
 
+    /// Solid, and at the 70 % that is the windows' over white paper: never of
+    /// the page. What is laid over it is still of the sheets'.
+    #[test]
+    fn the_sidebar_is_told_from_the_page() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for (dark, side, page, gray) in [(false, [0xF1; 3], [0xFF; 3], 235.0), (true, [0x23, 0x24, 0x28], [0x1B, 0x1C, 0x20], 42.0)] {
+            let p = Palette::of(&set, dark, Color::BLACK, 1.0, false);
+            let of = |[r, g, b]: [u8; 3]| Color::from_rgb8(r, g, b);
+            assert_eq!((p.window.side, p.window.page, p.sheet.solid), (of(side), of(page), of(page)), "dark {dark}");
+            assert_eq!(set.window.side_gray.get(dark), gray);
+        }
+    }
+
     /// In the four opacities it was asked for, on the worst there is behind it:
     /// white under a dark window, black under a light one.
     #[test]
@@ -354,13 +374,9 @@ mod tests {
         for dark in [true, false] {
             for (accent, percent) in [own(dark), blue].into_iter().flat_map(|a| [100.0_f32, 86.0, 70.0, 50.0].map(|o| (a, o))) {
                 let was = Palette::of(&set, dark, accent, 1.0, true);
-                let gray = set.popup_glass.gray.get(dark) / 255.0;
-                let tint = Color { r: gray, g: gray, b: gray, a: percent / 100.0 };
+                let gray = set.window.side_gray.get(dark) / 255.0;
+                let tint = if percent >= 100.0 { was.window.side } else { Color { r: gray, g: gray, b: gray, a: percent / 100.0 } };
                 let p = over_glass(&was, tint);
-                if percent >= 100.0 {
-                    assert_eq!(p, was, "as it was approved");
-                    continue;
-                }
                 assert_eq!(over_glass(&p, tint), p, "twice is once");
                 assert_eq!((p.fg, p.accent), (was.fg, was.accent));
                 let behind = f32::from(u8::from(dark));
@@ -473,7 +489,8 @@ mod tests {
         assert_eq!(sheet(&p, true), p.sheet.solid, "not declared");
         declare(id, 215.6, true);
         if tokens::now().nevoa() {
-            assert_eq!((sheet(&p, true).a, sheet(&p, false)), (0.7, p.sheet.solid));
+            let own = tokens::now().window.side_gray.get(p.dark) / 255.0;
+            assert_eq!((sheet(&p, true), sheet(&p, false)), (Color { r: own, g: own, b: own, a: 0.7 }, p.window.side));
             assert_eq!(sheet_declared(&p), sheet(&p, true));
         }
         assert_eq!(glass(id), Some(regions(215.6)), "the column alone, from the top to the foot");
@@ -493,11 +510,13 @@ mod tests {
             declare_bar(id, true);
             assert_eq!((glass(id), beside(), on_glass(&p)), (None, 0.0, p));
             declare_solid(215.6);
-            assert_eq!((glass(id), beside(), sheet(&p, true)), (None, 215.6, p.sheet.solid));
+            assert_eq!((glass(id), beside(), sheet(&p, true)), (None, 215.6, p.window.side));
             declare_whole(true);
-            assert_eq!((beside(), sheet(&p, true).a), (0.0, 0.7));
+            let sheets = tokens::now().popup_glass.gray.get(p.dark) / 255.0;
+            assert_eq!((beside(), sheet(&p, true)), (0.0, Color { r: sheets, g: sheets, b: sheets, a: 0.7 }));
         }
         sidebar().opacity = Opacity::SOLID;
         sidebar().bar = None;
+        sidebar().beside = 0.0;
     }
 }
