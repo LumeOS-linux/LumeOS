@@ -169,7 +169,7 @@ pub fn menu<'a>(of: &'a ContextMenu, p: Palette) -> menu::Menu<'a, Message> {
         let item = menu::item(entry.label.as_str(), Message::RunContextAction(entry.action.clone()));
         lines.push(if entry.danger { item.closes() } else { item }.into());
     }
-    menu::menu(lines, p).width(MENU_W).tall()
+    menu::menu(lines, p).width(MENU_W)
 }
 
 /// A folder's name while it is being typed.

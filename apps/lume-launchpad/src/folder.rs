@@ -260,7 +260,7 @@ pub struct CardGlass {
 /// `bounds` ([`modal_bounds`], where it rests). `tile_icon` is the size of the
 /// folder's icon on the grid. With `glass` its
 /// card is of the popups' material (`look` is then its look), and the
-/// stage's veil is not drawn over `holes`.
+/// stage's veil is not drawn over `holes`; the app `held` stays lit.
 #[allow(clippy::too_many_arguments)]
 pub fn open_folder_modal<'a>(
     folder: &'a OpenFolder,
@@ -273,6 +273,7 @@ pub fn open_folder_modal<'a>(
     palette: lume_ui::palette::Palette,
     glass: Option<CardGlass>,
     holes: Vec<crate::stage::PartCard>,
+    held: Option<&str>,
 ) -> Element<'a, Message> {
     let modal_w = bounds.width;
     let modal_h = bounds.height;
@@ -359,6 +360,7 @@ pub fn open_folder_modal<'a>(
                     Message::OpenAppContextMenu { app_id: app_id.clone(), in_folder },
                 )
                 .animate(animate)
+                .held(held == Some(app_id.as_str()))
                 .role(Role::Inside {
                     motion: Rc::clone(&folder.motion),
                     index: folder.page * FOLDER_PAGE_CAP + slot_idx,

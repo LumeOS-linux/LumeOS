@@ -84,6 +84,7 @@ pub struct Tile<'a> {
     paint: TilePaint,
     selected: bool,
     merging: bool,
+    held: bool,
     animate: bool,
     role: Role,
     entrance: Option<Rc<Entrance>>,
@@ -107,6 +108,7 @@ impl<'a> Tile<'a> {
             paint,
             selected: false,
             merging: false,
+            held: false,
             animate: true,
             role: Role::Plain,
             entrance: None,
@@ -124,6 +126,12 @@ impl<'a> Tile<'a> {
     /// An icon held over it would make (or join) a folder.
     pub fn merging(mut self, merging: bool) -> Self {
         self.merging = merging;
+        self
+    }
+
+    /// Its menu is open: lit as under the pointer, wherever that is.
+    pub fn held(mut self, held: bool) -> Self {
+        self.held = held;
         self
     }
 
@@ -241,7 +249,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                 state.now = now;
                 // Sensed here too: a page or a card can slide under a pointer
                 // that does not move.
-                state.hover.set(over, self.animate);
+                state.hover.set(over || self.held, self.animate);
                 if state.hover.moving() {
                     state.hover.tick(now, &hover::now());
                 }
@@ -256,7 +264,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
             }
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
             | Event::Touch(touch::Event::FingerMoved { .. }) => {
-                if state.hover.set(over, self.animate) {
+                if state.hover.set(over || self.held, self.animate) {
                     shell.request_redraw();
                 }
             }

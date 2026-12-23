@@ -387,6 +387,8 @@ struct ContextEntry {
 
 #[derive(Debug, Clone)]
 struct ContextMenu {
+    /// The app or the folder it is of.
+    of: String,
     position: Point,
     entries: Vec<ContextEntry>,
 }
@@ -1246,18 +1248,20 @@ impl Launchpad {
                 });
                 entries.push(ContextEntry {
                     label: "Hide from Launchpad".to_string(),
-                    danger: true,
+                    // It can be shown again.
+                    danger: !nevoa::is_on(),
                     separator_before: false,
-                    action: ContextAction::HideApp(app_id),
+                    action: ContextAction::HideApp(app_id.clone()),
                 });
 
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of: app_id, position: load_cursor(), entries });
                 Task::none()
             }
 
             Message::OpenFolderContextMenu { folder_id } => {
                 self.drag = None;
+                let of = folder_id.clone();
                 let mut entries = vec![ContextEntry {
                     label: "Open Folder".to_string(),
                     danger: false,
@@ -1273,7 +1277,7 @@ impl Launchpad {
                     });
                 }
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of, position: load_cursor(), entries });
                 Task::none()
             }
 
@@ -2762,6 +2766,11 @@ impl Launchpad {
         container(rows_col).width(m.grid_w).height(m.grid_h).into()
     }
 
+    /// The app or the folder whose menu is open, which stays lit.
+    fn menu_of(&self) -> Option<&str> {
+        self.context_menu.as_ref().filter(|_| nevoa::is_on()).map(|menu| menu.of.as_str())
+    }
+
     /// The look and the motion every tile of the grid and the search shares.
     fn tile<'a>(
         &'a self,
@@ -2801,12 +2810,13 @@ impl Launchpad {
                 let label = app.map_or(id.as_str(), |a| a.name.as_str());
                 let on_right_press = Message::OpenAppContextMenu { app_id: id.clone(), in_folder: None };
                 self.tile(self.app_icon_view(app, id, icon_sz, look), label, true, look, on_press, on_right_press)
+                    .held(self.menu_of() == Some(id.as_str()))
             }
             LaunchpadItem::Folder { id, name, apps } => {
                 let icon = folder::closed_folder_icon(apps, icon_sz, &self.by_id, &self.icons, look);
                 let role = self.folder_motion(id).map_or(Role::Plain, |motion| Role::Source(Rc::clone(motion)));
                 let on_right_press = Message::OpenFolderContextMenu { folder_id: id.clone() };
-                self.tile(icon, name, false, look, on_press, on_right_press).role(role)
+                self.tile(icon, name, false, look, on_press, on_right_press).role(role).held(self.menu_of() == Some(id.as_str()))
             }
         }
     }
@@ -2844,7 +2854,8 @@ impl Launchpad {
                         Message::SearchTileActivate(i),
                         Message::OpenAppContextMenu { app_id: app_id.to_string(), in_folder: None },
                     )
-                    .selected(self.search_selected == i);
+                    .selected(self.search_selected == i)
+                    .held(self.menu_of() == Some(app_id));
                 r_row = r_row.push(tile);
             }
             grid_rows = grid_rows.push(r_row);
@@ -2927,6 +2938,7 @@ impl Launchpad {
             self.card_palette(),
             glass,
             holes,
+            self.menu_of(),
         )
     }
 
@@ -3444,8 +3456,9 @@ mod tests {
             separator_before: false,
             action: ContextAction::OpenApp("a".into()),
         };
-        app.context_menu = Some(ContextMenu { position: Point::new(100.0, 120.0), entries: vec![entry] });
+        app.context_menu = Some(ContextMenu { of: "a".into(), position: Point::new(100.0, 120.0), entries: vec![entry] });
         let menu = app.context_menu_rect(app.context_menu.as_ref().unwrap());
+        assert_eq!(app.menu_of(), nevoa::is_on().then_some("a"));
         let _ = app.sync_material();
         let both = stage::material_region(&[card, PartCard::of(menu, menu_radius(), scale)], scale);
         assert_eq!(app.material, both);
@@ -3466,7 +3479,7 @@ mod tests {
 
         // Its surface gone with a part open (`Launchpad::finish_hide` takes
         // it): the part and its tone go with it.
-        app.context_menu = Some(ContextMenu { position: Point::new(100.0, 120.0), entries: Vec::new() });
+        app.context_menu = Some(ContextMenu { of: "a".into(), position: Point::new(100.0, 120.0), entries: Vec::new() });
         let _ = app.sync_material();
         assert!(!app.material.is_empty());
         lume_ui::tone::set(PART, true, Duration::ZERO);
