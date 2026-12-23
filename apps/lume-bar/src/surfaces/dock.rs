@@ -3398,9 +3398,9 @@ impl Dock {
                 .into(),
             Some(None) => {
                 let (bg, ink, edge, line) = if nevoa::on() {
-                    let (bg, ink) = nevoa::no_icon(look);
-                    // No line, not a clear one: that would be cut out of the plate.
-                    (bg, ink, Color::TRANSPARENT, 0.0)
+                    // An opaque line: a clear one would be cut out of the plate.
+                    let (bg, ink, line) = nevoa::no_icon(look);
+                    (bg, ink, line, 1.0)
                 } else {
                     (look.glyph_bg, look.fg_subtle, look.card.edge, 1.0)
                 };
@@ -4543,8 +4543,8 @@ mod tests {
         for dark in [false, true] {
             for glass in [None, Some(0.55)] {
                 let look = Look::new_with_blur(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, true).with_popup_material(glass);
-                let (plate, ink) = nevoa::no_icon(&look);
-                assert_eq!((plate.a, ink.a), (1.0, 1.0), "{dark} {glass:?}");
+                let (plate, ink, line) = nevoa::no_icon(&look);
+                assert_eq!((plate.a, ink.a, line.a), (1.0, 1.0, 1.0), "{dark} {glass:?}");
                 let contrast = lume_ui::palette::contrast(ink, plate);
                 assert!(contrast >= 3.0, "{dark} {glass:?}: {contrast}");
             }

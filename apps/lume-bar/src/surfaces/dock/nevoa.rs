@@ -34,10 +34,12 @@ pub(super) const SHAPE: Shape = Shape {
 };
 
 /// The plate of an app with no icon and the sign on it, both opaque: the
-/// Dock's glass takes the colour of anything, and an app's icon does not.
-pub(super) fn no_icon(look: &Look) -> (Color, Color) {
+/// Dock's glass takes the colour of anything, and an app's icon does not. The
+/// line around it is the sheets', and opaque too: the glass may come to the
+/// plate's own colour (F94).
+pub(super) fn no_icon(look: &Look) -> (Color, Color, Color) {
     let plate = atop(look.control.fill_2, look.sheet.solid);
-    (plate, atop(look.fg_subtle, plate))
+    (plate, atop(look.fg_subtle, plate), atop(look.sheet.line, plate))
 }
 
 /// `ink`, the secondary or the accent, for a window's dot on a plate of
