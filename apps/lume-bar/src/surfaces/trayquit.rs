@@ -279,15 +279,10 @@ impl Surface for TrayQuit {
         .clip(true);
 
         let can_quit = self.target.is_some() && !self.quitting;
-        let buttons = if kit::nevoa() {
-            vec![
-                button("Cancel", *look).strong().width(Length::Fill).on_press(Msg::Cancel).view(),
-                button("Quit", *look).kind(Kind::Danger).strong().width(Length::Fill).on_press_maybe(can_quit.then_some(Msg::Confirm)).view(),
-            ]
-        } else {
-            vec![cancel_button(look), quit_button(look, can_quit)]
-        };
-        let buttons = widget::row::with_children(buttons)
+        let buttons = widget::row::with_children(vec![
+            cancel_button(look),
+            quit_button(look, can_quit),
+        ])
         .spacing(BUTTON_GAP)
         .width(Length::Fill);
 
@@ -353,6 +348,9 @@ pub fn open_for(s: &Ctx<'_>, index: usize) -> Task<Message> {
 }
 
 fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        return button("Cancel", *look).strong().width(Length::Fill).on_press(Msg::Cancel).view();
+    }
     let (ink, a_rest, a_hover, a_press) =
         if look.dark { (Color::WHITE, 0.11, 0.16, 0.22) } else { (Color::BLACK, 0.06, 0.09, 0.14) };
     let bg_rest = over(look.card.bg, ink, a_rest);
@@ -393,6 +391,9 @@ fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
 }
 
 fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        return button("Quit", *look).kind(Kind::Danger).strong().width(Length::Fill).on_press_maybe(enabled.then_some(Msg::Confirm)).view();
+    }
     let bg_rest = DESTRUCTIVE;
     let bg_hover = scale_rgb(DESTRUCTIVE, 1.06);
     let bg_press = scale_rgb(DESTRUCTIVE, 1.0 / 1.15);
