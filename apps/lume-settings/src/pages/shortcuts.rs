@@ -333,6 +333,7 @@ impl Page {
                 && !e.title.to_lowercase().contains(&q)
                 && !e.keys.to_lowercase().contains(&q)
                 && !e.original_keys.to_lowercase().contains(&q)
+                && !shown_keys(&e.keys).to_lowercase().contains(&q)
                 && !e.action.to_lowercase().contains(&q)
                 && !e.group_title.to_lowercase().contains(&q)
             {
@@ -1352,7 +1353,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, editable: bool, look: &Lo
     } else if entry.modified && !entry.original_keys.is_empty() {
         widget::column::with_children(vec![
             left_top,
-            text::<Msg>(format!("Default: {}", entry.original_keys), 11.0, look.fg_subtle, Weight::Normal)
+            text::<Msg>(format!("Default: {}", shown_keys(&entry.original_keys)), 11.0, look.fg_subtle, Weight::Normal)
                 .wrapping(Wrapping::None)
                 .ellipsize(ONE_LINE)
                 .into(),
@@ -1368,7 +1369,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, editable: bool, look: &Lo
     } else if entry.keys.is_empty() {
         "Unbound".to_string()
     } else {
-        entry.keys.clone()
+        shown_keys(&entry.keys)
     };
 
     let mut right = widget::row::with_capacity(3)
@@ -1435,7 +1436,7 @@ fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<
         if i > 0 {
             keys = keys.push(widgets::styled::<Msg>("or", lume_ui::text::Style::Subheadline, false, look.fg_subtle));
         }
-        keys = keys.push(key_recorder_button(k.to_string(), false, false, false, None, look));
+        keys = keys.push(key_recorder_button(shown_keys(k), false, false, false, None, look));
     }
     let keys = keys.wrap().vertical_spacing(4.0).align_x(cosmic::iced::alignment::Horizontal::Right);
     let repeats = entry.repeating.then(|| crate::icons::glyph("repeat", 11.5, look.fg_subtle));
@@ -1456,6 +1457,30 @@ fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<
 
 /// The corners of a key's label.
 const KEY_RADIUS: f32 = 7.0;
+
+/// The media keys, by the name the server gives them and the one read.
+const MEDIA_KEYS: [(&str, &str); 9] = [
+    ("XF86AudioRaiseVolume", "Volume Up"),
+    ("XF86AudioLowerVolume", "Volume Down"),
+    ("XF86AudioMute", "Mute"),
+    ("XF86AudioMicMute", "Microphone Mute"),
+    ("XF86MonBrightnessUp", "Brightness Up"),
+    ("XF86MonBrightnessDown", "Brightness Down"),
+    ("XF86AudioPlay", "Play"),
+    ("XF86AudioNext", "Next"),
+    ("XF86AudioPrev", "Previous"),
+];
+
+/// `keys` as its label reads: the media keys by their names, in the new look.
+fn shown_keys(keys: &str) -> String {
+    if !widgets::nevoa() {
+        return keys.to_string();
+    }
+    keys.split(' ')
+        .map(|k| MEDIA_KEYS.iter().find(|(server, _)| *server == k).map_or(k, |(_, name)| name))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 fn key_recorder_button<'a>(
     caption: String,
@@ -2008,6 +2033,32 @@ mod tests {
         }
         assert!(page.recording.is_none() && !page.new_modal_open);
         assert_eq!(ShortcutOverrides::load(&ctx.store), kept);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_media_key_is_read_by_its_name_and_found_by_both() {
+        let new = widgets::nevoa();
+        let shown = |keys: &str, name: &str| assert_eq!(shown_keys(keys), if new { name } else { keys });
+        shown("XF86AudioMicMute", "Microphone Mute");
+        shown("Super + XF86AudioNext", "Super + Next");
+        shown("Super + T or Super + Alt + Space", "Super + T or Super + Alt + Space");
+
+        let dir = std::env::temp_dir().join(format!("lume-shortcuts-keys-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut store = lume_settings_core::store::Store::open(dir.join("settings.json"));
+        store.allow_create();
+        let mut ctx = Ctx { store, look: Look::new(true, Color::WHITE), goto: None, page_scroll: PageScroll::default() };
+        let (mut page, _) = Page::new(&ctx);
+        let _ = page.update(Msg::Read(keybinds::lume_comp_defaults()), &mut ctx);
+        let mut found = |query: &str| {
+            page.query = query.into();
+            page.rebuild_filtered();
+            page.filtered_groups.iter().flat_map(|g| &g.entries).any(|e| e.keys == "XF86AudioMicMute")
+        };
+        assert!(found("XF86AudioMic"));
+        assert_eq!(found("microphone mute"), new);
+        assert!(!found("brightness down"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
