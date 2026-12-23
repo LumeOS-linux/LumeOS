@@ -179,7 +179,7 @@ pub struct Monitor {
     pub name: String,
     /// Full EDID description, falling back to `name`.
     pub description: String,
-    /// Short human label (`"Built-in display"`, `"Samsung U28E590"`).
+    /// Short human label (`"Built-in Display"`, `"Samsung U28E590"`).
     pub label: String,
     /// EDID manufacturer name from Hyprland (`make`).
     pub make: String,
@@ -420,12 +420,12 @@ fn is_internal_name(name: &str) -> bool {
     name.starts_with("eDP-")
 }
 
-/// Short human label for menus: `"Built-in display"` for `eDP-*`, otherwise
+/// Short human label for menus: `"Built-in Display"` for `eDP-*`, otherwise
 /// first word of `make` + `model` (`"Samsung U28E590"`), falling back to
 /// `description` or `name` when the model is absent or a hex EDID id (`0x...`).
 pub fn label(name: &str, make: &str, model: &str, description: &str) -> String {
     if is_internal_name(name) {
-        return "Built-in display".to_string();
+        return "Built-in Display".to_string();
     }
     let brand = make.split(' ').next().unwrap_or("");
     let hex_model = model.starts_with("0x") || model.starts_with("0X");
@@ -1738,7 +1738,7 @@ mod tests {
 
         assert_eq!(mons[0].name, "eDP-1");
         assert_eq!(mons[0].description, "Lenovo Group Limited 0x403D");
-        assert_eq!(mons[0].label, "Built-in display");
+        assert_eq!(mons[0].label, "Built-in Display");
         assert_eq!(mons[0].make, "Lenovo Group Limited");
         assert_eq!(mons[0].model, "0x403D");
         assert_eq!(mons[0].serial, "");
@@ -1842,7 +1842,7 @@ mod tests {
 
     #[test]
     fn label_rules() {
-        assert_eq!(label("eDP-1", "Lenovo Group Limited", "0x403D", "Lenovo 0x403D"), "Built-in display");
+        assert_eq!(label("eDP-1", "Lenovo Group Limited", "0x403D", "Lenovo 0x403D"), "Built-in Display");
         assert_eq!(label("HDMI-A-1", "Samsung Electric Company", "U28E590", "Samsung U28E590"), "Samsung U28E590");
         assert_eq!(label("DP-2", "Generic", "0x1234", "Generic 0x1234"), "Generic 0x1234");
         assert_eq!(label("DP-2", "Generic", "0XABCD", "Generic 0XABCD"), "Generic 0XABCD");
@@ -2214,7 +2214,7 @@ mod tests {
         };
         let mons = monitors_from_wm(&wm);
         assert_eq!(mons.len(), 2);
-        assert_eq!(mons[0].label, "Built-in display");
+        assert_eq!(mons[0].label, "Built-in Display");
         assert_eq!(mons[0].mode, "2880x1800@120.00Hz");
         assert_eq!(
             mons[0].modes,
