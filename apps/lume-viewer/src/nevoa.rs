@@ -10,7 +10,7 @@ use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use cosmic::{Element, widget};
-use lume_ui::palette::{Palette, accent_text};
+use lume_ui::palette::Palette;
 use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::label::{self, label};
 use lume_ui::shell::{button, menu, sheet, window};
@@ -80,10 +80,11 @@ fn framed(event: window::Event) -> Message {
 /// message it is off.
 fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, message: Option<Message>, p: Palette) -> Element<'a, Message> {
     let set = tokens::now();
-    let (radius, chosen) = (set.control.radius_small, p.control.chosen);
+    let radius = set.control.radius_small;
+    let chosen = button::Look::new(button::Kind::Chosen, &p);
     let ink = match (&message, open) {
         (None, _) => p.off(p.fg, set.control.disabled),
-        (_, true) => accent_text(p.accent, p.dark),
+        (_, true) => chosen.ink,
         _ => p.fg,
     };
     let style = move |fill: Option<Color>| widget::button::Style {
@@ -93,7 +94,7 @@ fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, messag
         icon_color: Some(ink),
         ..Default::default()
     };
-    let rest = open.then_some(chosen);
+    let rest = open.then_some(chosen.rest[0]);
     let content = widget::container(content).center(Length::Fill);
     if message.is_none() {
         // Its press is its own: it must not move the window.
@@ -246,7 +247,7 @@ fn menu_view(app: &App) -> Element<'_, Message> {
     if has_image {
         lines.push(item("Copy Image", sym::DOC_ON_DOC, "Ctrl+C", Message::Actions(actions::Message::Copy)).into());
         lines.push(item("Set as Wallpaper", sym::PHOTO_ON_RECTANGLE, "", Message::Actions(actions::Message::SetWallpaper)).into());
-        lines.push(item("Move to Trash", sym::TRASH, "Delete", Message::Actions(actions::Message::Trash)).closes().into());
+        lines.push(item("Move to Trash", sym::TRASH, "Delete", Message::Actions(actions::Message::Trash)).into());
         lines.push(menu::separator());
     }
     let (screen, of) = if app.fullscreen {
