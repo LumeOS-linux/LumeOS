@@ -5,14 +5,15 @@
 //! process are there for every program of the machine to read. Here the password goes in a message
 //! to NetworkManager and nowhere else: no process, no log, no error.
 //!
-//! Until the network is up NetworkManager has it in memory only (a file of root's under `/run`):
-//! a wrong one never takes the place of the one saved, nor leaves a profile of its own on disk.
+//! It is tried in a profile of its own, a volatile one: in memory only, and NetworkManager drops it
+//! when its connection ends. The one saved is not touched until the password has connected, so an
+//! attempt cut short, or two at once, cannot leave a wrong one in its place.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Value};
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -21,6 +22,8 @@ const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
 const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
+const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -36,8 +39,8 @@ const SAE: u32 = 0x400;
 const ENTERPRISE: u32 = 0x200 | 0x2000;
 /// `NM_SETTINGS_UPDATE2_FLAG_*`.
 const TO_DISK: u32 = 0x1;
-const IN_MEMORY: u32 = 0x2;
-const BLOCK_AUTOCONNECT: u32 = 0x20;
+/// `NM_SETTINGS_CONNECTION_FLAG_VOLATILE`.
+const VOLATILE: u32 = 0x4;
 /// `NM_ACTIVE_CONNECTION_STATE_*`.
 const ACTIVATED: u32 = 2;
 const DEACTIVATING: u32 = 3;
@@ -48,11 +51,19 @@ type Settings = HashMap<String, HashMap<String, OwnedValue>>;
 struct Patience {
     /// A network that is not in the list is looked for once more.
     scan: Duration,
-    /// As `nmcli` waits.
+    /// As `nmcli` waits, for each of the two connections.
     connect: Duration,
+    /// All of it, whatever does not answer.
+    whole: Duration,
 }
 
-const PATIENCE: Patience = Patience { scan: Duration::from_secs(10), connect: Duration::from_secs(90) };
+const PATIENCE: Patience =
+    Patience { scan: Duration::from_secs(10), connect: Duration::from_secs(90), whole: Duration::from_secs(300) };
+
+/// For the answer to one call.
+const ANSWER: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(30) };
+/// The same, where a polkit dialog may be waiting for somebody.
+const ALLOWED: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(120) };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Security {
@@ -93,13 +104,57 @@ struct Network {
 }
 
 /// Connects to `ssid` with `password`, which is saved once the network is up. If it does not come
-/// up, the profile already saved for it is as it was, and one made here is gone.
+/// up, the profile already saved for it is as it was, and none is left of the attempt.
 pub async fn connect(ssid: &str, password: &str) -> Result<(), String> {
-    let conn = zbus::Connection::system().await.map_err(|e| format!("no system bus: {e}"))?;
+    let conn = timeout(ANSWER, zbus::Connection::system())
+        .await
+        .map_err(|_| "the system bus does not answer".to_string())?
+        .map_err(|e| format!("no system bus: {e}"))?;
     connect_on(&conn, ssid, password, &PATIENCE).await
 }
 
+/// Whether `ssid` takes a password and nothing is saved for it: there is nothing to try before asking.
+/// `nmcli` tries all the same, and leaves a profile without a password behind.
+pub async fn needs_password(ssid: &str) -> bool {
+    match timeout(ANSWER, zbus::Connection::system()).await {
+        Ok(Ok(conn)) => needs_password_on(&conn, ssid).await,
+        _ => false,
+    }
+}
+
+async fn needs_password_on(conn: &zbus::Connection, ssid: &str) -> bool {
+    let Ok(devices) = wifi_devices(conn).await else { return false };
+    match find(conn, &devices, ssid).await {
+        // A saved one that cannot be read is still a saved one.
+        Some(network) if network.security.takes_a_password() => !is_known(conn, &network.ssid).await.unwrap_or(true),
+        _ => false,
+    }
+}
+
+/// Whether there is a profile of any kind for `ssid`, an attempt's aside. Not only one that takes the
+/// password, as in [`saved_profile`]: `nmcli` connects with the others too.
+async fn is_known(conn: &zbus::Connection, ssid: &[u8]) -> Result<bool, String> {
+    let profiles: Vec<OwnedObjectPath> = call(conn, SETTINGS_PATH, SETTINGS, "ListConnections", &(), "").await?;
+    for profile in profiles {
+        if property::<u32>(conn, profile.as_str(), PROFILE, "Flags").await.unwrap_or(0) & VOLATILE != 0 {
+            continue;
+        }
+        let settings: Settings = call(conn, profile.as_str(), PROFILE, "GetSettings", &(), "").await?;
+        if setting::<Vec<u8>>(&settings, "802-11-wireless", "ssid").as_deref() == Some(ssid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Left halfway, by the deadline or by the program, it leaves a volatile profile at most.
 async fn connect_on(conn: &zbus::Connection, ssid: &str, password: &str, patience: &Patience) -> Result<(), String> {
+    timeout(patience.whole, attempt(conn, ssid, password, patience))
+        .await
+        .unwrap_or_else(|_| Err("NetworkManager took too long".into()))
+}
+
+async fn attempt(conn: &zbus::Connection, ssid: &str, password: &str, patience: &Patience) -> Result<(), String> {
     let network = look_for(conn, ssid, patience.scan).await?;
     match network.security {
         Security::Enterprise => return Err("an enterprise network (802.1X) needs more than a password".into()),
@@ -109,39 +164,65 @@ async fn connect_on(conn: &zbus::Connection, ssid: &str, password: &str, patienc
 
     // Before anything is asked for: the end of a quick one is not missed.
     let mut states = state_changes(conn).await?;
-    let (profile, before, active) = match saved_profile(conn, &network).await {
-        Some((profile, before)) => {
-            let mut settings = copy_of(&before);
-            set_password(settings.entry(SECURITY.into()).or_default(), network.security, password);
-            update(conn, &profile, settings, IN_MEMORY | BLOCK_AUTOCONNECT, password).await?;
-            let args = (&profile, &network.device, &network.access_point);
-            let active = call::<_, OwnedObjectPath>(conn, NM_PATH, NM, "ActivateConnection", &args, password).await;
-            (profile, Some(before), active)
-        }
-        None => {
-            let options = HashMap::from([("persist", Value::from("memory"))]);
-            let args = (new_profile(&network, password), &network.device, &network.access_point, options);
-            let (profile, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) =
-                call(conn, NM_PATH, NM, "AddAndActivateConnection2", &args, password).await?;
-            (profile, None, Ok(active))
-        }
+    let saved = saved_profile(conn, &network).await.map(|(profile, mut settings)| {
+        set_password(settings.entry(SECURITY.into()).or_default(), network.security, password);
+        (profile, settings)
+    });
+    let trial = match &saved {
+        Some((_, settings)) => trial_of(settings),
+        None => new_profile(&network, password),
     };
-    let ended = match active {
-        Ok(active) => connected(conn, &mut states, &active, Instant::now() + patience.connect).await,
-        Err(e) => Err(e),
-    };
-
-    let settled = match (&ended, before) {
-        // No settings: the ones it has now.
-        (Ok(()), _) => update(conn, &profile, Settings::new(), TO_DISK, password).await,
-        (Err(_), Some(before)) => update(conn, &profile, before, TO_DISK, password).await,
-        (Err(_), None) => call(conn, profile.as_str(), PROFILE, "Delete", &(), password).await,
-    };
-    if let Err(e) = settled {
-        let left = if ended.is_ok() { "the password is not saved" } else { "the profile is not as it was" };
-        log::warn!("wifi: {left}: {e}");
+    let options = HashMap::from([("persist", Value::from("volatile"))]);
+    let args = (trial, &network.device, &network.access_point, options);
+    let (trial, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) =
+        call(conn, NM_PATH, NM, "AddAndActivateConnection2", &args, password).await?;
+    let deadline = Instant::now() + patience.connect;
+    if let Err(e) = connected(conn, &mut states, &active, deadline).await {
+        // One that took too long is still at it; one that is over is mostly gone already.
+        let _ = call::<_, ()>(conn, trial.as_str(), PROFILE, "Delete", &(), password).await;
+        return Err(e);
     }
-    ended
+
+    let Some((profile, settings)) = saved else {
+        // No settings: the ones it has. On disk it is volatile no more.
+        if let Err(e) = update(conn, &trial, Settings::new(), TO_DISK, password).await {
+            log::warn!("wifi: the password is not saved: {e}");
+        }
+        return Ok(());
+    };
+    if let Err(e) = update(conn, &profile, settings, TO_DISK, password).await {
+        log::warn!("wifi: the password is not saved: {e}");
+        return Ok(());
+    }
+    // Over to the saved one, and the other is gone. The password is good and saved by now: what goes
+    // wrong here is not its fault, and NetworkManager connects a saved network by itself.
+    if let Err(e) = activate(conn, &mut states, &profile, &network, patience.connect).await {
+        log::warn!("wifi: the password is saved, the network is not up yet: {e}");
+    }
+    Ok(())
+}
+
+async fn activate(
+    conn: &zbus::Connection,
+    states: &mut zbus::MessageStream,
+    profile: &OwnedObjectPath,
+    network: &Network,
+    patience: Duration,
+) -> Result<(), String> {
+    let args = (profile, &network.device, &network.access_point);
+    let active: OwnedObjectPath = call(conn, NM_PATH, NM, "ActivateConnection", &args, "").await?;
+    connected(conn, states, &active, Instant::now() + patience).await
+}
+
+/// A profile as the saved one, to try the password with: another to NetworkManager, that does not
+/// connect by itself.
+fn trial_of(saved: &Settings) -> Settings {
+    let mut trial = copy_of(saved);
+    let connection = trial.entry("connection".into()).or_default();
+    connection.remove("uuid");
+    connection.remove("timestamp");
+    connection.insert("autoconnect".into(), owned(false));
+    trial
 }
 
 async fn update(
@@ -221,8 +302,8 @@ async fn find(conn: &zbus::Connection, devices: &[OwnedObjectPath], ssid: &str) 
     best.map(|(_, network)| network)
 }
 
-/// The profile for that network which its device can use, the last one used first, with the
-/// password it has.
+/// The profile for that network which its device can use, the last one used first, without its
+/// password.
 async fn saved_profile(conn: &zbus::Connection, network: &Network) -> Option<(OwnedObjectPath, Settings)> {
     let usable: Vec<OwnedObjectPath> =
         property(conn, network.device.as_str(), DEVICE, "AvailableConnections").await.unwrap_or_default();
@@ -240,19 +321,16 @@ async fn saved_profile(conn: &zbus::Connection, network: &Network) -> Option<(Ow
             Security::Wep => key_mgmt.as_deref() == Some("none"),
             Security::Open | Security::Enterprise => false,
         };
+        // Another attempt's.
+        if property::<u32>(conn, profile.as_str(), PROFILE, "Flags").await.unwrap_or(0) & VOLATILE != 0 {
+            continue;
+        }
         let used = setting(&settings, "connection", "timestamp").unwrap_or(0u64);
         if same && best.as_ref().is_none_or(|(old, ..)| used > *old) {
             best = Some((used, profile, settings));
         }
     }
-    let (_, profile, mut settings) = best?;
-    // `GetSettings` leaves the secrets out, and an update without them would drop them.
-    if let Ok(secrets) = call::<_, Settings>(conn, profile.as_str(), PROFILE, "GetSecrets", &(SECURITY,), "").await {
-        for (group, values) in secrets {
-            settings.entry(group).or_default().extend(values);
-        }
-    }
-    Some((profile, settings))
+    best.map(|(_, profile, settings)| (profile, settings))
 }
 
 /// What is left out NetworkManager fills in for the access point, the name of the profile too.
@@ -366,7 +444,12 @@ where
             format!("{method}: {why}")
         }
     };
-    let reply = conn.call_method(Some(NM), path, Some(interface), method, args).await.map_err(failed)?;
+    let patience = match method {
+        "AddAndActivateConnection2" | "ActivateConnection" | "Update2" => ALLOWED,
+        _ => ANSWER,
+    };
+    let answer = timeout(patience, conn.call_method(Some(NM), path, Some(interface), method, args)).await;
+    let reply = answer.map_err(|_| format!("{method}: NetworkManager does not answer"))?.map_err(failed)?;
     reply.body().deserialize::<R>().map_err(failed)
 }
 
@@ -426,6 +509,14 @@ mod tests {
         /// Not in the list until a scan.
         hidden_until_scan: bool,
         never_ends: bool,
+        /// The saved one does not connect, whatever its password.
+        saved_fails: bool,
+        /// It does not say what is in a profile.
+        unreadable: bool,
+        /// It takes calls and answers none.
+        mute: bool,
+        /// The profile of an attempt that nobody ended.
+        left: bool,
         /// It answers with the password in the error.
         blabs: bool,
         state: u32,
@@ -434,22 +525,20 @@ mod tests {
     type Shared = Arc<Mutex<World>>;
 
     struct Manager(Shared);
+    struct Profiles(Shared);
     struct Device(Shared, u32);
     struct Wireless(Shared);
     struct AccessPoint(Shared);
     struct Profile(Shared, &'static str);
     struct Active(Shared);
 
-    impl Manager {
-        fn password(&self) -> String {
-            let world = self.0.lock().unwrap();
-            let given = world.given.as_ref().or(world.saved.as_ref()).unwrap();
-            setting(given, SECURITY, "psk").or_else(|| setting(given, SECURITY, "wep-key0")).unwrap_or_default()
-        }
+    fn password_of(settings: &Settings) -> String {
+        setting(settings, SECURITY, "psk").or_else(|| setting(settings, SECURITY, "wep-key0")).unwrap_or_default()
+    }
 
+    impl Manager {
         /// The connection starts now and ends in a moment, as the password says.
-        fn start(&self, emitter: &SignalEmitter<'_>) {
-            let good = self.password() == GOOD;
+        fn start(&self, good: bool, emitter: &SignalEmitter<'_>) {
             let world = self.0.clone();
             world.lock().unwrap().state = 1;
             if world.lock().unwrap().never_ends {
@@ -470,7 +559,11 @@ mod tests {
 
     #[interface(name = "org.freedesktop.NetworkManager")]
     impl Manager {
-        fn get_devices(&self) -> Vec<OwnedObjectPath> {
+        async fn get_devices(&self) -> Vec<OwnedObjectPath> {
+            let mute = self.0.lock().unwrap().mute;
+            if mute {
+                std::future::pending::<()>().await;
+            }
             vec![path(CABLE), path(DEV)]
         }
 
@@ -482,8 +575,12 @@ mod tests {
             #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         ) -> OwnedObjectPath {
             assert_eq!((profile.as_str(), device.as_str(), point.as_str()), (SAVED, DEV, AP));
-            self.0.lock().unwrap().calls.push("activate".into());
-            self.start(&emitter);
+            let good = {
+                let mut world = self.0.lock().unwrap();
+                world.calls.push("activate saved".into());
+                !world.saved_fails && password_of(world.saved.as_ref().unwrap()) == GOOD
+            };
+            self.start(good, &emitter);
             path(UP)
         }
 
@@ -499,14 +596,25 @@ mod tests {
             {
                 let mut world = self.0.lock().unwrap();
                 world.calls.push("add".into());
-                assert_eq!(options.get("persist").map(|v| v.to_string()).as_deref(), Some("\"memory\""));
-                world.given = Some(profile);
+                assert_eq!(options.get("persist").map(|v| v.to_string()).as_deref(), Some("\"volatile\""));
+                // NetworkManager refuses a second profile with the same one.
+                assert!(setting::<String>(&profile, "connection", "uuid").is_none());
+                world.given = Some(copy_of(&profile));
                 if world.blabs {
                     return Err(zbus::fdo::Error::Failed(format!("bad psk '{BAD}'")));
                 }
             }
-            self.start(&emitter);
+            self.start(password_of(&profile) == GOOD, &emitter);
             Ok((path(NEW), path(UP), HashMap::new()))
+        }
+    }
+
+    #[interface(name = "org.freedesktop.NetworkManager.Settings")]
+    impl Profiles {
+        fn list_connections(&self) -> Vec<OwnedObjectPath> {
+            let world = self.0.lock().unwrap();
+            let left = world.left.then(|| path(NEW));
+            left.into_iter().chain(world.saved.iter().map(|_| path(SAVED))).collect()
         }
     }
 
@@ -519,7 +627,10 @@ mod tests {
 
         #[zbus(property)]
         fn available_connections(&self) -> Vec<OwnedObjectPath> {
-            self.0.lock().unwrap().saved.iter().map(|_| path(SAVED)).collect()
+            let world = self.0.lock().unwrap();
+            // The one left is the last one used.
+            let left = world.left.then(|| path(NEW));
+            left.into_iter().chain(world.saved.iter().map(|_| path(SAVED))).collect()
         }
     }
 
@@ -566,16 +677,25 @@ mod tests {
 
     #[interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
     impl Profile {
-        fn get_settings(&self) -> Settings {
-            let mut settings = copy_of(self.0.lock().unwrap().saved.as_ref().unwrap());
-            // As NetworkManager does.
-            settings.get_mut(SECURITY).unwrap().remove("psk");
-            settings
+        #[zbus(property)]
+        fn flags(&self) -> u32 {
+            if self.1 == "new" { VOLATILE } else { 0 }
         }
 
-        fn get_secrets(&self, group: &str) -> Settings {
-            let psk: String = setting(self.0.lock().unwrap().saved.as_ref().unwrap(), group, "psk").unwrap();
-            HashMap::from([(group.to_string(), HashMap::from([("psk".into(), owned(psk))]))])
+        fn get_settings(&self) -> zbus::fdo::Result<Settings> {
+            let world = self.0.lock().unwrap();
+            if world.unreadable {
+                return Err(zbus::fdo::Error::Failed("no".into()));
+            }
+            let mut settings = copy_of(world.saved.as_ref().unwrap());
+            // As NetworkManager does.
+            if let Some(security) = settings.get_mut(SECURITY) {
+                security.remove("psk");
+            }
+            if self.1 == "new" {
+                settings.get_mut("connection").unwrap().insert("timestamp".into(), owned(9u64));
+            }
+            Ok(settings)
         }
 
         fn update2(
@@ -585,14 +705,13 @@ mod tests {
             _args: HashMap<String, OwnedValue>,
         ) -> HashMap<String, OwnedValue> {
             let mut world = self.0.lock().unwrap();
-            let on_disk = flags & 0x1 != 0;
-            world.calls.push(format!("{} {}", if on_disk { "keep" } else { "try" }, self.1));
-            if !settings.is_empty() {
-                world.given = Some(settings);
+            assert_eq!(flags, TO_DISK);
+            world.calls.push(format!("keep {}", self.1));
+            let kept = if settings.is_empty() { copy_of(world.given.as_ref().unwrap()) } else { settings };
+            if self.1 == "saved" {
+                world.saved = Some(copy_of(&kept));
             }
-            if on_disk {
-                world.on_disk = world.given.as_ref().map(copy_of);
-            }
+            world.on_disk = Some(kept);
             HashMap::new()
         }
 
@@ -613,7 +732,11 @@ mod tests {
         HashMap::from([
             (
                 "connection".into(),
-                HashMap::from([("id".into(), owned("Home")), ("type".into(), owned("802-11-wireless"))]),
+                HashMap::from([
+                    ("id".into(), owned("Home")),
+                    ("uuid".into(), owned("5a5a5a5a-0000-4000-8000-000000000005")),
+                    ("type".into(), owned("802-11-wireless")),
+                ]),
             ),
             ("802-11-wireless".into(), HashMap::from([("ssid".into(), owned(b"Home".to_vec()))])),
             (
@@ -632,8 +755,10 @@ mod tests {
     /// A NetworkManager of its own at the other end of a socket pair: no bus, no network and no
     /// session of this machine.
     async fn attempt(world: World, password: &str) -> (Result<(), String>, World) {
-        let _ = log::set_logger(&LOG).map(|()| log::set_max_level(log::LevelFilter::Trace));
-        let world: Shared = Arc::new(Mutex::new(world));
+        attempt_for(world, password, Duration::from_secs(60)).await
+    }
+
+    async fn talk_to(world: &Shared) -> (zbus::Connection, zbus::Connection) {
         let (a, b) = tokio::net::UnixStream::pair().unwrap();
         let w = || world.clone();
         let server = zbus::connection::Builder::unix_stream(a)
@@ -641,6 +766,7 @@ mod tests {
             .unwrap()
             .p2p()
             .serve_at(NM_PATH, Manager(w()))
+            .and_then(|s| s.serve_at(SETTINGS_PATH, Profiles(w())))
             .and_then(|s| s.serve_at(CABLE, Device(w(), 1)))
             .and_then(|s| s.serve_at(DEV, Device(w(), 2)))
             .and_then(|s| s.serve_at(DEV, Wireless(w())))
@@ -650,8 +776,15 @@ mod tests {
             .and_then(|s| s.serve_at(UP, Active(w())))
             .unwrap();
         let client = zbus::connection::Builder::unix_stream(b).p2p();
-        let (_server, client) = tokio::try_join!(server.build(), client.build()).unwrap();
-        let patience = Patience { scan: Duration::from_secs(2), connect: Duration::from_millis(400) };
+        tokio::try_join!(server.build(), client.build()).unwrap()
+    }
+
+    /// The program is gone after `whole`.
+    async fn attempt_for(world: World, password: &str, whole: Duration) -> (Result<(), String>, World) {
+        let _ = log::set_logger(&LOG).map(|()| log::set_max_level(log::LevelFilter::Trace));
+        let world: Shared = Arc::new(Mutex::new(world));
+        let (_server, client) = talk_to(&world).await;
+        let patience = Patience { scan: Duration::from_secs(2), connect: Duration::from_secs(1), whole };
         let ended = connect_on(&client, "Home", password, &patience).await;
         if let Err(e) = &ended {
             assert!(!e.contains(password), "the password is in the error: {e}");
@@ -696,16 +829,90 @@ mod tests {
             let world = World { security: WPA2, saved: Some(saved("wpa-psk")), ..World::default() };
             let (ended, world) = attempt(world, password).await;
             assert_eq!(ended.is_ok(), connects, "{ended:?}");
-            assert_eq!(world.calls, ["try saved", "activate", "keep saved"]);
+            if !connects {
+                assert_eq!(world.calls, ["add", "delete new"]);
+                assert!(world.on_disk.is_none());
+                assert_eq!(password_of(world.saved.as_ref().unwrap()), OLD);
+                continue;
+            }
+            assert_eq!(world.calls, ["add", "keep saved", "activate saved"]);
             let on_disk = world.on_disk.as_ref().unwrap();
-            let psk: Option<String> = setting(on_disk, SECURITY, "psk");
-            assert_eq!(psk.as_deref(), Some(if connects { GOOD } else { OLD }));
-            // The new one is kept by NetworkManager, not asked of an agent that is not there.
-            let flags: Option<u32> = setting(on_disk, SECURITY, "psk-flags");
-            assert_eq!(flags, if connects { None } else { Some(1) });
+            assert_eq!(password_of(on_disk), GOOD);
+            // It is kept by NetworkManager, not asked of an agent that is not there.
+            assert_eq!(setting::<u32>(on_disk, SECURITY, "psk-flags"), None);
             // The rest of the profile as it was.
-            let id: Option<String> = setting(on_disk, "connection", "id");
-            assert_eq!(id.as_deref(), Some("Home"));
+            assert_eq!(setting::<String>(on_disk, "connection", "id").as_deref(), Some("Home"));
+            assert!(setting::<String>(on_disk, "connection", "uuid").is_some());
+            assert_eq!(setting::<bool>(on_disk, "connection", "autoconnect"), None);
+            // The one it was tried with does not connect by itself.
+            assert_eq!(setting::<bool>(world.given.as_ref().unwrap(), "connection", "autoconnect"), Some(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_password_is_not_wrong_when_the_network_falls_after_it() {
+        let world = World { security: WPA2, saved: Some(saved("wpa-psk")), saved_fails: true, ..World::default() };
+        let (ended, world) = attempt(world, GOOD).await;
+        assert_eq!(ended, Ok(()));
+        assert_eq!(world.calls, ["add", "keep saved", "activate saved"]);
+        assert_eq!(password_of(world.on_disk.as_ref().unwrap()), GOOD);
+    }
+
+    #[tokio::test]
+    async fn an_attempt_cut_short_leaves_the_saved_password() {
+        let world = World { security: WPA2, saved: Some(saved("wpa-psk")), never_ends: true, ..World::default() };
+        let (ended, world) = attempt_for(world, BAD, Duration::from_millis(700)).await;
+        assert!(ended.is_err());
+        // Nothing was asked for but the attempt, whose profile is a volatile one.
+        assert_eq!(world.calls, ["add"]);
+        assert_eq!(password_of(world.saved.as_ref().unwrap()), OLD);
+
+        // Its profile still there, the next one does not take it for the saved one.
+        for (password, kept) in [(BAD, OLD), (GOOD, GOOD)] {
+            let world = World { security: WPA2, saved: Some(saved("wpa-psk")), left: true, ..World::default() };
+            let (_, world) = attempt(world, password).await;
+            assert_eq!(password_of(world.saved.as_ref().unwrap()), kept);
+        }
+        let world = World { security: WPA2, saved: Some(saved("wpa-psk")), left: true, ..World::default() };
+        assert_eq!(attempt(world, GOOD).await.1.calls, ["add", "keep saved", "activate saved"]);
+    }
+
+    #[tokio::test]
+    async fn a_network_manager_that_does_not_answer_ends_the_attempt() {
+        let (ended, _) = attempt(World { security: WPA2, mute: true, ..World::default() }, GOOD).await;
+        assert_eq!(ended, Err("GetDevices: NetworkManager does not answer".into()));
+    }
+
+    #[tokio::test]
+    async fn only_a_new_network_with_a_password_is_asked_about_first() {
+        let new = World { security: WPA2, ..World::default() };
+        let known = World { security: WPA2, saved: Some(saved("wpa-psk")), ..World::default() };
+        // `nmcli` has something to do in these.
+        let open = World::default();
+        let enterprise = World { security: (1, 0, 0x200), ..World::default() };
+        let attempted = World { security: WPA2, left: true, ..World::default() };
+        // A saved one that does not take the password, and one that cannot be read, are saved all the same.
+        let both_ways = World { security: (1, 0, PSK | 0x200), saved: Some(saved("wpa-eap")), ..World::default() };
+        let mut no_password = saved("none");
+        no_password.remove(SECURITY);
+        let was_open = World { security: WPA2, saved: Some(no_password), ..World::default() };
+        let silent = World { security: WPA2, saved: Some(saved("wpa-psk")), unreadable: true, ..World::default() };
+        let worlds = [
+            (new, true),
+            (attempted, true),
+            (known, false),
+            (open, false),
+            (enterprise, false),
+            (both_ways, false),
+            (was_open, false),
+            (silent, false),
+        ];
+        for (world, asked) in worlds {
+            let world: Shared = Arc::new(Mutex::new(world));
+            let (_server, client) = talk_to(&world).await;
+            assert_eq!(needs_password_on(&client, "Home").await, asked);
+            assert!(!needs_password_on(&client, "Elsewhere").await);
+            assert!(world.lock().unwrap().calls.is_empty());
         }
     }
 

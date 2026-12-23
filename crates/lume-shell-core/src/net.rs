@@ -816,8 +816,12 @@ pub async fn connect(ssid: String, password: Option<String>) -> Result<(), Strin
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .kill_on_drop(true)
+        .output();
+    // It gives up after 90 s, unless NetworkManager does not answer it.
+    let out = tokio::time::timeout(Duration::from_secs(120), out)
         .await
+        .map_err(|_| "nmcli took too long".to_string())?
         .map_err(|e| format!("failed to run nmcli: {e}"))?;
     if out.status.success() {
         Ok(())

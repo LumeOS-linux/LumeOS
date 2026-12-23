@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
@@ -274,14 +275,27 @@ pub fn set_radio(enabled: bool) -> bool {
 }
 
 /// An open network or a saved one. With a password it is [`crate::wifi_connect::connect`].
+/// `nmcli` gives up after 90 s by itself, unless NetworkManager does not answer it.
 pub fn connect(ssid: &str) -> bool {
-    Command::new("nmcli")
-        .args(["device", "wifi", "connect", ssid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    succeeds_within(Command::new("nmcli").args(["device", "wifi", "connect", ssid]), Duration::from_secs(120))
+}
+
+/// Runs `command` to its end, or for `patience` at most: one still running then is killed.
+fn succeeds_within(command: &mut Command, patience: Duration) -> bool {
+    let quiet = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = quiet.spawn() else { return false };
+    let deadline = Instant::now() + patience;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 pub fn forget(name: &str) -> bool {
@@ -321,6 +335,15 @@ pub fn read_saved_password(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_that_does_not_end_is_killed() {
+        let started = Instant::now();
+        assert!(!succeeds_within(Command::new("sleep").arg("60"), Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(succeeds_within(Command::new("sleep").arg("0"), Duration::from_secs(20)));
+        assert!(!succeeds_within(&mut Command::new("false"), Duration::from_secs(20)));
+    }
 
     #[test]
     fn splits_terse_fields_with_escapes() {
