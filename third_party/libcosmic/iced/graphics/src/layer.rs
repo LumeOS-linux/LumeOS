@@ -1,6 +1,32 @@
 //! Draw and stack layers of graphical primitives.
 use crate::core::{Rectangle, Transformation};
 
+/// MEASURE ONLY, never to be merged. `LUME_MERGE`: `now` (or unset) as iced
+/// does, `fixed`, or `ab`, one and the other by turns of 120 merges.
+pub mod measure {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    static MODE: LazyLock<Option<bool>> = LazyLock::new(|| {
+        match std::env::var("LUME_MERGE").as_deref() {
+            Ok("fixed") => Some(true),
+            Ok("ab") => None,
+            _ => Some(false),
+        }
+    });
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    /// Whether the last merge was the fixed one, and how long it took.
+    pub static FIXED: AtomicBool = AtomicBool::new(false);
+    pub static NANOS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn fixed() -> bool {
+        let call = CALLS.fetch_add(1, Relaxed);
+        let fixed = (*MODE).unwrap_or((call / 120) % 2 == 1);
+        FIXED.store(fixed, Relaxed);
+        fixed
+    }
+}
+
 /// A layer of graphical primitives.
 ///
 /// Layers normally dictate a set of primitives that are
@@ -148,6 +174,8 @@ impl<T: Layer> Stack<T> {
     ///
     /// Flushes and settles any primitives in the [`Stack`].
     pub fn merge(&mut self) {
+        let fixed = measure::fixed();
+        let started = std::time::Instant::now();
         self.flush();
 
         // These are the layers left to process
@@ -182,7 +210,7 @@ impl<T: Layer> Stack<T> {
                 // Candidate is not empty and can be merged into
                 target = candidate;
                 target_start = start;
-                target_index = current;
+                target_index = if fixed { current - 1 } else { current };
                 current -= 1;
             }
 
@@ -202,6 +230,7 @@ impl<T: Layer> Stack<T> {
             // Empty layers found after the target can be skipped
             left = current;
         }
+        measure::NANOS.store(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Clears the layers of the [`Stack`], allowing reuse.

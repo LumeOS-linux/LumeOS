@@ -98,6 +98,8 @@ pub struct Frame {
     pub present: f64,
     pub layers: usize,
     pub passes: usize,
+    pub fixed: bool,
+    pub merge: f64,
     pub solid: Tally,
     pub gradient: Tally,
     pub text: Tally,
@@ -124,7 +126,9 @@ impl Frame {
             .unwrap_or_default();
         let t = |t: &Tally| format!("{}/{:.3}", t.count, t.pixels / 1e6);
         let line = format!(
-            "{wall:.3} {width}x{height} acquire {:.3} prepare {:.3} encode {:.3} submit {:.3} present {:.3} layers {} passes {} solid {} gradient {} text {} image {} mesh {} shader {}\n",
+            "{wall:.3} {width}x{height} merge {} {:.4} acquire {:.3} prepare {:.3} encode {:.3} submit {:.3} present {:.3} layers {} passes {} solid {} gradient {} text {} image {} mesh {} shader {}\n",
+            if self.fixed { "fixed" } else { "now" },
+            self.merge,
             self.acquire,
             self.prepare,
             self.encode,

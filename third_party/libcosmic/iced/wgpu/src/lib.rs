@@ -180,6 +180,8 @@ impl Renderer {
         self.render(&mut encoder, target, clear_color, viewport);
         if let (Some(a), Some(b), Some(frame)) = (started, prepared, self.prof.as_mut()) {
             frame.prepare = prof::ms(a, b);
+            frame.fixed = graphics::layer::measure::FIXED.load(std::sync::atomic::Ordering::Relaxed);
+            frame.merge = graphics::layer::measure::NANOS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
             frame.encode = prof::ms(b, std::time::Instant::now());
         }
 
