@@ -1051,6 +1051,9 @@ capture = { dark = "#4A5260", light = "#4A5260" }
 plate = { dark = { color = "#0F1117", alpha = 0.86 }, light = { color = "#0F1117", alpha = 0.86 } }
 button = { dark = { color = "#0F1117", alpha = 0.78 }, light = { color = "#0F1117", alpha = 0.78 } }
 ink = { dark = "white", light = "white" }
+# Under what is chosen on the wallpaper, and the line round it.
+chosen = { dark = { color = "black", alpha = 0.25 }, light = { color = "black", alpha = 0.25 } }
+chosen_line = { dark = { color = "white", alpha = 0.25 }, light = { color = "white", alpha = 0.25 } }
 
 # The wallpaper of a login without one, top to bottom.
 [palette.wall]
@@ -1201,7 +1204,6 @@ radius_large = 12.0
 gap = 6.0
 disabled = 0.5
 
-# A round knob, small and in a ring while off, larger and filled when on.
 [nevoa.group]
 title_gap = 8.0
 row_min_h = 48.0
@@ -1220,6 +1222,7 @@ pad = 16.0
 pad = 24.0
 actions_gap = 20.0
 
+# A round knob, small and in a ring while off, larger and filled when on.
 [nevoa.switch]
 size = { w = 38.0, h = 22.0 }
 knob = { w = 16.0, h = 16.0 }

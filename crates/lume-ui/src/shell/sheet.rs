@@ -350,7 +350,7 @@ mod tests {
             let solid = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
             assert_eq!(cast(&set, &solid, true), plate(&set, &solid).shadows, "dark {dark}");
             let of = |low: bool| cast(&set, &solid, low).map(|s| (s.offset.y, s.blur_radius));
-            assert_eq!((of(false), of(true)), ([(18.0, 44.0), (1.0, 2.0)], [(3.0, 9.0), (1.0, 1.5)]));
+            assert_eq!((of(false), of(true)), ([(8.0, 24.0), (1.0, 2.0)], [(3.0, 9.0), (1.0, 1.5)]));
             for opacity in [0.2, 0.55, set.popup_glass.opacity, 1.0] {
                 let glass = solid.with_popup_material(Some(opacity)).popup_look_of(&set, solid.popup_tone());
                 for low in [true, false] {

@@ -85,8 +85,8 @@ fn a_set_only_changes_what_is_there() {
     let set = |lines: &str| generate(&FILE.replacen("\n[nevoa.menu]\n", &format!("\n[nevoa.menu]\n{lines}\n"), 1), None);
     // Wrong in the set that is not in use, and the build stops all the same.
     assert!(set("row_hh = 28.0").unwrap_err().contains("nevoa: menu.row_hh: no token is called this"));
-    assert!(set("row_h = 28").unwrap_err().contains("nevoa: menu.row_h: it is a f32, not a u16"));
-    assert_eq!(set("row_h = 28.0").unwrap(), generate(FILE, None).unwrap(), "today's stay as they are");
+    assert!(set("card_pad = 28").unwrap_err().contains("nevoa: menu.card_pad: it is a f32, not a u16"));
+    assert_eq!(set("card_pad = 28.0").unwrap(), generate(FILE, None).unwrap(), "today's stay as they are");
 }
 
 #[test]
