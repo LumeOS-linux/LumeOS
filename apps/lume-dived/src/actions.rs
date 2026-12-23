@@ -5991,6 +5991,8 @@ pub(crate) mod tests {
                     const GOES: (bool, bool) = (true, false);
                     const ASKS: (bool, bool) = (false, true);
                     const W: &[&str] = &["ctrl", "w"];
+                    let mut wrong = Vec::new();
+                    let mut is = |case: String, got: (bool, bool), want: (bool, bool)| if got != want { wrong.push(format!("{case}: {got:?} and not {want:?}")) };
                     // without any one of these it is asked about as ever
                     for (asked, title, there, focus, keys, what) in [
                         ("fecha a aba", "ata.md - Editor", true, None, W, GOES),
@@ -6001,7 +6003,8 @@ pub(crate) mod tests {
                         ("não fecha a aba", "ata.md - Editor", true, None, W, ASKS),
                         ("fecha a aba", "ata.md - Editor", false, None, W, ASKS),
                         ("fecha a aba", "*ata.md - Editor", true, None, W, ASKS),
-                        ("fecha a aba", "ata.md - Editor", true, Some(1), W, ASKS),
+                        // a terminal gets no key at all, with a yes or without it
+                        ("fecha a aba", "ata.md - Editor", true, Some(1), W, (false, false)),
                         ("fecha a aba", "ata.md - Editor", true, None, &["ctrl", "q"], ASKS),
                         ("fecha a aba", "ata.md - Editor", true, None, &["alt", "F4"], ASKS),
                     ] {
@@ -6013,7 +6016,7 @@ pub(crate) mod tests {
                         if !there {
                             shared.lock().await.asked_in = Some("2".into());
                         }
-                        assert_eq!(press(keys).await, what, "{asked} | {title} | {there} {focus:?} {keys:?}");
+                        is(format!("{asked} | {title} | {there} {focus:?} {keys:?}"), press(keys).await, what);
                     }
                     // the model went to another tab since: only a tab with a name of its own is told by that
                     for (asked, was, title, what) in [
@@ -6028,7 +6031,7 @@ pub(crate) mod tests {
                         desk.lock().unwrap().title = was;
                         asks_for(&shared, asked).await;
                         desk.lock().unwrap().title = title;
-                        assert_eq!(press(W).await, what, "{asked} | {was} | {title}");
+                        is(format!("{asked} | {was} | {title}"), press(W).await, what);
                     }
                     // once in a request
                     {
@@ -6036,7 +6039,9 @@ pub(crate) mod tests {
                         (desk.title, desk.focus) = ("ata.md - Editor", None);
                     }
                     asks_for(&shared, "fecha a aba").await;
-                    assert_eq!((press(W).await, press(W).await), (GOES, ASKS));
+                    is("the first".into(), press(W).await, GOES);
+                    is("the second".into(), press(W).await, ASKS);
+                    assert!(wrong.is_empty(), "{wrong:#?}");
                 });
             }
 
