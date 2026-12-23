@@ -7,9 +7,11 @@
 
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::gradient::Linear;
+use cosmic::iced::mouse;
+use cosmic::iced::widget::canvas;
 use cosmic::iced::widget::scrollable::{self, RelativeOffset};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Gradient, Length, Padding, Radians, Shadow, Vector};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Gradient, Length, Padding, Radians, Rectangle, Shadow, Vector};
 use cosmic::app::Task;
 use cosmic::{Element, widget};
 use lume_ui::palette::{Palette, atop};
@@ -350,8 +352,31 @@ fn controls(app: &App, width: f32) -> Element<'_, Message> {
     .corners(set.sheet.card_radius)
     .padding([0.0, BAR_PAD])
     .width(Length::Fill);
-    let bar = widget::container(widget::container(bar).max_width(CONTROLS_MAX_W)).center_x(Length::Fill);
-    widget::mouse_area(bar).on_enter(Message::ControlsHover(true)).on_exit(Message::ControlsHover(false)).into()
+    let bar = cosmic::iced::widget::Stack::with_children(vec![bar.into(), pointer_over().into()]);
+    widget::container(widget::container(bar).max_width(CONTROLS_MAX_W)).center_x(Length::Fill).into()
+}
+
+/// Tells whether the pointer is over what it covers, drawing nothing and
+/// taking nothing. A `mouse_area` learns it from a move only, and the controls
+/// come under a pointer that may be still.
+struct Over;
+
+fn pointer_over() -> canvas::Canvas<Over, Message, cosmic::Theme, cosmic::Renderer> {
+    canvas::Canvas::new(Over).width(Length::Fill).height(Length::Fill)
+}
+
+impl canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for Over {
+    /// What was told last; nothing yet, as the controls come.
+    type State = Option<bool>;
+
+    fn update(&self, told: &mut Option<bool>, _: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Message>> {
+        let over = cursor.is_over(bounds);
+        (told.replace(over) != Some(over)).then(|| canvas::Action::publish(Message::ControlsHover(over)))
+    }
+
+    fn draw(&self, _: &Option<bool>, _: &cosmic::Renderer, _: &cosmic::Theme, _: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
+        Vec::new()
+    }
 }
 
 /// The frame and the time over the point of the seek bar under the pointer.
@@ -675,6 +700,7 @@ fn row(i: usize, name: &str, playing: bool, focused: bool, p: Palette) -> Elemen
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::iced::Point;
     use cosmic::widget::svg;
 
     #[test]
@@ -709,6 +735,28 @@ mod tests {
         assert!(Room::new(360.0, true, 28.0, 18.0, true).whole);
         // A single file has no tracks and no neighbours: the volume stays longer.
         assert!(Room::new(520.0, false, 28.0, 18.0, false).volume);
+    }
+
+    /// Told once each time it changes, whatever event tells it: a frame does.
+    #[test]
+    fn a_still_pointer_is_known_to_be_over_the_controls() {
+        use canvas::Program;
+        let bar = Rectangle::new(Point::new(10.0, 10.0), cosmic::iced::Size::new(100.0, 40.0));
+        let frame = Event::Window(cosmic::iced::window::Event::RedrawRequested(std::time::Instant::now()));
+        let mut told = None;
+        let mut at = |cursor| {
+            let action = Over.update(&mut told, &frame, bar, cursor);
+            action.and_then(|a| match a.into_inner().0 {
+                Some(Message::ControlsHover(over)) => Some(over),
+                _ => None,
+            })
+        };
+        let over = mouse::Cursor::Available(Point::new(50.0, 30.0));
+        let away = mouse::Cursor::Unavailable;
+        assert_eq!([at(over), at(over), at(away), at(away), at(over)], [Some(true), None, Some(false), None, Some(true)]);
+        // Come where the pointer is not: that is told too.
+        told = None;
+        assert!(Over.update(&mut told, &frame, bar, away).is_some());
     }
 
     /// Whatever its place and the height the lines are seen in.

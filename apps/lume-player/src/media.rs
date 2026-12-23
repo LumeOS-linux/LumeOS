@@ -15,9 +15,6 @@ const GST_PLAY_FLAG_VIDEO: i32 = 1 << 0;
 const GST_PLAY_FLAG_AUDIO: i32 = 1 << 1;
 const GST_PLAY_FLAG_TEXT: i32 = 1 << 2;
 
-/// The system's sans serif, at the size subtitles have for the picture's.
-const SUBTITLE_FONT: &str = "Sans";
-
 /// An audio or subtitle stream of the file, as playbin numbers them.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -53,7 +50,6 @@ impl Media {
             current_text: None,
             paused: false,
         };
-        media.video.pipeline().set_property("subtitle-font-desc", SUBTITLE_FONT);
         media.read_tracks();
         media.set_volume(volume);
         media.video.set_muted(muted);
