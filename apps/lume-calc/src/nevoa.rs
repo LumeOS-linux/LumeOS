@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn every_key_reads() {
         let set = set();
-        for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))] {
+        for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)] {
             for accent in [0xABB1FF_u32, 0x4149BE, 0x006ECE, 0xFF9500] {
                 let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
                 let p = Palette::of(&set, dark, accent, 1.0, false);

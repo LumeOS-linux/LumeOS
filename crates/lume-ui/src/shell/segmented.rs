@@ -216,7 +216,7 @@ mod tests {
                 assert!(m.thumb_radius <= m.radius && m.radius <= m.height / 2.0, "{visual} {small}: {m:?}");
                 assert!(m.text * 1.3 <= m.height - 2.0 * set.segmented.inset);
             }
-            for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))] {
+            for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)] {
                 let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
                 let d = Drawn::new(&set, &p, true);
                 let on = |under: Color, c: Color| Color { a: 1.0, ..over(under, c, c.a) };
