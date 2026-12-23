@@ -52,6 +52,11 @@ fn join(path: &str, key: &str) -> String {
     if path.is_empty() { key.to_string() } else { format!("{path}.{key}") }
 }
 
+/// Of the values, not of the file: a comment changes nothing.
+fn hash(rust: &str) -> u64 {
+    rust.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
 fn modules(out: &mut String, read: &Read, path: &str) {
     let (tokens, tables) = under(read, path);
     for (key, value) in tokens {
@@ -59,7 +64,13 @@ fn modules(out: &mut String, read: &Read, path: &str) {
     }
     for table in tables {
         writeln!(out, "pub mod {table} {{\nuse crate::*;").unwrap();
+        let from = out.len();
         modules(out, read, &join(path, table));
+        // Agreed with lume-comp, which says which values it draws by.
+        if join(path, table) == "popup_glass" {
+            let hash = hash(&out[from..]);
+            writeln!(out, "/// The hash of these values, whatever the rest.\npub const STAMP: &str = \"{hash:016x}\";").unwrap();
+        }
         writeln!(out, "}}").unwrap();
     }
 }
@@ -67,8 +78,7 @@ fn modules(out: &mut String, read: &Read, path: &str) {
 pub fn values(read: &Read) -> String {
     let mut out = String::new();
     modules(&mut out, read, "");
-    // Of the values, not of the file: a comment changes nothing.
-    let hash = out.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let hash = hash(&out);
     writeln!(out, "/// The set built in.\npub const VISUAL: &str = {:?};", read.visual).unwrap();
     writeln!(out, "/// The set and the hash of its values, as a program says which it was built with.").unwrap();
     writeln!(out, "pub const STAMP: &str = \"lume-tokens {} {hash:016x}\";", read.visual).unwrap();

@@ -923,7 +923,8 @@ async fn exchange(
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToneNews {
     /// Whether the running `lume-comp` has the material: its `popup_tones` answered `ok` (an
-    /// older one refuses the request), or it went away. Told on every connection, the same or
+    /// older one refuses the request) and its glass is of this build's values
+    /// (`lume_tokens::glass_agrees`), or it went away. Told on every connection, the same or
     /// not: what the client knew of the tones is to be forgotten then. With it, from the same
     /// answer, how opaque it takes a popup's card for while settings.json does not say.
     Material { has: bool, popup_default: Option<f32> },
@@ -958,7 +959,7 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
         // cannot be reached, once.
         let mut told: Option<bool> = None;
         let mut tell = move |tx: &tokio::sync::mpsc::UnboundedSender<ToneNews>, reply: Option<&PopupTonesReply>, connected: bool| {
-            let has = reply.is_some();
+            let has = reply.is_some_and(|r| lume_tokens::glass_agrees(r.popup_glass.as_deref()));
             if !connected && told == Some(has) {
                 return true;
             }
@@ -1466,7 +1467,7 @@ mod tests {
             vec![state, TONE_EVENT.to_string()],
         );
         let mut rx = subscribe_popup_tones_at(sock.clone());
-        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: true, popup_default: Some(0.55) });
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: lume_tokens::glass_agrees(None), popup_default: Some(0.55) });
         let ToneNews::Tone(first) = next_news(&mut rx).await else { panic!("a tone") };
         // Where it is now: no fade.
         assert_eq!((first.namespace.as_str(), first.dark, first.luma, first.fade_ms), ("lume_bar", true, None, 0));
@@ -1512,11 +1513,11 @@ mod tests {
             }
         });
         let mut rx = subscribe_popup_tones_at(sock.clone());
-        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: true, popup_default: None });
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: lume_tokens::glass_agrees(None), popup_default: None });
         let ToneNews::Tone(first) = next_news(&mut rx).await else { panic!("a tone") };
         assert_eq!(first.namespace, "lume_bar");
         // Back: told again, the same, before the tones of the new one.
-        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: true, popup_default: None });
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: lume_tokens::glass_agrees(None), popup_default: None });
         let ToneNews::Tone(again) = next_news(&mut rx).await else { panic!("a tone") };
         assert_eq!((again.namespace.as_str(), again.fade_ms), ("lume_bar", 0));
         assert!(subscribed.load(Ordering::SeqCst) >= 2);

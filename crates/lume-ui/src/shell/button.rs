@@ -11,7 +11,7 @@ use cosmic::iced::{Alignment, Background, Color, Gradient, Length, Pixels, Radia
 use cosmic::widget::{self, icon};
 use lume_tokens::Set;
 
-use crate::palette::{Palette, shadow};
+use crate::palette::{Palette, Place, shadow};
 use crate::relief::Relief;
 use crate::shell::lift::Lift;
 use crate::text::{self, Style};
@@ -39,6 +39,10 @@ pub enum Kind {
 pub enum Size {
     Tiny,
     Small,
+    /// As tall as a row's, with less room: several in a narrow place.
+    Tight,
+    /// A round one with an icon, inside a field.
+    Inset,
     /// A row's, a toolbar's.
     #[default]
     Normal,
@@ -61,6 +65,8 @@ impl Size {
         let (height, pad_x, text, radius) = match self {
             Size::Tiny => (t.height_tiny, t.pad_x_tiny, t.text_tiny, t.radius_tiny),
             Size::Small => (t.height_small, t.pad_x_small, t.text_small, t.radius_small),
+            Size::Tight => (t.height, t.pad_x_tight, t.text_tight, t.radius),
+            Size::Inset => (t.height_inset, 0.0, t.text_small, t.radius_inset),
             Size::Normal => (t.height, t.pad_x, t.text, t.radius),
             Size::Large => (t.height_large, t.pad_x_large, t.text_large, t.radius_large),
         };
@@ -76,6 +82,8 @@ pub struct Look {
     pub hover: [Color; 2],
     pub pressed: [Color; 2],
     pub ink: Color,
+    /// The icon's, which keeps the kind's colour where its label may not.
+    pub icon: Color,
     pub raised: bool,
     /// Inside its edge.
     pub line: Color,
@@ -86,11 +94,12 @@ impl Look {
         let c = &p.control;
         // A soft plate takes the veil under the pointer; pressed it is back at
         // rest, as the raised ones: a second veil would cost its label 4.5:1.
-        let soft = |plate: Color, ink: Color| Look {
+        let soft = |plate: Color, icon: Color| Look {
             rest: [plate; 2],
             hover: [crate::palette::atop(c.fill, plate); 2],
             pressed: [plate; 2],
-            ink,
+            ink: p.on_soft(icon),
+            icon,
             raised: false,
             line: Color::TRANSPARENT,
         };
@@ -99,6 +108,7 @@ impl Look {
             hover: [hover; 2],
             pressed: [pressed; 2],
             ink,
+            icon: ink,
             raised: true,
             line: Color::TRANSPARENT,
         };
@@ -118,7 +128,8 @@ impl Look {
         let faded = |c: Color| Color { a: c.a * share, ..c };
         let rest = self.rest.map(faded);
         // Of lines it has only that of [`around_off`].
-        Look { rest, hover: rest, pressed: rest, ink: p.off(self.ink, share), raised: false, line: Color::TRANSPARENT }
+        let ink = p.off(self.ink, share);
+        Look { rest, hover: rest, pressed: rest, ink, icon: p.off(self.icon, share), raised: false, line: Color::TRANSPARENT }
     }
 }
 
@@ -168,18 +179,18 @@ pub(crate) fn ring(s: &mut widget::button::Style, set: &Set, p: &Palette) {
 }
 
 /// A raised control's plate, from `top` to `base`, with its shadows.
-pub(crate) fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
+pub fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
     Relief { fill: [top, crate::palette::mix(top, base, 0.5), base], ..lifted(set, p) }
 }
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, on_press: None, palette }
+    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
 }
 
-/// A square one with an icon alone.
+/// One with an icon alone, square unless [`Button::width`] says.
 pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, palette: Palette) -> Button<'a, M> {
-    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, on_press: None, palette }
+    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
@@ -191,6 +202,10 @@ pub struct Button<'a, M> {
     size: Size,
     width: Length,
     strong: bool,
+    trailing: Option<icon::Handle>,
+    key: Option<Cow<'a, str>>,
+    lit: bool,
+    focused: bool,
     on_press: Option<M>,
     palette: Palette,
 }
@@ -228,6 +243,34 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         self
     }
 
+    /// An icon after the label: the arrows of what opens a list.
+    #[must_use]
+    pub fn trailing(mut self, icon: icon::Handle) -> Self {
+        self.trailing = Some(icon);
+        self
+    }
+
+    /// The keys that do the same, after the label.
+    #[must_use]
+    pub fn key(mut self, key: impl Into<Cow<'a, str>>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// The keyboard is on it, where the program moves it itself.
+    #[must_use]
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
+    /// Held as pressed: the menu it opens is open.
+    #[must_use]
+    pub fn lit(mut self, lit: bool) -> Self {
+        self.lit = lit;
+        self
+    }
+
     #[must_use]
     pub fn on_press(mut self, message: M) -> Self {
         self.on_press = Some(message);
@@ -246,11 +289,20 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         let on = self.on_press.is_some();
         let look = Look::new(self.kind, &p);
         let look = if on { look } else { look.off(set, &p) };
+        // Held, it is not raised.
+        let look = if on && self.lit { Look { rest: look.pressed, hover: look.pressed, raised: false, ..look } } else { look };
         let ink = look.ink;
         let square = self.label.is_none();
-        let mut content = widget::row::with_capacity(2).spacing(t.gap).align_y(Alignment::Center);
+        // One with an icon alone is square until it is told how wide it is.
+        let wide = if self.width == Length::Shrink { Length::Fixed(m.height) } else { self.width };
+        let mut content = widget::row::with_capacity(4).spacing(t.gap).align_y(Alignment::Center);
+        let glyph = text::px(match self.size {
+            Size::Inset => t.icon_inset,
+            Size::Large if square => t.icon_large,
+            _ => t.icon,
+        }).round() as u16;
         if let Some(icon) = self.icon {
-            content = content.push(widget::icon::icon(icon).size(text::px(t.icon).round() as u16));
+            content = content.push(widget::icon::icon(icon).size(glyph));
         }
         if let Some(label) = self.label {
             let strong = self.strong || self.size == Size::Large;
@@ -261,14 +313,25 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
                     .class(cosmic::style::Text::Color(ink)),
             );
         }
+        if let Some(icon) = self.trailing {
+            content = content.push(widget::icon::icon(icon).size(glyph));
+        }
+        if let Some(key) = self.key {
+            // On the dark glass only the whole ink reads on a control.
+            let faint = p.place == Place::Solid || !p.dark;
+            let ink = if on && faint && self.kind == Kind::Neutral { p.fg_subtle } else { ink };
+            content = content.push(text::text(key, Style::Callout).wrapping(Wrapping::None).class(cosmic::style::Text::Color(ink)));
+        }
         let content = widget::container(content).center_y(m.height).padding([0.0, if square { 0.0 } else { m.pad_x }]);
-        let content = if square { content.center_x(m.height) } else { content.center_x(self.width) };
+        let content = if square { content.center_x(wide) } else { content.center_x(self.width) };
+        let marked = self.focused;
         let style = move |plate_of: [Color; 2], focused: bool| {
+            let focused = focused || marked;
             let mut s = widget::button::Style::new();
             s.background = Some(plate(plate_of));
             s.border_radius = m.radius.into();
             s.text_color = Some(ink);
-            s.icon_color = Some(ink);
+            s.icon_color = Some(look.icon);
             if focused {
                 ring(&mut s, set, &p);
             } else if look.line.a > 0.0 {
@@ -279,7 +342,7 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         };
         let button = widget::button::custom(content)
             .padding(0)
-            .width(if square { Length::Shrink } else { self.width })
+            .width(if square { wide } else { self.width })
             .class(cosmic::style::Button::Custom {
                 active: Box::new(move |focused, _| style(look.rest, focused)),
                 disabled: Box::new(move |_| style(look.rest, false)),
@@ -329,7 +392,7 @@ mod tests {
             let l = Look::new(Kind::Neutral, &p);
             assert_eq!((l.rest, l.hover, l.pressed), ([p.button; 2], [p.button_hover; 2], [p.button_pressed; 2]));
             assert!(matches!(plate(l.rest), Background::Color(_)));
-            assert_eq!(Look::new(Kind::Danger, &p), Look { ink: p.danger, ..l });
+            assert_eq!(Look::new(Kind::Danger, &p), Look { ink: p.danger, icon: p.danger, ..l });
             assert!(shadows(&set, &p).iter().all(|s| s.color.a == 0.0));
         }
     }
@@ -347,6 +410,39 @@ mod tests {
                     let under = Color { a: 1.0, ..over(ground, plate, plate.a) };
                     let c = contrast(l.ink, under);
                     assert!(c >= 4.5, "{kind:?} dark {dark}: {c:.2}");
+                }
+            }
+        }
+    }
+
+    /// Over glass, with the sheet as clear as the drawing has it: the light one
+    /// over a gray of the least lightness lume-comp keeps under it, the dark
+    /// one over the most.
+    #[test]
+    fn in_nevoa_every_label_reads_on_a_sheet_and_on_a_card() {
+        use crate::palette::Place;
+        let set = set("nevoa");
+        let t = &set.popup_glass;
+        for dark in [true, false] {
+            let y = if dark { t.ceiling } else { t.floor };
+            let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(t.opacity));
+            let sheet = p.popup_look_of(&set, p.popup_tone()).on_sheet();
+            assert_eq!(sheet.place, Place::Sheet);
+            let glass = over(Color::from_rgb(v, v, v), sheet.card.bg, sheet.card.bg.a);
+            let card = sheet.on_card();
+            assert_eq!(card.place, Place::Card);
+            for (p, ground) in [(sheet, glass), (card, over(glass, card.sheet.card, card.sheet.card.a))] {
+                for kind in KINDS {
+                    let l = Look::new(kind, &p);
+                    for plate in [l.rest, l.hover, l.pressed].concat() {
+                        let c = contrast(l.ink, over(ground, plate, plate.a));
+                        assert!(c >= 4.5, "{kind:?} dark {dark} {:?}: {c:.2}", p.place);
+                    }
+                }
+                for ink in [p.fg, p.fg_subtle, p.control.ink_3] {
+                    let c = contrast(ink, ground);
+                    assert!(c >= 4.5, "text dark {dark} {:?}: {c:.2}", p.place);
                 }
             }
         }
@@ -392,7 +488,7 @@ mod tests {
         for dark in [true, false] {
             let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(0.55));
             for tone in [0.0, 0.5, 1.0] {
-                let l = Look::new(Kind::Danger, &p.popup_look(tone));
+                let l = Look::new(Kind::Danger, &p.popup_look_of(&set, tone));
                 assert_eq!([l.rest[0], l.hover[0], l.pressed[0], l.ink].map(hex), ["A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]);
                 for plate in [l.rest, l.hover, l.pressed].concat() {
                     assert!(contrast(l.ink, plate) >= 4.5, "tone {tone}");
@@ -406,7 +502,7 @@ mod tests {
         let set = set("hoje");
         for dark in [true, false] {
             let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(0.55));
-            let p = p.popup_look(p.popup_tone());
+            let p = p.popup_look_of(&set, p.popup_tone());
             let (danger, plain) = (Look::new(Kind::Danger, &p), Look::new(Kind::Neutral, &p));
             assert_eq!((danger.rest, danger.hover, danger.pressed), ([p.button; 2], [p.button_hover; 2], [p.button_pressed; 2]));
             assert_eq!(danger.rest, plain.rest);
@@ -430,7 +526,7 @@ mod tests {
             // On a page it has a hairline then, on glass none.
             let line = around_off(&set, &p);
             assert!((line.wire.a - 0.065).abs() < 1e-3 && line.shadows.iter().all(|s| s.color.a == 0.0));
-            let glass = p.with_popup_material(Some(0.55)).popup_look(0.0);
+            let glass = p.with_popup_material(Some(0.55)).popup_look_of(&set, 0.0);
             assert_eq!(around_off(&set, &glass).wire.a, 0.0);
         }
     }

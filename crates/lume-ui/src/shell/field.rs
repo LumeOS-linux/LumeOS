@@ -2,14 +2,51 @@
 //! (`[field]`). The input is libcosmic's, its program's to listen to.
 
 use cosmic::iced::widget::text::LineHeight;
-use cosmic::iced::{Background, Color, Pixels};
+use cosmic::Element;
+use cosmic::iced::{Background, Border, Color, Length, Padding, Pixels};
 use cosmic::widget::text_input::Appearance;
-use cosmic::widget::TextInput;
+use cosmic::widget::{self, TextInput, container};
 use lume_tokens::Set;
 
 use crate::palette::Palette;
 use crate::text::{self, Style};
 use crate::tokens;
+
+/// How a [`well`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WellState {
+    /// It takes what is typed.
+    #[default]
+    Focused,
+    /// The keyboard is somewhere else: in a dialog over it.
+    Rest,
+    /// What was typed is wrong.
+    Error,
+    /// What was typed is being looked at.
+    Busy,
+}
+
+/// The tall box of a password: `content` is its program's, and so is what is
+/// typed. The values are `[well]`.
+pub fn well<'a, M: 'a>(content: impl Into<Element<'a, M>>, state: WellState, p: Palette) -> Element<'a, M> {
+    let t = &tokens::now().well;
+    let (fill, line) = (p.control.fill, match state {
+        WellState::Error => p.danger,
+        WellState::Rest => p.control.line,
+        WellState::Focused | WellState::Busy => p.accent,
+    });
+    let well = container(content)
+        .center_y(t.height)
+        .width(Length::Fill)
+        .padding(Padding { left: t.pad_l, right: t.pad_r, ..Padding::ZERO })
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border { radius: t.radius.into(), width: t.line_w, color: line },
+            ..Default::default()
+        })));
+    // Always the same widgets: what is in it keeps its state.
+    widget::motion(well).opacity(if state == WellState::Busy { t.busy } else { 1.0 }).into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {

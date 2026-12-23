@@ -154,6 +154,10 @@ pub struct PopupTonesReply {
     /// one does not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popup_default: Option<f32>,
+    /// The hash of the values its glass was built with (`lume_tokens::glass_agrees`); one from
+    /// before it does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_glass: Option<String>,
     #[serde(default)]
     pub tones: Vec<PopupTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
