@@ -594,6 +594,46 @@ fn back_and_forward_never_move() {
     }
 }
 
+/// The sidebar is of one tone from the top of the window to its foot, and the
+/// rest of the bar is of the page, in the file chooser too.
+#[test]
+fn the_bar_is_of_the_sidebar_and_of_the_page() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    for choosing in [false, true] {
+        let mut sim = Sim::new();
+        if choosing {
+            let request = serde_json::from_str(r#"{"kind":"open_file"}"#).expect("a request");
+            sim.app.chooser = Some(chooser::ChooserState::new(request, None));
+        }
+        sim.read(View::List, 600);
+        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+            look::set_dark(dark);
+            let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
+            let edge = sim.app.content_x();
+            let mut ui =
+                UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+            sim.cache = ui.into_cache();
+            let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+            let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+            let at = |x: f32, y: f32| {
+                let k = 4 * ((y * scale) as usize * w as usize + (x * scale) as usize);
+                [shot[k], shot[k + 1], shot[k + 2]]
+            };
+            let p = look::palette();
+            let [side, page] = [p.sheet.solid, p.window.page].map(|c| c.into_rgba8()).map(|c| [c[0], c[1], c[2]]);
+            assert_ne!(side, page);
+            let what = format!("choosing {choosing}, dark {dark}, at {scale}");
+            assert_eq!([at(edge - 4.0, 3.0), at(edge + 4.0, 3.0)], [side, page], "{what}: the bar");
+            assert_eq!(at(edge - 4.0, SIZE.height - 4.0), side, "{what}: the sidebar's foot");
+        }
+    }
+}
+
 /// The page's lines by the sidebar and under the bar are whole, whatever is
 /// shown there and however far it is scrolled: nothing is painted over them.
 #[test]
@@ -624,7 +664,7 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
         }
         let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
         let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
-        let (x, y) = ((x * scale) as usize, (y * scale) as usize);
+        let (x, y) = ((x * scale).round() as usize, (y * scale).round() as usize);
         let at = |k: usize| 4 * ((y + k / SIDE) * w as usize + x + k % SIDE);
         (0..SIDE * SIDE).map(|k| [0, 1, 2].map(|c| shot[at(k) + c])).collect()
     }

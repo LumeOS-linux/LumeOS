@@ -5380,10 +5380,10 @@ impl Application for App {
             .height(Length::Fill)
             .class(view::fill(own));
         let sidebar_w = self.sidebar_w();
-        if self.chooser.is_none()
-            && let Some(id) = self.core.main_window_id()
-        {
-            // In the new look, with the bar over it: before that is made.
+        // In the new look the bar goes on over it: before that is made.
+        if self.chooser.is_some() {
+            lume_ui::sidebar::declare_solid(sidebar_w);
+        } else if let Some(id) = self.core.main_window_id() {
             lume_ui::sidebar::declare(id, sidebar_w, self.active_window());
         }
         // The Finder's sidebar: full-bleed left column with matching Settings 8 px horizontal gap.
