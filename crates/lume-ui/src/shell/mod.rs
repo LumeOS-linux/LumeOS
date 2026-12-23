@@ -11,7 +11,7 @@ pub mod edge_fade;
 mod faint;
 pub mod fast_wheel;
 pub mod field;
-mod fit;
+pub mod fit;
 pub mod focus;
 pub mod group;
 pub mod key;
