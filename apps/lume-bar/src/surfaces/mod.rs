@@ -1514,8 +1514,8 @@ impl Registry {
             Event::Ipc(verb, name) => {
                 let request = match (verb.as_str(), Registry::resolve(&name)) {
                     ("close-all", _) => Request::CloseAll,
-                    ("toggle", Some(n)) => Request::Toggle(n, None),
                     // The Log Out card reads before it opens (logout.rs): below.
+                    ("toggle", Some(n)) if n != "logout" || self.is_open(n) => Request::Toggle(n, None),
                     ("open", Some(n)) if n != "logout" => Request::Open(n, None),
                     ("close", Some(n)) => Request::Close(n),
                     // A popup's tone by hand (`lume-bar msg tone-dark lume_wifi_island`),
@@ -3493,7 +3493,7 @@ mod popover_tests {
         let shared = b.shared();
         let mut reg = Registry::default();
         reg.set_overlays_ready(false);
-        for (verb, name) in [("leave", "log-out"), ("open", "logout")] {
+        for (verb, name) in [("leave", "log-out"), ("open", "logout"), ("toggle", "logout")] {
             let _ = reg.handle(Event::Ipc(verb.into(), name.into()), &shared, b.env());
             assert!(!reg.is_open("logout"), "{verb} {name}: not before it was read");
         }
@@ -3504,6 +3504,8 @@ mod popover_tests {
         assert!(reg.is_open("logout"));
         let height = reg.logout.surface.max_height(&b.screen);
         assert!(height > logout::LogOut::default().max_height(&b.screen), "as tall as three programs need: {height}");
+        let _ = reg.handle(Event::Ipc("toggle".into(), "logout".into()), &shared, b.env());
+        assert!(!reg.is_open("logout"), "open, it closes");
         // Any other surface opens at once, as ever.
         let _ = reg.handle(Event::Ipc("open".into(), "battery".into()), &shared, b.env());
         assert!(reg.is_open("battery"));

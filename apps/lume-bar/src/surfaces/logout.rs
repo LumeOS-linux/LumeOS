@@ -415,7 +415,7 @@ impl Surface for LogOut {
     /// scripts ask for: the same as the first.
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
         match (verb, arg) {
-            ("leave", "log-out") | ("open", "logout") => Some(Msg::Leave(Way::LogOut)),
+            ("leave", "log-out") | ("open" | "toggle", "logout") => Some(Msg::Leave(Way::LogOut)),
             ("leave", "restart") => Some(Msg::Leave(Way::Restart)),
             ("leave", "shut-down") => Some(Msg::Leave(Way::ShutDown)),
             _ => None,
