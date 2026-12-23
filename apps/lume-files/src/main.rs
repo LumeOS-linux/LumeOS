@@ -32,6 +32,7 @@ mod gtk_icons;
 mod icons;
 #[cfg(test)]
 mod identity_tests;
+mod late;
 mod layout;
 mod look;
 mod marquee;
@@ -5497,11 +5498,7 @@ impl Application for App {
         let stack = iced::widget::Stack::with_children(layers)
             .width(Length::Fill)
             .height(Length::Fill);
-        widget::container(stack)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(view::fill(under))
-            .into()
+        late::clicks(widget::container(stack).width(Length::Fill).height(Length::Fill).class(view::fill(under)))
     }
 
     fn subscription(&self) -> Subscription<Message> {
