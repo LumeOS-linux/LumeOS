@@ -64,10 +64,15 @@ pub fn bleed() -> (f32, f32) {
     (reach, reach + set.sheet.shadow_y)
 }
 
-/// From the bar to a card placed so. The new look's pills open theirs 2 px
-/// lower than the menus and the Control Center.
+/// Room over a card placed so: from the bar, for one that hangs from it. The
+/// new look's pills open theirs 2 px lower than the menus and the Control
+/// Center; a card out on the screen has all its shadow reaches there, which
+/// over a light window ended in a straight line.
 fn top_pad(placement: Placement) -> f32 {
     match placement {
+        Placement::Center | Placement::Spotlight if lume_ui::tokens::now().nevoa() => {
+            (bleed().0 - lume_ui::tokens::now().sheet.shadow_y).max(TOP_PAD)
+        }
         Placement::TopEdge => 0.0,
         Placement::UnderPill if lume_ui::tokens::now().nevoa() => TOP_PAD + 2.0,
         _ => TOP_PAD,
@@ -4223,8 +4228,13 @@ mod look_tests {
         let wifi = <wifi::Wifi as Surface>::corners;
         let menu = <system_menu::SystemMenu as Surface>::corners;
         assert_eq!(top_pad(Placement::TopEdge), 0.0);
-        for p in [Placement::TopLeft, Placement::TopRight, Placement::TopCenter, Placement::Center, Placement::Spotlight] {
+        for p in [Placement::TopLeft, Placement::TopRight, Placement::TopCenter] {
             assert_eq!(top_pad(p), 6.0, "{p:?}");
+        }
+        for p in [Placement::Center, Placement::Spotlight] {
+            // The shadow, whole over the card: `shadow_blur` round it, let down by `shadow_y`.
+            let reach = if set.nevoa() { set.sheet.shadow_blur - set.sheet.shadow_y } else { 6.0 };
+            assert!(top_pad(p) >= reach && (set.nevoa() || top_pad(p) == 6.0), "{p:?}: {}", top_pad(p));
         }
         if set.nevoa() {
             assert_eq!(BAR_H + top_pad(Placement::UnderPill), 46.0);

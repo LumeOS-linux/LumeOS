@@ -19,6 +19,7 @@ use cosmic::widget;
 
 use crate::Message;
 use crate::layout::{Layout, View};
+use crate::look;
 use crate::menu_ui::{self, Hover, Row, Sub};
 use crate::starred::Starred;
 use crate::tab::Tab;
@@ -126,23 +127,21 @@ pub fn load_templates() -> Vec<Template> {
 }
 
 
-/// Mac's glyphs for the Files' shortcuts (Ctrl is ⌃; Return is ⏎, as SF
-/// Pro draws it; the trash key is Delete, forward delete, ⌦; AppKit's order
-/// ⌃⌥⇧).
+/// The Files' shortcuts as they are on the keys (`App::on_key`).
 mod accel {
-    pub const OPEN: &str = "⏎";
-    pub const TRASH: &str = "⌦";
-    pub const INFO: &str = "⌥⏎";
+    pub const OPEN: &str = "Enter";
+    pub const TRASH: &str = "Delete";
+    pub const INFO: &str = "Alt+Enter";
     pub const RENAME: &str = "F2";
-    pub const COPY: &str = "⌃C";
-    pub const PASTE: &str = "⌃V";
+    pub const COPY: &str = "Ctrl+C";
+    pub const PASTE: &str = "Ctrl+V";
     pub const QUICK_LOOK: &str = "Space";
-    pub const MOVE_HERE: &str = "⌥⌃V";
-    pub const NEW_WINDOW: &str = "⌃N";
-    pub const NEW_FOLDER: &str = "⌃⇧N";
-    pub const PHONE: &str = "⌃⇧P";
-    pub const HIDDEN: &str = "⌃H";
-    pub const SIDEBAR: &str = "⌃D";
+    pub const MOVE_HERE: &str = "Ctrl+Alt+V";
+    pub const NEW_WINDOW: &str = "Ctrl+N";
+    pub const NEW_FOLDER: &str = "Ctrl+Shift+N";
+    pub const PHONE: &str = "Ctrl+Shift+P";
+    pub const HIDDEN: &str = "Ctrl+H";
+    pub const SIDEBAR: &str = "Ctrl+D";
 }
 
 /// The lume's own entries, in their section before the menu ends.
@@ -283,7 +282,7 @@ fn group_rows<'a>(tab: &Tab) -> Vec<Row<'a>> {
 }
 
 /// The view background's menu (the Finder's: New Folder | Get Info |
-/// Paste | Sort By, Show View Options). With ⌥ held, Paste is the
+/// Paste | Sort By, Show View Options). With Alt held, Paste is the
 /// Finder's Move Item Here.
 pub fn empty_rows<'a>(tab: &Tab, sub: Option<Sub>, alt: bool) -> Vec<Row<'a>> {
     use lume_ui::symbol::sym;
@@ -505,6 +504,24 @@ fn sub_rows<'a>(sub: Sub, tab: &Tab, templates: &[Template], open_with: &[AppCho
 fn icon_size<'a>(can_out: bool, can_in: bool) -> Element<'a, Message> {
     use cosmic::iced::{Background, Border, Color};
     use lume_ui::symbol::{sym, symbol};
+
+    if look::nevoa() {
+        let step = |s, on: bool, message| {
+            look::glyph_button(look::glyph(s, 12.0), 26.0, on.then_some(message))
+        };
+        let steps = widget::row::with_capacity(2)
+            .push(step(sym::MINUS, can_out, Message::ZoomOut))
+            .push(step(sym::PLUS, can_in, Message::ZoomIn))
+            .spacing(2);
+        let row = widget::row::with_capacity(2)
+            .push(lume_ui::text::text("Icon Size", lume_ui::text::Style::Row).width(Length::Fill))
+            .push(lume_ui::shell::sheet::inset(steps, look::popup_palette()))
+            .align_y(Alignment::Center);
+        return widget::container(row)
+            .center_y(Length::Fill)
+            .padding([0.0, menu_ui::metrics::TEXT_PAD_R, 0.0, menu_ui::metrics::TEXT_PAD_L])
+            .into();
+    }
 
     let step_btn = |s: lume_ui::symbol::Symbol, enabled: bool, msg: Option<Message>, radius: [f32; 4]| {
         let glyph = widget::container(symbol(s, 11.5, cosmic::iced::font::Weight::Semibold))

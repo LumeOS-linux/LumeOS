@@ -512,8 +512,6 @@ combobox > button {
   --popover-bg-color: #ffffff;
   --dialog-bg-color: #ffffff;
 }
-/* Accent color managed by ~/.local/bin/lume-accent-sync. */
-@import url("accent.css");
 @media (prefers-color-scheme: dark) {
   :root {
     --window-bg-color: #111113;
@@ -863,3 +861,7 @@ window.nautilus-window .sidebar-pane:backdrop {
     background-color: #161618;
   }
 }
+
+/* Written by ~/.local/bin/lume-accent-sync from LumeOS's tokens: the accent and, in the new look, every colour
+   and measure. Last, so that it is what counts over the values written by hand above. */
+@import url("accent.css");

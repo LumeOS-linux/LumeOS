@@ -35,6 +35,8 @@ use crate::widgets::{
 };
 
 const STAGE_H: f32 = 296.0;
+/// How wide the screen in the new look's stage is.
+const STAGE_SCREEN: f32 = 1070.0;
 
 #[derive(Debug, Clone, Copy)]
 struct SampleWindow {
@@ -178,6 +180,9 @@ pub struct Page {
     hover_action: Option<(usize, QuickAction)>,
     /// The sample windows' icons, looked up the first time they are shown.
     icons: OnceCell<Vec<Option<AppIcon>>>,
+    /// The wallpapers under the new look's stage, the light theme's and the
+    /// dark one's.
+    walls: [Option<widget::image::Handle>; 2],
     super_action_labels: Vec<String>,
     scope_labels: Vec<String>,
     monitor_labels: Vec<String>,
@@ -187,6 +192,7 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    Walls([Option<widget::image::Handle>; 2]),
     SelectSlot(SwitcherSlot),
     SetSuperTabAction(usize),
     TestOpen,
@@ -232,6 +238,7 @@ impl Page {
             hovered: None,
             hover_action: None,
             icons: OnceCell::new(),
+            walls: [None, None],
             super_action_labels: SuperTabAction::LABELS.iter().map(|s| (*s).to_string()).collect(),
             scope_labels: SwitcherScope::LABELS.iter().map(|s| (*s).to_string()).collect(),
             monitor_labels: SwitcherMonitor::LABELS.iter().map(|s| (*s).to_string()).collect(),
@@ -239,10 +246,11 @@ impl Page {
             anim_curve_labels: SwitcherAnimCurve::LABELS.iter().map(|s| (*s).to_string()).collect(),
         };
         page.trigger_open_anim();
-        (page, Task::none())
+        (page, load_walls())
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        let walls = load_walls();
         self.cfg = SwitcherConfig::from_store(&ctx.store);
         self.clamp_selected();
         self.slide = None;
@@ -250,7 +258,7 @@ impl Page {
         self.hovered = None;
         self.hover_action = None;
         self.trigger_open_anim();
-        Task::none()
+        walls
     }
 
     fn active_profile(&self) -> &SwitcherProfile {
@@ -317,6 +325,7 @@ impl Page {
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
+            Msg::Walls(walls) => self.walls = walls,
             Msg::SelectSlot(slot) => {
                 self.slot = slot;
                 self.clamp_selected();
@@ -592,11 +601,26 @@ impl Page {
 
         let test_open_btn = widgets::toolbar_button("▶ Test Open")
             .view(Some(Msg::TestOpen), look);
+        let new = widgets::nevoa();
         let prev_btn = widgets::toolbar_button("← Prev")
             .view(Some(Msg::StepPreview(-1)), look);
         let next_btn = widgets::toolbar_button("Tab Next →")
             .filled()
             .view(Some(Msg::StepPreview(1)), look);
+
+        // The new look's are small, with symbols, and what goes on is tinted.
+        let [test_open_btn, prev_btn, next_btn] = if new {
+            use lume_ui::shell::button::{Kind, Size as Tall, button};
+            let small = |says: &'static str| button(says, look.palette).size(Tall::Small);
+            let glyph = crate::icons::glyph_handle;
+            [
+                small("Test Open").icon(glyph("play_fill")).on_press(Msg::TestOpen).view(),
+                small("Prev").icon(glyph("chevron_left")).on_press(Msg::StepPreview(-1)).view(),
+                small("Tab Next").kind(Kind::Chosen).trailing(glyph("chevron_right")).on_press(Msg::StepPreview(1)).view(),
+            ]
+        } else {
+            [test_open_btn, prev_btn, next_btn]
+        };
 
         let header = widget::row::with_children(vec![
             header_left.into(),
@@ -639,6 +663,7 @@ impl Page {
                 look: &look.palette,
                 entrance: self.entrance,
                 slide: self.slide.map(|s| (s.from, s.run)),
+                desktop: new.then(|| crate::mini::desktop(self.walls[usize::from(look.dark)].clone(), *look, crate::mini::Shows::Bar, STAGE_SCREEN, Length::Fill, STAGE_H)),
             },
             STAGE_H,
         )
@@ -657,7 +682,7 @@ impl Page {
                 cosmic::iced::widget::container::Style {
                     border: Border {
                         radius: 12.0.into(),
-                        width: 1.0,
+                        width: if new { 0.0 } else { 1.0 },
                         color: stage_edge,
                     },
                     ..Default::default()
@@ -707,6 +732,9 @@ impl Page {
                     s
                 };
 
+                if widgets::nevoa() {
+                    return new_style_card(style, active, look);
+                }
                 let mini_well_bg = look.content_bg;
                 let mini_well_edge = look.row_divider;
                 let mini: Element<'a, Msg> = container(
@@ -715,6 +743,8 @@ impl Page {
                         accent,
                         muted: look.control_hover,
                         dark: look.dark,
+                        height: 42.0,
+                        plate: None,
                     }),
                 )
                 .width(Length::Fill)
@@ -988,17 +1018,79 @@ impl Page {
 // scale, nothing tessellated).
 // =============================================================================
 
+/// The two themes' wallpapers, twice as fine as the stage shows them.
+/// Today's stage has its own.
+fn load_walls() -> Task<Msg> {
+    if !widgets::nevoa() {
+        return Task::none();
+    }
+    Task::future(async {
+        let walls = tokio::task::spawn_blocking(|| crate::mini::walls(1240, 592)).await.unwrap_or_default();
+        Msg::Walls(walls.map(|(_, wall)| wall))
+    })
+}
+
+/// A style of the switcher in the new look: a card with the switcher small in
+/// a well, the one in use with the accent's ring on its edge.
+fn new_style_card<'a>(style: SwitcherStyle, active: bool, look: &Look) -> Element<'a, Msg> {
+    use lume_ui::text::Style;
+    let set = lume_ui::tokens::now();
+    let (c, sheet) = (look.palette.control, look.palette.sheet);
+    let mini = StyleMini {
+        style,
+        accent: look.accent,
+        muted: c.fill_2,
+        dark: look.dark,
+        height: 66.0,
+        plate: Some((sheet.solid, c.line)),
+    };
+    let well = widgets::plain(Element::new(mini), c.fill, Border { radius: set.control.radius.into(), ..Border::default() });
+    let says = |s: &'static str, style: Style, heavy: bool, ink: Color| widgets::styled::<Msg>(s, style, heavy, ink).align_x(Horizontal::Center).width(Length::Fill);
+    let inner = widget::column::with_children(vec![
+        well.width(Length::Fill).into(),
+        widget::Space::new().height(4).into(),
+        says(style_name(style), Style::Readout, active, look.fg).into(),
+        says(style.subtitle(), Style::Caption, false, look.fg_subtle).into(),
+    ])
+    .spacing(3)
+    .width(Length::Fill);
+    let (radius, ring) = (set.group.radius, widgets::chosen_ink(look));
+    let face = move |veil: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = veil.map(Background::Color);
+        s.border_radius = radius.into();
+        s.border_width = if active { 2.5 } else { 0.0 };
+        s.border_color = ring;
+        s
+    };
+    let (hover, pressed) = (c.fill, c.fill_2);
+    let press = widget::button::custom(container(inner).padding([9, 6]).width(Length::Fill))
+        .padding(0)
+        .width(Length::Fill)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| face(None)),
+            disabled: Box::new(move |_| face(None)),
+            hovered: Box::new(move |_, _| face(Some(hover))),
+            pressed: Box::new(move |_, _| face(Some(pressed))),
+        })
+        .on_press(Msg::SetStyle(style));
+    container(card_flush(press, look)).width(Length::FillPortion(1)).into()
+}
+
 struct StyleMini {
     style: SwitcherStyle,
     accent: Color,
     muted: Color,
     dark: bool,
+    height: f32,
+    /// The switcher's own card under the shapes, and its line (new look).
+    plate: Option<(Color, Color)>,
 }
 
 impl StyleMini {
     /// The diagram's shapes in a `w` x `h` box: (x, y, w, h, radius, color).
     fn shapes(&self, w: f32, h: f32) -> Vec<(f32, f32, f32, f32, f32, Color)> {
-        let subtle = if self.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.18) } else { self.muted };
+        let subtle = if self.dark && self.plate.is_none() { Color::from_rgba(1.0, 1.0, 1.0, 0.18) } else { self.muted };
         let mut out = Vec::new();
         match self.style {
             SwitcherStyle::TahoeCards => {
@@ -1047,11 +1139,11 @@ impl StyleMini {
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for StyleMini {
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(42.0))
+        Size::new(Length::Fill, Length::Fixed(self.height))
     }
 
     fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(42.0), Size::ZERO))
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(self.height), Size::ZERO))
     }
 
     fn draw(
@@ -1068,6 +1160,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for StyleMini {
         // On whole pixels of the display: the diagram is the same at any scale.
         let k = lume_ui::scroll::display_scale();
         let snap = |v: f32| (v * k).round() / k;
+        if let Some((plate, line)) = self.plate {
+            let bounds = Rectangle::new(
+                Point::new(snap(b.x + 8.0), snap(b.y + (b.height - 42.0) / 2.0)),
+                Size::new(snap(b.width - 16.0), snap(42.0)),
+            );
+            let border = Border { radius: 9.0.into(), width: 1.0, color: line };
+            renderer.fill_quad(quads::Quad { bounds, border, ..Default::default() }, plate);
+        }
         for (x, y, w, h, r, color) in self.shapes(b.width, b.height) {
             let at = Point::new(snap(b.x + x), snap(b.y + y));
             renderer.fill_quad(

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Unified header `⋯` action menu in authentic macOS Tahoe (`NSMenu`) style:
 //! compact 26 px rows with aligned symbolic SF icons, native accent blue hover,
-//! compact symbolic shortcuts (`⌃⇧T`), recessed Appearance segmented control
-//! (`Auto | Claro | Escuro`), inline Zoom pill (`− | 100% | +` with reset), and
+//! shortcuts spelled out (`Ctrl+Shift+T`), recessed Appearance segmented control
+//! (`Auto | Light | Dark`), inline Zoom pill (`− | 100% | +` with reset), and
 //! top-right anchored macOS open/dissolve motion.
 
 use cosmic::Element;
@@ -21,18 +21,18 @@ use cosmic::widget::{self, icon, pane_grid};
 use cosmic_term::config::AppTheme;
 use cosmic_term::shortcuts::{self, KeyBindAction};
 
-use crate::lume;
+use crate::{lume, nevoa};
 use crate::prefs::{self, Page, PrefsMsg};
 use crate::{App, Message};
 
 pub const OPEN_MS: u64 = 145;
 pub const CLOSE_MS: u64 = 110;
 
-const MENU_W: f32 = 250.0;
+/// How the menu is but in the set `nevoa`, whose own are in [`nevoa`].
+const HOJE_W: f32 = 250.0;
 const ROW_H: f32 = 26.0;
 const ROW_RADIUS: f32 = 7.0;
 const CARD_RIGHT_MARGIN: f32 = 12.0;
-const CARD_TOP: f32 = lume::HEADER_UNIFIED_H + 4.0;
 /// Top of the `xdg_popup` surface in main-window logical coordinates.
 /// A multiple of 4 so the compositor places the popup on an exact physical
 /// pixel boundary at 1.0, 1.25, 1.5 and 2.0 scale, matching the in-window
@@ -42,11 +42,32 @@ const SURF_TOP: i32 = 8;
 /// so the shadow (`blur_radius: 34`, `offset: (0, 14)`) and opening motion
 /// never clip. Width matches `38 + 250 + 12 = 300`, a multiple of 4 so
 /// physical widths are exact integers at 1.0, 1.25, 1.5 and 2.0 scale.
-const SHADOW_PAD_L: f32 = 38.0;
 const SHADOW_PAD_R: f32 = CARD_RIGHT_MARGIN;
-const MAX_PAD_T: f32 = (CARD_TOP + 1.0) - SURF_TOP as f32;
-const SHADOW_PAD_B: f32 = 52.0;
-const SURF_W: u32 = (SHADOW_PAD_L + MENU_W + SHADOW_PAD_R) as u32;
+
+fn menu_w() -> f32 {
+    if nevoa::on() { nevoa::MENU_W } else { HOJE_W }
+}
+
+/// The card's top, from the window's.
+fn card_top() -> f32 {
+    if nevoa::on() { nevoa::menu_y() } else { lume::HEADER_UNIFIED_H + 4.0 }
+}
+
+fn shadow_pad_l() -> f32 {
+    if nevoa::on() { nevoa::MENU_PAD_L } else { 38.0 }
+}
+
+fn shadow_pad_b() -> f32 {
+    if nevoa::on() { nevoa::MENU_PAD_B } else { 52.0 }
+}
+
+fn max_pad_t() -> f32 {
+    (card_top() + 1.0) - SURF_TOP as f32
+}
+
+fn surf_w() -> u32 {
+    (shadow_pad_l() + menu_w() + SHADOW_PAD_R) as u32
+}
 
 /// `libcosmic`'s `ApplicationExt::view_main` wraps the window content in a
 /// 1 px border container when unmaximized and 0 px when maximized.
@@ -79,49 +100,52 @@ pub(crate) struct PopupPlacement {
 pub(crate) fn popup_placement(win_size: Size, maximized: bool) -> PopupPlacement {
     let inset = window_frame_inset(maximized);
     let right_clip = focus_border_inset(maximized);
-    // Keep `surf_right` (and therefore `surf_left = surf_right - SURF_W`)
+    // Keep `surf_right` (and therefore `surf_left = surf_right - surf_w()`)
     // even so `surf_left * scale` lands on an exact physical pixel at 1.5x,
     // stopping before the compositor's focus border on unmaximized windows so
     // the card's shadow never overlaps the focus ring.
-    let surf_right = ((win_size.width.floor() as i32 - right_clip) & !1).max(SURF_W as i32);
-    let surf_left = surf_right - SURF_W as i32;
-    let card_left = (win_size.width - inset - CARD_RIGHT_MARGIN - MENU_W).max(surf_left as f32);
-    let pad_l = (card_left - surf_left as f32).clamp(0.0, SURF_W as f32 - MENU_W);
-    let pad_r = (SURF_W as f32 - pad_l - MENU_W).max(0.0);
-    let pad_t = (CARD_TOP + inset - SURF_TOP as f32).max(0.0);
+    let surf_right = ((win_size.width.floor() as i32 - right_clip) & !1).max(surf_w() as i32);
+    let surf_left = surf_right - surf_w() as i32;
+    let card_left = (win_size.width - inset - CARD_RIGHT_MARGIN - menu_w()).max(surf_left as f32);
+    let pad_l = (card_left - surf_left as f32).clamp(0.0, surf_w() as f32 - menu_w());
+    let pad_r = (surf_w() as f32 - pad_l - menu_w()).max(0.0);
+    let pad_t = (card_top() + inset - SURF_TOP as f32).max(0.0);
     PopupPlacement { surf_right, surf_top: SURF_TOP, pad_l, pad_r, pad_t }
 }
 
-/// Exact logical height of the menu card for `pane_count` panes, taking the
+/// Exact logical height of the menu card for `shape`, taking the
 /// active UI text scale (`Style::Subheadline`) into account.
-pub(crate) fn card_height(pane_count: usize) -> f32 {
+pub(crate) fn card_height(shape: Shape) -> f32 {
+    if nevoa::on() {
+        return nevoa::menu_height(shape);
+    }
     let sub_lh = lume_ui::text::Style::Subheadline.line_height();
     // Container padding (5 + 5 = 10) + 4 top rows (104) + divider (9) +
-    // "Aparência" label (2 + 3 + sub_lh) + segmented control (30) +
+    // "Appearance" label (2 + 3 + sub_lh) + segmented control (30) +
     // zoom row (30) + divider (9) + 2 bottom rows (52) + 10 gaps (10)
     // = 259 + sub_lh. Multi-pane adds 2 rows (52) + 2 gaps (2) = +54.
-    let base = if pane_count > 1 { 313.0 } else { 259.0 };
+    let base = if shape.panes { 313.0 } else { 259.0 };
     base + sub_lh
 }
 
 /// Logical `(width, height)` of the `xdg_popup` surface, both multiples of 4.
-pub(crate) fn popup_surface_size(pane_count: usize) -> (u32, u32) {
-    let raw_h = (MAX_PAD_T + card_height(pane_count) + SHADOW_PAD_B).ceil() as u32;
+pub(crate) fn popup_surface_size(shape: Shape) -> (u32, u32) {
+    let raw_h = (max_pad_t() + card_height(shape) + shadow_pad_b()).ceil() as u32;
     let h = raw_h.div_ceil(4) * 4;
-    (SURF_W, h)
+    (surf_w(), h)
 }
 
 /// Builds the `xdg_positioner` anchoring the menu popup to the top-right of the
 /// main window, stopping before the focus border when unmaximized.
 pub(crate) fn popup_positioner(
     win_size: Size,
-    pane_count: usize,
+    shape: Shape,
     maximized: bool,
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner {
     use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
     use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner;
 
-    let (w, h) = popup_surface_size(pane_count);
+    let (w, h) = popup_surface_size(shape);
     let wf = w as f32;
     let hf = h as f32;
     let place = popup_placement(win_size, maximized);
@@ -139,9 +163,9 @@ pub(crate) fn popup_positioner(
     }
 }
 
-pub(crate) fn popup_card_zone(win_size: Size, pane_count: usize, maximized: bool) -> Rectangle {
+pub(crate) fn popup_card_zone(win_size: Size, shape: Shape, maximized: bool) -> Rectangle {
     let place = popup_placement(win_size, maximized);
-    Rectangle::new(Point::new(place.pad_l, place.pad_t), Size::new(MENU_W, card_height(pane_count).ceil()))
+    Rectangle::new(Point::new(place.pad_l, place.pad_t), Size::new(menu_w(), card_height(shape).ceil()))
 }
 
 /// Builds `SctkPopupSettings` anchoring the menu card at the exact position it
@@ -155,13 +179,13 @@ pub(crate) fn popup_settings(
     parent: window::Id,
     popup_id: window::Id,
     win_size: Size,
-    pane_count: usize,
+    shape: Shape,
     maximized: bool,
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings {
     use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings;
 
-    let positioner = popup_positioner(win_size, pane_count, maximized);
-    let card_zone = popup_card_zone(win_size, pane_count, maximized);
+    let positioner = popup_positioner(win_size, shape, maximized);
+    let card_zone = popup_card_zone(win_size, shape, maximized);
     SctkPopupSettings {
         parent,
         id: popup_id,
@@ -178,10 +202,10 @@ pub(crate) fn popup_settings(
 pub(crate) fn reposition_popup_task(
     popup_id: window::Id,
     win_size: Size,
-    pane_count: usize,
+    shape: Shape,
     maximized: bool,
 ) -> Task<Message> {
-    let positioner = popup_positioner(win_size, pane_count, maximized);
+    let positioner = popup_positioner(win_size, shape, maximized);
     cosmic::iced::platform_specific::shell::commands::popup::reposition(popup_id, positioner)
 }
 
@@ -199,9 +223,20 @@ pub enum MenuNav {
     Activate,
 }
 
+/// What some of the menu's rows are there for, and so how tall it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// There are several panes.
+    pub panes: bool,
+    /// The pane in use has several tabs. Only told in the set `nevoa`: the
+    /// other's menu has no row for them.
+    pub tabs: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuItem {
+pub(crate) enum MenuItem {
     TabNew,
+    TabClose,
     SplitVertical,
     SplitHorizontal,
     Find,
@@ -214,13 +249,15 @@ enum MenuItem {
 }
 
 impl MenuItem {
-    fn message(self) -> Message {
+    pub(crate) fn message(self) -> Message {
         match self {
             Self::TabNew => Message::FromMenu(Box::new(Message::TabNew)),
             Self::SplitVertical => Message::FromMenu(Box::new(Message::PaneSplit(pane_grid::Axis::Vertical))),
             Self::SplitHorizontal => Message::FromMenu(Box::new(Message::PaneSplit(pane_grid::Axis::Horizontal))),
             Self::Find => Message::FromMenu(Box::new(Message::Find(true))),
             Self::PaneToggleMaximized => Message::FromMenu(Box::new(Message::PaneToggleMaximized)),
+            Self::TabClose => Message::FromMenu(Box::new(Message::TabClose(None))),
+            Self::PaneClose if nevoa::on() => Message::FromMenu(Box::new(Message::PaneClose)),
             Self::PaneClose => Message::FromMenu(Box::new(Message::TabClose(None))),
             Self::Theme(theme) => Message::Prefs(PrefsMsg::AppTheme(theme)),
             Self::Zoom(step) => Message::Zoom(step),
@@ -230,10 +267,15 @@ impl MenuItem {
     }
 }
 
-fn menu_items(pane_count: usize) -> Vec<MenuItem> {
+fn menu_items(shape: Shape) -> Vec<MenuItem> {
     let mut items = vec![MenuItem::TabNew, MenuItem::SplitVertical, MenuItem::SplitHorizontal, MenuItem::Find];
-    if pane_count > 1 {
+    if shape.panes {
         items.push(MenuItem::PaneToggleMaximized);
+    }
+    if shape.tabs {
+        items.push(MenuItem::TabClose);
+    }
+    if shape.panes {
         items.push(MenuItem::PaneClose);
     }
     items.extend([
@@ -299,8 +341,8 @@ pub(crate) fn menu_nav_key(key: &Key, modifiers: Modifiers) -> Option<MenuNav> {
     }
 }
 
-fn step_menu_focus(current: Option<usize>, nav: MenuNav, pane_count: usize, active_theme: AppTheme) -> Option<usize> {
-    let items = menu_items(pane_count);
+fn step_menu_focus(current: Option<usize>, nav: MenuNav, shape: Shape, active_theme: AppTheme) -> Option<usize> {
+    let items = menu_items(shape);
     let len = items.len();
     if len == 0 {
         return None;
@@ -445,7 +487,7 @@ fn build_menu_card<'a>(
     config: &shortcuts::ShortcutsConfig,
     theme: AppTheme,
     accent: Color,
-    pane_count: usize,
+    shape: Shape,
     is_maximized: bool,
     zoom_pct: i32,
     focused_item: Option<MenuItem>,
@@ -471,46 +513,45 @@ fn build_menu_card<'a>(
     };
 
     let item = |kind: MenuItem, glyph: icon::Handle, label: &'static str, action: Option<KeyBindAction>| {
-        let raw = action.map(|a| prefs::accel(config, a)).unwrap_or_default();
-        let first = raw.split(", ").next().unwrap_or("");
-        let accel = compact_accel(first);
+        let accel = action.and_then(|a| prefs::keys(config, a).into_iter().next()).unwrap_or_default();
         mac_row(glyph, label, accel, fg, fg_icon, accent, focused_item == Some(kind), kind.message())
     };
 
     let mut items: Vec<Element<'a, Message>> = vec![
-        item(MenuItem::TabNew, lume::icons::add(), "Nova aba", Some(KeyBindAction::TabNew)),
+        item(MenuItem::TabNew, lume::icons::add(), "New Tab", Some(KeyBindAction::TabNew)),
         item(
             MenuItem::SplitVertical,
             lume::icons::split(),
-            "Dividir à direita",
+            "Split Right",
             Some(KeyBindAction::PaneSplitVertical),
         ),
         item(
             MenuItem::SplitHorizontal,
             lume::icons::split_h(),
-            "Dividir abaixo",
+            "Split Down",
             Some(KeyBindAction::PaneSplitHorizontal),
         ),
-        item(MenuItem::Find, lume::icons::find(), "Buscar no painel…", Some(KeyBindAction::Find)),
+        item(MenuItem::Find, lume::icons::find(), "Find in Pane…", Some(KeyBindAction::Find)),
     ];
 
-    if pane_count > 1 {
+    if shape.panes {
         items.push(item(
             MenuItem::PaneToggleMaximized,
             if is_maximized { lume::icons::restore() } else { lume::icons::maximize() },
-            if is_maximized { "Restaurar layout" } else { "Expandir painel" },
+            if is_maximized { "Restore Layout" } else { "Expand Pane" },
             Some(KeyBindAction::PaneToggleMaximized),
         ));
         items.push(item(
             MenuItem::PaneClose,
             lume::icons::close(),
-            "Fechar painel",
-            Some(KeyBindAction::TabClose),
+            "Close Pane",
+            // Its keys would be the tab's: Ctrl+Shift+W closes that.
+            None,
         ));
     }
 
     let sec_label: Element<'a, Message> = widget::container(
-        lume_ui::text::emphasized("Aparência", lume_ui::text::Style::Subheadline)
+        lume_ui::text::emphasized("Appearance", lume_ui::text::Style::Subheadline)
             .class(cosmic::style::Text::Color(fg_sec)),
     )
     .padding(Padding { top: 2.0, right: 9.0, bottom: 3.0, left: 9.0 })
@@ -533,15 +574,15 @@ fn build_menu_card<'a>(
         appearance,
         zoom,
         mac_divider(is_dark),
-        item(MenuItem::Prefs, lume::icons::prefs(), "Configurações…", Some(KeyBindAction::Settings)),
-        item(MenuItem::Shortcuts, icon_keyboard(), "Atalhos de teclado", None),
+        item(MenuItem::Prefs, lume::icons::prefs(), "Settings…", Some(KeyBindAction::Settings)),
+        item(MenuItem::Shortcuts, icon_keyboard(), "Keyboard Shortcuts", None),
     ]);
 
     let content = widget::column::with_children(items).spacing(1);
     let MenuCard { bg, border: border_col, shadow: shadow_col, .. } = card;
 
     widget::container(content)
-        .width(Length::Fixed(MENU_W))
+        .width(Length::Fixed(HOJE_W))
         .padding(5)
         .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
             background: Some(Background::Color(bg)),
@@ -604,14 +645,20 @@ pub(crate) fn menu_card(chrome: &lume::TermChrome, alpha: f32, popup_opacity: Op
 ///   pixel-snapped, zero bounce, opacity `p^0.75`.
 /// - Close (110 ms): pure dissolve (opacity `1 -> 0`, subtle `0.985` scale,
 ///   zero slide-up).
-fn menu_motion_params(p: f32, opening: bool, pane_count: usize) -> (f32, f32, Vector) {
+fn menu_motion_params(p: f32, opening: bool, shape: Shape) -> (f32, f32, Vector) {
     if opening && p >= 0.999 {
         return (1.0, 1.0, Vector::ZERO);
     }
     if opening {
-        let est_h: f32 = if pane_count > 1 { 318.0 } else { 264.0 };
+        let est_h: f32 = if nevoa::on() {
+            card_height(shape)
+        } else if shape.panes {
+            318.0
+        } else {
+            264.0
+        };
         let s = 0.94 + 0.06 * p;
-        let dx = ((1.0 - s) * (MENU_W * 0.45)).round();
+        let dx = ((1.0 - s) * (menu_w() * 0.45)).round();
         let dy = (-(1.0 - s) * (est_h * 0.45) - 4.0 * (1.0 - p)).round();
         (p.powf(0.75).clamp(0.0, 1.0), s, Vector::new(dx, dy))
     } else {
@@ -627,21 +674,21 @@ const MIN_OPEN_SURFACE_OPACITY: f32 = 1.0 / 255.0;
 
 /// Builds the `lume_surface_motion_v1` pose equivalent to `widget::motion`
 /// around the menu card's center inside the popup surface.
-fn menu_surface_look(anim: Option<lume_ui::Anim>, pane_count: usize, place: PopupPlacement) -> SurfaceLook {
+fn menu_surface_look(anim: Option<lume_ui::Anim>, shape: Shape, place: PopupPlacement) -> SurfaceLook {
     let (p, opening) = match anim {
         Some(a) => (a.value(), a.opening()),
         None => (1.0, true),
     };
-    let (opacity, scale, offset) = menu_motion_params(p, opening, pane_count);
+    let (opacity, scale, offset) = menu_motion_params(p, opening, shape);
     let opacity = if opening { opacity.max(MIN_OPEN_SURFACE_OPACITY) } else { opacity };
-    let origin = Point::new(place.pad_l + MENU_W * 0.5, place.pad_t + card_height(pane_count) * 0.5);
+    let origin = Point::new(place.pad_l + menu_w() * 0.5, place.pad_t + card_height(shape) * 0.5);
     SurfaceLook::new().opacity(opacity).scale(scale, origin).offset(offset)
 }
 
 /// Invisible resting pose for a parked `xdg_popup` surface (`opacity = 0`),
 /// where `lume-comp` omits all render elements until the next open.
-fn menu_parked_look(pane_count: usize, place: PopupPlacement) -> SurfaceLook {
-    let origin = Point::new(place.pad_l + MENU_W * 0.5, place.pad_t + card_height(pane_count) * 0.5);
+fn menu_parked_look(shape: Shape, place: PopupPlacement) -> SurfaceLook {
+    let origin = Point::new(place.pad_l + menu_w() * 0.5, place.pad_t + card_height(shape) * 0.5);
     SurfaceLook::new().opacity(0.0).scale(0.985, origin).offset(Vector::ZERO)
 }
 
@@ -680,6 +727,11 @@ fn step_menu_frame(
 }
 
 impl App {
+    pub(crate) fn menu_shape(&self) -> Shape {
+        let tabs = self.pane_model.active().map_or(0, |tabs| tabs.iter().count());
+        Shape { panes: self.pane_model.panes.panes.len() > 1, tabs: nevoa::on() && tabs > 1 }
+    }
+
     pub(crate) fn menu_closing(&self) -> bool {
         self.menu_anim.is_some_and(|a| !a.opening())
     }
@@ -693,9 +745,9 @@ impl App {
         let Some(parent) = self.core.main_window_id() else {
             return Task::none();
         };
-        let pane_count = self.pane_model.panes.panes.len();
+        let shape = self.menu_shape();
         let maximized = self.core.window.is_maximized;
-        let mut settings = popup_settings(parent, popup_id, self.win_size, pane_count, maximized);
+        let mut settings = popup_settings(parent, popup_id, self.win_size, shape, maximized);
         if parked {
             settings.input_zone = Some(Vec::new());
         }
@@ -703,9 +755,9 @@ impl App {
         if motion::is_supported() {
             let place = popup_placement(self.win_size, maximized);
             let look = if parked {
-                menu_parked_look(pane_count, place)
+                menu_parked_look(shape, place)
             } else {
-                menu_surface_look(self.menu_anim, pane_count, place)
+                menu_surface_look(self.menu_anim, shape, place)
             };
             return Task::batch([open, motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard()]);
         }
@@ -719,7 +771,7 @@ impl App {
         }
         let id = window::Id::unique();
         self.menu_popup = Some(id);
-        self.menu_popup_multi_pane = self.pane_model.panes.panes.len() > 1;
+        self.menu_popup_shape = self.menu_shape();
         self.menu_popup_ready = false;
         self.menu_popup_maximized = self.core.window.is_maximized;
         self.spawn_menu_popup(id, true)
@@ -735,9 +787,9 @@ impl App {
                 self.menu_anim = Some(lume_ui::Anim::open(OPEN_MS));
                 cosmic::iced::runtime::window::changed(Some(id));
                 if motion::is_supported() {
-                    let pane_count = self.pane_model.panes.panes.len();
+                    let shape = self.menu_shape();
                     let place = popup_placement(self.win_size, self.core.window.is_maximized);
-                    let look = menu_surface_look(self.menu_anim, pane_count, place);
+                    let look = menu_surface_look(self.menu_anim, shape, place);
                     return motion::surface_motion(id, Motion::to(look).with_frame()).discard();
                 }
                 return Task::none();
@@ -748,16 +800,15 @@ impl App {
     }
 
     pub(crate) fn reposition_menu_popup(&self, popup_id: window::Id) -> Task<Message> {
-        let pane_count = self.pane_model.panes.panes.len();
-        reposition_popup_task(popup_id, self.win_size, pane_count, self.core.window.is_maximized)
+        let shape = self.menu_shape();
+        reposition_popup_task(popup_id, self.win_size, shape, self.core.window.is_maximized)
     }
 
     pub(crate) fn sync_menu_popup_layout(&mut self) -> Task<Message> {
-        let pane_count = self.pane_model.panes.panes.len();
-        let multi_pane = pane_count > 1;
+        let shape = self.menu_shape();
         if let Some(old_id) = self.menu_popup {
-            if self.menu_popup_multi_pane != multi_pane {
-                self.menu_popup_multi_pane = multi_pane;
+            if self.menu_popup_shape != shape {
+                self.menu_popup_shape = shape;
                 self.menu_popup_ready = false;
                 self.menu_popup_maximized = self.core.window.is_maximized;
                 let close_old = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(old_id);
@@ -768,9 +819,9 @@ impl App {
             }
             if self.menu_popup_maximized != self.core.window.is_maximized {
                 self.menu_popup_maximized = self.core.window.is_maximized;
-                let reposition = reposition_popup_task(old_id, self.win_size, pane_count, self.menu_popup_maximized);
+                let reposition = reposition_popup_task(old_id, self.win_size, shape, self.menu_popup_maximized);
                 if self.menu_active() {
-                    let card_zone = popup_card_zone(self.win_size, pane_count, self.menu_popup_maximized);
+                    let card_zone = popup_card_zone(self.win_size, shape, self.menu_popup_maximized);
                     let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                         old_id,
                         Some(vec![card_zone]),
@@ -788,38 +839,50 @@ impl App {
             cosmic::iced::runtime::window::changed(None);
             return Task::none();
         }
-        let pane_count = self.pane_model.panes.panes.len();
+        let shape = self.menu_shape();
         if nav == MenuNav::Activate {
-            let items = menu_items(pane_count);
+            let items = menu_items(shape);
             if let Some(item) = self.menu_focus.and_then(|idx| items.get(idx).copied()) {
                 return self.update_body(item.message());
             }
             cosmic::iced::runtime::window::changed(None);
             return Task::none();
         }
-        self.menu_focus = step_menu_focus(self.menu_focus, nav, pane_count, self.config.app_theme);
+        self.menu_focus = step_menu_focus(self.menu_focus, nav, shape, self.config.app_theme);
         cosmic::iced::runtime::window::changed(self.menu_popup);
         Task::none()
     }
 
     pub(crate) fn menu_popup_view(&self, chrome: lume::TermChrome) -> Element<'_, Message> {
         let config = shortcuts::ShortcutsConfig::new(self.config.shortcuts_custom.clone());
-        let pane_count = self.pane_model.panes.panes.len();
-        let focused_item = self.menu_focus.and_then(|idx| menu_items(pane_count).get(idx).copied());
-        let card = build_menu_card(
-            &config,
-            self.config.app_theme,
-            self.look.accent,
-            pane_count,
-            self.pane_model.panes.maximized().is_some(),
-            self.zoom_percent(),
-            focused_item,
-            // The shell's menus' opacity and the popups' material, kept live by
-            // `lume_ui::theme::subscription`.
-            // `look.dark` is the shell's theme (lume_ui::theme), the tone
-            // lume-comp tints this popup in.
-            menu_card(&chrome, self.look.card.bg.a, self.look.popup_opacity, self.look.dark),
-        );
+        let shape = self.menu_shape();
+        let focused_item = self.menu_focus.and_then(|idx| menu_items(shape).get(idx).copied());
+        let maximized = self.pane_model.panes.maximized().is_some();
+        let card = if nevoa::on() {
+            let more = nevoa::More {
+                theme: self.config.app_theme,
+                shape,
+                maximized,
+                zoom: self.zoom_percent(),
+                focused: focused_item,
+            };
+            nevoa::more_menu(&config, more, self.look.popup_look(self.look.popup_tone())).view()
+        } else {
+            build_menu_card(
+                &config,
+                self.config.app_theme,
+                self.look.accent,
+                shape,
+                maximized,
+                self.zoom_percent(),
+                focused_item,
+                // The shell's menus' opacity and the popups' material, kept live by
+                // `lume_ui::theme::subscription`.
+                // `look.dark` is the shell's theme (lume_ui::theme), the tone
+                // lume-comp tints this popup in.
+                menu_card(&chrome, self.look.card.bg.a, self.look.popup_opacity, self.look.dark),
+            )
+        };
 
         // When `lume_surface_motion_v1` is available, the card stays static at
         // rest in its popup buffer so `keeps_frames` skips GPU redraws on every
@@ -835,7 +898,7 @@ impl App {
             if opening && p >= 0.999 {
                 card
             } else {
-                let (opacity, scale, offset) = menu_motion_params(p, opening, pane_count);
+                let (opacity, scale, offset) = menu_motion_params(p, opening, shape);
                 widget::motion(card).opacity(opacity).scale(scale).offset(offset).into()
             }
         };
@@ -868,7 +931,7 @@ impl App {
                 }
                 MenuCloseEnd::Park(popup_id) => {
                     let place = popup_placement(self.win_size, self.core.window.is_maximized);
-                    let look = menu_parked_look(self.pane_model.panes.panes.len(), place);
+                    let look = menu_parked_look(self.menu_shape(), place);
                     let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                         popup_id,
                         Some(Vec::new()),
@@ -880,7 +943,7 @@ impl App {
         }
         if can_park && let Some(popup_id) = self.menu_popup {
             let place = popup_placement(self.win_size, self.core.window.is_maximized);
-            let look = menu_surface_look(self.menu_anim, self.pane_model.panes.panes.len(), place);
+            let look = menu_surface_look(self.menu_anim, self.menu_shape(), place);
             return motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
         }
         Task::none()
@@ -888,23 +951,22 @@ impl App {
 
     pub(crate) fn menu_set(&mut self, open: bool) -> Task<Message> {
         if open && !self.menu_active() {
-            let pane_count = self.pane_model.panes.panes.len();
-            let multi_pane = pane_count > 1;
+            let shape = self.menu_shape();
             let maximized = self.core.window.is_maximized;
             self.menu = true;
             self.menu_focus = None;
             self.menu_anim = Some(lume_ui::Anim::open(OPEN_MS));
             self.menu_popup_maximized = maximized;
             if let Some(existing) = self.menu_popup {
-                if self.menu_popup_multi_pane == multi_pane {
-                    let card_zone = popup_card_zone(self.win_size, pane_count, maximized);
+                if self.menu_popup_shape == shape {
+                    let card_zone = popup_card_zone(self.win_size, shape, maximized);
                     let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                         existing,
                         Some(vec![card_zone]),
                     );
                     if motion::is_supported() {
                         let place = popup_placement(self.win_size, maximized);
-                        let look = menu_surface_look(self.menu_anim, pane_count, place);
+                        let look = menu_surface_look(self.menu_anim, shape, place);
                         let show = motion::surface_motion(existing, Motion::to(look).with_frame()).discard();
                         return Task::batch([zone, show]);
                     }
@@ -913,13 +975,13 @@ impl App {
                 let close_old = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(existing);
                 let id = window::Id::unique();
                 self.menu_popup = Some(id);
-                self.menu_popup_multi_pane = multi_pane;
+                self.menu_popup_shape = shape;
                 self.menu_popup_ready = false;
                 return Task::batch([close_old, self.spawn_menu_popup(id, false)]);
             }
             let id = window::Id::unique();
             self.menu_popup = Some(id);
-            self.menu_popup_multi_pane = multi_pane;
+            self.menu_popup_shape = shape;
             self.menu_popup_ready = false;
             return self.spawn_menu_popup(id, false);
         } else if !open && self.menu_active() {
@@ -932,7 +994,7 @@ impl App {
                 );
                 if motion::is_supported() {
                     let place = popup_placement(self.win_size, self.core.window.is_maximized);
-                    let look = menu_surface_look(self.menu_anim, self.pane_model.panes.panes.len(), place);
+                    let look = menu_surface_look(self.menu_anim, self.menu_shape(), place);
                     let step = motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
                     return Task::batch([clear_zone, step]);
                 }
@@ -953,7 +1015,7 @@ impl App {
         if motion::is_supported() {
             if let Some(popup_id) = self.menu_popup {
                 let place = popup_placement(self.win_size, self.core.window.is_maximized);
-                let look = menu_parked_look(self.pane_model.panes.panes.len(), place);
+                let look = menu_parked_look(self.menu_shape(), place);
                 let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                     popup_id,
                     Some(Vec::new()),
@@ -969,25 +1031,6 @@ impl App {
             .map(cosmic::iced::platform_specific::shell::commands::popup::destroy_popup)
             .unwrap_or_else(Task::none)
     }
-}
-
-/// Converts verbose shortcut text like `"Ctrl + Shift + T"` into compact macOS symbols `"⌃⇧T"`.
-fn compact_accel(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len());
-    for part in raw.split('+') {
-        let tok = part.trim();
-        match tok {
-            "Ctrl" | "Control" => out.push('⌃'),
-            "Shift" => out.push('⇧'),
-            "Alt" | "Option" => out.push('⌥'),
-            "Super" | "Meta" | "Cmd" => out.push('⌘'),
-            other => out.push_str(other),
-        }
-    }
-    out
 }
 
 fn mac_divider<'a>(is_dark: bool) -> Element<'a, Message> {
@@ -1171,8 +1214,8 @@ fn appearance_segmented<'a>(
     let track = widget::container(
         widget::row::with_children(vec![
             seg("Auto", AppTheme::System),
-            seg("Claro", AppTheme::Light),
-            seg("Escuro", AppTheme::Dark),
+            seg("Light", AppTheme::Light),
+            seg("Dark", AppTheme::Dark),
         ])
         .spacing(2),
     )
@@ -1309,11 +1352,11 @@ fn sym_svg(bytes: &'static [u8]) -> icon::Handle {
     h
 }
 
-fn icon_zoom() -> icon::Handle {
+pub(crate) fn icon_zoom() -> icon::Handle {
     sym_svg(br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M11 8v6M8 11h6M20 20l-3.6-3.6"/></svg>"##)
 }
 
-fn icon_keyboard() -> icon::Handle {
+pub(crate) fn icon_keyboard() -> icon::Handle {
     sym_svg(br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9.5h.01M10 9.5h.01M14 9.5h.01M18 9.5h.01M7 14.5h10"/></svg>"##)
 }
 
@@ -1322,6 +1365,9 @@ mod tests {
     use super::*;
     use crate::layered;
     use cosmic::iced::advanced::widget::tree;
+
+    const ONE: Shape = Shape { panes: false, tabs: false };
+    const SPLIT: Shape = Shape { panes: true, tabs: false };
 
     /// R-F70: with the popups' material the menu's card is the PopupSurface's
     /// (the one lume-comp tints for); without it, the card it always was.
@@ -1423,7 +1469,7 @@ mod tests {
     }
 
     fn menu<'a>() -> Element<'a, Message> {
-        widget::container(lume_ui::text::body("Nova aba")).into()
+        widget::container(lume_ui::text::body("New Tab")).into()
     }
 
     #[test]
@@ -1486,8 +1532,8 @@ mod tests {
         for win_size in [Size::new(1024.0, 768.0), Size::new(1280.0, 762.0), Size::new(1023.0, 762.0), Size::new(420.0, 220.0)] {
             for maximized in [false, true] {
                 let inset = window_frame_inset(maximized);
-                for pane_count in [1, 2] {
-                    let settings = popup_settings(parent, popup, win_size, pane_count, maximized);
+                for shape in [ONE, SPLIT] {
+                    let settings = popup_settings(parent, popup, win_size, shape, maximized);
                     assert!(!settings.grab, "grab must stay false so the 110 ms close dissolve runs");
                     let (w, h) = settings.positioner.size.expect("explicit popup size");
                     assert_eq!(w % 4, 0, "surface width {w} must be a multiple of 4 for fractional scales");
@@ -1513,24 +1559,24 @@ mod tests {
                     // Card position in main-window coordinates must match the in-window menu
                     // (including libcosmic's 1 px view_main border inset when unmaximized).
                     let card_left = surf_left as f32 + z.x;
-                    let card_top = surf_top as f32 + z.y;
-                    let expected_left = win_size.width - inset - CARD_RIGHT_MARGIN - MENU_W;
-                    let expected_top = CARD_TOP + inset;
+                    let card_y = surf_top as f32 + z.y;
+                    let expected_left = win_size.width - inset - CARD_RIGHT_MARGIN - menu_w();
+                    let expected_top = card_top() + inset;
                     assert!(
                         (card_left - expected_left).abs() < 1e-4,
                         "win={win_size:?} max={maximized}: card_left {card_left} vs {expected_left}"
                     );
                     assert!(
-                        (card_top - expected_top).abs() < 1e-4,
-                        "win={win_size:?} max={maximized}: card_top {card_top} vs {expected_top}"
+                        (card_y - expected_top).abs() < 1e-4,
+                        "win={win_size:?} max={maximized}: card_top {card_y} vs {expected_top}"
                     );
-                    assert!((z.width - MENU_W).abs() < 1e-4);
+                    assert!((z.width - menu_w()).abs() < 1e-4);
 
                     // The `⋯` button center (win_w - 49, 22.5) must lie outside the popup's input_zone.
                     let more_in_popup = Point::new((win_size.width - 49.0) - surf_left as f32, 22.5 - surf_top as f32);
                     assert!(!z.contains(more_in_popup), "popup shadow margin must not intercept clicks on ⋯");
 
-                    // The "Dividir à direita" row center (win_w - 137, 95) must lie inside the input_zone.
+                    // The "Split Right" row center (win_w - 137, 95) must lie inside the input_zone.
                     let split_in_popup = Point::new((win_size.width - 137.0) - surf_left as f32, 95.0 - surf_top as f32);
                     assert!(z.contains(split_in_popup), "menu row must lie inside popup input_zone");
                 }
@@ -1540,6 +1586,10 @@ mod tests {
 
     #[test]
     fn menu_card_layout_fits_inside_popup_input_zone_and_shadow_margins() {
+        // The other set's menu is measured in `nevoa`'s tests.
+        if nevoa::on() {
+            return;
+        }
         use cosmic::iced::core::renderer::Headless;
         let renderer = cosmic::iced::futures::executor::block_on(
             <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia")),
@@ -1548,25 +1598,25 @@ mod tests {
         let config = shortcuts::ShortcutsConfig::new(Default::default());
         let chrome = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
 
-        for pane_count in [1, 2] {
-            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, pane_count, false, 100, None, menu_card(&chrome, 1.0, None, chrome.is_dark));
+        for shape in [ONE, SPLIT] {
+            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, shape, false, 100, None, menu_card(&chrome, 1.0, None, chrome.is_dark));
             let mut tree = Tree::new(card.as_widget());
-            let limits = layout::Limits::new(Size::ZERO, Size::new(MENU_W, 800.0));
+            let limits = layout::Limits::new(Size::ZERO, Size::new(menu_w(), 800.0));
             let node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);
             let sz = node.size();
-            let est = card_height(pane_count);
-            let (_, surf_h) = popup_surface_size(pane_count);
-            assert!((sz.width - MENU_W).abs() < 0.5, "pane_count={pane_count}: width {}", sz.width);
+            let est = card_height(shape);
+            let (_, surf_h) = popup_surface_size(shape);
+            assert!((sz.width - menu_w()).abs() < 0.5, "shape={shape:?}: width {}", sz.width);
             assert!(
                 (sz.height - est).abs() <= 1.0,
-                "pane_count={pane_count}: measured height {} vs estimate {est}",
+                "shape={shape:?}: measured height {} vs estimate {est}",
                 sz.height
             );
             // Bottom shadow extends offset.y (14) + blur_radius (34) = 48 px below the card.
             assert!(
-                MAX_PAD_T + sz.height + 48.0 <= surf_h as f32,
-                "pane_count={pane_count}: bottom shadow clipped ({} + {} + 48 > {surf_h})",
-                MAX_PAD_T,
+                max_pad_t() + sz.height + 48.0 <= surf_h as f32,
+                "shape={shape:?}: bottom shadow clipped ({} + {} + 48 > {surf_h})",
+                max_pad_t(),
                 sz.height
             );
         }
@@ -1620,37 +1670,38 @@ mod tests {
     #[test]
     fn menu_motion_params_and_surface_look_preserve_exact_curve_and_rest_pose() {
         // Opening start (p = 0): 0 opacity, 0.94 scale, top-right anchor + -4 px drop.
-        let (op0, s0, off0) = menu_motion_params(0.0, true, 1);
+        let (op0, s0, off0) = menu_motion_params(0.0, true, ONE);
         assert_eq!(op0, 0.0);
         assert!((s0 - 0.94).abs() < 1e-6);
-        assert_eq!(off0, Vector::new((0.06f32 * MENU_W * 0.45).round(), (-0.06f32 * 264.0 * 0.45 - 4.0).round()));
+        let tall = if nevoa::on() { card_height(ONE) } else { 264.0 };
+        assert_eq!(off0, Vector::new((0.06f32 * menu_w() * 0.45).round(), (-0.06f32 * tall * 0.45 - 4.0).round()));
 
         // Opening midpoint (p = 0.5): opacity = 0.5^0.75.
-        let (op5, s5, _) = menu_motion_params(0.5, true, 2);
+        let (op5, s5, _) = menu_motion_params(0.5, true, SPLIT);
         assert!((op5 - 0.5f32.powf(0.75)).abs() < 1e-6);
         assert!((s5 - 0.97).abs() < 1e-6);
 
         // Rest pose (anim = None): opacity 1.0, scale 1.0, offset 0 around card center.
         let place = popup_placement(Size::new(1024.0, 762.0), false);
-        let rest = menu_surface_look(None, 1, place);
+        let rest = menu_surface_look(None, ONE, place);
         assert_eq!(rest.opacity, Some(1.0));
         assert_eq!(rest.offset, Some(Vector::ZERO));
         let (rs, ro) = rest.scale.expect("scale");
         assert_eq!(rs, 1.0);
-        assert!((ro.x - (place.pad_l + MENU_W * 0.5)).abs() < 1e-4);
-        assert!((ro.y - (place.pad_t + card_height(1) * 0.5)).abs() < 1e-4);
+        assert!((ro.x - (place.pad_l + menu_w() * 0.5)).abs() < 1e-4);
+        assert!((ro.y - (place.pad_t + card_height(ONE) * 0.5)).abs() < 1e-4);
 
         // Close dissolve (p = 0.5): opacity = 0.5, scale = 0.9925, zero offset.
-        let (cop, cs, coff) = menu_motion_params(0.5, false, 1);
+        let (cop, cs, coff) = menu_motion_params(0.5, false, ONE);
         assert!((cop - 0.5).abs() < 1e-6);
         assert!((cs - (0.985 + 0.0075)).abs() < 1e-6);
         assert_eq!(coff, Vector::ZERO);
 
         // Parked pose is completely hidden (opacity 0), while an opening pose
         // stays strictly > 0 so the compositor maps and paces it immediately.
-        let parked = menu_parked_look(1, place);
+        let parked = menu_parked_look(ONE, place);
         assert_eq!(parked.opacity, Some(0.0));
-        let opening_start = menu_surface_look(Some(lume_ui::Anim::open(OPEN_MS)), 1, place);
+        let opening_start = menu_surface_look(Some(lume_ui::Anim::open(OPEN_MS)), ONE, place);
         assert!(opening_start.opacity.is_some_and(|o| o > 0.0));
     }
 
@@ -1665,7 +1716,7 @@ mod tests {
             (Size::new(1280.0, 762.0), true, 1280),
             (Size::new(1024.0, 762.0), false, 1022),
         ] {
-            let task = reposition_popup_task(popup_id, size, 1, maximized);
+            let task = reposition_popup_task(popup_id, size, ONE, maximized);
             let actions: Vec<_> = cosmic::iced::futures::executor::block_on(async {
                 task::into_stream(task).expect("reposition task stream").collect().await
             });
@@ -1689,38 +1740,64 @@ mod tests {
 
     #[test]
     fn tab_tab_enter_and_arrows_navigate_every_menu_control() {
-        // Tab, Tab, Enter matches F20: Nova aba (0) -> Dividir à direita (1) -> PaneSplit(Vertical).
-        for pane_count in [1, 2] {
-            let items = menu_items(pane_count);
-            let f1 = step_menu_focus(None, MenuNav::Next, pane_count, AppTheme::Dark);
+        // Tab, Tab, Enter matches F20: New Tab (0) -> Split Right (1) -> PaneSplit(Vertical).
+        for shape in [ONE, SPLIT] {
+            let items = menu_items(shape);
+            let f1 = step_menu_focus(None, MenuNav::Next, shape, AppTheme::Dark);
             assert_eq!(f1.map(|i| items[i]), Some(MenuItem::TabNew));
-            let f2 = step_menu_focus(f1, MenuNav::Next, pane_count, AppTheme::Dark);
+            let f2 = step_menu_focus(f1, MenuNav::Next, shape, AppTheme::Dark);
             assert_eq!(f2.map(|i| items[i]), Some(MenuItem::SplitVertical));
             assert!(matches!(
                 items[f2.unwrap()].message(),
                 Message::FromMenu(inner) if matches!(*inner, Message::PaneSplit(pane_grid::Axis::Vertical))
             ));
 
-            // Shift+Tab wraps backwards to the last item ("Atalhos de teclado").
-            let back = step_menu_focus(None, MenuNav::Prev, pane_count, AppTheme::Dark);
+            // Shift+Tab wraps backwards to the last item ("Keyboard Shortcuts").
+            let back = step_menu_focus(None, MenuNav::Prev, shape, AppTheme::Dark);
             assert_eq!(back.map(|i| items[i]), Some(MenuItem::Shortcuts));
 
             // ArrowDown enters the Appearance row on the active theme, then Zoom on 100%,
             // and ArrowLeft/ArrowRight cycle horizontally inside those rows.
             let mut f = None;
-            let down_steps = if pane_count > 1 { 7 } else { 5 };
+            let down_steps = if shape.panes { 7 } else { 5 };
             for _ in 0..down_steps {
-                f = step_menu_focus(f, MenuNav::Down, pane_count, AppTheme::Dark);
+                f = step_menu_focus(f, MenuNav::Down, shape, AppTheme::Dark);
             }
             assert_eq!(f.map(|i| items[i]), Some(MenuItem::Theme(AppTheme::Dark)));
-            let f_left = step_menu_focus(f, MenuNav::Left, pane_count, AppTheme::Dark);
+            let f_left = step_menu_focus(f, MenuNav::Left, shape, AppTheme::Dark);
             assert_eq!(f_left.map(|i| items[i]), Some(MenuItem::Theme(AppTheme::Light)));
-            let f_zoom = step_menu_focus(f_left, MenuNav::Down, pane_count, AppTheme::Dark);
+            let f_zoom = step_menu_focus(f_left, MenuNav::Down, shape, AppTheme::Dark);
             assert_eq!(f_zoom.map(|i| items[i]), Some(MenuItem::Zoom(0)));
-            let f_plus = step_menu_focus(f_zoom, MenuNav::Right, pane_count, AppTheme::Dark);
+            let f_plus = step_menu_focus(f_zoom, MenuNav::Right, shape, AppTheme::Dark);
             assert_eq!(f_plus.map(|i| items[i]), Some(MenuItem::Zoom(1)));
             assert!(matches!(items[f_plus.unwrap()].message(), Message::Zoom(1)));
         }
+    }
+
+    /// The measures the menu always had, by hand: what `nevoa` brought in is
+    /// not to move them.
+    #[test]
+    fn in_hoje_the_menu_measures_what_it_did() {
+        if nevoa::on() {
+            return;
+        }
+        let line = lume_ui::text::Style::Subheadline.line_height();
+        assert_eq!((menu_w(), surf_w(), card_top()), (250.0, 300, 50.0));
+        assert_eq!((card_height(ONE), card_height(SPLIT)), (259.0 + line, 313.0 + line));
+        let place = popup_placement(Size::new(1024.0, 762.0), false);
+        assert_eq!((place.surf_right, place.surf_top, place.pad_l, place.pad_r, place.pad_t), (1022, 8, 39.0, 11.0, 43.0));
+    }
+
+    #[test]
+    fn the_tab_s_row_is_there_with_several_tabs_only() {
+        let items = |panes, tabs| menu_items(Shape { panes, tabs });
+        assert!(!items(false, false).contains(&MenuItem::TabClose) && !items(true, false).contains(&MenuItem::TabClose));
+        assert!(items(false, true).contains(&MenuItem::TabClose) && !items(false, true).contains(&MenuItem::PaneClose));
+        assert!(items(true, true).contains(&MenuItem::TabClose) && items(true, true).contains(&MenuItem::PaneClose));
+        // The row says the pane, and in `nevoa` it is the pane.
+        let Message::FromMenu(message) = MenuItem::PaneClose.message() else { panic!() };
+        assert_eq!(matches!(*message, Message::PaneClose), nevoa::on());
+        assert_eq!(matches!(*message, Message::TabClose(None)), !nevoa::on());
     }
 
     #[test]

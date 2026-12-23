@@ -87,7 +87,8 @@ pub fn results(clients: Vec<Value>, query: &str, whose: impl Fn(&str) -> Option<
         } else {
             "(window)"
         };
-        let sub = match (known.is_empty(), ws != 0) {
+        // A title that is the program's name says it already.
+        let sub = match (known.is_empty() || name.to_lowercase() == known.to_lowercase(), ws != 0) {
             (false, true) => format!("{known}  ·  workspace {ws}"),
             (false, false) => known.to_string(),
             (true, true) => format!("workspace {ws}"),
@@ -176,6 +177,8 @@ mod tests {
             client("0x2", "an.unknown.Program", "Notes", 2),
             client("0x3", "org.lumeos.Files", "", 0),
             client("0x4", "an.unknown.Program", "", 0),
+            client("0x5", "org.lumeos.Files", "", 3),
+            client("0x6", "org.lumeos.Files", "files", 4),
         ];
         let said = |q: &str| {
             let text = |r: &Value, k: &str| r[k].as_str().unwrap_or("-").to_string();
@@ -187,12 +190,15 @@ mod tests {
         assert_eq!(every, [
             has("(window)", "", "-"),
             has("Documents", "Files  ·  workspace 1", "/icons/files.png"),
-            has("Files", "Files", "/icons/files.png"),
+            // Its name once, when the title is none or that one.
+            has("Files", "", "/icons/files.png"),
+            has("Files", "workspace 3", "/icons/files.png"),
             has("Notes", "workspace 2", "-"),
+            has("files", "workspace 4", "/icons/files.png"),
         ]);
         // Found by any of the three.
         assert_eq!(said("notes").len(), 1);
-        assert_eq!(said("files").len(), 2);
+        assert_eq!(said("files").len(), 4);
         assert_eq!(said("unknown").len(), 2);
     }
 }

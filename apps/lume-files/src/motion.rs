@@ -347,6 +347,31 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Plate<'_> {
         if let Some(bounds) = rect
             && fade > 0.0
         {
+            if crate::look::nevoa() {
+                let (plate, shadows) = crate::look::raised(fade);
+                let radius = self.radius;
+                for shadow in shadows {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            border: cosmic::iced::Border { radius: radius.into(), ..Default::default() },
+                            shadow,
+                            ..Default::default()
+                        },
+                        cosmic::iced::Color::TRANSPARENT,
+                    );
+                }
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: cosmic::iced::Border { radius: radius.into(), ..Default::default() },
+                        ..Default::default()
+                    },
+                    plate,
+                );
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+                return;
+            }
             // macOS Tahoe Finder sidebar highlight: soft neutral grey pill (icon + label take accent).
             let dark = theme.cosmic().is_dark;
             let color = if dark {
@@ -689,7 +714,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for ItemHighlight<'_> {
         } else {
             None
         };
-        if let Some(color) = bg {
+        if crate::look::nevoa() {
+            let hover = if state.scope == self.scope { state.hover_alpha_now() / HOVER_ALPHA } else { 0.0 };
+            if let Some((fill, border)) = crate::look::item(self.selected, hover) {
+                renderer.fill_quad(
+                    renderer::Quad { bounds, border, snap: true, ..renderer::Quad::default() },
+                    Background::Color(fill),
+                );
+            }
+        } else if let Some(color) = bg {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds,

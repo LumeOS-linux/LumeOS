@@ -13,7 +13,7 @@ use serde_json::json;
 
 use super::Ctx;
 use crate::widgets::{
-    CARD_PAD_H, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, group_flush, hover_bg,
+    CARD_PAD_H, RADIUS_GROUP, card, card_flush, group, group_flush, hover_bg,
     page, row, row_hover_color, select, slider, slider_column, slider_pair_row, slider_row,
     switch_row, text,
 };
@@ -260,7 +260,7 @@ impl Page {
         );
         let chevron = text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal);
         let displays_row_inner = widget::row::with_children(vec![
-            widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into(),
+            crate::widgets::row_strut(),
             widget::container(row(
                 "Multi-Monitor & Shared Edge Zones",
                 Some(edge_summary.into()),
@@ -273,7 +273,7 @@ impl Page {
         .align_y(Alignment::Center);
         let displays_card = card_flush(
             widget::mouse_area(hover_bg(
-                widget::container(displays_row_inner).padding([ROW_PAD, CARD_PAD_H]).width(Length::Fill),
+                widget::container(displays_row_inner).padding([crate::widgets::row_pad(), CARD_PAD_H]).width(Length::Fill),
                 row_hover_color(look),
                 RADIUS_GROUP,
             ))

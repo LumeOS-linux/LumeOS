@@ -17,6 +17,7 @@ use cosmic::widget;
 use cosmic::Element;
 
 use crate::Message;
+use crate::look;
 
 /// The field's (and its suggestions') widest, px.
 pub const MAX_W: f32 = 720.0;
@@ -234,12 +235,13 @@ impl PathEdit {
 
     /// The field, for the header's center.
     pub fn field(&self) -> Element<'_, Message> {
-        let mut input = widget::text_input("Type a path", self.text.as_str())
+        let input = widget::text_input("Type a path", self.text.as_str())
             .id(self.id.clone())
             .on_input(Message::PathInput)
             .on_submit(|_| Message::PathSubmit)
             .on_tab(Message::PathComplete)
             .width(Length::Fill);
+        let mut input = look::field_of(input, self.error);
         if self.error {
             // Style only: no text under the field (the header is 40 px).
             input = input.error("");
@@ -253,6 +255,16 @@ impl PathEdit {
     pub fn list_view(&self) -> Option<Element<'_, Message>> {
         if self.suggestions.is_empty() {
             return None;
+        }
+        if look::nevoa() {
+            use lume_ui::shell::menu;
+            let line = |(i, s): (usize, &Suggestion)| -> menu::Line<'_, Message> {
+                let icon = widget::icon::from_name("folder-symbolic").size(16);
+                menu::item(s.name.clone(), Message::PathPick(i)).icon(icon).into()
+            };
+            // Over the folder, in the window: nothing shows through it.
+            let lines = self.suggestions.iter().enumerate().map(line).collect();
+            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.selected).on_pointer(Message::PathPoint).view());
         }
         let rows = self
             .suggestions
