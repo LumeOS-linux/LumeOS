@@ -624,15 +624,24 @@ fn button_style(bg: Color, fg: Color, radius: f32) -> widget::button::Style {
     s
 }
 
+/// A raised control's plate at rest in the new look.
+pub fn raised_plate(look: &Look) -> Background {
+    plate([look.palette.control.top, look.palette.control.base])
+}
+
+fn plate([top, base]: [Color; 2]) -> Background {
+    let down = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI));
+    Background::Gradient(down.add_stop(0.0, top).add_stop(1.0, base).into())
+}
+
 /// The controls' plate in the new look, for a button whose content is a page's
 /// own: what says a label is `shell::button`.
 fn plate_class(look: &Look, radius: f32) -> cosmic::style::Button {
     let (p, t) = (look.palette, &tokens::now().control);
     let c = p.control;
-    let style = move |[top, base]: [Color; 2], ink: Color, focused: bool| {
-        let down = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI));
-        let mut s = button_style(top, ink, radius);
-        s.background = Some(Background::Gradient(down.add_stop(0.0, top).add_stop(1.0, base).into()));
+    let style = move |colors: [Color; 2], ink: Color, focused: bool| {
+        let mut s = button_style(Color::TRANSPARENT, ink, radius);
+        s.background = Some(plate(colors));
         if focused {
             // The border, unseen, is the gap.
             (s.border_width, s.border_color) = (t.focus_gap, Color::TRANSPARENT);
@@ -1899,7 +1908,12 @@ pub fn tile<'a, M: 'a>(info: &crate::sections::Info, size: f32, radius: f32, dar
 
 pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f32, dark: bool, active: bool) -> Element<'a, M> {
     let tint = Color::from_rgb8((info.tint >> 16) as u8, (info.tint >> 8) as u8, info.tint as u8);
-    let top = crate::look::mix(Color::WHITE, tint, 0.14);
+    // Flat, and of its own colour also on the row in use, in the new look.
+    let (top, active, rim) = if nevoa() {
+        (tint, false, false)
+    } else {
+        (crate::look::mix(Color::WHITE, tint, 0.14), active, dark && !active)
+    };
     let top_rgb = (((top.r * 255.0).round() as u32) << 16)
         | (((top.g * 255.0).round() as u32) << 8)
         | ((top.b * 255.0).round() as u32);
@@ -1913,7 +1927,7 @@ pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f
             .into(),
     };
     Element::new(SvgPlate {
-        plate: squircle_svg(top_rgb, info.tint, active, dark && !active),
+        plate: squircle_svg(top_rgb, info.tint, active, rim),
         size,
         content: widget::container(glyph).center(size).into(),
     })
