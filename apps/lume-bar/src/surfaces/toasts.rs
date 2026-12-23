@@ -425,7 +425,8 @@ impl Overlay for Toasts {
                 &t,
                 Opts {
                     card_w: self.card_w,
-                    loose: alone,
+                    // Open, its cards stand one under another too.
+                    loose: alone && !toast.expanded,
                     count,
                     expanded: false,
                     can_expand: false,
@@ -433,7 +434,8 @@ impl Overlay for Toasts {
                     hovered: !toast.hovered.is_empty(),
                     hover_veil: false,
                     color_copied: copied(toast, latest.id),
-                    stack_hint: None,
+                    // The others are in sight once it opens: no count of them then.
+                    stack_hint: Some((count, (1.0 - expand * 2.2).clamp(0.0, 1.0))),
                 },
                 Msgs {
                     activate: Msg::Activate { key: key.clone(), id: latest.id },
