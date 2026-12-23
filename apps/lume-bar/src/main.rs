@@ -1875,13 +1875,19 @@ mod tests {
         assert!((bar_hairline(op, 0.0).a - 0.10).abs() < 1e-6, "light: black at 10 %");
         assert!(bar_hairline(op, 1.0).a <= ceiling && ceiling < 0.8 * 0.85 * op, "dark: under the ceiling");
         assert!((bar_hairline(1.0, 1.0).a - 0.35).abs() < 1e-6, "an opaque card: the preview's 35 %");
-        // The bar's look on the material: black ink at 86 % on the light glass.
+        // The bar's look on the material: black ink at 86 % on the light
+        // glass; in the new look, the theme's on the tokens' gray.
         let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
         let base = Look::new_with_blur(false, accent, 1.0, true).with_popup_material(Some(op));
         let bar = surfaces::tone::look_for(NAMESPACE, &base).expect("the bar is of the material");
         let g = bar.glass.expect("glass");
-        assert!((g.card.a - op).abs() < 1e-6 && (g.card.r - 246.0 / 255.0).abs() < 1e-3);
-        assert!((bar.fg.a - 0.86).abs() < 1e-3 && bar.fg.r < 0.01);
+        let (gray, ink) = if surfaces::kit::nevoa() {
+            (lume_ui::tokens::now().popup_glass.gray.light, base.fg)
+        } else {
+            (246.0, Color { a: 0.86, ..Color::BLACK })
+        };
+        assert!((g.card.a - op).abs() < 1e-6 && (g.card.r - gray / 255.0).abs() < 1e-3);
+        assert!((bar.fg.a - ink.a).abs() < 1e-3 && (bar.fg.r - ink.r).abs() < 0.01);
     }
 
     /// R-F36 #3: the applets whose cards go over to one another are the bar's
