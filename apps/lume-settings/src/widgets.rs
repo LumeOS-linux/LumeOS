@@ -172,6 +172,76 @@ pub fn group_title_height() -> f32 {
     Form::now().title_top + line_px(scaled_px(FONT_GROUP))
 }
 
+/// `head`, and `tail` right after it: the tail is whole, and it is the head
+/// that gives way when both do not fit. (In a row it is the last ones that do.)
+/// For what is only seen: neither gets events.
+pub fn head_and_tail<'a, M: 'a>(head: impl Into<Element<'a, M>>, tail: impl Into<Element<'a, M>>, gap: f32) -> Element<'a, M> {
+    Element::new(HeadAndTail { parts: [head.into(), tail.into()], gap })
+}
+
+struct HeadAndTail<'a, M> {
+    parts: [Element<'a, M>; 2],
+    gap: f32,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HeadAndTail<'a, M> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.parts.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.parts);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let [head, tail] = &mut self.parts;
+        let max = limits.max();
+        let tail = tail.as_widget_mut().layout(&mut tree.children[1], renderer, &layout::Limits::new(Size::ZERO, max));
+        let left = Size::new((max.width - tail.size().width - self.gap).max(0.0), max.height);
+        let head = head.as_widget_mut().layout(&mut tree.children[0], renderer, &layout::Limits::new(Size::ZERO, left));
+        let (h, t) = (head.size(), tail.size());
+        let height = h.height.max(t.height);
+        layout::Node::with_children(
+            Size::new(h.width + self.gap + t.width, height),
+            vec![
+                head.move_to((0.0, (height - h.height) / 2.0)),
+                tail.move_to((h.width + self.gap, (height - t.height) / 2.0)),
+            ],
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        for ((part, tree), layout) in self.parts.iter().zip(&tree.children).zip(layout.children()) {
+            part.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        for ((part, tree), layout) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            part.as_widget_mut().operate(tree, layout, renderer, operation);
+        }
+    }
+}
+
 /// Words that are others in the new look.
 pub fn said(today: &'static str, new: &'static str) -> &'static str {
     if nevoa() { new } else { today }

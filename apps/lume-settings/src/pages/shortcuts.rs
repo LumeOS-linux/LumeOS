@@ -979,7 +979,7 @@ impl Page {
                 };
                 group_blocks.push(
                     widget::column::with_children(vec![
-                        group_title_owned(g.title().to_string(), look),
+                        group_title_owned(shown_title(g.title()), look),
                         card_pad(card_body, 14.0, look),
                     ])
                     .spacing(GROUP_TITLE_GAP)
@@ -1195,29 +1195,42 @@ impl Page {
 
 // ─── Row & UI Helpers ────────────────────────────────────────────────────────
 
+/// A group's title as it is shown: the bindings file writes them in capitals,
+/// which stay their names there; the new look writes them as the others.
+fn shown_title(title: &str) -> String {
+    if !widgets::nevoa() || title.chars().any(char::is_lowercase) {
+        return title.to_string();
+    }
+    let word = |w: &str| {
+        let mut chars = w.chars();
+        chars.next().map_or_else(String::new, |c| format!("{c}{}", chars.as_str().to_lowercase()))
+    };
+    title.split(' ').map(word).collect::<Vec<_>>().join(" ")
+}
+
 fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'a, Msg> {
-    let mut left_top = widget::row::with_capacity(4)
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .push(
-            text::<Msg>(entry.title.clone(), 13.0, look.fg, Weight::Medium)
-                .wrapping(Wrapping::None)
-                .ellipsize(ONE_LINE),
-        );
-
+    let name = text::<Msg>(entry.title.clone(), 13.0, look.fg, Weight::Medium)
+        .wrapping(Wrapping::None)
+        .ellipsize(ONE_LINE);
+    let mut marks: Vec<Element<'a, Msg>> = Vec::new();
     if entry.repeating {
-        left_top = left_top.push(crate::icons::glyph("repeat", 11.5, look.fg_subtle));
+        marks.push(crate::icons::glyph("repeat", 11.5, look.fg_subtle));
     }
-
     if entry.custom {
-        left_top = left_top.push(inline_tag("Custom", look.accent, look));
+        marks.push(inline_tag("Custom", look.accent, look));
     } else if entry.modified {
-        left_top = left_top.push(inline_tag("Modified", look.accent, look));
+        marks.push(inline_tag("Modified", look.accent, look));
     }
+    let left_top: Element<'a, Msg> = if marks.is_empty() {
+        name.into()
+    } else {
+        let marks = widget::row::with_children(marks).spacing(6).align_y(Alignment::Center);
+        widgets::head_and_tail(name, marks, 6.0)
+    };
 
     let left_col: Element<'a, Msg> = if entry.custom && entry.action != entry.title {
         widget::column::with_children(vec![
-            left_top.into(),
+            left_top,
             text::<Msg>(entry.action.clone(), 11.0, look.fg_subtle, Weight::Normal)
                 .wrapping(Wrapping::None)
                 .ellipsize(ONE_LINE)
@@ -1227,7 +1240,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
         .into()
     } else if entry.modified && !entry.original_keys.is_empty() {
         widget::column::with_children(vec![
-            left_top.into(),
+            left_top,
             text::<Msg>(format!("Default: {}", entry.original_keys), 11.0, look.fg_subtle, Weight::Normal)
                 .wrapping(Wrapping::None)
                 .ellipsize(ONE_LINE)
@@ -1236,7 +1249,7 @@ fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'
         .spacing(2)
         .into()
     } else {
-        left_top.into()
+        left_top
     };
 
     let pill_label = if is_recording {
@@ -1802,5 +1815,17 @@ fn format_new_action(action_type: usize, target: &str) -> String {
             }
         }
         _ => trimmed.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_title;
+
+    #[test]
+    fn the_files_capitals_are_kept_today_and_read_as_a_title_in_the_new_look() {
+        let new = if crate::widgets::nevoa() { "Applications & Shell" } else { "APPLICATIONS & SHELL" };
+        assert_eq!(shown_title("APPLICATIONS & SHELL"), new);
+        assert_eq!(shown_title("Custom Shortcuts"), "Custom Shortcuts");
     }
 }
