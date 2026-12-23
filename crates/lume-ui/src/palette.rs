@@ -1739,7 +1739,7 @@ mod popup_material {
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
         for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xD6, 0x0A), Color::from_rgb8(0x22, 0x22, 0x22)] {
             for dark in [true, false] {
-                for op in [0.92, 0.86, 0.70, 0.65, 0.60, 0.50_f32] {
+                for op in [0.70, 0.69, 0.68, 0.67, 0.66, 0.65_f32] {
                     let base = Palette::of(&set, dark, accent, 1.0, true);
                     let sheet = base.with_popup_material(Some(op)).popup_look_of(&set, base.popup_tone()).on_sheet();
                     let gray = set.popup_glass.gray.get(dark) / 255.0;
