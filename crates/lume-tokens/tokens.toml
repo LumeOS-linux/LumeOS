@@ -1096,6 +1096,9 @@ radius = 24.0
 [nevoa.shell]
 opacity = 0.86
 
+[nevoa.dock]
+opacity = 0.86
+
 [nevoa.text]
 mono_family = "Adwaita Mono"
 
