@@ -2981,7 +2981,8 @@ pub fn draw<'a, Message>(
         }
 
         // Nothing typed is no width: the placeholder is set back from the end.
-        let placeholder_right = state.align_right && text.is_empty();
+        let text_is_empty = text.is_empty();
+        let placeholder_right = state.align_right && text_is_empty;
         let bounds = Rectangle {
             x: text_bounds.x + alignment_offset - offset,
             y: text_bounds.center_y(),
@@ -3014,10 +3015,11 @@ pub fn draw<'a, Message>(
             wrapping: text::Wrapping::None,
             ellipsize: text::Ellipsize::None,
         };
-        // Large figures are drawn as they are measured, with the size's own
-        // tracking, which `fill_text` has not: the end stays where it is.
+        // lume: what is typed is drawn as it is measured, with the size's own
+        // tracking, which `fill_text` has not: the caret, the selection and a
+        // click are where the letters are, and the end stays where it is.
         let fill = |renderer: &mut crate::Renderer, color, clip| {
-            if state.align_right && !placeholder_right {
+            if !text_is_empty {
                 let middle = (text_bounds.height - state.value.raw().min_height()) / 2.0;
                 let at = Point::new(bounds.x, text_bounds.y + middle);
                 renderer.fill_paragraph(state.value.raw(), at, color, clip);
