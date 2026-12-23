@@ -1408,13 +1408,22 @@ impl Page {
                 .width(Length::Fill)
                 .clip(true)
                 .into(),
-            widgets::small_button(tr("Identificar telas", "Identify Displays"), Some(Msg::IdentifyDisplays), look),
+            Self::table_button(tr("Identificar telas", "Identify Displays"), Msg::IdentifyDisplays, look),
         ];
         if multi {
-            items.push(widgets::small_button(tr("Organizar automaticamente", "Auto-Arrange"), Some(Msg::AutoArrange), look));
-            items.push(widgets::small_button(tr("Arranjo guiado…", "Guided Arrange…"), Some(Msg::StartArrangeWizard), look));
+            items.push(Self::table_button(tr("Organizar automaticamente", "Auto-Arrange"), Msg::AutoArrange, look));
+            items.push(Self::table_button(tr("Arranjo guiado…", "Guided Arrange…"), Msg::StartArrangeWizard, look));
         }
         widget::row::with_children(items).spacing(8).padding([2, 14, 12, 14]).align_y(Alignment::Center).into()
+    }
+
+    /// A button under the table: a small one in the new look.
+    fn table_button<'a>(says: &'static str, sends: Msg, look: &Look) -> Element<'a, Msg> {
+        use lume_ui::shell::button::{Size as Tall, button};
+        if widgets::nevoa() {
+            return button(says, look.palette).size(Tall::Small).on_press(sends).view();
+        }
+        widgets::small_button(says, Some(sends), look)
     }
 
     fn row_c<'a>(
@@ -1423,11 +1432,12 @@ impl Page {
         suffix: Element<'a, Msg>,
         look: &Look,
     ) -> Element<'a, Msg> {
+        let (gap, pad) = if widgets::nevoa() { (1, 0) } else { (2, 4) };
         let mut left = widget::column::with_capacity(2)
-            .spacing(2)
+            .spacing(gap)
             .push(text::<Msg>(title, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW));
         if let Some((s, c)) = sub {
-            left = left.push(text::<Msg>(s, crate::widgets::FONT_SUB, c, crate::widgets::WEIGHT_BODY)).padding([4, 0]);
+            left = left.push(text::<Msg>(s, crate::widgets::FONT_SUB, c, crate::widgets::WEIGHT_BODY)).padding([pad, 0]);
         }
         widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), suffix])
             .spacing(12)
@@ -1442,8 +1452,10 @@ impl Page {
     fn monitor_card<'a>(&'a self, sel: &'a Monitor, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let last = self.sel_is_last_active();
+        // What is to be known and is no loss: red is for those.
+        let notice = if widgets::nevoa() { look.fg_subtle } else { look.palette.danger };
         let enabled_sub = if last {
-            (tr("Não dá para desligar a última tela ativa", "Can't turn off the last active display").to_string(), look.palette.danger)
+            (tr("Não dá para desligar a última tela ativa", "Can't turn off the last active display").to_string(), notice)
         } else if sel.disabled {
             (tr("Tela desligada; as janelas foram para outra", "Display is off — windows moved elsewhere").to_string(), look.fg_subtle)
         } else {
@@ -1514,7 +1526,7 @@ impl Page {
             .then(|| {
             let hz = best.round();
             let t = if pt() { format!("{hz} Hz disponível nesta resolução") } else { format!("{hz} Hz is available at this resolution") };
-            (t, look.palette.danger)
+            (t, notice)
         });
         let cur_label = monitors::rate_label(&sel.mode);
         let rate_idx = self.rate_labels.iter().position(|l| *l == cur_label);
@@ -1568,7 +1580,16 @@ impl Page {
             switch(self.night, Msg::NightLight, look),
             look,
         )];
-        if self.night {
+        if self.night && widgets::nevoa() {
+            rows.push(widgets::slider_row(
+                tr("Temperatura", "Temperature"),
+                None,
+                format!("{} K", self.temp()),
+                widgets::slider(0.0..=1.0, self.intensity, 0.01, Msg::Intensity, None, look),
+                0.0,
+                look,
+            ));
+        } else if self.night {
             let temp = widgets::slider_row(
                 tr("Temperatura", "Temperature"),
                 None,
@@ -1579,6 +1600,9 @@ impl Page {
             );
             rows.push(widgets::fill(look.row_divider, Length::Fill, 1));
             rows.push(temp);
+        }
+        if widgets::nevoa() {
+            return widgets::group(tr("Luz noturna", "Night Light"), card(rows, look), look);
         }
         // The page's 16 spacing and the title's -8 margin: 8 px.
         widgets::group_gap(tr("Luz noturna", "Night Light"), widgets::card_pad(widget::column::with_children(rows).spacing(12), 14.0, look), 8.0, look)
@@ -2748,7 +2772,7 @@ impl Table {
     fn paint(&self, frame: &mut Frame<cosmic::Renderer>, size: Size, pass: art::Pass) {
         let pal = &self.pal;
         if pass == art::Pass::Under {
-            frame.fill(&art::rr(0.0, 0.0, size.width, size.height, 12.0), pal.content);
+            frame.fill(&art::rr(0.0, 0.0, size.width, size.height, 12.0), pal.table());
             art::dots(frame, Rectangle::new(Point::ORIGIN, size), pal);
         }
         // The selected one last, so that its ring is not covered.

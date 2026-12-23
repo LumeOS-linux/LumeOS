@@ -231,6 +231,9 @@ pub struct Palette {
     pub card: Color,
     pub card_edge: Color,
     pub content: Color,
+    /// The new look's table: screens with no bezel on the card itself, and
+    /// what is written on them on its plates.
+    pub new: bool,
 }
 
 impl Palette {
@@ -243,7 +246,12 @@ impl Palette {
             card: look.card_bg,
             card_edge: look.card_edge,
             content: look.content_bg,
+            new: crate::widgets::nevoa(),
         }
+    }
+    /// What the screens are on.
+    pub fn table(&self) -> Color {
+        if self.new { self.card } else { self.content }
     }
     fn bezel(&self) -> Color {
         if self.dark {
@@ -391,6 +399,9 @@ pub fn label(
 
 /// The table under the screens: a dot every 16 px.
 pub fn dots(frame: &mut Frame<cosmic::Renderer>, area: Rectangle, pal: &Palette) {
+    if pal.new {
+        return;
+    }
     let dots = Path::new(|b| {
         let mut x = area.x + 12.0;
         while x < area.x + area.width {
@@ -592,6 +603,42 @@ fn menu_bar(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, corn
     }
 }
 
+/// The Dock at the foot of the main screen.
+fn small_dock(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, pal: &Palette) {
+    let icon = (inner.width * 0.018).clamp(2.5, 7.0);
+    let (pitch, pad) = (icon * 1.3, icon * 0.45);
+    let (w, h) = (pitch * 8.0 - (pitch - icon) + 2.0 * pad, icon + 2.0 * pad);
+    let (x, y) = (inner.x + (inner.width - w) / 2.0, inner.y + inner.height - h - icon * 0.5);
+    frame.fill(&rr(x, y, w, h, h * 0.3), pal.card);
+    for (i, info) in crate::sections::ALL.iter().take(8).enumerate() {
+        let c = info.tint;
+        let c = Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        frame.fill(&rr(x + pad + pitch * i as f32, y + pad, icon, icon, icon * 0.27), c);
+    }
+}
+
+/// The new look's name and mode of a screen, each on a plate of the card's.
+fn name_plates(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, s: &Screen, pal: &Palette) {
+    let (x, y, h) = (inner.x + 6.0, inner.y + mb + 6.0, 19.0);
+    let num = s.num.to_string();
+    let num_w = text_w(&num, 11.0, Weight::Semibold);
+    let w = 7.0 + num_w + 5.0 + text_w(s.label, 11.0, Weight::Semibold) + 8.0;
+    if w >= inner.width - 8.0 {
+        return;
+    }
+    frame.fill(&rr(x, y, w, h, h / 2.0), pal.card);
+    let mid = y + h / 2.0;
+    label(frame, &num, Point::new(x + 7.0, mid), 11.0, pal.accent, Weight::Semibold, Horizontal::Left);
+    label(frame, s.label, Point::new(x + 12.0 + num_w, mid), 11.0, pal.fg, Weight::Semibold, Horizontal::Left);
+    let Some(sub) = s.sub else { return };
+    let w = text_w(sub, 10.0, Weight::Normal) + 15.0;
+    if w < inner.width - 8.0 && inner.height - mb > 50.0 {
+        let y = y + h + 3.0;
+        frame.fill(&rr(x, y, w, 16.0, 8.0), pal.card);
+        label(frame, sub, Point::new(x + 7.0, y + 8.0), 10.0, pal.fg_subtle, Weight::Normal, Horizontal::Left);
+    }
+}
+
 /// One screen in `r`: thin bezel, wallpaper, menu bar on the main one, name.
 pub fn screen(
     frame: &mut Frame<cosmic::Renderer>,
@@ -601,7 +648,7 @@ pub fn screen(
     wall: Option<&Wall>,
     pass: Pass,
 ) {
-    let radius = (r.height * 0.09).min(7.0);
+    let radius = (r.height * 0.09).min(if pal.new { 10.0 } else { 7.0 });
     let inner = Rectangle::new(
         Point::new(r.x + BEZEL, r.y + BEZEL),
         Size::new(r.width - 2.0 * BEZEL, r.height - 2.0 * BEZEL),
@@ -681,6 +728,9 @@ pub fn screen(
     };
     if mb > 0.0 {
         menu_bar(frame, inner, mb, (radius - BEZEL).max(1.5), pal);
+        if pal.new && inner.width > 120.0 {
+            small_dock(frame, inner, pal);
+        }
     }
     // The bezel: an even-odd ring that also covers the thumbnail's corners.
     let ring = Path::new(|b| {
@@ -698,7 +748,10 @@ pub fn screen(
         &ring,
         Fill {
             rule: fill::Rule::EvenOdd,
-            ..Fill::from(if mirror {
+            ..Fill::from(if pal.new {
+                // The gap between a screen and the ring of the chosen one.
+                pal.table()
+            } else if mirror {
                 alpha(pal.bezel(), 0.55)
             } else {
                 pal.bezel()
@@ -708,11 +761,15 @@ pub fn screen(
     let edge = rr(r.x + 0.5, r.y + 0.5, r.width - 1.0, r.height - 1.0, radius);
     if mirror {
         frame.stroke(&edge, dashed(1.5, pal.accent, &[5.0, 4.0]));
-    } else {
+    } else if !pal.new {
         frame.stroke(
             &edge,
             Stroke::default().with_color(pal.rim()).with_width(1.0),
         );
+    }
+    if pal.new {
+        name_plates(frame, inner, mb, s, pal);
+        return;
     }
     // The name, on a numbered chip.
     let white = Color::WHITE;
