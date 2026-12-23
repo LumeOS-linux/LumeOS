@@ -78,20 +78,6 @@ pub struct BookmarkRename {
     pub id: widget::Id,
 }
 
-/// The trash's name in the interface language: GNOME's en_GB translation
-/// says "Wastebasket" (what Nautilus shows the owner), English "Trash".
-pub fn trash_label() -> &'static str {
-    static LABEL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    LABEL.get_or_init(|| {
-        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .find(|v| !v.is_empty())
-            .unwrap_or_default();
-        if locale.starts_with("en_GB") { "Wastebasket" } else { "Trash" }
-    })
-}
-
 /// Does the trash hold anything (Nautilus then shows the full trash icon)?
 pub fn trash_has_items() -> bool {
     dirs::data_dir()
@@ -362,7 +348,7 @@ pub fn sections(
         }
     }
     locations.push(place("Network".into(), "network", Target::Go(network_root())));
-    locations.push(place(trash_label().into(), "trash", Target::Go(Location::Trash)));
+    locations.push(place("Trash".into(), "trash", Target::Go(Location::Trash)));
 
     vec![Section { title: "Favorites", places: favorites }, Section { title: "Locations", places: locations }]
 }
