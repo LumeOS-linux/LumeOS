@@ -11,3 +11,6 @@ lume-ui.workspace = true
 lume-shell-core = { path = "../lume-shell-core" }
 tokio = { version = "1", features = ["sync", "time", "process"] }
 log.workspace = true
+
+[dev-dependencies]
+lume-tokens = { path = "../lume-tokens", features = ["live"] }

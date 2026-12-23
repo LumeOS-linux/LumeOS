@@ -113,7 +113,8 @@ impl Colors {
             accent_soft: palette::over(card, look.accent, if dark { 0.20 } else { 0.14 }),
             danger: look.danger,
             danger_soft: palette::over(surface, look.danger, if dark { 0.14 } else { 0.10 }),
-            warn: look.warn,
+            // Of the card's tone, which over glass is not always the theme's.
+            warn: Palette::of(tokens::now(), dark, look.accent, 1.0, false).warn,
             outline: overlay(surface, 0.14),
             row_veil: overlay(surface, 0.045),
             row_divider,
@@ -151,6 +152,27 @@ impl Colors {
             tile_hover: atop(c.fill, if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }),
             tile_selected_hover: atop(c.fill, c.chosen),
             track_core: c.fill_2,
+        }
+    }
+
+    /// A quiet `ink` on `plate`, laid on the sheet: as near to itself as reads
+    /// there. Today's is as it is.
+    pub fn quiet(&self, ink: Color, plate: Color) -> Color {
+        if self.nevoa { Palette { fg_subtle: ink, ..self.look }.subtle_on(plate) } else { ink }
+    }
+
+    /// The plate of a process under the pointer, in an app that is opened.
+    pub fn process_hover(&self) -> Color {
+        if self.nevoa { self.look.control.fill_2 } else { self.overlay(self.inset_bg, 0.09) }
+    }
+
+    /// What is under a process's words, `hovered` or not: over glass its plate
+    /// lies on the app's.
+    pub fn process_ground(&self, hovered: bool) -> Color {
+        match (hovered, self.nevoa) {
+            (true, true) => atop(self.process_hover(), self.inset_bg),
+            (true, false) => self.process_hover(),
+            (false, _) => self.inset_bg,
         }
     }
 
@@ -220,6 +242,67 @@ impl Colors {
             g: (c.g * factor).min(1.0),
             b: (c.b * factor).min(1.0),
             a: c.a,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lume_ui::palette::{READS, contrast, over};
+
+    fn set(visual: &str) -> lume_tokens::Set {
+        lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set
+    }
+
+    /// The new look on the sheet of a popup, as clear as the drawing's, and
+    /// the sheet over what reads worst under it.
+    fn sheet(dark: bool, accent: Option<Color>) -> (Colors, Color) {
+        let set = set("nevoa");
+        let own = |dark: bool| match set.palette.accent.get(dark) {
+            lume_tokens::Paint::Color { opaque, .. } => tokens::color(opaque),
+            _ => unreachable!(),
+        };
+        let p = Palette::of(&set, dark, accent.unwrap_or(own(dark)), 1.0, true).with_popup_material(Some(0.86));
+        let look = p.popup_look_of(&set, if dark { 1.0 } else { 0.0 }).on_sheet();
+        assert!(look.place == Place::Sheet && look.dark == dark);
+        let bg = look.card.bg;
+        (Colors::new_look(&look), Color { a: 1.0, ..over(if dark { Color::WHITE } else { Color::BLACK }, bg, bg.a) })
+    }
+
+    #[test]
+    fn the_quiet_words_read_on_every_plate() {
+        let blue = Color::from_rgb8(0x00, 0x6E, 0xCE);
+        for (dark, accent) in [(false, None), (true, None), (false, Some(blue)), (true, Some(blue))] {
+            let (c, ground) = sheet(dark, accent);
+            let plates = [
+                ("process", c.process_ground(false)),
+                ("process, pointed at", c.process_ground(true)),
+                ("app", Color::TRANSPARENT),
+                ("app, pointed at", c.row_veil),
+                ("tile", c.card),
+                ("tile, pointed at", c.tile_hover),
+                ("tile in use", c.tile_selected),
+                ("tile in use, pointed at", c.tile_selected_hover),
+            ];
+            for (name, plate) in plates {
+                let under = over(ground, plate, plate.a);
+                for (word, ink) in [("subtle", c.fg_subtle), ("faint", c.fg_faint)] {
+                    let ink = c.quiet(ink, plate);
+                    let ratio = contrast(over(under, ink, ink.a), under);
+                    assert!(ratio >= READS, "{word} on {name}, dark {dark}: {ratio:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn today_a_quiet_ink_is_left_alone() {
+        let set = set("hoje");
+        for dark in [false, true] {
+            let look = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+            let c = Colors { nevoa: false, ..Colors::new_look(&look) };
+            assert_eq!(c.quiet(c.fg_faint, c.process_ground(true)), c.fg_faint);
         }
     }
 }

@@ -644,7 +644,7 @@ impl Vpn {
                 24.0,
                 "None".into(),
                 String::new(),
-                none_selected.then_some(("checkmark_alt", look.accent)),
+                none_selected.then_some(("checkmark_alt", kit::check_ink(look, false))),
                 false,
                 (!self.ts_busy && !none_selected).then_some(Msg::TsSetExitNode(None)),
             ));
@@ -658,7 +658,7 @@ impl Vpn {
                     24.0,
                     node.name.clone(),
                     detail,
-                    selected.then_some(("checkmark_alt", look.accent)),
+                    selected.then_some(("checkmark_alt", kit::check_ink(look, false))),
                     !node.online || self.ts_busy,
                     enabled.then(|| Msg::TsSetExitNode(Some(node.ip.clone()))),
                 ));
@@ -688,7 +688,7 @@ impl Vpn {
                 menu_rows.push(quiet_sub_line(look, msg));
             } else {
                 for node in ts.peers.iter().take(MAX_DEVICES) {
-                    let dot = if node.online { look.accent } else { look.fg_subtle };
+                    let dot = if node.online { kit::check_ink(look, false) } else { look.fg_subtle };
                     let copied = !node.id.is_empty() && self.copied_id == node.id;
                     let detail = if copied { "Copied".to_string() } else { node.ip.clone() };
                     let copy_val = if !node.ip.is_empty() {

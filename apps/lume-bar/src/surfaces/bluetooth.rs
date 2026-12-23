@@ -363,7 +363,7 @@ impl Bluetooth {
             row.trailing(quiet_button(look, "xmark", 12.0, 24.0, ask))
         } else if let Some(charge) = dev.battery.filter(|_| dev.connected) {
             let low = charge <= 15 && !dev.charging;
-            let color = if low { look.danger } else { look.fg_subtle };
+            let color = kit::row_ink(look, if low { look.danger } else { look.fg_subtle }, true);
             row.trailing(figures(format!("{charge}%"), TextStyle::Callout, false, color))
         } else {
             row

@@ -249,7 +249,7 @@ fn metric_tile<'a>(
                     .line_height(line(11.0))
                     .font(medium())
                     .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(colors.fg_subtle)),
+                    .class(cosmic::style::Text::Color(colors.quiet(colors.fg_subtle, hover_bg))),
             )
             .width(Length::Fill)
             .clip(true)
@@ -1260,8 +1260,8 @@ pub fn app_row<'a>(st: AppRowViewState<'a>) -> Element<'a, Msg> {
     };
 
     let fg = if gone { colors.dim_over(row_bg, colors.fg) } else { colors.fg };
-    let fg_subtle = if gone { colors.dim_over(row_bg, colors.fg_subtle) } else { colors.fg_subtle };
-    let fg_faint = if gone { colors.dim_over(row_bg, colors.fg_faint) } else { colors.fg_faint };
+    let quiet = |ink: Color| if gone { colors.dim_over(row_bg, ink) } else { colors.quiet(ink, row_bg) };
+    let (fg_subtle, fg_faint) = (quiet(colors.fg_subtle), quiet(colors.fg_faint));
 
     // App icon (28 × 28) or kind fallback glyph (18 px).
     let app_id = app_id_of(g, st.windows);
@@ -1665,14 +1665,15 @@ fn proc_row<'a>(
     let armed = armed_key == Some(pkey.as_str());
     let hovered = hovered_proc == Some(pkey.as_str());
 
-    let hover_bg = if colors.nevoa { colors.look.control.fill_2 } else { colors.overlay(colors.inset_bg, 0.09) };
-    let row_bg = if hovered { hover_bg } else { colors.inset_bg };
+    let hover_bg = colors.process_hover();
+    let row_bg = colors.process_ground(hovered);
+    let subtle = colors.quiet(colors.fg_subtle, row_bg);
 
     let dim = |c: Color| if ended { colors.dim_over(row_bg, c) } else { c };
-    let name_color = dim(if ending.is_some() { colors.fg_subtle } else { colors.fg });
-    let faint = dim(colors.fg_faint);
-    let cpu_color = dim(if tab == Tab::Memory { colors.fg_subtle } else { colors.fg });
-    let mem_color = dim(if tab == Tab::Memory { colors.fg } else { colors.fg_subtle });
+    let name_color = dim(if ending.is_some() { subtle } else { colors.fg });
+    let faint = dim(colors.quiet(colors.fg_faint, row_bg));
+    let cpu_color = dim(if tab == Tab::Memory { subtle } else { colors.fg });
+    let mem_color = dim(if tab == Tab::Memory { colors.fg } else { subtle });
 
     let mut cells: Vec<Element<'a, Msg>> = Vec::with_capacity(6);
     if p.protected || !p.mine || !group.killable {

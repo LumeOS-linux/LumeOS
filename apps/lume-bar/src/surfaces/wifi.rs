@@ -554,7 +554,7 @@ impl Wifi {
             end.push(kit::icon("lock_fill", 13.0, look.fg_subtle));
         }
         if ap.in_use {
-            end.push(kit::icon("checkmark_alt", 13.5, look.accent));
+            end.push(kit::icon("checkmark_alt", 13.5, kit::check_ink(look, true)));
         }
         if end.is_empty() {
             return row.view();
