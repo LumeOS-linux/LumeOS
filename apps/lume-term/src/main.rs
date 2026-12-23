@@ -360,6 +360,8 @@ pub enum Message {
     MenuClose,
     MenuPrewarm,
     MenuNav(menu::MenuNav),
+    /// The row of the ⋯ menu that the pointer went to, or that it left them.
+    MenuPoint(Option<menu::MenuItem>),
     MenuFrame,
     MenuPopupClosed(iced::window::Id),
     FromMenu(Box<Message>),
@@ -2098,6 +2100,7 @@ impl App {
             }
             Message::MenuPrewarm => return self.menu_prewarm(),
             Message::MenuNav(nav) => return self.menu_nav(nav),
+            Message::MenuPoint(item) => self.menu_point(item),
             Message::MenuFrame => return self.menu_frame(),
             Message::MenuPopupClosed(id) => {
                 if self.menu_popup == Some(id) {
