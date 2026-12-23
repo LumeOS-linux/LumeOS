@@ -30,13 +30,19 @@ fn a_test_does_not_get_the_session() {
     }
 }
 
+/// Asked for when it runs, never `env!`: worktrees that share a target directory share this test
+/// too, and it would try the runner of the one it was compiled in.
+fn runner() -> String {
+    format!("{}/../../scripts/cargo-runner.sh", std::env::var("CARGO_MANIFEST_DIR").expect("run by cargo"))
+}
+
 /// A test that Ctrl+C or a time limit ends leaves no folder behind, and the runner says it was ended.
 /// It does not wait for one that heeds no signal.
 #[test]
 fn an_ended_test_leaves_no_folder() {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
-    let runner = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/cargo-runner.sh");
+    let runner = &runner();
     for (signal, code) in [("INT", 130), ("TERM", 143)] {
         let tmp = std::env::temp_dir().join(format!("lume-runner-{signal}-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -71,7 +77,7 @@ fn an_ended_test_leaves_no_folder() {
 /// A test that never ends is killed with what it started, and does not pass for one that did.
 #[test]
 fn a_test_that_never_ends_is_killed() {
-    let runner = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/cargo-runner.sh");
+    let runner = &runner();
     let tmp = std::env::temp_dir().join(format!("lume-runner-limit-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     // Its child does not heed SIGTERM.
