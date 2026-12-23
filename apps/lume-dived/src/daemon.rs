@@ -10030,8 +10030,9 @@ pub(crate) mod tests {
         // the user lets programs act before it gets its turn, and it is still of before
         shared.lock().await.shut_outside(false);
         drop(held);
-        assert!(answer(&mut lines).await.contains(STOPPED));
-        assert_eq!(inputs(&seen), 0);
+        let said = answer(&mut lines).await;
+        assert_eq!(inputs(&seen), 0, "{said}");
+        assert!(said.contains(STOPPED), "{said}");
     }
 
     #[test]
