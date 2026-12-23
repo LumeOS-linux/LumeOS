@@ -70,6 +70,15 @@ pub(super) fn in_use(look: &Look, alpha: f32) -> (Color, Option<Color>) {
     if look.dark && seen != look.accent { (look.accent, Some(dot(look.fg, look, alpha))) } else { (seen, None) }
 }
 
+/// A mark with a line, drawn at `x`, `y` and `w` by `h`, and how wide the line
+/// is, on an output of `px` pixels per logical one: all on whole pixels, about
+/// the same middle. A line of 1 that is half on a pixel is half its ink.
+pub(super) fn on_grid(x: f32, y: f32, w: f32, h: f32, px: f32) -> (Rectangle, f32) {
+    let side = |v: f32| (v * px).round();
+    let at = |v: f32, long: f32| ((v + long / 2.0) * px - side(long) / 2.0).round() / px;
+    (Rectangle { x: at(x, w), y: at(y, h), width: side(w) / px, height: side(h) / px }, px.round().max(1.0) / px)
+}
+
 /// The room beside the windows' card, which its shadow takes.
 pub(super) fn card_room() -> f32 {
     tokens::now().sheet.shadow_blur

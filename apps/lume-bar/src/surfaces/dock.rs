@@ -2881,11 +2881,20 @@ impl Dock {
                         core::DockPosition::Right => (layer_w - BOTTOM - dot_room() + shape().dot_off - past, main_pos),
                     };
                     if core::minimized(w) {
-                        layers.push(ring(dot_x, dot_y, long, dot));
+                        let (at, line) = if nevoa::on() { nevoa::on_grid(dot_x, dot_y, long, long, px) } else { (Rectangle::new(Point::new(dot_x, dot_y), Size::new(long, long)), 1.0) };
+                        layers.push(ring(at.x, at.y, at.width, line, dot));
                     } else {
                         let (ink, line) = if core::focused(w) { (in_use, outline) } else { (dot, None) };
                         let (dot_w, dot_h) = if pos.is_vertical() { (deep, long) } else { (long, deep) };
-                        layers.push(fill(dot_x, dot_y, dot_w, dot_h, deep / 2.0, ink, line));
+                        let at = Rectangle::new(Point::new(dot_x, dot_y), Size::new(dot_w, dot_h));
+                        let (at, line) = match line {
+                            Some(color) => {
+                                let (at, width) = nevoa::on_grid(dot_x, dot_y, dot_w, dot_h, px);
+                                (at, Some((color, width)))
+                            }
+                            None => (at, None),
+                        };
+                        layers.push(fill(at.x, at.y, at.width, at.height, at.width.min(at.height) / 2.0, ink, line));
                     }
                 }
             }
@@ -3793,10 +3802,10 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
 }
 
 /// A circle's outline at a place of the layer.
-fn ring<'a>(x: f32, y: f32, d: f32, color: Color) -> Element<'a, Msg> {
+fn ring<'a>(x: f32, y: f32, d: f32, line: f32, color: Color) -> Element<'a, Msg> {
     pin(container(widget::Space::new().width(d).height(d)).class(cosmic::style::Container::Custom(Box::new(move |_| {
         container::Style {
-            border: Border { radius: (d / 2.0).into(), width: 1.0, color },
+            border: Border { radius: (d / 2.0).into(), width: line, color },
             ..Default::default()
         }
     }))))
@@ -3806,11 +3815,11 @@ fn ring<'a>(x: f32, y: f32, d: f32, color: Color) -> Element<'a, Msg> {
 }
 
 /// A plain filled rectangle at a place of the layer.
-fn fill<'a>(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color, line: Option<Color>) -> Element<'a, Msg> {
+fn fill<'a>(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color, line: Option<(Color, f32)>) -> Element<'a, Msg> {
     pin(container(widget::Space::new().width(w).height(h)).class(cosmic::style::Container::Custom(Box::new(move |_| {
         container::Style {
             background: Some(color.into()),
-            border: Border { radius: radius.into(), width: line.map_or(0.0, |_| 1.0), color: line.unwrap_or(Color::TRANSPARENT) },
+            border: line.map_or(Border { radius: radius.into(), ..Default::default() }, |(color, width)| Border { radius: radius.into(), width, color }),
             ..Default::default()
         }
     }))))
@@ -4571,6 +4580,28 @@ mod tests {
         for (dark, accent, alpha) in [(true, yellow, 0.86), (true, Color::from_rgb8(0xAB, 0xB1, 0xFF), 0.86), (false, blue, 0.5), (false, yellow, 0.5)] {
             let look = look(dark, accent);
             assert_eq!(nevoa::in_use(&look, alpha), (nevoa::dot(look.accent, &look, alpha), None), "{dark} {accent:?} {alpha}");
+        }
+    }
+
+    /// The thin line of a mark is of whole pixels and on them at any scale: half
+    /// covered at 1.5, it fell to 2.55 to 1 in the photo (F94).
+    #[test]
+    fn a_marks_line_is_on_the_pixels() {
+        for (px, line_px) in [(1.0, 1.0), (1.25, 1.0), (1.5, 2.0), (1.75, 2.0), (2.0, 2.0)] {
+            for (w, h) in [(14.0, 5.0), (5.0, 14.0), (5.0, 5.0)] {
+                for x in [100.0, 100.5, 100.3] {
+                    let (at, line) = nevoa::on_grid(x, 41.0, w, h, px);
+                    let said = format!("{w} by {h} at {x}, scale {px}: {at:?}, {line}");
+                    assert!((line * px - line_px).abs() < 1e-3, "{said}");
+                    for v in [at.x, at.y, at.width, at.height] {
+                        assert!((v * px - (v * px).round()).abs() < 1e-2, "{said}");
+                    }
+                    let off = |a: f32, b: f32| ((a - b) * px).abs();
+                    assert!(off(at.width, w) <= 0.51 && off(at.height, h) <= 0.51, "{said}: its size");
+                    assert!(off(at.center_x(), x + w / 2.0) <= 0.51 && off(at.center_y(), 41.0 + h / 2.0) <= 0.51, "{said}: its middle");
+                    assert!(at.width.min(at.height) - 2.0 * line >= 2.0 / px, "{said}: what is in it");
+                }
+            }
         }
     }
 
