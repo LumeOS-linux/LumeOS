@@ -39,7 +39,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    Actor, Aim, MAX_STEPS, Report, Saw, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
+    Actor, Aim, MAX_STEPS, Presses, Report, Saw, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
     scene_for_lookup, scene_now, shortcut,
 };
 use crate::aim::VisionAimer;
@@ -51,7 +51,7 @@ use crate::eleven_realtime::{
 use crate::glide::Halt;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
-use crate::scene::{Element, Rect, Scene, SceneClient};
+use crate::scene::{About, Element, Rect, Scene, SceneClient};
 use crate::session;
 use crate::trace;
 use crate::usage::credits;
@@ -192,10 +192,14 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
+    /// The user asked for something that is not undone: see [`asks_for_a_deed`].
+    sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     unsettled: Option<(String, Instant)>,
+    /// The last batch ended with a text that its field gave away: one more look follows the answer.
+    pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -334,8 +338,10 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
+            sends: false,
             unsure_text: false,
             unsettled: None,
+            given: None,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -529,6 +535,17 @@ impl SharedState {
         if self.turn_open {
             self.leased_turn = Some(self.turns);
         }
+    }
+
+    /// Whether the next click may send something: the user asked for it, or there is a text that it may send.
+    fn may_send(&self) -> bool {
+        self.sends || self.ran_once.iter().any(|once| matches!(once, Once::Text { .. }))
+    }
+
+    /// Whether this request clicked there already, on the same page.
+    pub(crate) fn was_pressed(&self, aim: &Aim) -> bool {
+        let click = Once::clicked(aim);
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()))
     }
 
     /// The lease a task has out of the state. One that was stopped since only has what is left of it.
@@ -3438,7 +3455,9 @@ async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::from(st.sent());
+        st.given = None;
         st.ran_once.clear();
+        st.sends = asks_for_a_deed(&prompt);
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
@@ -3526,8 +3545,16 @@ async fn start_prompt_turn(
                     return finish_reflex_turn(shared, turn, false, FRONT_UNREAD.into()).await;
                 };
                 drop(st);
+                let enters = ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys.iter().any(|key| ["enter", "return"].contains(&key.to_lowercase().as_str()))));
+                let what = if enters { "apertar Enter" } else { "apertar o atalho" };
+                let (act, sent) = begin_act(shared, Kind::Key, what.into()).await;
                 let exec_res =
                     in_task(epoch, execute_mcp_act_batch(shared, &window, ops, Some(badge), Some("global".into()))).await;
+                let fate = match &exec_res.error {
+                    None => Fate::Ran,
+                    Some(err) => proof::fate_of_failure(err, shared.lock().await.sent() != sent),
+                };
+                end_act(shared, act, fate, exec_res.error.as_deref()).await;
                 let ok = exec_res.ok;
                 let summary = if ok {
                     reply
@@ -3878,6 +3905,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("dive_open takes no arguments", "o Dive abre apps só pelo nome, sem comandos junto"),
     ("the alias '", "esse apelido precisa ser o nome de um app, e não um comando"),
     ("screen capture ", "não consegui ver a tela"),
+    // `TurnGuard::admit`, for a text that its field no longer holds.
+    ("already done: the text was typed, and its field ", "o texto já foi digitado, e não sei se foi enviado"),
     ("already done: ", "o Dive já tinha feito isso, e nada mudou"),
     ("NOT done: ", "o Dive já tinha tentado isso, sem sucesso"),
     ("stopped: ", "foram tentativas demais"),
@@ -3893,8 +3922,12 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("key needs ", NOT_UNDERSTOOD),
     ("key_combo needs ", NOT_UNDERSTOOD),
     ("unknown step type ", NOT_UNDERSTOOD),
-    (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
+    (REPEATED, LIKE_BEFORE),
+    (REPEATED_LATER, LIKE_BEFORE),
+    ("the text was typed, and its field is empty now", proof::TAKEN[0]),
+    (crate::actions::GONE, proof::TAKEN[1]),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
+    (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
     (NO_ACCOUNT, CLAUDE_FAILED),
@@ -3903,6 +3936,8 @@ const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez na
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
+/// What is told of a step that another one of the request may have done already.
+const LIKE_BEFORE: &str = "o passo seguinte parecia repetir o que já foi feito; se é outro, peça só ele";
 const ON_SCREEN: &str = "Marquei na tela.";
 const CLAUDE_FAILED: &str = "o Claude não conseguiu responder";
 const INTERRUPTED: &str = "o pedido foi interrompido";
@@ -4028,6 +4063,32 @@ fn quoted(name: &str) -> String {
 
 fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
     at.element.and_then(|id| scene.find(id)).or_else(|| scene.find_by_name(at.text.as_deref()?))
+}
+
+/// The point of the screen that a target means, and what is there.
+fn aimed_at<'a>(at: &Target, scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> (Option<(f64, f64)>, Option<&'a Element>) {
+    let point = at.point.map(|(mut x, mut y)| {
+        if let Some(capture) = capture {
+            remap_point(capture, Some("capture"), &mut x, &mut y);
+        }
+        (x, y)
+    });
+    let under = |(x, y)| {
+        let hit = scene.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y));
+        hit.min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
+    };
+    (point, element_of(at, scene).or_else(|| point.and_then(under)))
+}
+
+/// The field that has the keyboard after `steps`, as far as they say: `None` when none of them gives it to anything. A key
+/// may have moved it, and nobody knows where to: that is for a text. A key after it counts by the click.
+fn given_by<'a>(steps: &[Step], for_text: bool, scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> Option<Option<&'a Element>> {
+    steps.iter().rev().find_map(|step| match step {
+        Step::Keys { .. } if for_text => Some(None),
+        Step::Click { at, .. } => Some(Some(at)),
+        Step::Type { at, .. } if !at.is_empty() => Some(Some(at)),
+        _ => None,
+    }).map(|at| at.and_then(|at| aimed_at(at, scene, capture).1).filter(|e| e.is_editable()))
 }
 
 /// A step in the user's words. Typed text is not repeated: it may be a secret. Neither is a name of
@@ -4205,7 +4266,9 @@ const MENU_STILL: &str = "Há um menu aberto na tela; o Esc o fecha.";
 const TOO_MANY_LOOKS: &str = "o pedido precisava de mais passos do que o Dive dá de uma vez";
 const NO_SUCH_WINDOW: &str = "no window has the id ";
 const NOT_IN_FRONT: &str = "the window did not come to the front, so no step ran";
-const REPEATED: &str = "a step of this plan already ran for this request, so nothing of the plan ran";
+pub(crate) const REPEATED: &str = "a step of this plan already ran for this request, so nothing of the plan ran";
+/// The same, for a step with others before it.
+pub(crate) const REPEATED_LATER: &str = "this step already ran for this request, so it was not done again, nor anything after it. The steps before it ran";
 pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed";
 /// A text that went out while no text field had the keyboard, in an app that says which one has it.
 const NOWHERE: &str = "nenhum campo de texto estava com o teclado";
@@ -4261,15 +4324,126 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
     }
 }
 
+/// Where a click was, for whether the same one may come again.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Page {
+    /// The window and its title, empty when nobody knows.
+    window: String,
+    title: String,
+    /// What the tree says that is there, which a model may call otherwise.
+    presses: Option<Presses>,
+    /// The window says nothing of what it shows.
+    blank: bool,
+    /// What the page is about. `None` until it was asked, right before the press.
+    about: Option<About>,
+    /// Which one it is of the buttons of its name, and how many there are.
+    among: Option<(usize, usize)>,
+    /// A text followed it, so it was on a field.
+    for_text: bool,
+    /// Something was pressed on another page since.
+    passed: bool,
+    /// It was in an open menu. What the tree has there is behind it, so such an entry is known by its name alone.
+    menu: bool,
+    /// It only opens a menu, and the one it was in has closed since.
+    opener: bool,
+    reopened: bool,
+    /// By the right button, which does nothing but bring a menu up.
+    right: bool,
+}
+
+impl Page {
+    /// Whether the same text belongs here too: on another site, or in another field of the same name beside this one. Another
+    /// address of the site may be the doing of the text itself: a conversation gets its own with the first message.
+    /// Where nobody knows, it is the same place.
+    fn is_another_place_for_text(&self, other: &Self, sent: bool) -> bool {
+        let address = |page: &Self| page.about.as_ref().and_then(|about| about.address.clone());
+        let Some((a, b)) = address(self).zip(address(other)) else { return false };
+        let site = |url: &str| same_address(url).split(['/', '?', '#']).next().unwrap_or_default().to_string();
+        let beside = matches!((self.among, other.among), (Some((a, all)), Some((b, now))) if a != b && all == now);
+        site(&a) != site(&b) || !sent && beside && !is_another_address(&a, &b)
+    }
+
+    /// Whether what is added here is another thing than what was added there: another button of a list, or another page. The
+    /// same button at the same address adds the same thing, whatever the title, the notices and the headings say by now.
+    fn is_of_another_thing(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.about, &other.about) else { return false };
+        let beside = matches!((self.among, other.among), (Some((a, all)), Some((b, now))) if a != b && all == now);
+        let whole = |about: &About| about.heading.as_deref().map(crate::router::normalize_pt).filter(|heading| !heading.is_empty() && !is_a_notice(heading));
+        let same_heading = whole(a).zip(whole(b)).map(|(a, b)| a == b);
+        beside || match (&a.address, &b.address) {
+            // A shop writes what it likes after `?`: the size, the session.
+            (Some(a), Some(b)) => is_another_address(a, b) && (is_another_product(a, b) || !(path_of(a) == path_of(b) && same_heading == Some(true))),
+            (None, None) => same_heading == Some(false),
+            _ => false,
+        }
+    }
+
+    /// Whether this is another step of a form than that one. `None` where nobody asked yet, right before the press.
+    fn is_another_step(&self, other: &Self) -> Option<bool> {
+        let there = other.about.as_ref()?;
+        let here = self.about.as_ref().and_then(|about| about.address.as_deref());
+        Some(here.zip(there.address.as_deref()).is_some_and(|(a, b)| path_of(a) != path_of(b)))
+    }
+}
+
+/// Whether a heading only tells what became of a click.
+fn is_a_notice(heading: &str) -> bool {
+    heading.split(' ').any(|word| word.starts_with("adicionad") || ["added", "carrinho", "sacola", "cart", "bag"].contains(&word))
+}
+
+/// An address without what comes after `?` and `#`.
+fn path_of(url: &str) -> String {
+    same_address(url.split(['?', '#']).next().unwrap_or_default())
+}
+
+/// Whether both addresses say which thing they are about, and not the same one. A number of the session or a size does not.
+fn is_another_product(a: &str, b: &str) -> bool {
+    let which = |url: &str| -> Vec<(String, String)> {
+        let query = url.split('#').next().and_then(|url| url.split_once('?')).map_or("", |(_, query)| query);
+        let pairs = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string()));
+        pairs.filter(|(k, v)| ["id", "produto", "product", "sku", "cod"].contains(&k.as_str()) && !v.is_empty()).collect()
+    };
+    let there = which(b);
+    which(a).iter().any(|(k, v)| there.iter().any(|(other, w)| other == k && w != v))
+}
+
+/// Whether a button called `now` may do once more what the one called `before` did: "Enviar", and "Reenviar" or "Tentar
+/// novamente".
+fn does_it_again(before: &[String], now: &[String]) -> bool {
+    const AGAIN: &[&str] = &["novo", "nova", "novamente", "outra", "tentar", "tente", "repetir", "again", "retry", "try", "resend"];
+    const SMALL: &[&str] = &["para", "com", "dos", "das", "por", "the", "and", "for"];
+    let words = |names: &[String]| -> Vec<String> {
+        let all = names.iter().map(|name| crate::router::normalize_pt(name)).collect::<Vec<_>>().join(" ");
+        all.split(' ').filter(|word| word.len() > 1 && !SMALL.contains(word)).map(String::from).collect()
+    };
+    let (before, now) = (words(before), words(now));
+    let alike = |a: &String, b: &String| a == b || a.len().min(b.len()) > 3 && (a.contains(b.as_str()) || b.contains(a.as_str()));
+    now.iter().any(|word| AGAIN.contains(&word.as_str()) || before.iter().any(|old| alike(old, word)))
+}
+
+/// Whether two addresses show different things. What comes after `#` is a place of the page, and what is only in one of them
+/// is a notice, as "?added=1".
+fn is_another_address(a: &str, b: &str) -> bool {
+    const NOTICES: &[&str] = &["added", "adicionado", "success", "sucesso", "status", "msg", "message", "mensagem", "notice", "alert", "cart", "qty", "quantity", "quantidade", "t", "ts", "_"];
+    let parts = |url: &str| {
+        let url = url.split('#').next().unwrap_or_default();
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let query: Vec<(String, String)> = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+        (same_address(path), query)
+    };
+    let ((here, asks), (there, wants)) = (parts(a), parts(b));
+    here != there || asks.iter().any(|(k, v)| !NOTICES.contains(&k.as_str()) && wants.iter().any(|(other, w)| other == k && w != v))
+}
+
 /// Something that ran. For one request it does not run again.
 #[derive(Debug, Clone, PartialEq)]
 enum Once {
     /// A click on something that is no text field: what it is called and where it is. `unsure` when
     /// nothing showed that it worked, or the batch broke off. `to_type` when it was to give a text the
     /// keyboard and did not.
-    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool },
+    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool, on: Page },
     /// Text for a field, by its name when it is known, and whether Enter went with it.
-    Text { text: String, field: Option<String>, sent: bool },
+    Text { text: String, field: Option<String>, sent: bool, on: Page },
     /// A key that presses or erases, and what had the keyboard: a text field, or anything else.
     Key { key: &'static str, field: Option<String>, on: Option<(String, Rect)> },
     /// The program, and the address without what does not change the page.
@@ -4281,10 +4455,15 @@ impl Once {
     fn of(step: &Step, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
         let focused = || scene.focused_field().map(|e| known_as(&e.name));
         match step {
-            Step::Click { at, .. } => Self::click(at, scene, capture),
+            Step::Click { at, button, .. } => {
+                let mut once = Self::click(at, scene, capture);
+                if let Some(Self::Click { on, .. }) = &mut once {
+                    on.right = *button == lume_wm::DiveMouseButton::Right;
+                }
+                once
+            }
             Step::Type { at, text, submit } => {
-                let field = element_of(at, scene).map(|e| known_as(&e.name)).or_else(focused);
-                Some(Self::Text { text: text.clone(), field, sent: *submit })
+                Some(Self::text(at, text, *submit, scene))
             }
             Step::Keys { keys } => {
                 let key = match keys.join("+").trim().to_lowercase().as_str() {
@@ -4301,49 +4480,93 @@ impl Once {
         }
     }
 
+    fn text(at: &Target, text: &str, sent: bool, scene: &Scene) -> Self {
+        let field = element_of(at, scene).or_else(|| scene.focused_field());
+        let among = field.and_then(|e| scene.among(e.role, &e.name, e.rect.center()));
+        let on = Page { window: scene.window_id.clone(), title: scene.title.clone(), among, ..Page::default() };
+        Self::Text { text: text.into(), field: field.map(|e| known_as(&e.name)), sent, on }
+    }
+
+    /// A click or another text of the same batch gives the keyboard to `field` first, whatever had it before. For a text one that
+    /// is not known may be any.
+    fn goes_to(&mut self, given: Option<&Element>, scene: &Scene) {
+        match self {
+            Self::Text { field, on, .. } => {
+                *field = given.map(|e| known_as(&e.name));
+                on.among = given.and_then(|e| scene.among(e.role, &e.name, e.rect.center()));
+            }
+            Self::Key { field, on, .. } if given.is_some() => (*field, *on) = (given.map(|e| known_as(&e.name)), None),
+            _ => {}
+        }
+    }
+
     /// A click at `at`, also the one that gives a step the keyboard to type. None on a text field, where it
     /// does nothing.
     fn click(at: &Target, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
-        let point = at.point.map(|(mut x, mut y)| {
-            if let Some(capture) = capture {
-                remap_point(capture, Some("capture"), &mut x, &mut y);
-            }
-            (x, y)
-        });
-        let under = |(x, y)| {
-            let hit = scene.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y));
-            hit.min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
-        };
-        let element = element_of(at, scene).or_else(|| point.and_then(under));
+        let (point, element) = aimed_at(at, scene, capture);
+        // With a menu of GTK or Qt open no window is in front.
+        let named = at.element.is_some() || at.text.is_some();
+        let menu = if named && element.is_some() { element.is_some_and(|e| e.menu) } else { scene.menu_open() || scene.window_id.is_empty() };
+        let element = element.filter(|_| named || !menu);
         if element.is_some_and(Element::is_editable) {
             return None;
         }
         let names = element.map(|e| e.name.as_str()).into_iter().chain(at.text.as_deref());
         Some(Self::Click {
             names: names.map(known_as).filter(|n| !n.is_empty()).collect(),
-            at: element.map(|e| e.rect.center()).or(point),
-            area: element.map(|e| e.rect),
+            // The list has every entry at the corner of its menu.
+            at: element.filter(|_| !menu).map(|e| e.rect.center()).or(point),
+            area: element.filter(|_| !menu).map(|e| e.rect),
             unsure: false,
             to_type: false,
+            on: Page {
+                window: scene.window_id.clone(),
+                title: scene.title.clone(),
+                presses: element.map(|e| if e.menu && e.may_open_a_menu() { Presses::Opens } else { Presses::of(e.role, &e.name) }),
+                blank: scene.elements.is_empty() && !menu,
+                menu,
+                opener: element.is_some_and(|e| e.role == "menu" || e.menu && e.may_open_a_menu()),
+                ..Page::default()
+            },
         })
     }
 
     /// A click where one ended up.
     fn clicked(aim: &Aim) -> Self {
-        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true };
+        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true, on: Page::default() };
         once.ended_at(aim);
         once
     }
 
+    /// Where a text went, whatever had the keyboard when it was asked for. No field that is known may be any.
+    fn typed_at(&mut self, saw: &Saw) {
+        let Self::Text { field, on, .. } = self else { return };
+        on.about.clone_from(&saw.typed_on);
+        (*field, on.among) = saw.typed_in.as_ref().map_or((None, None), |(name, among)| (Some(known_as(name)), *among));
+    }
+
     /// Where a click ended up, and what is there: it may have been asked for by its looks.
     fn ended_at(&mut self, aim: &Aim) {
-        let Self::Click { names, at, area, .. } = self else { return };
-        let name = known_as(&aim.name);
+        let Self::Click { names, at, area, on, .. } = self else { return };
+        let known = aim.known();
+        *on = Page {
+            window: aim.window.clone(),
+            title: aim.page.clone(),
+            presses: known.map(|_| aim.presses()).or(on.presses),
+            blank: aim.blank && known.is_none(),
+            about: Some(aim.about.clone().unwrap_or_default()),
+            among: aim.among,
+            menu: aim.menu.is_some(),
+            right: aim.right,
+            opener: on.opener || known.is_some_and(|(role, ..)| role == "menu"),
+            ..Page::default()
+        };
+        let name = if let Some(name) = &aim.menu { known_as(name) } else if aim.name.is_empty() { known.map(|(_, name, _)| known_as(name)).unwrap_or_default() } else { known_as(&aim.name) };
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
         *at = Some(aim.point);
-        *area = area.or(aim.area);
+        *area = area.filter(|_| aim.menu.is_none()).or(known.map(|(_, _, area)| area));
     }
 
     /// An app under any of its names, and an address however it is written.
@@ -4351,6 +4574,80 @@ impl Once {
         let launch = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], config, &command_exists);
         let app = launch.map_or_else(|_| open.app.clone().unwrap_or_default().trim().to_lowercase(), |launch| launch.bin);
         Self::Open { app, url: open.url.as_deref().map(same_address) }
+    }
+
+    /// Whether this one, which ran, keeps `next` from running in `window` with this title. A click is never forgotten: back on
+    /// the same page, from a window of the user or from "Enviando…", it still counts.
+    ///
+    /// "OK" of another window is another button. On another page only what the tree tells to be harmless is one: what a
+    /// model calls "próximo" may be any button. Where nothing is described nobody knows how wide a button is either, so for a
+    /// request that `sends` something any place as high as the first click may be the same one.
+    fn keeps(&self, next: &Self, window: &str, title: &str, sends: bool) -> bool {
+        if let (Self::Text { field: Some(_), sent, on, .. }, Self::Text { field: Some(_), on: next_on, .. }) = (self, next) {
+            return self.is_again(next) && !on.is_another_place_for_text(next_on, *sent);
+        }
+        let Self::Click { at, area, on, .. } = self else { return self.is_again(next) };
+        if is_other_window(&on.window, window) {
+            return false;
+        }
+        if matches!(next, Self::Click { on: next, .. } if on.right || next.right) {
+            return false;
+        }
+        let another_page = !on.title.is_empty() && !title.is_empty() && is_another_title(&on.title, title);
+        let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
+        let free = match on.presses {
+            // "Arquivo" once more, when its menu is closed.
+            Some(Presses::Opens) => another_page || on.passed || on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
+            Some(Presses::Leaves) => on.passed,
+            // The page is asked what it is about right before the press, and this is called again then.
+            Some(Presses::Adds) => there.is_some_and(|(_, _, next)| next.about.is_none() || on.is_of_another_thing(next)),
+            Some(Presses::Once) | None => false,
+        };
+        if free {
+            return false;
+        }
+        // An entry of a menu is where a menu came up, over whatever is there: its name tells, and its place only without one.
+        if let (Self::Click { names: here, .. }, Self::Click { names: now, at: spot, on: next, .. }) = (self, next)
+            && (on.menu || next.menu)
+        {
+            let named = !here.is_empty() && !now.is_empty();
+            let close = || at.zip(*spot).is_some_and(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) < 24.0);
+            let beside = on.menu && next.menu && close();
+            // With a menu open a click on what is beside it may still press that: not a second time what it is no way back from.
+            let shown = || !on.menu && here.iter().any(|name| asks_for_a_deed(name)) && (close() || area.zip(*spot).is_some_and(|(area, (x, y))| area.contains(x, y)));
+            // "Exportar" and "Exportar…".
+            return if named { here.iter().any(|name| now.contains(name)) || beside && does_it_again(here, now) } else { beside || shown() };
+        }
+        // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
+        // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one
+        // that does: "Adicionar mais um".
+        let another_button = || {
+            let (Self::Click { names: here, .. }, Self::Click { names: now, on: next, .. }) = (self, next) else { return false };
+            let Some((old, new)) = on.presses.zip(next.presses) else { return false };
+            let added = || now.iter().any(|name| ["adicionad", "added"].iter().any(|begins| name.trim_start_matches(|c: char| !c.is_alphabetic()).starts_with(begins)));
+            let known = match old {
+                Presses::Once => new == Presses::Opens || on.is_another_step(next) != Some(false) && !does_it_again(here, now),
+                Presses::Adds => new != Presses::Adds && !added(),
+                Presses::Opens | Presses::Leaves => true,
+            };
+            known && !here.is_empty() && !now.is_empty() && !here.iter().any(|name| now.contains(name))
+        };
+        if another_page && another_button() {
+            return false;
+        }
+        let called = |click: &Self| matches!(click, Self::Click { names, .. } if names.iter().any(|name| asks_for_a_deed(name)));
+        let sends = sends || called(self) || called(next);
+        // A drawing or a game says nothing of its buttons, and a request that speaks of no such thing goes on there.
+        let by_tree = area.is_some() && there.is_none_or(|(_, known, _)| known);
+        if another_page && !by_tree && !sends {
+            return false;
+        }
+        const AS_HIGH: f64 = 30.0;
+        let as_high = || at.zip(there.and_then(|(at, ..)| at)).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
+        let blank = on.blank || there.is_some_and(|(_, _, next)| next.blank);
+        // The button to send stands beside the field.
+        let on_a_field = on.for_text && !called(self);
+        self.is_again(next) || blank && sends && !by_tree && !on_a_field && as_high()
     }
 
     /// Whether `next` would do once more what this one did.
@@ -4393,6 +4690,11 @@ impl Once {
     }
 }
 
+/// One that nobody knows may be any.
+fn is_other_window(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && a != b
+}
+
 fn known_as(name: &str) -> String {
     name.trim().to_lowercase()
 }
@@ -4407,9 +4709,9 @@ fn same_address(url: &str) -> String {
     format!("{}{}", host.strip_prefix("www.").unwrap_or(&host), path.trim_end_matches('/'))
 }
 
-/// Whether another page or window is in front, whose "Next" is another button. A title that only
-/// counts something else is the same page: "(1) WhatsApp".
-fn is_elsewhere(before: &Scene, after: &Scene) -> bool {
+/// Whether another page is there, whose "Next" is another button. A title that only counts something else is the
+/// same page: "(1) WhatsApp".
+fn is_another_title(before: &str, after: &str) -> bool {
     let page = |title: &str| {
         let counts = |word: &&str| {
             let inside = word.trim_matches(['(', ')', '[', ']']);
@@ -4418,7 +4720,7 @@ fn is_elsewhere(before: &Scene, after: &Scene) -> bool {
         };
         title.split_whitespace().filter(counts).collect::<Vec<_>>().join(" ").to_lowercase()
     };
-    before.window_id != after.window_id || page(&before.title) != page(&after.title)
+    page(before) != page(after)
 }
 
 /// What the screen says about a batch.
@@ -4427,6 +4729,46 @@ enum Effect {
     /// It changed in a way that goes with the steps, told in the user's words (or nothing had to change).
     Seen(String),
     Unseen,
+}
+
+/// Whether the user spoke of telling somebody something. Only then "enviei" is the word for a text that a field took:
+/// one with tags takes a name the same way. In doubt it is not: what is said then is true as well.
+fn asks_to_send(prompt: &str) -> bool {
+    const TELLS: &[&str] = &[
+        "manda", "mande", "mandar", "mandem", "envia", "envie", "enviar", "enviem", "responde", "responda", "responder", "diga", "dizer", "dizendo", "fale", "falar", "falando",
+        "avisa", "avise", "avisar", "avisando", "pergunte", "perguntar", "perguntando", "poste", "postar", "comente", "comentar", "publique", "publicar", "conte",
+        "send", "reply", "tell", "answer", "ask", "post",
+    ];
+    // These are things too, or done to them: "a conta", "a pergunta".
+    const TO_SOMEBODY: &[&str] = &["conta", "contar", "pergunta", "escreve", "escreva", "escrever", "comenta", "posta", "publica", "write"];
+    const WHOM: &[&str] = &["pra", "pro", "pras", "pros", "para", "ao", "aos", "que", "to"];
+    let prompt = crate::router::normalize_pt(prompt);
+    let words: Vec<&str> = prompt.split(' ').collect();
+    // Somebody else does these too: "a fala do presidente", "o que diz a notícia".
+    const SAYS: &[&str] = &["fala", "diz", "say"];
+    const OF_ANOTHER: &[&str] = &["a", "o", "as", "uma", "da", "na", "essa", "esta", "que", "it", "they", "he", "she", "the"];
+    let says = |i: usize| SAYS.contains(&words[i]) && (i == 0 || !OF_ANOTHER.contains(&words[i - 1])) && words[i + 1..].iter().any(|word| WHOM.contains(word));
+    (0..words.len()).any(says) || words.iter().any(|word| TELLS.contains(word)) || words.windows(2).any(|two| TO_SOMEBODY.contains(&two[0]) && WHOM.contains(&two[1]))
+}
+
+/// Whether the user spoke of something that is not undone: to send, to buy, to confirm or to erase.
+pub(crate) fn asks_for_a_deed(prompt: &str) -> bool {
+    // Whole words: "página" is no "pagar", and "comprimento" no "comprar".
+    const DEEDS: &[&str] = &[
+        "paga", "pague", "pagar", "paguem", "pagando", "pagamento", "pagamentos", "compra", "compre", "comprar", "comprem", "comprando", "finaliza", "finalize", "finalizar", "confirma", "confirme", "confirmar",
+        "conclui", "conclua", "concluir", "assina", "assine", "assinar", "assinatura", "apaga", "apague", "apagar", "exclui", "exclua", "excluir", "exclusao", "deleta", "delete", "deletar", "remove", "remova", "remover",
+        "cancela", "cancele", "cancelar", "transfere", "transfira", "transferir", "transferencia", "encomenda", "encomende", "encomendar", "reserva", "reserve", "reservar", "agenda", "agende", "agendar",
+        "aprova", "aprove", "aprovar", "aceita", "aceite", "aceitar", "publica", "publique", "publicar", "posta", "poste", "postar", "compartilha", "compartilhe", "compartilhar", "inscreve", "inscreva", "inscrever",
+        "cadastra", "cadastre", "cadastrar", "pede", "peca", "pedir", "pedido", "pedidos",
+        "pay", "payment", "buy", "order", "purchase", "checkout", "submit", "book", "sign", "erase", "cancel", "confirm", "approve", "accept", "share", "publish", "subscribe",
+    ];
+    asks_to_send(prompt) || crate::router::normalize_pt(prompt).split(' ').any(|word| DEEDS.contains(&word))
+}
+
+/// An e-mail address, which goes into the field for whom a message is for.
+fn is_an_address(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains(char::is_whitespace) && text.split_once('@').is_some_and(|(who, site)| !who.is_empty() && site.contains('.'))
 }
 
 /// Whether the screen answered to `steps`. Only what `run_steps` observed counts, never what the
@@ -4450,7 +4792,8 @@ fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&st
     let title = after.map(|s| s.title.as_str()).filter(|t| !t.trim().is_empty());
     let seen = if changed == proof::GIVEN {
         // The text is not in the list of the screen, so what was expected there says nothing against it.
-        Some("O campo ficou vazio depois do Enter.".into())
+        let message = steps.iter().any(|step| matches!(step, Step::Type { text, submit: true, .. } if !is_an_address(text)));
+        Some(if message && asks_to_send(prompt) { "O campo ficou vazio depois do Enter." } else { "O campo aceitou o texto." }.into())
     } else if changed == proof::GIVEN_AND_TOLD {
         None
     } else if changed.starts_with("the page changed") {
@@ -4689,7 +5032,12 @@ impl TurnLog {
         let mut out = if self.done.is_empty() {
             format!("Não consegui: {why}. Nenhum passo foi concluído.")
         } else {
-            format!("Não terminei: {why}. O que fiz: {}.", self.did())
+            // It may be the last of what was done.
+            if self.left.is_empty() && proof::TAKEN.contains(&why) && self.done.iter().any(|line| line == why) {
+                return format!("{}.", first_up(&self.did()));
+            }
+            let why = if self.done.last().is_some_and(|line| line == why) { String::new() } else { format!(": {why}") };
+            format!("Não terminei{why}. O que fiz: {}.", self.did())
         };
         if !self.left.is_empty() {
             out.push_str(&format!(" O que faltou: {}.", self.left.join("; ")));
@@ -4867,6 +5215,10 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>,
         if app.as_ref().is_some_and(|bin| if *site { !may_show_site(&now.app_id, bin) } else { !may_be_of(&now.app_id, bin) }) {
             return false;
         }
+        if *site && page_of(&now.title).is_empty() {
+            // A browser that has just opened shows nothing yet.
+            return false;
+        }
         // A menu that closed meanwhile proves nothing.
         let by_key = shared.lock().await.proof.awaited() == Some(Kind::Key);
         let in_menu = app.is_none() && (*in_menu || !by_key && (before.menu_open() || before.window_id.is_empty()));
@@ -4910,9 +5262,9 @@ async fn run_plan(
     };
     let mut ops = plan.ops.clone();
     let mut steps: Vec<Step> = ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
-    let (capture, spent, config) = {
+    let (capture, spent, config, sends) = {
         let st = shared.lock().await;
-        (st.last_capture, st.ran_once.clone(), st.config.clone())
+        (st.last_capture, st.ran_once.clone(), st.config.clone(), st.may_send())
     };
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
@@ -4920,7 +5272,7 @@ async fn run_plan(
     for (raw, step) in ops.iter_mut().zip(&mut steps) {
         let Step::Type { at, text, submit } = step else { continue };
         let Some(click) = Once::click(at, scene, capture.as_ref()).filter(|_| !at.is_empty()) else { continue };
-        let before: Vec<&Once> = spent.iter().filter(|old| old.is_again(&click)).collect();
+        let before: Vec<&Once> = spent.iter().filter(|old| old.keeps(&click, &scene.window_id, &scene.title, sends)).collect();
         if before.is_empty() {
             continue;
         }
@@ -4946,15 +5298,33 @@ async fn run_plan(
     let enters = |step: &Step| matches!(step, Step::Type { text, submit, .. } if *submit || text.contains(['\n', '\r']));
     if steps.iter().take_while(|step| !goes_elsewhere(step)).any(enters) {
         let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, capture.as_ref());
-        if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter))) {
+        if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&enter, &scene.window_id, &scene.title, sends))) {
             turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
             return Err(Halted::before_anything(REPEATED, plan));
         }
     }
     let open_key = plan.open.as_ref().map(|open| Once::opening(open, &config));
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
-    let step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
-    let again = |key: &Once| spent.iter().any(|old| old.is_again(key));
+    let mut step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
+    for (i, key) in step_keys.iter_mut().enumerate() {
+        // A text that says where goes there, also by its place.
+        let for_text = matches!(&steps[i], Step::Type { .. });
+        if let (Some(key), Some(field)) = (key, given_by(&steps[..i + usize::from(for_text)], for_text, scene, capture.as_ref())) {
+            key.goes_to(field, scene);
+        }
+    }
+    // The same words for a field of the same name: which page this is tells whether it is that one.
+    let typed_before = |key: &Once| matches!(key, Once::Text { .. }) && spent.iter().any(|old| matches!(old, Once::Text { .. }) && old.is_again(key));
+    if step_keys.iter().flatten().any(typed_before) {
+        let client = { shared.lock().await.scene_client.clone() };
+        let about = client.about(scene).await;
+        for key in step_keys.iter_mut().flatten() {
+            if let Once::Text { on, .. } = key {
+                on.about = Some(about.clone());
+            }
+        }
+    }
+    let again = |key: &Once| spent.iter().any(|old| old.keeps(key, &scene.window_id, &scene.title, sends));
     if open_key.iter().chain(&window_key).chain(step_keys.iter().flatten()).any(again) {
         turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
         return Err(Halted::before_anything(REPEATED, plan));
@@ -4967,7 +5337,6 @@ async fn run_plan(
     let mut ran: Vec<Once> = Vec::new();
     let mut effect = Effect::Seen(String::new());
     let mut changed = None;
-    let mut after: Option<Arc<Scene>> = None;
     if let Some(open) = &plan.open {
         let what = open_words(open, prompt);
         let rest = || steps.iter().map(|s| step_words(s, scene, prompt));
@@ -5063,9 +5432,11 @@ async fn run_plan(
             let nowhere = report.saw.get(i).is_some_and(|saw| saw.nowhere) && line.starts_with("typed ");
             astray |= nowhere;
             let sent = i + 1 == report.done.len() && line.starts_with("typed the text and pressed Enter") && report.changed.as_deref() == Some(proof::GIVEN);
-            log.done.push(match (nowhere, sent) {
+            let message = matches!(&steps[steps_behind(i, &steps)], Step::Type { text, .. } if asks_to_send(prompt) && !is_an_address(text));
+            log.done.push(match (nowhere, sent && message) {
                 (true, _) => format!("mandei o texto, mas {NOWHERE}"),
                 (_, true) => "enviei o texto".into(),
+                _ if report.saw.get(i).is_some_and(|saw| saw.idle) => format!("{}, mas não vi nada aparecer", told(line, read, prompt)),
                 _ => told(line, read, prompt),
             });
             log.done_raw.push(line.clone());
@@ -5079,6 +5450,9 @@ async fn run_plan(
             let at = steps_behind(i, &steps);
             if let (Some(Some(once)), Some(aim)) = (step_keys.get_mut(at), &saw.aim) {
                 once.ended_at(aim);
+            }
+            if let Some(Some(once)) = step_keys.get_mut(at) {
+                once.typed_at(saw);
             }
         }
         let mut pressed: Vec<Once> = step_keys.into_iter().take(count + halfway).flatten().collect();
@@ -5112,8 +5486,10 @@ async fn run_plan(
         let opened = before == MenuNow::No && open != MenuNow::No;
         if let Some(error) = report.error.clone() {
             // The text that went out without its Enter does not go out again either.
-            if let (true, Some(Step::Type { text, at, .. })) = (report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
-                ran.push(Once::Text { text: text.clone(), field: element_of(at, scene).map(|e| known_as(&e.name)), sent: false });
+            if let (Some(saw), Some(Step::Type { text, at, .. })) = (report.saw.last().filter(|saw| saw.typed), steps.get(count)) {
+                let mut once = Once::text(at, text, false, scene);
+                once.typed_at(saw);
+                ran.push(once);
             }
             let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing || halfway > 0;
             note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
@@ -5122,7 +5498,13 @@ async fn run_plan(
             }
             log.cross_off(&ran);
             spend(shared, turn, ran, true).await;
-            log.left = steps[count..].iter().map(|s| step_words(s, scene, prompt)).collect();
+            // A text whose field is empty now went out all the same: it is no step that is left.
+            let gone = usize::from(error.starts_with(crate::actions::GONE));
+            if gone == 1 {
+                log.done.push(in_plain_words(&error).into());
+                log.done_raw.push(error.clone());
+            }
+            log.left = steps[count + gone..].iter().map(|s| step_words(s, scene, prompt)).collect();
             if !retry {
                 return Err(Halted::End(error));
             }
@@ -5130,7 +5512,7 @@ async fn run_plan(
                 log.done_raw.push(format!("part of this step, which must not run again: {}", log.left[0]));
             }
             log.owes(owed);
-            return Err(Halted::Retry { error, left: plan.ops[count + halfway..].to_vec(), changed });
+            return Err(Halted::Retry { error, left: plan.ops[count + halfway + gone..].to_vec(), changed });
         }
         // A request that ended meanwhile shows what the user did, and proves nothing of the act.
         let epoch = task_gen(shared).await;
@@ -5150,7 +5532,6 @@ async fn run_plan(
         if opened {
             shared.lock().await.proof.opened_a_menu();
         }
-        after = report.scene;
     }
     let seen = effect != Effect::Unseen;
     // Something that only went away is the notice, not what was behind it.
@@ -5159,13 +5540,6 @@ async fn run_plan(
         log.doubt = !log.owed.is_empty();
     }
     spend(shared, turn, ran, !seen).await;
-    let other_page = changed.as_deref().is_some_and(|c| c.starts_with("the page changed") || c.starts_with("another window"));
-    if seen && other_page && after.is_some_and(|after| is_elsewhere(scene, &after)) {
-        let mut st = shared.lock().await;
-        if st.turns == turn {
-            st.ran_once.retain(|once| !matches!(once, Once::Click { .. }));
-        }
-    }
     Ok(Outcome { effect, changed })
 }
 
@@ -5176,10 +5550,29 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         // Another request began meanwhile, and it has done nothing of this.
         return;
     }
-    st.ran_once.extend(ran.into_iter().map(|once| match once {
-        Once::Click { names, at, area, to_type, .. } => Once::Click { names, at, area, unsure: doubtful, to_type },
-        other => other,
-    }));
+    for mut once in ran {
+        if let Once::Click { unsure, .. } = &mut once {
+            *unsure = doubtful;
+        }
+        if let (Once::Text { .. }, Some(Once::Click { on, .. })) = (&once, st.ran_once.last_mut()) {
+            on.for_text = true;
+        }
+        if let Once::Click { on: here, .. } = &once {
+            for old in &mut st.ran_once {
+                if let Once::Click { on, .. } = old {
+                    on.reopened |= on.menu && !here.menu && !is_other_window(&on.window, &here.window);
+                }
+                if let Once::Click { on, .. } = old
+                    && on.window == here.window
+                    && !on.title.is_empty()
+                    && !here.title.is_empty()
+                {
+                    on.passed |= is_another_title(&on.title, &here.title);
+                }
+            }
+        }
+        st.ran_once.push(once);
+    }
 }
 
 /// How an app that was started shows itself.
@@ -5249,8 +5642,15 @@ fn page_of(title: &str) -> String {
         "librewolf", "opera", "zen browser",
     ];
     let title = [" - ", " — ", " – "].iter().find_map(|dash| title.rsplit_once(dash).filter(|(_, app)| crate::actions::is_browser(app))).map_or(title, |(page, _)| page);
-    let words = title.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic));
-    let page = words.collect::<Vec<_>>().join(" ").to_lowercase();
+    let digit = |c: char| c.is_ascii_digit();
+    // "10h31", and not "h2o"
+    let clock = |word: &str| word.starts_with(digit) && word.split('h').all(|part| part.chars().all(digit));
+    let words = |keep: &dyn Fn(&str) -> bool| title.split_whitespace().filter(|word| !clock(word) || word.chars().all(digit)).filter(|word| keep(word)).collect::<Vec<_>>().join(" ").to_lowercase();
+    let mut page = words(&|word| word.chars().any(char::is_alphabetic));
+    if page.is_empty() {
+        // A page may be called "2048". A counter and a clock have signs around their numbers.
+        page = words(&|word| word.chars().all(digit));
+    }
     if NONE.iter().chain(BROWSERS).any(|name| *name == page) { String::new() } else { page }
 }
 
@@ -5347,6 +5747,7 @@ async fn end_act(shared: &Arc<Mutex<SharedState>>, act: ActId, fate: Fate, error
 /// Steps that ran as one have one fate, and `error` is of the last.
 async fn note_steps(shared: &Arc<Mutex<SharedState>>, act: ActId, steps: &[Step], scene: &Scene, words: Vec<(Kind, String)>, report: &Report, error: Option<&str>) {
     let mut acts: Vec<Act> = Vec::with_capacity(report.fates.len() + 1);
+    let taken = error.map(in_plain_words).filter(|why| proof::TAKEN.contains(why));
     for (i, fate) in report.fates.iter().enumerate() {
         let at = steps_behind(i, steps);
         let (Some((kind, what)), Some(step)) = (words.get(at), steps.get(at)) else { continue };
@@ -5355,6 +5756,7 @@ async fn note_steps(shared: &Arc<Mutex<SharedState>>, act: ActId, steps: &[Step]
         let mut add = |kind: Kind, what: String, fate: Fate| {
             let mut act = Act::new(kind, what, Some(fate));
             act.target.clone_from(&target);
+            act.why = taken.filter(|_| kind == Kind::Type && fate == Fate::Ran);
             acts.push(act);
         };
         if let Some(saw) = saw.filter(|_| error.is_some() && i + 1 == report.fates.len()) {
@@ -5450,6 +5852,10 @@ async fn halted(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
 async fn run_plan_steps(shared: &Arc<Mutex<SharedState>>, ops: &[serde_json::Value], began: Option<Pinned>) -> Report {
     #[cfg(test)]
     if let Some(report) = tests::staged_report() {
+        // The window shows the page that the report tells of.
+        if let (true, Some(scene)) = (report.changed.as_deref().is_some_and(|c| c.starts_with("the page changed")), &report.scene) {
+            shared.lock().await.wm_state.windows.iter_mut().take(1).for_each(|w| w.title.clone_from(&scene.title));
+        }
         return report;
     }
     // The cursor shows the name of each target, not words of the model.
@@ -5821,7 +6227,7 @@ async fn run_claude_skydive_loop(
             Err(Halted::Retry { error, left, changed }) => {
                 aims_again = error == PICTURE_OLD;
                 if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
-                    gave_up = error != REPEATED && error != BROKEN_PLAN;
+                    gave_up = ![REPEATED, REPEATED_LATER, BROKEN_PLAN].contains(&error.as_str());
                     break;
                 }
             }
@@ -5887,8 +6293,61 @@ async fn run_claude_skydive_loop(
     // A refusal is only shown. What was done is spoken once it is over, and never after a stop.
     if end_turn(&mut st, turn, overall_ok, &written) == Some(true) {
         speak(&mut st, &written);
+        if let Some(given) = st.given.take() {
+            tokio::spawn(corrects(Arc::clone(&shared), turn, given, takes_back(&written)));
+        }
     }
     None
+}
+
+/// What corrects an answer: it denies what that one said, and nothing else.
+fn takes_back(answer: &str) -> &'static str {
+    if answer.to_lowercase().contains("enviei o texto") {
+        "Parece que não foi enviado: confira na tela."
+    } else {
+        "Parece que o campo não aceitou o texto: confira na tela."
+    }
+}
+
+/// How long after the answer another look may still find that the text was not taken: a server takes that long.
+const LATE_LOOK: Duration = Duration::from_secs(2);
+
+/// Takes the answer back when the page refuses the text a moment after it. Only in writing. Once the user asked for
+/// something else, pressed Esc twice, locked the screen, stopped the Dive or turned it off, nothing is read.
+async fn corrects(shared: Arc<Mutex<SharedState>>, turn: u64, given: crate::actions::GivenAway, says: &'static str) {
+    let stands = |st: &SharedState| (st.turns == turn && st.mode() == DiveMode::Act && st.config.enabled).then(|| (st.stops, st.halt.load(Ordering::Acquire)));
+    let (then, socket) = {
+        let st = shared.lock().await;
+        let Some(then) = stands(&st) else { return };
+        (then, st.comp.socket_path().to_path_buf())
+    };
+    let until = Instant::now() + LATE_LOOK;
+    // While it is open lume-comp tells of Esc and of the lock screen, and it opens none under that one.
+    let watch = match DiveTurnClient::open_at(&socket, turn).await {
+        Ok(watch) => Some(watch),
+        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => None,
+        Err(_) => return,
+    };
+    let goes_on = async || stands(&*shared.lock().await) == Some(then);
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !goes_on().await {
+            return;
+        }
+    }
+    let taken_back = crate::actions::was_taken_back(&shared, &given).await;
+    drop(watch);
+    if !taken_back {
+        return;
+    }
+    let mut st = shared.lock().await;
+    if stands(&st) != Some(then) {
+        return;
+    }
+    trace::emit("turn.corrected", json!({}));
+    st.status.last_message = Some(says.into());
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok: false, summary: says.into() });
 }
 
 /// Sends the keys of a shortcut to `window`, the one the user had in front.
@@ -7188,6 +7647,7 @@ pub(crate) mod tests {
         SLOW.lock().unwrap().push((socket.to_path_buf(), wait));
     }
 
+    mod pressed_again;
     mod typing_together;
 
     mod after_a_step;
@@ -7206,6 +7666,9 @@ pub(crate) mod tests {
 
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    /// The sockets of compositors whose screen is locked: no turn begins there.
+    static LOCKED_SCREENS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
     fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
@@ -7285,7 +7748,7 @@ pub(crate) mod tests {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
                             },
-                            Some("dive_turn") if refused => json!({ "ok": false, "error": "refused: session locked" }),
+                            Some("dive_turn") if refused || LOCKED_SCREENS.lock().unwrap().contains(&socket) => json!({ "ok": false, "error": "refused: session locked" }),
                             Some("dive_turn") if !new => json!({ "ok": false, "error": "invalid request: unknown variant `dive_turn`" }),
                             Some("dive_acquire") if log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice") => {
                                 json!({ "ok": false, "error": STOPPED })
@@ -16041,6 +16504,7 @@ sys.stdin.read()
             let (config, turn) = {
                 let mut st = shared.lock().await;
                 st.turn_open = true;
+                st.wm_state.windows.iter_mut().filter(|w| w.title.is_empty()).for_each(|w| w.title = "Início".into());
                 st.config.claude_bin = Some(script.0.join("cli").to_string_lossy().into_owned());
                 (st.config.clone(), st.turns)
             };
@@ -16241,8 +16705,8 @@ sys.stdin.read()
                 assert!(turn.inputs == 0 && turn.asked[2].contains(REPEATED), "{next}: {}", turn.answer);
             }
             // "Next" on the next page is another button
-            let page = || worked("clicked \"Avançar\"", "the page changed from \"1\" to \"2\"", "2");
-            let turn = run("wizard", &[goes_on, goes_on, CLICK], vec![page(), page(), page()]).await;
+            let page = |to: &str| worked("clicked \"Avançar\"", &format!("the page changed from \"antes\" to \"{to}\""), to);
+            let turn = run("wizard", &[goes_on, goes_on, CLICK], vec![page("2"), page("3"), page("4")]).await;
             assert_eq!((turn.ok, turn.asked.len()), (true, 3), "{}", turn.answer);
         }
 
@@ -16540,7 +17004,7 @@ sys.stdin.read()
         async fn a_target_found_by_its_looks_is_known_again() {
             let looks = r#"{"ops":[{"type":"click","target":"a caixa dos termos"}]}"#;
             let aimed = || {
-                let aim = Aim { point: (640.0, 420.0), role: "", name: "Aceito".into(), area: None };
+                let aim = Aim { point: (640.0, 420.0), role: "", name: "Aceito".into(), area: None, window: String::new(), page: String::new(), ..Aim::default() };
                 Report { saw: vec![Saw { aim: Some(aim), ..Saw::default() }], ..worked("clicked \"Aceito\"", NOTHING, "") }
             };
             let turn = run("looks", &[looks, looks, GIVES_UP], vec![aimed()]).await;
@@ -16742,6 +17206,30 @@ sys.stdin.read()
         }
 
         #[test]
+        fn what_a_title_names() {
+            for (title, page) in [
+                ("Loja - Google Chrome", "loja"), ("2048 - Google Chrome", "2048"), ("(3) Correio — Mozilla Firefox", "correio"), ("Ponto 10h31 - Chromium", "ponto"),
+                ("10:31:07 - Chromium", ""), ("10h31 - Chromium", ""), ("(3) - Chromium", ""), ("Mozilla Firefox", ""), ("Untitled - Chromium", ""), ("Top 10 - Chromium", "top"),
+            ] {
+                assert_eq!(page_of(title), page, "{title}");
+            }
+        }
+
+        #[test]
+        fn a_text_is_said_to_be_sent_only_where_the_user_spoke_of_sending() {
+            for prompt in ["manda bom dia pro João", "responde que sim", "diga que já vou", "avisa a Ana", "send hi to Ana", "conta pra Ana que deu certo", "conte ao grupo", "escreve pro João que sim"] {
+                assert!(asks_to_send(prompt), "{prompt}");
+            }
+            for prompt in [
+                "põe a Ana no campo Para", "coloca a etiqueta urgente", "busca tênis", "digita urgente nas etiquetas e aperta Enter", "põe o que falta na lista", "abre a conta e digita 12",
+                "escreve o contato no campo", "põe na pasta pública", "digita a pergunta 3",
+            ] {
+                assert!(!asks_to_send(prompt), "{prompt}");
+            }
+            assert!(is_an_address("ana@loja.com.br") && !is_an_address("oi @ana") && !is_an_address("fala com ana@loja.com") && !is_an_address("@ana"));
+        }
+
+        #[test]
         fn an_address_is_told_as_one() {
             let open = |raw: Value| serde_json::from_value::<FastOpenSpec>(raw).unwrap();
             // the name of the browser is of the model
@@ -16837,7 +17325,7 @@ sys.stdin.read()
             // only the click for the keyboard went out: the text may be tried again, and the click not
             let types = r#"{"ops":[{"type":"type_text","target":"campo do nome","text":"Ana"}]}"#;
             let clicked = || {
-                let aim = Aim { point: (100.0, 50.0), role: "button", name: "Seguir".into(), area: None };
+                let aim = Aim { point: (100.0, 50.0), role: "button", name: "Seguir".into(), area: None, window: String::new(), page: String::new(), ..Aim::default() };
                 let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
                 Report { saw: vec![saw], ..failed("\"campo do nome\" did not receive keyboard focus") }
             };
@@ -16858,6 +17346,105 @@ sys.stdin.read()
             let shortcut = r#"{"ops":[{"type":"key_combo","keys":["ctrl","w"]}]}"#;
             let turn = run("shortcut", &[shortcut; 4], vec![]).await;
             assert_eq!((turn.asked.len(), turn.inputs, CLIMBED.with(|c| c.borrow().len())), (1 + MAX_RETRIES_IN_A_ROW, 0, 1), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_window_of_the_user_makes_no_click_new() {
+            let click = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
+            // the user went to another window right after the click, and is back when the screen is read again
+            let mut away = worked("clicked \"Enviar\"", "another window is active now: \"Notas\"", "Notas");
+            let mut scene = (**away.scene.as_ref().unwrap()).clone();
+            scene.window_id = "2".into();
+            away.scene = Some(Arc::new(scene));
+            away.saw = vec![Saw { aim: Some(Aim { point: (5.0, 5.0), role: "button", name: "Enviar".into(), area: None, window: "1".into(), page: "Pedido".into(), ..Aim::default() }), ..Saw::default() }];
+            let turn = run("user-window", &[click, click, GIVES_UP], vec![away]).await;
+            assert!(turn.inputs == 0 && turn.asked.len() == 3 && turn.asked[2].contains(REPEATED), "{}: {:?}", turn.answer, turn.asked.last());
+            // the same button in another page of its window is another one, and so is what is there in another window
+            let mut next = worked("clicked \"Avançar\"", "the page changed from \"1\" to \"2\"", "2");
+            let mut scene = (**next.scene.as_ref().unwrap()).clone();
+            scene.window_id = "1".into();
+            next.scene = Some(Arc::new(scene));
+            let turn = run("next-page", &[click, r#"{"ops":[{"type":"click","x":5,"y":5}]}"#], vec![next, worked("clicked \"Avançar\"", "the page changed from \"2\" to \"3\"", "3")]).await;
+            assert!(turn.ok, "{}", turn.answer);
+            let place = Some(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 });
+            let click = |names: &[&str], on: &str| Once::Click {
+                names: names.iter().map(|n| n.to_string()).collect(), at: Some((5.0, 5.0)), area: place, unsure: true, to_type: false,
+                on: Page { window: on.into(), title: "Pedido".into(), presses: names.first().map(|name| Presses::of("button", name)), about: Some(About::default()), ..Page::default() },
+            };
+            for (on, window, title, kept) in [
+                ("1", "2", "Pedido", false), ("1", "1", "Pedido", true), ("", "2", "Pedido", true), ("1", "", "Pedido", true), ("1", "1", "Pedido, etapa 2", false), ("1", "1", "(1) Pedido", true),
+                ("1", "1", "", true),
+            ] {
+                let next = click(&["próximo"], on);
+                assert_eq!(next.keeps(&next, window, title, true), kept, "{on:?} {window:?} {title:?}");
+            }
+            // What may send or buy is not pressed again for another title, however the page calls itself then, nor is one more
+            // thing added for a title alone: the page has to be about something else.
+            for (names, title, kept) in [
+                (&["enviar"][..], "Mensagem enviada (1)", true), (&["continuar"], "Mensagem enviada (1)", true), (&["ok"], "Mensagem enviada (1)", true), (&[], "Mensagem enviada (1)", true),
+                (&["próximo", "do rodapé"], "Outra", false), (&["enviar", "próximo"], "Outra", true), (&["adicionar ao carrinho"], "Feijão adicionado", true), (&["adicionar"], "Feijão adicionado", true), (&["salvar"], "Salvo", true), (&["editar"], "Outra", false), (&["adicionar ao carrinho"], "Pedido", true),
+                (&["adicionar"], "Pedido", true), (&["avançar", "botão avançar"], "Outra", false),
+            ] {
+                assert_eq!(click(names, "1").keeps(&click(names, "1"), "1", title, true), kept, "{names:?} {title}");
+                assert!(!click(names, "1").keeps(&click(names, "1"), "2", "Pedido", true), "{names:?}: in another window it is another one");
+            }
+            let about = |address: &str, heading: &str, among: usize| {
+                let mut once = click(&["adicionar ao carrinho"], "1");
+                let Once::Click { on, .. } = &mut once else { panic!() };
+                let told = |said: &str| Some(said.to_string()).filter(|said| !said.is_empty());
+                (on.about, on.among) = (Some(About { address: told(address), heading: told(heading) }), Some((among, 3)));
+                once
+            };
+            let shop = "http://loja.test/p/feijao?id=1";
+            for (first, now, kept) in [
+                ((shop, "Feijão", 0), (shop, "Avaliações", 0), true), ((shop, "Feijão", 0), ("http://loja.test/p/feijao?id=1&added=1#topo", "Adicionado", 0), true),
+                ((shop, "Produto", 0), ("http://loja.test/p/arroz", "Produto", 0), false), ((shop, "Produto", 0), ("http://loja.test/p/feijao?id=2", "Produto", 0), false),
+                // the same page under another session or size
+                (("http://loja.test/p/feijao?id=1&sid=8", "Produto", 0), ("http://loja.test/p/feijao?id=1&sid=9", "Produto", 0), true), (("http://loja.test/p/camisa?variant=1", "Camisa", 0), ("http://loja.test/p/camisa?variant=2", "Camisa", 0), true),
+                // the page of a list, and only one that says which
+                (("http://loja.test/p?p=1", "Loja", 0), ("http://loja.test/p?p=2", "Loja", 0), true), ((shop, "Produto", 0), ("http://loja.test/p/feijao?sku=2", "Produto", 0), true),
+                (("", "Arroz", 0), ("", "Arroz integral", 0), false), (("", "Arroz", 0), ("", "Arroz adicionado ao carrinho", 0), true), (("", "", 0), ("", "Arroz", 0), true),
+                ((shop, "Produtos", 0), (shop, "Produtos", 1), false), ((shop, "Feijão", 0), ("", "Arroz", 0), true),
+            ] {
+                let (first, now) = (about(first.0, first.1, first.2), about(now.0, now.1, now.2));
+                for title in ["Pedido", "Adicionado", "Arroz"] {
+                    assert_eq!(first.keeps(&now, "1", title, true), kept, "{first:?} {now:?} {title}");
+                }
+            }
+            // Without a tree a name is only what a model says, and a button may be as wide as the page.
+            let seen = |name: &str, x: f64, y: f64| Once::Click { names: vec![name.into()], at: Some((x, y)), area: None, unsure: true, to_type: false, on: Page { window: "1".into(), title: "Pedido".into(), blank: true, ..Page::default() } };
+            let first = seen("próximo", 100.0, 500.0);
+            for (next, title, sends, kept) in [
+                (seen("próximo", 100.0, 900.0), "Outra", true, true), (seen("botão azul", 700.0, 512.0), "Pedido", true, true), (seen("botão azul", 700.0, 512.0), "Outra", true, true),
+                (seen("botão azul", 700.0, 512.0), "Pedido", false, false), (seen("próximo", 100.0, 500.0), "Outra", false, false), (seen("próximo", 100.0, 500.0), "Pedido", false, true),
+                (seen("campo do nome", 100.0, 300.0), "Pedido", true, false),
+            ] {
+                assert_eq!(first.keeps(&next, "1", title, sends), kept, "{next:?} {title} {sends}");
+            }
+            let sent = seen("enviar", 100.0, 500.0);
+            assert!(sent.keeps(&sent, "1", "Outra", false), "the name may hold it back");
+            // "responde que eu vou" says nothing of a button. What was typed does, and so does the name of the button.
+            assert!(sent.keeps(&seen("botão azul", 700.0, 500.0), "1", "Pedido", false) && first.keeps(&seen("pagar", 700.0, 500.0), "1", "Pedido", false));
+            // the field and the button to send stand in one row: the first click there is let through, and only that one
+            let shared = acting(Path::new("/dev/null/none"));
+            let turn = shared.lock().await.turns;
+            spend(&shared, turn, vec![seen("campo", 100.0, 500.0)], false).await;
+            spend(&shared, turn, vec![Once::Text { text: "oi".into(), field: None, sent: false, on: Page::default() }], false).await;
+            let aim = |x: f64| Aim { point: (x, 500.0), role: "", name: String::new(), area: None, window: "1".into(), page: "Pedido".into(), blank: true, ..Aim::default() };
+            assert!(!shared.lock().await.was_pressed(&aim(700.0)));
+            spend(&shared, turn, vec![seen("botão azul", 700.0, 500.0)], false).await;
+            assert!(shared.lock().await.was_pressed(&aim(780.0)));
+            for (prompt, deed) in [("responde o João que eu vou", true), ("envie o pedido", true), ("paga a conta de luz", true), ("apaga a foto", true), ("confirma a compra", true), ("joga xadrez comigo", false), ("abre o menu", false)] {
+                assert_eq!(asks_for_a_deed(prompt), deed, "{prompt}");
+            }
+            // The model decided while the window of the user was in front, and they are back when the button is found.
+            let shared = acting(Path::new("/dev/null/none"));
+            let aim = |window: &str, page: &str| Aim { point: (5.0, 5.0), role: "button", name: "Próximo".into(), area: place, window: window.into(), page: page.into(), ..Aim::default() };
+            let mut st = shared.lock().await;
+            assert!(!st.was_pressed(&aim("1", "Pedido")));
+            st.ran_once.push(click(&["próximo"], "1"));
+            assert!(st.was_pressed(&aim("1", "Pedido")) && st.was_pressed(&aim("1", "(2) Pedido")));
+            assert!(!st.was_pressed(&aim("2", "Pedido")) && !st.was_pressed(&aim("1", "Enviando…")));
         }
 
         /// A screen that is described, with a button and, if so, a text field that has the keyboard.
@@ -16983,7 +17570,7 @@ sys.stdin.read()
         #[tokio::test]
         async fn typing_after_a_click_that_gave_no_keyboard_is_turned_down() {
             crate::actions::tests::describe_screen(undescribed());
-            let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None };
+            let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None, window: String::new(), page: String::new(), ..Aim::default() };
             let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
             let no_focus = Report { saw: vec![saw], ..failed("\"campo\" did not receive keyboard focus") };
             let turn = run("types-no-focus", &[TYPES, TYPES, GIVES_UP], vec![no_focus]).await;
@@ -17157,6 +17744,14 @@ sys.stdin.read()
                 assert_eq!(settle(&shared, &mut waiting, &titled(app)).await, settles, "{bin} {site} {app}");
                 assert_eq!(shared.lock().await.proof.standing() == Fate::Seen, settles);
             }
+            // another window of the browser, which has just opened and shows no page yet
+            for (title, settles) in [("Mozilla Firefox", false), ("Loja — Mozilla Firefox", true)] {
+                shared.lock().await.proof = Proof::default();
+                shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o site".into(), Some(Fate::Ran)));
+                let mut now = titled("firefox");
+                (now.window_id, now.title) = ("new".into(), title.into());
+                assert_eq!(settle(&shared, &mut Some(opened("firefox", true)), &now).await, settles, "{title}");
+            }
         }
 
         #[tokio::test]
@@ -17280,7 +17875,7 @@ sys.stdin.read()
             let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","x":50,"y":50}]}"#;
             let next = r#"{"ops":[{"type":"click","x":90,"y":90}]}"#;
             let script = Script::new("along", &[two, next, next]);
-            let aim = |name: &str| Some(Aim { point: (5.0, 5.0), role: "button", name: name.into(), area: None });
+            let aim = |name: &str| Some(Aim { point: (5.0, 5.0), role: "button", name: name.into(), area: None, window: String::new(), page: String::new(), ..Aim::default() });
             let covered = || failed("\"Fechar\" is covered by \"Aviso\"");
             let half = Report {
                 done: vec!["clicked \"Salvar\"".into()],
@@ -17300,20 +17895,12 @@ sys.stdin.read()
         #[tokio::test]
         async fn a_count_in_the_title_lets_no_button_go() {
             // R-VISTO M1
-            let page = |title: &str| {
-                let mut scene = Scene::empty(1, None, "");
-                scene.title = title.into();
-                scene
-            };
             for (a, b, other) in [
                 ("WhatsApp", "(1) WhatsApp", false), ("(1) WhatsApp", "(12) WhatsApp", false), ("Entrada (3) - Mail", "Entrada (4) - Mail", false), ("Nota", "● Nota", false),
                 ("Passo 1", "Passo 2", true), ("Carrinho", "Pagamento", true), ("Relatório 2025", "Relatório 2026", true),
             ] {
-                assert_eq!(is_elsewhere(&page(a), &page(b)), other, "{a} -> {b}");
+                assert_eq!(is_another_title(a, b), other, "{a} -> {b}");
             }
-            let mut window = page("A");
-            window.window_id = "2".into();
-            assert!(is_elsewhere(&page("A"), &window));
         }
 
         #[tokio::test]
@@ -17436,6 +18023,7 @@ sys.stdin.read()
         fn the_same_button_is_known_again() {
             let click = |names: &[&str], at: Option<(f64, f64)>, area: Option<(f64, f64, f64, f64)>| Once::Click {
                 to_type: false,
+                on: Page::default(),
                 names: names.iter().map(|n| n.to_string()).collect(),
                 at,
                 area: area.map(|(x, y, w, h)| Rect { x, y, w, h }),
@@ -17478,9 +18066,21 @@ sys.stdin.read()
             assert!(!again(&open(Some("firefox"), None), &open(Some("firefox"), Some("https://a.com"))));
             assert!(!key("enter", None).is_again(&key("delete", None)));
             // the same words in two fields that are known
-            let text = |field: Option<&str>, sent| Once::Text { text: "oi".into(), field: field.map(String::from), sent };
+            let text = |field: Option<&str>, sent| Once::Text { text: "oi".into(), field: field.map(String::from), sent, on: Page::default() };
             assert!(!text(Some("nome"), false).is_again(&text(Some("cidade"), false)));
             assert!(text(None, false).is_again(&text(Some("cidade"), false)));
+            // the same words on another site, on another page of it, and in the field beside
+            let at = |address: &str, among: (usize, usize), sent: bool| {
+                let about = Some(About { address: Some(address.to_string()).filter(|a| !a.is_empty()), heading: None });
+                Once::Text { text: "oi".into(), field: Some("busca".into()), sent, on: Page { window: "1".into(), among: Some(among), about, ..Page::default() } }
+            };
+            for (first, now, sent, kept) in [
+                (("https://a.com/", (0, 1)), ("https://b.com/", (0, 1)), true, false), (("https://a.com/", (0, 1)), ("https://a.com/enviada", (0, 1)), true, true),
+                (("https://a.com/x", (0, 2)), ("https://a.com/x#fim", (0, 2)), false, true), (("https://a.com/x", (0, 2)), ("https://a.com/x", (1, 2)), false, false),
+                (("https://a.com/x", (0, 1)), ("https://a.com/y", (0, 1)), false, true), (("https://a.com/x", (0, 2)), ("", (1, 2)), false, true), (("https://a.com/x", (0, 2)), ("https://a.com/x", (1, 2)), true, true),
+            ] {
+                assert_eq!(at(first.0, first.1, sent).keeps(&at(now.0, now.1, sent), "1", "", false), kept, "{first:?} {now:?} {sent}");
+            }
             assert!(text(Some("nome"), true).is_again(&key("enter", Some("nome"))) && !text(Some("nome"), false).is_again(&key("enter", Some("nome"))));
         }
     }
