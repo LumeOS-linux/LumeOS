@@ -8,6 +8,8 @@
 //! button's are given with the last one before them. The movements come as
 //! they did, but for those of a click ([`HELD`]).
 
+use std::time::Instant;
+
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer;
@@ -26,8 +28,9 @@ const HELD: f32 = 12.0;
 struct Pointer {
     /// At the last movement heard; None when it may have gone elsewhere since.
     at: Option<Point>,
-    /// Where the last frame had it instead: with a batch still to come.
-    ahead: Option<Point>,
+    /// Where the last frame had it instead, and which that was: with a batch
+    /// still to come.
+    ahead: Option<(Point, Instant)>,
     /// Where the button that is down went down.
     down: Option<Point>,
 }
@@ -68,8 +71,8 @@ impl Pointer {
                 *self = Self::default();
                 cursor
             }
-            Event::Window(window::Event::RedrawRequested(_)) => {
-                self.frame(cursor);
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                self.frame(*now, cursor);
                 cursor
             }
             _ => cursor,
@@ -78,18 +81,21 @@ impl Pointer {
 
     /// A frame knows of the movements that are still to come. They come before
     /// the next one: when two have the pointer at the same other place, nobody
-    /// is going to tell of how it got there.
-    fn frame(&mut self, cursor: mouse::Cursor) {
+    /// is going to tell of how it got there. One frame may be told a few times
+    /// over, with the same `time`.
+    fn frame(&mut self, time: Instant, cursor: mouse::Cursor) {
         let (Some(at), mouse::Cursor::Available(now)) = (self.at, cursor) else {
             (self.at, self.ahead) = (None, None);
             return;
         };
         if apart(at, now) < 0.5 {
             self.ahead = None;
-        } else if self.ahead.is_some_and(|before| apart(before, now) < 0.5) {
-            (self.at, self.ahead) = (None, None);
-        } else {
-            self.ahead = Some(now);
+            return;
+        }
+        match self.ahead {
+            Some((_, frame)) if frame == time => {}
+            Some((before, _)) if apart(before, now) < 0.5 => (self.at, self.ahead) = (None, None),
+            _ => self.ahead = Some((now, time)),
         }
     }
 }
@@ -219,8 +225,11 @@ mod tests {
         Event::Mouse(mouse::Event::CursorMoved { position })
     }
 
-    fn frame() -> Event {
-        Event::Window(window::Event::RedrawRequested(std::time::Instant::now()))
+    /// The `n`th frame.
+    fn frame(n: u32) -> Event {
+        static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let first = *FIRST.get_or_init(Instant::now);
+        Event::Window(window::Event::RedrawRequested(first + n * std::time::Duration::from_millis(16)))
     }
 
     /// Each of `events` with the pointer already at `cursor`.
@@ -275,7 +284,7 @@ mod tests {
         }
         // Somebody kept the movements: the frames have it elsewhere for good.
         let mut p = Pointer::default();
-        assert_eq!(given(&mut p, &[to(A), frame(), frame(), PRESS], far)[3], far);
+        assert_eq!(given(&mut p, &[to(A), frame(1), frame(2), PRESS], far)[3], far);
     }
 
     #[test]
@@ -283,7 +292,10 @@ mod tests {
         let mut p = Pointer::default();
         given(&mut p, &[to(A)], Available(A));
         // The pointer went on; the click and that are still to be told.
-        assert_eq!(given(&mut p, &[frame(), PRESS, RELEASE, to(FAR)], Available(FAR))[1..3], [Available(A); 2]);
+        assert_eq!(given(&mut p, &[frame(1), PRESS, RELEASE, to(FAR)], Available(FAR))[1..3], [Available(A); 2]);
+        // Nor does one told over, as when it asks for something.
+        given(&mut p, &[to(A)], Available(A));
+        assert_eq!(given(&mut p, &[frame(2), frame(2), frame(2), PRESS], Available(FAR))[3], Available(A));
     }
 
     #[test]
