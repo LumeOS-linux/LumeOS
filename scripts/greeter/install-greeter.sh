@@ -340,7 +340,9 @@ rollback() {
     fi
     if [[ -d "$d" ]]; then mv "$d" "$BACKUP/undone-$(date +%Y%m%d-%H%M%S)-$$"; fi
     echo "Back to $(login_manager). It counts from the next restart."
-    echo "Restart now, and do not log out before that: until then there is no login screen to come back to."
+    if systemctl is-active --quiet greetd.service; then
+        echo "Restart now, and do not log out before that: until then there is no login screen to come back to."
+    fi
 }
 
 main() {
