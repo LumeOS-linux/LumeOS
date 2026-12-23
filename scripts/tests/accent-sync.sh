@@ -126,7 +126,7 @@ desktop() {
     echo "'Adwaita'" > "$gsettings_file"; echo "'prefer-dark'" > "$gsettings_file.scheme"
     cat > "$tmp/bin/gsettings" <<SH
 #!/bin/sh
-f=$gsettings_file; [ "\$3" = color-scheme ] && f=$gsettings_file.scheme
+case "\$3" in gtk-theme) f=$gsettings_file ;; color-scheme) f=$gsettings_file.scheme ;; *) exit 0 ;; esac
 case "\$1" in get) cat "\$f" ;; set) echo "'\$4'" > "\$f" ;; reset) echo "'Adwaita'" > "\$f" ;; esac
 SH
     chmod +x "$tmp/bin/gsettings"
