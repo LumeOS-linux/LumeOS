@@ -1521,9 +1521,18 @@ impl Page {
 
     /// What is done to pair, and where; `live`: its button answers.
     fn pairing_steps<'a>(&'a self, live: bool, look: &Look) -> Element<'a, Msg> {
+        const COPY: &str = "Copy Token";
         let ways = self.addresses().into_iter().map(|(name, at)| address_row(name, at, look)).collect();
+        let copy = if live {
+            small_button(COPY, Some(Msg::CopyToken), look)
+        } else {
+            // The button's room alone: one that is off takes the keyboard all the same.
+            let m = lume_ui::shell::button::Size::Normal.measures(tokens::now());
+            let label = text::<Msg>(COPY, m.text, look.fg, Weight::Medium).wrapping(Wrapping::None);
+            widget::container(label).padding([0.0, m.pad_x]).height(m.height).into()
+        };
         widget::column::with_children(vec![
-            step("1.", "Copy the token on this computer.", Some(small_button("Copy Token", live.then_some(Msg::CopyToken), look)), look),
+            step("1.", "Copy the token on this computer.", Some(copy), look),
             step(
                 "2.",
                 // The names are the phone's app's.
