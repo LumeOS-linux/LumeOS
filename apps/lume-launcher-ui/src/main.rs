@@ -3865,13 +3865,15 @@ mod tests {
             let toned = lume_ui::tone::look_for(NAMESPACE, &on).expect("the launcher is a popup of the material");
             let look = Look::glass(&toned).expect("the material");
             let g = look.glass.unwrap();
-            assert_eq!(look.plate, Color::from_rgba8(246, 246, 246, opacity));
+            // Each look has its own grays.
+            let (light_gray, dark_gray) = if on.nevoa { (244, 31) } else { (246, 34) };
+            assert_eq!(look.plate, Color::from_rgba8(light_gray, light_gray, light_gray, opacity));
             assert_eq!(look.fg, toned.fg);
             assert_eq!(look.hover, g.hover);
             let (first, second) = look.shadows(14.0, 28.0);
             assert_eq!((first, second), (g.contact[0], Some(g.contact[1])));
             let dark = Look::glass(&on.popup_look(1.0)).unwrap();
-            assert_eq!(dark.plate, Color::from_rgba8(34, 34, 34, opacity));
+            assert_eq!(dark.plate, Color::from_rgba8(dark_gray, dark_gray, dark_gray, opacity));
             assert!(dark.dark);
             // The card's edge and its popovers': the topbar popups' soft lens at
             // the card's tone on the material, the rim off it.
@@ -3985,6 +3987,11 @@ mod tests {
                 popup_opacity: Some(opacity),
             };
             let on = palette_of(&inputs);
+            // These backgrounds have today's sheet in them. The new look's:
+            // `the_inks_pass_4_5_over_the_new_look_s_worst_glass`.
+            if on.nevoa {
+                return;
+            }
             let light = Look::glass(&on.popup_look(0.0)).unwrap();
             let dark = Look::glass(&on.popup_look(1.0)).unwrap();
 
@@ -4023,6 +4030,61 @@ mod tests {
                 let bg = over(base, veil);
                 for ink in [dark.sel_sub, dark.fg] {
                     assert!(ratio(ink, bg) >= 4.5, "dark selected {ink:?} over {bg:?}: {}", ratio(ink, bg));
+                }
+            }
+        }
+    }
+
+    /// The same 4.5:1 in the new look, over what is under its sheet at worst:
+    /// the least light, or the least dark, that lume-comp leaves there. At the
+    /// look's own opacity and at Gabriel's, in the accent it comes with and in his.
+    #[test]
+    fn the_inks_pass_4_5_over_the_new_look_s_worst_glass() {
+        use lume_ui::palette::{atop, contrast};
+        let set = lume_ui::tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        let gray = |y: f32| {
+            let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+            Color::from_rgb(v, v, v)
+        };
+        for dark in [false, true] {
+            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+            let under = gray(if dark { set.popup_glass.ceiling } else { set.popup_glass.floor });
+            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE)] {
+                for opacity in [set.popup_glass.opacity, 0.92] {
+                    let on = palette_of(&lume_ui::theme::Inputs {
+                        dark,
+                        accent,
+                        shell_opacity: 1.0,
+                        blur_enabled: true,
+                        popup_opacity: Some(opacity),
+                    });
+                    let look = Look::glass(&on.popup_look(on.popup_tone())).unwrap();
+                    let reads = |what: &str, ink: Color, ground: Color| {
+                        let r = contrast(atop(ink, ground), ground);
+                        assert!(r >= 4.5, "dark {dark}, {accent:?}, opacity {opacity}, {what}: {r:.2}");
+                    };
+                    let sheet = atop(look.plate, under);
+                    for (row, ground) in [("a row", sheet), ("under the pointer", atop(look.hover, sheet))] {
+                        for (what, ink) in
+                            [("name", look.fg), ("section", look.section), ("subtitle", look.sub), ("kind", look.kind)]
+                        {
+                            reads(&format!("{what}, {row}"), ink, ground);
+                        }
+                    }
+                    reads("a letter on its disc", look.sub, atop(look.glyph_bg, sheet));
+                    for fill in look.selection_relief.unwrap().fill {
+                        let chosen = atop(fill, sheet);
+                        reads("name, the chosen row", look.fg, chosen);
+                        reads("subtitle, the chosen row", look.sel_sub, chosen);
+                    }
+                    let pill = atop(look.pill_fill, sheet);
+                    reads("Open", look.fg, pill);
+                    reads("Actions", look.kbd_fg, pill);
+                    reads("a key on a pill", look.kbd_fg, atop(look.kbd_bg, pill));
+                    reads("a key on the sheet", look.kbd_fg, atop(look.kbd_bg, sheet));
                 }
             }
         }
