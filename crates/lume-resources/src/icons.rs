@@ -26,6 +26,12 @@ pub fn handle(name: &str) -> svg::Handle {
     svg::Handle::from_memory(b)
 }
 
+/// The same for a shared control, which gives it its colour.
+pub fn control(name: &str) -> cosmic::widget::icon::Handle {
+    let b = bytes(name).or_else(|| bytes("app")).unwrap_or_default();
+    cosmic::widget::icon::from_svg_bytes(b).symbolic(true)
+}
+
 /// The Framework7 glyphs among the assets (a 512 em; the Material ones have 960).
 fn is_mac_glyph(name: &str) -> bool {
     bytes(name).is_some_and(|b| b.windows(11).take(96).any(|w| w == b"0 0 512 512"))

@@ -16,6 +16,10 @@ use cosmic::iced::{Alignment, Background, Border, Color, Event, Font, Length, Pa
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::procmon::{self, Group, Snapshot, Step, Window, app_id_of, display_name, windows_of};
 use lume_ui::palette;
+use lume_ui::relief::relief;
+use lume_ui::shell::button::{self, Kind, button};
+use lume_ui::text::Style;
+use lume_ui::tokens;
 
 use crate::canvas::{self, MemSegment, SparkSeries};
 use crate::fmt::{self, GIB, MIB};
@@ -47,6 +51,11 @@ fn face(weight: Weight) -> Font {
 /// (1984 and 494 of 2048 units), each rounded. iced's 1.3 is 1-2 px taller.
 pub(crate) fn line(px: f32) -> LineHeight {
     LineHeight::Absolute(((px * 1984.0 / 2048.0).round() + (px * 494.0 / 2048.0).round()).into())
+}
+
+/// `font` with figures of one width, so that a number that changes stays put.
+fn figures(font: Font, colors: Colors) -> Font {
+    if colors.nevoa { lume_ui::text::tabular(font) } else { font }
 }
 
 /// The default face (Medium).
@@ -183,22 +192,25 @@ fn metric_tile<'a>(
 ) -> Element<'a, Msg> {
     let base_bg = if selected { colors.tile_selected } else { colors.card };
     let hover_bg = if selected { colors.tile_selected_hover } else { colors.tile_hover };
-    let edge = colors.cc_edge(base_bg);
-    let hover_edge = colors.cc_edge(hover_bg);
+    let radius = colors.radius(TILE_RADIUS);
+    let ring = selected && colors.nevoa;
+    let edge = if ring { colors.accent } else { colors.cc_edge(base_bg) };
+    let hover_edge = if ring { colors.accent } else { colors.cc_edge(hover_bg) };
 
     let graph = container(canvas::sparkline(
         points,
         series,
         span_ms,
         colors.severity(level),
-        0.18,
-        TILE_RADIUS,
+        if colors.nevoa { [0.12; 2] } else { [0.18, 0.0] },
+        radius,
         GRAPH_HEIGHT,
     ))
     .width(Length::Fill)
     .height(Length::Fill)
     .align_y(Vertical::Bottom);
 
+    let value_px = if colors.nevoa { Style::Title2.size() } else { 18.0 };
     let header = widget::row::with_children(vec![
         icons::symbol(icon_name, 18.0, colors.fg),
         container(
@@ -221,9 +233,9 @@ fn metric_tile<'a>(
             header.into(),
             widget::Space::new().height(Length::Fill).into(),
             text(value)
-                .size(18)
-                .line_height(line(18.0))
-                .font(cosmic::font::semibold())
+                .size(value_px)
+                .line_height(line(value_px))
+                .font(figures(cosmic::font::semibold(), colors))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(colors.fg))
                 .into(),
@@ -253,7 +265,7 @@ fn metric_tile<'a>(
     let make_style = move |bg: Color, border_color: Color| {
         let mut s = widget::button::Style::new();
         s.background = Some(Background::Color(bg));
-        s.border_radius = TILE_RADIUS.into();
+        s.border_radius = radius.into();
         s.border_width = 1.0;
         s.border_color = border_color;
         s.text_color = Some(colors.fg);
@@ -272,7 +284,12 @@ fn metric_tile<'a>(
             pressed: Box::new(move |_, _| make_style(hover_bg, hover_edge)),
         })
         .on_press(Msg::SelectTab(target_tab));
-    let shadow = soft_shadow(colors.dark);
+    if colors.nevoa {
+        // The plate is the button's, which answers the pointer: only the shadows are the relief's.
+        let shadows = colors.card_relief(Color::TRANSPARENT);
+        return container(relief(tile, shadows, radius)).width(Length::FillPortion(1)).into();
+    }
+    let shadow = soft_shadow(colors);
     container(tile)
         .width(Length::FillPortion(1))
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -367,8 +384,8 @@ fn memory_breakdown<'a>(
     // dots on the view's ground
     let on = |base: Color| -> [(&str, &str, u64, Color); 7] { [
         ("apps", "Apps", m.apps, colors.severity(pressure)),
-        ("gpu", "GPU", m.gpu, palette::over(base, colors.accent, 0.55)),
-        ("gpuPool", "GPU cache", m.gpu_pool, palette::over(base, colors.accent, 0.30)),
+        ("gpu", "GPU", m.gpu, colors.mixed(base, colors.accent, 0.55)),
+        ("gpuPool", "GPU cache", m.gpu_pool, colors.mixed(base, colors.accent, 0.30)),
         ("shared", "Shared", m.shared, colors.overlay(base, 0.34)),
         ("kernel", "Kernel", m.kernel, colors.overlay(base, 0.22)),
         ("zram", "zram (compressed)", m.zram, colors.overlay(base, 0.14)),
@@ -377,11 +394,11 @@ fn memory_breakdown<'a>(
     let parts = on(colors.card);
 
     let segments: Vec<MemSegment> = parts.iter().map(|(_, _, value, color)| MemSegment { value: *value, color: *color }).collect();
-    let shadow = soft_shadow(colors.dark);
-    let bar = container(canvas::memory_bar(segments, total, colors.card, colors.cc_edge(colors.card)))
+    let shadow = soft_shadow(colors);
+    let bar = container(canvas::memory_bar(segments, total, if colors.nevoa { colors.track_core } else { colors.card }, colors.cc_edge(colors.card)))
         .width(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(colors.card.into()),
+            background: (!colors.nevoa).then_some(colors.card.into()),
             border: Border { radius: 7.0.into(), ..Default::default() },
             shadow,
             ..Default::default()
@@ -489,6 +506,12 @@ fn memory_breakdown<'a>(
 
 /// Compact "Free" button inside the GPU cache legend row (`MemoryBreakdown.qml` lines 132-155).
 fn free_cache_button<'a>(busy: bool, colors: Colors) -> Element<'a, Msg> {
+    if colors.nevoa {
+        if busy {
+            return canvas::spinner(12.0, colors.fg);
+        }
+        return button("Free", colors.look).size(button::Size::Tiny).on_press(Msg::FreeGpuCache).view();
+    }
     let rest = colors.surface_higher;
     let hover = Colors::lighter(rest, if colors.dark { 1.18 } else { 0.94 });
     let press = colors.overlay(rest, 0.17);
@@ -625,6 +648,15 @@ fn pill_grid<'a>(pills: Vec<(&'static str, String, String)>, colors: Colors) -> 
             .spacing(6)
             .align_y(Alignment::Center);
 
+            if colors.nevoa {
+                let pill = container(content)
+                    .padding(Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 12.0 })
+                    .width(Length::Fill)
+                    .height(34)
+                    .align_y(Vertical::Center);
+                items.push(container(relief(pill, colors.card_relief(colors.card), 17.0)).width(Length::FillPortion(1)).into());
+                continue;
+            }
             items.push(
                 container(content)
                     .padding(Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 12.0 })
@@ -634,7 +666,7 @@ fn pill_grid<'a>(pills: Vec<(&'static str, String, String)>, colors: Colors) -> 
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                         background: Some(colors.card.into()),
                         border: Border { radius: 17.0.into(), width: 1.0, color: edge },
-                        shadow: soft_shadow(colors.dark),
+                        shadow: soft_shadow(colors),
                         ..Default::default()
                     })))
                     .into(),
@@ -671,6 +703,8 @@ pub fn search_field<'a>(
         "Search apps".to_string()
     };
 
+    let set = &tokens::now().field;
+    let height = if colors.nevoa { set.height } else { 28.0 };
     let input = widget::text_input::inline_input(placeholder, value)
         .id(id)
         .on_input(Msg::SearchInput)
@@ -694,18 +728,21 @@ pub fn search_field<'a>(
         container(row)
             .padding(Padding { top: 0.0, right: 16.0, bottom: 0.0, left: 14.0 })
             .width(Length::Fill)
-            .height(28)
+            .height(height)
             .align_y(Vertical::Center),
     )
     .on_press(Msg::FocusSearch);
+    let look = &colors.look.control;
 
     Element::new(SearchBox {
         content: inner.into(),
-        bg: colors.card,
-        edge: colors.cc_edge(colors.card),
+        bg: if colors.nevoa { look.fill } else { colors.card },
+        edge: if colors.nevoa { look.line } else { colors.cc_edge(colors.card) },
         accent: colors.accent,
-        radius: ROW_RADIUS,
-        shadow: soft_shadow(colors.dark),
+        height,
+        focus_w: if colors.nevoa { set.focus_w } else { 1.0 },
+        radius: if colors.nevoa { set.radius } else { ROW_RADIUS },
+        shadow: soft_shadow(colors),
     })
 }
 
@@ -719,8 +756,8 @@ fn search_style(colors: Colors) -> cosmic::style::TextInput {
         border_width: 0.0,
         border_color: Color::TRANSPARENT,
         label_color: colors.fg_subtle,
-        placeholder_color: colors.fg_faint,
-        selected_text_color: colors.fg,
+        placeholder_color: if colors.nevoa { colors.fg_subtle } else { colors.fg_faint },
+        selected_text_color: if colors.nevoa { colors.look.control.on_accent } else { colors.fg },
         icon_color: None,
         text_color: Some(colors.fg),
         selected_fill: colors.accent_soft,
@@ -736,9 +773,12 @@ fn search_style(colors: Colors) -> cosmic::style::TextInput {
 
 /// `MetricTile.qml` and `ResourcesView.qml` (search): the light shadow under
 /// the tiles and the search field (offset 1, blur 4, 7 %; 20 % in dark).
-fn soft_shadow(dark: bool) -> Shadow {
+fn soft_shadow(colors: Colors) -> Shadow {
+    if colors.nevoa {
+        return Shadow::default();
+    }
     Shadow {
-        color: Color::from_rgba(0.0, 0.0, 6.0 / 255.0, if dark { 0.20 } else { 0.07 }),
+        color: Color::from_rgba(0.0, 0.0, 6.0 / 255.0, if colors.dark { 0.20 } else { 0.07 }),
         offset: Vector::new(0.0, 1.0),
         blur_radius: 4.0,
     }
@@ -752,6 +792,8 @@ struct SearchBox<'a, M> {
     bg: Color,
     edge: Color,
     accent: Color,
+    height: f32,
+    focus_w: f32,
     radius: f32,
     shadow: Shadow,
 }
@@ -779,7 +821,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SearchBox<'_, M> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size { width: Length::Fill, height: Length::Fixed(28.0) }
+        Size { width: Length::Fill, height: Length::Fixed(self.height) }
     }
 
     fn layout(
@@ -889,11 +931,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SearchBox<'_, M> {
     ) {
         let state = tree.state.downcast_ref::<SearchBoxState>();
         let bounds = layout.bounds();
-        let border_color = if state.focused { self.accent } else { self.edge };
+        let (width, color) = if state.focused { (self.focus_w, self.accent) } else { (1.0, self.edge) };
         renderer.fill_quad(
             renderer::Quad {
                 bounds,
-                border: Border { radius: self.radius.into(), width: 1.0, color: border_color },
+                border: Border { radius: self.radius.into(), width, color },
                 shadow: self.shadow,
                 ..renderer::Quad::default()
             },
@@ -963,6 +1005,7 @@ pub fn empty_state<'a>(
         "Search looks at app names, commands and PIDs"
     };
 
+    let title_px = if colors.nevoa { Style::Headline.size() } else { 14.0 };
     let disc = container(icons::symbol(icon_name, 28.0, colors.fg_subtle))
         .width(56)
         .height(56)
@@ -976,8 +1019,8 @@ pub fn empty_state<'a>(
 
     let texts = widget::column::with_children(vec![
         text(title)
-            .size(14)
-            .line_height(line(14.0))
+            .size(title_px)
+            .line_height(line(title_px))
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(colors.fg))
             .align_x(Horizontal::Center)
@@ -1019,7 +1062,8 @@ pub fn chip<'a>(
     tint: Color,
     colors: Colors,
 ) -> Element<'a, Msg> {
-    let icon_color = palette::over(tint, ink, 0.8);
+    let icon_color = if colors.nevoa { ink } else { palette::over(tint, ink, 0.8) };
+    let edge = if colors.nevoa { Color::TRANSPARENT } else { colors.outline };
     let content = widget::row::with_children(vec![
         icons::symbol(icon_name, 14.0, icon_color),
         text(label)
@@ -1033,13 +1077,14 @@ pub fn chip<'a>(
     .spacing(4)
     .align_y(Alignment::Center);
 
-    container(content)
-        .padding([0, 8])
-        .height(22)
-        .align_y(Vertical::Center)
+    let chip = container(content).padding([0, 8]).height(22).align_y(Vertical::Center);
+    if colors.nevoa {
+        return relief(chip, colors.card_relief(tint), 11.0).into();
+    }
+    chip
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(tint.into()),
-            border: Border { radius: 11.0.into(), width: 1.0, color: colors.outline },
+            border: Border { radius: 11.0.into(), width: 1.0, color: edge },
             ..Default::default()
         })))
         .into()
@@ -1067,6 +1112,20 @@ fn end_button<'a>(
     let size = if small { 26.0 } else { 30.0 };
     let icon_sz = if small { 14.0 } else { 16.0 };
 
+    if pill && colors.nevoa {
+        // Full red only where the next press forces it.
+        let button = button(end_button_label(step, armed), colors.look)
+            .icon(icons::control(if strong { "bolt_fill" } else { "close" }))
+            .kind(if armed && strong { Kind::Danger } else { Kind::Stop })
+            .size(if small { button::Size::Tiny } else { button::Size::Small })
+            .on_press(on_click);
+        let key = target_key.clone();
+        return mouse_area(button.view())
+            .on_enter(Msg::EndHoverEnter(key))
+            .on_exit(Msg::EndHoverExit(target_key))
+            .into();
+    }
+
     let bg_rest = if armed && strong {
         Some(colors.danger)
     } else if pill {
@@ -1076,10 +1135,12 @@ fn end_button<'a>(
     };
     let bg_hover = if armed && strong {
         Colors::lighter(colors.danger, 1.08)
+    } else if colors.nevoa {
+        colors.look.control.fill
     } else {
         palette::over(base_bg, colors.danger, 0.26)
     };
-    let bg_press = palette::over(base_bg, colors.danger, 0.36);
+    let bg_press = if colors.nevoa { colors.look.control.fill_2 } else { palette::over(base_bg, colors.danger, 0.36) };
 
     let icon_ink = if armed && strong {
         ACCENT_INK
@@ -1257,7 +1318,7 @@ pub fn app_row<'a>(st: AppRowViewState<'a>) -> Element<'a, Msg> {
         let base = colors.severity(level_of(st.entry, st.tab, st.smoother, st.mem_total));
         if gone { colors.dim_over(row_bg, base) } else { base }
     };
-    let track_bg = colors.overlay(row_bg, 0.08);
+    let track_bg = if colors.nevoa { colors.track_core } else { colors.overlay(row_bg, 0.08) };
     let bar = container(
         container(widget::Space::new())
             .width(Length::Fixed(bar_fill_w))
@@ -1280,7 +1341,7 @@ pub fn app_row<'a>(st: AppRowViewState<'a>) -> Element<'a, Msg> {
         text(val_str)
             .size(12)
             .line_height(line(12.0))
-            .font(cosmic::font::semibold())
+            .font(figures(cosmic::font::semibold(), colors))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(fg_subtle))
             .into(),
@@ -1377,7 +1438,7 @@ pub fn app_row<'a>(st: AppRowViewState<'a>) -> Element<'a, Msg> {
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: bg_opt.map(Background::Color),
             border: Border {
-                radius: ROW_RADIUS.into(),
+                radius: colors.radius(ROW_RADIUS).into(),
                 width: border_w,
                 color: colors.outline,
             },
@@ -1410,7 +1471,7 @@ fn expanded_drawer<'a>(
 ) -> Element<'a, Msg> {
     let mut drawer_items: Vec<Element<'a, Msg>> = Vec::with_capacity(3);
     // the chips' translucent outline lies on the inset here
-    let colors = Colors { outline: colors.overlay(colors.inset_bg, 0.14), ..colors };
+    let colors = if colors.nevoa { colors } else { Colors { outline: colors.overlay(colors.inset_bg, 0.14), ..colors } };
 
     // 1. Metadata chips (`AppRow.qml` lines 440-492).
     let mut chips: Vec<Element<'a, Msg>> = Vec::with_capacity(7);
@@ -1532,6 +1593,13 @@ fn expanded_drawer<'a>(
 
 /// Compact neutral PillButton for "Show window" (`AppRow.qml` lines 499-504, `PillButton.qml`).
 fn show_window_button<'a>(label: String, address: String, colors: Colors) -> Element<'a, Msg> {
+    if colors.nevoa {
+        return button(label, colors.look)
+            .icon(icons::control("open_in_new"))
+            .size(button::Size::Small)
+            .on_press(Msg::ShowWindow(address))
+            .view();
+    }
     let rest = colors.surface_higher;
     let hover = Colors::lighter(rest, if colors.dark { 1.15 } else { 0.94 });
     let press = colors.overlay(rest, 0.17);
@@ -1593,7 +1661,7 @@ fn proc_row<'a>(
     let armed = armed_key == Some(pkey.as_str());
     let hovered = hovered_proc == Some(pkey.as_str());
 
-    let hover_bg = colors.overlay(colors.inset_bg, 0.09);
+    let hover_bg = if colors.nevoa { colors.look.control.fill_2 } else { colors.overlay(colors.inset_bg, 0.09) };
     let row_bg = if hovered { hover_bg } else { colors.inset_bg };
 
     let dim = |c: Color| if ended { colors.dim_over(row_bg, c) } else { c };
@@ -1690,7 +1758,7 @@ fn proc_row<'a>(
     .align_y(Vertical::Center)
     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         background: hovered.then_some(hover_bg.into()),
-        border: Border { radius: CTL_RADIUS.into(), ..Default::default() },
+        border: Border { radius: colors.radius(CTL_RADIUS).into(), ..Default::default() },
         ..Default::default()
     })));
 
@@ -1797,6 +1865,13 @@ pub fn footer<'a>(
 
 /// Settings-styled footer button (`Comp.TextButton { settingsStyle: true }`, 24 px tall, radius 7).
 fn monitor_app_button<'a>(colors: Colors) -> Element<'a, Msg> {
+    if colors.nevoa {
+        return button("Open Monitor", colors.look)
+            .icon(icons::control("arrow_up_right_square"))
+            .size(button::Size::Tiny)
+            .on_press(Msg::OpenMonitorApp)
+            .view();
+    }
     let (rest, hover, press, border_c) = if colors.dark {
         let r = Colors::lighter(colors.surface_high, 1.40);
         let h = Colors::lighter(colors.surface_high, 1.70);

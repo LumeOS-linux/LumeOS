@@ -5,13 +5,10 @@
 //! borders and veils are premixed opaque via [`palette::over`] so iced never
 //! blends straight-alpha strokes into dark rings.
 
-use cosmic::iced::Color;
-use lume_ui::palette::{self, Palette};
-
-/// `common/Theme.qml`: `warn` (dark).
-const WARN_DARK: Color = Color::from_rgb(1.0, 159.0 / 255.0, 10.0 / 255.0); // #FF9F0A
-/// `common/Theme.qml`: `warn` (light).
-const WARN_LIGHT: Color = Color::from_rgb(1.0, 149.0 / 255.0, 0.0); // #FF9500
+use cosmic::iced::{Color, Shadow, Vector};
+use lume_ui::palette::{self, Palette, Place, Relief, atop};
+use lume_ui::shell::button;
+use lume_ui::tokens;
 
 /// `services/Theme.qml`: `ccCardBg` (dark, opaque at shellAlpha = 1).
 const CC_CARD_DARK: Color = Color::from_rgb(0.15, 0.15, 0.17);
@@ -39,6 +36,10 @@ const PANEL_LIGHT: Color = Color::from_rgb(0.97, 0.97, 0.97);
 /// Resolved flat colors for one frame of the resources view.
 #[derive(Debug, Clone, Copy)]
 pub struct Colors {
+    /// The new look, its colours the palette's own, laid over the glass.
+    pub nevoa: bool,
+    /// What the shared controls are drawn with.
+    pub look: Palette,
     pub dark: bool,
     pub surface: Color,
     pub card: Color,
@@ -64,6 +65,9 @@ pub struct Colors {
 
 impl Colors {
     pub fn from_palette(look: &Palette) -> Self {
+        if tokens::now().nevoa() {
+            return Self::new_look(look);
+        }
         let dark = look.dark;
         // Flat opaque surface matching the host card's RGB.
         let surface = Color { a: 1.0, ..look.card.bg };
@@ -71,7 +75,6 @@ impl Colors {
         let surface_high = if dark { SURFACE_HIGH_DARK } else { SURFACE_HIGH_LIGHT };
         // `services/Theme.qml`: `buttonBgHover` matches `look.hover` exactly.
         let surface_higher = Color { a: 1.0, ..look.hover };
-        let warn = if dark { WARN_DARK } else { WARN_LIGHT };
         let sidebar_base = if dark { SIDEBAR_BASE_DARK } else { SIDEBAR_BASE_LIGHT };
 
         let fg = look.fg;
@@ -96,6 +99,8 @@ impl Colors {
         let row_divider = palette::over(surface, if dark { Color::WHITE } else { Color::BLACK }, 0.08);
 
         Self {
+            nevoa: false,
+            look: *look,
             dark,
             surface,
             card,
@@ -108,7 +113,7 @@ impl Colors {
             accent_soft: palette::over(card, look.accent, if dark { 0.20 } else { 0.14 }),
             danger: look.danger,
             danger_soft: palette::over(surface, look.danger, if dark { 0.14 } else { 0.10 }),
-            warn,
+            warn: look.warn,
             outline: overlay(surface, 0.14),
             row_veil: overlay(surface, 0.045),
             row_divider,
@@ -118,6 +123,59 @@ impl Colors {
             tile_selected_hover,
             track_core: palette::over(surface, fg, if dark { 0.08 } else { 0.06 }),
         }
+    }
+
+    fn new_look(look: &Palette) -> Self {
+        let c = &look.control;
+        Self {
+            nevoa: true,
+            look: *look,
+            dark: look.dark,
+            surface: Color::TRANSPARENT,
+            card: if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card },
+            surface_high: c.fill_2,
+            surface_higher: c.fill_2,
+            fg: look.fg,
+            fg_subtle: look.fg_subtle,
+            fg_faint: c.ink_3,
+            accent: look.accent,
+            accent_soft: look.accent,
+            danger: look.danger,
+            danger_soft: c.danger_soft,
+            warn: look.warn,
+            outline: c.line,
+            row_veil: c.fill,
+            row_divider: c.line,
+            inset_bg: c.fill,
+            tile_selected: c.chosen,
+            tile_hover: atop(c.fill, if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }),
+            tile_selected_hover: atop(c.fill, c.chosen),
+            track_core: c.fill_2,
+        }
+    }
+
+    /// The corners of what has `today`'s on the old look: a control's.
+    pub fn radius(&self, today: f32) -> f32 {
+        if self.nevoa { tokens::now().control.radius } else { today }
+    }
+
+    /// The plate of a card of `fill`, with a card's two shadows.
+    pub fn card_relief(&self, fill: Color) -> Relief {
+        let (set, c) = (tokens::now(), &self.look.sheet);
+        let under = |y: f32, blur: f32, color: Color| Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur };
+        Relief {
+            shadows: [
+                under(set.sheet.card_shadow_y, set.sheet.card_shadow_blur, c.card_shadow),
+                under(set.sheet.card_contact_y, set.sheet.card_contact_blur, c.card_contact),
+            ],
+            ..button::raised(set, &self.look, [fill; 2])
+        }
+    }
+
+    /// `ink` at `a` over `base`; on the glass, whose colour nobody here
+    /// knows, the ink itself let through.
+    pub fn mixed(&self, base: Color, ink: Color, a: f32) -> Color {
+        if self.nevoa { Color { a: ink.a * a, ..ink } } else { palette::over(base, ink, a) }
     }
 
     /// `common/Theme.qml::severity(level)`: accent by default, warn at 2, critical at 3.
@@ -133,6 +191,9 @@ impl Colors {
 
     /// `common/Theme.qml::overlay(a)` composited opaque over `base`.
     pub fn overlay(&self, base: Color, alpha: f32) -> Color {
+        if self.nevoa {
+            return self.mixed(base, self.fg, alpha);
+        }
         let ink = if self.dark { Color::WHITE } else { Color::BLACK };
         palette::over(base, ink, if self.dark { alpha } else { alpha * 0.75 })
     }
@@ -140,13 +201,16 @@ impl Colors {
     /// Subtle tile/control outline (`services/Theme.qml`: `ccTileOutlineAlpha`,
     /// 0.035 dark / 0.045 light, matching `lume_ui::shell::card::plate`).
     pub fn cc_edge(&self, fill: Color) -> Color {
+        if self.nevoa {
+            return Color::TRANSPARENT;
+        }
         let ink = if self.dark { Color::WHITE } else { Color::BLACK };
         palette::over(fill, ink, if self.dark { 0.06 } else { 0.07 })
     }
 
     /// Opaque approximation of `opacity: 0.45` for ended ("gone") rows.
     pub fn dim_over(&self, base: Color, color: Color) -> Color {
-        palette::over(base, color, 0.45)
+        self.mixed(base, color, 0.45)
     }
 
     /// Lightens `c` by `factor` (e.g. `1.08` for Qt's `Qt.lighter(c, 1.08)`).
