@@ -164,6 +164,16 @@ impl Seg {
         Seg::ControlCenter,
     ];
 
+    /// The surface whose being open keeps the segment lit.
+    pub fn surface(self) -> Option<&'static str> {
+        match self {
+            Seg::Bell => Some("notifications"),
+            Seg::Ram => Some("procs"),
+            Seg::TrayChevron => Some("trayflyout"),
+            _ => self.popup(),
+        }
+    }
+
     /// The surface a segment opens under itself.
     pub fn popup(self) -> Option<&'static str> {
         match self {
@@ -273,6 +283,7 @@ macro_rules! ctx {
             island: $bar.surfaces.island.surface.pill_state(),
             island_open: $bar.surfaces.is_open("island") && $bar.surfaces.island.surface.covers_topbar(),
             applet_open: $bar.surfaces.applet_open(),
+            open: $bar.surfaces.open_names(),
             island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
             base_look: $bar.look,
@@ -456,16 +467,9 @@ impl Bar {
             let white = self.tahoe_white_ink();
             let mut l = self.look;
             l.dark = white;
-            l.fg = if white {
-                Color::from_rgb8(0xF5, 0xF7, 0xFC)
-            } else {
-                Color::from_rgb8(0x12, 0x15, 0x1C)
-            };
-            l.fg_subtle = if white {
-                Color::from_rgba(0.961, 0.969, 0.988, 0.74)
-            } else {
-                Color::from_rgba(0.071, 0.082, 0.110, 0.68)
-            };
+            let bar = l.bar.get(white);
+            l.fg = bar.ink;
+            l.fg_subtle = bar.ink_2;
             l
         } else {
             self.look
@@ -790,14 +794,16 @@ struct WallpaperCacheEntry {
 }
 
 /// The luminance up to which a wallpaper takes light ink.
-const DARK_TO: f64 = 0.46;
+fn dark_to() -> f64 {
+    f64::from(lume_ui::tokens::now().bar.wall_dark_to)
+}
 
 /// Whether the bar writes in light ink straight on the wallpaper. What is
 /// behind it says so, never the theme: the wallpaper's own luminance, else
 /// how light lume-comp sees it there (a gray, 0 to 1). The theme is only for
 /// when neither is known.
 fn ink_is_light(wallpaper: Option<f64>, behind: Option<f32>, theme_dark: bool) -> bool {
-    wallpaper.or(behind.map(|gray| f64::from(gray).powf(2.2))).map_or(theme_dark, |y| y < DARK_TO)
+    wallpaper.or(behind.map(|gray| f64::from(gray).powf(2.2))).map_or(theme_dark, |y| y < dark_to())
 }
 
 const WALLPAPER_CACHE_CAP: usize = 16;
@@ -952,7 +958,7 @@ fn sample_wallpaper_file_with(
     if let Some(y) = top {
         let mut entries = load_wallpaper_cache(cache_path);
         entries.retain(|e| e.key.path != key.path);
-        entries.insert(0, WallpaperCacheEntry { key: key.clone(), dark_top: y < DARK_TO, luminance: Some(y) });
+        entries.insert(0, WallpaperCacheEntry { key: key.clone(), dark_top: y < dark_to(), luminance: Some(y) });
         entries.truncate(WALLPAPER_CACHE_CAP);
         save_wallpaper_cache(cache_path, &entries);
     }
@@ -1465,11 +1471,7 @@ impl Application for Bar {
         if self.scrim_surface.as_ref().is_some_and(|(sid, _)| *sid == id) {
             let white_ink = self.tahoe_white_ink();
             let a = self.config.topbar_tahoe_scrim_opacity.clamp(0.04, 0.75);
-            let top_c = if white_ink {
-                Color::from_rgba(0.0, 0.0, 0.0, a)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, a)
-            };
+            let top_c = Color { a, ..self.look.bar.get(white_ink).veil };
             let grad = gradient::Linear::new(Radians(std::f32::consts::PI))
                 .add_stop(0.0, top_c)
                 .add_stop(0.36, Color { a: a * 0.62, ..top_c })
@@ -1509,7 +1511,8 @@ impl Application for Bar {
                 // the 38 px bar without ever tinting application windows. Only the side
                 // (left/right) whose text/icons are actually overlapped by a window gets
                 // a floating tactile pill (`left_pill` / `right_pill` in `topbar::Ctx`).
-                container(container(content).padding(Padding { top: 0.0, bottom: 0.0, left: 10.0, right: 10.0 }))
+                let side = topbar::Measures::now().side;
+                container(container(content).padding(Padding { top: 0.0, bottom: 0.0, left: side, right: side }))
                     .id(WidgetId::new(PANEL_ID))
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -1874,7 +1877,25 @@ mod tests {
             assert!(!ink_is_light(None, Some(0.95), theme_dark), "light, told by lume-comp");
             assert!(!ink_is_light(Some(0.9), Some(0.2), theme_dark), "the wallpaper before what is told");
             assert_eq!(ink_is_light(None, None, theme_dark), theme_dark);
-            assert!(ink_is_light(Some(DARK_TO - 0.001), None, theme_dark) && !ink_is_light(Some(DARK_TO), None, theme_dark));
+            assert!(ink_is_light(Some(dark_to() - 0.001), None, theme_dark) && !ink_is_light(Some(dark_to()), None, theme_dark));
+        }
+    }
+
+    /// With the veil over it at its strongest, both inks read on any gray:
+    /// at 4.5:1 in the new look, today's light one down to 3.3:1.
+    #[test]
+    fn both_inks_read_on_every_wallpaper() {
+        let look = Look::new(false, Color::BLACK, 1.0);
+        let veil = topbar::TopbarConfig::default().topbar_tahoe_scrim_opacity;
+        let least = if surfaces::kit::nevoa() { 4.5 } else { 3.3 };
+        for step in 0..=1000 {
+            let y = f64::from(step) / 1000.0;
+            // The gray of that luminance.
+            let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 } as f32;
+            let light = ink_is_light(Some(y), None, false);
+            let bar = look.bar.get(light);
+            let read = lume_ui::palette::contrast(bar.ink, mix(Color::from_rgb(v, v, v), bar.veil, veil));
+            assert!(read >= least - 0.05, "luminance {y}: {read:.2}");
         }
     }
 
