@@ -19,7 +19,7 @@ use lume_ui::relief::relief;
 use lume_ui::shell::button::{self, Kind as Means, Size, button, icon_button};
 use lume_ui::shell::menu::{self, Line, menu};
 use lume_ui::shell::{dialog, focus, side, tabs, window};
-use lume_ui::sidebar as glass;
+use lume_ui::sidebar::on_glass;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
 use lume_ui::tokens;
@@ -133,7 +133,11 @@ impl App {
         let (beside, focused) = (self.sidebar.width(now), self.lights.active);
         // With the frame that draws them, and before they are made.
         if let Some(id) = self.core.main_window_id() {
-            if beside > 0.0 { glass::declare(id, beside, focused) } else { glass::declare_bar(id, focused) }
+            if beside > 0.0 {
+                lume_ui::sidebar::declare(id, beside, focused);
+            } else {
+                lume_ui::sidebar::declare_bar(id, focused);
+            }
         }
         let page = window::page(widget::column::with_children(page), beside > 0.0, p);
         let under = widget::row::with_children(vec![self.sidebar.view(self.doc().path(), look, now), page]);
@@ -154,7 +158,7 @@ impl App {
     fn nevoa_bar(&self, p: &Palette, beside: f32) -> Element<'_, Message> {
         let doc = self.doc();
         // What the bar draws takes it by itself; this is what is put in it.
-        let (solid, p) = (*p, &glass::on_glass(p));
+        let (solid, p) = (*p, &on_glass(p));
         let of_name = if self.lights.active { p.fg } else { p.fg_subtle };
         let mut name = widget::row::with_capacity(2).push(one_line(&doc.title, Style::Body, true).class(ink(of_name)));
         if doc.dirty {
@@ -415,7 +419,7 @@ pub enum Entry<'a> {
 }
 
 pub fn side_list<'a>(entries: Vec<Entry<'a>>, focused: bool, p: &Palette) -> Element<'a, Message> {
-    let (solid, p) = (*p, &glass::on_glass(p));
+    let (solid, p) = (*p, &on_glass(p));
     let glyph = |icon: Symbol, size: f32| symbol(icon, size, Style::Row.weight()).class(ink(p.fg));
     let mut parts: Vec<Element<'a, Message>> = Vec::new();
     let mut places: Vec<side::Item<'a, Message>> = Vec::new();
