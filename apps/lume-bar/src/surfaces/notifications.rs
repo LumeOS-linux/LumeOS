@@ -683,6 +683,7 @@ impl NotificationCenter {
             look,
             t,
             Opts {
+                card_w,
                 count,
                 expanded,
                 can_expand,

@@ -67,11 +67,13 @@ pub fn card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: 
 
 /// The height of the row of actions, and its line.
 pub const FOOTER_H: f32 = 40.0;
+const FOOTER_SIDE: f32 = 8.0;
+const FOOTER_GAP: f32 = 6.0;
 
 /// The actions, under a line.
 pub fn footer<'a, M: 'static>(look: &Look, buttons: Vec<Element<'a, M>>) -> Element<'a, M> {
-    let row = widget::row::with_children(buttons).spacing(6).align_y(Alignment::Center).width(Length::Fill);
-    let row = container(row).padding(Padding { top: 5.0, right: 8.0, bottom: 8.0, left: 8.0 }).width(Length::Fill);
+    let row = widget::row::with_children(buttons).spacing(FOOTER_GAP).align_y(Alignment::Center).width(Length::Fill);
+    let row = container(row).padding(Padding { top: 5.0, right: FOOTER_SIDE, bottom: 8.0, left: FOOTER_SIDE }).width(Length::Fill);
     widget::column::with_children(vec![rule(look), row.into()]).width(Length::Fill).into()
 }
 
@@ -86,6 +88,22 @@ pub fn rule<'a, M: 'a>(look: &Look) -> Element<'a, M> {
             ..Default::default()
         })))
         .into()
+}
+
+/// `label` as much as an action holds of it, `count` of them on a card
+/// `card_w` wide: lume-ui's button does not shorten its own.
+pub fn short(label: &str, card_w: f32, count: usize) -> String {
+    let n = count.max(1) as f32;
+    let m = Size::Small.measures(tokens::now());
+    let room = (card_w - 2.0 * FOOTER_SIDE - (n - 1.0) * FOOTER_GAP) / n - 2.0 * m.pad_x;
+    let fits = |s: &str| lume_ui::text::width(s, cosmic::font::semibold(), lume_ui::text::px(m.text)) <= room;
+    if fits(label) {
+        return label.to_string();
+    }
+    let ends: Vec<usize> = label.char_indices().map(|(at, _)| at).collect();
+    let cut = |chars: usize| format!("{}\u{2026}", label[..ends[chars]].trim_end());
+    let most = (1..ends.len()).collect::<Vec<_>>().partition_point(|&chars| fits(&cut(chars)));
+    cut(most)
 }
 
 /// One of a card's actions.
@@ -194,4 +212,21 @@ pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool) -> Element<'a, 
     let space = widget::Space::new().width(Length::Fill).height(height);
     let blade = card(look, space, tokens::now().menu.card_radius, Length::Fill, false);
     if second { widget::motion(blade).opacity(0.75).into() } else { blade }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_action_is_cut_where_its_button_ends() {
+        assert_eq!(short("Snooze", 400.0, 2), "Snooze");
+        let long = "Remind me again tomorrow morning at nine o'clock";
+        let two = short(long, 400.0, 2);
+        let three = short(long, 400.0, 3);
+        assert!(two.ends_with('\u{2026}') && three.ends_with('\u{2026}'));
+        assert!(three.chars().count() < two.chars().count() && two.chars().count() < long.chars().count());
+        // Not in the middle of a letter, and never nothing.
+        assert!(short("Éé\u{1F600}ñ", 10.0, 3).ends_with('\u{2026}'));
+    }
 }

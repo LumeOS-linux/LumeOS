@@ -318,6 +318,7 @@ impl Overlay for Toasts {
                     look,
                     &t,
                     Opts {
+                        card_w: self.card_w,
                         count: total,
                         expanded: false,
                         can_expand: false,
@@ -414,6 +415,7 @@ impl Overlay for Toasts {
                 look,
                 &t,
                 Opts {
+                    card_w: self.card_w,
                     count,
                     expanded: false,
                     can_expand: false,
@@ -443,6 +445,7 @@ impl Overlay for Toasts {
                         look,
                         &t,
                         Opts {
+                            card_w: self.card_w,
                             count: 1,
                             expanded: false,
                             can_expand: false,

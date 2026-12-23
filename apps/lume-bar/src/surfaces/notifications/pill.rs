@@ -132,6 +132,8 @@ impl Tokens {
 /// What the owner says about this card.
 #[derive(Debug, Clone, Copy)]
 pub struct Opts {
+    /// The card's width.
+    pub card_w: f32,
     /// Notifications in its group (stacked sheets & hint show past 1).
     pub count: usize,
     pub expanded: bool,
@@ -405,6 +407,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         }
         Some(footer_band(btns, o.bg, look))
     } else if !btn_actions.is_empty() {
+        let shown = btn_actions.len().min(3);
         let btns: Vec<Element<'a, M>> = btn_actions
             .iter()
             .take(3)
@@ -417,8 +420,9 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
                 } else {
                     ActionTone::Neutral
                 };
+                let label = if kit::nevoa() { nevoa::short(label, o.card_w, shown) } else { (*label).to_string() };
                 footer_pill_button(
-                    (*label).to_string(),
+                    label,
                     look,
                     tone,
                     m.invoke.as_deref().map(|f| f((*key).to_string())),
