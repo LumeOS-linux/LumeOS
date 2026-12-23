@@ -15,7 +15,7 @@ use lume_ui::shell::menu_plate::MenuPlate;
 use lume_ui::tokens::menu as tm;
 
 use super::kit;
-use super::system_menu::{Inks, card_w, row_inks};
+use super::system_menu::{Inks, KEY_SIZE, card_w, row_inks, title_font};
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::Look;
 
@@ -313,7 +313,7 @@ fn menu_row<'a>(
         container(
             text(title.to_string())
                 .size(lume_ui::text::px(tm::FONT))
-                .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
+                .font(title_font())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(ink)),
         )
@@ -324,7 +324,7 @@ fn menu_row<'a>(
     if let Some(k) = kbd {
         parts.push(
             text(k)
-                .size(lume_ui::text::px(11.5))
+                .size(lume_ui::text::px(KEY_SIZE))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(kbd_ink))
                 .into(),

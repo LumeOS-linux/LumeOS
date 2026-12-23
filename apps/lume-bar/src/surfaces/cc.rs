@@ -84,6 +84,12 @@ const GRID_W: f32 = CC_W - CC_MARGIN * 2.0;
 const TILE_COL_W: f32 = (GRID_W - TILE_GAP * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32;
 /// Tile height (`ControlCenter.qml`: `tileH`).
 const TILE_H: f32 = 54.0;
+
+/// The same, with room for a title on two lines at the text size in use: every
+/// tile's, for a row to stay one. Today's look has one line at any size.
+fn tile_h() -> f32 {
+    if kit::nevoa() { TILE_H.max(nevoa::labels_h() + 8.0).ceil() } else { TILE_H }
+}
 /// Icon disc diameter inside a wide tile (`CcCard.qml`: `discSize`).
 const DISC_SIZE: f32 = 40.0;
 /// Left/top inset of the icon disc inside a wide tile: `(54 - 40) / 2 = 7`.
@@ -115,7 +121,7 @@ fn subtle(look: &Look) -> Color {
 }
 
 fn tile_radius(look: &Look) -> f32 {
-    if look.glass.is_some() { TILE_H / 2.0 } else { TILE_RADIUS }
+    if look.glass.is_some() { tile_h() / 2.0 } else { TILE_RADIUS }
 }
 
 fn disc_radius(look: &Look) -> f32 {
@@ -637,7 +643,7 @@ fn apply_drag(base: &[TileSlot], id: TileId, cell: Option<(isize, isize)>) -> Ve
 
 /// Top-left position of a tile slot inside the grid's coordinate space.
 fn slot_origin(row: usize, col: usize) -> Point {
-    Point::new(col as f32 * (TILE_COL_W + TILE_GAP), row as f32 * (TILE_H + TILE_ROW_GAP))
+    Point::new(col as f32 * (TILE_COL_W + TILE_GAP), row as f32 * (tile_h() + TILE_ROW_GAP))
 }
 
 /// Width of a tile of column span 1 (circle/pill) or 2 (wide pill).
@@ -649,7 +655,7 @@ fn slot_width(span: usize) -> f32 {
 /// (`ControlCenter.qml`: `moveTileDrag`).
 fn drag_cell_for_point(p: Point, grab: Point) -> (isize, isize) {
     let col = ((p.x - grab.x) / (TILE_COL_W + TILE_GAP)).round() as isize;
-    let row = ((p.y - grab.y) / (TILE_H + TILE_ROW_GAP)).round().max(0.0) as isize;
+    let row = ((p.y - grab.y) / (tile_h() + TILE_ROW_GAP)).round().max(0.0) as isize;
     (row, col)
 }
 
@@ -679,7 +685,7 @@ fn hit_test_grid(p: Point, slots: &[TileSlot]) -> Option<GridHit> {
     for &sl in slots {
         let o = slot_origin(sl.row, sl.col);
         let w = slot_width(sl.span);
-        if p.x >= o.x + w - RESIZE_GRIP_W && p.x <= o.x + w && p.y >= o.y && p.y <= o.y + TILE_H {
+        if p.x >= o.x + w - RESIZE_GRIP_W && p.x <= o.x + w && p.y >= o.y && p.y <= o.y + tile_h() {
             return Some(GridHit::Resize(sl.id, sl.col, sl.span));
         }
     }
@@ -687,7 +693,7 @@ fn hit_test_grid(p: Point, slots: &[TileSlot]) -> Option<GridHit> {
     for &sl in slots {
         let o = slot_origin(sl.row, sl.col);
         let w = slot_width(sl.span);
-        if p.x >= o.x && p.x <= o.x + w && p.y >= o.y && p.y <= o.y + TILE_H {
+        if p.x >= o.x && p.x <= o.x + w && p.y >= o.y && p.y <= o.y + tile_h() {
             return Some(GridHit::Tile(sl.id, sl.row, sl.col));
         }
     }
@@ -1433,7 +1439,7 @@ impl ControlCenter {
     /// Renders the 4-column free-layout tile grid directly from `slots`.
     fn grid_view<'a>(&'a self, shared: &Shared<'a>, num_rows: usize, slots: &[TileSlot]) -> Element<'a, Msg> {
         let grid_w = GRID_W + 2.0 * BADGE_BLEED;
-        let grid_h = num_rows as f32 * TILE_H + num_rows.saturating_sub(1) as f32 * TILE_ROW_GAP + 2.0 * BADGE_BLEED;
+        let grid_h = num_rows as f32 * tile_h() + num_rows.saturating_sub(1) as f32 * TILE_ROW_GAP + 2.0 * BADGE_BLEED;
 
         let mut layers: Vec<Element<'a, Msg>> = Vec::with_capacity(slots.len() + 2);
         layers.push(widget::Space::new().width(grid_w).height(grid_h).into());
@@ -1489,7 +1495,7 @@ impl ControlCenter {
             let draw_x = drag.pt.x - drag.grab.x;
             let draw_y = drag.pt.y - drag.grab.y;
             let max_x = (GRID_W - slot_width(base_slot.span)).max(0.0);
-            let max_y = (grid_h - TILE_H - 2.0 * BADGE_BLEED).max(0.0);
+            let max_y = (grid_h - tile_h() - 2.0 * BADGE_BLEED).max(0.0);
             let pin_x = draw_x.clamp(0.0, max_x);
             let pin_y = draw_y.clamp(0.0, max_y);
             let el = self.edit_tile_view(shared, base_slot, false, false, false, true);
@@ -1565,7 +1571,7 @@ impl ControlCenter {
                 }))),
         )
         .width(tile_w)
-        .height(TILE_H)
+        .height(tile_h())
         .align_x(Alignment::End)
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: 4.0, bottom: 0.0, left: 0.0 });
@@ -1574,9 +1580,9 @@ impl ControlCenter {
             let icon = tile_icon(slot.id, shared, 24.0, icon_color);
             container(icon)
                 .width(TILE_COL_W)
-                .height(TILE_H)
+                .height(tile_h())
                 .center_x(TILE_COL_W)
-                .center_y(TILE_H)
+                .center_y(tile_h())
                 .into()
         } else {
             let icon = tile_icon(slot.id, shared, 20.0, icon_color);
@@ -1612,16 +1618,16 @@ impl ControlCenter {
                 })));
             container(widget::row::with_children(vec![disc.into(), labels.into()]).spacing(9).align_y(Alignment::Center))
                 .width(tile_w)
-                .height(TILE_H)
+                .height(tile_h())
                 .align_y(Alignment::Center)
                 .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET })
                 .into()
         };
 
         let tile_r = tile_radius(look);
-        let body = container(stack![inner, grip_bar].width(tile_w).height(TILE_H))
+        let body = container(stack![inner, grip_bar].width(tile_w).height(tile_h()))
             .width(tile_w)
-            .height(TILE_H)
+            .height(tile_h())
             .clip(true)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(bg.into()),
@@ -1630,7 +1636,7 @@ impl ControlCenter {
             })));
 
         let outer_w = tile_w + 2.0 * BADGE_BLEED;
-        let outer_h = TILE_H + 2.0 * BADGE_BLEED;
+        let outer_h = tile_h() + 2.0 * BADGE_BLEED;
         stack![
             container(body).width(outer_w).height(outer_h).padding(BADGE_BLEED),
             pin(remove_badge(look, badge_hot))
@@ -1711,9 +1717,9 @@ impl ControlCenter {
         if compact {
             let icon = tile_icon(slot.id, shared, 24.0, icon_color);
             let on_press = if slot.id == TileId::Wifi { Msg::OpenWifi } else { Msg::Activate(slot.id) };
-            let button = widget::button::custom(container(icon).width(TILE_COL_W).height(TILE_H).center_x(TILE_COL_W).center_y(TILE_H))
+            let button = widget::button::custom(container(icon).width(TILE_COL_W).height(tile_h()).center_x(TILE_COL_W).center_y(tile_h()))
                 .width(TILE_COL_W)
-                .height(TILE_H)
+                .height(tile_h())
                 .padding(0)
                 .class(tile_button_class(look, toggled, tile_radius(look)))
                 .on_press(on_press);
@@ -1767,12 +1773,12 @@ impl ControlCenter {
             let body_btn = widget::button::custom(
                 container(labels)
                     .width(Length::Fill)
-                    .height(TILE_H)
+                    .height(tile_h())
                     .align_y(Alignment::Center)
                     .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: 9.0 }),
             )
             .width(Length::Fill)
-            .height(TILE_H)
+            .height(tile_h())
             .padding(0)
             .class(wifi_body_button_class(look))
             .on_press(Msg::OpenWifi);
@@ -1788,7 +1794,7 @@ impl ControlCenter {
                 .align_y(Alignment::Center),
             )
             .width(wide_w)
-            .height(TILE_H)
+            .height(tile_h())
             .clip(!glass)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 // On the glass the bubble under it is the tile.
@@ -1826,13 +1832,13 @@ impl ControlCenter {
                 .align_y(Alignment::Center),
         )
         .width(wide_w)
-        .height(TILE_H)
+        .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET });
 
         let button = widget::button::custom(content)
             .width(wide_w)
-            .height(TILE_H)
+            .height(tile_h())
             .padding(0)
             .class(tile_button_class(look, false, tile_radius(look)))
             .on_press(Msg::Activate(slot.id));
@@ -2579,7 +2585,7 @@ fn wifi_body_button_class(look: &Look) -> cosmic::style::Button {
     let mk = move |bg: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
-        s.border_radius = [0.0, TILE_H / 2.0, TILE_H / 2.0, 0.0].into();
+        s.border_radius = [0.0, tile_h() / 2.0, tile_h() / 2.0, 0.0].into();
         s.text_color = Some(fg);
         s.icon_color = Some(fg);
         s

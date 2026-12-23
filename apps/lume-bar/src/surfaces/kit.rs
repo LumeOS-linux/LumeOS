@@ -67,6 +67,26 @@ fn on_plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, fill: Color, radius: 
         .into()
 }
 
+/// How wide `s` is on one line.
+pub fn text_width(s: &str, size: f32, font: cosmic::font::Font) -> f32 {
+    use cosmic::iced::advanced::text::{self as core_text, Paragraph as _};
+    <cosmic::Renderer as core_text::Renderer>::Paragraph::with_text(core_text::Text {
+        content: s,
+        bounds: Size::INFINITE,
+        size: cosmic::iced::Pixels(size),
+        line_height: core_text::LineHeight::default(),
+        font,
+        align_x: core_text::Alignment::Left,
+        align_y: cosmic::iced::alignment::Vertical::Top,
+        shaping: core_text::Shaping::Advanced,
+        wrapping: core_text::Wrapping::None,
+        ellipsize: core_text::Ellipsize::None,
+    })
+    .min_bounds()
+    .width
+    .ceil()
+}
+
 /// A popover's title.
 pub fn title<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
     let size = if nevoa() { tokens::now().text.style.title3.size } else { 14.0 };
@@ -1383,6 +1403,21 @@ pub fn column<M: 'static>(mut col: Vec<Element<'static, M>>) -> Element<'static,
     widget::column::with_children(col)
         .padding(cosmic::iced::Padding { top: PAD, bottom: 0.0, left: 0.0, right: 0.0 })
         .into()
+}
+
+/// Runs the test `name` of `module` once more, with the letter at 18, in a
+/// process of its own: the text's scale is the whole process's.
+#[cfg(test)]
+pub(crate) fn again_at_18(module: &str, name: &str) {
+    const BIG: &str = "LUME_TEST_LETTER_18";
+    if std::env::var_os(BIG).is_some() {
+        lume_ui::text::set_scale(18.0 / 13.0);
+        return;
+    }
+    let here = format!("{}::{name}", module.split_once("::").expect("the crate's name first").1);
+    let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &here]).env(BIG, "1").output().unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success() && said.contains("1 passed"), "{said}");
 }
 
 #[cfg(test)]

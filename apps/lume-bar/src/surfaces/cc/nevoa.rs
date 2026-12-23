@@ -15,8 +15,8 @@ use lume_ui::shell::sheet;
 use lume_ui::tokens;
 
 use super::{
-    BADGE_BLEED, BADGE_OFFSET, BADGE_SIZE, DISC_INSET, DISC_SIZE, MEDIA_BUTTON, Msg, TEXT_PAD_R, TILE_COL_W, TILE_H, TileId,
-    TileSlot, control_icon, control_label, slot_width, tile_icon, tile_subtitle, tile_toggled,
+    BADGE_BLEED, BADGE_OFFSET, BADGE_SIZE, DISC_INSET, DISC_SIZE, MEDIA_BUTTON, Msg, TEXT_PAD_R, TILE_COL_W, TileId,
+    TileSlot, control_icon, control_label, slot_width, tile_h, tile_icon, tile_subtitle, tile_toggled,
 };
 use crate::surfaces::{Shared, kit};
 use crate::{F7_SCALE, Look};
@@ -97,14 +97,14 @@ impl Plate {
         Plate { rest: color, hover: atop(look.control.fill, color), pressed: color, ink }
     }
 
-    fn class(self, radius: f32, accent: Color) -> cosmic::style::Button {
+    fn class(self, radius: f32, ring: Color) -> cosmic::style::Button {
         let style = move |bg: Color, focused: bool| {
             let mut s = widget::button::Style::new();
             s.background = Some(bg.into());
             s.border_radius = radius.into();
             s.text_color = Some(self.ink);
             s.icon_color = Some(self.ink);
-            if focused { ringed(s, accent) } else { s }
+            if focused { ringed(s, ring) } else { s }
         };
         cosmic::style::Button::Custom {
             active: Box::new(move |focused, _| style(self.rest, focused)),
@@ -126,14 +126,14 @@ impl Plate {
 
 /// `s` with the ring of what has the keyboard's focus, as `shell::button`'s:
 /// the border, unseen, is the gap.
-fn ringed(s: widget::button::Style, accent: Color) -> widget::button::Style {
+fn ringed(s: widget::button::Style, ring: Color) -> widget::button::Style {
     let c = &tokens::now().control;
-    widget::button::Style { border_width: c.focus_gap, border_color: Color::TRANSPARENT, outline_width: c.focus_w, outline_color: accent, ..s }
+    widget::button::Style { border_width: c.focus_gap, border_color: Color::TRANSPARENT, outline_width: c.focus_w, outline_color: ring, ..s }
 }
 
 /// A button of `content` on `plate`.
 pub(in crate::surfaces) fn pressable<'a, M: Clone + 'static>(look: &Look, content: impl Into<Element<'a, M>>, plate: Plate, radius: f32, msg: M) -> Element<'a, M> {
-    widget::button::custom(content).padding(0).class(plate.class(radius, look.accent)).on_press(msg).into()
+    widget::button::custom(content).padding(0).class(plate.class(radius, look.focus_ink())).on_press(msg).into()
 }
 
 /// A button with no plate until the pointer is on it.
@@ -149,14 +149,14 @@ pub(in crate::surfaces) fn veiled<'a, M: Clone + 'static>(
         Some(fill) => (atop(look.control.fill, fill), fill),
         None => (look.control.hover, look.control.pressed),
     };
-    let accent = look.accent;
+    let ring = look.focus_ink();
     let style = move |bg: Option<Color>, focused: bool| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
         s.border_radius = corners.into();
         s.text_color = Some(ink);
         s.icon_color = Some(ink);
-        if focused { ringed(s, accent) } else { s }
+        if focused { ringed(s, ring) } else { s }
     };
     widget::button::custom(content)
         .padding(0)
@@ -180,6 +180,15 @@ fn disc<'a>(shared: &Shared<'a>, id: TileId) -> (Element<'a, Msg>, Color, Color)
     (square(tile_icon(id, shared, TILE_SYMBOL, ink), DISC_SIZE, DISC_SIZE).into(), fill, ink)
 }
 
+/// The lines of a tile's title and of what is under it.
+const TITLE_LINE: f32 = 14.0;
+const SUB_LINE: f32 = 13.0;
+
+/// What a tile says at its tallest, with its title on two lines.
+pub(super) fn labels_h() -> f32 {
+    2.0 * lume_ui::text::px(TITLE_LINE).round() + lume_ui::text::px(SUB_LINE).round()
+}
+
 fn labels<'a>(shared: &Shared<'a>, id: TileId) -> Element<'a, Msg> {
     let look = &shared.look;
     let mut sub = tile_subtitle(id, shared);
@@ -187,12 +196,15 @@ fn labels<'a>(shared: &Shared<'a>, id: TileId) -> Element<'a, Msg> {
         sub = if tile_toggled(id, shared) { "On" } else { "Off" }.into();
     }
     container(widget::column::with_children(vec![
-        kit::fitted_title(id.title(), 11.0, 10.5, cosmic::font::bold(), look.fg),
-        text(sub)
-            .size(lume_ui::text::px(10.0))
-            .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(sub_on_plate(look)))
+        lined(text(id.title()), TITLE_LINE)
+            .size(lume_ui::text::px(11.0))
+            .font(cosmic::font::bold())
+            .width(Length::Fill)
+            .wrapping(Wrapping::Word)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
+            .class(cosmic::style::Text::Color(look.fg))
             .into(),
+        kit::fitted_title(sub, 10.0, 9.0, cosmic::font::default(), sub_on_plate(look)),
     ]))
     .width(Length::Fill)
     .clip(true)
@@ -209,7 +221,7 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
         } else {
             Plate::button(look)
         };
-        return (square(tile_icon(slot.id, shared, LONE_SYMBOL, plate.ink), TILE_COL_W, TILE_H).into(), plate);
+        return (square(tile_icon(slot.id, shared, LONE_SYMBOL, plate.ink), TILE_COL_W, tile_h()).into(), plate);
     }
     let (symbol, fill, _) = disc(shared, slot.id);
     let radius = control_radius();
@@ -221,7 +233,7 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
     let row = widget::row::with_children(vec![disc.into(), labels(shared, slot.id)]).spacing(9).align_y(Alignment::Center);
     let face = container(row)
         .width(slot_width(slot.span))
-        .height(TILE_H)
+        .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET });
     (face.into(), Plate::button(look))
@@ -243,13 +255,13 @@ pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> 
     let disc = veiled(look, symbol, Some(fill), ink, [control_radius(); 4], Msg::WifiToggle);
     let rest = container(labels(shared, slot.id))
         .width(Length::Fill)
-        .height(TILE_H)
+        .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: 9.0 });
     let rest = veiled(look, rest, None, look.fg, [0.0, radius, radius, 0.0], Msg::OpenWifi).width(Length::Fill);
     let row = widget::row::with_children(vec![widget::Space::new().width(DISC_INSET).into(), disc.into(), rest.into()])
         .align_y(Alignment::Center);
-    container(row).width(slot_width(slot.span)).height(TILE_H).class(Plate::button(look).style(radius)).into()
+    container(row).width(slot_width(slot.span)).height(tile_h()).class(Plate::button(look).style(radius)).into()
 }
 
 /// A tile while the controls are edited: its grip at the right, its badge
@@ -275,12 +287,12 @@ pub(super) fn edited_tile<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bo
     })));
     let grip = container(grip)
         .width(w)
-        .height(TILE_H)
+        .height(tile_h())
         .align_x(Alignment::End)
         .align_y(Alignment::Center)
         .padding(Padding { right: 4.0, ..Padding::ZERO });
-    let tile = container(stack![face, grip].width(w).height(TILE_H)).width(w).height(TILE_H).class(plate.style(radius));
-    let (outer_w, outer_h) = (w + 2.0 * BADGE_BLEED, TILE_H + 2.0 * BADGE_BLEED);
+    let tile = container(stack![face, grip].width(w).height(tile_h())).width(w).height(tile_h()).class(plate.style(radius));
+    let (outer_w, outer_h) = (w + 2.0 * BADGE_BLEED, tile_h() + 2.0 * BADGE_BLEED);
     let at = BADGE_BLEED - BADGE_OFFSET;
     stack![
         container(tile).width(outer_w).height(outer_h).padding(BADGE_BLEED),
@@ -409,13 +421,34 @@ pub(super) fn output<'a>(look: &Look, symbol: &'static str, name: String, curren
     let radius = tokens::now().sheet.card_radius;
     let row = container(row).width(Length::Fill).height(55).align_y(Alignment::Center).padding([0, 15]);
     let plate = if current { Plate::chosen(look) } else { Plate::row(look) };
-    widget::button::custom(row).padding(0).width(Length::Fill).class(plate.class(radius, look.accent)).on_press(msg).into()
+    widget::button::custom(row).padding(0).width(Length::Fill).class(plate.class(radius, look.focus_ink())).on_press(msg).into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::TILE_DEFAULTS;
     use super::*;
+
+    /// Each tile's title on two lines, whole, and what is under it: at the size as built and at 18.
+    #[test]
+    fn a_tiles_title_has_its_room_at_a_large_letter_too() {
+        kit::again_at_18(module_path!(), "a_tiles_title_has_its_room_at_a_large_letter_too");
+        let large = lume_ui::text::scale() > 1.0;
+        if !kit::nevoa() {
+            assert_eq!(tile_h(), super::super::TILE_H);
+            return;
+        }
+        assert_eq!(tile_h() > super::super::TILE_H, large, "{}", tile_h());
+        assert!(labels_h() <= tile_h());
+        let room = slot_width(2) - DISC_INSET - DISC_SIZE - 9.0 - TEXT_PAD_R;
+        for id in TILE_DEFAULTS {
+            // Two lines hold it where its widest word fits on one, and it is under two of them.
+            let width = |s: &str| kit::text_width(s, lume_ui::text::px(11.0), cosmic::font::bold());
+            assert!(id.title().split(' ').all(|word| width(word) <= room), "{:?} in {room}", id.title());
+            // At the size as built, on one.
+            assert!(width(id.title()) <= if large { 1.9 * room } else { room }, "{:?} in {room}", id.title());
+        }
+    }
 
     /// Only of a build in the new look: today's palette lights them its own way.
     #[test]
