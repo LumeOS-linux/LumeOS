@@ -77,7 +77,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         let pitch = list_row_h(tab, layout);
         let tree = tab.use_tree();
         if tab.groups.is_empty() && !tree {
-            return Rows::even(tab.visible.len(), pitch, (LIST_PAD_TOP, LIST_PAD_BOTTOM));
+            return Rows::even(tab.visible.len(), pitch, (LIST_PAD_TOP, list_pad_bottom()));
         }
         // Each row (a position in `visible`) at its place: a header before
         // each group's first one, the tree's "Loading…" or "Empty" row
@@ -100,7 +100,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
             }
         }
         tops.push(y);
-        return Rows::tops(tops.into(), (LIST_PAD_TOP, LIST_PAD_BOTTOM));
+        return Rows::tops(tops.into(), (LIST_PAD_TOP, list_pad_bottom()));
     }
     let pads = (GRID_PAD, GRID_PAD);
     let columns = grid_columns(layout, content_w);
@@ -295,7 +295,14 @@ const HEADER_ROW_H: f32 = 24.0;
 const LIST_PAD_X: f32 = 8.0;
 /// Above the first row and under the last (the listview's padding).
 const LIST_PAD_TOP: f32 = 16.0;
-const LIST_PAD_BOTTOM: f32 = 24.0;
+/// In the new look what is selected is said over it, and the last row scrolls
+/// clear of that.
+fn list_pad_bottom() -> f32 {
+    if look::nevoa() { SELECTION_H + SELECTION_BELOW + 6.0 } else { 24.0 }
+}
+/// What says what is selected, and what is under it.
+const SELECTION_H: f32 = 26.0;
+const SELECTION_BELOW: f32 = 4.0;
 /// The corners of a selected row, and of a selected grid cell.
 const ROW_RADIUS: f32 = 9.0;
 const GRID_RADIUS: f32 = 12.0;
@@ -532,7 +539,7 @@ fn push_column_cells<'a>(
 /// (up ascending), every title at the start of its column with a tight,
 /// vertically centered hover pill.
 fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, Message> {
-    let col_btn = |label: &'static str, key: SortBy| -> Element<'a, Message> {
+    let col_btn = |label: &'static str, key: SortBy, pad: f32| -> Element<'a, Message> {
         let caption = lume_ui::text::emphasized(label, lume_ui::text::Style::Subheadline)
             .wrapping(text::Wrapping::None)
             .ellipsize(text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)));
@@ -546,7 +553,7 @@ fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, M
         )
         .width(Length::Shrink)
         .height(22.0)
-        .padding([0.0, 7.0])
+        .padding([0.0, pad])
         .class(cosmic::style::Button::Custom {
             active: Box::new(|_, t| column_title_style(t, 0.0)),
             disabled: Box::new(|t| column_title_style(t, 0.0)),
@@ -559,7 +566,7 @@ fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, M
 
     let mut row = widget::row::with_capacity(16)
         .push(
-            widget::container(col_btn("Name", SortBy::Name))
+            widget::container(col_btn("Name", SortBy::Name, 7.0))
                 .width(Length::Fill)
                 .height(HEADER_ROW_H)
                 .align_y(Alignment::Center),
@@ -572,7 +579,17 @@ fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, M
         let grip = cosmic::iced::widget::mouse_area(widget::Space::new().width(RESIZE_GRIP_W).height(20.0))
             .interaction(cosmic::iced::mouse::Interaction::ResizingHorizontally)
             .on_press(Message::ColumnResizeStart(col));
-        let slot = widget::container(col_btn(col.label(), col.sort_by()))
+        if look::nevoa() {
+            // The title starts where the column's values do, and the grip is
+            // over the title's own margin.
+            let slot = widget::container(col_btn(col.label(), col.sort_by(), CELL_PAD))
+                .width(w)
+                .height(HEADER_ROW_H)
+                .align_y(Alignment::Center);
+            row = row.push(cosmic::iced::widget::Stack::with_children(vec![slot.into(), grip.into()]).width(w));
+            continue;
+        }
+        let slot = widget::container(col_btn(col.label(), col.sort_by(), 7.0))
             .width(Length::Fixed((w - RESIZE_GRIP_W).max(0.0)))
             .height(HEADER_ROW_H)
             .align_y(Alignment::Center);
@@ -1161,7 +1178,7 @@ fn list<'a>(
             }
         }
     }
-    widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, LIST_PAD_BOTTOM, LIST_PAD_X]).into()
+    widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, list_pad_bottom(), LIST_PAD_X]).into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2150,12 +2167,16 @@ fn selection_text(tab: &Tab) -> Option<String> {
 }
 
 /// Nautilus's floating bar: what is selected, over the view's bottom right.
+/// Not while a name is written, which it could cover.
 pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
+    if tab.rename.is_some() {
+        return None;
+    }
     let text = lume_ui::text::body(selection_text(tab)?)
         .wrapping(text::Wrapping::None)
         .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)));
     let bar = widget::container(text)
-        .height(26.0)
+        .height(SELECTION_H)
         .padding([0.0, 11.0, 1.0, 11.0])
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
@@ -2182,7 +2203,7 @@ pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
             .height(Length::Fill)
             .align_x(Alignment::End)
             .align_y(Alignment::End)
-            .padding([4.0, 5.0, 4.0, 4.0])
+            .padding([4.0, 5.0, SELECTION_BELOW, 4.0])
             .into(),
     )
 }
@@ -2356,6 +2377,50 @@ mod tests {
         assert_eq!(pane_drop(&drag_tab(View::List)), Some(crate::dnd::DropTo::Folder("/d".into())));
         assert_eq!(pane_drop(&Tab::new(2, Location::Trash, View::List)), Some(crate::dnd::DropTo::Trash));
         assert_eq!(pane_drop(&Tab::new(3, Location::Recents, View::List)), None);
+    }
+
+    /// What is selected is not said over the name being written.
+    #[test]
+    fn a_name_being_written_is_not_covered() {
+        let mut tab = drag_tab(View::List);
+        tab.click(1, false, false);
+        assert!(selection_bar(&tab).is_some());
+        let from = tab.selected_paths().remove(0);
+        tab.rename = Some(Rename { from, text: "f".into(), id: widget::Id::unique(), opened: std::time::Instant::now() });
+        assert!(selection_bar(&tab).is_none());
+    }
+
+    /// A column's title starts where its values do.
+    #[test]
+    fn a_column_s_title_is_over_its_values() {
+        use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+        use cosmic::iced::core::renderer::Headless;
+        if !look::nevoa() {
+            return;
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        // The lefts of the texts, where they are drawn.
+        fn lefts(node: &cosmic::iced::advanced::layout::Node, x: f32, out: &mut Vec<f32>) {
+            let x = x + node.bounds().x;
+            if node.children().is_empty() {
+                out.push(x);
+            }
+            node.children().iter().for_each(|n| lefts(n, x, out));
+        }
+        let at = |mut element: Element<'_, Message>| {
+            let mut tree = Tree::new(&element);
+            let limits = Limits::new(cosmic::iced::Size::ZERO, cosmic::iced::Size::new(700.0, 40.0));
+            let mut out = Vec::new();
+            lefts(&element.as_widget_mut().layout(&mut tree, &renderer, &limits), 0.0, &mut out);
+            out
+        };
+        let cols = Columns::default();
+        let col = cols.shown(Place::Folder)[0];
+        let start = 700.0 - LIST_PAD_X - ROW_PAD_X - STAR_W - cols.shown(Place::Folder).iter().map(|c| cols.width(*c)).sum::<f32>();
+        let sort = SortSpec { by: SortBy::Name, ascending: true, folders_first: true };
+        let titles = at(list_header(sort, cols, Place::Folder));
+        assert!(titles.iter().any(|x| (x - start - CELL_PAD).abs() < 0.6), "{col:?} at {start}: {titles:?}");
     }
 
     #[test]
