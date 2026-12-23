@@ -1731,6 +1731,56 @@ mod popup_material {
         }
     }
 
+    /// Not a test: the table of what a picked accent becomes on glass, and of
+    /// what it would going to the whole ink, over every gray there may be
+    /// behind it.
+    #[test]
+    fn conta_do_destaque() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE)] {
+            for dark in [true, false] {
+                for op in [0.92, 0.86, 0.70, 0.50_f32] {
+                    let base = Palette::of(&set, dark, accent, 1.0, true);
+                    let sheet = base.with_popup_material(Some(op)).popup_look_of(&set, base.popup_tone()).on_sheet();
+                    let gray = set.popup_glass.gray.get(dark) / 255.0;
+                    let window = base.on_window(Color { r: gray, g: gray, b: gray, a: op });
+                    for (name, p) in [("Sheet", sheet), ("Card", sheet.on_card()), ("Window", window)] {
+                        let mut ink = p;
+                        ink.picked = false;
+                        let c = &p.control;
+                        // What each is measured on, and at the least it is asked for.
+                        let row = vec![Color::TRANSPARENT];
+                        let lit = if p.place == Place::Card { vec![Color::TRANSPARENT, c.fill] } else { vec![Color::TRANSPARENT, c.fill, c.top, c.base] };
+                        let all: [(&str, Color, Color, Vec<Color>, bool, f64); 4] = [
+                            ("mark", p.mark(), ink.mark(), lit, false, SEEN),
+                            ("on_row 3", p.on_row(accent, SEEN), ink.on_row(accent, SEEN), row.clone(), true, SEEN),
+                            ("on_row 4.5", p.on_row(accent, READS), ink.on_row(accent, READS), row, true, READS),
+                            ("on_soft", p.on_soft(accent, c.chosen), ink.on_soft(accent, c.chosen), vec![c.chosen], true, READS),
+                        ];
+                        for (what, now, then, plates, pointed, least) in all {
+                            let on = |behind: f32, color: Color| {
+                                let glass = over(as_light(behind), p.card.bg, p.card.bg.a);
+                                let ground = if p.place == Place::Card { over(glass, p.sheet.card, p.sheet.card.a) } else { glass };
+                                plates.iter().flat_map(|plate| {
+                                    let rest = over(ground, *plate, plate.a);
+                                    [rest, if pointed { over(rest, c.fill, c.fill.a) } else { rest }]
+                                }).map(|u| contrast(color, u)).fold(f64::MAX, f64::min)
+                            };
+                            let worst = |color| (0..=32).map(|i| on(i as f32 / 32.0, color)).fold(f64::MAX, f64::min);
+                            let hex = |c: Color| { let [r, g, b, _] = c.into_rgba8(); format!("{r:02X}{g:02X}{b:02X}") };
+                            let flag = if on(0.0, now) < least || on(1.0, now) < least { "FALHA" } else if worst(now) < least { "FALHA NO MEIO" } else { "ok" };
+                            println!(
+                                "CONTA|{}|{op:.2}|{name}|{what}|{}|branco {:.2}|preto {:.2}|pior {:.2}|min {least}|{flag}|rumo a tinta {}|branco {:.2}|preto {:.2}|pior {:.2}|tinta {:.2}/{:.2}",
+                                if dark { "escuro" } else { "claro" }, hex(now), on(1.0, now), on(0.0, now), worst(now),
+                                hex(then), on(1.0, then), on(0.0, then), worst(then), on(1.0, p.fg), on(0.0, p.fg)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn two_popups_are_of_glass_only_in_nevoa() {
         for namespace in ["lume_display_identify", "lume_fps_hud"] {
