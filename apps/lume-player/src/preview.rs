@@ -619,6 +619,19 @@ mod tests {
         assert_eq!(slider_secs(226.0, w, SLIDER_HANDLE_WIDTH, 100.0), 100.0);
     }
 
+    /// The preview says the time the seek bar goes to when pressed there, in
+    /// the look in use and in the new one.
+    #[test]
+    fn slider_secs_follows_the_knob_of_the_look() {
+        let new = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.slider.tahoe_knob.0;
+        assert!(new > 0.0 && new != SLIDER_HANDLE_WIDTH);
+        assert_eq!(handle_width(), if crate::nevoa::on() { new } else { SLIDER_HANDLE_WIDTH });
+        let w = 200.0 + new;
+        assert_eq!(slider_secs(new / 2.0, w, new, 100.0), 0.0);
+        assert!((slider_secs(new / 2.0 + 100.0, w, new, 100.0) - 50.0).abs() < 1e-6);
+        assert_eq!(slider_secs(w - new / 2.0, w, new, 100.0), 100.0);
+    }
+
     #[test]
     fn cache_evicts_oldest_past_capacity() {
         let mut preview = Preview::default();

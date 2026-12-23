@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use cosmic::iced::mouse::{Event as MouseEvent, ScrollDelta};
-use cosmic::iced::{Event, Limits, Subscription, event, window};
+use cosmic::iced::{self, Event, Limits, Subscription, event, window};
 use cosmic::{Application, ApplicationExt, Element, executor};
 use cosmic_player::iced_video_player::gst;
 
@@ -473,6 +473,16 @@ impl Application for App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         Task::batch([task, self.arm_tick()])
+    }
+
+    fn style(&self) -> Option<iced::theme::Style> {
+        // In the new look the bar, which may be clear, and the page paint all
+        // of the window.
+        nevoa::on().then_some(iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
     }
 
     fn view(&self) -> Element<'_, Message> {
