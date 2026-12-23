@@ -11,6 +11,8 @@
 //! ([`lens::is_supported`]) and blur is on; elsewhere the island stays the
 //! opaque one it was.
 
+use std::time::{Duration, Instant};
+
 use cosmic::iced::runtime::platform_specific::wayland::lens::{self, Lens};
 use cosmic::iced::{Color, Rectangle};
 use lume_shell_core::island_glass::IslandGlassConfig;
@@ -421,32 +423,125 @@ pub(crate) fn island_area(window: Rectangle, top: f32, notch: bool) -> Rectangle
     }
 }
 
+/// The island and the bar are two windows, and nothing makes a frame of one be
+/// seen with a frame of the other: whichever hands the pill over at once, there
+/// is a frame of both (two cards, twice as opaque) or of neither. So the bar's
+/// lens comes under the island's first, still bare; this long after, with both
+/// surely on screen, the island's goes and the one card fades into the other.
+const HOLD: Duration = Duration::from_millis(40);
+/// How long the fade takes: a frame late, either window is off by a step of it.
+const FADE: Duration = Duration::from_millis(130);
+
+/// Where the pill is, once the island is folded back into it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Handover {
+    /// It is the bar's, or the island is open.
+    Over,
+    /// The island's: the bar has not drawn its own yet.
+    Asked,
+    /// Going over, since the bar's first frame of it: how much of it is the
+    /// bar's on the last frame of the bar and of the island, and whether the
+    /// island still has its lens.
+    Going { since: Instant, bar: f32, island: f32, lens: bool },
+}
+
 thread_local! {
-    /// The frames the bar drew its pill's lens in, and how many it had when
-    /// the island went back into it.
-    static HANDOVER: std::cell::Cell<(u64, Option<u64>)> = const { std::cell::Cell::new((0, None)) };
+    static HANDOVER: std::cell::Cell<Handover> = const { std::cell::Cell::new(Handover::Over) };
 }
 
-/// The bar drew its pill over its lens.
-pub(crate) fn pill_drawn() {
-    HANDOVER.with(|h| h.set((h.get().0.wrapping_add(1), h.get().1)));
+/// How much of the pill is the bar's `since` its first frame of it.
+fn gone_over(since: Instant, now: Instant) -> f32 {
+    let into = now.saturating_duration_since(since).saturating_sub(HOLD);
+    (into.as_secs_f32() / FADE.as_secs_f32()).min(1.0)
 }
 
-/// The island is the bar's pill again, on this frame: it stays on screen,
-/// glass and all, until the bar has drawn its pill ([`handed_over`]).
+/// The bar's frame at `now`, its pill over its lens. `true` while it wants
+/// another one.
+pub(crate) fn bar_frame(now: Instant) -> bool {
+    HANDOVER.with(|h| match h.get() {
+        Handover::Over => false,
+        Handover::Asked => {
+            h.set(Handover::Going { since: now, bar: 0.0, island: 0.0, lens: true });
+            true
+        }
+        Handover::Going { since, island, lens, .. } => {
+            let bar = gone_over(since, now);
+            h.set(Handover::Going { since, bar, island, lens });
+            bar < 1.0
+        }
+    })
+}
+
+/// The island's frame at `now`, back in the pill. `true` while it wants another
+/// one.
+pub(crate) fn island_frame(now: Instant) -> bool {
+    HANDOVER.with(|h| match h.get() {
+        Handover::Over => false,
+        Handover::Asked => true,
+        Handover::Going { since, bar, .. } => {
+            let island = gone_over(since, now);
+            h.set(Handover::Going { since, bar, island, lens: now.saturating_duration_since(since) < HOLD });
+            island < 1.0
+        }
+    })
+}
+
+/// The island is the bar's pill again, on this frame: it stays on screen until
+/// the bar's has taken its place ([`handed_over`]).
 pub(crate) fn collapsed() {
-    HANDOVER.with(|h| h.set((h.get().0, Some(h.get().0))));
+    HANDOVER.with(|h| h.set(Handover::Asked));
 }
 
-/// The island opens: nothing is handed over.
+/// The island opens, or its window is gone: nothing is handed over.
 pub(crate) fn opened() {
-    HANDOVER.with(|h| h.set((h.get().0, None)));
+    HANDOVER.with(|h| h.set(Handover::Over));
 }
 
-/// Whether the bar drew its pill since the island went back into it: the
-/// island's window, above the bar, has nothing on it from then on.
+/// What of the pill the bar draws, 0 to 1.
+pub(crate) fn bar_share() -> f32 {
+    match HANDOVER.with(std::cell::Cell::get) {
+        Handover::Over => 1.0,
+        Handover::Asked => 0.0,
+        Handover::Going { bar, .. } => bar,
+    }
+}
+
+/// What of it the island still draws, folded back into it.
+pub(crate) fn island_share() -> f32 {
+    match HANDOVER.with(std::cell::Cell::get) {
+        Handover::Over => 0.0,
+        Handover::Asked => 1.0,
+        Handover::Going { island, .. } => 1.0 - island,
+    }
+}
+
+/// Whether the island's lens is to be under its pill, folded back into it: the
+/// bar's is not surely on screen yet. The two together only blur a little more;
+/// past that, it would blur the bar's pill itself.
+pub(crate) fn island_has_lens() -> bool {
+    matches!(HANDOVER.with(std::cell::Cell::get), Handover::Asked | Handover::Going { lens: true, .. })
+}
+
+/// Whether the island's window has nothing left to show.
 pub(crate) fn handed_over() -> bool {
-    HANDOVER.with(|h| matches!(h.get(), (drawn, Some(at)) if drawn != at))
+    island_share() <= 0.0
+}
+
+/// The `share` (0 to 1) of a layer of opacity `a` cut in two, one over the
+/// other: what both let through is what the whole one does, whatever the cut.
+pub(crate) fn part(a: f32, share: f32) -> f32 {
+    if share <= 0.0 { 0.0 } else { 1.0 - (1.0 - a.clamp(0.0, 1.0)).powf(share.min(1.0)) }
+}
+
+/// `color`, the `share` of it.
+pub(crate) fn part_of(color: Color, share: f32) -> Color {
+    if share >= 1.0 { color } else { Color { a: part(color.a, share), ..color } }
+}
+
+/// How opaque what is written on the `share` of the pill is. Written twice, one
+/// over the other, it only looks a little bolder: each is whole till half way.
+pub(crate) fn ink_part(share: f32) -> f32 {
+    (2.0 * share).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -835,18 +930,40 @@ mod tests {
         }
     }
 
-    /// The island stays over the bar's pill until the bar has drawn it.
+    /// The island goes only once the bar's pill, whose lens it waits for, has
+    /// taken over; and what the bar drew before counts for nothing.
     #[test]
     fn the_island_hands_over_once_the_bar_drew_its_pill() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
         opened();
-        assert!(!handed_over());
-        pill_drawn();
-        assert!(!handed_over(), "drawn before it went back into the pill");
+        assert!(!bar_frame(at(0)));
+        assert_eq!(bar_share(), 1.0);
         collapsed();
-        assert!(!handed_over());
-        pill_drawn();
-        assert!(handed_over());
+        assert!(!handed_over() && island_has_lens() && bar_share() == 0.0, "drawn before it went back into the pill");
+        assert!(island_frame(at(300)) && !handed_over(), "the bar is late");
+        assert!(bar_frame(at(300)));
+        // Its lens is under the island's for a while, and nothing else yet.
+        assert!(island_frame(at(316)) && bar_frame(at(316)));
+        assert!(island_has_lens() && bar_share() == 0.0 && island_share() == 1.0);
+        assert!(island_frame(at(400)) && bar_frame(at(400)));
+        assert!(!island_has_lens() && bar_share() > 0.0 && (bar_share() + island_share() - 1.0).abs() < 1e-6);
+        assert!(!island_frame(at(500)) && !bar_frame(at(500)));
+        assert!(handed_over() && bar_share() == 1.0);
         opened();
-        assert!(!handed_over());
+        assert!(handed_over() && bar_share() == 1.0);
+    }
+
+    /// Cut in two and laid one over the other, a card is as opaque as whole.
+    #[test]
+    fn a_card_cut_in_two_is_as_opaque() {
+        for a in [0.0, 0.2, 0.74, 0.86, 1.0] {
+            assert_eq!((part(a, 0.0), part(a, 1.0)), (0.0, a));
+            for n in 0..=20 {
+                let k = n as f32 / 20.0;
+                let through = (1.0 - part(a, k)) * (1.0 - part(a, 1.0 - k));
+                assert!((1.0 - through - a).abs() < 1e-5, "{a} at {k}");
+            }
+        }
     }
 }
