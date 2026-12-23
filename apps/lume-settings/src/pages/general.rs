@@ -104,12 +104,12 @@ fn hero<'a>(look: &Look) -> Element<'a, Msg> {
     let copy = widget::column::with_children(lines)
     .spacing(2)
     .width(Length::Fill);
-    let body = widget::row::with_children(vec![icon, copy.into()])
+    let body = widget::row::with_children(vec![icon, widgets::words(copy)])
         .spacing(14)
         .align_y(Alignment::Center)
         .width(Length::Fill);
     if nevoa() {
-        return widgets::card_lines(vec![widgets::line_least(body, 70.0)], look);
+        return widgets::card_lines(vec![widgets::line_least(body, lume_ui::tokens::now().group.row_min_h)], look);
     }
     card_pad(widget::container(body).padding(Padding { top: 14.0, bottom: 14.0, left: 0.0, right: 0.0 }), 16.0, look)
 }

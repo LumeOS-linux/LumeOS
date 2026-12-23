@@ -14,7 +14,7 @@ use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
-use crate::widgets::{CARD_PAD_H, FONT_SUB, card, group, group_flush, page, row, segmented_control, select, switch_row, text};
+use crate::widgets::{FONT_SUB, card, card_pad_h, group, group_flush, page, row, segmented_control, select, switch_row, text};
 use lume_settings_core::desktop::{self as dk, WidgetCorner, WidgetKind, WidgetPref, WidgetSize};
 
 pub struct Page {
@@ -147,7 +147,7 @@ impl Page {
                 look.fg_subtle,
                 Weight::Normal,
             ))
-            .padding([0.0, CARD_PAD_H]);
+            .padding([0.0, card_pad_h()]);
             cards.push(hint.into());
             blocks.push(group("Widgets", widget::column::with_children(cards).spacing(10).width(Length::Fill).into(), look));
         }

@@ -186,10 +186,11 @@ impl Page {
 
     /// The card of the apps, in the new look.
     fn app_rows<'a>(&'a self, apps: Vec<AppInfo>, muted: &[String], look: &Look) -> Element<'a, Msg> {
-        use crate::widgets::{card_lines, empty_line, lead_row, line_least, styled, switch};
+        use crate::widgets::{card_lines, empty_line, lead_row, line_least, styled, switch, words};
         let row_h = lume_ui::tokens::now().group.row_min_h;
         let about = "Apps that have sent notifications appear here. Turn one off to silence its popups.";
-        let mut rows = vec![line_least(styled::<Msg>(about, lume_ui::text::Style::Subheadline, false, look.fg_subtle), row_h)];
+        let about = styled::<Msg>(about, lume_ui::text::Style::Subheadline, false, look.fg_subtle);
+        let mut rows = vec![line_least(words(about), row_h)];
         if apps.is_empty() {
             rows.push(empty_line("No apps have sent notifications yet.", look));
         }
@@ -220,7 +221,8 @@ impl Page {
         let layout = card(
             vec![slider_row(
                 "Notification width",
-                Some("Card width for popups and Notification Center (default 400 px)".into()),
+                // The number and its unit stay together where the line breaks.
+                Some(if crate::widgets::nevoa() { "Popups and Notification Center (default 400\u{a0}px)" } else { "Card width for popups and Notification Center (default 400 px)" }.into()),
                 format!("{} px", width.round() as i32),
                 slider(
                     CARD_WIDTH_MIN..=CARD_WIDTH_MAX,

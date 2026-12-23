@@ -33,7 +33,7 @@ const SLIDER_GAP: f32 = 9.0;
 const SPEAKER: f32 = 13.0;
 /// What lights under the pointer around a speaker and around a microphone.
 const MUTE_PLATE: f32 = 22.0;
-const MIC_PLATE: f32 = 26.0;
+const MIC_PLATE: f32 = 24.0;
 /// As wide as the caption under "Notification sounds" gets.
 const CAPTION_W: f32 = 560.0;
 
@@ -478,8 +478,7 @@ impl Page {
         let out_header = widget::row::with_children(vec![
             label("Output volume", 13.0, look.fg),
             widget::container(
-                text::<Msg>(default_sink.map(|s| s.description.as_str()).unwrap_or(""), 11.0, look.fg_subtle, Weight::Normal)
-                    .wrapping(Wrapping::None),
+                crate::widgets::on_a_line(text::<Msg>(default_sink.map(|s| s.description.as_str()).unwrap_or(""), 11.0, look.fg_subtle, Weight::Normal)),
             )
             .width(Length::Fill)
             .clip(true)
@@ -519,7 +518,7 @@ impl Page {
         .into();
 
         if nevoa() {
-            return card(vec![out_block, widget::container(notif_block).padding([4, 0]).into()], look);
+            return card(vec![out_block, crate::widgets::words(notif_block)], look);
         }
         let divider = widget::container(fill(look.row_divider, Length::Fill, 1)).padding([6, 0]);
         let col = widget::column::with_children(vec![out_block, divider.into(), notif_block]).spacing(4).width(Length::Fill);
@@ -561,7 +560,7 @@ impl Page {
                 widget::row::with_children(vec![
                     radio_circle(is_default, sink.description.as_str(), Msg::SetDefaultSink(sink.name.clone()), look),
                     glyph(sink_glyph(kind), 18.0, look.fg),
-                    widget::container(text::<Msg>(sink.description.as_str(), 13.0, look.fg, name_weight).wrapping(Wrapping::None))
+                    widget::container(crate::widgets::on_a_line(text::<Msg>(sink.description.as_str(), 13.0, look.fg, name_weight)))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
@@ -614,7 +613,7 @@ impl Page {
                 let name = widget::row::with_children(vec![
                     radio_circle(is_default, src.description.as_str(), Msg::SetDefaultSource(src.name.clone()), look),
                     mic,
-                    widget::container(name.wrapping(Wrapping::None))
+                    widget::container(crate::widgets::on_a_line(name))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
@@ -681,7 +680,7 @@ impl Page {
                         );
                 } else {
                     header = header.push(
-                        widget::container(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
+                        widget::container(crate::widgets::on_a_line(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW)))
                             .width(Length::Fill)
                             .clip(true),
                     );

@@ -233,6 +233,16 @@ fn next_key(look: &Look) -> (Color, Color) {
     (plate, written(look, plate))
 }
 
+/// The ring of that key: the accent where it is seen on the sheet, and what is
+/// where it is not. In the dark it is alone too close to the sheet: the key's ink.
+fn next_ring(look: &Look) -> Color {
+    match widgets::nevoa() {
+        true if look.dark => next_key(look).1,
+        true => look.palette.focus_ink(),
+        false => look.accent,
+    }
+}
+
 /// The accent as an ink on `plate`: in the new look, as it is read there.
 fn written(look: &Look, plate: Color) -> Color {
     if widgets::nevoa() { look.palette.on_soft(look.accent, plate) } else { look.accent }
@@ -787,19 +797,17 @@ impl Page {
             text::<Msg>("Bluetooth", 13.0, look.fg, Weight::Semibold).into(),
             text::<Msg>(status, 11.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
         ])
-        .spacing(1);
+        .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 1.0 });
 
         let hero_row: Element<'a, Msg> = widget::row::with_children(vec![
             tile.into(),
-            widget::container(titles).width(Length::Fill).clip(true).into(),
+            widgets::words(widget::container(titles).width(Length::Fill).clip(true)),
             switch(powered, Msg::TogglePower, look),
         ])
         .spacing(12)
         .align_y(Alignment::Center)
         .into();
 
-        // A little taller than the rows under it.
-        let hero_row = if new { widget::container(hero_row).center_y(38.0).into() } else { hero_row };
         let mut rows = vec![hero_row];
         if powered {
             let name_input = widget::text_input("", self.name_input.as_str())
@@ -912,14 +920,14 @@ impl Page {
         let status_empty = status_text.is_empty();
         let mut text_col = widget::column::with_capacity(2)
             .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 2.0 })
-            .push(text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None));
+            .push(widgets::on_a_line(text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW)));
         if !status_text.is_empty() {
             text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
         }
 
         let mut row_items: Vec<Element<'a, Msg>> = vec![
             disc.into(),
-            widget::container(text_col).width(Length::Fill).clip(true).into(),
+            widgets::words(widget::container(text_col).width(Length::Fill).clip(true)),
         ];
 
         if show_actions {
@@ -974,20 +982,21 @@ impl Page {
         // Theme.rowHoverBg; 50 px with a status line, 42 without; the icon
         // and the actions 12 px in from the sides.
         let hover_bg = crate::widgets::row_hover_color(look);
-        let min_h = match status_empty {
-            _ if new => lume_ui::tokens::now().group.row_min_h,
-            true => 42.0,
-            false => 50.0,
+        let height = match status_empty {
+            _ if new => Length::Shrink,
+            true => Length::Fixed(42.0),
+            false => Length::Fixed(50.0),
         };
         let (gap, pad) = if new { (lume_ui::tokens::now().group.row_gap, lume_ui::tokens::now().group.row_pad[1]) } else { (10.0, 12.0) };
-        let inner = widget::container(
-            widget::row::with_children(row_items)
-                .spacing(gap)
-                .align_y(Alignment::Center),
-        )
+        let mut row = widget::row::with_children(row_items).spacing(gap).align_y(Alignment::Center);
+        if new {
+            // As tall as the rows of one line at least.
+            row = widget::row::with_children(vec![widgets::row_strut(), row.width(Length::Fill).into()]).align_y(Alignment::Center);
+        }
+        let inner = widget::container(row)
         .width(Length::Fill)
-        .padding([0.0, pad])
-        .height(min_h)
+        .padding([if new { lume_ui::tokens::now().group.control_pad } else { 0.0 }, pad])
+        .height(height)
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
@@ -1069,7 +1078,7 @@ impl Page {
                         let is_next = idx == entered;
                         let (next_bg, next_fg) = next_key(look);
                         let bg = if is_next { next_bg } else { look.control_bg };
-                        let border_color = if is_next { look.accent } else { look.card_edge };
+                        let border_color = if is_next { next_ring(look) } else { look.card_edge };
                         let border_width = if is_next { 2.0 } else { 1.0 };
                         let fg = if is_next {
                             next_fg
@@ -1289,6 +1298,9 @@ fn forget_words(target: &ForgetTarget) -> String {
 }
 
 fn symbolic_icon<'a>(path: &'static str, size: u16, color: Color) -> Element<'a, Msg> {
+    if crate::widgets::nevoa() {
+        return crate::icons::glyph(crate::icons::own_glyph(path), f32::from(size), color);
+    }
     widget::icon::icon(crate::icons::whitesur(path))
         .size(size)
         .class(cosmic::theme::Svg::custom(move |_| cosmic::iced::widget::svg::Style { color: Some(color) }))
@@ -1346,14 +1358,19 @@ mod tests {
     #[test]
     fn the_key_to_type_is_read_in_the_new_look() {
         for dark in [true, false] {
-            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93"] {
+            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93", "#FFF3A0"] {
                 let look = Look::new(dark, crate::look::parse_hex(accent).unwrap());
                 let (plate, ink) = next_key(&look);
                 if widgets::nevoa() {
                     let read = lume_ui::palette::contrast(ink, plate);
                     assert!(read >= 4.5, "{accent}, dark {dark}: {read:.2}");
+                    let (ring, sheet) = (next_ring(&look), look.palette.sheet.solid);
+                    let seen = lume_ui::palette::contrast(ring, sheet);
+                    assert!(seen >= 3.0, "{accent}, dark {dark}: the ring is {seen:.2} on the sheet");
+                    // Where it is seen it is the accent itself.
+                    assert!(dark || accent != "#006ECE" || ring == look.accent, "{ring:?}");
                 } else {
-                    assert_eq!(ink, look.accent);
+                    assert_eq!((ink, next_ring(&look)), (look.accent, look.accent));
                 }
             }
         }

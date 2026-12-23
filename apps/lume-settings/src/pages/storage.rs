@@ -180,15 +180,14 @@ fn new_mount_row<'a>(m: &'a MountInfo, look: &Look) -> Element<'a, Msg> {
     ])
     .spacing(10)
     .align_y(Alignment::Center);
-    widget::column::with_children(vec![
+    let all = widget::column::with_children(vec![
         top.into(),
         level(m.pct as f32, kind, look.palette),
         widgets::styled::<Msg>(usage_words(m), Style::Footnote, false, look.fg_subtle).into(),
     ])
     .spacing(6)
-    .padding([4, 0])
-    .width(Length::Fill)
-    .into()
+    .width(Length::Fill);
+    widgets::words(all)
 }
 
 fn usage_words(m: &MountInfo) -> String {

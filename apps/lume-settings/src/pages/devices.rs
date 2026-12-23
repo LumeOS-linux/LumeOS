@@ -75,6 +75,8 @@ pub enum Tab {
 enum Pairing {
     /// Not read yet.
     Unknown,
+    /// There is nothing to start.
+    Absent,
     Stopped,
     NoToken,
     Ready,
@@ -109,6 +111,8 @@ pub struct Page {
     /// page, out of sight of the button.
     token_note: Option<String>,
     token_failed: bool,
+    /// The last restart found no Lume Connect here.
+    absent: bool,
     token_gen: u64,
 
     // Active modal state + smooth Tahoe sheet animation.
@@ -280,6 +284,7 @@ impl Page {
             status_gen: 0,
             token_note: None,
             token_failed: false,
+            absent: false,
             token_gen: 0,
             modal: None,
             secret_allowed: false,
@@ -399,6 +404,7 @@ impl Page {
             }
             Msg::SnapshotLoaded(Some(snap)) => {
                 self.connect = snap.connect;
+                self.absent &= !self.connect.daemon_running;
                 self.syncthing = snap.syncthing;
                 self.loaded = true;
             }
@@ -410,13 +416,17 @@ impl Page {
             }
             Msg::RestartLumed => {
                 self.busy = true;
+                self.absent = false;
                 return Task::future(async {
                     let res = tokio::task::spawn_blocking(devices::restart_lumed)
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
                     match res {
-                        Ok(()) => Msg::ActionDone { ok: true, message: "lumed restarted".into(), refresh: true },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Restart failed: {e}"), refresh: true },
+                        Ok(()) => Msg::ActionDone { ok: true, message: widgets::said("lumed restarted", "Lume Connect restarted").into(), refresh: true },
+                        Err(e) => {
+                            log::warn!("restart of lumed: {e}");
+                            Msg::ActionDone { ok: false, message: not_restarted(&e), refresh: true }
+                        }
                     }
                 });
             }
@@ -768,6 +778,7 @@ impl Page {
             }
             Msg::ActionDone { ok, message, refresh } => {
                 self.busy = false;
+                self.absent |= !ok && message == NOT_INSTALLED;
                 let status_task = self.set_status(message, !ok);
                 if refresh {
                     return Task::batch([
@@ -856,18 +867,22 @@ impl Page {
         let total_count = self.connect.devices.len();
         let dot_color = if self.connect.daemon_running { look.palette.success } else { look.palette.danger };
         let hub_status = if !self.loaded {
-            "Checking lumed daemon…".to_string()
+            widgets::said(CHECKING_TODAY, CHECKING).to_string()
         } else if self.connect.daemon_running {
             let sock = if self.connect.socket_exists { "Socket ready" } else { "Socket missing" };
             format!("Running · {sock} · {online_count} of {total_count} online")
         } else {
-            "Daemon stopped · Start or restart lumed to accept peer connections".to_string()
+            widgets::said(
+                "Daemon stopped · Start or restart lumed to accept peer connections",
+                "Not running · Press Restart to connect your devices",
+            )
+            .to_string()
         };
 
         let hub_header = widget::row::with_children(vec![
             status_dot(dot_color, 9.0),
             widget::column::with_children(vec![
-                name("Desktop Hub (lumed)", 14.0, look),
+                name(widgets::said("Desktop Hub (lumed)", "Desktop Hub"), 14.0, look),
                 about(hub_status, look),
             ])
             .spacing(2)
@@ -1276,14 +1291,15 @@ impl Page {
         self.secret_allowed = true;
         // Of no computer: there is no token here, only that there would be one.
         self.loaded = which != "parear-lendo";
-        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou");
+        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou" | "parear-ausente");
+        self.absent = which == "parear-ausente";
         self.connect.token_present = which != "parear-sem-token";
         self.connect.relay_url = if which == "parear-sem-relay" { String::new() } else { "wss://relay.example.net".into() };
         self.busy = which == "parear-reiniciando";
         self.token_note = (which == "parear-copiado").then(|| "Copied: it leaves the clipboard in 1 minute".into());
         self.token_failed = false;
         self.status = (which == "parear-falhou")
-            .then(|| StatusBanner { text: "Restart failed: Failed to restart lumed.service: Unit lumed.service not found.".into(), is_error: true, generation: 0 });
+            .then(|| StatusBanner { text: not_restarted("Job for lumed.service failed."), is_error: true, generation: 0 });
     }
 
     fn relay_hint(&self) -> String {
@@ -1492,9 +1508,11 @@ impl Page {
             Pairing::Unknown => {
                 let room = widget::motion(self.pairing_steps(false, look)).opacity(0.0);
                 let words = self.modal_born.is_none_or(|t| t.elapsed() >= CHECKING_AFTER);
-                let words = widgets::sheet_says(if words { "Checking lumed daemon…" } else { "" }, look);
+                let words = widgets::sheet_says(if words { CHECKING } else { "" }, look);
                 body.push(Stack::with_children(vec![room.into(), words]))
             }
+            // Trying again is of no use.
+            Pairing::Absent => body.push(styled::<Msg>(NOT_INSTALLED, Style::Body, false, look.fg)),
             Pairing::Stopped => {
                 let label = if self.busy { "Restarting…" } else { "Restart" };
                 let line = widget::row::with_children(vec![
@@ -1550,6 +1568,8 @@ impl Page {
     fn pairing(&self) -> Pairing {
         if !self.loaded {
             Pairing::Unknown
+        } else if self.absent {
+            Pairing::Absent
         } else if !self.connect.daemon_running {
             Pairing::Stopped
         } else if !self.connect.token_present {
@@ -1961,13 +1981,11 @@ fn step<'a>(number: &'static str, words: &'static str, does: Option<Element<'a, 
 
 fn address_row<'a>(name: &'static str, at: String, look: &Look) -> Element<'a, Msg> {
     let at = lume_ui::text::code(at, Style::Callout, false).wrapping(Wrapping::WordOrGlyph);
-    widget::column::with_children(vec![
+    let lines = widget::column::with_children(vec![
         styled::<Msg>(name, Style::Subheadline, false, look.fg_subtle).into(),
         at.class(cosmic::style::Text::Color(look.fg)).into(),
-    ])
-    .spacing(3)
-    .width(Length::Fill)
-    .into()
+    ]);
+    crate::widgets::words(lines.spacing(3).width(Length::Fill))
 }
 
 fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> {
@@ -2105,9 +2123,25 @@ fn padded<'a>(content: impl Into<Element<'a, Msg>>, pad: f32) -> Element<'a, Msg
     widget::container(content).padding([pad, 0.0]).width(Length::Fill).into()
 }
 
-/// The first row of a part, a little taller than the others.
+const NOT_INSTALLED: &str = "Lume Connect is not installed on this computer.";
+const CHECKING: &str = "Checking Lume Connect…";
+const CHECKING_TODAY: &str = "Checking lumed daemon…";
+
+/// Why Lume Connect is not back, in the new look in words of the user's; the
+/// whole of what systemd said goes to the log.
+fn not_restarted(why: &str) -> String {
+    if !nevoa() {
+        return format!("Restart failed: {why}");
+    }
+    if why.contains("lumed.service not found") { NOT_INSTALLED } else { "Lume Connect didn't start. Try again." }.into()
+}
+
+/// The first row of a part, a little taller than the others, and as tall as its
+/// words in a large letter.
 fn tall<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
-    widget::container(content).center_y(54.0 - 2.0 * row_pad()).width(Length::Fill).into()
+    let strut = widget::Space::new().width(Length::Shrink).height(54.0 - 2.0 * row_pad());
+    let content = widget::container(widgets::words(content)).width(Length::Fill);
+    widget::row::with_children(vec![strut.into(), content.into()]).align_y(Alignment::Center).width(Length::Fill).into()
 }
 
 /// A card of what a part is, and what is chosen of it.
@@ -2410,9 +2444,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_restart_is_said_in_one_line() {
+        let long = "Job for lumed.service failed because the control process exited with error code.\nSee \"systemctl --user status lumed.service\".";
+        let (failed, missing) = (not_restarted(long), not_restarted("Failed to restart lumed.service: Unit lumed.service not found."));
+        if nevoa() {
+            assert_eq!(failed, "Lume Connect didn't start. Try again.");
+            assert_eq!(missing, NOT_INSTALLED);
+        } else {
+            assert_eq!(failed, format!("Restart failed: {long}"));
+        }
+    }
+
+    #[test]
     fn a_phone_is_paired_with_the_token_and_an_address_and_never_with_a_made_up_code() {
         let dir = std::env::temp_dir().join(format!("lume-devices-pair-{}", std::process::id()));
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             store: lume_settings_core::store::Store::open(dir.join("settings.json")),
             look: Look::new(true, Color::WHITE),
             goto: None,
@@ -2429,10 +2475,21 @@ mod tests {
             ("parear-parado", Pairing::Stopped, 2),
             ("parear-reiniciando", Pairing::Stopped, 2),
             ("parear-falhou", Pairing::Stopped, 2),
+            ("parear-ausente", Pairing::Absent, 2),
         ] {
             page.stage(which);
             assert_eq!((page.pairing(), page.addresses().len()), (state, ways), "{which}");
         }
+        // It is there again once it runs, or once it is asked to.
+        page.stage("parear-ausente");
+        let done = |message: &str| Msg::ActionDone { ok: false, message: message.into(), refresh: false };
+        let _ = page.update(Msg::RestartLumed, &mut ctx);
+        assert_eq!(page.pairing(), Pairing::Stopped);
+        let _ = page.update(done("another thing failed"), &mut ctx);
+        assert_eq!(page.pairing(), Pairing::Stopped);
+        let _ = page.update(done(NOT_INSTALLED), &mut ctx);
+        assert_eq!(page.pairing(), Pairing::Absent);
+        page.stage("parear");
         page.connect.direct_port = 5000;
         assert!(page.addresses().last().unwrap().1.ends_with(":5000/ws"));
     }

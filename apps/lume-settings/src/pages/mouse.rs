@@ -19,7 +19,7 @@ use super::decorations::{Unread, shown};
 use super::free_pointer::FreeTuning;
 use crate::look::Look;
 use crate::widgets::{
-    CARD_PAD_H, RADIUS_GROUP, card, card_flush, group, hover_bg, page, row,
+    RADIUS_GROUP, card, card_flush, card_pad_h, group, hover_bg, page, row,
     row_hover_color, slider, switch_row, text,
 };
 use lume_settings_core::hypr_input::{self as hi, ACCEL_PROFILES, ACCEL_PROFILE_LABELS, MouseState};
@@ -362,7 +362,7 @@ impl Page {
         .align_y(Alignment::Center);
         let focus_card = card_flush(
             widget::mouse_area(hover_bg(
-                widget::container(focus_row_inner).padding([crate::widgets::row_pad(), CARD_PAD_H]).width(Length::Fill),
+                widget::container(focus_row_inner).padding([crate::widgets::row_pad(), card_pad_h()]).width(Length::Fill),
                 row_hover_color(look),
                 RADIUS_GROUP,
             ))
