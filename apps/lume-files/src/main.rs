@@ -5327,7 +5327,7 @@ impl Application for App {
             header_col = header_col.push(if new {
                 let strip = lume_ui::shell::tabs::tabs(tabs, edges, look::palette()).shared().focused(self.active_window()).wrap(wrap);
                 // The items go under it as they scroll.
-                widget::container(strip).padding([4, 6]).height(tab_h).width(Length::Fill).class(view::fill_rounded(view::content_bg, look::page_corners()))
+                widget::container(strip).padding([4, 6]).height(tab_h).width(Length::Fill).class(view::fill(view::content_bg))
             } else {
                 widget::container(lume_ui::header_tabs_wrapped(tabs, edges, wrap)).padding([0, 6, 4, 6]).height(tab_h)
             });
@@ -5337,7 +5337,7 @@ impl Application for App {
         // A tab switch brings the new folder in from the side it was
         // reached by (only the drawing moves).
         let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
-        let items = lume_ui::tab_entrance_within(
+        let items = lume_ui::tab_entrance(
             view::items(
                 tab,
                 &self.starred,
@@ -5354,7 +5354,6 @@ impl Application for App {
                 self.zoom_pin,
             ),
             self.tab_motion.content(now),
-            look::page_corners(),
             view::content_bg,
         );
         let mut item_layers = vec![items];

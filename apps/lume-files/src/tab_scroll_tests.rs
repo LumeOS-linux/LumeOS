@@ -594,34 +594,8 @@ fn back_and_forward_never_move() {
     }
 }
 
-/// The page's corner with a radius of the test's own, until this is dropped.
-struct PageRadius(PathBuf);
-
-impl PageRadius {
-    fn new() -> Self {
-        // The machine's own values are read before the first palette, and not
-        // again.
-        let _ = look::palette();
-        Self(std::env::temp_dir().join(format!("lume-files-page-radius-{}.toml", std::process::id())))
-    }
-
-    fn set(&self, radius: f32) {
-        std::fs::write(&self.0, format!("[tokens.window]\npage_radius = {radius:?}\n")).unwrap();
-        lume_ui::tokens::refresh(&self.0);
-        assert_eq!(lume_ui::tokens::now().window.page_radius, radius);
-    }
-}
-
-impl Drop for PageRadius {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        lume_ui::tokens::refresh(&self.0);
-    }
-}
-
-/// The page's corner by the sidebar is as round as it is made, or square,
-/// whatever is shown there and however far it is scrolled: its line goes round
-/// it, and nothing is painted over that.
+/// The page's lines by the sidebar and under the bar are whole, whatever is
+/// shown there and however far it is scrolled: nothing is painted over them.
 #[test]
 fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
     use cosmic::iced::Color;
@@ -629,8 +603,6 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
     if !look::nevoa() {
         return;
     }
-    let radius = PageRadius::new();
-    radius.set(16.0);
     const SIDE: usize = 34;
     // The corner of what is drawn, `SIDE` of the screen's px each way.
     fn corner(sim: &mut Sim, scale: f32, bare: bool) -> Vec<[u8; 3]> {
@@ -657,7 +629,7 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
         (0..SIDE * SIDE).map(|k| [0, 1, 2].map(|c| shot[at(k) + c])).collect()
     }
     let apart = |a: &[u8; 3], b: &[u8; 3]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
-    // The page's line and its curve, up to where the folder's own things start.
+    // The page's lines, up to where the folder's own things start.
     let check = |sim: &mut Sim, what: &str| {
         for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
             let what = format!("{what}, dark {dark}, at {scale}");
@@ -695,21 +667,20 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
             check(&mut sim, &format!("{what}, scrolled {scrolled}"));
         }
     }
-    // The plates of the rows chosen go under the header and the tabs, which
-    // leave the curve clear: a plate's top, its middle and its bottom there.
-    for tabs in [1, 2] {
+    // The plates of what is chosen, their tops, middles and bottoms there.
+    for (view, tabs) in [(View::List, 1), (View::List, 2), (View::Grid, 1), (View::Grid, 2)] {
         let mut sim = Sim::new();
-        sim.read(View::List, 600);
+        sim.read(view, 600);
         if tabs > 1 {
-            sim.open(View::List, 600);
+            sim.open(view, 600);
         }
         std::thread::sleep(Duration::from_millis(400));
         sim.app.tab_mut().select_all();
-        for y in [200.0, 206.0, 212.0, 218.0, 224.0] {
+        for y in [0.0, 200.0, 206.0, 212.0, 218.0, 224.0] {
             sim.app.tab_mut().scroll_y = y;
             sim.done(view::scroll_task(y));
-            assert!((sim.at() - y).abs() < 1.0, "{tabs} tabs: it is not at {y}");
-            check(&mut sim, &format!("rows chosen, {tabs} tabs, scrolled to {y}"));
+            assert!((sim.at() - y).abs() < 1.0, "{view:?}, {tabs} tabs: it is not at {y}");
+            check(&mut sim, &format!("{view:?}, all chosen, {tabs} tabs, scrolled to {y}"));
         }
     }
     let mut sim = Sim::new();
@@ -717,26 +688,4 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
     sim.send(Message::SearchInput("item".into()));
     sim.frames();
     check(&mut sim, "a search");
-    drop(sim);
-
-    // Square, with the line's own width as its radius or none at all.
-    for square in [1.0, 0.0] {
-        radius.set(square);
-        assert_eq!((look::page_corners(), look::uncovered(view::LIST_PAD_X)), (cosmic::iced::border::Radius::from(0.0_f32), 0.0));
-        for (view, tabs) in [(View::List, 1), (View::List, 2), (View::Grid, 1), (View::Grid, 2)] {
-            let mut sim = Sim::new();
-            sim.read(view, 600);
-            if tabs > 1 {
-                sim.open(view, 600);
-            }
-            std::thread::sleep(Duration::from_millis(400));
-            sim.app.tab_mut().select_all();
-            for y in [0.0, 206.0, 218.0] {
-                sim.app.tab_mut().scroll_y = y;
-                sim.done(view::scroll_task(y));
-                assert!((sim.at() - y).abs() < 1.0, "{view:?}, {tabs} tabs: it is not at {y}");
-                check(&mut sim, &format!("a radius of {square}, {view:?}, {tabs} tabs, scrolled to {y}"));
-            }
-        }
-    }
 }
