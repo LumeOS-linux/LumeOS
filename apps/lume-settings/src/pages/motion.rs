@@ -19,6 +19,7 @@ use std::f32::consts::PI;
 use std::time::Duration;
 
 use cosmic::Element;
+use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::border::Radius;
 use cosmic::iced::font::Weight;
@@ -749,7 +750,9 @@ impl Page {
                     None => new.view(),
                 }
             };
-            let says = mono(self.stage_status_caption(), TextStyle::Footnote, look);
+            let says = mono(self.stage_status_caption(), TextStyle::Footnote, look)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .width(Length::Fill);
             let foot = widget::row::with_children(vec![
                 container(says).width(Length::Fill).clip(true).into(),
                 small("Loop", Some("repeat"), self.loop_mode, Msg::ToggleLoop),
@@ -1126,7 +1129,12 @@ impl Page {
 
     fn plot_well<'a>(canvas: Element<'a, Msg>, caption: String, look: &Look) -> Element<'a, Msg> {
         if widgets::nevoa() {
-            let inside = widget::column::with_children(vec![canvas, mono(caption, TextStyle::Footnote, look).into()])
+            // In large text it is wider than the plot: it goes on below.
+            let caption = mono(caption, TextStyle::Footnote, look)
+                .wrapping(Wrapping::WordOrGlyph)
+                .align_x(Horizontal::Center)
+                .width(Length::Fill);
+            let inside = widget::column::with_children(vec![canvas, caption.into()])
                 .spacing(6)
                 .align_x(Alignment::Center)
                 .width(Length::Fixed(PLOT_SIZE));
@@ -1509,14 +1517,13 @@ fn mini_slider_row<'a>(
     slider_el: Element<'a, Msg>,
     look: &Look,
 ) -> Element<'a, Msg> {
-    let header = widget::row::with_children(vec![
-        mini_title(title, hint, look).into(),
-        widget::text(value)
-            .size(12.0)
-            .font(Font::MONOSPACE)
-            .class(cosmic::style::Text::Color(look.fg_subtle))
-            .into(),
-    ])
+    let value = if widgets::nevoa() {
+        // As large as the text size of the settings asks.
+        mono(value, TextStyle::Callout, look)
+    } else {
+        widget::text(value).size(12.0).font(Font::MONOSPACE).class(cosmic::style::Text::Color(look.fg_subtle))
+    };
+    let header = widget::row::with_children(vec![mini_title(title, hint, look).into(), value.into()])
     .spacing(8)
     .align_y(Alignment::Center)
     .width(Length::Fill);
