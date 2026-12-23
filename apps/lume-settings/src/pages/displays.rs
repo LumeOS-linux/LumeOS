@@ -2680,6 +2680,13 @@ impl DockTopologyCanvas {
             // On the wallpaper: a plate of the card's under the words.
             let (w, h) = (BESIDE + 20.0, 70.0);
             if w > r.width - 8.0 || h > r.height - 16.0 {
+                // Too small for it all: the name alone.
+                let (w, h) = (art::text_w(&m.name, px(Style::Subheadline), Style::Subheadline.emphasized_weight()) + 16.0, 19.0);
+                if w < r.width - 8.0 && h < r.height - 16.0 {
+                    let center = r.center();
+                    frame.fill(&art::rr(center.x - w / 2.0, mid - h / 2.0, w, h, h / 2.0), stage.pal.card);
+                    art::label(frame, &m.name, center, px(Style::Subheadline), stage.pal.fg, Style::Subheadline.emphasized_weight(), Horizontal::Center);
+                }
                 return;
             }
             let x = r.center_x() - w / 2.0;
@@ -3173,6 +3180,39 @@ mod tests {
         let wuxga = valid_scales(1920, 1200);
         assert!(wuxga.iter().any(|&s| (s - 128.0 / 120.0).abs() < 1e-6));
         assert_eq!(scale_label_for(128.0 / 120.0, 1920, 1200), "1.07× (1800×1125)");
+    }
+
+    /// In the new look what is written of screens one over the other is at
+    /// their side, and there is room for it; today's stay in the middle.
+    #[test]
+    fn the_dock_tabs_screens_leave_room_for_their_names() {
+        let look = Look::new(true, Color::WHITE);
+        let size = Size::new(620.0, TOPOLOGY_CANVAS_H);
+        let on = |monitors: Vec<hypr::Monitor>, new: Option<Stage>| DockTopologyCanvas {
+            monitors,
+            dock_cfg: DockConfig::default(),
+            active_outputs: Vec::new(),
+            hover_pct: None,
+            dark: true,
+            accent: look.accent,
+            fg: look.fg,
+            fg_subtle: look.fg_subtle,
+            card_bg: look.card_bg,
+            card_edge: look.card_edge,
+            content_bg: look.content_bg,
+            new,
+        };
+        let stage = || Some(Stage::of(&look, None, art::Pass::Over));
+        let over = || vec![hypr_mon("A", 0, 0, 2560, 1440, 1.0), hypr_mon("B", 380, 1440, 2880, 1800, 1.6)];
+        let aside = || vec![hypr_mon("A", 0, 0, 2560, 1440, 1.0), hypr_mon("B", 2560, 0, 2880, 1800, 1.6)];
+        let right = |c: &DockTopologyCanvas| c.monitor_rects(size).iter().map(|(_, r)| r.x + r.width).fold(0.0, f32::max);
+        for one in [over(), vec![hypr_mon("A", 0, 0, 2560, 1440, 1.0)]] {
+            let c = on(one, stage());
+            assert!(c.beside());
+            assert!(right(&c) + BESIDE_GAP + BESIDE <= size.width, "{}", right(&c));
+        }
+        assert!(!on(aside(), stage()).beside());
+        assert!(!on(over(), None).beside());
     }
 
     #[test]
