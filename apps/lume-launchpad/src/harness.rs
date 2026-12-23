@@ -355,8 +355,10 @@ fn enter_on_a_button_does_only_what_the_button_does() {
         let _ = a.update(Message::OpenAppContextMenu { app_id: "test.app3".into(), in_folder: None });
     };
     let mut on_buttons = 0;
-    for (what, open) in [("the bar", None), ("App Info", Some(info)), ("the hidden", Some(hidden)), ("a menu", Some(menu))] {
-        for tabs in 0..10 {
+    let cards = [("the bar", None), ("App Info", Some(info)), ("the hidden", Some(hidden)), ("a menu", Some(menu))];
+    for (what, open) in cards {
+        // Each key on a bench of its own: Space is typed, and typing closes a card.
+        for (tabs, key) in (0..10).flat_map(|tabs| [(tabs, space()), (tabs, enter())]) {
             let mut b = Bench::new(Some("tiny-skia"));
             b.app.store.hidden = vec!["test.app3".into()];
             b.app.rebuild_pages();
@@ -370,9 +372,11 @@ fn enter_on_a_button_does_only_what_the_button_does() {
             (0..tabs).for_each(|_| b.tab());
             // What the buttons say is only listened to: nothing is run.
             b.deaf = true;
-            let sent = b.key(space());
-            assert!(b.app.open_folder.is_none() && !b.entrance_closing(), "Space, {what}, {tabs}, {sent:?}");
-            let sent = b.key(enter());
+            let sent = b.key(key.clone());
+            if key == space() {
+                assert!(b.app.open_folder.is_none() && !b.entrance_closing(), "Space, {what}, {tabs}, {sent:?}");
+                continue;
+            }
             let of_a_button = sent.iter().any(|m| !matches!(m, Message::Nop | Message::ActivateChosen | Message::SearchInput(_)));
             on_buttons += usize::from(of_a_button);
             for m in sent.iter().filter(|m| matches!(m, Message::ActivateChosen)) {

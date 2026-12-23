@@ -329,6 +329,7 @@ impl Look {
             }
         } else {
             let ink = Color::from_rgba(0.078, 0.094, 0.129, 0.94);
+            let edge = Color::from_rgba(0.06, 0.09, 0.16, 0.14);
             Self {
                 dark: false,
                 blur_active,
@@ -337,7 +338,7 @@ impl Look {
                 fg: ink,
                 sub: Color::from_rgba(0.078, 0.094, 0.129, 0.58),
                 search_bg: Color::from_rgba(1.0, 1.0, 1.0, if blur_active { 0.64 } else { 0.92 }),
-                search_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.14),
+                search_edge: edge,
                 pill_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.38),
                 pill_active_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.86),
                 pill_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.12),
@@ -351,7 +352,7 @@ impl Look {
                 folder_modal_bg: Color::from_rgba(0.96, 0.97, 0.99, if blur_active { 0.84 } else { 0.97 }),
                 folder_modal_edge: Color::from_rgba(1.0, 1.0, 1.0, 0.82),
                 menu_bg: Color::from_rgba(0.98, 0.98, 0.99, if blur_active { 0.94 } else { 0.99 }),
-                menu_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.14),
+                menu_edge: edge,
                 menu_plate: Color { a: 0.90, ..accent },
                 menu_divider: b(0.09),
                 modal_shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.26),
@@ -751,7 +752,7 @@ impl Application for Launchpad {
             widget::Space::new().height(self.metrics.bottom_pad).into()
         } else {
             let page_count = self.cached_pages.len();
-            let paint = if nevoa::is_on() { nevoa::dots(&self.palette) } else { pager::DotsPaint::today(look.dark) };
+            let paint = if nevoa::is_on() { nevoa::dots(&self.palette) } else { pager::DotsPaint::today(&look) };
             container(PageDots::new(self.pager.clone(), page_count, self.page_stride(), paint, Message::GoToPage))
             .width(Length::Fill)
             .height(self.metrics.bottom_pad)
@@ -777,7 +778,7 @@ impl Application for Launchpad {
         let chevrons: Element<'_, Message> = if searching || page_count < 2 {
             nothing()
         } else {
-            let paint = if nevoa::is_on() { nevoa::chevron(&self.palette) } else { pager::ChevronPaint::today(look.dark) };
+            let paint = if nevoa::is_on() { nevoa::chevron(&self.palette) } else { pager::ChevronPaint::today(&look) };
             let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - paint.side / 2.0).max(0.0);
             let inset = (self.metrics.side_pad * 0.5 - 20.0).clamp(14.0, 56.0);
             let chevron = |is_next: bool, shown: bool| {
@@ -2999,7 +3000,7 @@ impl Launchpad {
             }
             let lit = self.menu_plate.glow.level(i, now) > 0.5;
             let fg = if lit {
-                Color::WHITE
+                self.palette.fg_on_accent
             } else if entry.danger {
                 look.danger
             } else {
@@ -3154,7 +3155,7 @@ impl Launchpad {
         let close_btn = mouse_area(
             container(
                 lume_ui::text::styled("Done", lume_ui::text::Style::Callout, true)
-                    .class(cosmic::style::Text::Color(Color::WHITE)),
+                    .class(cosmic::style::Text::Color(self.palette.fg_on_accent)),
             )
             .height(30.0)
             .padding([0.0, 16.0])
