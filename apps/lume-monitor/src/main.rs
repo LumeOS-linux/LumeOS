@@ -377,6 +377,7 @@ impl cosmic::Application for App {
             scale: self.scale,
             on_moment: Message::Moment,
             on_heat: Message::Heat,
+            width: self.size.width,
             on_core: Message::Core,
         }
         .view();

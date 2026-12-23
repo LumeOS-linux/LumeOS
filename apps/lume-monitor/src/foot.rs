@@ -238,6 +238,18 @@ fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>, width: Length, look: &Loo
     container(relief(plate, look.card(), radius)).width(width).height(Length::Fill).into()
 }
 
+/// Whether the temperatures' title has room for the scale's top in a window
+/// `width` wide, with letters `scale` times the usual. What it says of now
+/// stays whole: the top goes first.
+fn has_top(width: f32, scale: f32) -> bool {
+    // "Temperature", "Fan 5,000 rpm", "CPU", "GPU" and "100 °C"; the dots and
+    // the gaps by them.
+    const LETTERS: f32 = 220.0;
+    const REST: f32 = 75.0;
+    let card = (width - NUMBERS_W - 4.0 * PAD) / 2.0;
+    LETTERS * scale + REST <= card - 25.0
+}
+
 /// A line of `height`, with its letters at its middle whatever their size: a
 /// dot beside them is at theirs.
 fn within(text: Text<'_>, height: f32) -> Text<'_> {
@@ -365,6 +377,8 @@ pub struct Foot<'a, M> {
     pub drawn: &'a Drawn,
     pub look: &'a Look,
     pub scale: f32,
+    /// The window's.
+    pub width: f32,
     pub on_moment: fn(Option<(Point, f64)>) -> M,
     pub on_heat: fn(Option<(Point, f64)>) -> M,
     pub on_core: fn(Option<(Point, usize)>) -> M,
@@ -374,13 +388,13 @@ impl<'a, M: 'a> Foot<'a, M> {
     fn graph(&self, title: &'static str, notes: Vec<Element<'a, M>>, top: String) -> Element<'a, M> {
         let shown = shown(self.tab, self.history, self.system, self.look);
         let named = shown.series.len() > 1 && !shown.stacked;
-        self.graph_of(title, shown, named, notes, top, &self.drawn.tabs[self.tab as usize], self.on_moment)
+        self.graph_of(title, shown, named, notes, Some(top), &self.drawn.tabs[self.tab as usize], self.on_moment)
     }
 
     /// The temperatures and the fan, for a machine that tells them.
     fn heat(&self) -> Option<Element<'a, M>> {
         let shown = heat(self.history, self.look)?;
-        let top = degrees(shown.max);
+        let top = has_top(self.width, lume_ui::text::scale()).then(|| degrees(shown.max));
         let fan = self.system.fan.map(|turns| note(fan(turns), None, self.look)).into_iter().collect();
         Some(self.graph_of("Temperature", shown, true, fan, top, &self.drawn.heat, self.on_heat))
     }
@@ -392,14 +406,14 @@ impl<'a, M: 'a> Foot<'a, M> {
         shown: Shown<'a>,
         named: bool,
         mut notes: Vec<Element<'a, M>>,
-        top: String,
+        top: Option<String>,
         kept: &'a Kept,
         on_hover: fn(Option<(Point, f64)>) -> M,
     ) -> Element<'a, M> {
         if named {
             notes.extend(shown.series.iter().map(|s| note(s.name, Some((s.color, false)), self.look)));
         }
-        notes.push(note(top, None, self.look));
+        notes.extend(top.map(|top| note(top, None, self.look)));
         let graph = Graph {
             series: shown.series,
             now: self.history.now,
@@ -626,6 +640,12 @@ mod tests {
         s.at = 100.0;
         assert_eq!(known(&s, fmt::count(0)), "0");
         assert_eq!([some(s.processes), some(12)], [fmt::NONE, "12"]);
+    }
+
+    #[test]
+    fn the_temperatures_title_keeps_what_is_now() {
+        assert!(has_top(965.0, 1.0) && has_top(920.0, 1.0) && has_top(965.0, 15.0 / 13.0));
+        assert!(!has_top(920.0, 15.0 / 13.0));
     }
 
     #[test]
