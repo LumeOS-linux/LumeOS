@@ -2167,7 +2167,10 @@ pub fn update<'a, Message: Clone + 'static>(
 
                     state.is_pasting = None;
 
-                    if !state.keyboard_modifiers.command() && !modifiers.control() {
+                    // lume: a shortcut's letter is no text, whoever it was for. AltGr is
+                    // none of these: it is a level of the layout.
+                    let shortcut = modifiers.control() || modifiers.alt() || modifiers.logo();
+                    if !state.keyboard_modifiers.command() && !shortcut {
                         let mut editor = Editor::new(unsecured_value, &mut state.cursor);
 
                         editor.insert(c);
