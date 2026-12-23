@@ -2874,6 +2874,7 @@ surfaces! {
     emoji => Emoji,
     fan => Fan,
     island => Island,
+    logout => LogOut,
     media => Media,
     notifications => NotificationCenter,
     overview => Overview,

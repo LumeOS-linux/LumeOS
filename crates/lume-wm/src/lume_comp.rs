@@ -113,15 +113,18 @@ impl std::error::Error for InputRefused {}
 
 /// Whether the lease is still good after `dive_input` failed: a batch `lume-comp` turned down
 /// (a bad op, another window) leaves it held, while a broken socket, a timeout or any word about
-/// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; one that
-/// this version does not know, or a batch without its window, ends it too. Without any reason the batch was wrong
+/// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; a batch without its
+/// window ends it too. One that this version does not know is a refusal like any other, unless its sentence speaks of
+/// the lease: a newer lume-comp is no reason to give the controls up, and one that is gone is refused the next time.
+/// Without any reason the batch was wrong
 /// in itself (an unknown key, over a limit): it is not sent again, and Esc twice is still watched for.
 pub fn lease_survives(err: &io::Error) -> bool {
     use DiveReason as R;
     if let Some(reason) = InputRefused::reason_of(err) {
         return match reason {
-            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld => true,
-            R::TargetNotPinned | R::LeaseLost | R::SessionLocked | R::Unknown => false,
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld | R::NotConfirmed => true,
+            R::TargetNotPinned | R::LeaseLost | R::SessionLocked => false,
+            R::Unknown => InputRefused::of(err).is_some_and(|refused| !refused.error.to_ascii_lowercase().contains("lease")),
         };
     }
     if let Some(refused) = InputRefused::of(err) {
@@ -787,6 +790,24 @@ impl DiveLeaseClient {
         Ok(Self { reader, writer: write_half, lease_id, mode })
     }
 
+    /// Whether the `lume-comp` at `path` can do all of [`NEEDED`]. It is asked with a lease that only looks, which
+    /// is given back at once: that one sends nothing, moves no focus, and needs no Dive that is on. An error says
+    /// that nobody knows. The user may wait for it, so all of it has the time of one request, and nobody waits
+    /// until it is given back.
+    pub async fn can_act_at(path: &Path) -> io::Result<bool> {
+        let asked = tokio::time::timeout(IO_TIMEOUT, Self::acquire_at(path, DiveMode::Guide, "lume-dived")).await;
+        match asked.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "lume-comp did not answer"))) {
+            Ok(lease) => {
+                // Said before anything else is asked for. It ends with its connection too, which closes here.
+                let back = serde_json::to_string(&WmRequest::DiveRelease { lease_id: lease.lease_id }).map_err(io::Error::other)?;
+                let _ = lease.writer.try_write(format!("{back}\n").as_bytes());
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::Unsupported || err.to_string().contains("unknown variant `dive_") => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Acquires a control lease on the default `lume-comp` socket.
     pub async fn acquire(mode: DiveMode, holder: &str) -> io::Result<Self> {
         Self::acquire_at(&socket_path(), mode, holder).await
@@ -836,8 +857,9 @@ impl DiveLeaseClient {
 }
 
 /// What `lume-comp` must be able to do before the Dive acts through it, as its answer to `dive_acquire`
-/// names it: the input stays on the window it is for, and Esc twice counts from the request on.
-pub const NEEDED: [&str; 2] = ["pinned_target", "dive_turn"];
+/// names it: the input stays on the window it is for, Esc twice counts from the request on, and a click lands
+/// where the pointer is seen to be, also right after a menu closed.
+pub const NEEDED: [&str; 3] = ["pinned_target", "dive_turn", "pointer_confirmed"];
 
 /// Whether `answer`, which gave a lease, names all of [`NEEDED`]. Only the process that runs can tell: a
 /// newer one on disk starts at the next login.
@@ -901,7 +923,8 @@ async fn exchange(
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToneNews {
     /// Whether the running `lume-comp` has the material: its `popup_tones` answered `ok` (an
-    /// older one refuses the request), or it went away. Told on every connection, the same or
+    /// older one refuses the request) and its glass is of this build's values
+    /// (`lume_tokens::glass_agrees`), or it went away. Told on every connection, the same or
     /// not: what the client knew of the tones is to be forgotten then. With it, from the same
     /// answer, how opaque it takes a popup's card for while settings.json does not say.
     Material { has: bool, popup_default: Option<f32> },
@@ -936,7 +959,7 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
         // cannot be reached, once.
         let mut told: Option<bool> = None;
         let mut tell = move |tx: &tokio::sync::mpsc::UnboundedSender<ToneNews>, reply: Option<&PopupTonesReply>, connected: bool| {
-            let has = reply.is_some();
+            let has = reply.is_some_and(|r| lume_tokens::glass_agrees(r.popup_glass.as_deref()));
             if !connected && told == Some(has) {
                 return true;
             }
@@ -1157,12 +1180,16 @@ mod tests {
             ("target_not_pinned", false),
             ("lease_lost", false),
             ("session_locked", false),
-            ("one_from_the_future", false),
         ] {
             let error = if keeps { "refused: the lease" } else { "refused: no" };
             let err = refused(&format!(r#"{{"ok":false,"error":"{error}","reason":"{reason}","ops_done":0,"typed":0}}"#));
             assert_eq!(lease_survives(&err), keeps, "{reason}");
             assert_eq!(err.to_string(), error);
+        }
+        // a reason from a newer lume-comp is a plain refusal, unless its sentence is about the lease
+        for (error, keeps) in [("refused: the pen is down", true), ("refused: dive lease 7 is not active", false)] {
+            let answer = format!(r#"{{"ok":false,"error":"{error}","reason":"one_from_the_future","ops_done":0,"typed":0}}"#);
+            assert_eq!(lease_survives(&refused(&answer)), keeps, "{error}");
         }
         // no reason at all: the batch was wrong, not the lease
         assert!(lease_survives(&refused(r#"{"ok":false,"error":"refused: limits: 65 ops","ops_done":0,"typed":0}"#)));
@@ -1248,6 +1275,7 @@ mod tests {
             }],
             focused_output: "eDP-1".into(),
             focused_window: focused_win.map(str::to_string),
+            popup_window: None,
         }
     }
 
@@ -1439,7 +1467,7 @@ mod tests {
             vec![state, TONE_EVENT.to_string()],
         );
         let mut rx = subscribe_popup_tones_at(sock.clone());
-        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: true, popup_default: Some(0.55) });
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: lume_tokens::glass_agrees(None), popup_default: Some(0.55) });
         let ToneNews::Tone(first) = next_news(&mut rx).await else { panic!("a tone") };
         // Where it is now: no fade.
         assert_eq!((first.namespace.as_str(), first.dark, first.luma, first.fade_ms), ("lume_bar", true, None, 0));
@@ -1485,11 +1513,11 @@ mod tests {
             }
         });
         let mut rx = subscribe_popup_tones_at(sock.clone());
-        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: true, popup_default: None });
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: lume_tokens::glass_agrees(None), popup_default: None });
         let ToneNews::Tone(first) = next_news(&mut rx).await else { panic!("a tone") };
         assert_eq!(first.namespace, "lume_bar");
         // Back: told again, the same, before the tones of the new one.
-        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: true, popup_default: None });
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material { has: lume_tokens::glass_agrees(None), popup_default: None });
         let ToneNews::Tone(again) = next_news(&mut rx).await else { panic!("a tone") };
         assert_eq!((again.namespace.as_str(), again.fade_ms), ("lume_bar", 0));
         assert!(subscribed.load(Ordering::SeqCst) >= 2);
@@ -1822,6 +1850,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_lume_comp_can_do_is_asked_with_a_lease_that_only_looks() {
+        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed"]}"#;
+        let (sock, asked) = comp_answering("can-act", all);
+        assert!(DiveLeaseClient::can_act_at(&sock).await.unwrap());
+        for _ in 0..200 {
+            if asked.lock().unwrap().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        {
+            let asked = asked.lock().unwrap();
+            assert!(asked[0].contains("dive_acquire") && asked[0].contains("guide") && !asked[0].contains("turn"), "{asked:?}");
+            assert!(asked[1].contains("dive_release") && asked[2..] == ["closed"], "given back at once: {asked:?}");
+        }
+        let _ = std::fs::remove_file(&sock);
+        // it says that it cannot, or it does not say
+        for (i, (answer, can)) in [
+            (r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn"]}"#, Some(false)),
+            (r#"{"ok":true,"lease_id":7}"#, Some(false)),
+            (r#"{"ok":false,"error":"invalid request: unknown variant `dive_acquire`"}"#, Some(false)),
+            (r#"{"ok":false,"error":"refused: session locked"}"#, None),
+            ("nonsense", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (sock, _) = comp_answering(&format!("can-act{i}"), answer);
+            assert_eq!(DiveLeaseClient::can_act_at(&sock).await.ok(), can, "{answer}");
+            let _ = std::fs::remove_file(&sock);
+        }
+        assert!(DiveLeaseClient::can_act_at(&temp_sock("can-act-nobody")).await.is_err());
+    }
+
+    /// "Turn on" waits for it: 2 s for the way there, 2 s for the answer and 2 s for the way back were 6 s of nothing.
+    #[tokio::test]
+    async fn what_lume_comp_can_do_is_known_within_the_time_of_one_request() {
+        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed"]}"#;
+        // it says all that it can and never answers to the release, or it says nothing at all
+        for (name, first, can, most) in [("mute-release", Some(all), Some(true), IO_TIMEOUT / 2), ("mute", None, None, IO_TIMEOUT * 3 / 2)] {
+            let sock = temp_sock(&format!("can-act-{name}"));
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                lines.next_line().await.unwrap();
+                if let Some(first) = first {
+                    w.write_all(format!("{first}\n").as_bytes()).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let began = std::time::Instant::now();
+            let said = tokio::time::timeout(IO_TIMEOUT * 4, DiveLeaseClient::can_act_at(&sock)).await.expect("it ends");
+            assert_eq!(said.ok(), can, "{name}");
+            assert!(began.elapsed() < most, "{name}: {:?}", began.elapsed());
+            let _ = std::fs::remove_file(&sock);
+        }
+    }
+
+    #[tokio::test]
     async fn a_lume_comp_that_cannot_do_all_the_dive_needs_gives_no_lease() {
         let lacking = [
             // comp25 and before
@@ -1831,7 +1921,11 @@ mod tests {
             r#"{"ok":true,"lease_id":7,"features":"pinned_target dive_turn"}"#,
             r#"{"ok":true,"lease_id":7,"features":["dive_turn"]}"#,
             r#"{"ok":true,"lease_id":7,"features":["pinned_target"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["Pinned_Target","dive_turn2"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["Pinned_Target","dive_turn2","pointer_confirmed"]}"#,
+            // comp26
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","pointer_confirmed"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["dive_turn","pointer_confirmed"]}"#,
         ];
         for (i, answer) in lacking.into_iter().enumerate() {
             let (sock, asked) = comp_answering(&format!("lacking{i}"), answer);
@@ -1850,7 +1944,7 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
         }
         // one name more does no harm
-        let answer = r#"{"ok":true,"lease_id":7,"features":["of_the_future","dive_turn","pinned_target"]}"#;
+        let answer = r#"{"ok":true,"lease_id":7,"features":["of_the_future","pointer_confirmed","dive_turn","pinned_target"]}"#;
         let (sock, _) = comp_answering("all", answer);
         assert_eq!(DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.unwrap().lease_id(), 7);
         // and a refusal stays one, whatever is missing beside it

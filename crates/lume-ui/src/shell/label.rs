@@ -34,10 +34,10 @@ fn look(kind: Kind, p: &Palette) -> (Color, Color) {
     let c = &p.control;
     match kind {
         Kind::Neutral => (c.fill, p.fg),
-        Kind::Accent => (c.chosen, p.on_soft(p.accent)),
-        Kind::Good => (c.success_soft, p.on_soft(p.success)),
-        Kind::Stop => (c.danger_soft, p.on_soft(p.danger)),
-        Kind::Warn => (c.fill, p.on_soft(p.warn)),
+        Kind::Accent => (c.chosen, p.on_soft(p.accent, c.chosen)),
+        Kind::Good => (c.success_soft, p.on_soft(p.success, c.success_soft)),
+        Kind::Stop => (c.danger_soft, p.on_soft(p.danger, c.danger_soft)),
+        Kind::Warn => (c.fill, p.on_soft(p.warn, c.fill)),
         Kind::Solid => (p.accent, c.on_accent),
         Kind::OnPicture => (p.picture.plate, p.picture.ink),
     }

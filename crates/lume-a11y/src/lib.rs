@@ -253,7 +253,9 @@ impl A11yClient {
         bool::try_from(val).map_err(|e| e.to_string())
     }
 
-    /// Sets session `org.a11y.Status.IsEnabled`. Session-scoped, never persisted to disk.
+    /// Sets session `org.a11y.Status.IsEnabled`. `at-spi-bus-launcher` writes it into the settings of the desktop as
+    /// well (`org.gnome.desktop.interface toolkit-accessibility`), so it outlives the session, and `false` takes that
+    /// setting from whoever else relies on it.
     pub async fn set_session_accessibility(enabled: bool) -> Result<(), String> {
         let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
         session
@@ -1883,6 +1885,7 @@ mod tests {
             windows: vec![w1, w2, w3, w4],
             focused_output: "DP-1".into(),
             focused_window: Some("w2".into()),
+            popup_window: None,
         };
 
         let visible = visible_windows_for_query(&wm, Some("DP-1"));

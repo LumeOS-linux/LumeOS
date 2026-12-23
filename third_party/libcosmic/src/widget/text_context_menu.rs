@@ -822,6 +822,9 @@ impl<Message: Clone + 'static> iced_core::widget::Widget<Message, crate::Theme, 
                 TextCtxAction::Copy => {
                     if let Some(ref text) = self.selected_text {
                         clipboard.write(clipboard::Kind::Standard, text.clone());
+                    } else if let Ok(mut guard) = self.pending_action.lock() {
+                        // The widget has a way of its own to copy.
+                        *guard = Some(TextCtxAction::Copy);
                     }
                 }
                 TextCtxAction::Cut => {

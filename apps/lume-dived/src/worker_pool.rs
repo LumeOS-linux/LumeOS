@@ -23,6 +23,8 @@ use crate::capture::CapturedFrame;
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
+use crate::keyper::{self, Key};
+use crate::refusal;
 use crate::switch::Switch;
 use crate::times::Spent;
 
@@ -34,11 +36,13 @@ const STEP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 }
 struct WorkerSpec {
     bin: String,
     model: Option<String>,
+    /// A new key is for the next question already.
+    key: Option<Key>,
 }
 
 impl WorkerSpec {
     fn for_fast(config: &DiveConfig) -> Self {
-        Self { bin: claude_bin(config), model: config.claude_model.clone() }
+        Self { bin: claude_bin(config), model: config.claude_model.clone(), key: crate::session::keyper_key().ok() }
     }
 }
 
@@ -265,7 +269,19 @@ impl WarmWorkerPool {
         cancel_rx: watch::Receiver<bool>,
         spent: &mut Spent,
     ) -> Result<FastVisionPlan, String> {
-        let step = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx, spent);
+        let step = async {
+            keyper::is_there().await?;
+            let first = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx.clone(), spent).await;
+            match first {
+                // Nothing of a plan that did not come was done, so it can be asked for again.
+                Err(err) if refusal::may_pass(&err) => {
+                    log::warn!("lume-dived: the Fast worker stumbled, once more: {err}");
+                    keyper::is_there_again().await?;
+                    self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx, spent).await
+                }
+                other => other,
+            }
+        };
         match tokio::time::timeout(STEP_LIMIT, step).await {
             Ok(plan) => plan,
             Err(_) => {
@@ -627,6 +643,60 @@ mod tests {
         let asked = std::fs::read_to_string(asked).unwrap();
         let told: Vec<bool> = asked.lines().map(|l| l.contains(CUT_SHORT)).collect();
         assert_eq!((told, cli.count()), (vec![false, true], 1));
+    }
+
+    #[tokio::test]
+    async fn a_question_that_stumbled_is_asked_once_more_and_a_refusal_is_not() {
+        let said = |text: &str, error: bool| json!({ "type": "result", "is_error": error, "result": text }).to_string();
+        let (busy, fine) = (said("API Error: 529 Overloaded", true), said(r#"{"say":"Oi."}"#, false));
+        let refused = said("API Error: 403 Local Claude transport only.", true);
+        // Another version may say it in words that nobody here knows.
+        let unknown = said("Zebra: the quasar left the building", true);
+        for (name, first, then, ok, asked) in [("once", &busy, &fine, true, 2), ("twice", &busy, &busy, false, 2), ("refused", &refused, &fine, false, 1), ("unknown", &unknown, &fine, false, 1)] {
+            let count = std::env::temp_dir().join(format!("lume-dived-stumble-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_file(&count);
+            let at = count.display();
+            let cli = FakeCli::saying(name, &format!("while read -r l; do echo x >> '{at}'; if [ \"$(wc -l < '{at}')\" = 1 ]; then echo '{first}'; else echo '{then}'; fi; done"));
+            let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+            let pool = WarmWorkerPool::new(Switch::new(true));
+            let (_keep, cancel) = watch::channel(false);
+            let mut spent = Spent::default();
+            let step = pool.run_claude_inline_vision_step(
+                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", 0, cancel, &mut spent,
+            ).await;
+            assert_eq!(step.is_ok(), ok, "{name}: {step:?}");
+            assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), asked, "{name}");
+            let _ = std::fs::remove_file(&count);
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_plan_that_broke_off_is_kept_and_both_tries_share_the_time_of_one() {
+        // a whole plan came, and then the error: it is as if nothing had come
+        let click = json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": r#"{"ops":[{"type":"click","x":5,"y":5}]}"# }] } });
+        let broke = json!({ "type": "result", "is_error": true, "result": "API Error: Connection closed mid-response." });
+        let fine = json!({ "type": "result", "is_error": false, "result": r#"{"say":"Oi."}"# });
+        for (name, then) in [("whole", format!("echo '{fine}'")), ("late", "sleep 60".to_string())] {
+            let mark = std::env::temp_dir().join(format!("lume-dived-broke-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_file(&mark);
+            let at = mark.display();
+            let cli = FakeCli::saying(name, &format!("while read -r l; do if [ -e '{at}' ]; then {then}; else touch '{at}'; echo '{click}'; echo '{broke}'; fi; done"));
+            let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+            let pool = WarmWorkerPool::new(Switch::new(true));
+            let (_keep, cancel) = watch::channel(false);
+            let (began, mut spent) = (Instant::now(), Spent::default());
+            let step = pool.run_claude_inline_vision_step(
+                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", 0, cancel, &mut spent,
+            ).await;
+            if name == "whole" {
+                let plan = step.unwrap();
+                assert!(!plan.acts() && plan.say.as_deref() == Some("Oi."), "{plan:?}");
+            } else {
+                assert_eq!(step.unwrap_err(), NO_ANSWER);
+                assert!(began.elapsed() < STEP_LIMIT + Duration::from_secs(1), "{:?}", began.elapsed());
+            }
+            let _ = std::fs::remove_file(&mark);
+        }
     }
 
     #[test]

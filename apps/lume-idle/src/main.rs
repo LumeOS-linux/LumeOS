@@ -34,9 +34,29 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-/// How long the lock may take before sleep goes ahead anyway (logind's own
-/// cap, InhibitDelayMaxSec, is 5 s by default; this is the upper bound).
+/// How long the lock may take before sleep goes ahead anyway, whatever
+/// logind allows.
 const BEFORE_SLEEP_MAX: Duration = Duration::from_secs(10);
+/// What logind allows when it doesn't say: its default for InhibitDelayMaxSec.
+const LOGIND_DELAY_MAX: Duration = Duration::from_secs(5);
+/// Left of what logind allows: to let go of the delay lock in time.
+const BEFORE_SLEEP_SPARE: Duration = Duration::from_millis(250);
+
+/// logind answers at once, or something is wrong with it: sleep doesn't wait for that.
+const LOGIND_ANSWER_MAX: Duration = Duration::from_millis(500);
+
+/// Whether the session is locked, as far as logind says so by `deadline`.
+async fn locked_by(l: &logind::Logind, deadline: tokio::time::Instant) -> bool {
+    let answer = deadline.min(tokio::time::Instant::now() + LOGIND_ANSWER_MAX);
+    tokio::time::timeout_at(answer, l.locked_hint()).await.unwrap_or(false)
+}
+
+/// How long to wait for the lock. Past `delay_max` (InhibitDelayMaxSec)
+/// logind sleeps without asking, and an event loop that still waits then
+/// hears only later that the computer woke up.
+fn before_sleep_max(delay_max: Option<Duration>) -> Duration {
+    delay_max.unwrap_or(LOGIND_DELAY_MAX).saturating_sub(BEFORE_SLEEP_SPARE).min(BEFORE_SLEEP_MAX)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -291,14 +311,20 @@ impl Daemon {
     async fn before_sleep(&mut self) {
         eprintln!("lume-idle: going to sleep: locking first");
         self.sleeping = true;
-        let deadline = tokio::time::Instant::now() + BEFORE_SLEEP_MAX;
+        let start = tokio::time::Instant::now();
+        let delay_max = match &self.logind {
+            Some(l) => tokio::time::timeout(LOGIND_ANSWER_MAX, l.delay_max()).await.ok().flatten(),
+            None => None,
+        };
+        let max = before_sleep_max(delay_max);
+        let deadline = start + max;
         let cmd = self.cfg.before_sleep_cmd.clone();
         if let Some(mut child) = shell(&cmd) {
             match tokio::time::timeout_at(deadline, child.wait()).await {
                 Ok(Ok(st)) if !st.success() => eprintln!("lume-idle: before_sleep_cmd exited {st}"),
                 Ok(_) => {}
                 Err(_) => {
-                    eprintln!("lume-idle: before_sleep_cmd still running after {BEFORE_SLEEP_MAX:?}; letting sleep go on");
+                    eprintln!("lume-idle: before_sleep_cmd still running after {max:?}; letting sleep go on");
                     tokio::spawn(async move {
                         let _ = child.wait().await;
                     });
@@ -313,12 +339,12 @@ impl Daemon {
         if cmd.contains("lock")
             && let Some(l) = self.logind.clone()
         {
-            if !l.locked_hint().await {
+            if !locked_by(&l, deadline).await {
                 self.lock();
             }
-            while !l.locked_hint().await {
+            while !locked_by(&l, deadline).await {
                 if tokio::time::Instant::now() >= deadline {
-                    eprintln!("lume-idle: the session is still not locked after {BEFORE_SLEEP_MAX:?}; letting sleep go on");
+                    eprintln!("lume-idle: the session is still not locked after {max:?}; letting sleep go on");
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -523,6 +549,16 @@ mod tests {
     use super::*;
     use lume_settings_core::idle::Listener;
     use lume_settings_core::power::Idle;
+
+    #[test]
+    fn it_does_not_wait_longer_than_logind_does() {
+        let max = |secs| before_sleep_max(Some(Duration::from_secs(secs)));
+        assert_eq!(max(5), Duration::from_millis(4750));
+        assert_eq!(max(60), BEFORE_SLEEP_MAX);
+        assert_eq!(max(0), Duration::ZERO);
+        // It doesn't say.
+        assert_eq!(before_sleep_max(None), max(5));
+    }
 
     fn cfg(lock: i64, dpms: i64, bat: i64, ac: i64) -> Config {
         Config { idle: Idle { lock, dpms, suspend_battery: bat, suspend_ac: ac }, ..Config::default() }
