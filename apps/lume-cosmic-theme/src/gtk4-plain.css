@@ -12,7 +12,9 @@ popover.background > contents {
 popover.background > contents {
   border-style: none;
 }
-.view, iconview, textview > text, list, listview, columnview, treeview.view {
+.view, iconview, textview > text, list, listview, columnview, treeview.view,
+.view:backdrop, iconview:backdrop, textview > text:backdrop, list:backdrop, listview:backdrop, columnview:backdrop,
+treeview.view:backdrop {
   color: var(--lume-ink);
   background-color: var(--lume-page);
 }
@@ -28,11 +30,10 @@ searchbar > revealer > box, actionbar > revealer > box, .toolbar, .sidebar, .sid
   border-color: var(--lume-solid-line);
   background: var(--lume-page);
 }
-notebook, notebook > stack, frame, .frame, entry, spinbutton, columnview > header > button,
-treeview.view > header > button {
+notebook, notebook > stack, frame, .frame, entry, spinbutton {
   border-color: var(--lume-solid-line);
 }
-notebook, columnview > header > button, treeview.view > header > button {
+notebook {
   background: var(--lume-page);
 }
 separator {
@@ -57,6 +58,16 @@ button:not(.flat):not(.suggested-action):not(.destructive-action) {
 }
 button:not(.flat):not(.suggested-action):not(.destructive-action):hover {
   background-image: image(var(--lume-solid-hover));
+}
+/* The head of a column is a button, and no plate. */
+columnview > header > button:not(.flat):not(.suggested-action):not(.destructive-action),
+treeview.view > header > button:not(.flat):not(.suggested-action):not(.destructive-action) {
+  border-color: var(--lume-solid-line);
+  background: var(--lume-page);
+}
+columnview > header > button:not(.flat):not(.suggested-action):not(.destructive-action):hover,
+treeview.view > header > button:not(.flat):not(.suggested-action):not(.destructive-action):hover {
+  background: var(--lume-solid-hover);
 }
 button.suggested-action {
   border-color: var(--lume-accent);

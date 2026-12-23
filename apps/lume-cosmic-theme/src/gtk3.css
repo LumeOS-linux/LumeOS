@@ -420,14 +420,22 @@ scrollbar slider:hover, scrollbar slider:hover:active {
 /* Menus, popovers, tabs, tips. */
 menu, .menu, .context-menu, menu:backdrop, .menu:backdrop, .context-menu:backdrop {
   padding: $(menu.pad)px;
-  border-radius: $(menu.radius)px;
   color: @lume_ink;
   border-color: @lume_sheet_line;
   background-color: @lume_sheet;
 }
-.csd.popup decoration {
+/* Round only where GTK gives a menu a window it can see through, .csd: without
+   one the corners would be black. The :not() are to come before a menu bar's. */
+.background.popup, .background.popup:backdrop {
+  background-color: transparent;
+}
+.csd menu:not(.lume):not(.os), .csd .menu:not(.lume):not(.os), .csd .context-menu:not(.lume):not(.os) {
+  padding: $(menu.pad)px;
   border-radius: $(menu.radius)px;
-  box-shadow: 0 $(sheet.contact-y)px 6px @lume_sheet_contact;
+}
+.csd.popup:not(.lume) decoration, .csd.popup:not(.lume) decoration:backdrop {
+  border-radius: $(menu.radius)px;
+  box-shadow: 0 $(sheet.contact-y)px 6px @lume_sheet_contact, 0 0 0 $(sheet.line-w)px @lume_sheet_line;
 }
 menu menuitem, .menu menuitem, .context-menu menuitem {
   min-height: $(menu.row-h - 8)px;

@@ -51,6 +51,10 @@ windowtitle .subtitle {
 button {
   border-radius: $(control.radius)px;
 }
+columnview > header > button,
+treeview.view > header > button {
+  border-radius: 0;
+}
 button.text-button:not(.flat):not(.link):not(.osd):not(.suggested-action):not(.destructive-action):not(.opaque),
 dropdown:not(.flat) > button,
 combobox:not(.flat) > box > button.combo,
@@ -292,7 +296,8 @@ row:selected {
 .navigation-sidebar > row:selected,
 .navigation-sidebar > row:selected:hover,
 .navigation-sidebar > child:selected,
-.navigation-sidebar > flowboxchild:selected {
+.navigation-sidebar > flowboxchild:selected,
+pathbar button:checked {
   color: var(--lume-ink);
   background: linear-gradient(to bottom, var(--lume-top), var(--lume-base));
   box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow),
@@ -300,9 +305,16 @@ row:selected {
 }
 .navigation-sidebar > row:selected:backdrop,
 .navigation-sidebar > child:selected:backdrop,
-.navigation-sidebar > flowboxchild:selected:backdrop {
+.navigation-sidebar > flowboxchild:selected:backdrop,
+pathbar button:checked:backdrop {
   background: var(--lume-fill);
   box-shadow: none;
+}
+/* Where GTK gives the button a border, the plate goes under it. */
+pathbar button:checked {
+  border-color: transparent;
+  background-origin: border-box;
+  background-clip: border-box;
 }
 placessidebar .navigation-sidebar > row > revealer > box > image:first-child {
   color: var(--lume-ink-2);
