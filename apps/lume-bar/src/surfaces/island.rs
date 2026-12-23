@@ -62,6 +62,8 @@ const CTL_RADIUS: f32 = 999.0;
 const HANDOVER: Duration = Duration::from_millis(50);
 /// The bar draws nothing at all then (it is covered): the window goes.
 const HANDOVER_AT_MOST: Duration = Duration::from_millis(2000);
+/// Begun, it takes as many frames as it does, on a slow display too.
+const HANDING_AT_MOST: Duration = Duration::from_millis(8000);
 
 // Crisp monochrome vector SVGs matching `docs/dynamic-island-lume.html`.
 const PREV_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M11.6 11.15L19.15 6.35C19.82 5.92 20.7 6.4 20.7 7.2V16.8C20.7 17.6 19.82 18.08 19.15 17.65L11.6 12.85C10.97 12.45 10.97 11.55 11.6 11.15Z"/><path d="M3.6 11.15L11.15 6.35C11.82 5.92 12.7 6.4 12.7 7.2V16.8C12.7 17.6 11.82 18.08 11.15 17.65L3.6 12.85C2.97 12.45 2.97 11.55 3.6 11.15Z"/></svg>"#;
@@ -3517,7 +3519,8 @@ impl Surface for Island {
                     // The dormant handle is opaque: the bar's under it is the same.
                     let config = cx.shared.config.island_glass;
                     let on_glass = glass::IslandGlass::now(config, glass::ISLAND_LENS, cx.shared.look.dark).is_some();
-                    let late = self.folded_at.is_none_or(|at| at.elapsed() >= HANDOVER_AT_MOST);
+                    let at_most = if glass::handing_over() { HANDING_AT_MOST } else { HANDOVER_AT_MOST };
+                    let late = self.folded_at.is_none_or(|at| at.elapsed() >= at_most);
                     if on_glass && self.is_live(cx.shared) && !late && !glass::handed_over() {
                         return hand_over(which);
                     }
@@ -4875,8 +4878,10 @@ mod tests {
         use cosmic::iced::core::renderer::{Headless, Style};
         use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
 
-        // As tall as the open island: a lower window takes its room at the top.
-        const SIZE: Size = Size::new(504.0, 260.0);
+        // Room for all of the open island: with less, what is over it goes.
+        const SIZE: Size = Size::new(504.0, 60.0);
+        const OPEN_H: f32 = 50.0;
+        const FRAMES: usize = 160;
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let mut r = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
         // How much a frame of a window hides at the place of the card alone,
@@ -4912,7 +4917,7 @@ mod tests {
             let mut morph = Morph::open(live, 468.0, 5.0, physics, Feel::of(physics), true);
             while morph.is_moving() {
                 now += Duration::from_millis(16);
-                morph.advance(now, 236.0);
+                morph.advance(now, OPEN_H);
             }
             glass::opened();
             morph.close(live);
@@ -4921,14 +4926,14 @@ mod tests {
             let (mut islands, mut bars) = (Cache::default(), Cache::default());
             let (mut island_seen, mut bar_seen) = (Vec::new(), Vec::new());
             let mut folded = None;
-            for n in 0..90 {
+            for n in 0..FRAMES {
                 now += Duration::from_millis(16);
                 let mut said = Vec::new();
                 let shown = covers;
                 for turn in [island_first, !island_first] {
                     if turn {
                         let coat = Coat { notch: false, bg: glass.card(0.0), edge: glass.card(0.0), shadow: Color::TRANSPARENT, tone: 0.0, ..glass_coat(true) };
-                        let open = widget::Space::new().width(468).height(236).into();
+                        let open = widget::Space::new().width(468).height(OPEN_H).into();
                         let clip = MorphClip { children: [open, ink()], width: 468.0, top: 5.0, coat, morph: &morph };
                         let view = container(Element::new(clip)).width(Length::Fill).align_x(Alignment::Center).padding(Padding { top: 5.0, ..Padding::ZERO });
                         let (hidden, cache) = frame(view.into(), std::mem::take(&mut islands), now, &mut said);
@@ -4965,7 +4970,7 @@ mod tests {
             assert!(island_seen.last().unwrap()[0] < 0.01, "nothing is left of the island's");
             for (late_island, late_bar) in [(0, 0), (1, 0), (0, 1)] {
                 let (mut last, mut going) = ([opacity, 1.0], 0.0);
-                for n in folded..90 {
+                for n in folded..FRAMES {
                     let (island, bar) = (island_seen[n - late_island], bar_seen[n - late_bar]);
                     let seen = [0, 1].map(|at| 1.0 - (1.0 - island[at]) * (1.0 - bar[at]));
                     let told = format!("{opacity}, island first {island_first}, late {late_island} {late_bar}, frame {}: {last:?} {seen:?}", n - folded);
