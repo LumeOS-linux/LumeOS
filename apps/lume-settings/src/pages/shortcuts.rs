@@ -1459,16 +1459,17 @@ fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<
 const KEY_RADIUS: f32 = 7.0;
 
 /// The media keys, by the name the server gives them and the one read.
-const MEDIA_KEYS: [(&str, &str); 9] = [
+const MEDIA_KEYS: [(&str, &str); 10] = [
     ("XF86AudioRaiseVolume", "Volume Up"),
     ("XF86AudioLowerVolume", "Volume Down"),
     ("XF86AudioMute", "Mute"),
     ("XF86AudioMicMute", "Microphone Mute"),
     ("XF86MonBrightnessUp", "Brightness Up"),
     ("XF86MonBrightnessDown", "Brightness Down"),
-    ("XF86AudioPlay", "Play"),
-    ("XF86AudioNext", "Next"),
-    ("XF86AudioPrev", "Previous"),
+    ("XF86AudioPlay", "Play/Pause"),
+    ("XF86AudioNext", "Next Track"),
+    ("XF86AudioPrev", "Previous Track"),
+    ("XF86AudioStop", "Stop"),
 ];
 
 /// `keys` as its label reads: the media keys by their names, in the new look.
@@ -2041,7 +2042,7 @@ mod tests {
         let new = widgets::nevoa();
         let shown = |keys: &str, name: &str| assert_eq!(shown_keys(keys), if new { name } else { keys });
         shown("XF86AudioMicMute", "Microphone Mute");
-        shown("Super + XF86AudioNext", "Super + Next");
+        shown("Super + XF86AudioNext", "Super + Next Track");
         shown("Super + T or Super + Alt + Space", "Super + T or Super + Alt + Space");
 
         let dir = std::env::temp_dir().join(format!("lume-shortcuts-keys-{}", std::process::id()));
