@@ -23,7 +23,7 @@ use cosmic::widget::popover::{Position, popover};
 use cosmic::widget::{self, container, icon, pane_grid, segmented_button};
 use cosmic_term::config::{AppTheme, ColorScheme, ColorSchemeKind};
 use cosmic_term::shortcuts::{self, KeyBindAction};
-use lume_ui::palette::{Palette, atop};
+use lume_ui::palette::{Palette, SEEN, atop, on_accent, toward};
 use lume_ui::shell::button::{Kind, button};
 use lume_ui::shell::group::{self, group};
 use lume_ui::shell::menu::{self, Line, Menu, menu};
@@ -199,6 +199,13 @@ fn framed(event: window::Event) -> Message {
         window::Event::Drag => Message::Drag,
         window::Event::Zoom => Message::ToggleMaximize,
     }
+}
+
+/// `mark`, that of what has the keyboard, as near to itself as it is seen on
+/// `ground`: a terminal's is its palette's, not the page's.
+fn seen_on(mark: Color, ground: Color) -> Color {
+    let ground = Color { a: 1.0, ..ground };
+    toward(mark, on_accent(ground), &[ground], SEEN)
 }
 
 /// The pane in the window's top left corner.
@@ -459,14 +466,15 @@ impl App {
     }
 
     /// The panes' `grid`, with a line round the one in use, its header in it.
-    pub(crate) fn nevoa_panes<'a>(&'a self, grid: Element<'a, Message>) -> Element<'a, Message> {
+    /// `ground` is the terminal's.
+    pub(crate) fn nevoa_panes<'a>(&'a self, grid: Element<'a, Message>, ground: Color) -> Element<'a, Message> {
         let (panes, focused) = (&self.pane_model.panes, self.pane_model.focused());
         let line = Outline {
             node: panes.layout(),
             pane: focused,
             whole: panes.maximized().is_some(),
             corner: self.pane_corner(focused),
-            color: self.window_look().control.chosen_line,
+            color: seen_on(self.window_look().mark(), ground),
         };
         iced::widget::Stack::with_children(vec![grid, Element::new(line)]).width(Length::Fill).height(Length::Fill).into()
     }
@@ -488,7 +496,7 @@ impl App {
         ])
         .spacing(4)
         .align_y(Alignment::Center);
-        sheet::sheet(p, |_| row).corners(tokens::now().sheet.card_radius).low().padding([6, 8]).width(FIND_W).view()
+        sheet::sheet(p, |_| row).corners(tokens::now().sheet.card_radius).padding([6, 8]).width(FIND_W).view()
     }
 }
 
@@ -940,8 +948,12 @@ impl App {
         let name = one_line(name, Style::Callout, true).width(Length::Fill);
         let side = text::px(CARD_NAME_H);
         let edit = edit.map(|edit| flat(glyph(sym::PENCIL, PANE_GLYPH), "Edit", (side, side), Is::default(), edit, p));
-        let foot = widget::row::with_capacity(2).spacing(4).align_y(Alignment::Center).push(name).push_maybe(edit);
-        let content = widget::column::with_children(vec![screen.into(), container(foot).center_y(side).into()]).spacing(CARD_GAP);
+        // Its room is there in every card, so that no name moves.
+        let side = text::px(PANE_GLYPH);
+        let check = selected.then(|| glyph(sym::CHECKMARK, PANE_GLYPH).class(ink(p.on_card().mark())));
+        let check = container(widget::row::with_capacity(1).push_maybe(check)).width(side);
+        let foot = widget::row::with_capacity(3).spacing(4).align_y(Alignment::Center).push(name).push(check).push_maybe(edit);
+        let content = widget::column::with_children(vec![screen.into(), container(foot).center_y(text::px(CARD_NAME_H)).into()]).spacing(CARD_GAP);
         tile(content.into(), selected, press, p)
     }
 
@@ -1002,7 +1014,7 @@ impl App {
         let preview: Element<'a, Message> = match &valid {
             Some(scheme) => {
                 let name = if draft.name.trim().is_empty() { "Custom Palette" } else { draft.name.as_str() };
-                container(self.nevoa_card(scheme, name, true, None, None, p)).width(PREVIEW_W).into()
+                container(self.nevoa_card(scheme, name, false, None, None, p)).width(PREVIEW_W).into()
             }
             None => text::body("Some colors are not valid (#RRGGBB).").class(ink(p.fg_subtle)).into(),
         };
@@ -1061,6 +1073,12 @@ mod tests {
         }
     }
 
+    /// The factory's and two the user may pick, in the dark and in the light.
+    fn accents() -> impl Iterator<Item = (bool, Color)> {
+        let picked = [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0x95, 0x00)];
+        [true, false].into_iter().flat_map(move |dark| [lume_ui::theme::accent(None, dark), picked[0], picked[1]].map(|accent| (dark, accent)))
+    }
+
     /// What is on is seen on the header of a pane, in use or not, and tells
     /// the pointer over it and the button held down.
     #[test]
@@ -1069,19 +1087,36 @@ mod tests {
         if !on() {
             return;
         }
-        for dark in [true, false] {
-            let p = Palette::new(dark, lume_ui::theme::accent(None, dark), 1.0);
+        for (dark, accent) in accents() {
+            let p = Palette::new(dark, accent, 1.0);
             for header in [p.control.fill, p.control.fill_2] {
                 for plate in plates(true, &p) {
                     let under = atop(plate.unwrap(), atop(header, p.window.page));
                     let seen = contrast(p.mark(), under);
-                    assert!(seen >= 3.0, "dark {dark}: {seen:.2}");
+                    assert!(seen >= SEEN, "dark {dark}, {accent:?}: {seen:.2}");
                 }
             }
             let [rest, hover, pressed] = plates(true, &p);
             assert!(rest != hover && rest != pressed);
             let [rest, hover, pressed] = plates(false, &p).map(|c| c.map_or(0.0, |c| c.a));
             assert!(rest < hover && hover < pressed, "dark {dark}: {rest} {hover} {pressed}");
+        }
+    }
+
+    /// Whatever the terminal's palette, in the light and in the dark: those
+    /// there are, and every gray one of the user's may have.
+    #[test]
+    fn the_line_round_the_pane_in_use_is_seen_on_every_palette() {
+        use lume_ui::palette::contrast;
+        let there_are = palettes::all(&cosmic_term::config::Config::default());
+        let there_are = there_are.iter().map(|palette| (palette.name.clone(), prefs::hex(palette.scheme.background)));
+        let grounds: Vec<_> = there_are.chain((0..=255).map(|v| (format!("gray {v}"), Color::from_rgb8(v, v, v)))).collect();
+        for (dark, accent) in accents() {
+            let mark = Palette::new(dark, accent, 1.0).mark();
+            for (name, ground) in &grounds {
+                let seen = contrast(seen_on(mark, *ground), *ground);
+                assert!(seen >= SEEN, "{name}, dark {dark}, {accent:?}: {seen:.2}");
+            }
         }
     }
 

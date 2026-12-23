@@ -1541,7 +1541,7 @@ impl App {
             .on_click(Message::PaneClicked)
             .on_resize(6, Message::PaneResized)
             .on_drag(Message::PaneDragged);
-            if nevoa::on() { self.nevoa_panes(grid.into()) } else { grid.into() }
+            if nevoa::on() { self.nevoa_panes(grid.into(), chrome.bg) } else { grid.into() }
         };
 
         stage
