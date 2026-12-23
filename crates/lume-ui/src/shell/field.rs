@@ -57,7 +57,8 @@ enum State {
     Off,
 }
 
-/// `input` as every field is. `error` when what is in it is wrong.
+/// `input` as every field is. `error` when what is in it is wrong. One in the
+/// window's bar or side takes [`crate::sidebar::on_glass`]'s palette.
 pub fn field<'a, M: Clone + 'static>(input: TextInput<'a, M>, error: bool, p: Palette) -> TextInput<'a, M> {
     let t = &tokens::now().field;
     let line = Style::Body.line_height();
@@ -82,7 +83,7 @@ fn look(set: &Set, p: &Palette, state: State) -> Appearance {
     let written = |c: Color| if state == State::Off { p.off(c, set.control.dimmed) } else { c };
     let (border_width, border_color) = match state {
         State::Rest | State::Off => (t.edge_w, shown(c.line)),
-        State::Focused => (t.focus_w, p.accent),
+        State::Focused => (t.focus_w, p.edge_accent()),
         State::Error => (t.focus_w, p.danger),
     };
     Appearance {
@@ -92,7 +93,7 @@ fn look(set: &Set, p: &Palette, state: State) -> Appearance {
         border_width,
         border_color,
         label_color: shown(p.fg),
-        placeholder_color: written(p.fg_subtle),
+        placeholder_color: written(p.subtle_on(c.fill)),
         selected_text_color: c.on_accent,
         icon_color: Some(written(p.fg)),
         text_color: Some(written(p.fg)),
