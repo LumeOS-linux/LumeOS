@@ -1926,6 +1926,9 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         (Section::Displays, "telas", 2, "Revert"),
         (Section::Wifi, "rede", 2, "CloseDetails"),
         (Section::Wifi, "rede-aberta", 1, "CloseDetails"),
+        (Section::Devices, "parear", 1, "CloseModal"),
+        (Section::Devices, "parear-parado", 1, "CloseModal"),
+        (Section::Devices, "parear-lendo", 1, "CloseModal"),
     ] {
         let mut b = Bench::new(section);
         let _ = b.draw();
@@ -1947,6 +1950,17 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         let (msgs, _) = b.send(enter());
         assert!(format!("{msgs:?}").contains(cancels), "{which}: {msgs:?}");
     }
+    // What is read meanwhile brings buttons above: it stays where it was.
+    let mut b = Bench::new(Section::Devices);
+    b.app.pages.stage(Section::Devices, "parear-lendo");
+    let _ = b.draw();
+    let _ = b.operate::<()>(sheet_focus::first());
+    let before = b.operate(count()).unwrap();
+    b.app.pages.stage(Section::Devices, "parear");
+    let _ = b.draw();
+    let after = b.operate(count()).unwrap();
+    assert!(after.total > before.total, "{after:?}");
+    assert_eq!(after.focused, Some(after.total - 1));
     // The field has it.
     let mut b = Bench::new(Section::Wifi);
     b.app.pages.stage(Section::Wifi, "senha");
