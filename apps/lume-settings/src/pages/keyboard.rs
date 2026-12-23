@@ -11,6 +11,7 @@ use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
+use super::decorations::{Unread, shown};
 use crate::widgets::{
     CARD_PAD_H, FieldEdge, RADIUS_GROUP, card, card_flush, group, hover_bg,
     label, page, row, row_hover_color, stepper, switch_row, text, text_field,
@@ -381,7 +382,11 @@ impl Page {
             look,
         );
 
-        let chevron = text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal);
+        let chevron: Element<'a, Msg> = if crate::widgets::nevoa() {
+            crate::icons::glyph("chevron_right", 11.0, look.fg_subtle)
+        } else {
+            text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal).into()
+        };
         let shortcuts_row_inner = widget::row::with_children(vec![
             crate::widgets::row_strut(),
             widget::container(row(
@@ -405,13 +410,16 @@ impl Page {
             look,
         );
 
-        page(vec![
+        let mut blocks = vec![
             crate::widgets::group_flush("Layout", layout_card, look),
             group("Repeat", repeat_card, look),
-            group("NumLock", numlock_card, look),
-            group("Shortcuts", shortcuts_card, look),
-            widget::Space::new().height(Length::Fixed(8.0)).into(),
-        ])
+        ];
+        if shown(Unread::NumLock) {
+            blocks.push(group("NumLock", numlock_card, look));
+        }
+        blocks.push(group("Shortcuts", shortcuts_card, look));
+        blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
+        page(blocks)
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {

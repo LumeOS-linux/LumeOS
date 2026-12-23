@@ -6,7 +6,7 @@
 //! any.
 
 use cosmic::iced::{Background, Color};
-use lume_ui::palette::over;
+use lume_ui::palette::{Palette, over};
 use lume_ui::tokens::unified;
 
 pub const ACCENT_LINE: Color = Color::from_rgb8(0x07, 0x7E, 0xE4);
@@ -23,6 +23,13 @@ pub struct Look {
     pub faint: Color,
     /// An option that is on.
     pub accent: Color,
+    /// The caret, and what is around the field that has the keyboard.
+    pub caret: Color,
+    /// The palette of the set `nevoa`, when that is the one built in: each
+    /// part of the window looks here for which of its looks it has.
+    pub nevoa: Option<Palette>,
+    /// The window has the focus.
+    pub focused: bool,
 }
 
 impl Look {
@@ -35,6 +42,9 @@ impl Look {
                 subtle: lume_ui::palette::DARK_FG_SUBTLE,
                 faint: Color::from_rgb8(0x73, 0x7B, 0x8A),
                 accent: Color::from_rgb8(0x74, 0xB8, 0xFF),
+                caret: ACCENT_LINE,
+                nevoa: None,
+                focused: true,
             }
         } else {
             Look {
@@ -44,12 +54,30 @@ impl Look {
                 subtle: lume_ui::palette::LIGHT_FG_SUBTLE,
                 faint: Color::from_rgb8(0x8A, 0x90, 0x9C),
                 accent: Color::from_rgb8(0x0A, 0x66, 0xBE),
+                caret: ACCENT_LINE,
+                nevoa: None,
+                focused: true,
             }
         }
     }
 
     pub fn current() -> Look {
         Look::new(cosmic::theme::active().cosmic().is_dark)
+    }
+
+    /// The palette's, in the set `nevoa`.
+    pub fn of(p: &Palette, focused: bool) -> Look {
+        Look {
+            dark: p.dark,
+            surface: p.window.page,
+            fg: p.fg,
+            subtle: p.fg_subtle,
+            faint: p.control.ink_3,
+            accent: p.accent,
+            caret: p.accent,
+            nevoa: Some(*p),
+            focused,
+        }
     }
 
     /// The text colour laid over the surface at `a`, opaque.
@@ -61,12 +89,12 @@ impl Look {
     pub fn text_box(&self, right: f32) -> cosmic_edit::text_box::Look {
         cosmic_edit::text_box::Look {
             background: self.surface,
-            caret: ACCENT_LINE,
+            caret: self.caret,
             caret_width: 2.0,
             number: self.faint,
             number_current: self.fg,
             number_size: 12.0,
-            line: self.ink(0.035),
+            line: self.nevoa.map_or_else(|| self.ink(0.035), |p| lume_ui::palette::atop(p.control.fill, self.surface)),
             // On the olive plate the syntax's own would hardly show.
             current_match: self.dark.then_some(Color::WHITE),
             scrollbar: self.ink(0.28),

@@ -89,11 +89,19 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
         if let Some(detail) = self.detail {
             words = words.push(text::subheadline(detail).class(cosmic::style::Text::Color(shown(p.fg_subtle))));
         }
-        let row = widget::row::with_capacity(4).push_maybe(self.leading).push(words).push_maybe(self.trailing);
-        let row = tall(set.nevoa(), t.row_min_h - 2.0 * t.row_pad[0], row.spacing(t.row_gap).align_y(Alignment::Center));
-        let content = container(row).padding(t.row_pad).width(Length::Fill);
+        // In `nevoa` the words have the row's room over and under them, and a
+        // control only as much as it needs: one line and a button of 30 are of
+        // the same height.
+        let (over, words_over, control_over) = if set.nevoa() { (0.0, t.row_pad[0], t.control_pad) } else { (t.row_pad[0], 0.0, 0.0) };
+        let within = |content: Element<'a, M>, over: f32| if over > 0.0 { container(content).padding([over, 0.0]).into() } else { content };
+        let row = widget::row::with_capacity(4)
+            .push_maybe(self.leading.map(|icon| within(icon, control_over)))
+            .push(container(words).padding([words_over, 0.0]).width(Length::Fill))
+            .push_maybe(self.trailing.map(|control| within(control, control_over)));
+        let row = tall(set.nevoa(), t.row_min_h - 2.0 * over, row.spacing(t.row_gap).align_y(Alignment::Center));
+        let content = container(row).padding([over, t.row_pad[1]]).width(Length::Fill);
         let Some(message) = self.on_press.filter(|_| self.enabled) else { return content.into() };
-        let (hover, pressed) = (p.control.fill, p.control.fill_2);
+        let (hover, pressed) = (p.control.fill, p.row_pressed());
         let p = *p;
         let style = move |veil: Option<Color>, focused: bool| {
             let mut s = widget::button::Style::new();
@@ -186,6 +194,14 @@ mod tests {
         } else {
             assert!(low.height < t.row_min_h, "as it is seen: {}", low.height);
         }
-        assert_eq!(laid(of(60.0).view(&p, Radius::default()), 300.0).size().height, 60.0 + 2.0 * t.row_pad[0]);
+        let over = if set.nevoa() { t.control_pad } else { t.row_pad[0] };
+        assert_eq!(laid(of(60.0).view(&p, Radius::default()), 300.0).size().height, 60.0 + 2.0 * over);
+        if set.nevoa() {
+            for button in [set.control.height_small, set.control.height] {
+                assert_eq!(laid(of(button).view(&p, Radius::default()), 300.0).size().height, 48.0, "a button of {button}");
+            }
+            let two = laid(row::<()>("Wi").detail("On").view(&p, Radius::default()), 300.0).size().height;
+            assert_eq!(two, 2.0 * t.row_pad[0] + Style::Body.line_height() + t.detail_gap + Style::Subheadline.line_height());
+        }
     }
 }
