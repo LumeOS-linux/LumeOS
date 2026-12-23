@@ -203,6 +203,31 @@ fn icon_overlay(variant: &str) -> (String, u64) {
     (name, newest)
 }
 
+/// Whether an icon theme of this name is installed.
+fn has_icons(name: &str) -> bool {
+    let data = std::env::var("XDG_DATA_HOME").ok().filter(|d| d.starts_with('/')).unwrap_or_else(|| format!("{}/.local/share", home()));
+    let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let mut roots = vec![PathBuf::from(home()).join(".icons"), Path::new(&data).join("icons")];
+    // Where this program writes its own, whatever the variables say.
+    roots.push(PathBuf::from(home()).join(".local/share/icons"));
+    roots.extend(dirs.split(':').map(|d| Path::new(d).join("icons")));
+    !name.is_empty() && roots.iter().any(|r| r.join(name).join("index.theme").is_file())
+}
+
+/// `ours` when it is installed. When it is not, the icons in use stay, for no
+/// app to be sent to a theme that is not there; without any, libcosmic's own.
+fn icons_or_kept(ours: String, dark: bool) -> String {
+    use cosmic_config::ConfigGet;
+    if has_icons(&ours) {
+        return ours;
+    }
+    let config = if dark { Theme::dark_config() } else { Theme::light_config() };
+    let kept = config.ok().and_then(|c| c.get::<String>("icon_theme").ok()).filter(|n| !n.is_empty());
+    let kept = kept.unwrap_or_else(|| if dark { ThemeBuilder::dark() } else { ThemeBuilder::light() }.icon_theme);
+    eprintln!("lume-cosmic-theme: no icon theme is called {ours}: {kept} stays");
+    kept
+}
+
 fn font(family: &str, weight: FontWeight) -> FontConfig {
     let mut f = FontConfig::from(family);
     f.weight = weight;
@@ -415,14 +440,16 @@ fn main() {
     let stamp_path = format!("{}/.cache/lumeos/cosmic-theme.stamp", home());
     let (dark_icons, dark_mtime) = icon_overlay("dark");
     let (light_icons, light_mtime) = icon_overlay("light");
-    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font);
+    // Without the icons it says so: it is written again once they are there.
+    let icons = if has_icons(&dark_icons) && has_icons(&light_icons) { "" } else { " no icons" };
+    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}{icons}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font);
     // The stamp says what was written last, by this program; the disk, whether
     // it is still there.
     let written = std::fs::read_to_string(&stamp_path).ok();
     let need_themes = arg == "--force" || written.is_none() || written != on_disk().map(|disk| stamp(&theme_stamp, &disk));
 
     if need_themes {
-        let ours = match apply_themes(&inp, &[dark_icons, light_icons]) {
+        let ours = match apply_themes(&inp, &[icons_or_kept(dark_icons, true), icons_or_kept(light_icons, false)]) {
             Ok(written) => written,
             Err(e) => {
                 eprintln!("lume-cosmic-theme: {e}");

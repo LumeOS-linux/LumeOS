@@ -25,6 +25,8 @@ impl Home {
         let out = Command::new(env!("CARGO_BIN_EXE_lume-cosmic-theme"))
             .env("HOME", &self.0)
             .env("XDG_CONFIG_HOME", self.0.join(".config"))
+            .env("XDG_DATA_HOME", self.0.join(".local/share"))
+            .env("XDG_DATA_DIRS", self.0.join("usr/share"))
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -110,4 +112,39 @@ fn other_icons_stay() {
     }
     assert!(!home.run());
     assert!(keys.iter().all(|k| read(k) == "\"Papirus\""));
+}
+
+/// The icons the look names may not be installed: then the ones in use stay,
+/// and once they are there it is written again.
+#[test]
+fn icons_that_are_not_installed_are_not_named() {
+    let home = Home::new("no-icons");
+    home.settings(r#"{"ui_font":"Adwaita Sans"}"#);
+    let icons = |home: &Home| -> Vec<String> { home.keys("icon_theme").iter().filter(|k| !k.to_string_lossy().contains("Builder")).map(|k| read(k)).collect() };
+    assert!(home.run());
+    let first = icons(&home);
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|t| !t.contains("lume-")), "nothing in use, and it names what is not there: {first:?}");
+
+    // Another's, in use.
+    for key in home.keys("icon_theme") {
+        std::fs::write(key, "\"Papirus\"").unwrap();
+    }
+    home.settings(r#"{"ui_font":"Inter"}"#);
+    assert!(home.run());
+    home.fonts("Inter");
+    assert_eq!(icons(&home), ["\"Papirus\"", "\"Papirus\""]);
+    assert!(!home.run(), "it does not settle");
+
+    // Installed: in the account, and for everybody.
+    for (root, variant) in [(".local/share/icons", "dark"), ("usr/share/icons", "light")] {
+        let theme = home.0.join(root).join(format!("lume-tahoe-{variant}"));
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(theme.join("index.theme"), "[Icon Theme]\n").unwrap();
+    }
+    assert!(home.run(), "the icons are there, and it does not see them");
+    let mut now = icons(&home);
+    now.sort();
+    assert_eq!(now, ["\"lume-tahoe-dark\"", "\"lume-tahoe-light\""]);
+    assert!(!home.run(), "it does not settle");
 }
