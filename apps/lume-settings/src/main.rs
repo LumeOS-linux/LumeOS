@@ -54,6 +54,8 @@ const APP_ID: &str = "org.lumeos.Settings";
 /// matches docs/settings-lume.html), subtle 1px vertical divider, 28 px search.
 const SIDEBAR_INSET: f32 = 0.0;
 const SIDEBAR_W: f32 = 248.0;
+/// Around the page, in the new look.
+const PAGE_PAD: f32 = 26.0;
 const SEARCH_H: f32 = widgets::TOOLBAR_H;
 const ITEM_H: f32 = 32.0;
 const NAV_PAD_X: f32 = 8.0;
@@ -966,8 +968,6 @@ impl App {
             .into(),
             None => here.into(),
         };
-        // The arrows begin a gap past where the page does.
-        let aside = SIDEBAR_W - t.window.pad_x - t.window.button - t.window.gap;
         let bar = frame::bar(self.frame_lights(), p, |event| match event {
             Bar::Lights(e) => Message::Lights(e),
             Bar::Menu => Message::WindowMenu,
@@ -975,11 +975,10 @@ impl App {
             Bar::Zoom => Message::Lights(lights::Event::Press(Light::Zoom)),
         })
         .maximized(self.maximized)
-        .start(widget::Space::new().width(aside))
-        .start(nav)
+        .nav(nav, SIDEBAR_W + PAGE_PAD)
         .tabs(title);
         // What a page leaves over its first block is its own.
-        let page = frame::page(self.page_body([0.0, 26.0, 26.0, 26.0]), true, &p);
+        let page = frame::page(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), true, &p);
         let under = widget::row::with_children(vec![self.sidebar(), page]).width(Length::Fill).height(Length::Fill);
         widget::column::with_children(vec![bar.into(), under.into()]).into()
     }

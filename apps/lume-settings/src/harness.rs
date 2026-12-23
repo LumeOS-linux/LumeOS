@@ -1938,3 +1938,41 @@ fn sheets_snapshot() {
     }
     lume_ui::text::set_scale(was);
 }
+
+/// In the new look back and forward are in the window's corner, by its menu:
+/// on every page, as wide as the window is; where they were there is only the
+/// title, by which the window is dragged.
+#[test]
+fn back_and_forward_are_in_the_corner() {
+    if !widgets::nevoa() {
+        return;
+    }
+    let t = &lume_ui::tokens::now().window;
+    let arrow = lume_ui::tokens::now().control.height;
+    let first = t.pad_x + t.button + t.gap + arrow / 2.0;
+    for section in [Section::Wifi, Section::About, Section::Displays] {
+        for width in [900.0, 1100.0, 2000.0] {
+            let mut b = Bench::new(section);
+            b.size = Size::new(width, 700.0);
+            b.app.back = vec![Section::General];
+            b.app.forward = vec![Section::Sound];
+            let mut press = |x: f32| {
+                let _ = b.draw();
+                b.cursor = mouse::Cursor::Available(iced::Point::new(x, t.bar_h / 2.0));
+                let id = b.app.win.expect("window id");
+                let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
+                let mut messages = Vec::new();
+                let events = [Event::Mouse(mouse::Event::CursorMoved { position: iced::Point::new(x, t.bar_h / 2.0) }), Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))];
+                let _ = ui.update(&events, b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
+                b.cache = ui.into_cache();
+                messages
+            };
+            let back = press(first);
+            assert!(matches!(back[..], [Message::Back]), "{section:?} {width}: {back:?}");
+            let forward = press(first + arrow + 2.0);
+            assert!(matches!(forward[..], [Message::Forward]), "{section:?} {width}: {forward:?}");
+            let between = press(SIDEBAR_W - 6.0);
+            assert!(matches!(between[..], [Message::Drag]), "{section:?} {width}: {between:?}");
+        }
+    }
+}
