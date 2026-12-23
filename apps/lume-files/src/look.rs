@@ -35,6 +35,12 @@ pub fn palette() -> Palette {
     })
 }
 
+/// The new look's palette in this thread, whatever theme the machine has.
+#[cfg(test)]
+pub fn set_dark(dark: bool) {
+    PALETTE.set(Some(Palette::new(dark, palette().accent, 1.0)));
+}
+
 /// The palette of what is written on the window's bar and beside its places,
 /// which show what is behind them. Never a menu's, a dialog's or the page's:
 /// they would show it too.

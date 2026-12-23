@@ -604,11 +604,11 @@ fn the_page_s_corner_is_round_under_whatever_is_on_it() {
     if !look::nevoa() {
         return;
     }
-    const SIDE: usize = 24;
-    // The corner of what is drawn, `SIDE` px of it each way.
-    fn corner(sim: &mut Sim, bare: bool) -> Vec<[u8; 3]> {
+    const SIDE: usize = 34;
+    // The corner of what is drawn, `SIDE` of the screen's px each way.
+    fn corner(sim: &mut Sim, scale: f32, bare: bool) -> Vec<[u8; 3]> {
         let (x, y) = (sim.app.content_x(), look::bar_h());
-        let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
+        let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
         let (view, cache) = if bare {
             // The page with nothing on it.
             let page = lume_ui::shell::window::page(cosmic::widget::Space::new(), true, &look::palette());
@@ -623,24 +623,28 @@ fn the_page_s_corner_is_round_under_whatever_is_on_it() {
         if !bare {
             sim.cache = cache;
         }
-        let (w, h) = (SIZE.width as u32, SIZE.height as u32);
-        let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), 1.0, Color::BLACK);
-        let (x, y) = (x as usize, y as usize);
+        let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+        let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+        let (x, y) = ((x * scale) as usize, (y * scale) as usize);
         let at = |k: usize| 4 * ((y + k / SIDE) * w as usize + x + k % SIDE);
         (0..SIDE * SIDE).map(|k| [0, 1, 2].map(|c| shot[at(k) + c])).collect()
     }
     let apart = |a: &[u8; 3], b: &[u8; 3]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
     // The page's line and its curve, up to where the folder's own things start.
     let check = |sim: &mut Sim, what: &str| {
-        let (bare, drawn) = (corner(sim, true), corner(sim, false));
-        let page = look::palette().window.page.into_rgba8();
-        let page = [page[0], page[1], page[2]];
-        assert_eq!(bare[SIDE * SIDE - 1], page, "{what}: that is not the page");
-        let near = |k: &usize| k / SIDE + k % SIDE < 14;
-        let line = (0..SIDE * SIDE).filter(near).map(|k| apart(&bare[k], &page)).max().unwrap();
-        assert!(line >= 16, "{what}: there is no line to look for ({line})");
-        let (off, k) = (0..SIDE * SIDE).filter(near).map(|k| (apart(&bare[k], &drawn[k]), k)).max().unwrap();
-        assert!(off <= 3, "{what}: the corner is painted over at {}, {} ({off} of {line})", k % SIDE, k / SIDE);
+        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+            let what = format!("{what}, dark {dark}, at {scale}");
+            look::set_dark(dark);
+            let (drawn, bare) = (corner(sim, scale, false), corner(sim, scale, true));
+            let page = look::palette().window.page.into_rgba8();
+            let page = [page[0], page[1], page[2]];
+            assert_eq!(bare[SIDE * SIDE - 1], page, "{what}: that is not the page");
+            let near = |k: &usize| ((k / SIDE + k % SIDE) as f32) < 14.0 * scale;
+            let line = (0..SIDE * SIDE).filter(near).map(|k| apart(&bare[k], &page)).max().unwrap();
+            assert!(line >= 16, "{what}: there is no line to look for ({line})");
+            let (off, k) = (0..SIDE * SIDE).filter(near).map(|k| (apart(&bare[k], &drawn[k]), k)).max().unwrap();
+            assert!(off <= 3, "{what}: the corner is painted over at {}, {} ({off} of {line})", k % SIDE, k / SIDE);
+        }
     };
     for (what, view, n, tabs) in [
         ("a list", View::List, 600, 1),
