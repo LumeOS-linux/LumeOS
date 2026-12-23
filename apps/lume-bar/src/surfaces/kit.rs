@@ -1462,8 +1462,11 @@ mod tests {
                     let base = Look::new_with_blur(dark, accent, 1.0, true).with_popup_material(Some(opacity));
                     let look = base.popup_look(if dark { 1.0 } else { 0.0 }).on_sheet();
                     let sheet = atop(look.card.bg, if dark { Color::WHITE } else { Color::BLACK });
-                    for plate in [Color::TRANSPARENT, look.control.fill_2, look.sheet.card] {
-                        let ink = accent_ink(&look, plate);
+                    // A copy's tile is on the chosen row or on none, in one colour.
+                    let tile = atop(look.sheet.card, look.control.fill_2);
+                    let grounds = [(Color::TRANSPARENT, Color::TRANSPARENT), (look.control.fill_2, look.control.fill_2), (tile, tile), (tile, look.sheet.card)];
+                    for (of, plate) in grounds {
+                        let ink = accent_ink(&look, of);
                         if !nevoa() {
                             assert_eq!(ink, look.accent);
                             continue;
