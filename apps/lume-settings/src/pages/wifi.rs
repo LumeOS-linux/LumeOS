@@ -1591,9 +1591,9 @@ fn saved_row_new<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
     .into()
 }
 
-/// A name on one line, cut where the row's controls begin.
+/// A name on one line, ended in `…` where the row's controls begin.
 fn clipped<'a>(name: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
-    widget::container(name.wrapping(Wrapping::None)).width(Length::Fill).clip(true).into()
+    widget::container(widgets::one_line(name)).width(Length::Fill).clip(true).into()
 }
 
 fn icon_button<'a>(
