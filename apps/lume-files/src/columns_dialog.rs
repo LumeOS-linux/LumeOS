@@ -67,6 +67,8 @@ pub struct ColumnsDialog {
 pub enum Outcome {
     Folder(PathBuf, Columns),
     Defaults(Columns, Option<PathBuf>),
+    /// The trash's columns, or Recents'.
+    Place(Place, Columns),
 }
 
 impl ColumnsDialog {
@@ -134,6 +136,9 @@ impl ColumnsDialog {
                 self.banner = false;
             }
             Event::Close => {
+                if matches!(self.place, Place::Trash | Place::Recent) {
+                    return Some(Outcome::Place(self.place, self.cols));
+                }
                 return Some(match (&self.folder, self.only_this_folder) {
                     (Some(dir), true) => Outcome::Folder(dir.clone(), self.cols),
                     _ => Outcome::Defaults(self.cols, self.folder.clone()),

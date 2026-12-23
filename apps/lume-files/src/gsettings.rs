@@ -6,7 +6,8 @@
 //! 6 `gsettings` subprocesses at startup), while writes and watching continue
 //! to sync with Nautilus via `gsettings` and `dconf`. Files' zoom has more
 //! steps than Nautilus's: the size itself is Files' own (`zoom_file`), and
-//! GSettings gets the nearest level.
+//! GSettings gets the nearest level. The columns of the trash and of Recents
+//! are its own too (`columns_file`).
 
 use std::any::TypeId;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use gio::prelude::SettingsExt;
 use tokio::io::AsyncBufReadExt;
 
 use crate::layout::{self, View};
+use crate::viewprefs::Place;
 
 /// Maximum wall time startup will wait for background GSettings loading before
 /// falling back to defaults so a stalled backend can never block window creation.
@@ -51,6 +53,10 @@ pub struct Settings {
     pub writes: Option<u64>,
     pub visible_columns: Vec<String>,
     pub column_order: Vec<String>,
+    /// The trash's columns and Recents', shown and in order, that Files kept
+    /// (`columns_file`; Nautilus has fixed ones there).
+    pub trash_columns: Option<(Vec<String>, Vec<String>)>,
+    pub recent_columns: Option<(Vec<String>, Vec<String>)>,
     pub use_tree_view: bool,
     pub grid_view: bool,
     pub sort_order: String,
@@ -87,6 +93,8 @@ impl Default for Settings {
                 "recency",
                 "starred",
             ]),
+            trash_columns: None,
+            recent_columns: None,
             use_tree_view: false,
             grid_view: true,
             sort_order: "name".into(),
@@ -166,6 +174,8 @@ pub fn read() -> Settings {
         writes: writes_settled(),
         list_px: read_zoom(View::List),
         grid_px: read_zoom(View::Grid),
+        trash_columns: read_columns(Place::Trash),
+        recent_columns: read_columns(Place::Recent),
         ..Settings::default()
     };
     let Some(source) = gio::SettingsSchemaSource::default() else {
@@ -279,6 +289,8 @@ enum GSettingsWrite {
     /// Files' own zoom of a view: the icon size, px. In the same queue, so
     /// whoever hears of the new level finds the new size.
     Zoom { view: View, px: u16 },
+    /// The columns of a place that is not a folder, in Files' own file.
+    Columns { place: Place, text: String },
 }
 
 struct GioWrite {
@@ -355,6 +367,32 @@ fn zoom_file(view: View) -> Option<PathBuf> {
     Some(dirs::state_dir()?.join("lumeos/files").join(name))
 }
 
+/// Where Files keeps the columns of `place`: the shown ones, then the order.
+fn columns_file(place: Place) -> Option<PathBuf> {
+    let name = match place {
+        Place::Trash => "columns-trash",
+        Place::Recent => "columns-recents",
+        Place::Folder | Place::Search => return None,
+    };
+    Some(dirs::state_dir()?.join("lumeos/files").join(name))
+}
+
+fn read_columns(place: Place) -> Option<(Vec<String>, Vec<String>)> {
+    parse_columns(&std::fs::read_to_string(columns_file(place)?).ok()?)
+}
+
+fn parse_columns(text: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let (shown, order) = text.split_once('\n')?;
+    let names = |line: &str| line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    // Every order has the name in it: a file cut short is as none.
+    Some((names(shown), names(order))).filter(|(_, order)| !order.is_empty())
+}
+
+/// Keeps the columns of `place`, the trash or Recents.
+pub fn keep_columns(place: Place, shown: &[String], order: &[String]) {
+    enqueue_gsettings(GSettingsWrite::Columns { place, text: format!("{}\n{}\n", shown.join(" "), order.join(" ")) });
+}
+
 fn read_zoom(view: View) -> Option<u16> {
     parse_zoom(&std::fs::read_to_string(zoom_file(view)?).ok()?)
 }
@@ -385,6 +423,7 @@ pub fn flush_pending_writes(timeout: Duration) {
 fn coalesce(batch: Vec<GSettingsWrite>) -> Vec<GSettingsWrite> {
     let same = |a: &GSettingsWrite, b: &GSettingsWrite| match (a, b) {
         (GSettingsWrite::Zoom { view: a, .. }, GSettingsWrite::Zoom { view: b, .. }) => a == b,
+        (GSettingsWrite::Columns { place: a, .. }, GSettingsWrite::Columns { place: b, .. }) => a == b,
         (GSettingsWrite::Set { schema: a, key: ak, .. }, GSettingsWrite::Set { schema: b, key: bk, .. }) => {
             (a, ak) == (b, bk)
         }
@@ -433,6 +472,14 @@ fn enqueue_gsettings(job: GSettingsWrite) {
                                     .and_then(|file| crate::persist::write_atomic_unsynced(&file, format!("{px}\n").as_bytes()));
                                 if let Err(err) = kept {
                                     log::warn!("the zoom was not kept: {err}");
+                                }
+                            }
+                            GSettingsWrite::Columns { place, text } => {
+                                let kept = columns_file(place)
+                                    .ok_or_else(|| "no file for them".to_string())
+                                    .and_then(|file| crate::persist::write_atomic_unsynced(&file, text.as_bytes()));
+                                if let Err(err) = kept {
+                                    log::warn!("the columns were not kept: {err}");
                                 }
                             }
                         }
@@ -1106,6 +1153,13 @@ mod tests {
     }
 
     #[test]
+    fn columns_kept_cut_short_are_none() {
+        let names = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(parse_columns("name size\nname type size\n"), Some((names("name size"), names("name type size"))));
+        assert_eq!((parse_columns(""), parse_columns("name size"), parse_columns("name size\n")), (None, None, None));
+    }
+
+    #[test]
     fn a_burst_of_writes_leaves_the_last_of_each() {
         let set = |key: &'static str, value: &str| GSettingsWrite::Set { schema: LIST, key, value: value.into() };
         let zoom = |view, px| GSettingsWrite::Zoom { view, px };
@@ -1122,6 +1176,7 @@ mod tests {
         .map(|j| match j {
             GSettingsWrite::Set { key, value, .. } => format!("{key}={value}"),
             GSettingsWrite::Zoom { view, px } => format!("{view:?}={px}"),
+            GSettingsWrite::Columns { place, text } => format!("{place:?}={text}"),
         })
         .collect();
         assert_eq!(left, ["List=40", "Grid=80", "b=1", "a=2"]);

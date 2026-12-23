@@ -693,12 +693,10 @@ impl Tab {
     }
 
     /// Which of the extra dates the columns shown here need: Created, and
-    /// Accessed (also behind Recent's Recency).
+    /// Accessed (also behind Recency).
     pub fn date_columns(&self, cols: Columns) -> (bool, bool) {
-        (
-            cols.get(Column::Created),
-            cols.get(Column::Accessed) || matches!(self.location, Location::Recents),
-        )
+        let shown = cols.shown(crate::view::place_of(self));
+        (shown.contains(&Column::Created), shown.iter().any(|c| matches!(c, Column::Accessed | Column::Recency)))
     }
 
     /// Populates missing Created / Accessed formatted strings for current items.

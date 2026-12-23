@@ -1963,12 +1963,12 @@ impl App {
             }
             Message::SearchEvent(event) => match event {
                 search::Event::Batch { tab: tab_id, scan_gen, items } => {
-                    let cols = self.prefs.columns;
+                    let prefs = self.prefs;
                     let added = self
                         .tabs
                         .iter_mut()
                         .find(|t| t.id == tab_id)
-                        .is_some_and(|t| t.append_search_items(scan_gen, items, cols));
+                        .is_some_and(|t| t.append_search_items(scan_gen, items, prefs.columns_of(t)));
                     if added && self.tab().id == tab_id {
                         return self.request_thumbs();
                     }
@@ -3827,6 +3827,7 @@ impl App {
             // Read while a write of ours was on its way: it may be of before
             // the zoom on screen. Once more when it has landed.
             (self.prefs.zoom_list, self.prefs.zoom_grid) = (before.zoom_list, before.zoom_grid);
+            (self.prefs.trash_columns, self.prefs.recent_columns) = (before.trash_columns, before.recent_columns);
             tasks.push(cosmic::task::future(async {
                 tokio::time::sleep(SETTINGS_RETRY).await;
                 Message::SettingsChanged
@@ -3854,13 +3855,9 @@ impl App {
             }
             self.sync_watcher();
         }
-        if self.prefs.columns != before.columns {
-            let cols = self.prefs.columns;
-            for tab in &mut self.tabs {
-                let c = tab.folder_columns.unwrap_or(cols);
-                let (created, accessed) = tab.date_columns(c);
-                tab.populate_extra_dates(created, accessed);
-            }
+        let columns = |p: &ViewPrefs| [p.columns, p.trash_columns, p.recent_columns];
+        if columns(&self.prefs) != columns(&before) {
+            self.read_shown_dates();
         }
         if s.show_hidden != self.tab().show_hidden {
             tasks.push(self.update(Message::ToggleHidden));
@@ -3893,8 +3890,8 @@ impl App {
         tab.folder_columns = match (&meta.visible_columns, &meta.column_order) {
             (None, None) => None,
             (visible, order) => Some(viewprefs::Columns::from_names(
-                visible.as_deref().unwrap_or(&defaults.visible_names()),
-                order.as_deref().unwrap_or(&defaults.order_names()),
+                visible.as_deref().unwrap_or(&defaults.visible_names(Place::Folder)),
+                order.as_deref().unwrap_or(&defaults.order_names(Place::Folder)),
             )),
         };
         let mut sort = default_sort;
@@ -3912,12 +3909,29 @@ impl App {
         self.request_thumbs()
     }
 
+    /// The dates of the columns each tab shows, where they were not read.
+    fn read_shown_dates(&mut self) {
+        let prefs = self.prefs;
+        for tab in &mut self.tabs {
+            let (created, accessed) = tab.date_columns(prefs.columns_of(tab));
+            tab.populate_extra_dates(created, accessed);
+        }
+    }
+
     /// The Visible Columns dialog closed: its columns go to the folder or
     /// to Nautilus's defaults.
     fn apply_columns(&mut self, outcome: columns_dialog::Outcome) -> Task<Message> {
+        use viewprefs::Place;
         match outcome {
+            columns_dialog::Outcome::Place(place, cols) => {
+                gsettings::keep_columns(place, &cols.visible_names(place), &cols.order_names(place));
+                match place {
+                    Place::Trash => self.prefs.trash_columns = cols,
+                    _ => self.prefs.recent_columns = cols,
+                }
+            }
             columns_dialog::Outcome::Folder(dir, cols) => {
-                gsettings::set_folder_columns(dir.clone(), Some((cols.visible_names(), cols.order_names())));
+                gsettings::set_folder_columns(dir.clone(), Some((cols.visible_names(Place::Folder), cols.order_names(Place::Folder))));
                 for tab in &mut self.tabs {
                     if tab.location.path_opt() == Some(&dir) {
                         tab.folder_columns = Some(cols);
@@ -3926,7 +3940,7 @@ impl App {
             }
             columns_dialog::Outcome::Defaults(cols, dir) => {
                 self.prefs.columns = cols.with_widths_of(&self.prefs.columns);
-                gsettings::set_columns(&cols.visible_names(), &cols.order_names());
+                gsettings::set_columns(&cols.visible_names(Place::Folder), &cols.order_names(Place::Folder));
                 if let Some(dir) = dir {
                     let had_own = self.tabs.iter().any(|t| t.location.path_opt() == Some(&dir) && t.folder_columns.is_some());
                     if had_own {
@@ -3940,12 +3954,7 @@ impl App {
                 }
             }
         }
-        let cols = self.prefs.columns;
-        for tab in &mut self.tabs {
-            let c = tab.folder_columns.unwrap_or(cols);
-            let (created, accessed) = tab.date_columns(c);
-            tab.populate_extra_dates(created, accessed);
-        }
+        self.read_shown_dates();
         Task::none()
     }
 

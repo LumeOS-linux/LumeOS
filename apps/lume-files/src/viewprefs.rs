@@ -390,45 +390,23 @@ impl Columns {
         self.order.iter().copied().filter(move |c| c.configurable(place))
     }
 
-    /// The columns the list shows in `place`, in order. The trash and Recent
-    /// keep Nautilus's fixed sets (Size and Trashed On; Size and Recency);
-    /// search adds each result's folder.
+    /// The columns the list shows in `place`, in order; search adds each
+    /// result's folder.
     pub fn shown(&self, place: Place) -> Vec<Column> {
-        match place {
-            Place::Trash => vec![Column::Size, Column::TrashedOn],
-            Place::Recent => vec![Column::Size, Column::Recency],
-            Place::Folder | Place::Search => {
-                let mut v: Vec<Column> = self
-                    .order
-                    .iter()
-                    .copied()
-                    .filter(|&c| self.get(c) && c.configurable(Place::Folder))
-                    .collect();
-                if place == Place::Search {
-                    v.insert(0, Column::Location);
-                }
-                v
-            }
-        }
+        let own = self.configurable(place).filter(|&c| self.get(c));
+        (place == Place::Search).then_some(Column::Location).into_iter().chain(own).collect()
     }
 
-    /// For `default-visible-columns` (Name first, as Nautilus writes it).
-    pub fn visible_names(&self) -> Vec<String> {
-        std::iter::once("name".to_string())
-            .chain(
-                self.order
-                    .iter()
-                    .filter(|&&c| self.get(c) && c.configurable(Place::Folder))
-                    .map(|c| c.key().to_string()),
-            )
-            .collect()
+    /// The names of the columns shown in `place`, Name first, as Nautilus
+    /// writes its `default-visible-columns`.
+    pub fn visible_names(&self, place: Place) -> Vec<String> {
+        let shown = self.configurable(place).filter(|&c| self.get(c));
+        std::iter::once("name").chain(shown.map(Column::key)).map(str::to_string).collect()
     }
 
-    /// For `default-column-order`.
-    pub fn order_names(&self) -> Vec<String> {
-        std::iter::once("name".to_string())
-            .chain(self.order.iter().filter(|c| c.configurable(Place::Folder)).map(|c| c.key().to_string()))
-            .collect()
+    /// Their order, as in its `default-column-order`.
+    pub fn order_names(&self, place: Place) -> Vec<String> {
+        std::iter::once("name").chain(self.configurable(place).map(Column::key)).map(str::to_string).collect()
     }
 }
 
@@ -441,6 +419,9 @@ pub struct ViewPrefs {
     pub zoom_list: u8,
     pub zoom_grid: u8,
     pub columns: Columns,
+    /// The trash's and Recents' own. The widths are `columns`'.
+    pub trash_columns: Columns,
+    pub recent_columns: Columns,
     /// The list shows folders as an expandable tree.
     pub tree: bool,
     /// The view new windows and tabs open with.
@@ -469,6 +450,15 @@ fn zoom_step(view: View, level: u8, px: Option<u16>, current: Option<u8>) -> u8 
         .unwrap_or_else(|| layout::step_of_level(view, level))
 }
 
+/// The columns kept for a place that is not a folder, else Nautilus's there:
+/// the size and `date`.
+fn place_columns(kept: Option<&(Vec<String>, Vec<String>)>, date: Column) -> Columns {
+    match kept {
+        Some((shown, order)) => Columns::from_names(shown, order),
+        None => Columns::from_names(&[Column::Size, date].map(|c| c.key().to_string()), &[]),
+    }
+}
+
 impl ViewPrefs {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
@@ -481,6 +471,8 @@ impl ViewPrefs {
             zoom_list: zoom_step(View::List, s.list_zoom, s.list_px, None),
             zoom_grid: zoom_step(View::Grid, s.grid_zoom, s.grid_px, None),
             columns: Columns::from_names(&s.visible_columns, &s.column_order),
+            trash_columns: place_columns(s.trash_columns.as_ref(), Column::TrashedOn),
+            recent_columns: place_columns(s.recent_columns.as_ref(), Column::Recency),
             tree: s.use_tree_view,
             default_view: if s.grid_view { View::Grid } else { View::List },
             group: crate::groups::GroupBy::None,
@@ -506,9 +498,15 @@ impl ViewPrefs {
         };
     }
 
-    /// The columns `tab` shows: its folder's own, else the defaults.
+    /// The columns `tab` shows: its folder's own, or the place's, else the
+    /// defaults.
     pub fn columns_of(&self, tab: &crate::tab::Tab) -> Columns {
-        tab.folder_columns.map_or(self.columns, |c| c.with_widths_of(&self.columns))
+        let columns = match crate::view::place_of(tab) {
+            Place::Trash => self.trash_columns,
+            Place::Recent => self.recent_columns,
+            Place::Folder | Place::Search => tab.folder_columns.unwrap_or(self.columns),
+        };
+        columns.with_widths_of(&self.columns)
     }
 
     pub fn zoom(&self, view: View) -> u8 {
@@ -543,9 +541,24 @@ mod tests {
         );
         assert_eq!(cols.shown(Place::Folder), [Column::Size, Column::Modified]);
         assert_eq!(cols.shown(Place::Search), [Column::Location, Column::Size, Column::Modified]);
-        assert_eq!(cols.shown(Place::Trash), [Column::Size, Column::TrashedOn]);
-        assert_eq!(cols.visible_names(), names(&["name", "size", "date_modified"]));
-        assert_eq!(cols.order_names()[..4], names(&["name", "size", "type", "owner"])[..]);
+        assert_eq!(cols.visible_names(Place::Folder), names(&["name", "size", "date_modified"]));
+        assert_eq!(cols.order_names(Place::Folder)[..4], names(&["name", "size", "type", "owner"])[..]);
+    }
+
+    #[test]
+    fn the_trash_and_recents_have_columns_of_their_own() {
+        let prefs = ViewPrefs::default();
+        assert_eq!(prefs.trash_columns.shown(Place::Trash), [Column::Size, Column::TrashedOn]);
+        assert_eq!(prefs.recent_columns.shown(Place::Recent), [Column::Size, Column::Recency]);
+        // What is chosen there is there when the app opens again, in its order.
+        let mut trash = prefs.trash_columns;
+        trash.set(Column::OriginalLocation, true);
+        trash.set(Column::Size, false);
+        trash.move_to(Column::OriginalLocation, 0, Place::Trash);
+        let kept = (trash.visible_names(Place::Trash), trash.order_names(Place::Trash));
+        let again = ViewPrefs::from_settings(&Settings { trash_columns: Some(kept), ..Settings::default() });
+        assert_eq!(again.trash_columns.shown(Place::Trash), [Column::OriginalLocation, Column::TrashedOn]);
+        assert_eq!(again.columns, prefs.columns);
     }
 
     #[test]
