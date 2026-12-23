@@ -517,7 +517,8 @@ mod tests {
                     ("a row's red", p.danger, p.on_row(p.danger, 4.5), Color::TRANSPARENT, true, 4.5),
                     ("a row's green", p.success, p.on_row(p.success, 4.5), Color::TRANSPARENT, true, 4.5),
                     ("a row's amber", p.warn, p.on_row(p.warn, 4.5), Color::TRANSPARENT, true, 4.5),
-                    ("a row's mark", p.accent, p.mark(), Color::TRANSPARENT, true, 3.0),
+                    // Where it reads worst: on the chosen row, pressed.
+                    ("a row's mark", p.accent, p.mark(), c.row_on_pressed, false, 3.0),
                     ("Stop's icon", p.danger, p.on_soft_icon(p.danger, c.danger_soft), c.danger_soft, true, 3.0),
                     ("Good's icon", p.success, p.on_soft_icon(p.success, c.success_soft), c.success_soft, true, 3.0),
                     ("Chosen's icon", p.accent, p.on_soft_icon(p.accent, c.chosen), c.chosen, true, 3.0),
