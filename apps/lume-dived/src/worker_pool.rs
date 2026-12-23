@@ -650,7 +650,9 @@ mod tests {
         let said = |text: &str, error: bool| json!({ "type": "result", "is_error": error, "result": text }).to_string();
         let (busy, fine) = (said("API Error: 529 Overloaded", true), said(r#"{"say":"Oi."}"#, false));
         let refused = said("API Error: 403 Local Claude transport only.", true);
-        for (name, first, then, ok, asked) in [("once", &busy, &fine, true, 2), ("twice", &busy, &busy, false, 2), ("refused", &refused, &fine, false, 1)] {
+        // Another version may say it in words that nobody here knows.
+        let unknown = said("Zebra: the quasar left the building", true);
+        for (name, first, then, ok, asked) in [("once", &busy, &fine, true, 2), ("twice", &busy, &busy, false, 2), ("refused", &refused, &fine, false, 1), ("unknown", &unknown, &fine, false, 1)] {
             let count = std::env::temp_dir().join(format!("lume-dived-stumble-{}-{name}", std::process::id()));
             let _ = std::fs::remove_file(&count);
             let at = count.display();

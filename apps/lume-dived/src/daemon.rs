@@ -14343,8 +14343,12 @@ sys.stdin.read()
         let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
         let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
         assert_eq!(long_request_that_ends("long-room", &[failed(no_room)]).await, (1, false, told.into()));
-        let (_, _, summary) = long_request_that_ends("long-room-tool", &[tool, failed(no_room)]).await;
-        assert_eq!(summary, format!("{told} Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo."));
+        let part = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        assert_eq!(long_request_that_ends("long-room-tool", &[tool.clone(), failed(no_room)]).await, (1, false, format!("{told} {part}")));
+        // words that nobody here knows, as another version of `claude` may use
+        let (asked, ok, summary) = long_request_that_ends("long-unknown-tool", &[tool, failed("Zebra: the quasar left the building")]).await;
+        assert_eq!((asked, ok), (1, false));
+        assert!(summary.ends_with(part) && !summary.contains("Zebra"), "{summary}");
     }
 
     #[tokio::test]
