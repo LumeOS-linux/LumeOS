@@ -506,6 +506,11 @@ impl ViewPrefs {
         };
     }
 
+    /// The columns `tab` shows: its folder's own, else the defaults.
+    pub fn columns_of(&self, tab: &crate::tab::Tab) -> Columns {
+        tab.folder_columns.map_or(self.columns, |c| c.with_widths_of(&self.columns))
+    }
+
     pub fn zoom(&self, view: View) -> u8 {
         match view {
             View::List => self.zoom_list,
@@ -550,6 +555,20 @@ mod tests {
         assert_eq!(cols.configurable(Place::Folder).next(), Some(Column::Modified));
         cols.set(Column::Type, true);
         assert_eq!(cols.shown(Place::Folder)[..2], [Column::Modified, Column::Size]);
+    }
+
+    #[test]
+    fn a_folder_with_columns_of_its_own_shows_them() {
+        let mut prefs = ViewPrefs::default();
+        let mut tab = crate::tab::Tab::new(1, cosmic_files::location::Location::Path("/d".into()), View::List);
+        assert_eq!(prefs.columns_of(&tab), prefs.columns);
+        let mut own = prefs.columns;
+        own.set(Column::Type, true);
+        tab.folder_columns = Some(own);
+        prefs.columns.set_width(Column::Size, 200.0);
+        let shown = prefs.columns_of(&tab);
+        assert!(shown.get(Column::Type) && !prefs.columns.get(Column::Type));
+        assert_eq!(shown.width(Column::Size), 200.0);
     }
 
     #[test]

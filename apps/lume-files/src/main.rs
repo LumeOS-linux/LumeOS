@@ -3642,7 +3642,7 @@ impl App {
     /// The columns `tab` shows: its folder's own, or the defaults (with
     /// this session's widths either way).
     fn columns_for(&self, tab: &Tab) -> viewprefs::Columns {
-        tab.folder_columns.map_or(self.prefs.columns, |c| c.with_widths_of(&self.prefs.columns))
+        self.prefs.columns_of(tab)
     }
 
     /// Keeps the native Wayland `xdg_popup` surfaces (main menu + optional

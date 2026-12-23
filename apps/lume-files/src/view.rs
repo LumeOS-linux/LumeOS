@@ -1647,7 +1647,7 @@ pub fn items<'a>(
             .height(Length::Fill)
             .into();
     }
-    let cols = sized_columns(tab, prefs.columns, tab.sort);
+    let cols = sized_columns(tab, prefs.columns_of(tab), tab.sort);
     if tab.visible.is_empty() {
         let is_network = matches!(tab.location, Location::Network(..));
         let text = match (
