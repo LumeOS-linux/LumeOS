@@ -39,7 +39,7 @@ pub fn rule<'a, M: 'a>(palette: Palette) -> Element<'a, M> {
 }
 
 pub fn item<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, message: M) -> Item<'a, M> {
-    Item { label: label.into(), message, icon: None, trailing: None, chosen: false, focused: true, level: 0, drop: false }
+    Item { label: label.into(), message, icon: None, trailing: None, under: None, closes: None, chosen: false, focused: true, level: 0, drop: false }
 }
 
 /// See [`item`].
@@ -49,6 +49,8 @@ pub struct Item<'a, M> {
     message: M,
     icon: Option<Element<'a, M>>,
     trailing: Option<Element<'a, M>>,
+    under: Option<Cow<'a, str>>,
+    closes: Option<(Cow<'a, str>, M)>,
     chosen: bool,
     focused: bool,
     level: u8,
@@ -65,6 +67,23 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
     #[must_use]
     pub fn trailing(mut self, trailing: impl Into<Element<'a, M>>) -> Self {
         self.trailing = Some(trailing.into());
+        self
+    }
+
+    /// A second line under its name, fainter and in the monospace face: what
+    /// runs in it, where it is.
+    #[must_use]
+    pub fn under(mut self, words: impl Into<Cow<'a, str>>) -> Self {
+        self.under = Some(words.into());
+        self
+    }
+
+    /// With an × that ends it, there while the pointer is on the place or the
+    /// keyboard on the ×; its room is kept, so that the name never moves.
+    /// `name` is what it does, for who hears the screen.
+    #[must_use]
+    pub fn closes(mut self, name: impl Into<Cow<'a, str>>, message: M) -> Self {
+        self.closes = Some((name.into(), message));
         self
     }
 
@@ -99,12 +118,19 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
     pub fn view(self, p: Palette) -> Element<'a, M> {
         let set = tokens::now();
         let (t, c) = (&set.side, p.control);
-        let name = text::styled(self.label, Style::Row, self.chosen)
-            .wrapping(Wrapping::None)
-            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-            .width(Length::Fill);
+        let line = |words: text::Text<'a>| words.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))).width(Length::Fill);
+        let name = line(text::styled(self.label, Style::Row, self.chosen));
+        let height = if self.under.is_some() { t.double_item_h } else { t.item_h };
+        let name: Element<'a, M> = match self.under {
+            Some(under) => {
+                let under = line(text::mono(under, Style::Footnote)).class(cosmic::style::Text::Color(p.fg_subtle));
+                widget::column::with_capacity(2).push(name).push(under).width(Length::Fill).into()
+            }
+            None => name.into(),
+        };
         let row = widget::row::with_capacity(3).spacing(t.gap).align_y(Alignment::Center);
         let row = row.push_maybe(self.icon).push(name).push_maybe(self.trailing);
+        let row = row.push_maybe(self.closes.is_some().then(|| widget::Space::new().width(set.tab.close_button)));
         let drop = self.drop;
         let raised = self.chosen && self.focused && !drop;
         let (rest, hover, pressed) = match (self.chosen, self.focused) {
@@ -126,7 +152,7 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
             }
             s
         };
-        let button = widget::button::custom(container(row).center_y(t.item_h).padding(Padding { left: t.pad_x + f32::from(self.level) * t.indent, right: t.pad_x, ..Padding::ZERO }))
+        let button = widget::button::custom(container(row).center_y(height).padding(Padding { left: t.pad_x + f32::from(self.level) * t.indent, right: t.pad_x, ..Padding::ZERO }))
             .padding(0)
             .width(Length::Fill)
             .class(cosmic::style::Button::Custom {
@@ -137,6 +163,12 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
             })
             .on_press(self.message);
         let under = lifted(set, &p);
-        Lift::new(button, if raised { under } else { Relief { shadows: Default::default(), ..under } }, t.radius).into()
+        let place = Lift::new(button, if raised { under } else { Relief { shadows: Default::default(), ..under } }, t.radius);
+        let Some((name, message)) = self.closes else { return place.into() };
+        let close = container(super::tabs::close(set, &p, p.fg_subtle, name, message))
+            .align_right(Length::Fill)
+            .center_y(height)
+            .padding(Padding { right: t.pad_x, ..Padding::ZERO });
+        cosmic::iced::widget::hover(place, close)
     }
 }

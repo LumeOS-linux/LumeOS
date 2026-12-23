@@ -28,6 +28,8 @@ pub enum Line<'a, M> {
     Back(Cow<'a, str>, M),
     /// Said where the rows would be: `Loading…`.
     Note(Cow<'a, str>),
+    /// What a program draws itself, and how tall it is: see [`own`].
+    Own(Element<'a, M>, f32),
 }
 
 impl<M> Line<'_, M> {
@@ -36,7 +38,7 @@ impl<M> Line<'_, M> {
         match self {
             Line::Item(item) => item.enabled,
             Line::Back(..) => true,
-            Line::Separator | Line::Header(_) | Line::Note(_) => false,
+            Line::Separator | Line::Header(_) | Line::Note(_) | Line::Own(..) => false,
         }
     }
 
@@ -48,6 +50,7 @@ impl<M> Line<'_, M> {
             Line::Separator => t.sep_h + 2.0 * t.sep_gap,
             Line::Header(_) => Style::Subheadline.line_height() + t.header_pad[0] + t.header_pad[2],
             Line::Back(..) | Line::Note(_) => t.row_h,
+            Line::Own(_, height) => *height,
         }
     }
 }
@@ -88,6 +91,13 @@ pub fn back<'a, M>(title: impl Into<Cow<'a, str>>, message: M) -> Line<'a, M> {
 
 pub fn note<'a, M>(text: impl Into<Cow<'a, str>>) -> Line<'a, M> {
     Line::Note(text.into())
+}
+
+/// A control among the lines, `height` tall: a segmented one as wide as the
+/// menu, a name and its stepper. As far from its edges as the rows' words; it
+/// is no row, so nothing lights under it and the keyboard's arrows go by it.
+pub fn own<'a, M>(content: impl Into<Element<'a, M>>, height: f32) -> Line<'a, M> {
+    Line::Own(content.into(), height)
 }
 
 impl<'a, M> Item<'a, M> {
@@ -134,7 +144,7 @@ impl<'a, M> Item<'a, M> {
     }
 
     /// What it does cannot be undone: it is red before the pointer is on it,
-    /// too. Only for what deletes for good. Move to Trash is a plain line,
+    /// too, where red reads (on the dark glass it is in the common ink). Only for what deletes for good. Move to Trash is a plain line,
     /// and what closes or quits is [`Item::closes`].
     #[must_use]
     pub fn danger(mut self) -> Self {
@@ -350,6 +360,13 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
             let text = text::text(text, Style::Callout).class(cosmic::style::Text::Color(p.fg_subtle));
             return container(text).center_y(height).padding([0.0, t.text_pad_l]).into();
         }
+        Line::Own(content, height) => {
+            return container(content)
+                .width(Length::Fill)
+                .center_y(height)
+                .padding(Padding { left: t.text_pad_l, right: t.text_pad_r, ..Padding::ZERO })
+                .into();
+        }
         Line::Back(title, message) => {
             let title = text::emphasized(title, Style::Callout);
             let row = widget::row::with_capacity(2).spacing(t.icon_gap).align_y(Alignment::Center);
@@ -460,6 +477,18 @@ mod tests {
                 assert!(view(Some(lit), told) == still, "line {lit}, told {told}");
             }
         }
+    }
+
+    #[test]
+    fn a_line_of_the_program_s_own_is_as_tall_as_it_says() {
+        let set = tokens::now();
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        let lines = vec![item("A", ()).into(), separator(), own(widget::Space::new(), 40.0), item("B", ()).into()];
+        assert!(!lines[2].takes());
+        let menu: Menu<'_, ()> = menu(lines, p);
+        let own_at = menu.line_y(2);
+        assert_eq!(menu.line_y(3) - own_at, 40.0);
+        assert_eq!(menu.height(), menu.line_y(3) + set.menu.row_h + set.menu.card_pad);
     }
 
     #[test]
