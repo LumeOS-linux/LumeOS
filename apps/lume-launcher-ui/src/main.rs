@@ -4714,6 +4714,54 @@ mod tests {
         assert_eq!((row_width(today, 0.0), row_width(today, 1.0)), (734.0, 734.0));
     }
 
+    /// Lit by the arrows on another line, a click on the one under a still
+    /// pointer does what it says at once, though the hand slips a pixel or two
+    /// before it lets go and the card is drawn anew in between.
+    #[test]
+    fn a_click_in_the_menu_that_slips_is_a_click() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let mut renderer = headless_renderer();
+        let mut cache = Cache::default();
+        let mut step = |app: &mut Launcher, event: mouse::Event, at: Point| -> Vec<Message> {
+            let (id, size) = (app.window.unwrap(), Size::new(WIDTH as f32, HEIGHT as f32));
+            let mut msgs = Vec::new();
+            let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            let cursor = mouse::Cursor::Available(at);
+            let _ = ui.update(&[Event::Mouse(event)], cursor, &mut renderer, &mut clipboard::Null, &mut msgs);
+            cache = ui.into_cache();
+            for m in &msgs {
+                if let Message::PopoverHover(_) = m {
+                    let _ = app.update(m.clone());
+                }
+            }
+            msgs
+        };
+        for round in 0..10 {
+            let mut app = launcher_of(Mode::Running, vec![row_of("running", "a window", None)]);
+            let _ = app.update(Message::TogglePopover(Popover::Modes));
+            // Where «Files» is: the pointer comes up from the footer until it is lit.
+            let x = BLEED_X + 80.0;
+            let mut y = BLEED_TOP + CARD_H - FOOTER_H;
+            while app.pop_selected != 1 {
+                y -= 2.0;
+                assert!(y > BLEED_TOP + HEADER_H, "«Files» is not in the menu");
+                step(&mut app, mouse::Event::CursorMoved { position: Point::new(x, y) }, Point::new(x, y));
+            }
+            let (at, slipped) = (Point::new(x, y - 6.0), Point::new(x + 1.0, y - 6.0 - (round % 3) as f32));
+            step(&mut app, mouse::Event::CursorMoved { position: at }, at);
+            press(&mut app, keyboard::key::Named::ArrowDown, keyboard::Modifiers::empty());
+            assert_eq!(app.pop_selected, 2);
+
+            let mut said = step(&mut app, mouse::Event::ButtonPressed(mouse::Button::Left), at);
+            said.extend(step(&mut app, mouse::Event::CursorMoved { position: slipped }, slipped));
+            said.extend(step(&mut app, mouse::Event::ButtonReleased(mouse::Button::Left), slipped));
+            let chosen = said.iter().filter(|m| matches!(m, Message::SetMode(Mode::Files))).count();
+            assert_eq!(chosen, 1, "round {round}: {said:?}");
+        }
+    }
+
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
         mouse::Cursor::Available(Point::new(BLEED_X + rel_x, BLEED_TOP + HEADER_H + rel_y))
     }
