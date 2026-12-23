@@ -16,7 +16,7 @@ use lume_shell_core::switcher::SwitcherStyle;
 use lume_ui::palette::{self, Palette};
 
 use crate::geo::*;
-use crate::skin::{At, Chip, Letter, Over, Skin, Spot};
+use crate::skin::{At, Letter, Over, Skin, Spot};
 
 /// A quick action on a window: its buttons on the card, and the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,12 +150,17 @@ pub fn fallback_color(look: &Palette, opacity: f32) -> Color {
 /// is the material's and casts its two short contact shadows instead of the
 /// wide one, light enough for lume-comp never to take them for card.
 pub fn frame<'a, M: 'a>(width: f32, look: &Palette, content: Element<'a, M>) -> Element<'a, M> {
+    let skin = Skin::of(look);
+    if skin.bubbles() { today(width, look, skin.corners.card, content) } else { skin.sheet(width, content) }
+}
+
+fn today<'a, M: 'a>(width: f32, look: &Palette, radius: f32, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
     let shadow = match look.glass {
         Some(g) => g.contact[0],
         None => Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
     };
-    let framed = lume_ui::frame::framed(container(content).width(width).clip(true), card.bg, Skin::of(look).corners.card, card.frame, shadow);
+    let framed = lume_ui::frame::framed(container(content).width(width).clip(true), card.bg, radius, card.frame, shadow);
     match look.glass {
         Some(g) => framed.and_shadow(g.contact[1]).into(),
         None => framed.into(),
@@ -222,7 +227,7 @@ impl Card<'_> {
         let header = widget::row::with_children(vec![
             icon(if self.minimized { "minimize" } else { "select_window" }, 16.0, look.fg_subtle),
             widget::Space::new().width(8).into(),
-            chip(skin.tag(), skin.letters.tag, self.tag),
+            skin.tag(self.tag),
             widget::Space::new().width(10).into(),
             skin.letters.scope.say(self.scope.clone(), look.fg).into(),
             widget::Space::new().width(Length::Fill).into(),
@@ -249,16 +254,16 @@ impl Card<'_> {
                 "Enter Switch  ·  Esc Close".into()
             };
             widget::row::with_children(vec![
-                keycap(&skin, "Tab"),
+                skin.key("Tab"),
                 hint_lbl(&skin, look, "Next"),
                 hint_dot(&skin, look),
-                keycap(&skin, "Shift+Tab"),
+                skin.key("Shift+Tab"),
                 hint_lbl(&skin, look, "Prev"),
                 hint_dot(&skin, look),
-                keycap(&skin, "Q"),
+                skin.key("Q"),
                 hint_lbl(&skin, look, "Close"),
                 hint_dot(&skin, look),
-                keycap(&skin, "M"),
+                skin.key("M"),
                 hint_lbl(&skin, look, "Minimize"),
                 widget::Space::new().width(Length::Fill).into(),
                 // One line: what does not fit ends in an ellipsis (the
@@ -313,12 +318,12 @@ impl Card<'_> {
         let mut layers: Vec<Element<'a, M>> = vec![host.picture(i, Picture { w, h, radius, icon_px, alpha, bg })];
 
         if show_badges {
-            let mut pills: Vec<Element<'a, M>> = vec![over(&skin, Over::Place, e.ws_label.clone())];
+            let mut pills: Vec<Element<'a, M>> = vec![skin.over(Over::Place, e.ws_label.clone())];
             if e.minimized {
-                pills.push(over(&skin, Over::Min(At::Grid), "min"));
+                pills.push(skin.over(Over::Min(At::Grid), "min"));
             }
             if e.group_count > 1 {
-                pills.push(over(&skin, Over::Count, format!("×{}", e.group_count)));
+                pills.push(skin.over(Over::Count, format!("×{}", e.group_count)));
             }
             let bar = widget::row::with_children(pills).spacing(4).align_y(Alignment::Center);
             layers.push(pin(bar).x(7.0).y(7.0).into());
@@ -394,6 +399,14 @@ fn divider<'a, M: 'a>(look: &Palette, width: f32) -> Element<'a, M> {
         .into()
 }
 
+/// `content` with what its tile casts under it.
+fn cast<'a, M: 'a>(skin: &Skin, content: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
+    match skin.casts() {
+        Some(under) => lume_ui::relief::relief(content, under, radius).into(),
+        None => content.into(),
+    }
+}
+
 /// What does not fit in `lines` ends in an ellipsis.
 fn cut(t: lume_ui::text::Text<'_>, lines: usize) -> lume_ui::text::Text<'_> {
     t.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(lines)))
@@ -458,7 +471,7 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             let card = container(inner).width(geo.cell_w).height(geo.cell_h);
             let card: Element<'a, M> = match glass_tile(look, selected, hovered).filter(|_| skin.bubbles()) {
                 Some(relief) => lume_ui::relief::relief(card, relief, skin.corners.tile).into(),
-                None => card.class(skin.tile(At::Grid, selected, hovered, 1.0).class(skin.corners.tile)).into(),
+                None => cast(&skin, card.class(skin.tile(At::Grid, selected, hovered, 1.0).class(skin.corners.tile)), skin.corners.tile),
             };
 
             layers.push(pin(c.target(host, card, i)).x(at.x).y(at.y).into());
@@ -510,7 +523,7 @@ fn macos_icons<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             if e.group_count > 1 {
                 let (face, high) = skin.badge();
                 let badge_w = if e.group_count >= 10 { high + 6.0 } else { high };
-                let count_badge = container(skin.letters.badge.say(e.group_count.to_string(), skin.over(Over::Count).ink))
+                let count_badge = container(skin.letters.badge.say(e.group_count.to_string(), skin.on_accent()))
                     .width(badge_w)
                     .height(high)
                     .align_x(Alignment::Center)
@@ -518,7 +531,7 @@ fn macos_icons<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
                     .class(face.class(high / 2.0));
                 tile_layers.push(pin(count_badge).x(ICON_TILE - badge_w - 5.0).y(ICON_TILE - high - 5.0).into());
             } else if e.minimized {
-                let min_pill = over(&skin, Over::Min(At::Icons), "min");
+                let min_pill = skin.over(Over::Min(At::Icons), "min");
                 tile_layers.push(pin(min_pill).x(ICON_TILE - 34.0).y(ICON_TILE - 23.0).into());
             }
 
@@ -545,13 +558,13 @@ fn macos_icons<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
     let caption: Element<'a, M> = if let Some(sel) = c.items.get(c.selected) {
         let mut title_row: Vec<Element<'a, M>> = vec![
             skin.letters.caption.say(sel.app.clone(), look.fg).into(),
-            subtle_chip(&skin, sel.ws_label.clone()),
+            skin.chip(None, sel.ws_label.clone()),
         ];
         if sel.minimized {
-            title_row.push(over(&skin, Over::Minimized, "Minimized"));
+            title_row.push(skin.over(Over::Minimized, "Minimized"));
         }
         if sel.group_count > 1 {
-            title_row.push(subtle_chip(&skin, format!("{} windows", sel.group_count)));
+            title_row.push(skin.chip(None, format!("{} windows", sel.group_count)));
         }
         let sub = cut(skin.letters.caption_title.say(sel.title.clone(), look.fg_subtle), 1)
             .width(Length::Fixed((geo.card_w - 64.0).max(200.0)))
@@ -601,12 +614,12 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
             let hovered = c.hovered == Some(i);
             let mut trailing: Vec<Element<'a, M>> = Vec::new();
             if e.minimized {
-                trailing.push(over(&skin, Over::Min(At::List), "min"));
+                trailing.push(skin.over(Over::Min(At::List), "min"));
             }
             if e.group_count > 1 {
-                trailing.push(over(&skin, Over::Count, format!("×{}", e.group_count)));
+                trailing.push(skin.over(Over::Count, format!("×{}", e.group_count)));
             }
-            trailing.push(subtle_chip(&skin, e.ws_label.clone()));
+            trailing.push(skin.chip(None, e.ws_label.clone()));
             if c.quick_actions && (selected || hovered) {
                 if !e.minimized {
                     trailing.push(c.action_btn(host, i, QuickAction::Minimize, Spot::Row));
@@ -675,15 +688,15 @@ fn spotlight_list<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> E
             .spacing(10)
             .align_y(Alignment::Center);
 
-            let mut chips: Vec<Element<'a, M>> = vec![subtle_chip(&skin, sel.ws_label.clone())];
+            let mut chips: Vec<Element<'a, M>> = vec![skin.chip(None, sel.ws_label.clone())];
             if !sel.monitor.is_empty() {
-                chips.push(icon_chip(&skin, "monitor", sel.monitor.clone()));
+                chips.push(skin.chip(Some("monitor"), sel.monitor.clone()));
             }
             if sel.minimized {
-                chips.push(over(&skin, Over::Minimized, "Minimized"));
+                chips.push(skin.over(Over::Minimized, "Minimized"));
             }
             if sel.group_count > 1 {
-                chips.push(subtle_chip(&skin, format!("{} windows", sel.group_count)));
+                chips.push(skin.chip(None, format!("{} windows", sel.group_count)));
             }
             if c.quick_actions {
                 chips.push(widget::Space::new().width(Length::Fill).into());
@@ -808,10 +821,28 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
                 .width(w)
                 .height(h)
                 .class(skin.tile(At::Strip(abs_rel), is_hero, hovered, fade).class(skin.corners.strip[abs_rel]));
-            cards.push(c.target(host, card, idx));
+            let radius = skin.corners.strip[abs_rel];
+            let card = c.target(host, cast(&skin, card, radius), idx);
+            // The outline is out of the window's edge, in the gaps beside it.
+            cards.push(if is_hero && skin.outlined() {
+                container(card).padding(RING_OUT).class(skin.ring().class(radius + RING_OUT)).into()
+            } else {
+                card
+            });
         }
 
-        container(widget::row::with_children(cards).spacing(COVER_GAP).align_y(Alignment::Center))
+        let out = if skin.outlined() { RING_OUT } else { 0.0 };
+        let mut strip = widget::row::with_capacity(2 * cards.len()).align_y(Alignment::Center);
+        let hero = cards.len() / 2;
+        for (i, card) in cards.into_iter().enumerate() {
+            if i > 0 {
+                let beside = i == hero || i == hero + 1;
+                strip = strip.push(widget::Space::new().width(if beside { COVER_GAP - out } else { COVER_GAP }));
+            }
+            strip = strip.push(card);
+        }
+
+        container(strip)
             .width(geo.card_w)
             .height(geo.hero_h + 36.0)
             .align_x(Alignment::Center)
@@ -827,31 +858,6 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
         c.footer(geo.card_w),
     ]);
     container(col).width(geo.card_w).height(geo.card_h).into()
-}
-
-fn chip<'a, M: 'a>(c: Chip, letter: Letter, label: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, M> {
-    container(letter.say(label, c.ink)).padding(c.pad).class(c.face.class(c.radius)).into()
-}
-
-/// A label over a picture, or beside a name.
-fn over<'a, M: 'a>(skin: &Skin, what: Over, label: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, M> {
-    chip(skin.over(what), skin.letters.chip_over, label)
-}
-
-fn subtle_chip<'a, M: 'a>(skin: &Skin, label: String) -> Element<'a, M> {
-    chip(skin.chip(), skin.letters.chip, label)
-}
-
-fn icon_chip<'a, M: 'a>(skin: &Skin, icon_name: &'static str, label: String) -> Element<'a, M> {
-    let c = skin.chip();
-    let row = widget::row::with_children(vec![icon(icon_name, 11.0, c.ink), skin.letters.chip.say(label, c.ink).into()])
-        .spacing(5)
-        .align_y(Alignment::Center);
-    container(row).padding(c.pad).class(c.face.class(c.radius)).into()
-}
-
-fn keycap<'a, M: 'a>(skin: &Skin, label: &'static str) -> Element<'a, M> {
-    chip(skin.key(), skin.letters.key, label)
 }
 
 fn hint_lbl<'a, M: 'a>(skin: &Skin, look: &Palette, label: &'static str) -> Element<'a, M> {

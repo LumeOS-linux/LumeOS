@@ -3,10 +3,16 @@
 //! place of this crate that knows there are two looks ([`Skin::of`]): the
 //! views only ask it. Today's goes away with `hoje`.
 
+use std::borrow::Cow;
+
+use cosmic::Element;
 use cosmic::iced::core::text::LineHeight;
 use cosmic::iced::{Background, Color, Font, Pixels, Shadow, Vector};
-use cosmic::widget::text;
-use lume_ui::palette::{self, Palette};
+use cosmic::widget::{container, text};
+use lume_ui::palette::{self, Palette, Place};
+use lume_ui::relief::Relief;
+use lume_ui::shell::key;
+use lume_ui::shell::label::{Kind, label};
 use lume_ui::text::Style;
 use lume_ui::tokens::{self, Set};
 
@@ -31,7 +37,7 @@ impl Letter {
     }
 
     /// `s` in these letters and this ink.
-    pub fn say<'a>(self, s: impl Into<std::borrow::Cow<'a, str>> + 'a, ink: Color) -> lume_ui::text::Text<'a> {
+    pub fn say<'a>(self, s: impl Into<Cow<'a, str>> + 'a, ink: Color) -> lume_ui::text::Text<'a> {
         let t = text(s).size(Pixels(lume_ui::text::px(self.size))).class(cosmic::style::Text::Color(ink));
         let t = match self.font {
             Some(font) => t.font(font),
@@ -120,13 +126,18 @@ impl Face {
     }
 }
 
-/// A label's plate, its ink, its corners and its insets.
+/// A label's plate, its corners and its insets.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Chip {
-    pub face: Face,
-    pub ink: Color,
-    pub radius: f32,
-    pub pad: [f32; 2],
+struct Chip {
+    face: Face,
+    radius: f32,
+    pad: [f32; 2],
+}
+
+impl Chip {
+    fn around<'a, M: 'a>(self, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+        container(content).padding(self.pad).class(self.face.class(self.radius)).into()
+    }
 }
 
 /// What a label over a picture says.
@@ -187,10 +198,9 @@ impl Skin {
         let l = |style, strong| Letter::style(set, style, strong);
         let (name, title) = (l(Style::Callout, true), l(Style::Subheadline, false));
         let (large, label) = (l(Style::Headline, false), l(Style::Footnote, true));
-        // The sheet's, the menu's and the card's come with 3b (F95).
-        let (sheet, control) = (set.card.radius, set.control.radius);
+        let (tile, control) = (set.sheet.card_radius, set.control.radius);
         Skin {
-            look: *look,
+            look: look.on_sheet(),
             drawn: true,
             letters: Letters {
                 tag: l(Style::Subheadline, true),
@@ -219,13 +229,13 @@ impl Skin {
                 showing: l(Style::Footnote, false),
             },
             corners: Corners {
-                card: sheet,
-                tile: set.card.plate_radius,
+                card: set.sheet.radius,
+                tile,
                 thumb: control,
-                icon: set.card.plate_radius,
+                icon: set.menu.card_radius,
                 row: control,
                 preview: control,
-                strip: [set.card.plate_radius; 3],
+                strip: [tile; 3],
                 strip_thumb: [control; 3],
             },
             fades_plate: false,
@@ -285,6 +295,37 @@ impl Skin {
         !self.drawn
     }
 
+    /// What a window's tile casts, under it. Today's casts nothing.
+    pub fn casts(&self) -> Option<Relief> {
+        let (t, c) = (&tokens::now().sheet, &self.look.sheet);
+        let shadow = |y, blur_radius, color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
+        let clear = Color::TRANSPARENT;
+        self.drawn.then(|| Relief {
+            fill: [clear; 3],
+            mid: 0.5,
+            ring: clear,
+            top: clear,
+            bottom: clear,
+            wire: clear,
+            shadows: [
+                shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
+                shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
+            ],
+            lens: None,
+        })
+    }
+
+    /// The outline of the strip's window in the middle goes around it, not
+    /// inside its edge.
+    pub fn outlined(&self) -> bool {
+        self.drawn
+    }
+
+    /// The new look's card, whole.
+    pub fn sheet<'a, M: 'a>(&self, width: f32, content: Element<'a, M>) -> Element<'a, M> {
+        lume_ui::shell::sheet::sheet(self.look, |_| content).width(width).view()
+    }
+
     /// The selection ring; today's glows.
     pub fn ring(&self) -> Face {
         let ring = Face::plain(Color::TRANSPARENT, self.look.accent, crate::geo::RING_W);
@@ -305,12 +346,13 @@ impl Skin {
         let p = &self.look;
         if self.drawn {
             // On the grid the outline is the ring's, that slides.
-            let line = if chosen && place != At::Grid { (p.accent, crate::geo::RING_W) } else { (Color::TRANSPARENT, 0.0) };
+            let line = if chosen && matches!(place, At::Icons | At::List) { (p.accent, crate::geo::RING_W) } else { (Color::TRANSPARENT, 0.0) };
             let fill = match (chosen, hovered) {
                 (true, _) => p.control.chosen,
                 (_, true) => p.control.fill_2,
                 _ if matches!(place, At::Icons | At::List) => Color::TRANSPARENT,
-                _ => p.plate,
+                _ if p.place == Place::Solid => p.sheet.card_solid,
+                _ => p.sheet.card,
             };
             return Face::plain(fill, line.0, line.1);
         }
@@ -342,55 +384,71 @@ impl Skin {
     }
 
     /// A label over a picture or beside a name.
-    pub fn over(&self, what: Over) -> Chip {
+    pub fn over<'a, M: 'a>(&self, what: Over, say: impl Into<Cow<'a, str>> + 'a) -> Element<'a, M> {
         let p = &self.look;
         if self.drawn {
-            let solid = at(1.0, p.card.bg);
-            let (fill, ink) = match what {
-                Over::Place => (solid, p.fg),
-                // `warn` comes with 3b (F95).
-                Over::Min(_) | Over::Minimized => (solid, p.fg),
-                Over::Count => (p.accent, p.control.on_accent),
+            let kind = match what {
+                Over::Place => Kind::Neutral,
+                Over::Min(_) | Over::Minimized => Kind::Warn,
+                Over::Count => Kind::Solid,
             };
-            return self.chip_of(Face::plain(fill, Color::TRANSPARENT, 0.0), ink);
+            return label(say, kind, *p).solid().view();
         }
         let (fill, ink) = match what {
             Over::Place => (Color::from_rgba(0.07, 0.08, 0.11, 0.72), at(0.94, Color::WHITE)),
-            Over::Min(_) | Over::Minimized => {
-                let opacity = match what {
-                    Over::Min(At::Icons) => 0.85,
-                    Over::Min(At::List) => 0.78,
-                    Over::Minimized => 0.80,
-                    _ => 0.82,
-                };
-                (Color::from_rgba(0.75, 0.52, 0.12, opacity), Color::WHITE)
-            }
+            Over::Min(_) | Over::Minimized => (self.min(what), Color::WHITE),
             Over::Count => (p.accent, p.fg_on_accent),
         };
-        Chip { face: Face::plain(fill, Color::TRANSPARENT, 0.0), ink, radius: 6.0, pad: [2.0, 6.0] }
+        Chip { face: Face::plain(fill, Color::TRANSPARENT, 0.0), radius: 6.0, pad: [2.0, 6.0] }
+            .around(self.letters.chip_over.say(say, ink))
     }
 
-    /// A quiet label.
-    pub fn chip(&self) -> Chip {
+    /// Today's amber.
+    fn min(&self, what: Over) -> Color {
+        let opacity = match what {
+            Over::Min(At::Icons) => 0.85,
+            Over::Min(At::List) => 0.78,
+            Over::Minimized => 0.80,
+            _ => 0.82,
+        };
+        Color::from_rgba(0.75, 0.52, 0.12, opacity)
+    }
+
+    /// The ink on the accent.
+    pub fn on_accent(&self) -> Color {
+        if self.drawn { self.look.control.on_accent } else { self.look.fg_on_accent }
+    }
+
+    /// A quiet label, with a symbol before its word or none.
+    pub fn chip<'a, M: 'a>(&self, symbol: Option<&'static str>, say: String) -> Element<'a, M> {
         let p = &self.look;
         if self.drawn {
-            return self.chip_of(Face::plain(p.control.fill, Color::TRANSPARENT, 0.0), p.fg);
+            let l = label(say, Kind::Neutral, *p);
+            return match symbol {
+                Some(name) => l.icon(crate::view::icon(name, 11.0, p.fg)).view(),
+                None => l.view(),
+            };
         }
-        Chip { face: Face::plain(p.plate, self.hair(0.10), 1.0), ink: p.fg_subtle, radius: 7.0, pad: [2.5, 7.0] }
+        let word = self.letters.chip.say(say, p.fg_subtle);
+        let chip = Chip { face: Face::plain(p.plate, self.hair(0.10), 1.0), radius: 7.0, pad: [2.5, 7.0] };
+        match symbol {
+            Some(name) => chip.around(
+                cosmic::widget::row::with_children(vec![crate::view::icon(name, 11.0, p.fg_subtle), word.into()])
+                    .spacing(5)
+                    .align_y(cosmic::iced::Alignment::Center),
+            ),
+            None => chip.around(word),
+        }
     }
 
     /// The header's: the keys that opened it.
-    pub fn tag(&self) -> Chip {
+    pub fn tag<'a, M: 'a>(&self, say: &'static str) -> Element<'a, M> {
         let p = &self.look;
         if self.drawn {
-            // On the glass, the soft plate has the common ink on it.
-            return self.chip_of(Face::plain(p.control.chosen, Color::TRANSPARENT, 0.0), p.fg);
+            return label(say, Kind::Accent, *p).view();
         }
-        Chip { face: Face::plain(p.accent_soft, p.accent_outline, 1.0), ink: p.accent, radius: 8.0, pad: [3.0, 8.0] }
-    }
-
-    fn chip_of(&self, face: Face, ink: Color) -> Chip {
-        Chip { face, ink, radius: tokens::now().control.radius_tiny, pad: [2.0, 8.0] }
+        Chip { face: Face::plain(p.accent_soft, p.accent_outline, 1.0), radius: 8.0, pad: [3.0, 8.0] }
+            .around(self.letters.tag.say(say, p.accent))
     }
 
     /// The count on an icon, and how high it is.
@@ -403,12 +461,12 @@ impl Skin {
     }
 
     /// A key in the footer.
-    pub fn key(&self) -> Chip {
+    pub fn key<'a, M: 'a>(&self, name: &'static str) -> Element<'a, M> {
         let p = &self.look;
         if self.drawn {
-            return Chip { pad: [3.0, 6.0], ..self.chip_of(Face::plain(p.control.top, Color::TRANSPARENT, 0.0), p.fg) };
+            return key::small(name, *p);
         }
-        Chip { face: Face::plain(p.plate, self.hair(0.14), 1.0), ink: p.fg, radius: 5.0, pad: [2.0, 6.0] }
+        Chip { face: Face::plain(p.plate, self.hair(0.14), 1.0), radius: 5.0, pad: [2.0, 6.0] }.around(self.letters.key.say(name, p.fg))
     }
 
     /// The quick actions' buttons are of one size, or of one for each place.
@@ -426,7 +484,7 @@ impl Skin {
         let p = &self.look;
         let lit = if closes { p.danger } else { p.accent };
         if self.drawn {
-            let solid = at(1.0, p.card.bg);
+            let solid = p.sheet.solid;
             return match (hot, closes) {
                 (true, true) => (Face::plain(p.danger, Color::TRANSPARENT, 0.0), solid),
                 (true, false) => (Face::plain(p.accent, Color::TRANSPARENT, 0.0), p.control.on_accent),
@@ -466,9 +524,9 @@ mod tests {
             assert_eq!(s.tile(At::Grid, true, true, 1.0).line, p.accent_outline);
             assert_eq!(s.tile(At::Icons, false, false, 1.0).fill, None);
             assert_eq!((s.tile(At::List, true, false, 1.0).line_w, s.tile(At::Strip(0), true, false, 1.0).line_w), (1.5, 2.0));
-            assert_eq!(s.over(Over::Min(At::List)).face.fill, Some(Background::Color(Color::from_rgba(0.75, 0.52, 0.12, 0.78))));
+            assert_eq!(s.min(Over::Min(At::List)), Color::from_rgba(0.75, 0.52, 0.12, 0.78));
             assert_eq!(s.action(true, true), (Face::plain(p.danger, p.danger, 1.0), p.fg_on_accent));
-            assert!(s.bubbles());
+            assert!(s.bubbles() && s.casts().is_none());
         }
     }
 
@@ -485,10 +543,7 @@ mod tests {
                 let [chosen, over, rest] = [(true, false), (false, true), (false, false)].map(|(c, h)| s.tile(place, c, h, 1.0));
                 assert!(chosen.fill != over.fill && over.fill != rest.fill && chosen.shadow == Shadow::default(), "{place:?}");
             }
-            // What is over a picture hides it.
-            for what in [Over::Place, Over::Min(At::Grid), Over::Count] {
-                assert!(matches!(s.over(what).face.fill, Some(Background::Color(c)) if c.a == 1.0), "{what:?}");
-            }
+            assert_eq!(s.casts().unwrap().fill, [Color::TRANSPARENT; 3]);
         }
     }
 }
