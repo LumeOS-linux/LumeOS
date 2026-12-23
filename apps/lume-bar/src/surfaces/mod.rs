@@ -288,7 +288,7 @@ pub trait Surface: Default + 'static {
         Task::none()
     }
     /// Whether its layer follows a card that no longer fits in it, on
-    /// `Cx::remeasure`. Only for one with an [`Surface::anchor`] whose card
+    /// `Cx::remeasure`, and a smaller one stays in the middle of it. Only for one with an [`Surface::anchor`] whose card
     /// takes another list while open: a layer blinks as it is resized.
     const GROWS: bool = false;
     /// Asked to open, before the host reads its size: what the size depends
@@ -829,6 +829,8 @@ struct Host {
     inset: f32,
     /// The layer's size since the open.
     layer: (u32, u32),
+    /// How far down a card grown smaller sits in it ([`Surface::GROWS`]).
+    drop: f32,
     /// The animations' setting at the open (the restarted clock's).
     animated: bool,
     /// A menu's motion, not a popup's (Surface::MENU).
@@ -1063,7 +1065,7 @@ impl<S: Surface> Slot<S> {
                 .into()
         } else {
             container(card)
-                .padding(Padding { top: top_pad(S::PLACEMENT), left: inset, right: 0.0, bottom: 0.0 })
+                .padding(Padding { top: top_pad(S::PLACEMENT) + self.host.drop, left: inset, right: 0.0, bottom: 0.0 })
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -2072,6 +2074,7 @@ impl Registry {
         host.keyboard_on = own_keys;
         host.inset = inset;
         host.layer = (sw, sh);
+        host.drop = 0.0;
         host.origin = origin;
         host.pivot = Point::new(inset + w / 2.0, pad);
         let card_h = if host.card_h > 0.0 { host.card_h } else { (sh as f32 - pad - below).max(1.0) };
@@ -2572,18 +2575,22 @@ impl Registry {
     /// The open layers of `name`, resized and put back in their place when
     /// its card no longer fits in them ([`Surface::GROWS`]), even if only by its
     /// height: three windows make a narrower but taller card than four. One
-    /// that fits leaves them as they are.
+    /// that fits leaves them as they are, in the middle of them: a layer blinks
+    /// as it is resized.
     fn grow(&mut self, name: &'static str, shared: &Shared) -> Task<Message> {
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let host = slot.host();
         let (Some(screen), Some(id)) = (host.screen.clone(), host.id()) else { return Task::none() };
-        let (had, open) = (host.layer, host.is_open());
-        let size = slot.size(shared, Some(&screen));
-        if !slot.grows() || !open || (size.0 <= had.0 && size.1 <= had.1) {
+        if !slot.grows() || !host.is_open() {
             return Task::none();
         }
+        let had = host.layer;
+        let size = slot.size(shared, Some(&screen));
+        let fits = size.0 <= had.0 && size.1 <= had.1;
         let (side, below) = bleed();
         let pad = top_pad(slot.placement());
+        let drop = if fits { ((had.1 - size.1) as f32 / 2.0).round() } else { 0.0 };
+        slot.host_mut().drop = drop;
         let extras = slot.host().extra_windows.iter().map(|(id, _, _, screen)| (*id, screen.clone()));
         let layers: Vec<_> = std::iter::once((id, screen)).chain(extras).collect();
         let mut tasks = Vec::new();
@@ -2592,20 +2599,26 @@ impl Registry {
             let w = slot.width(shared, &screen);
             let (sw, sh) = slot.size(shared, Some(&screen));
             let card_x = at.x.clamp(EDGE, (screen.width - w - EDGE).max(EDGE));
-            let left = (card_x - side).max(0.0).round();
+            // The card the layer was made for was in the middle, as this one.
+            let layer_x = if fits { ((screen.width - (had.0 as f32 - 2.0 * side)) / 2.0).round() } else { card_x };
+            let left = (layer_x - side).max(0.0).round();
             let top = (at.y - pad).max(BAR_H).round();
             let inset = card_x - left;
-            tasks.push(set_margin(id, top as i32, 0, 0, left as i32));
-            tasks.push(set_size(id, Some(sw), Some(sh)));
+            if !fits {
+                tasks.push(set_margin(id, top as i32, 0, 0, left as i32));
+                tasks.push(set_size(id, Some(sw), Some(sh)));
+            }
             let host = slot.host_mut();
             if i == 0 {
                 host.inset = inset;
-                host.pivot = Point::new(inset + w / 2.0, pad);
-                host.layer = (sw, sh);
+                host.pivot = Point::new(inset + w / 2.0, pad + drop);
+                if !fits {
+                    host.layer = (sw, sh);
+                }
             } else {
                 // Never measured, unlike the first one's.
                 host.extra_windows[i - 1].2 = inset;
-                let card = Rectangle::new(Point::new(inset, pad), Size::new(w, (sh as f32 - pad - below).max(1.0)));
+                let card = Rectangle::new(Point::new(inset, pad + drop), Size::new(w, (sh as f32 - pad - below).max(1.0)));
                 tasks.push(set_input_zone(id, Some(vec![card])));
             }
         }
@@ -3702,6 +3715,29 @@ mod popover_tests {
         let less = refresh(&mut reg, &b);
         assert!(less.sized.is_empty() && less.placed.is_empty(), "a smaller card resizes nothing");
         assert_eq!(reg.switcher.host.layer, size);
+        // But it is in the middle, across and down, on each screen: at the
+        // left and the top of its layer, it was off.
+        let now = reg.slot("switcher").unwrap().size(&b.shared(), Some(&b.screen));
+        assert!(now.0 < size.0 && now.1 < size.1);
+        let w = reg.switcher.surface.width(&b.shared(), &b.screen);
+        for (i, (screen, inset)) in
+            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].2)].into_iter().enumerate()
+        {
+            let middle = grown.placed[i].2 as f32 + inset + w / 2.0;
+            assert!((middle - screen.width / 2.0).abs() <= 1.0, "{}: {middle}", screen.name);
+            let top = grown.placed[i].1 as f32 + reg.switcher.host.drop + top_pad(Placement::Center);
+            let asked = reg.switcher.surface.anchor(screen).unwrap().y;
+            assert!((top - asked).abs() <= 1.0, "{}: {top} for {asked}", screen.name);
+        }
+        let zone = less.zones.iter().find(|(at, _)| *at == mirror).and_then(|(_, z)| z.as_ref()).unwrap()[0];
+        assert_eq!((zone.x, zone.width), (reg.switcher.host.extra_windows[0].2, w));
+
+        // Back to what the layer was made for, it is where it was.
+        b.sv.hypr = switcher::tests::desktop(6);
+        let back = refresh(&mut reg, &b);
+        assert!(back.sized.is_empty() && reg.switcher.host.drop == 0.0);
+        let middle = grown.placed[0].2 as f32 + reg.switcher.host.inset + reg.switcher.surface.width(&b.shared(), &b.screen) / 2.0;
+        assert!((middle - b.screen.width / 2.0).abs() <= 1.0);
     }
 
     /// The new look over a lume-comp without its material: a card asks for no
