@@ -238,19 +238,23 @@ fn users<'a>(d: &'a Dialog, p: &Palette) -> Element<'a, Msg> {
 /// The full name over the login, or the login alone when they are the same.
 fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a, Msg> {
     let named = id.real_name != id.name;
+    let (picked, lit) = (at == d.picked, d.lit() == Some(at));
+    let plate = row_plate(p, picked, lit);
+    // The second line reads on the plate of the one in use as on the card.
+    let under = if picked { p.subtle_on(p.control.row_on_hover) } else { p.fg_subtle };
     let mut names = Column::with_capacity(2)
         .push(line(id.real_name.as_str(), Style::Row, p.fg))
         .width(Length::Fill);
     if named {
-        names = names.push(line(id.name.as_str(), Style::Subheadline, p.fg_subtle));
+        names = names.push(line(id.name.as_str(), Style::Subheadline, under));
     }
     let mut row = Row::with_capacity(3)
         .push(avatar(id.initial(), at, *p))
         .push(names)
         .spacing(9)
         .align_y(Alignment::Center);
-    if at == d.picked {
-        row = row.push(glyph(CHECK_SVG, 12.0, p.accent));
+    if picked {
+        row = row.push(glyph(CHECK_SVG, 12.0, p.mark()));
     }
     let room = if named { 4.0 } else { 0.0 };
     let row = container(row)
@@ -261,9 +265,8 @@ fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a,
     let row = if named { row } else { row.height(USER_ROW) };
     // Not a button: Tab passes by, or the row with the focus and the one marked
     // could be two.
-    let veil = (d.lit() == Some(at)).then(|| p.card.row_hover.into());
     let row = row.class(cosmic::style::Container::custom(move |_| container::Style {
-        background: veil,
+        background: plate.map(Into::into),
         border: cosmic::iced::Border {
             radius: lume_ui::tokens::now().control.radius.into(),
             ..Default::default()
@@ -271,8 +274,19 @@ fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a,
         ..container::Style::default()
     }));
     // The one in use is not picked again, which would take what is typed.
-    let press = if at == d.picked { Msg::ToggleUsers } else { Msg::Pick(at) };
+    let press = if picked { Msg::ToggleUsers } else { Msg::Pick(at) };
     mouse_area(row).on_enter(Msg::Over(at, true)).on_exit(Msg::Over(at, false)).on_press(press).into()
+}
+
+/// What is under a row of the list: the plate of the one in use, a step up
+/// while it is lit too, and a veil on any other that is lit.
+fn row_plate(p: &Palette, picked: bool, lit: bool) -> Option<Color> {
+    match (picked, lit) {
+        (true, true) => Some(p.control.row_on_hover),
+        (true, false) => Some(p.control.row_on),
+        (false, true) => Some(p.card.row_hover),
+        (false, false) => None,
+    }
 }
 
 fn note<'a>(n: &'a Note, p: &Palette) -> Element<'a, Msg> {
@@ -578,6 +592,35 @@ mod tests {
         assert_eq!((d.picked, d.password.chars()), (0, 9));
         d.show_users(false);
         assert_eq!(d.lit(), None);
+    }
+
+    /// The one in use is told apart by its plate, not by the check alone, and
+    /// is not taken for the one that is lit; all on it still reads.
+    #[test]
+    fn the_user_in_use_has_a_plate_of_its_own() {
+        use lume_ui::palette::{READS, SEEN, contrast, over};
+        if !lume_ui::tokens::now().nevoa() {
+            return;
+        }
+        for dark in [true, false] {
+            let accent = lume_ui::theme::accent(None, dark);
+            sheet(Palette::new(dark, accent, 1.0), |p| card(p, |p| {
+                let on = |picked, lit| row_plate(&p, picked, lit);
+                let all = [on(false, false), on(false, true), on(true, false), on(true, true)];
+                for (i, a) in all.iter().enumerate() {
+                    assert!(all[i + 1..].iter().all(|b| a != b), "{dark} {all:?}");
+                }
+                let ground = over(p.sheet.solid, p.sheet.card, p.sheet.card.a);
+                for plate in [on(true, false), on(true, true)].into_iter().flatten() {
+                    let under = over(ground, plate, plate.a);
+                    let seen = |ink: Color| contrast(over(under, ink, ink.a), under);
+                    let (name, login, check) = (seen(p.fg), seen(p.subtle_on(p.control.row_on_hover)), seen(p.mark()));
+                    println!("dark={dark} name={name:.2} login={login:.2} check={check:.2}");
+                    assert!(name >= READS && login >= READS && check >= SEEN, "{dark} {name} {login} {check}");
+                }
+                Element::<Msg>::from(Space::new())
+            }));
+        }
     }
 
     #[test]
