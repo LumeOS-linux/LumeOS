@@ -1470,7 +1470,7 @@ impl Palette {
         }
         let was = self.control;
         self.see_through(&[Color::TRANSPARENT]);
-        if side && self.dark {
+        if side && self.dark && was.row_on.a > 0.0 {
             // As much of itself as is left of the chosen one's.
             let c = &mut self.control;
             c.row_lit.a = was.row_lit.a * (c.row_on.a / was.row_on.a);
