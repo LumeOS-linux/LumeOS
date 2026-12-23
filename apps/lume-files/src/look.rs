@@ -42,21 +42,23 @@ pub fn on_glass() -> Palette {
     lume_ui::sidebar::on_glass(&palette())
 }
 
-/// `veil`, under the pointer, on the place shown, which is on a plate already:
-/// as strong as its name is still read on the two, down to none.
-pub fn veil_on_place(p: &Palette, veil: Color) -> Color {
-    use lume_ui::palette::{Place, READS, contrast, over};
-    if p.place != Place::Window {
-        return veil;
+/// What a plate of `from` takes over it to look as one of `to`: the same tone,
+/// stronger. None where it is no stronger.
+pub fn veil_to(from: Color, to: Color) -> Color {
+    Color { a: ((to.a - from.a) / (1.0 - from.a).max(f32::EPSILON)).max(0.0), ..to }
+}
+
+/// Over the plate of the place shown ([`place_plate`]) with the pointer on it,
+/// or pressed.
+pub fn veil_on_place(pressed: bool) -> Color {
+    let p = on_glass();
+    let c = &p.control;
+    match (FOCUSED.get(), pressed) {
+        (true, false) => veil_to(c.row_on, c.row_on_hover),
+        (true, true) => veil_to(c.row_on, c.row_on_pressed),
+        (false, false) => Color::TRANSPARENT,
+        (false, true) => veil_to(c.fill, p.row_pressed()),
     }
-    let behind = f32::from(u8::from(p.dark));
-    let glass = over(Color::from_rgb(behind, behind, behind), p.card.bg, p.card.bg.a);
-    let plate = over(glass, p.control.top, p.control.top.a);
-    /// The steps it is weakened by.
-    const STEPS: u8 = 8;
-    let share = |step: u8| Color { a: veil.a * f32::from(step) / f32::from(STEPS), ..veil };
-    let reads = |veil: &Color| contrast(p.fg, over(plate, *veil, veil.a)) >= READS;
-    (1..=STEPS).rev().map(share).find(reads).unwrap_or(Color::TRANSPARENT)
 }
 
 /// The accent of a line or of a mark there; the palette's own where nothing
@@ -340,10 +342,10 @@ fn glyph_button_in<'a>(
     widget::button::custom(widget::container(glyph).center_x(side).center_y(side))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(open.then_some(p.control.fill_2), focused)),
+            active: Box::new(move |focused, _| style(open.then_some(p.control.hover), focused)),
             disabled: Box::new(move |_| style(None, false)),
-            hovered: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
-            pressed: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
+            hovered: Box::new(move |focused, _| style(Some(p.control.hover), focused)),
+            pressed: Box::new(move |focused, _| style(Some(p.control.pressed), focused)),
         })
         .on_press_maybe(message)
         .into()
@@ -375,14 +377,12 @@ fn object_in(p: Palette, chosen: bool, drop: bool, hovered: bool) -> cosmic::ice
     let set = lume_ui::tokens::now();
     let fill = match (drop, chosen, hovered) {
         (true, ..) => Some(p.control.chosen),
-        (_, true, _) => Some(if FOCUSED.get() { p.control.chosen } else { p.control.fill_2 }),
+        (_, true, over) => Some(if over { p.control.row_on_hover } else { p.control.row_on }),
         (_, _, true) => Some(p.control.fill),
         _ => None,
     };
     let (width, color) = if drop {
         (DROP_RING_W, glass_accent(&p))
-    } else if chosen && p.dark && FOCUSED.get() {
-        (1.0, p.control.chosen_line)
     } else {
         (0.0, Color::TRANSPARENT)
     };
@@ -401,28 +401,22 @@ pub fn object_radius(today: f32) -> f32 {
 /// The plate and the edge drawn under an item, with its hover at `hover`
 /// (0 to 1) of the way.
 pub fn item(selected: bool, hover: f32) -> Option<(cosmic::iced::Color, cosmic::iced::Border)> {
-    let style = object(selected, false, hover > 0.0);
+    let style = object(selected, false, !selected && hover > 0.0);
     let Some(cosmic::iced::Background::Color(mut fill)) = style.background else { return None };
-    if !selected {
+    if selected {
+        fill = lume_ui::palette::mix(fill, palette().control.row_on_hover, hover);
+    } else {
         fill.a *= hover;
     }
     Some((fill, style.border))
 }
 
-/// The plate of the place shown, and what it casts, at `opacity`; flat in a
+/// The plate of the place shown, at `opacity`: any chosen row's; quieter in a
 /// window without the focus.
-pub fn raised(opacity: f32) -> (cosmic::iced::Background, [cosmic::iced::Shadow; 2]) {
-    use cosmic::iced::{Background, Color, Gradient, Radians, Shadow, gradient::Linear};
-    let (p, set) = (on_glass(), lume_ui::tokens::now());
-    let faded = |c: Color| Color { a: c.a * opacity, ..c };
-    if !FOCUSED.get() {
-        return (Background::Color(faded(p.control.fill)), [Shadow::default(); 2]);
-    }
-    let down = Linear::new(Radians(std::f32::consts::PI))
-        .add_stop(0.0, faded(p.control.top))
-        .add_stop(1.0, faded(p.control.base));
-    let shadows = lume_ui::shell::button::raised(set, &p, [p.control.top, p.control.base]).shadows;
-    (Background::Gradient(Gradient::Linear(down)), shadows.map(|s| Shadow { color: faded(s.color), ..s }))
+pub fn place_plate(opacity: f32) -> Color {
+    let c = on_glass().control;
+    let plate = if FOCUSED.get() { c.row_on } else { c.fill };
+    Color { a: plate.a * opacity, ..plate }
 }
 
 /// Around what a drop would go into.
@@ -487,20 +481,23 @@ pub fn over_items() -> f32 {
     if nevoa() { 0.0 } else { lume_ui::unified::STRIP_H }
 }
 
-/// What is chosen among a few on the bar, raised in the track of its group.
+/// What is chosen among a few on the bar, on the thumb in the track of its
+/// group.
 pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message: Message) -> Element<'a, Message> {
-    use lume_ui::shell::button;
-    let (p, set) = (on_glass(), lume_ui::tokens::now());
-    let t = &set.segmented;
+    let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
     let (radius, h) = (t.thumb_radius, t.height - 2.0 * t.gap);
-    let ink = if chosen { p.fg } else { p.fg_subtle };
+    let ink = if chosen { p.fg } else { p.subtle_on(p.control.track) };
     let style = move |over: bool| {
         let mut s = widget::button::Style::new();
         s.border_radius = radius.into();
         s.text_color = Some(if over { p.fg } else { ink });
+        if chosen {
+            s.background = Some(cosmic::iced::Background::Color(p.control.thumb));
+            (s.border_width, s.border_color) = (1.0, p.control.line);
+        }
         s
     };
-    let button = widget::button::custom(widget::container(glyph).center_x(32.0).center_y(h))
+    widget::button::custom(widget::container(glyph).center_x(32.0).center_y(h))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(false)),
@@ -508,17 +505,14 @@ pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message:
             hovered: Box::new(move |_, _| style(true)),
             pressed: Box::new(move |_, _| style(true)),
         })
-        .on_press(message);
-    if !chosen {
-        return button.into();
-    }
-    lume_ui::relief::relief(button, button::raised(set, &p, [p.control.top, p.control.base]), radius).into()
+        .on_press(message)
+        .into()
 }
 
 /// The track of a group of [`choice`]s.
 pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
     let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
-    let (fill, radius, gap) = (p.control.fill_2, t.radius, t.gap);
+    let (fill, radius, gap) = (p.control.track, t.radius, t.gap);
     widget::container(widget::row::with_children(items).spacing(gap))
         .padding(gap)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
@@ -586,39 +580,35 @@ pub const FIELD_GAP: f32 = 8.0;
 mod tests {
     use super::*;
 
-    /// As `lume_ui::sidebar::on_glass` leaves it: the plate as strong as the
-    /// name still reads on, over white behind a dark window.
+    /// A plate under a veil is the plate asked for, and what is on a chosen
+    /// row reads, the quieter words too.
     #[test]
-    fn the_place_shown_is_read_under_the_pointer_too() {
-        use lume_ui::palette::{Place, READS, contrast, over};
-        // The new look's own, whichever this was built with.
-        let mut solid = Palette::new(true, Color::from_rgb8(0xAB, 0xB1, 0xFF), 1.0);
-        solid.fg = Color::from_rgb8(0xF4, 0xF4, 0xF2);
-        let white = |a: f32| Color { a, ..Color::WHITE };
-        (solid.control.top, solid.control.fill, solid.control.fill_2) = (white(0.15), white(0.07), white(0.13));
-        assert_eq!(veil_on_place(&solid, solid.control.fill), solid.control.fill, "solid: as it was");
-        for percent in [86.0_f32, 70.0] {
-            let mut p = solid;
-            (p.place, p.card.bg) = (Place::Window, Color { a: percent / 100.0, ..Color::from_rgb8(31, 31, 31) });
-            let glass = over(Color::WHITE, p.card.bg, p.card.bg.a);
-            let reads = |plate: Color, veil: Color| contrast(p.fg, over(over(glass, plate, plate.a), veil, veil.a));
-            let mut top = p.control.top;
-            while reads(top, Color::TRANSPARENT) < READS {
-                top.a -= 0.001;
+    fn a_chosen_row_is_flat_and_what_is_on_it_reads() {
+        use lume_ui::palette::{READS, contrast, over};
+        if !nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let p = Palette::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+            let (c, page) = (p.control, p.sheet.solid);
+            let on = |ground: Color, plate: Color| over(ground, plate, plate.a);
+            for (from, to) in [(c.row_on, c.row_on_hover), (c.fill, p.row_pressed())] {
+                let (made, asked) = (on(on(page, from), veil_to(from, to)), on(page, to));
+                assert!((made.r - asked.r).abs() + (made.b - asked.b).abs() < 0.01, "dark {dark}: {made:?} {asked:?}");
             }
-            p.control.top = top;
-            for veil in [p.control.fill, p.control.fill_2] {
-                let shown = veil_on_place(&p, veil);
-                assert!(reads(top, shown) >= READS, "{percent} %: {:.2}", reads(top, shown));
+            for plate in [c.row_on, c.row_on_hover, c.row_on_pressed] {
+                for ink in [p.fg, p.fg_subtle] {
+                    let reads = contrast(ink, on(page, plate));
+                    assert!(reads >= READS, "dark {dark}: {reads:.2}");
+                }
             }
-            // At the drawing's opacity it still tells the pointer is there, and
-            // pressed; at 70 %, the two together would not read.
-            let [hover, pressed] = [p.control.fill, p.control.fill_2].map(|veil| veil_on_place(&p, veil).a);
-            if percent > 80.0 {
-                assert!(hover == p.control.fill.a && pressed > hover, "{hover} {pressed}");
-            } else {
-                assert!(hover < 0.01 && pressed < 0.02, "{hover} {pressed}");
+            // Grey, with no line round it; blue is for where a drop goes.
+            for hovered in [false, true] {
+                let row = object_in(p, true, false, hovered);
+                let want = if hovered { c.row_on_hover } else { c.row_on };
+                assert_eq!((row.background, row.border.width), (Some(cosmic::iced::Background::Color(want)), 0.0));
             }
+            assert_eq!(object_in(p, true, true, false).background, Some(cosmic::iced::Background::Color(c.chosen)));
         }
     }
 

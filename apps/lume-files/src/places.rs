@@ -735,7 +735,7 @@ fn row<'a>(
         let ink = if look::nevoa() {
             let p = look::on_glass();
             // On the plate of the one shown it takes more to be read.
-            cosmic::style::Text::Color(if active { p.subtle_on(p.control.top) } else { p.fg_subtle })
+            cosmic::style::Text::Color(if active { p.subtle_on(p.control.row_on_pressed) } else { p.fg_subtle })
         } else {
             cosmic::style::Text::Custom(crate::look::dim)
         };

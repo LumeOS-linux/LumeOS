@@ -348,27 +348,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Plate<'_> {
             && fade > 0.0
         {
             if crate::look::nevoa() {
-                let (plate, shadows) = crate::look::raised(fade);
-                let radius = self.radius;
-                for shadow in shadows {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds,
-                            border: cosmic::iced::Border { radius: radius.into(), ..Default::default() },
-                            shadow,
-                            ..Default::default()
-                        },
-                        cosmic::iced::Color::TRANSPARENT,
-                    );
-                }
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds,
-                        border: cosmic::iced::Border { radius: radius.into(), ..Default::default() },
-                        ..Default::default()
-                    },
-                    plate,
-                );
+                let border = cosmic::iced::Border { radius: self.radius.into(), ..Default::default() };
+                renderer.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, crate::look::place_plate(fade));
                 self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
                 return;
             }
@@ -618,6 +599,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for ItemHighlight<'_> {
         };
         let state = tree.state.downcast_mut::<HighlightState>();
         state.sync_scope(self.scope);
+        // In the new look what is chosen tells the pointer is on it too.
+        let still = self.selected && !crate::look::nevoa();
 
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -639,8 +622,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for ItemHighlight<'_> {
         let needs_redraw = match event {
             Event::Window(window::Event::RedrawRequested(now)) => {
                 let over = cursor_over();
-                state.needs_step(over, self.selected, self.locked)
-                    && state.step(over, self.selected, self.locked, *now)
+                state.needs_step(over, still, self.locked)
+                    && state.step(over, still, self.locked, *now)
             }
             Event::Mouse(
                 mouse::Event::CursorMoved { .. }
@@ -648,12 +631,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for ItemHighlight<'_> {
                 | mouse::Event::WheelScrolled { .. },
             ) => {
                 let over = cursor_over();
-                state.needs_step(over, self.selected, self.locked)
-                    && state.step(over, self.selected, self.locked, Instant::now())
+                state.needs_step(over, still, self.locked)
+                    && state.step(over, still, self.locked, Instant::now())
             }
             Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Unfocused) => {
-                state.needs_step(false, self.selected, self.locked)
-                    && state.step(false, self.selected, self.locked, Instant::now())
+                state.needs_step(false, still, self.locked)
+                    && state.step(false, still, self.locked, Instant::now())
             }
             _ => false,
         };

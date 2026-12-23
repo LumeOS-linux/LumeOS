@@ -203,7 +203,9 @@ fn item_class(selected: bool, radius: f32) -> cosmic::style::Button {
     let style = move |theme: &cosmic::Theme, pressed: bool| {
         let mut s = widget::button::Style::new();
         if pressed && !selected && look::nevoa() {
-            s.background = Some(Background::Color(look::palette().control.fill));
+            // Over the pointer's.
+            let p = look::palette();
+            s.background = Some(Background::Color(look::veil_to(p.control.fill, p.row_pressed())));
         } else if pressed && !selected {
             let mut c = on_bg(theme);
             c.a = PRESSED_OVERLAY_ALPHA;
