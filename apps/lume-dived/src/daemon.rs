@@ -3124,13 +3124,15 @@ fn aimed_at<'a>(at: &Target, scene: &'a Scene, capture: Option<&LastCaptureBound
     (point, element_of(at, scene).or_else(|| point.and_then(under)))
 }
 
-/// The field that has the keyboard after `steps`, as far as they say: `None` when none of them gives it to anything.
+/// The field that has the keyboard after `steps`, as far as they say: `None` when none of them gives it to anything. A key
+/// may have moved it, and nobody knows where to.
 fn given_by<'a>(steps: &[Step], scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> Option<Option<&'a Element>> {
     steps.iter().rev().find_map(|step| match step {
-        Step::Click { at, .. } => Some(at),
-        Step::Type { at, .. } if !at.is_empty() => Some(at),
+        Step::Keys { .. } => Some(None),
+        Step::Click { at, .. } => Some(Some(at)),
+        Step::Type { at, .. } if !at.is_empty() => Some(Some(at)),
         _ => None,
-    }).map(|at| aimed_at(at, scene, capture).1.filter(|e| e.is_editable()))
+    }).map(|at| at.and_then(|at| aimed_at(at, scene, capture).1).filter(|e| e.is_editable()))
 }
 
 /// A step in the user's words. Typed text is not repeated: it may be a secret. Neither is a name of
@@ -3604,7 +3606,7 @@ impl Once {
         let another_button = || {
             let (Self::Click { names: here, .. }, Self::Click { names: now, on: next, .. }) = (self, next) else { return false };
             let Some((old, new)) = on.presses.zip(next.presses) else { return false };
-            let added = || now.iter().any(|name| ["adicionad", "added"].iter().any(|begins| name.starts_with(begins)));
+            let added = || now.iter().any(|name| ["adicionad", "added"].iter().any(|begins| name.trim_start_matches(|c: char| !c.is_alphabetic()).starts_with(begins)));
             let known = match old {
                 Presses::Once => new == Presses::Opens || on.is_another_step(next) != Some(false) && !does_it_again(here, now),
                 Presses::Adds => new != Presses::Adds && !added(),
@@ -4179,8 +4181,9 @@ async fn run_plan(
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
     let mut step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
     for (i, key) in step_keys.iter_mut().enumerate() {
-        let says_where = matches!(&steps[i], Step::Type { at, .. } if !at.is_empty());
-        if let (Some(key), Some(field)) = (key, given_by(&steps[..i], scene, capture.as_ref()).filter(|_| !says_where)) {
+        // A text that says where goes there, also by its place.
+        let behind = i + usize::from(matches!(&steps[i], Step::Type { .. }));
+        if let (Some(key), Some(field)) = (key, given_by(&steps[..behind], scene, capture.as_ref())) {
             key.goes_to(field, scene);
         }
     }

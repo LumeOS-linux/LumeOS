@@ -288,6 +288,11 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
     let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
     let (seen, said, _) = follows("back-tab", "manda bom dia", pages, &[batch.clone(), batch]).await;
     assert_eq!(texts(&seen).len(), 1, "{said}");
+    // the text says itself where it goes, by its place
+    let place = json!({ "type": "type_text", "x": 220.0, "y": 210.0, "text": "bom dia", "submit": true });
+    let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
+    let (seen, said, _) = follows("back-own-place", "manda bom dia", pages, &[place.clone(), place]).await;
+    assert_eq!(texts(&seen).len(), 1, "{said}");
     // another field is still another one
     let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &[]), page("entry", "text", &[])];
     let steps = [json!([target("Mensagem"), write(true)]), json!([target("Buscar"), write(true)])];

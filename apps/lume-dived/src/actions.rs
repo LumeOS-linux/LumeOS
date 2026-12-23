@@ -1432,7 +1432,7 @@ struct Patience {
     /// In all, however it grows.
     most: Duration,
     between: Duration,
-    /// Seen whole before this, it is looked at once more: the tree shows a text before the page has done anything with it.
+    /// Once it is there it is looked at again after this: the tree shows a text before the page has done anything with it.
     stays: Duration,
 }
 
@@ -1543,7 +1543,7 @@ async fn watch_field<F: Future<Output = Option<String>>>(
 ) -> Field {
     let began = Instant::now();
     let mut grew = began;
-    let mut length = None;
+    let (mut length, mut whole) = (None, None::<Instant>);
     let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let (typed, mut most, mut fewer) = (letters(text), 0, false);
     loop {
@@ -1562,18 +1562,19 @@ async fn watch_field<F: Future<Output = Option<String>>>(
             continue;
         };
         if holds(&shown) {
-            let left = patience.stays.saturating_sub(began.elapsed());
+            // From when it is there: a page that is busy shows it late, and does something with it later still.
+            let left = patience.stays.saturating_sub(whole.get_or_insert_with(Instant::now).elapsed());
             if left.is_zero() {
                 return Field::Holds(shown);
             }
-            // Whatever it shows less of from now on is gone.
-            (most, length) = (typed.chars().count(), Some(shown.chars().count()));
+            length = Some(shown.chars().count());
             or_stopped(tokio::time::sleep(left), stopped).await;
             continue;
         }
         let now = shown.chars().count();
         let part = letters(&shown);
-        fewer |= part.chars().count() < most;
+        // It was all there: whatever it shows now, the page has had the text, and typed again it would have it twice.
+        fewer |= whole.is_some() || part.chars().count() < most;
         if typed.contains(&part) {
             most = most.max(part.chars().count());
         }
@@ -1599,7 +1600,7 @@ async fn watch_field<F: Future<Output = Option<String>>>(
                 return Field::Growing;
             }
             // What is left of it too: the last word after a comma, the first box of a code. Somebody has the rest.
-            let gone = !text.trim().is_empty() && (empty(&shown) || !typed.is_empty() && (fewer || typed.contains(&part)));
+            let gone = !text.trim().is_empty() && (whole.is_some() || empty(&shown) || !typed.is_empty() && (fewer || typed.contains(&part)));
             return match gone {
                 true if !fewer && !empty(&shown) && typed.starts_with(&part) => Field::Begins(shown),
                 true => Field::Gone(shown),
