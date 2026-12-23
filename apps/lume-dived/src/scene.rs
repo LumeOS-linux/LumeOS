@@ -83,6 +83,7 @@ const RECENT_SCENES: usize = 40;
 const MAX_NEWS: usize = 16;
 
 const NO_TREE: &str = "exposes no accessibility tree";
+const NO_APP: &str = "no application is exposing accessibility yet";
 
 /// `(AtspiRole, short label shown to the model)`.
 const INTERACTIVE_ROLES: &[(u32, &str)] = &[
@@ -332,6 +333,16 @@ pub fn travel(
 }
 
 impl Scene {
+    /// The app of the window has no tree, or no app at all has one.
+    pub(crate) fn is_blind(&self) -> bool {
+        self.no_tree || self.note.as_deref() == Some(NO_APP)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_no_app(win: &WmWindow) -> Self {
+        Self::empty(1, Some(win), NO_APP)
+    }
+
     pub(crate) fn empty(rev: u32, win: Option<&WmWindow>, note: impl Into<String>) -> Self {
         Self {
             rev,
@@ -463,10 +474,14 @@ impl Scene {
         self.elements.iter().any(|e| e.menu && !e.offscreen)
     }
 
-    /// The entries of the open menu with this name.
+    /// The entries of the open menu with this name. The one that is called just so comes before the ones that are only
+    /// without the shortcut that the app writes in the name.
     pub fn entries_called(&self, name: &str) -> impl Iterator<Item = &Element> {
-        let wanted = normalize(name);
-        self.elements.iter().filter(move |e| e.menu && !e.offscreen && normalize(&e.name) == wanted)
+        let (wanted, plain) = (normalize(name), entry_name(name));
+        let is_entry = |e: &&Element| e.menu && !e.offscreen;
+        // Who says the shortcut too means that one only.
+        let whole = shortcut_at(&wanted).is_some() || self.elements.iter().filter(is_entry).any(|e| normalize(&e.name) == wanted);
+        self.elements.iter().filter(is_entry).filter(move |e| if whole { normalize(&e.name) == wanted } else { entry_name(&e.name) == plain })
     }
 
     /// Whether something other than a menu that came or went tells this screen from `before`.
@@ -612,6 +627,31 @@ fn normalize(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The name of a menu entry as people say it: "Save as… Ctrl+S" is "save as".
+fn entry_name(name: &str) -> String {
+    let name = normalize(name);
+    let said = shortcut_at(&name).map_or(name.as_str(), |at| &name[..at]);
+    let plain = said.trim_end_matches(['…', '.']).trim_end();
+    if plain.is_empty() { said.into() } else { plain.into() }
+}
+
+/// Where the key combination at the end of a normalized name starts.
+fn shortcut_at(name: &str) -> Option<usize> {
+    name.match_indices(' ').map(|(at, _)| at).find(|at| is_shortcut(&name[at + 1..].split(' ').collect::<Vec<_>>()))
+}
+
+/// Whether these words are one key combination and nothing else, as "alt+shift+r" or "alt+left arrow".
+fn is_shortcut(words: &[&str]) -> bool {
+    const HELD: [&str; 9] = ["ctrl", "control", "alt", "altgr", "shift", "super", "meta", "cmd", "command"];
+    // The keys whose name has more than one word.
+    const LONG: [&str; 6] = ["left", "right", "up", "down", "page", "seta"];
+    let mut key = words[0];
+    while let Some((_, rest)) = key.split_once('+').filter(|(held, rest)| HELD.contains(held) && !rest.is_empty()) {
+        key = rest;
+    }
+    key.len() < words[0].len() && (words.len() == 1 || LONG.contains(&key) && words.len() <= 4)
+}
+
 /// Outcome of re-checking an element right before the click.
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveTarget {
@@ -640,9 +680,28 @@ pub struct SceneClient {
 }
 
 impl SceneClient {
-    /// Tells toolkits that an accessibility client is present. Session-scoped: it is never
-    /// written to disk and disappears at logout.
-    pub async fn enable_session_accessibility() -> Result<(), String> {
+    /// Whether apps are told that somebody asks them to describe their windows.
+    pub(crate) async fn session_accessibility() -> Result<bool, String> {
+        crate::session::reach("accessibility bus")?;
+        let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let reply = session
+            .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.freedesktop.DBus.Properties"), "Get", &("org.a11y.Status", "IsEnabled"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
+        bool::try_from(value).map_err(|e| e.to_string())
+    }
+
+    /// Tells them, or takes it back. `at-spi-bus-launcher` writes it into the settings of the desktop too, where it
+    /// stays after the Dive and after the session: only `a11y.rs` calls this, which writes down what it was like.
+    pub(crate) async fn set_session_accessibility(on: bool) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            tests::A11Y_ASKED.with(|asked| asked.set(asked.get() + usize::from(on)));
+            if crate::a11y::tests::NOW.get().is_some() {
+                return Ok(());
+            }
+        }
         crate::session::reach("accessibility bus")?;
         let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
         session
@@ -651,7 +710,7 @@ impl SceneClient {
                 "/org/a11y/bus",
                 Some("org.freedesktop.DBus.Properties"),
                 "Set",
-                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(true)),
+                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(on)),
             )
             .await
             .map(|_| ())
@@ -722,6 +781,34 @@ impl SceneClient {
         scene
     }
 
+    /// Whether the process shows any window on the accessibility bus. `None`: the bus did not say.
+    pub(crate) async fn describes_itself(&self, pid: u32) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(says) = tests::DESCRIBES.get() {
+            tests::DESCRIBES_ASKED.set(tests::DESCRIBES_ASKED.get() + 1);
+            return says;
+        }
+        let conn = self.connection().await.ok()?;
+        for app in children(&conn, &ObjRef { bus: REGISTRY.into(), path: ROOT.into() }).await {
+            if process_of(&conn, &app.bus).await == Some(pid) && !children(&conn, &app).await.is_empty() {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Whether the app of `win` lists a menu that is open over it. Only that is asked, and not what is on the window.
+    /// `None`: it did not say.
+    pub(crate) async fn shows_menu(&self, win: &WmWindow, wm: &WmState) -> Option<bool> {
+        let conn = self.connection().await.ok()?;
+        let frame = find_frame(&conn, win, wm).await.ok()??;
+        if let Some(menus) = matches(&conn, &frame, MENU_ROLES.iter().copied(), STATE_SHOWING).await {
+            return Some(!menus.is_empty());
+        }
+        let outer = extents(&conn, &frame).await?;
+        Some(!walk(&conn, &frame, outer, 1.0).await.1.is_empty())
+    }
+
     #[cfg(test)]
     pub(crate) async fn remember(&self, scene: Scene) {
         self.inner.lock().await.recent.push(Arc::new(scene));
@@ -789,6 +876,28 @@ impl SceneClient {
             frame: Some(frame),
             toolkit,
         })
+    }
+
+    /// What the app says that its window in front is, and whether it is modal: GTK 4 has no role for a dialog.
+    /// `None` while it says nothing of it.
+    pub async fn role_in_front(&self, wm: &WmState) -> Option<(u32, bool)> {
+        #[cfg(test)]
+        {
+            let _ = wm;
+            tests::ROLE.get()
+        }
+        #[cfg(not(test))]
+        {
+            const STATE_MODAL: u32 = 16;
+            let win = crate::daemon::in_front(wm)?;
+            let conn = self.connection().await.ok()?;
+            let look = async {
+                let frame = find_frame(&conn, win, wm).await.ok()??;
+                let (role, states) = tokio::join!(read_role(&conn, &frame), read_states(&conn, &frame));
+                Some((role?, states? >> STATE_MODAL & 1 == 1))
+            };
+            tokio::time::timeout(CALL_TIMEOUT * 2, look).await.ok()?
+        }
     }
 
     /// The element that really is under a global point. Boxes overlap: on amazon.com.br the category
@@ -1190,6 +1299,9 @@ fn may_be_taken_for(other: &WmWindow, win: &WmWindow) -> bool {
     (other.width - win.width).abs() <= 162 && (other.height - win.height).abs() <= 244
 }
 
+/// An alert, a dialog and the boxes that choose a color, a file or a font.
+pub const DIALOG_ROLES: &[u32] = &[2, 9, 16, 19, 22];
+
 /// Which of `found` is `win`, the window in front. `None` while it may be another one: nothing is read then.
 /// `same` says of a title whether it counts as the one of `win`.
 fn the_one_in_front(found: &[Twin], win: &WmWindow, wm: &WmState, same: impl Fn(&str) -> bool) -> Option<usize> {
@@ -1230,7 +1342,7 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Re
     let root = ObjRef { bus: REGISTRY.into(), path: ROOT.into() };
     let apps = children(conn, &root).await;
     if apps.is_empty() {
-        return Err("no application is exposing accessibility yet".into());
+        return Err(NO_APP.into());
     }
     let wanted = win.title.trim().to_string();
     let frames: Vec<(ObjRef, String)> = stream::iter(apps)
@@ -1726,6 +1838,14 @@ pub(crate) mod tests {
     use super::*;
 
     thread_local! {
+        /// How often the apps of the session were to be asked to describe their windows.
+        pub(crate) static A11Y_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// What `describes_itself` says, and how often it was asked.
+        pub(crate) static DESCRIBES: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+        pub(crate) static DESCRIBES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    thread_local! {
         /// What the text field of a test shows when it is read, `None` for a field that does not answer. While
         /// this is set, the field of the test has the keyboard.
         pub(crate) static FIELD: std::cell::RefCell<Option<Box<dyn FnMut() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
@@ -1734,6 +1854,11 @@ pub(crate) mod tests {
     thread_local! {
         /// What the window of a test says besides its controls. Nothing, unless this is set.
         pub(crate) static WORDS: std::cell::RefCell<Option<Box<dyn FnMut() -> Vec<Words>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What the app of the test says that its window in front is: 16 is a dialog, 23 a common window, and whether it is modal.
+        pub(crate) static ROLE: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn words() -> Option<Vec<Words>> {
@@ -1942,6 +2067,41 @@ pub(crate) mod tests {
         assert!(button.is_called("") && !button.is_called("Nova pasta"));
         let icon = element("🔍", 0.0, 0.0, false);
         assert!(icon.is_called("lupa"), "a name without letters proves nothing");
+    }
+
+    /// Chromium writes the shortcut in the name of the entry, and nobody says it.
+    #[test]
+    fn a_menu_entry_answers_to_its_name_without_the_shortcut() {
+        let mut scene = Scene::empty(1, None, "");
+        let names = ["Back Alt+Left Arrow", "Reload Ctrl+R", "Save as… Ctrl+S", "Open in reading mode Alt+Shift+R", "Zoom in Ctrl++",
+            "Voltar Alt+Seta para a esquerda", "Close", "Close Ctrl+W", "Print Ctrl+P", "Print… Ctrl+Shift+P", "Paste Ctrl+V as text", "Notes C+R", "Alt+Tab", "Cast…"];
+        scene.elements = names.iter().map(|name| entry(name, 0.0, 0.0)).collect();
+        scene.elements.push(element("Reload", 10.0, 10.0, false));
+        for (said, found) in [
+            ("Reload", vec!["Reload Ctrl+R"]),
+            ("reload ctrl+r", vec!["Reload Ctrl+R"]),
+            ("Save as…", vec!["Save as… Ctrl+S"]),
+            ("Save as...", vec!["Save as… Ctrl+S"]),
+            ("save as", vec!["Save as… Ctrl+S"]),
+            ("Back", vec!["Back Alt+Left Arrow"]),
+            ("Voltar", vec!["Voltar Alt+Seta para a esquerda"]),
+            ("Open in reading mode", vec!["Open in reading mode Alt+Shift+R"]),
+            ("Zoom in", vec!["Zoom in Ctrl++"]),
+            ("Cast", vec!["Cast…"]),
+            ("Alt+Tab", vec!["Alt+Tab"]),
+            // It is called just so.
+            ("Close", vec!["Close"]),
+            // Two of them, so nobody knows which.
+            ("Print", vec!["Print Ctrl+P", "Print… Ctrl+Shift+P"]),
+            ("Close Ctrl+W", vec!["Close Ctrl+W"]),
+            // Any other word at the end is part of the name.
+            ("Paste", vec![]),
+            ("Notes", vec![]),
+            ("Open", vec![]),
+            ("Save", vec![]),
+        ] {
+            assert_eq!(scene.entries_called(said).map(|e| e.name.as_str()).collect::<Vec<_>>(), found, "{said}");
+        }
     }
 
     #[test]

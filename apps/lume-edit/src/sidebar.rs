@@ -21,6 +21,7 @@ use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
 
 use crate::chrome::Slide;
+use crate::disk;
 use crate::recent;
 use crate::view::Look;
 
@@ -126,7 +127,7 @@ impl Sidebar {
         let recent = path.is_some_and(|path| self.recent.iter().all(|entry| entry.path != path));
         let recent = if stale || recent {
             cosmic::task::future(async {
-                let entries = tokio::task::spawn_blocking(recent::load_entries).await.unwrap_or_default();
+                let entries = disk::away(recent::load_entries).await.unwrap_or_default();
                 crate::Message::Sidebar(Message::Recent(entries))
             })
         } else {
@@ -139,7 +140,7 @@ impl Sidebar {
         let Some(root) = self.root.clone().filter(|root| path.starts_with(root)) else {
             let path = path.to_path_buf();
             let project = cosmic::task::future(async move {
-                let project = tokio::task::spawn_blocking(move || {
+                let project = disk::away(move || {
                     let root = root_of(&path);
                     let read = down_to(&path, &root).map(|f| (f.to_path_buf(), items(f))).collect();
                     Message::Project { path, root, read }
@@ -162,7 +163,7 @@ impl Sidebar {
     fn load(&self, folders: Vec<PathBuf>) -> Task<crate::Message> {
         let Some(root) = self.root.clone().filter(|_| !folders.is_empty()) else { return Task::none() };
         cosmic::task::future(async move {
-            let read = tokio::task::spawn_blocking(move || {
+            let read = disk::away(move || {
                 folders.into_iter().map(|folder| (folder.clone(), items(&folder))).collect()
             })
             .await

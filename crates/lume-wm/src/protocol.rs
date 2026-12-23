@@ -71,6 +71,9 @@ pub enum DiveReason {
     BatchRunning,
     /// The user holds a key that the text needs.
     KeyHeld,
+    /// It went out, and nobody knows whether the app took it: the app did not answer in time, or the user took the
+    /// pointer meanwhile.
+    NotConfirmed,
     /// One that this version does not know.
     #[serde(other)]
     Unknown,
@@ -268,6 +271,16 @@ pub struct WmState {
     pub focused_output: String,
     #[serde(default)]
     pub focused_window: Option<String>,
+    /// The window whose menu has the keyboard. `Some(None)`: no menu has it. `None`: this `lume-comp` does not tell.
+    /// A subscription tells it late, by up to 150 ms: whoever acts by it asks for a snapshot. The menus of Chrome are
+    /// not in it, for there the keyboard stays on the window.
+    #[serde(default, deserialize_with = "told", skip_serializing_if = "Option::is_none")]
+    pub popup_window: Option<Option<String>>,
+}
+
+/// A field that is there, `null` or not. `default` is for one that is not.
+fn told<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(from).map(Some)
 }
 
 impl WmState {
@@ -540,6 +553,9 @@ pub enum WmAction {
     /// (`lume_plume`, from the `plume` executable), for as long as the connection it was asked
     /// on stays open; never under the session lock.
     SetLayerCaptureHidden { namespace: String, hidden: bool },
+    /// Ends the session as Super+Shift+E does: `lume-comp` answers, then stops, and greetd
+    /// shows the login screen. The shell's Log Out, once the user confirmed it.
+    EndSession,
 }
 
 /// Part of a layer surface that has to stay on an output while `lume-comp` moves it.
