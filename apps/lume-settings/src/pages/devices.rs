@@ -1961,13 +1961,11 @@ fn step<'a>(number: &'static str, words: &'static str, does: Option<Element<'a, 
 
 fn address_row<'a>(name: &'static str, at: String, look: &Look) -> Element<'a, Msg> {
     let at = lume_ui::text::code(at, Style::Callout, false).wrapping(Wrapping::WordOrGlyph);
-    widget::column::with_children(vec![
+    let lines = widget::column::with_children(vec![
         styled::<Msg>(name, Style::Subheadline, false, look.fg_subtle).into(),
         at.class(cosmic::style::Text::Color(look.fg)).into(),
-    ])
-    .spacing(3)
-    .width(Length::Fill)
-    .into()
+    ]);
+    crate::widgets::words(lines.spacing(3).width(Length::Fill))
 }
 
 fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> {

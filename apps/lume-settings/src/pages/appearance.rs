@@ -1033,10 +1033,10 @@ impl Page {
             )
             .into(),
         ])
-        .spacing(if new { 1 } else { 2 });
+        .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 2.0 });
         let preview_radius = if new { lume_ui::tokens::now().control.radius } else { RADIUS_TOOLBAR };
         let text_size_row = widget::row::with_children(vec![
-            widget::container(text_size_left).width(Length::Fill).into(),
+            crate::widgets::words(widget::container(text_size_left).width(Length::Fill)),
             widget::container(slider(TEXT_SIZE_MIN..=TEXT_SIZE_MAX, text_px, TEXT_SIZE_STEP, Msg::TextSize, None, look))
                 .width(Length::Fixed(SLIDER_COMPACT_W))
                 .into(),

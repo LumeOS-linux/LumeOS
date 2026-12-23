@@ -608,7 +608,7 @@ impl Page {
             .filled()
             .view(Some(Msg::StepPreview(1)), look);
 
-        // The new look's are small, with symbols, and what goes on is tinted.
+        // The new look's are small, with symbols.
         let [test_open_btn, prev_btn, next_btn] = if new {
             use lume_ui::shell::button::{Size as Tall, button};
             let small = |says: &'static str| button(says, look.palette).size(Tall::Small);

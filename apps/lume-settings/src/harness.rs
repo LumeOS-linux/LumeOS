@@ -1794,6 +1794,34 @@ fn the_rows_of_a_card_are_as_tall_as_the_tokens_say_in_the_new_look() {
     }
 }
 
+/// Where what is in a card begins, from the card's side: what is asked for,
+/// today, less than the card's own room too, as the lists ask; in the new look
+/// never less than the rows'.
+#[test]
+fn what_is_in_a_card_begins_where_it_asks() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
+    let sides = |pad: f32| {
+        let inside = cosmic::widget::Space::new().width(cosmic::iced::Length::Fill).height(20.0);
+        let mut card: cosmic::Element<'_, ()> = crate::widgets::card_pad(inside, pad, &look);
+        let mut tree = Tree::new(&card);
+        let whole = card.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(650.0, 900.0)));
+        let (mut node, mut x) = (&whole, whole.bounds().x);
+        while let Some(child) = node.children().first() {
+            node = child;
+            x += node.bounds().x;
+        }
+        (x, whole.bounds().width - x - node.bounds().width)
+    };
+    for pad in [2.0, 14.0, 20.0] {
+        let room = if crate::widgets::nevoa() { pad.max(crate::widgets::card_pad_h()) } else { pad };
+        let (left, right) = sides(pad);
+        assert!((left - room).abs() < 0.1 && (right - room).abs() < 0.1, "{pad}: {left} and {right}, not {room}");
+    }
+}
+
 /// The ring around what is chosen is seen on the page and on a card, in both
 /// themes, whatever the accent is: the page's own list, the drawing's two and
 /// the one the user has.
@@ -2170,7 +2198,7 @@ fn back_and_forward_are_in_the_corner() {
         return;
     }
     // On the line of the window's buttons, whatever the bar's height is.
-    let y = 17.0;
+    let y = lume_ui::shell::window::height() / 2.0;
     let w = &lume_ui::tokens::now().window;
     let (back, forward_at) = (w.pad_x + w.button + w.gap, w.pad_x + w.button + w.gap + NAV_BTN + 2.0);
     let press_twice = |b: &mut Bench, x: f32| {
@@ -2243,7 +2271,7 @@ fn arrows_snapshot() {
                 }
                 b.scale = scale;
                 if scene == "ponteiro" {
-                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; w.pad_x + w.button + w.gap + NAV_BTN / 2.0 }, 17.0));
+                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; w.pad_x + w.button + w.gap + NAV_BTN / 2.0 }, lume_ui::shell::window::height() / 2.0));
                 }
                 let _ = b.draw();
                 let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);

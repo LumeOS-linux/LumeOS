@@ -1367,7 +1367,10 @@ pub fn color_field<'a, M: Clone + 'static>(
 /// A SettingsCard with its own `contentMargins` all round (the lists: 2;
 /// a card of facts: 14) instead of the row-list padding.
 pub fn card_pad<'a, M: 'a>(content: impl Into<Element<'a, M>>, pad: f32, look: &Look) -> Element<'a, M> {
-    card_raw(widget::container(content).padding([pad - CARD_PAD_V, (pad - card_pad_h()).max(0.0)]).width(Length::Fill), look)
+    // Today a list asks for less than its card keeps, and is wider by that much.
+    let side = pad - card_pad_h();
+    let side = if nevoa() { side.max(0.0) } else { side };
+    card_raw(widget::container(content).padding([pad - CARD_PAD_V, side]).width(Length::Fill), look)
 }
 
 /// A list row `height` tall (Wi-Fi, Bluetooth, saved networks) with, but
