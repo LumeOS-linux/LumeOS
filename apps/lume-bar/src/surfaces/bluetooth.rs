@@ -842,13 +842,7 @@ impl Surface for Bluetooth {
         .width(Length::Fill);
 
         if let Some(ref target) = self.forget_target {
-            // Invisible strut ensures at least MODAL_MIN_H without clipping taller lists.
-            let padded = widget::row::with_children(vec![
-                widget::Space::new().width(0).height(MODAL_MIN_H).into(),
-                base.into(),
-            ])
-            .width(Length::Fill);
-            Stack::with_children(vec![padded.into(), self.forget_modal(look, target)])
+            Stack::with_children(vec![at_least(MODAL_MIN_H, base.into()), self.forget_modal(look, target)])
                 .width(Length::Fill)
                 .into()
         } else {
@@ -919,9 +913,14 @@ pub(super) fn panel_column<'a, M: 'a>(parts: Vec<Element<'a, M>>) -> Element<'a,
 
 /// `panel` under what it asks ([`kit::ask`]), at least `room` tall.
 pub(super) fn asking<'a, M: 'a>(panel: Element<'a, M>, room: f32, ask: Element<'a, M>) -> Element<'a, M> {
-    let strut = widget::Space::new().width(0).height(room);
-    let panel = widget::row::with_children(vec![strut.into(), panel]).width(Length::Fill);
-    Stack::with_children(vec![panel.into(), ask]).width(Length::Fill).into()
+    Stack::with_children(vec![at_least(room, panel), ask]).width(Length::Fill).into()
+}
+
+/// `panel`, at least `height` tall at the usual letter, and more with a bigger one.
+/// `Row::push` drops a child with no width, and the strut is one: `from_vec` keeps it.
+pub(super) fn at_least<'a, M: 'a>(height: f32, panel: Element<'a, M>) -> Element<'a, M> {
+    let strut = widget::Space::new().width(0).height(lume_ui::text::px(height).max(height));
+    cosmic::iced::widget::Row::from_vec(vec![strut.into(), panel]).width(Length::Fill).into()
 }
 
 /// The two buttons of what a panel asks, at its right.
