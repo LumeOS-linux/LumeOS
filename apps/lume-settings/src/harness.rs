@@ -181,7 +181,6 @@ impl Bench {
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
-            sheet_opener: None,
             ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
             pages: Pages::default(),
             section,
@@ -1779,37 +1778,113 @@ fn the_edges_handles_are_dragged_once() {
     assert!((kept.edge_handle_a - 20.0).abs() < 3.0 && (kept.edge_handle_b - 80.0).abs() < 3.0, "{} {}", kept.edge_handle_a, kept.edge_handle_b);
 }
 
-/// The keyboard is again on the button that opened a sheet, once a field of it
-/// had it and it closed.
+/// With a sheet up Tab goes round in it and nothing is typed at the page under
+/// it; once it closed, the keyboard is again on the button that opened it.
 #[test]
-fn a_sheet_gives_the_keyboard_back() {
+fn a_sheet_has_the_keyboard_to_itself_and_gives_it_back() {
     use cosmic::iced::core::widget::operation::focusable::count;
     if !widgets::nevoa() {
         return;
     }
+    let s = |m| Message::Page(PageMsg::Shortcuts(m));
+    use pages::shortcuts::Msg;
     let mut b = Bench::new(Section::Shortcuts);
-    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()))));
+    let _ = b.app.update(s(Msg::Read(keybinds::lume_comp_defaults())));
     let _ = b.draw();
+    let page = b.operate(count()).unwrap().total;
     // One of the page's own, wherever the frame's end.
-    let last = b.operate(count()).unwrap().total - 1;
-    let _ = b.operate::<()>(crate::sheet_focus::Nth { at: last, seen: 0 });
+    let _ = b.operate::<()>(sheet_focus::Nth { at: page - 1, seen: 0 });
     let was = b.operate(count()).unwrap().focused;
     assert!(was.is_some());
-    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::OpenNewModal)));
+
+    let _ = b.app.update(s(Msg::OpenNewModal));
     let _ = b.draw();
     let open = b.operate(count()).unwrap();
-    assert_eq!(open.focused, was, "the sheet is after the page");
-    let _ = b.operate::<()>(crate::sheet_focus::Nth { at: open.total - 1, seen: 0 });
-    assert_eq!(b.operate(count()).unwrap().focused, Some(open.total - 1));
+    assert!(open.focused.is_none() && open.total > 2 && open.total < page, "only the sheet's: {} of {page}", open.total);
+    let mut went = Vec::new();
+    for _ in 0..open.total * 2 {
+        b.focus_next();
+        went.push(b.operate(count()).unwrap().focused.expect("it is somewhere of the sheet"));
+    }
+    let round: Vec<usize> = (0..open.total).collect();
+    assert_eq!(went, [round.clone(), round].concat());
 
-    b.app.pages = Default::default();
-    let _ = b.app.update(Message::Select(Section::About));
-    let _ = b.app.update(Message::Select(Section::Shortcuts));
-    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()))));
-    let _ = b.draw();
+    let _ = b.operate::<()>(cosmic::iced::core::widget::operation::focusable::focus_previous());
+    assert_eq!(b.operate(count()).unwrap().focused, Some(open.total - 2), "back, from the last");
+
+    // The search field under the sheet is asked for by its name: not now.
+    let _ = b.operate::<()>(cosmic::iced::core::widget::operation::focusable::focus(SEARCH_ID.clone().into()));
+    assert_eq!(b.operate(count()).unwrap().total, open.total);
+
+    let _ = b.app.update(s(Msg::CloseNewModal));
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = b.app.update(s(Msg::ModalTick));
     assert!(!b.app.pages.has_modal(Section::Shortcuts));
-    let _ = b.operate::<()>(crate::sheet_focus::Nth { at: was.unwrap(), seen: 0 });
+    let _ = b.draw();
     assert_eq!(b.operate(count()).unwrap().focused, was);
+
+    // Out of the page with the sheet up: the place was of another page.
+    let _ = b.app.update(s(Msg::OpenNewModal));
+    let _ = b.operate(count());
+    let _ = b.app.update(Message::Select(Section::About));
+    let _ = b.draw();
+    assert_eq!(b.operate(count()).unwrap().focused, None);
+}
+
+/// A sheet with no field comes up with the keyboard on the button that changes
+/// nothing, one with a field leaves it to that; Enter and Space press what is
+/// under the sheet no more.
+#[test]
+fn a_sheet_starts_on_the_button_that_changes_nothing() {
+    use cosmic::iced::core::widget::operation::focusable::{count, focus_next};
+    use cosmic::iced::keyboard;
+    if !widgets::nevoa() {
+        return;
+    }
+    let key = |key: Key, code| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::default(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let enter = || key(Key::Named(Named::Enter), keyboard::key::Code::Enter);
+    let space = || key(Key::Character(" ".into()), keyboard::key::Code::Space);
+    for (section, which, cancels) in [
+        (Section::Updates, "reiniciar", "CancelRestart"),
+        (Section::Bluetooth, "esquecer", ""),
+        (Section::Displays, "telas", "Revert"),
+    ] {
+        let mut b = Bench::new(section);
+        let _ = b.draw();
+        // Something of the page has the keyboard.
+        for _ in 0..3 {
+            let _ = b.operate::<()>(focus_next());
+        }
+        b.app.pages.stage(section, which);
+        let _ = b.draw();
+        let _ = b.operate(count());
+        for pressed in [enter(), space()] {
+            let (msgs, _) = b.send(pressed);
+            assert!(msgs.is_empty(), "{which}: the page heard {msgs:?}");
+            b.app.pages.stage(section, which);
+        }
+        let _ = b.operate::<()>(sheet_focus::first());
+        let all = b.operate(count()).unwrap();
+        assert_eq!(all.focused, Some(all.total - 2), "{which}");
+        let (msgs, _) = b.send(enter());
+        assert!(!msgs.is_empty() && format!("{msgs:?}").contains(cancels), "{which}: {msgs:?}");
+    }
+    // The field has it.
+    let mut b = Bench::new(Section::Wifi);
+    b.app.pages.stage(Section::Wifi, "senha");
+    let _ = b.draw();
+    let _ = b.operate::<()>(sheet_focus::first());
+    assert_eq!(b.operate(count()).unwrap().focused, None);
 }
 
 /// Every sheet drawn off screen, light, dark and with large letters. Raw RGBA
