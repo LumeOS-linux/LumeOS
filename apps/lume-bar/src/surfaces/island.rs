@@ -2882,7 +2882,10 @@ impl Island {
 
         // Lit, the frame is as light in the dark: so is what is written on it.
         let (cam_fg, cam_sec, cam_mark) = match self.ring_light {
-            true if t.drawn_anew => (palette::LIGHT_FG, palette::LIGHT_FG_SUBTLE, palette::LIGHT_FG),
+            true if t.drawn_anew => {
+                let light = Look::of(lume_ui::tokens::now(), false, t.accent, 1.0, true);
+                (light.fg, light.fg_subtle, light.fg)
+            }
             true => (t.fg, t.sec, t.fg),
             false if t.drawn_anew => (t.fg, t.sec, t.fg),
             false => (t.fg, t.sec, t.sec),
