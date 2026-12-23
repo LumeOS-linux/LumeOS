@@ -209,10 +209,10 @@ pub mod tahoe {
             snap(a + t * (b - a), a, b, self.step)
         }
 
-        /// On a popup of the material (F70): a thick capsule, its white fill
-        /// the knob.
+        /// On a popup of today's material (F70): a thick capsule, its white
+        /// fill the knob. In `nevoa` a slider is the same everywhere.
         fn thick(&self) -> bool {
-            self.palette.glass.is_some()
+            self.palette.glass.is_some() && !self.palette.nevoa
         }
 
         fn knob_w(&self) -> f32 {
@@ -255,7 +255,7 @@ pub mod tahoe {
         Rectangle { x, y: bounds.center_y() - height / 2.0, width, height }
     }
 
-    /// The colours of a slider off the glass.
+    /// The colours of a slider that is not [`Slider::thick`].
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Drawn {
         track: Color,
@@ -412,7 +412,7 @@ pub mod tahoe {
             let p = self.palette;
             let b = layout.bounds();
             let enabled = self.on_change.is_some();
-            if let Some(g) = p.glass {
+            if let Some(g) = p.glass.filter(|_| self.thick()) {
                 // The track, a little concave, and its white fill up to the
                 // value, the fill's end the knob.
                 let scale = style.scale_factor as f32;
@@ -588,6 +588,30 @@ pub mod tahoe {
             assert!(t.tahoe_knob.1 <= t.tahoe_height && t.tahoe_track_h <= t.tahoe_knob.1);
             assert!(t.tahoe_tick_drop - t.tahoe_tick / 2.0 >= t.tahoe_knob.1 / 2.0, "a dot is not under the knob");
             assert!(t.tahoe_tick_drop + t.tahoe_tick / 2.0 <= t.tahoe_height / 2.0, "nor out of the widget");
+        }
+
+        /// As anywhere else, and what is filled is seen (3:1) over white behind
+        /// a dark sheet and over black behind a light one.
+        #[test]
+        fn in_nevoa_it_is_the_same_on_the_glass() {
+            let set = set("nevoa");
+            for dark in [true, false] {
+                let accent = Color::from_rgb8(0x32, 0x75, 0xF0);
+                let solid = Palette::of(&set, dark, accent, 1.0, true).with_popup_material(Some(set.popup_glass.opacity));
+                let p = solid.popup_look_of(&set, solid.popup_tone()).on_sheet();
+                assert!(p.glass.is_some());
+                let s = slider(0.0..=1.0, 0.0, |v| v, p);
+                assert!(!s.thick());
+                assert_eq!(s.height(), tokens::now().slider.tahoe_height);
+                let d = Drawn::new(&set, &p, true);
+                assert_eq!(d.filled, p.fg);
+                for place in [p, p.on_card()] {
+                    for track in place.under(&[d.track], false) {
+                        let has = palette::contrast(d.filled, track);
+                        assert!(has >= palette::SEEN, "dark {dark}, {:?}: {has:.2}", place.place);
+                    }
+                }
+            }
         }
 
         #[test]

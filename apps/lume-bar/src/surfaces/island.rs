@@ -455,11 +455,45 @@ struct Tokens {
     veil_pressed: Color,
     /// What is off or still empty, on a card.
     quiet: Color,
+    /// A file of the shelf, in the set `nevoa`.
+    parked: Parked,
     corners: Corners,
     /// The colours the shell's own controls are drawn in here.
     p: Look,
     /// Drawn with the shell's own controls (the set `nevoa`).
     drawn_anew: bool,
+}
+
+/// The plate of a file of the shelf, and those of its two buttons: they are
+/// the third on one another, on the sheet and on the shelf's card.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Parked {
+    bg: Color,
+    top: Color,
+    base: Color,
+    hover: Color,
+    pressed: Color,
+}
+
+impl Parked {
+    /// How much of the file's plate is left at the least.
+    const LEAST: f32 = 1.0 / 3.0;
+
+    /// Over what is bright, a button does not read on two plates of white: the
+    /// file's goes down to its least, and the buttons' give what it still has,
+    /// so that the two together are the plate of a button straight on a card.
+    fn lighter(self) -> Self {
+        let bg = Color { a: self.bg.a * Self::LEAST, ..self.bg };
+        let less = |c: Color| Color { a: ((c.a - bg.a) / (1.0 - bg.a)).max(0.0), ..c };
+        Self { bg, top: less(self.top), base: less(self.base), hover: less(self.hover), pressed: less(self.pressed) }
+    }
+
+    /// `p`, for its buttons.
+    fn buttons(self, mut p: Look) -> Look {
+        let c = &mut p.control;
+        (c.top, c.base, c.hover, c.pressed) = (self.top, self.base, self.hover, self.pressed);
+        p.on_card()
+    }
 }
 
 /// The corners of what is on the island's cards.
@@ -536,6 +570,7 @@ impl Tokens {
             veil_hover: c.fill,
             veil_pressed: c.fill_2,
             quiet: if dark { c.ink_3 } else { p.fg_subtle },
+            parked: Parked { bg: c.fill, top: c.top, base: c.base, hover: c.hover, pressed: c.pressed },
             corners: Corners {
                 inner: set.sheet.inset_radius,
                 camera: set.sheet.inset_radius,
@@ -601,6 +636,7 @@ impl Tokens {
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
                 quiet: Color::TRANSPARENT,
+                parked: Parked::default(),
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
@@ -644,6 +680,7 @@ impl Tokens {
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
                 quiet: Color::TRANSPARENT,
+                parked: Parked::default(),
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
@@ -686,6 +723,7 @@ impl Tokens {
                 veil_hover: Color::TRANSPARENT,
                 veil_pressed: Color::TRANSPARENT,
                 quiet: Color::TRANSPARENT,
+                parked: Parked::default(),
                 corners: CORNERS,
                 p: *look,
                 drawn_anew: false,
@@ -719,6 +757,9 @@ impl Tokens {
             let mut t = Self::nevoa(look, g.dark(), Some(g)).toned(look, g);
             (t.sec, t.ter) = g.open_muted();
             t.quiet = t.ter;
+            if g.dark() && !g.secondary_reads() {
+                t.parked = t.parked.lighter();
+            }
             return t;
         }
         let rgba = Color::from_rgba;
@@ -2521,7 +2562,7 @@ impl Island {
                     let mini_btn = |name: &'static str, msg: Msg| -> Element<'a, Msg> {
                         if t.drawn_anew {
                             use lume_ui::shell::button::{Size, button};
-                            return button(name, t.p.on_card()).size(Size::Tiny).width(Length::Fill).on_press(msg).view();
+                            return button(name, t.parked.buttons(t.p)).size(Size::Tiny).width(Length::Fill).on_press(msg).view();
                         }
                         let mk = move |is_hover: bool| {
                             let mut s = widget::button::Style::new();
@@ -2576,7 +2617,7 @@ impl Island {
                     .padding(9)
                     .width(Length::Fill)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(t.ctl_bg.into()),
+                        background: Some(if t.drawn_anew { t.parked.bg } else { t.ctl_bg }.into()),
                         border: line(t.corners.inner, t.divider),
                         ..Default::default()
                     })));
@@ -2978,6 +3019,12 @@ impl Island {
             Msg::ToggleMicMute,
         );
 
+        // One line each: the room goes by the length of what they say.
+        let (ring_w, camera_w) = if t.drawn_anew {
+            (Length::FillPortion(81), Length::FillPortion(97))
+        } else {
+            (Length::Fill, Length::Fill)
+        };
         let bottom_btns = row![
             container(lume_btn(
                 t,
@@ -2986,7 +3033,7 @@ impl Island {
                 Face { tight: true, ..Face::new("Ring Light", TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) },
                 Msg::ToggleRingLight,
             ))
-            .width(Length::Fill),
+            .width(ring_w),
             container(lume_btn(
                 t,
                 BtnKind::Normal,
@@ -2994,7 +3041,7 @@ impl Island {
                 Face { tight: true, ..Face::new("Camera Test", TextStyle::Subheadline).mark(Mark::Drawn(VIDEO_SVG), 12.5, 5.0) },
                 Msg::OpenCameraPreview,
             ))
-            .width(Length::Fill),
+            .width(camera_w),
         ]
         .spacing(6)
         .width(Length::Fill);
@@ -4239,6 +4286,35 @@ mod tests {
         }
     }
 
+    /// On the dark glass as clear as the pill a file's plate and its buttons'
+    /// make the plate of a button straight on a card, no more; anywhere else
+    /// they are as drawn.
+    #[test]
+    fn in_nevoa_a_file_s_buttons_are_no_lighter_than_a_card_s() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let look = Look::new(dark, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+            for opacity in [Some(0.74), Some(0.86), None] {
+                let g = opacity.map(|opacity| glass::IslandGlass { opacity, tone: if dark { 1.0 } else { 0.0 } });
+                let t = Tokens::of(&look, IslandSkin::Obsidian, g);
+                let c = t.p.control;
+                let whole = Parked { bg: c.fill, top: c.top, base: c.base, hover: c.hover, pressed: c.pressed };
+                if !dark || opacity != Some(0.74) {
+                    assert_eq!(t.parked, whole, "dark {dark}, {opacity:?}");
+                    continue;
+                }
+                assert!((t.parked.bg.a - whole.bg.a / 3.0).abs() < 1e-6);
+                let of = t.parked.buttons(t.p).control;
+                for (its, card_s) in [(of.top, c.top), (of.base, c.base), (of.hover, c.hover), (of.pressed, c.pressed)] {
+                    let both = palette::atop(its, t.parked.bg);
+                    assert!(its.a > 0.0 && (both.a - card_s.a).abs() < 1e-6, "{both:?}, {card_s:?}");
+                }
+            }
+        }
+    }
+
     /// Out of the dormant handle the capsule starts with the very colours the
     /// handle is drawn in (`idle_pill.rs`), so that the one takes the other's
     /// place without a blink.
@@ -4344,5 +4420,46 @@ mod tests {
         (1, [48, 8, 19, 1]), (38, [7609, 7972, 757, 33]), (25, [1951, 1195, 478, 19]),
         (2, [936, 472, 64, 2]), (1, [220, 30, 15, 1]), (2, [896, 472, 64, 2]),
         (1, [54, 8, 7, 1]), (38, [7635, 7972, 570, 33]), (25, [2074, 1195, 213, 19]),
+    ];
+
+    /// Today's colours, opaque and on the glass, with an accent of the shell's
+    /// and a deep one: what they were on 651e1083, before any of `nevoa` was
+    /// here, to the 8 bits they are drawn in. A number a case.
+    #[test]
+    fn today_the_island_has_the_colours_it_had() {
+        if kit::nevoa() {
+            return;
+        }
+        let of = |t: &Tokens| {
+            let colors = [
+                t.shell_bg, t.shell_edge, t.shell_shadow, t.card_bg, t.card_hover, t.ctl_bg, t.ctl_hover, t.well, t.edge, t.edge_soft,
+                t.divider, t.sh_card.color, t.sh_btn.color, t.sh_play.color, t.fg, t.sec, t.ter, t.track, t.fill, t.play_bg, t.play_fg,
+                t.accent, t.ink, t.accent_soft, t.accent_edge, t.good, t.good_soft, t.good_edge, t.red, t.red_soft, t.red_edge,
+                t.veil_hover, t.veil_pressed,
+            ];
+            colors.iter().flat_map(|c| [c.r, c.g, c.b, c.a]).fold(0xCBF2_9CE4_8422_2325u64, |h, v| {
+                (h ^ (v * 255.0).round() as u64).wrapping_mul(0x100_0000_01B3)
+            })
+        };
+        let mut got = Vec::new();
+        for accent in [Color::from_rgb8(0x07, 0x7E, 0xE4), Color::from_rgb8(0x4A, 0x2C, 0x82)] {
+            for dark in [false, true] {
+                let look = Look::new(dark, accent, 0.84);
+                for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
+                    got.push(of(&Tokens::new(&look, skin)));
+                }
+                for tone in [0.0, 0.5, 1.0] {
+                    got.push(of(&Tokens::glass(&look, glass::IslandGlass { opacity: 0.74, tone })));
+                }
+            }
+        }
+        assert_eq!(got, COLOURS, "{got:?}");
+    }
+
+    const COLOURS: &[u64] = &[
+        0x9592_619C_B917_4A95, 0xE71E_BC4F_6ACE_931C, 0x8ED4_3611_E008_938A, 0x6EE4_43C3_9EF4_A955, 0x85CD_7598_7447_F207,
+        0x9592_619C_B917_4A95, 0x3D80_6460_4A9B_41BB, 0x8ED4_3611_E008_938A, 0x6EE4_43C3_9EF4_A955, 0x85CD_7598_7447_F207,
+        0x9592_619C_B917_4A95, 0x1ECC_A1F6_F070_BA21, 0x63F8_3A7C_A96F_1B0F, 0x23F6_F649_1343_84A7, 0x8D9D_09C7_A09F_D4C4,
+        0x9592_619C_B917_4A95, 0xFFF6_6D96_1511_2A3E, 0x63F8_3A7C_A96F_1B0F, 0x23F6_F649_1343_84A7, 0x8D9D_09C7_A09F_D4C4,
     ];
 }

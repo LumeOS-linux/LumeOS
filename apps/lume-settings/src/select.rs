@@ -28,13 +28,64 @@ use lume_ui::shell::fast_wheel::fast_wheel;
 use tokio::sync::mpsc;
 
 use crate::look::Look;
-use crate::widgets::{plain, text as styled_text};
+use crate::widgets::{nevoa, plain, text as styled_text};
 
 const MENU_PAD: f32 = 5.0;
 const ROW_H: f32 = crate::widgets::ROW_CTL_H;
 const ROW_GAP: f32 = 1.0;
 const MENU_RADIUS: f32 = 13.0;
 const ROW_RADIUS: f32 = 8.0;
+
+/// From the field to its menu.
+const FIELD_GAP: f32 = 6.0;
+
+/// The room a menu's popup has around it for its shadow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Room {
+    top: f32,
+    side: f32,
+    bottom: f32,
+}
+
+/// The menu's measures: the menus' own in the new look, those above today.
+struct Menu {
+    pad: f32,
+    row_h: f32,
+    gap: f32,
+    radius: f32,
+    row_radius: f32,
+}
+
+impl Menu {
+    fn now() -> Menu {
+        if nevoa() {
+            let t = lume_ui::tokens::now();
+            Menu { pad: t.menu.card_pad, row_h: t.menu.tall_row_h, gap: 0.0, radius: t.menu.card_radius, row_radius: t.menu.highlight_radius }
+        } else {
+            Menu { pad: MENU_PAD, row_h: ROW_H, gap: ROW_GAP, radius: MENU_RADIUS, row_radius: ROW_RADIUS }
+        }
+    }
+
+    /// Today's popup has none.
+    fn room() -> Room {
+        if !nevoa() {
+            return Room { top: 0.0, side: 0.0, bottom: 0.0 };
+        }
+        let t = &lume_ui::tokens::now().sheet;
+        Room { top: (t.shadow_blur - t.shadow_y).max(0.0).ceil(), side: t.shadow_blur.ceil(), bottom: (t.shadow_blur + t.shadow_y).ceil() }
+    }
+
+    /// `count` rows and the gaps between them.
+    fn rows_h(&self, count: usize) -> f32 {
+        if count == 0 { 0.0 } else { count as f32 * (self.row_h + self.gap) - self.gap }
+    }
+
+    /// The whole menu, which scrolls past [`MAX_MENU_H`].
+    fn height(&self, count: usize) -> f32 {
+        (self.rows_h(count.max(1)) + 2.0 * self.pad).min(MAX_MENU_H)
+    }
+}
+
 const CHECK_COL_W: f32 = 14.0;
 /// Uniform fixed width for every dropdown popup regardless of option text.
 const MENU_W: f32 = 224.0;
@@ -42,6 +93,8 @@ const MAX_MENU_H: f32 = 320.0;
 const TRIGGER_FONT_SIZE: f32 = crate::widgets::FONT_CTL;
 const FONT_SIZE: f32 = crate::widgets::FONT_ROW;
 const TYPEAHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+/// The second click of a double one on the field comes within this.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 const CHEVRON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="12" viewBox="0 0 12 14" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 5.2L6 2.4L8.8 5.2"/><path d="M3.2 8.8L6 11.6L8.8 8.8"/></svg>"##;
 const CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.4L4.7 9L10 3.2"/></svg>"##;
@@ -75,6 +128,7 @@ pub struct PopupState {
     pub hovered: Option<usize>,
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
+    opened: Instant,
 }
 
 impl PopupState {
@@ -88,7 +142,23 @@ impl PopupState {
             hovered: req.selected,
             typeahead: String::new(),
             typeahead_at: None,
+            opened: Instant::now(),
         }
+    }
+
+    /// The middle of the menu's first row, in its popup, and a place between
+    /// the menu's edge and that row.
+    #[cfg(test)]
+    pub(crate) fn first_row_and_edge() -> [cosmic::iced::Point; 2] {
+        let (menu, room) = (Menu::now(), Menu::room());
+        let x = room.side + MENU_W / 2.0;
+        [menu.pad + menu.row_h / 2.0, menu.pad / 2.0].map(|y| cosmic::iced::Point::new(x, room.top + y))
+    }
+
+    /// Whether a click on a row picks it. The new look's list may be over its
+    /// field, where the second click of a double one would pick what is there.
+    pub fn takes_clicks(&self, now: Instant) -> bool {
+        !nevoa() || now.saturating_duration_since(self.opened) > DOUBLE_CLICK
     }
 
     /// Computes the vertical scroll offset that brings `index` cleanly into the
@@ -160,12 +230,11 @@ impl PopupState {
 
 /// Vertical scroll offset that centers `index` inside the scrollable menu.
 pub fn scroll_offset_for(index: usize, count: usize) -> f32 {
-    let step = ROW_H + ROW_GAP;
-    let total = if count == 0 { 0.0 } else { count as f32 * step - ROW_GAP };
-    let inner_h = (MAX_MENU_H - 2.0 * MENU_PAD).max(ROW_H);
-    let max_scroll = (total - inner_h).max(0.0);
-    let row_y = index as f32 * step;
-    (row_y - inner_h / 2.0 + ROW_H / 2.0).clamp(0.0, max_scroll)
+    let menu = Menu::now();
+    let inner_h = (MAX_MENU_H - 2.0 * menu.pad).max(menu.row_h);
+    let max_scroll = (menu.rows_h(count) - inner_h).max(0.0);
+    let row_y = index as f32 * (menu.row_h + menu.gap);
+    (row_y - inner_h / 2.0 + menu.row_h / 2.0).clamp(0.0, max_scroll)
 }
 
 /// Subscription stream delivering dropdown open requests to the app root.
@@ -210,11 +279,9 @@ fn take_result(select_id: u64) -> Option<usize> {
 /// Builds Wayland `SctkPopupSettings` anchoring the blurred `xdg_popup` cleanly
 /// 6 px below and right-aligned with the trigger (`docs/dropdown-lume.html`).
 pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenRequest) -> SctkPopupSettings {
-    let step = ROW_H + ROW_GAP;
-    let content_h = if req.labels.is_empty() { ROW_H } else { req.labels.len() as f32 * step - ROW_GAP };
-    let total_h = content_h + 2.0 * MENU_PAD;
-    let h = total_h.clamp(ROW_H + 2.0 * MENU_PAD, MAX_MENU_H).round();
-    let w = MENU_W.round();
+    let room = Menu::room();
+    let h = Menu::now().height(req.labels.len()).round() + room.top + room.bottom;
+    let w = MENU_W.round() + 2.0 * room.side;
 
     let x = req.trigger.x.round() as i32;
     let y = req.trigger.y.round() as i32;
@@ -224,15 +291,24 @@ pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenReques
     use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
         Anchor, Gravity,
     };
+    // The new look's popup has a room for the shadow, not the same over the
+    // menu as under it, and is not told which way it opened. So it does not
+    // turn over near the screen's end: it slides up until it and the shadow
+    // fit, over its field if there is no other place, as a pop-up menu does.
+    let (offset, constraint_adjustment) = if nevoa() {
+        ((room.side as i32, (FIELD_GAP - room.top) as i32), 3)
+    } else {
+        ((0, FIELD_GAP as i32), 15)
+    };
     let positioner = SctkPositioner {
         size: Some((w as u32, h as u32)),
         size_limits: Limits::NONE.min_width(w).max_width(w).min_height(h).max_height(h),
         anchor_rect: Rectangle { x, y, width: tw, height: th },
         anchor: Anchor::BottomRight,
         gravity: Gravity::BottomLeft,
-        offset: (0, 6),
-        // Slide X/Y + Flip X/Y (xdg_positioner::ConstraintAdjustment bitmask = 15).
-        constraint_adjustment: 15,
+        offset,
+        // xdg_positioner::ConstraintAdjustment: 3 is Slide X/Y, 15 those and Flip X/Y.
+        constraint_adjustment,
         reactive: true,
     };
 
@@ -258,11 +334,35 @@ pub fn popup_view<'a, M: Clone + 'static>(
     popup_opacity: Option<f32>,
     on_hover: impl Fn(Option<usize>) -> M + 'a,
     on_pick: impl Fn(usize) -> M + 'a,
+    on_close: M,
 ) -> Element<'a, M> {
+    if nevoa() {
+        use lume_ui::shell::menu::{item, menu};
+        // On the popups' material, at the theme's tone, where there is one.
+        let p = look.palette.with_popup_material(popup_opacity);
+        let p = if popup_opacity.is_some() { p.popup_look(p.popup_tone()).on_sheet() } else { p };
+        let lines = state.labels.iter().enumerate();
+        let lines = lines.map(|(i, label)| item(label.as_str(), on_pick(i)).checked(state.selected == Some(i)).into()).collect();
+        let list = menu(lines, p)
+            .width(Length::Fill)
+            .tall()
+            .marks_left()
+            .scroll(MAX_MENU_H - 2.0 * Menu::now().pad)
+            .scroll_id(state.scroll_id.clone())
+            .lit(state.hovered);
+        let (gone, same) = (on_hover(None), on_hover(state.hovered));
+        // A click between the menu's edge and its rows is the menu's, and does
+        // nothing; one on the shadow is one outside.
+        let list = widget::mouse_area(list.on_pointer(move |i| on_hover(Some(i)))).on_exit(gone).on_press(same);
+        let room = Menu::room();
+        let list = widget::container(list).padding(Padding { top: room.top, right: room.side, bottom: room.bottom, left: room.side });
+        return widget::mouse_area(list).on_press(on_close).into();
+    }
     let dark = look.dark;
     // On the popups' material (F70), the card lume-comp works its glass out for.
     let surface = lume_ui::palette::PopupSurface::new(dark, shell_opacity, blur_enabled).under_material(popup_opacity);
     let menu_bg = surface.bg;
+    let menu = Menu::now();
     let menu_edge = if dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.16)
     } else {
@@ -311,13 +411,13 @@ pub fn popup_view<'a, M: Clone + 'static>(
 
         let plate = widget::container(line)
             .width(Length::Fill)
-            .height(ROW_H)
+            .height(menu.row_h)
             .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 8.0 })
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| {
                 cosmic::iced::widget::container::Style {
                     background: is_hovered.then_some(Background::Color(row_hover_bg)),
-                    border: Border { radius: ROW_RADIUS.into(), ..Default::default() },
+                    border: Border { radius: menu.row_radius.into(), ..Default::default() },
                     ..Default::default()
                 }
             })));
@@ -332,13 +432,10 @@ pub fn popup_view<'a, M: Clone + 'static>(
     }
 
     let list_col: Element<'a, M> = widget::column::with_children(rows)
-        .spacing(ROW_GAP)
+        .spacing(menu.gap)
         .width(Length::Fill)
         .into();
-    let step = ROW_H + ROW_GAP;
-    let content_h = if state.labels.is_empty() { 0.0 } else { state.labels.len() as f32 * step - ROW_GAP };
-    let total_h = content_h + 2.0 * MENU_PAD;
-    let body: Element<'a, M> = if total_h > MAX_MENU_H {
+    let body: Element<'a, M> = if menu.rows_h(state.labels.len()) + 2.0 * menu.pad > MAX_MENU_H {
         fast_wheel(list_col).id(state.scroll_id.clone()).height(Length::Fill).into()
     } else {
         list_col
@@ -347,7 +444,7 @@ pub fn popup_view<'a, M: Clone + 'static>(
     let inner = widget::container(body)
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(MENU_PAD)
+        .padding(menu.pad)
         .clip(true);
 
     widget::mouse_area(
@@ -358,7 +455,7 @@ pub fn popup_view<'a, M: Clone + 'static>(
                 cosmic::iced::widget::container::Style {
                     background: Some(Background::Color(menu_bg)),
                     text_color: Some(fg),
-                    border: Border { radius: MENU_RADIUS.into(), width: 1.0, color: menu_edge },
+                    border: Border { radius: menu.radius.into(), width: 1.0, color: menu_edge },
                     ..Default::default()
                 }
             }))),
@@ -383,6 +480,20 @@ where
         .and_then(|i| labels.get(i))
         .map(String::as_str)
         .unwrap_or(if icons.is_some() { "" } else { "—" });
+
+    if nevoa() {
+        // The message is only what makes the field one that can be pressed:
+        // `LumeSelect` takes the press before it.
+        let press = || on_select(selected.unwrap_or(0));
+        let field = |open: bool| -> Element<'a, M> {
+            let says = current_label.to_string();
+            let icon = icons.and_then(|icons| selected.and_then(|i| icons.get(i).cloned()));
+            let icon = icon.map(|icon| widget::icon(icon).size(18).into());
+            lume_ui::shell::select::with_icon(icon, says, open, Some(press()), Length::Shrink, look.palette)
+        };
+        let (trigger, open) = (field(false), Some(field(true)));
+        return Element::new(LumeSelect { trigger, open, labels, selected, on_select: Box::new(on_select), look: *look });
+    }
 
     let mut trigger_parts: Vec<Element<'a, M>> = Vec::with_capacity(3);
     if let Some(ic_slice) = icons {
@@ -412,6 +523,7 @@ where
 
     Element::new(LumeSelect {
         trigger,
+        open: None,
         labels,
         selected,
         on_select: Box::new(on_select),
@@ -458,6 +570,9 @@ impl Default for State {
 
 struct LumeSelect<'a, M> {
     trigger: Element<'a, M>,
+    /// The same field while its list is open, when it is drawn whole for it
+    /// (which list is open is not known when the page is built).
+    open: Option<Element<'a, M>>,
     labels: Vec<String>,
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> M>,
@@ -478,14 +593,19 @@ impl<'a, M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Lume
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.trigger)]
+        std::iter::once(&self.trigger).chain(&self.open).map(Tree::new).collect()
     }
 
     fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.trigger));
+        let mut fields: Vec<_> = std::iter::once(&mut self.trigger).chain(&mut self.open).collect();
+        tree.diff_children(&mut fields);
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        if let Some(open) = &mut self.open {
+            // Of the size of the closed one, whose place it takes.
+            open.as_widget_mut().layout(&mut tree.children[1], renderer, limits);
+        }
         self.trigger.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
     }
 
@@ -502,6 +622,11 @@ impl<'a, M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Lume
         let state = tree.state.downcast_ref::<State>();
         let is_open = ACTIVE_SELECT_ID.load(Ordering::Relaxed) == state.id;
         let bounds = layout.bounds();
+        if let Some(open) = &self.open {
+            let (field, tree) = if is_open { (open, &tree.children[1]) } else { (&self.trigger, &tree.children[0]) };
+            field.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            return;
+        }
         if cursor.is_over(bounds) || is_open {
             let hover_bg = if self.look.dark {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.06)
@@ -631,6 +756,45 @@ mod tests {
                 selected: Some(0),
             },
         )
+    }
+
+    #[test]
+    fn a_menu_is_as_tall_as_its_rows_until_it_scrolls() {
+        let menu = Menu::now();
+        assert_eq!(menu.height(0), menu.row_h + 2.0 * menu.pad);
+        assert_eq!(menu.height(3), 3.0 * menu.row_h + 2.0 * menu.gap + 2.0 * menu.pad);
+        assert_eq!(menu.height(40), MAX_MENU_H);
+        // The last row, chosen, is in view.
+        let last = menu.rows_h(40);
+        assert_eq!(scroll_offset_for(39, 40), last - (MAX_MENU_H - 2.0 * menu.pad));
+        assert_eq!(scroll_offset_for(2, 3), 0.0);
+    }
+
+    /// The compositor turns the anchor over and not the offset.
+    #[test]
+    fn a_menu_is_under_its_field_and_only_slides() {
+        let trigger = Rectangle { x: 700.0, y: 400.0, width: 120.0, height: 30.0 };
+        let req = OpenRequest { select_id: 1, trigger, labels: vec!["a".into(), "b".into()], selected: None };
+        let at = popup_settings(window::Id::unique(), window::Id::unique(), &req).positioner;
+        // The anchor is the field, which is never past the window.
+        assert_eq!(at.anchor_rect, Rectangle { x: 700, y: 400, width: 120, height: 30 });
+        if !nevoa() {
+            assert_eq!((at.offset, at.constraint_adjustment), ((0, 6), 15), "today's");
+            return;
+        }
+        let room = Menu::room();
+        assert_eq!(430.0 + at.offset.1 as f32 + room.top, 430.0 + FIELD_GAP);
+        // Its right side is the field's.
+        assert_eq!(820.0 + at.offset.0 as f32 - room.side, 820.0);
+        // Turned over, the room of one side would be the other's.
+        assert_eq!(at.constraint_adjustment, 3);
+    }
+
+    #[test]
+    fn the_second_click_of_a_double_one_picks_nothing() {
+        let pop = sample_popup();
+        assert_eq!(pop.takes_clicks(pop.opened + Duration::from_millis(200)), !nevoa());
+        assert!(pop.takes_clicks(pop.opened + Duration::from_millis(500)));
     }
 
     #[test]

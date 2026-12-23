@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
-use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::{Alignment, Border, Color, ContentFit, Length, Padding, Subscription};
 use cosmic::widget::{self, container, text};
 use lume_shell_core::clipsync;
@@ -18,6 +18,8 @@ use lume_ui::text::Style;
 use super::kit::{self, PAD, nevoa};
 use super::{Cx, Screen, Shared, Surface};
 
+/// What does not fit on its line ends in "…".
+const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 /// Icon/thumbnail column width shared by Devices and History (`ClipsyncView.qml`).
 const SLOT: f32 = 30.0;
 /// Circular icon disc diameter (`MenuIconDisc.qml`).
@@ -288,7 +290,7 @@ impl Surface for Clipsync {
             container(
                 text(self.status_line())
                     .size(lume_ui::text::px(12.0))
-                    .wrapping(Wrapping::None)
+                    .ellipsize(ONE_LINE)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
             .padding([0, PAD as u16])
@@ -442,12 +444,12 @@ fn device_row(look: &crate::Look, id: &str, sync_on: bool, on: bool, animations:
         widget::column::with_children(vec![
             text(clipsync::name_of(id).to_string())
                 .size(lume_ui::text::px(13.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg))
                 .into(),
             text(subtitle)
                 .size(lume_ui::text::px(11.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
         ]),
@@ -500,12 +502,12 @@ fn history_row(
         widget::column::with_children(vec![
             text(primary_text(item))
                 .size(lume_ui::text::px(13.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg))
                 .into(),
             text(secondary_text(item, now))
                 .size(lume_ui::text::px(11.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
         ]),

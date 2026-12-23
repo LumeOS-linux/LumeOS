@@ -1068,13 +1068,13 @@ fn list<'a>(
             .height(row_h - layout.row_gap)
             .padding([0.0, ROW_PAD_X])
             .class(item_class(selected, ROW_RADIUS))
-            .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+            .on_press_maybe(renaming.is_none().then_some(Message::Click(crate::tab::key(item).into_owned())));
         let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, ROW_RADIUS);
         // The gap between rows (Nautilus's border-spacing) is half above
         // and half below each row, inside its pitch.
         let button = widget::container(button).height(row_h).padding([layout.row_gap / 2.0, 0.0]);
         let mut entry: Element<'a, Message> = cosmic_files::mouse_area::MouseArea::new(button)
-            .on_right_press(move |point| Message::ContextItem(pos, point))
+            .on_right_press(move |point| Message::ContextItem(crate::tab::key(item).into_owned(), point))
             .on_right_press_window_position()
             .into();
         if let Some(now) = now
@@ -1198,10 +1198,10 @@ fn grid<'a>(
                 .width(cell_w)
                 .padding([GRID_CELL_PAD - crate::icons::MARGIN, GRID_CELL_PAD, GRID_CELL_PAD, GRID_CELL_PAD])
                 .class(item_class(selected, GRID_RADIUS))
-                .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+                .on_press_maybe(renaming.is_none().then_some(Message::Click(crate::tab::key(item).into_owned())));
             let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, GRID_RADIUS);
             let cell = cosmic_files::mouse_area::MouseArea::new(button)
-                .on_right_press(move |point| Message::ContextItem(pos, point))
+                .on_right_press(move |point| Message::ContextItem(crate::tab::key(item).into_owned(), point))
                 .on_right_press_window_position();
             row = row.push(widget::container(cell).width(column_w).height(cell_h).padding([0.0, 0.0, 0.0, beside]));
         }
@@ -1592,7 +1592,7 @@ fn file_drag<'a>(
         payload: Box::new(move |path| {
             let pos = tab.position_of(path)?;
             let positions: Vec<usize> =
-                if tab.selected.contains(&pos) { tab.selected.iter().copied().collect() } else { vec![pos] };
+                if tab.selected.contains(&pos) { tab.selected_places().collect() } else { vec![pos] };
             // The pressed one first: it is the icon in front.
             let order: Vec<usize> = std::iter::once(pos).chain(positions.iter().copied().filter(|&p| p != pos)).collect();
             let paths: Vec<std::path::PathBuf> = order.iter().filter_map(|&p| tab.path_at(p)).collect();
