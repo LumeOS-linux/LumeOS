@@ -1507,7 +1507,8 @@ fn format_item_modified(item: &Item) -> String {
     let Some(modified) = item.metadata.modified() else {
         return String::new();
     };
-    crate::dates::relative(modified, std::time::SystemTime::now())
+    // In full: of two of last week, which is the newer is what is asked.
+    crate::dates::full(modified)
 }
 
 fn item_summary<'a>(heading: &'a str, item: &'a Item, modified: &'a str) -> Element<'a, Message> {
