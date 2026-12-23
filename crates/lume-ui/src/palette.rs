@@ -1737,9 +1737,9 @@ mod popup_material {
     #[test]
     fn conta_do_destaque() {
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
-        for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE)] {
+        for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xD6, 0x0A), Color::from_rgb8(0x22, 0x22, 0x22)] {
             for dark in [true, false] {
-                for op in [0.92, 0.86, 0.70, 0.50_f32] {
+                for op in [0.92, 0.86, 0.70, 0.65, 0.60, 0.50_f32] {
                     let base = Palette::of(&set, dark, accent, 1.0, true);
                     let sheet = base.with_popup_material(Some(op)).popup_look_of(&set, base.popup_tone()).on_sheet();
                     let gray = set.popup_glass.gray.get(dark) / 255.0;
@@ -1770,8 +1770,8 @@ mod popup_material {
                             let hex = |c: Color| { let [r, g, b, _] = c.into_rgba8(); format!("{r:02X}{g:02X}{b:02X}") };
                             let flag = if on(0.0, now) < least || on(1.0, now) < least { "FALHA" } else if worst(now) < least { "FALHA NO MEIO" } else { "ok" };
                             println!(
-                                "CONTA|{}|{op:.2}|{name}|{what}|{}|branco {:.2}|preto {:.2}|pior {:.2}|min {least}|{flag}|rumo a tinta {}|branco {:.2}|preto {:.2}|pior {:.2}|tinta {:.2}/{:.2}",
-                                if dark { "escuro" } else { "claro" }, hex(now), on(1.0, now), on(0.0, now), worst(now),
+                                "CONTA|{}|{}|{op:.2}|{name}|{what}|{}|branco {:.2}|preto {:.2}|pior {:.2}|min {least}|{flag}|rumo a tinta {}|branco {:.2}|preto {:.2}|pior {:.2}|tinta {:.2}/{:.2}",
+                                hex(accent), if dark { "escuro" } else { "claro" }, hex(now), on(1.0, now), on(0.0, now), worst(now),
                                 hex(then), on(1.0, then), on(0.0, then), worst(then), on(1.0, p.fg), on(0.0, p.fg)
                             );
                         }
