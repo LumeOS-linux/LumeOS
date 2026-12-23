@@ -3,6 +3,12 @@
 //! it. The values are `[window]` and the palette's `window`; in the set
 //! `hoje` the bar is [`crate::header_bar_framed`], with the lights.
 //!
+//! The four round buttons are in one place in every window, ours and those the
+//! compositor makes the bar of: their centres `bar_h / 2` from the top. The bar
+//! is of the page, and one with controls (`bar_h_tools`) is taller only under
+//! them. A sidebar goes to the top of the window, under the bar's beginning:
+//! [`Bar::side`].
+//!
 //! ```ignore
 //! window::bar(self.lights, palette, Message::Frame).title("Calculator").end(history).view()
 //! // Message::Frame(e): window::Event::Lights goes to `self.lights.update`,
@@ -60,8 +66,13 @@ pub enum Event {
     Zoom,
 }
 
-/// How tall the bar is, for what an app puts by it.
+/// How tall a bar with controls or tabs is, for what an app puts by it.
 pub fn height() -> f32 {
+    tokens::now().window.bar_h_tools
+}
+
+/// The same of one with a title and no more.
+pub fn plain_height() -> f32 {
     tokens::now().window.bar_h
 }
 
@@ -73,6 +84,8 @@ pub fn bar<'a, M: Clone + 'static>(state: lights::State, palette: Palette, on: i
         on: Box::new(on),
         buttons: &Light::ALL,
         maximized: false,
+        side: 0.0,
+        inset: tokens::now().window.title_x,
         title: None,
         tabs: None,
         start: Vec::new(),
@@ -88,6 +101,8 @@ pub struct Bar<'a, M> {
     on: Box<dyn Fn(Event) -> M + 'a>,
     buttons: &'a [Light],
     maximized: bool,
+    side: f32,
+    inset: f32,
     title: Option<Cow<'a, str>>,
     tabs: Option<Element<'a, M>>,
     start: Vec<Element<'a, M>>,
@@ -105,6 +120,24 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
     #[must_use]
     pub fn tabs(mut self, tabs: impl Into<Element<'a, M>>) -> Self {
         self.tabs = Some(tabs.into());
+        self
+    }
+
+    /// The window has a sidebar this wide: the bar is of its glass as far as
+    /// it goes, with the window's menu and what comes before the title, and of
+    /// the page past it. The sidebar is declared too, and so wide
+    /// ([`sidebar::declare`]). What is put at the [`Bar::start`] is on that
+    /// glass, and takes [`sidebar::on_glass`]; the rest is on the page.
+    #[must_use]
+    pub fn side(mut self, width: f32) -> Self {
+        self.side = width.max(0.0);
+        self
+    }
+
+    /// Where the title begins past the sidebar: where the page's words do.
+    #[must_use]
+    pub fn inset(mut self, x: f32) -> Self {
+        self.inset = x;
         self
     }
 
@@ -155,11 +188,17 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             let menu = lights::window_menu_button(p.dark, menu);
             return crate::header_bar_framed(lights, controls(self.start), center, controls(self.end), menu, drag, zoom);
         }
-        let tone = sidebar::sheet(&p, self.state.active);
-        let p = sidebar::over_glass(&p, tone);
-        let ink = if self.state.active { p.fg } else { p.fg_subtle };
-        let mut items = vec![disc_button(MENU, "Window Menu", ink, Veils::of(&p, None), &p, menu)];
-        items.extend(self.start);
+        let active = self.state.active;
+        let ink = if active { p.fg } else { p.fg_subtle };
+        // The sidebar's part of the bar, and what is written on it.
+        let glass = sidebar::sheet(&p, active);
+        let over = if self.side > 0.0 { sidebar::over_glass(&p, glass) } else { p };
+        let tall = self.tabs.is_some() || !self.start.is_empty() || !self.end.is_empty();
+        let high = if tall { t.bar_h_tools } else { t.bar_h };
+        let row = |of: Vec<Element<'a, M>>| widget::row::with_children(of).spacing(t.gap).height(t.bar_h).align_y(Alignment::Center);
+
+        let mut lead = vec![frame_button(MENU, "Window Menu", End::Left, &over, active, None, menu)];
+        lead.extend(self.start);
         let middle: Element<'a, M> = match (self.tabs, self.title) {
             (Some(tabs), _) => tabs,
             (None, Some(title)) => text::styled(title, Style::Title3, true)
@@ -170,27 +209,47 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             (None, None) => widget::Space::new().into(),
         };
         // It has the room there is; the rest of it moves the window.
-        items.push(widget::container(middle).width(Length::Fill).center_y(Length::Fill).clip(true).into());
-        items.extend(self.end);
-        let buttons = in_order(self.buttons).map(|light| {
+        let middle = widget::container(middle).width(Length::Fill).center_y(Length::Fill).clip(true);
+        let of: Vec<Light> = in_order(self.buttons).collect();
+        let last = of.len().saturating_sub(1);
+        let buttons = of.iter().enumerate().map(|(i, &light)| {
             let (glyph, name) = match light {
                 Light::Minimize => (MINIMIZE, "Minimize"),
                 Light::Zoom if self.maximized => (RESTORE, "Restore"),
                 Light::Zoom => (MAXIMIZE, "Maximize"),
                 Light::Close => (CLOSE, "Close"),
             };
-            disc_button(glyph, name, ink, Veils::of(&p, Some(light)), &p, on(Event::Lights(lights::Event::Press(light))))
+            let end = if i == last { End::Right } else { End::None };
+            frame_button(glyph, name, end, &p, active, Some(light), on(Event::Lights(lights::Event::Press(light))))
         });
-        items.push(widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>()).into());
-        let row = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
-        let bar = widget::container(row).padding([0.0, t.pad_x]).width(Length::Fill).height(t.bar_h).class(
-            cosmic::style::Container::Custom(Box::new(move |_| widget::container::Style {
-                background: Some(Background::Color(tone)),
-                text_color: Some(ink),
-                icon_color: Some(ink),
-                ..Default::default()
-            })),
-        );
+        let buttons = widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>()).into();
+        let mut rest = vec![middle.into()];
+        rest.extend(self.end);
+        rest.push(buttons);
+
+        let on = |content: Element<'a, M>, plate: Color, ink: Color| {
+            widget::container(content).height(high).clip(true).class(cosmic::style::Container::Custom(Box::new(move |_| {
+                widget::container::Style {
+                    background: Some(Background::Color(plate)),
+                    text_color: Some(ink),
+                    icon_color: Some(ink),
+                    ..Default::default()
+                }
+            })))
+        };
+        let page = p.window.page;
+        let bar: Element<'a, M> = if self.side > 0.0 {
+            // The line between the sidebar and the page goes on to the top.
+            let title_x = self.inset.max(t.title_min_x - self.side) - 1.0;
+            let rest = row(rest).padding(Padding { left: title_x, ..Padding::ZERO });
+            let rest = on(rest.into(), page, ink).width(Length::Fill);
+            let rest = on(rest.into(), atop(p.control.line, page), ink).padding(Padding { left: 1.0, ..Padding::ZERO }).width(Length::Fill);
+            let lead = on(row(lead).into(), glass, if active { over.fg } else { over.fg_subtle }).width(self.side);
+            widget::row::with_children(vec![lead.into(), rest.into()]).into()
+        } else {
+            lead.extend(rest);
+            on(row(lead).into(), page, ink).width(Length::Fill).into()
+        };
         unified::strip(bar, drag, zoom)
     }
 }
@@ -205,6 +264,14 @@ impl<'a, M: Clone + 'static> From<Bar<'a, M>> for Element<'a, M> {
 /// that closes in the corner.
 fn in_order(of: &[Light]) -> impl Iterator<Item = Light> + '_ {
     [Light::Minimize, Light::Zoom, Light::Close].into_iter().filter(move |l| of.contains(l))
+}
+
+/// The end of the bar a button is at: it is pressed from the window's edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Left,
+    Right,
+    None,
 }
 
 /// A button's disc under the pointer and pressed, and its glyph then.
@@ -222,7 +289,7 @@ impl Veils {
         if light == Some(Light::Close) {
             Veils { hover: w.close_hover, pressed: w.close_pressed, ink: Some(w.on_close) }
         } else {
-            Veils { hover: p.control.fill_2, pressed: w.pressed, ink: None }
+            Veils { hover: w.disc_hover, pressed: w.disc_pressed, ink: None }
         }
     }
 
@@ -234,29 +301,83 @@ impl Veils {
     }
 }
 
-/// A control of the app's own in the bar, as the window's buttons are:
-/// `glyph` is a symbolic icon, and `name` what it does, for who hears the
-/// screen and in the tip under the pointer.
+/// A control of the app's own in the bar: `glyph` is a symbolic icon, and
+/// `name` what it does, for who hears the screen and in the tip under the
+/// pointer. `palette` is that of what it is on: [`sidebar::on_glass`] over a
+/// sidebar.
 pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl Into<Cow<'a, str>>, open: bool, palette: Palette, on_press: M) -> Element<'a, M> {
     let set = tokens::now();
-    if !set.nevoa() {
+    let shape = Shape { reach: Size::new(set.control.height, set.control.height), plate: set.control.height, radius: set.control.radius, at: None };
+    glyph_button(glyph, set.window.tool_glyph, name.into(), open, palette, shape, on_press)
+}
+
+/// A button like the window's where there is no bar: round, and pressed from
+/// farther.
+pub fn apart<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl Into<Cow<'a, str>>, palette: Palette, on_press: M) -> Element<'a, M> {
+    let t = &tokens::now().window;
+    let shape = Shape { reach: Size::new(t.apart, t.apart), plate: t.apart_disc, radius: t.apart_disc / 2.0, at: None };
+    glyph_button(glyph, t.apart_glyph, name.into(), false, palette, shape, on_press)
+}
+
+fn glyph_button<'a, M: Clone + 'static>(
+    glyph: widget::icon::Handle,
+    size: f32,
+    name: Cow<'a, str>,
+    open: bool,
+    palette: Palette,
+    shape: Shape,
+    on_press: M,
+) -> Element<'a, M> {
+    if !tokens::now().nevoa() {
         return crate::header_button(glyph, open, on_press);
     }
-    let palette = sidebar::on_glass(&palette);
-    let icon = widget::icon::icon(glyph).size(set.window.glyph.round() as u16);
-    let (ink, rest, veils) = if open { Veils::open(&palette) } else { (palette.fg, None, Veils::of(&palette, None)) };
-    let name = name.into();
-    let button = disc(icon.into(), name.clone(), ink, rest, veils, &palette, on_press);
+    let icon = widget::icon::icon(glyph).size(size.round() as u16);
+    let own = Veils { hover: palette.control.fill_2, pressed: palette.window.pressed, ink: None };
+    let (ink, rest, veils) = if open { Veils::open(&palette) } else { (palette.fg, None, own) };
+    let button = disc(icon.into(), name.clone(), ink, rest, veils, &palette, shape, on_press);
     if open { button } else { focus::tip(button, name, palette) }
 }
 
-fn disc_button<'a, M: Clone + 'static>(glyph: &'static [u8], name: &'static str, ink: Color, veils: Veils, p: &Palette, on_press: M) -> Element<'a, M> {
-    let size = tokens::now().window.glyph;
+/// One of the four: `p` is the palette of what it is on.
+fn frame_button<'a, M: Clone + 'static>(
+    glyph: &'static [u8],
+    name: &'static str,
+    end: End,
+    p: &Palette,
+    active: bool,
+    light: Option<Light>,
+    on_press: M,
+) -> Element<'a, M> {
+    let t = &tokens::now().window;
     // Its colour is the button's, which changes under the pointer.
     let mut icon = widget::icon::from_svg_bytes(glyph);
     icon.symbolic = true;
+    let icon = widget::icon::icon(icon).size(t.glyph.round() as u16);
+    let (ink, rest) = if active { (p.fg, p.window.disc) } else { (p.fg_subtle, p.window.disc_off) };
+    let shape = Shape { plate: t.disc, radius: t.disc / 2.0, ..target(t, end) };
     // The keyboard has the compositor's own for what they do.
-    stop::out(disc(widget::icon::icon(icon).size(size.round() as u16).into(), name.into(), ink, None, veils, p, on_press), p)
+    stop::out(disc(icon.into(), name.into(), ink, Some(rest), Veils::of(p, light), p, shape, on_press), p)
+}
+
+/// Where one of the four is pressed, and where in it its middle is.
+fn target(t: &lume_tokens::set::Window, end: End) -> Shape {
+    let (left, right) = match end {
+        End::Left => (t.pad_x, 0.0),
+        End::Right => (0.0, t.pad_x),
+        End::None => (0.0, 0.0),
+    };
+    let reach = Size::new(left + t.button + right, t.bar_h);
+    Shape { reach, plate: 0.0, radius: 0.0, at: Some(Point::new(left + t.button / 2.0, t.bar_h / 2.0)) }
+}
+
+/// Where a button is pressed, and what is seen of it: its middle is `at`, or
+/// that of `reach`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Shape {
+    reach: Size,
+    plate: f32,
+    radius: f32,
+    at: Option<Point>,
 }
 
 fn disc<'a, M: Clone + 'static>(
@@ -266,20 +387,20 @@ fn disc<'a, M: Clone + 'static>(
     rest: Option<Color>,
     veils: Veils,
     p: &Palette,
+    shape: Shape,
     on_press: M,
 ) -> Element<'a, M> {
-    let set = tokens::now();
-    let (t, p) = (&set.window, *p);
+    let (p, radius) = (*p, shape.radius);
     let style = move |veil: Option<Color>, ink: Color| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(Background::Color);
-        s.border_radius = (t.disc / 2.0).into();
+        s.border_radius = radius.into();
         s.text_color = Some(ink);
         s.icon_color = Some(ink);
         s
     };
     let over = veils.ink.unwrap_or(ink);
-    let button = widget::button::custom(widget::container(glyph).center(t.disc))
+    let button = widget::button::custom(widget::container(glyph).center(shape.plate))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(rest, ink)),
@@ -288,51 +409,40 @@ fn disc<'a, M: Clone + 'static>(
             pressed: Box::new(move |_, _| style(Some(veils.pressed), over)),
         })
         .on_press(on_press);
-    let button = focus::ring(focus::called(button, name), t.disc / 2.0, &p).in_bar();
-    reach(button, t.button)
+    let button = focus::ring(focus::called(button, name), radius, &p).in_bar();
+    Element::new(Reach { content: button.into(), size: shape.reach, at: shape.at })
 }
 
 /// `content` in the middle of a square of `size`, pressed from anywhere in it
-/// and drawn as large as it is: one of these buttons where there is no bar.
+/// and drawn as large as it is.
 pub fn reach<'a, M: 'a>(content: impl Into<Element<'a, M>>, size: f32) -> Element<'a, M> {
-    Element::new(Reach { content: content.into(), size })
+    Element::new(Reach { content: content.into(), size: Size::new(size, size), at: None })
 }
 
 /// The page under the bar: solid, with a line where they meet. `beside`: right
-/// of a sidebar that is on the window's tone, its corner there rounded.
+/// of a sidebar, with the line between the two.
 pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Palette) -> Element<'a, M> {
-    let set = tokens::now();
-    if !set.nevoa() {
+    if !tokens::now().nevoa() {
         return content.into();
     }
     // Laid on the page: on its own it would show what is behind the window.
     let (page, line) = (p.window.page, atop(p.control.line, p.window.page));
-    let radius = if beside { set.window.page_radius } else { 0.0 };
-    let filled = |color: Color, radius: f32| {
-        cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| widget::container::Style {
-            background: Some(Background::Color(color)),
-            border: Border { radius: [radius, 0.0, 0.0, 0.0].into(), ..Default::default() },
-            ..Default::default()
-        }))
+    let filled = |content: Element<'a, M>, color: Color| {
+        widget::container(content).width(Length::Fill).height(Length::Fill).class(cosmic::style::Container::Custom(Box::new(move |_| {
+            widget::container::Style { background: Some(Background::Color(color)), ..Default::default() }
+        })))
     };
-    let inside = widget::container(content).width(Length::Fill).height(Length::Fill).clip(true).class(filled(page, (radius - 1.0).max(0.0)));
     // The line is the plate under the page, seen above it and at its left.
-    let paged = widget::container(inside)
-        .padding(Padding { top: 1.0, left: if beside { 1.0 } else { 0.0 }, ..Padding::ZERO })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .class(filled(line, radius));
-    if !beside {
-        return paged.into();
-    }
-    // What the bar and the sidebar are on goes on round its corner.
-    widget::container(paged).width(Length::Fill).height(Length::Fill).class(filled(sidebar::sheet_declared(p), 0.0)).into()
+    let inside = filled(content.into(), page).clip(true);
+    filled(inside.into(), line).padding(Padding { top: 1.0, left: if beside { 1.0 } else { 0.0 }, ..Padding::ZERO }).into()
 }
 
-/// `content` in the middle of a square of `size`, pressed from anywhere in it.
+/// `content` with its middle `at`, or in that of `size`, pressed from anywhere
+/// in it.
 struct Reach<'a, M> {
     content: Element<'a, M>,
-    size: f32,
+    size: Size,
+    at: Option<Point>,
 }
 
 /// The pointer as the content has it: over it, wherever it is in `reach`.
@@ -350,15 +460,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reach<'_, M> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+        Size::new(Length::Fixed(self.size.width), Length::Fixed(self.size.height))
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, _: &layout::Limits) -> layout::Node {
-        let square = Size::new(self.size, self.size);
-        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, &layout::Limits::new(Size::ZERO, square));
+        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, &layout::Limits::new(Size::ZERO, self.size));
         let size = node.size();
-        let at = Point::new((self.size - size.width) / 2.0, (self.size - size.height) / 2.0);
-        layout::Node::with_children(square, vec![node.move_to(at)])
+        let middle = self.at.unwrap_or(Point::new(self.size.width / 2.0, self.size.height / 2.0));
+        let at = Point::new(middle.x - size.width / 2.0, middle.y - size.height / 2.0);
+        layout::Node::with_children(self.size, vec![node.move_to(at)])
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
@@ -445,7 +555,27 @@ mod tests {
         for visual in ["hoje", "nevoa"] {
             let t = set(visual).window;
             assert!(t.disc <= t.button && t.button <= t.bar_h && t.glyph <= t.disc, "{visual}");
+            assert!(t.bar_h <= t.bar_h_tools && t.apart_disc <= t.apart, "{visual}");
         }
+    }
+
+    /// The compositor's bar has them there too.
+    #[test]
+    fn the_four_buttons_are_where_they_are_in_every_window() {
+        let set = set("nevoa");
+        let t = &set.window;
+        let (menu, zoom, close) = (target(t, End::Left), target(t, End::None), target(t, End::Right));
+        assert_eq!((menu.reach, menu.at), (Size::new(33.0, 34.0), Some(Point::new(17.0, 17.0))));
+        let from_right = |before: f32, s: Shape| before + s.reach.width - s.at.unwrap().x;
+        assert_eq!(from_right(0.0, close), 17.0);
+        assert_eq!(from_right(close.reach.width, zoom), 49.0);
+        assert_eq!(from_right(close.reach.width + zoom.reach.width, zoom), 81.0);
+        // Two arrows, and the title after them.
+        let arrows = menu.reach.width + t.gap;
+        assert_eq!((arrows, arrows + 2.0 * set.control.height + 2.0 + t.gap), (41.0, t.title_min_x));
+        // A control as tall as the bar's middle allows, whole in the bar.
+        let (over, under) = (t.bar_h / 2.0 - set.control.height / 2.0, t.bar_h / 2.0 + set.control.height / 2.0);
+        assert!(over >= 2.0 && under + 4.0 <= t.bar_h_tools);
     }
 
     #[test]
@@ -474,6 +604,9 @@ mod tests {
             let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
             let bar = p.window.page;
             assert_eq!(bar.a, 1.0);
+            for (rest, ink) in [(p.window.disc, p.fg), (p.window.disc_off, p.fg_subtle)] {
+                assert!(contrast(ink, over(bar, rest, rest.a)) >= 4.5, "dark {dark}, at rest");
+            }
             for light in [None, Some(Light::Minimize), Some(Light::Close)] {
                 let v = Veils::of(&p, light);
                 for veil in [v.hover, v.pressed] {

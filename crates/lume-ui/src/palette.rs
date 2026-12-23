@@ -379,8 +379,14 @@ pub struct AvatarColors {
 pub struct WindowColors {
     /// Opaque: the page, and the bar.
     pub page: Color,
-    /// A button's disc when pressed; the one that closes under the pointer
-    /// and pressed, and its × then.
+    /// A button's disc: at rest, under the pointer, pressed, and at rest in a
+    /// window that has not the focus.
+    pub disc: Color,
+    pub disc_hover: Color,
+    pub disc_pressed: Color,
+    pub disc_off: Color,
+    /// Of an app's own control in the bar, pressed; the disc of the one that
+    /// closes under the pointer and pressed, and its × then.
     pub pressed: Color,
     pub close_hover: Color,
     pub close_pressed: Color,
@@ -578,6 +584,10 @@ impl Palette {
             },
             window: WindowColors {
                 page: paint(values.window.page),
+                disc: paint(values.window.disc),
+                disc_hover: paint(values.window.disc_hover),
+                disc_pressed: paint(values.window.disc_pressed),
+                disc_off: paint(values.window.disc_off),
                 pressed: paint(values.window.pressed),
                 close_hover: paint(values.window.close_hover),
                 close_pressed: paint(values.window.close_pressed),
@@ -1463,8 +1473,11 @@ impl Palette {
         for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.row_on, &mut c.row_on_hover, &mut c.row_on_pressed, &mut c.track, &mut c.thumb, &mut c.chosen] {
             *plate = was.weakened(*plate, READS);
         }
-        // Only a glyph is on this one.
-        self.window.pressed = was.weakened(self.window.pressed, SEEN);
+        // Only a glyph is on these.
+        let w = &mut self.window;
+        for plate in [&mut w.pressed, &mut w.disc, &mut w.disc_hover, &mut w.disc_pressed, &mut w.disc_off] {
+            *plate = was.weakened(*plate, SEEN);
+        }
         let plain = |ink: Color| was.on_plates(ink, grounds, READS, false);
         self.fg_subtle = plain(self.fg_subtle);
         self.control.ink_3 = plain(self.control.ink_3);

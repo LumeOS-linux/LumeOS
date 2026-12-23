@@ -275,7 +275,7 @@ impl App {
 
     /// How round the page's corner beside the sessions is, inside its line.
     fn corner(&self) -> f32 {
-        if self.side() { tokens::now().window.page_radius - 1.0 } else { 0.0 }
+        if self.side() { (tokens::now().window.page_radius - 1.0).max(0.0) } else { 0.0 }
     }
 
     /// The corner of the terminal in `pane`, or of its header: only the one in
@@ -781,9 +781,9 @@ impl App {
         let pages = segmented(pages.into(), p).icons(vec![icons::half(), icons::prefs(), crate::menu::icon_keyboard()]);
         let head = widget::row::with_children(vec![
             // As wide as the button at the other end.
-            widget::Space::new().width(set.button).into(),
+            widget::Space::new().width(set.apart).into(),
             container(pages).center_x(Length::Fill).into(),
-            window::control(icons::close(), "Close", false, p, send(PrefsMsg::Close)),
+            window::apart(icons::close(), "Close", p, send(PrefsMsg::Close)),
         ])
         .align_y(Alignment::Center);
         let head = container(head).center_y(PREFS_HEAD - 1.0).padding([0.0, set.pad_x]);
