@@ -755,7 +755,7 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow {
+pub(crate) fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow {
     if t <= 0.0 {
         return a;
     }
