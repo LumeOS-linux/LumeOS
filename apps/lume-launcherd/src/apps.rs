@@ -14,6 +14,7 @@ use std::time::{Instant, SystemTime};
 
 use crate::usage::Usage;
 use crate::util::{collate, fold, freq_boost, initials, subseq, word_starts};
+use crate::windows::Program;
 
 /// A surface of the shell with no .desktop (the Settings panel). The shell
 /// registers its list; the default is the one it shipped with.
@@ -419,6 +420,18 @@ impl Apps {
         self.cands.len()
     }
 
+    /// The program whose windows are of `class`: the one whose entry says so,
+    /// or that has it for an id.
+    pub fn of_class(&self, class: &str) -> Option<Program> {
+        if class.is_empty() {
+            return None;
+        }
+        let says = |c: &&Cand| c.wm_class.eq_ignore_ascii_case(class);
+        let is = |c: &&Cand| c.id.eq_ignore_ascii_case(class);
+        let c = self.cands.iter().find(is).or_else(|| self.cands.iter().find(says))?;
+        Some(Program { name: c.name.clone(), icon_file: self.icon_files.get(c.icon_name()).cloned() })
+    }
+
     pub fn results(&self, query: &str, usage: &Usage) -> Vec<Value> {
         let q = fold(query.trim());
         let boost: Vec<f64> =
@@ -472,6 +485,33 @@ impl Apps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_s_class_is_a_program_s_id_or_what_its_entry_says() {
+        let cand = |id: &str, name: &str, wm_class: &str| Cand {
+            ukey: id.into(), id: id.into(), name: name.into(), generic: String::new(), comment: String::new(),
+            icon: format!("{id}-icon"), categories: Vec::new(), wm_class: wm_class.into(), desktop_file: String::new(),
+            name_f: String::new(), generic_f: String::new(), comment_f: String::new(), kw_f: String::new(), shell: None,
+        };
+        let apps = Apps {
+            cands: vec![
+                cand("a.web.app", "A web app", "firefox"),
+                cand("firefox", "Firefox", "firefox"),
+                cand("code-oss", "Code", "Code"),
+            ],
+            shell_entries: Vec::new(),
+            stamp: Vec::new(),
+            checked: Instant::now(),
+            generation: 0,
+            icon_files: HashMap::from([("firefox-icon".into(), "/f.png".into())]),
+        };
+        let of = |class: &str| apps.of_class(class).map(|p| (p.name, p.icon_file));
+        assert_eq!(of("Firefox"), Some(("Firefox".into(), Some("/f.png".into()))));
+        assert_eq!(of("code"), Some(("Code".into(), None)));
+        // An entry that says none is not every window's without a class.
+        assert_eq!(of(""), None);
+        assert_eq!(of("another"), None);
+    }
 
     #[test]
     fn visible_in_desktops_respects_not_show_in_and_only_show_in() {
