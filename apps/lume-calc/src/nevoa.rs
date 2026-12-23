@@ -1,0 +1,351 @@
+//! The calculator in the new look (the set `nevoa` of the tokens): a bar with
+//! the window's buttons at its right end, the modes in it, and keys that are
+//! rounded rectangles as wide and as tall as the window leaves them. What it
+//! does is main.rs's; here is only how it is drawn, and [`on`], the one place
+//! that asks which look it is. In `hoje` nothing of this is called.
+
+use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{Alignment, Background, Color, Length, Padding, Pixels, Size};
+use cosmic::widget::{self, container};
+use lume_ui::palette::{Palette, accent_text};
+use lume_ui::shell::button::{self, Kind, Look};
+use lume_ui::shell::segmented::segmented;
+use lume_ui::shell::window;
+use lume_ui::symbol::{Symbol, sym, symbol};
+use lume_ui::text::{self, Style};
+use lume_ui::tokens;
+
+use crate::{App, BASIC, BASIC_COLS, DISPLAY_H, DISPLAY_TOP, FIGURES_H, FUNCTIONS, HISTORY_W, Key_, LINE_H, Message, PAD, Pad, ROWS, Role, SCIENTIFIC_COLS, TEXT_IN, cols, plate};
+
+/// Whether this is the look in use.
+pub fn on() -> bool {
+    tokens::now().nevoa()
+}
+
+const GAP: f32 = 8.0;
+/// The line between the bar and the page.
+const RULE: f32 = 1.0;
+/// The window as it opens, as wide as ever; the shortest one.
+pub const HEIGHT: f32 = 529.0;
+pub const MIN_HEIGHT: f32 = 396.0;
+const KEY_MIN: f32 = 25.0;
+const KEY_MAX: f32 = 90.0;
+/// A key is at most this much wider than it is tall.
+const WIDEST: f32 = 1.6;
+/// A key this large, or larger, has its label whole.
+const WHOLE: Size = Size::new(60.0, 54.0);
+/// A button by the display, and its icon.
+const SMALL: f32 = 24.0;
+const SMALL_ICON: f32 = 14.0;
+/// The history's title and its button, over the history's column.
+const HISTORY_HEAD_W: f32 = 104.0;
+/// An exponent: how large, of its number, and how far up.
+const EXPONENT: f32 = 0.62;
+const EXPONENT_UP: f32 = 0.41;
+
+/// The keys' size in a window of `size` with `aside` taken by the history.
+fn keys(size: Size, aside: f32, cols: usize) -> Size {
+    let fit = |room: f32, n: usize| (room - (n as f32 - 1.0) * GAP) / n as f32;
+    let h = fit(size.height - window::height() - RULE - DISPLAY_H - PAD, ROWS).clamp(KEY_MIN, KEY_MAX);
+    let w = fit(size.width - aside - 2.0 * PAD, cols).clamp(KEY_MIN, h * WIDEST);
+    Size::new(w, h)
+}
+
+/// How large a label is on a key of `size`, of its own.
+fn share(size: Size) -> f32 {
+    (size.width / WHOLE.width).min(size.height / WHOLE.height).min(1.0)
+}
+
+/// `x²` as `x` and `2`: the exponents are the font's letters, small and
+/// raised, so that all of them are as tall.
+fn exponent(label: &str) -> (String, String) {
+    let plain = |c: char| {
+        Some(match c {
+            '²' => '2',
+            'ʸ' => 'y',
+            'ˣ' => 'x',
+            '⁻' => '−',
+            '¹' => '1',
+            _ => return None,
+        })
+    };
+    let base = label.chars().take_while(|c| plain(*c).is_none()).collect();
+    (base, label.chars().filter_map(plain).collect())
+}
+
+/// A key's plate and what is written on it.
+fn face(role: Role, key: Key_, p: &Palette) -> (plate::Raised, Color) {
+    let set = tokens::now();
+    let raised = button::raised(set, p, [p.control.top, p.control.base]);
+    let radius = set.sheet.card_radius;
+    let held = [p.window.pressed; 2];
+    match role {
+        Role::Operator if key == Key_::Equals => {
+            let l = Look::new(Kind::Primary, p);
+            (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: raised, radius }, l.ink)
+        }
+        Role::Digit | Role::Operator => {
+            let l = Look::new(Kind::Neutral, p);
+            let ink = if role == Role::Operator { accent_text(p.accent, p.dark) } else { p.fg };
+            (plate::Raised { rest: l.rest, hover: l.hover, pressed: held, relief: raised, radius }, ink)
+        }
+        Role::Tool | Role::Function => {
+            let (rest, hover) = ([p.control.fill; 2], [p.control.fill_2; 2]);
+            let relief = lume_ui::relief::Relief { shadows: Default::default(), ..raised };
+            (plate::Raised { rest, hover, pressed: held, relief, radius }, p.fg)
+        }
+    }
+}
+
+/// `s` in `style`, `share` of its size.
+fn sized<'a>(s: String, style: Style, share: f32) -> text::Text<'a> {
+    text::text(s, style)
+        .size(Pixels(style.size() * share))
+        .line_height(LineHeight::Absolute(Pixels(style.line_height() * share)))
+        .wrapping(Wrapping::None)
+}
+
+fn one_line<'a>(s: &'a str, style: Style, ink: Color) -> text::Text<'a> {
+    text::text(s, style)
+        .class(cosmic::theme::Text::Color(ink))
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .width(Length::Fill)
+        .align_x(Alignment::End)
+}
+
+fn framed(event: window::Event) -> Message {
+    match event {
+        window::Event::Lights(e) => Message::Lights(e),
+        window::Event::Menu => Message::WindowMenu,
+        window::Event::Drag => Message::Drag,
+        window::Event::Zoom => Message::ToggleMaximize,
+    }
+}
+
+impl App {
+    pub fn nevoa(&self) -> Element<'_, Message> {
+        let (p, aside) = (self.look, self.history_w());
+        let key = keys(self.size, aside, cols(self.drawn.0));
+        let n = cols(self.drawn.0) as f32;
+        let across = n * key.width + (n - 1.0) * GAP;
+        let body = widget::column::with_children(vec![self.nevoa_display(across - 2.0 * TEXT_IN), self.nevoa_keys(key)]).width(across);
+        let body = container(body).center(Length::Fill).padding(Padding { bottom: PAD, ..Padding::ZERO });
+        let mut page = vec![body.into()];
+        if aside > 0.0 {
+            page.push(self.nevoa_history());
+        }
+        let page = widget::row::with_children(page).width(Length::Fill).height(Length::Fill);
+        let window = widget::column::with_children(vec![self.nevoa_bar(), window::page(page, false, &p)]);
+        container(window)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_| container::Style {
+                background: Some(Background::Color(p.window.page)),
+                text_color: Some(p.fg),
+                icon_color: Some(p.fg),
+                ..Default::default()
+            }))
+            .into()
+    }
+
+    fn nevoa_bar(&self) -> Element<'_, Message> {
+        let modes = segmented(
+            vec![("Basic".into(), !self.advanced, Message::Advanced(false)), ("Scientific".into(), self.advanced, Message::Advanced(true))],
+            self.look,
+        );
+        let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized).tabs(modes.small());
+        if self.history_w() <= 0.0 {
+            return bar.view();
+        }
+        let mut head = vec![text::headline("History").width(Length::Fill).into()];
+        if !self.history.is_empty() {
+            head.push(self.small(sym::TRASH, false, Message::ClearHistory));
+        }
+        let head = widget::row::with_children(head).align_y(Alignment::Center);
+        bar.end(container(head).padding(Padding { left: 14.0, ..Padding::ZERO }).width(HISTORY_HEAD_W)).view()
+    }
+
+    /// A button with an icon alone, flat until the pointer is on it; `on`:
+    /// what it opens is open.
+    fn small(&self, icon: Symbol, on: bool, message: Message) -> Element<'_, Message> {
+        let p = self.look;
+        let radius = tokens::now().control.radius_small;
+        let ink = if on { accent_text(p.accent, p.dark) } else { p.fg };
+        let style = move |fill: Option<Color>| widget::button::Style {
+            background: fill.map(Background::Color),
+            border_radius: radius.into(),
+            text_color: Some(ink),
+            icon_color: Some(ink),
+            ..Default::default()
+        };
+        let rest = on.then_some(p.control.chosen);
+        let icon = symbol(icon, SMALL_ICON, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(ink));
+        widget::button::custom(container(icon).center(Length::Fill))
+            .on_press(message)
+            .width(SMALL)
+            .height(SMALL)
+            .padding(0)
+            .class(cosmic::theme::Button::Custom {
+                active: Box::new(move |_, _| style(rest)),
+                disabled: Box::new(move |_| style(rest)),
+                hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
+                pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+            })
+            .into()
+    }
+
+    fn nevoa_display(&self, room: f32) -> Element<'_, Message> {
+        let p = self.look;
+        let mut line = vec![self.small(sym::CLOCK, self.history_open, Message::ToggleHistory)];
+        if !self.expression.is_empty() {
+            line.push(self.small(sym::DOC_ON_DOC, false, Message::Copy));
+        }
+        if self.drawn.0 {
+            let unit = if self.prefs.degrees { "Deg" } else { "Rad" };
+            line.push(text::emphasized(unit, Style::Subheadline).class(cosmic::theme::Text::Color(p.fg_subtle)).into());
+        }
+        // By the buttons there is less room: an error is smaller, to be read whole.
+        line.push(match &self.error {
+            Some(error) => one_line(error, Style::Body, p.danger).into(),
+            None if self.busy => one_line("…", Style::Title3, p.fg_subtle).into(),
+            None if self.fresh => one_line(&self.asked, Style::Title3, p.fg_subtle).into(),
+            None => widget::Space::new().width(Length::Fill).into(),
+        });
+        let line = widget::row::with_children(line).spacing(6).height(LINE_H).align_y(Alignment::Center);
+        let field = container(self.field_view(room, accent_text(p.accent, p.dark))).height(FIGURES_H);
+        widget::column::with_children(vec![line.into(), field.into()])
+            .padding(Padding { top: DISPLAY_TOP, right: TEXT_IN, bottom: 0.0, left: TEXT_IN })
+            .height(DISPLAY_H)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn nevoa_keys(&self, size: Size) -> Element<'_, Message> {
+        let rows = (0..ROWS).map(|row| {
+            let functions = FUNCTIONS.chunks(SCIENTIFIC_COLS - BASIC_COLS).nth(row).filter(|_| self.drawn.0);
+            let basic = BASIC.chunks(BASIC_COLS).nth(row);
+            let keys = functions.into_iter().chain(basic).flatten().map(|pad| self.nevoa_key(pad, size));
+            widget::row::with_children(keys.collect::<Vec<_>>()).spacing(GAP).into()
+        });
+        widget::column::with_children(rows.collect::<Vec<_>>()).spacing(GAP).into()
+    }
+
+    fn nevoa_key(&self, pad: &Pad, size: Size) -> Element<'_, Message> {
+        let (plate, ink) = face(pad.role, pad.key, &self.look);
+        let share = share(size);
+        let label: Element<'_, Message> = match pad.key {
+            Key_::Back => symbol(sym::DELETE_LEFT, Style::KeyTool.size() * share, text::WEIGHT_ROW).into(),
+            Key_::Point => sized(self.prefs.point().to_string(), Style::KeyDigit, share).into(),
+            _ => {
+                let style = match pad.role {
+                    Role::Digit => Style::KeyDigit,
+                    Role::Tool => Style::KeyTool,
+                    Role::Operator => Style::KeySign,
+                    Role::Function => Style::KeyName,
+                };
+                let (base, up) = exponent(pad.label);
+                let base = sized(base, style, share);
+                if up.is_empty() {
+                    base.into()
+                } else {
+                    let raise = Padding { bottom: style.size() * share * EXPONENT_UP, ..Padding::ZERO };
+                    let up = container(sized(up, style, share * EXPONENT)).padding(raise);
+                    widget::row::with_children(vec![base.into(), up.into()]).align_y(Alignment::Center).into()
+                }
+            }
+        };
+        let button = widget::button::custom(container(label).center(Length::Fill))
+            .on_press(Message::Press(pad.key))
+            .width(size.width)
+            .height(size.height)
+            .padding(0)
+            .class(plate::face(ink));
+        plate::raised_key(button, plate)
+    }
+
+    fn nevoa_history(&self) -> Element<'_, Message> {
+        let p = self.look;
+        let list: Element<'_, Message> = if self.history.is_empty() {
+            container(text::body("No History").class(cosmic::theme::Text::Color(p.fg_subtle))).center(Length::Fill).into()
+        } else {
+            let figures = text::tabular(Style::Title2.font());
+            let rows = self.history.iter().enumerate().map(|(i, entry)| {
+                let lines = widget::column::with_children(vec![
+                    one_line(&entry.expression, Style::Body, p.fg_subtle).into(),
+                    one_line(&entry.result, Style::Title2, p.fg).font(figures).into(),
+                ]);
+                widget::button::custom(lines)
+                    .on_press(Message::Pick(i))
+                    .padding([7.5, 10.0])
+                    .width(Length::Fill)
+                    .class(crate::flat(p.control.fill, p.control.fill_2, tokens::now().control.radius))
+                    .into()
+            });
+            self.tape_of(rows.collect(), p.window.page)
+        };
+        let list = container(list).width(HISTORY_W).height(Length::Fill);
+        cosmic::iced::widget::stack![list, plate::rule(p.control.line)].width(HISTORY_W).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::width;
+    use lume_ui::palette::{contrast, over};
+
+    fn set() -> lume_tokens::Set {
+        lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set
+    }
+
+    #[test]
+    fn the_keys_fill_the_window() {
+        let bar = set().window.bar_h;
+        // The bar of the set built in, which may not be this one's.
+        let tall = |h: f32| h - bar + window::height();
+        for (scientific, n) in [(false, BASIC_COLS), (true, SCIENTIFIC_COLS)] {
+            let k = keys(Size::new(width(scientific, false), tall(HEIGHT)), 0.0, n);
+            assert!((k.height - 66.6).abs() < 0.01 && k.width > 65.0 && k.width <= 66.5, "{k:?}");
+            assert_eq!(keys(Size::new(width(scientific, true), tall(HEIGHT)), HISTORY_W, n), k);
+        }
+        // The shortest: whole keys still, their labels smaller.
+        let k = keys(Size::new(320.0, tall(MIN_HEIGHT)), 0.0, BASIC_COLS);
+        assert!(k.height >= 40.0 - 0.01 && share(k) < 1.0, "{k:?}");
+        // Maximized: no larger than the largest.
+        let k = keys(Size::new(2560.0, tall(1400.0)), 0.0, SCIENTIFIC_COLS);
+        assert_eq!(k, Size::new(KEY_MAX * WIDEST, KEY_MAX));
+        // The scientific in a narrow one: all of them in it.
+        let k = keys(Size::new(440.0, tall(HEIGHT)), 0.0, SCIENTIFIC_COLS);
+        assert!(8.0 * k.width + 7.0 * GAP <= 410.0 + 0.01);
+    }
+
+    #[test]
+    fn exponents_are_letters() {
+        for (label, base, up) in [("x²", "x", "2"), ("xʸ", "x", "y"), ("eˣ", "e", "x"), ("sin⁻¹", "sin", "−1"), ("log", "log", ""), ("|x|", "|x|", "")] {
+            assert_eq!(exponent(label), (base.into(), up.into()));
+        }
+    }
+
+    /// With the accent of the drawing and with others a person may pick.
+    #[test]
+    fn every_key_reads() {
+        let set = set();
+        for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))] {
+            for accent in [0xABB1FF_u32, 0x4149BE, 0x006ECE, 0xFF9500] {
+                let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+                let p = Palette::of(&set, dark, accent, 1.0, false);
+                for pad in BASIC.iter().chain(&FUNCTIONS) {
+                    let (plate, ink) = face(pad.role, pad.key, &p);
+                    for fill in [plate.rest, plate.hover, plate.pressed].concat() {
+                        let c = contrast(ink, over(ground, fill, fill.a));
+                        // Large letters: 3:1.
+                        assert!(c >= 3.0, "{} dark {dark} {accent:?}: {c:.2}", pad.label);
+                    }
+                }
+            }
+        }
+    }
+}

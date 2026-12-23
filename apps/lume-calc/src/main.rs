@@ -21,6 +21,7 @@
 
 mod engine;
 mod entry;
+mod nevoa;
 mod plate;
 mod units;
 
@@ -89,6 +90,15 @@ const fn width(scientific: bool, history: bool) -> f32 {
     keys_across(cols(scientific), KEY) + 2.0 * PAD + if history { HISTORY_W } else { 0.0 }
 }
 
+/// The window's height as it opens, and its least, in the look in use.
+fn height() -> f32 {
+    if nevoa::on() { nevoa::HEIGHT } else { HEIGHT }
+}
+
+fn min_height() -> f32 {
+    if nevoa::on() { nevoa::MIN_HEIGHT } else { HEIGHT - ROWS as f32 * (KEY - KEY_LOW) }
+}
+
 /// A key's diameter where the keys have `room`: in the window's own size,
 /// [`KEY`]; they grow and shrink with it.
 fn key_size(room: Size, cols: usize) -> f32 {
@@ -104,8 +114,8 @@ fn main() -> cosmic::iced::Result {
     // `lume-calc 12×(3+4)`: opens with that expression computed.
     let expression = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let settings = Settings::default()
-        .size(Size::new(width(prefs.advanced, false), HEIGHT))
-        .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(HEIGHT - ROWS as f32 * (KEY - KEY_LOW)));
+        .size(Size::new(width(prefs.advanced, false), height()))
+        .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(min_height()));
     cosmic::app::run::<App>(lume_ui::settings(settings), (prefs, expression))
 }
 
@@ -685,7 +695,12 @@ impl App {
                 .class(flat(colors.ink(0.08), colors.ink(0.14), lume_ui::tokens::RADIUS_CTL))
                 .into()
         });
-        let column = widget::column::with_children(rows.collect::<Vec<_>>())
+        self.tape_of(rows.collect(), ground)
+    }
+
+    /// The history's `rows`, scrolled, over `ground`.
+    fn tape_of<'a>(&self, rows: Vec<Element<'a, Message>>, ground: Color) -> Element<'a, Message> {
+        let column = widget::column::with_children(rows)
             .padding(Padding { top: 0.0, right: 10.0, bottom: 10.0, left: 10.0 })
             .width(Length::Fill);
         // The newest at the bottom, by the keys, from the first line on.
@@ -705,9 +720,10 @@ impl App {
         text::px(*FIGURES.iter().find(fits).unwrap_or(&FIGURES[FIGURES.len() - 1]))
     }
 
-    fn display(&self, room: f32) -> Element<'_, Message> {
-        let colors = self.colors();
+    /// The entry, in `room`, its caret in `caret`.
+    fn field_view(&self, room: f32, caret: Color) -> Element<'_, Message> {
         self.field.replace(self.expression.clone());
+        let fg = if nevoa::on() { self.look.fg } else { self.colors().fg };
         let field = widget::text_input::text_input("0", self.expression.as_str())
             .id(Self::entry_id())
             .on_input(Message::Input)
@@ -717,11 +733,16 @@ impl App {
             .line_height(LineHeight::Absolute(FIGURES_H.into()))
             .align_right()
             .steady_caret()
-            .caret_color(colors.operator[0])
+            .caret_color(caret)
             .padding(0)
-            .style(entry_style(self.look))
+            .style(entry_style(self.look, fg))
             .width(Length::Fill);
-        let field = entry::entry(field, self.expression.as_str(), Message::Shortcut);
+        entry::entry(field, self.expression.as_str(), Message::Shortcut)
+    }
+
+    fn display(&self, room: f32) -> Element<'_, Message> {
+        let colors = self.colors();
+        let field = self.field_view(room, colors.operator[0]);
 
         let (above, ink) = match &self.error {
             Some(error) => (error.as_str(), colors.danger),
@@ -818,8 +839,7 @@ fn flat(hover: Color, pressed: Color, radius: f32) -> cosmic::theme::Button {
 }
 
 /// The entry: flat on the window, as GNOME's; the caret shows the focus.
-fn entry_style(look: Palette) -> cosmic::theme::TextInput {
-    let fg = Colors::new(look.dark).fg;
+fn entry_style(look: Palette, fg: Color) -> cosmic::theme::TextInput {
     let face = move |_: &cosmic::Theme| text_input::Appearance {
         background: Background::Color(Color::TRANSPARENT),
         border_radius: lume_ui::tokens::RADIUS_CTL.into(),
@@ -868,7 +888,7 @@ impl cosmic::Application for App {
             look,
             lights: lume_ui::lights::State::default(),
             advanced: prefs.advanced,
-            size: Size::new(width(prefs.advanced, false), HEIGHT),
+            size: Size::new(width(prefs.advanced, false), height()),
             drawn: (prefs.advanced, false),
             asked_size: None,
             asks: 0,
@@ -1086,6 +1106,9 @@ impl cosmic::Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        if nevoa::on() {
+            return self.nevoa();
+        }
         let colors = self.colors();
         let d = self.key_size();
         let keys_w = keys_across(cols(self.drawn.0), d);

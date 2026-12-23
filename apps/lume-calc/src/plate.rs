@@ -192,7 +192,37 @@ impl Press {
 
 /// A round button's content (`button`, see [`face`]) on its plate.
 pub fn key<'a, M: 'a>(button: impl Into<Element<'a, M>>, shades: Shades, relief: Relief) -> Element<'a, M> {
-    Element::new(Key { button: button.into(), shades, relief })
+    Element::new(Key { button: button.into(), plate: Plate::Round(shades, relief) })
+}
+
+/// A key of the new look: its plate from top to bottom at rest, under the
+/// pointer and pressed. Pressed it is no longer raised: its shadows go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Raised {
+    pub rest: [Color; 2],
+    pub hover: [Color; 2],
+    pub pressed: [Color; 2],
+    pub relief: lume_ui::relief::Relief,
+    pub radius: f32,
+}
+
+impl Raised {
+    /// `over` and `down` of the way to the hovered and to the pressed plate.
+    fn at(&self, over: f32, down: f32) -> lume_ui::relief::Relief {
+        let end = |i: usize| mix(mix(self.rest[i], self.hover[i], over), self.pressed[i], down);
+        let (top, base) = (end(0), end(1));
+        let shadows = self.relief.shadows.map(|s| Shadow { color: Color { a: s.color.a * (1.0 - down), ..s.color }, ..s });
+        lume_ui::relief::Relief { shadows, ..self.relief.filled([top, mix(top, base, 0.5), base]) }
+    }
+}
+
+pub fn raised_key<'a, M: 'a>(button: impl Into<Element<'a, M>>, plate: Raised) -> Element<'a, M> {
+    Element::new(Key { button: button.into(), plate: Plate::Raised(plate) })
+}
+
+enum Plate {
+    Round(Shades, Relief),
+    Raised(Raised),
 }
 
 /// A button with no plate of its own: `ink` for what it holds.
@@ -208,8 +238,7 @@ pub fn face(ink: Color) -> cosmic::theme::Button {
 
 struct Key<'a, M> {
     button: Element<'a, M>,
-    shades: Shades,
-    relief: Relief,
+    plate: Plate,
 }
 
 /// The methods a widget around others leaves to them.
@@ -331,9 +360,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Key<'_, M> {
         viewport: &Rectangle,
     ) {
         let (over, down) = tree.state.downcast_ref::<Press>().at(Instant::now());
-        let [rest, hover, pressed] = self.shades;
-        let fill = mix(mix(rest, hover, over), pressed, down);
-        draw_plate(renderer, layout.bounds(), fill, &self.relief, style.scale_factor as f32);
+        let scale = style.scale_factor as f32;
+        match &self.plate {
+            Plate::Round([rest, hover, pressed], relief) => {
+                let fill = mix(mix(*rest, *hover, over), *pressed, down);
+                draw_plate(renderer, layout.bounds(), fill, relief, scale);
+            }
+            Plate::Raised(plate) => {
+                let bounds = on_grid(layout.bounds(), scale);
+                lume_ui::relief::draw(renderer, bounds, plate.radius, &plate.at(over, down), scale);
+            }
+        }
         let button = layout.children().next().unwrap();
         self.button.as_widget().draw(&tree.children[0], renderer, theme, style, button, cursor, viewport);
     }
@@ -546,6 +583,27 @@ mod tests {
         assert!(p.at(ms(100)).1 < half && p.at(ms(100)).1 > 0.0);
         assert!(!p.tick(ms(195)));
         assert_eq!(p.at(ms(195)), (1.0, 0.0));
+    }
+
+    #[test]
+    fn a_raised_key_goes_flat_as_it_is_pressed() {
+        let c = |v: f32| Color { r: v, g: v, b: v, a: 1.0 };
+        let shadow = Shadow { color: c(0.0), ..Default::default() };
+        let relief = lume_ui::relief::Relief {
+            fill: [Color::TRANSPARENT; 3],
+            mid: 0.5,
+            ring: Color::TRANSPARENT,
+            top: Color::TRANSPARENT,
+            bottom: Color::TRANSPARENT,
+            wire: Color::TRANSPARENT,
+            shadows: [shadow; 2],
+            lens: None,
+        };
+        let key = Raised { rest: [c(0.9), c(0.8)], hover: [c(1.0); 2], pressed: [c(0.5); 2], relief, radius: 0.0 };
+        assert_eq!((key.at(0.0, 0.0).fill[0], key.at(0.0, 0.0).fill[2]), (c(0.9), c(0.8)));
+        assert_eq!(key.at(1.0, 0.0).fill, [c(1.0); 3]);
+        assert_eq!((key.at(1.0, 1.0).fill, key.at(1.0, 1.0).shadows[0].color.a), ([c(0.5); 3], 0.0));
+        assert!((key.at(1.0, 0.5).shadows[1].color.a - 0.5).abs() < 1e-4);
     }
 
     #[test]
