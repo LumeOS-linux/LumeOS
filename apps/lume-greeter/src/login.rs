@@ -83,7 +83,7 @@ pub fn controls(app: &GreeterApp, look: Palette) -> Element<'_, Message> {
         layout: app.layout.as_deref(),
         caps_lock: app.caps_lock,
         empty: app.password.is_empty(),
-        covered: false,
+        covered: app.ask.is_some(),
         phase: app.spinner_phase,
         submit: Message::Submit,
     };

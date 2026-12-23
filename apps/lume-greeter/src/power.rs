@@ -53,6 +53,45 @@ pub async fn execute_power_action(action: PowerAction) -> Result<(), String> {
     Ok(())
 }
 
+/// Who has a desktop or a text login open: the full name is the caller's to
+/// find. The login screen's own session, and what the system keeps of somebody
+/// who is gone, are nobody's.
+pub async fn signed_in() -> Result<Vec<String>, String> {
+    const LOGIN1: &str = "org.freedesktop.login1";
+    type Session = (String, u32, String, String, zbus::zvariant::OwnedObjectPath);
+    let all = async {
+        let conn = zbus::Connection::system().await?;
+        let manager = zbus::Proxy::new(&conn, LOGIN1, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await?;
+        let sessions: Vec<Session> = manager.call("ListSessions", &()).await?;
+        let mut found = Vec::new();
+        for (_, _, user, _, path) in sessions {
+            let session = zbus::Proxy::new(&conn, LOGIN1, path, "org.freedesktop.login1.Session").await?;
+            // What cannot be read counts as somebody: it only asks once more.
+            let class = session.get_property::<String>("Class").await.unwrap_or_else(|_| "user".to_string());
+            let state = session.get_property::<String>("State").await.unwrap_or_default();
+            found.push((user, class, state));
+        }
+        Ok::<_, zbus::Error>(people(found))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), all).await {
+        Ok(found) => found.map_err(|e| e.to_string()),
+        Err(_) => Err("logind did not answer".to_string()),
+    }
+}
+
+/// Of the sessions (user, class, state), whose are open: each of them once.
+fn people(sessions: Vec<(String, String, String)>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (user, class, state) in sessions {
+        // "user", and those logind adds to it: "user-early", "user-light"…
+        let is_person = class == "user" || class.starts_with("user-");
+        if is_person && state != "closing" && !out.contains(&user) {
+            out.push(user);
+        }
+    }
+    out
+}
+
 /// Battery telemetry read from `/sys/class/power_supply/BAT*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryStatus {
@@ -180,6 +219,16 @@ mod tests {
         assert_eq!(PowerAction::Sleep.login1_method(), "Suspend");
         assert_eq!(PowerAction::Restart.login1_method(), "Reboot");
         assert_eq!(PowerAction::ShutDown.login1_method(), "PowerOff");
+    }
+
+    #[test]
+    fn who_is_signed_in_is_neither_the_login_screen_nor_who_left() {
+        let s = |user: &str, class: &str, state: &str| (user.to_string(), class.to_string(), state.to_string());
+        assert!(people(vec![]).is_empty());
+        assert!(people(vec![s("greeter", "greeter", "active"), s("greeter", "manager", "active")]).is_empty());
+        assert!(people(vec![s("ana", "user", "closing"), s("ana", "manager", "active")]).is_empty());
+        let open = vec![s("greeter", "greeter", "active"), s("ana", "user", "online"), s("rui", "user-early", "active"), s("ana", "user", "active"), s("eva", "user", "")];
+        assert_eq!(people(open), ["ana", "rui", "eva"]);
     }
 
     #[test]

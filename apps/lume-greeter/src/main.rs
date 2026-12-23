@@ -16,6 +16,7 @@
 //!   lume-greeter --demo      in a window, with a mock authentication
 //!   lume-greeter --sync DIR  as the user: publish their wallpaper to DIR
 
+mod ask;
 mod assets;
 mod greetd;
 #[path = "../../lume-lock/src/layout.rs"]
@@ -279,6 +280,11 @@ enum Message {
     PowerHover(Option<PowerAction>),
     PowerPressed(PowerAction),
     PowerFinished(Result<(), String>),
+    /// Who has something open, before a restart or a shutdown.
+    SignedIn(PowerAction, Result<Vec<String>, String>),
+    /// A key of the question, when it is up.
+    AskKey(ask::Key),
+    AskAnswer(bool),
     PointerOnSurface(window::Id),
     /// A button or a finger went down, on any output.
     Pressed,
@@ -335,6 +341,8 @@ struct GreeterApp {
     refused: u32,
     notice: Option<String>,
     power_hover: Option<PowerAction>,
+    /// The question before a restart or a shutdown, over everything.
+    ask: Option<ask::Ask>,
     clock: ClockSnapshot,
     system_status: SystemStatus,
     status_poll_counter: u8,
@@ -376,6 +384,10 @@ fn layer(id: window::Id, output: &WlOutput, layer: Layer, namespace: &str, keybo
         size: None,
         size_limits: Limits::NONE,
     })
+}
+
+fn power(action: PowerAction) -> Task<Message> {
+    Task::perform(power::execute_power_action(action), |res| cosmic::Action::App(Message::PowerFinished(res)))
 }
 
 impl GreeterApp {
@@ -545,7 +557,7 @@ impl GreeterApp {
     fn start_authentication(&mut self) -> Task<Message> {
         // An empty password is no attempt: it would only count against the
         // account (pam_faillock).
-        if self.authenticating || self.leaving || self.password.is_empty() {
+        if self.authenticating || self.leaving || self.ask.is_some() || self.password.is_empty() {
             return Task::none();
         }
         self.error_message = None;
@@ -751,8 +763,9 @@ impl GreeterApp {
 
     /// The password field, in either visual, without its looks.
     fn password_input(&self) -> widget::TextInput<'_, Message> {
-        let busy = self.authenticating;
-        let input = widget::TextInput::new(if busy { "Verifying…" } else { "Enter Password" }, self.password.as_str())
+        // Nothing is typed into it while something is asked over it.
+        let busy = self.authenticating || self.ask.is_some();
+        let input = widget::TextInput::new(if self.authenticating { "Verifying…" } else { "Enter Password" }, self.password.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .password()
             .width(Length::Fill);
@@ -998,6 +1011,7 @@ impl Application for GreeterApp {
             notice: (std::env::var(NOTICE_ENV).ok().filter(|s| !s.trim().is_empty()))
                 .or(ended.map(|name| format!("The desktop of {name} closed as soon as it opened"))),
             power_hover: None,
+            ask: None,
             clock: ClockSnapshot::now(),
             system_status: SystemStatus::read(),
             status_poll_counter: 0,
@@ -1020,7 +1034,7 @@ impl Application for GreeterApp {
     fn subscription(&self) -> Subscription<Self::Message> {
         let mut subs = vec![
             iced::time::every(Duration::from_secs(1)).map(|_| Message::ClockTick),
-            event::listen_with(|evt, _, id| match evt {
+            event::listen_with(|evt, status, id| match evt {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WaylandEvent::Output(e, output))) => match e {
                     OutputEvent::Created(_) => Some(Message::OutputCreated(output)),
                     OutputEvent::Removed => Some(Message::OutputRemoved(output)),
@@ -1042,6 +1056,10 @@ impl Application for GreeterApp {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape), ..
                 }) => Some(Message::ClearInput),
+                // Left by the field and the buttons: only the question listens.
+                Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) if status == event::Status::Ignored => {
+                    ask::key(&key).map(Message::AskKey)
+                }
                 _ => None,
             }),
         ];
@@ -1078,6 +1096,9 @@ impl Application for GreeterApp {
                 self.refresh_layout();
             }
             Message::ClearInput => {
+                if self.ask.is_some() {
+                    return self.update(Message::AskAnswer(false));
+                }
                 if self.session_menu_open {
                     return self.update(Message::CloseSessionMenu);
                 }
@@ -1137,11 +1158,41 @@ impl Application for GreeterApp {
             Message::PowerPressed(action) => {
                 if self.mode == RunMode::Demo {
                     self.notice = Some(format!("Demo: {}", action.label()));
-                } else if !self.authenticating {
-                    return Task::perform(power::execute_power_action(action), |res| {
-                        cosmic::Action::App(Message::PowerFinished(res))
+                } else if self.authenticating || self.ask.is_some() {
+                    // Not now.
+                } else if action == PowerAction::Sleep {
+                    return power(action);
+                } else {
+                    return Task::perform(power::signed_in(), move |who| {
+                        cosmic::Action::App(Message::SignedIn(action, who))
                     });
                 }
+            }
+            // Somebody logged in meanwhile: it was asked for before that.
+            Message::SignedIn(..) if self.authenticating || self.leaving || self.ask.is_some() => {}
+            Message::SignedIn(action, Ok(who)) if who.is_empty() => return power(action),
+            Message::SignedIn(action, who) => {
+                if let Err(err) = &who {
+                    eprintln!("lume-greeter: cannot tell who is signed in: {err}");
+                }
+                self.session_menu_open = false;
+                self.ask = Some(ask::Ask::new(action, who.unwrap_or_default(), &self.users));
+                // The keys are the question's: no button keeps the focus of
+                // its own, or Enter would press that one instead. The field,
+                // which gets it, takes nothing now.
+                self.core.set_keyboard_nav(false);
+                return Task::batch([self.sync_glass(), focus_password()]);
+            }
+            Message::AskKey(key) => {
+                if let Some(yes) = self.ask.as_mut().and_then(|ask| ask.pressed(key)) {
+                    return self.update(Message::AskAnswer(yes));
+                }
+            }
+            Message::AskAnswer(yes) => {
+                let asked = self.ask.take();
+                self.core.set_keyboard_nav(true);
+                let act = asked.filter(|_| yes).map_or_else(Task::none, |ask| power(ask.action));
+                return Task::batch([act, focus_password()]);
             }
             Message::PowerFinished(res) => {
                 if let Err(err) = res {
@@ -1209,7 +1260,10 @@ impl Application for GreeterApp {
         if monitor.backdrop == id {
             self.view_backdrop(active)
         } else if active && monitor.controls == Some(id) {
-            self.view_controls()
+            match &self.ask {
+                Some(ask) => stack![self.view_controls(), ask.view(self.look.unwrap_or_else(nevoa::look))].into(),
+                None => self.view_controls(),
+            }
         } else {
             widget::Space::new().width(Length::Fill).height(Length::Fill).into()
         }
