@@ -1025,7 +1025,7 @@ impl Application for PlumeApp {
         );
         let animated = lume_ui::anim::shell_animations();
         let start_expanded = matches!(boot_mode, BootMode::Expanded);
-        let ui_prefs = UiPrefs::load(palette.card.bg.a);
+        let ui_prefs = UiPrefs::load(own_alpha(&palette));
         let compositor = lume_wm::detect_compositor();
         let mut app = Self {
             core,
@@ -1674,7 +1674,7 @@ impl Application for PlumeApp {
                 Task::none()
             }
             Msg::ResetOpacity => {
-                self.surface_opacity = self.palette.card.bg.a.clamp(0.20, 1.0);
+                self.surface_opacity = own_alpha(&self.palette).clamp(0.20, 1.0);
                 self.save_ui_prefs();
                 Task::none()
             }
@@ -2136,6 +2136,12 @@ fn copy_to_wayland_clipboard(text: &str) {
             log::warn!("wl-copy failed: {err}");
         }
     }
+}
+
+/// How opaque Plume is with the shell: it asks for its own glass, so not as
+/// the cards of popups, which may be solid.
+fn own_alpha(palette: &Palette) -> f32 {
+    lume_ui::palette::popup_alpha(palette.panel.a, true)
 }
 
 /// Approximate a rounded rectangle with horizontal strip rectangles for Wayland
