@@ -40,8 +40,6 @@ use crate::{Look, symbols};
 pub const CARD_W: f32 = lume_shell_core::notifications::CARD_WIDTH_DEFAULT;
 /// Main upper band height (Ultra Compact: 9+9 px padding + 16 px title + 2 px gap + 30 px 2-line body).
 pub const PILL_H: f32 = 68.0;
-/// One line of body text (Callout).
-const BODY_LINE_H: f32 = 15.0;
 /// Lower action strip height (1 px crisp divider + compact 24 px buttons).
 pub const FOOTER_H: f32 = 36.0;
 /// Top and left overhang reserved around the card so the floating top-left `×`
@@ -329,7 +327,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let b = b.width(Length::Fill);
         if kit::nevoa() && !expanded && show_hint && max_lines > 1 {
             // The second line takes the height the count releases: the title stays put.
-            text_col.push(container(b).max_height(BODY_LINE_H * (2.0 - hint_factor)).clip(true).width(Length::Fill).into());
+            text_col.push(container(b).max_height(TextStyle::Callout.line_height() * (2.0 - hint_factor)).clip(true).width(Length::Fill).into());
         } else {
             text_col.push(b.into());
         }
@@ -1585,14 +1583,15 @@ mod tests {
     fn the_lead_body_gets_its_second_line_back() {
         use cosmic::iced::advanced::text::{self, Paragraph as _, paragraph::Plain};
         type Line = Plain<<cosmic::Renderer as text::Renderer>::Paragraph>;
+        let line_h = TextStyle::Callout.line_height();
         let body = "The tide table, the list of boats and what is left to load before noon.";
         let lay = |line: &mut Line, hint: f32, nevoa: bool| {
             let lines = body_lines(hint, nevoa);
             line.update(text::Text {
                 content: body,
                 bounds: cosmic::iced::Size::new(320.0, 500.0),
-                size: cosmic::iced::Pixels(12.0),
-                line_height: text::LineHeight::Absolute(cosmic::iced::Pixels(BODY_LINE_H)),
+                size: cosmic::iced::Pixels(TextStyle::Callout.size()),
+                line_height: text::LineHeight::Absolute(cosmic::iced::Pixels(line_h)),
                 font: Font::DEFAULT,
                 align_x: text::Alignment::Default,
                 align_y: cosmic::iced::alignment::Vertical::Top,
@@ -1603,10 +1602,10 @@ mod tests {
             line.raw().min_bounds().height
         };
         let mut line = Line::default();
-        assert_eq!(lay(&mut line, 1.0, true), BODY_LINE_H, "closed");
-        assert_eq!(lay(&mut line, 0.9, true), 2.0 * BODY_LINE_H, "opening");
-        assert_eq!(lay(&mut line, 0.0, true), 2.0 * BODY_LINE_H, "open");
-        assert_eq!(lay(&mut line, 1.0, true), BODY_LINE_H, "closed again");
+        assert_eq!(lay(&mut line, 1.0, true), line_h, "closed");
+        assert_eq!(lay(&mut line, 0.9, true), 2.0 * line_h, "opening");
+        assert_eq!(lay(&mut line, 0.0, true), 2.0 * line_h, "open");
+        assert_eq!(lay(&mut line, 1.0, true), line_h, "closed again");
     }
 
     #[test]
