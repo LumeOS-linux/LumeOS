@@ -29,7 +29,7 @@ pub struct Segmented<'a, M> {
     small: bool,
     fill: bool,
     enabled: bool,
-    icons: Vec<widget::icon::Handle>,
+    icons: Vec<Option<widget::icon::Handle>>,
     focused: Option<usize>,
 }
 
@@ -107,7 +107,14 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
     /// An icon before each name, in the same order: symbolic, for they take
     /// the names' ink.
     #[must_use]
-    pub fn icons(mut self, icons: Vec<widget::icon::Handle>) -> Self {
+    pub fn icons(self, icons: Vec<widget::icon::Handle>) -> Self {
+        self.some_icons(icons.into_iter().map(Some).collect())
+    }
+
+    /// As [`Segmented::icons`], where only some have one: a name without it
+    /// stands as if none had.
+    #[must_use]
+    pub fn some_icons(mut self, icons: Vec<Option<widget::icon::Handle>>) -> Self {
         self.icons = icons;
         self
     }
@@ -135,7 +142,7 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
         let items = self.items.into_iter().enumerate().map(|(i, (label, active, message))| {
             let marked = marked == Some(i);
             let label = text::styled(label, Style::Control, active).size(Pixels(text::px(m.text))).wrapping(Wrapping::None);
-            let icon = icons.next().map(|icon| widget::icon::icon(icon).size(t.icon));
+            let icon = icons.next().flatten().map(|icon| widget::icon::icon(icon).size(t.icon));
             let content = container(widget::row::with_capacity(2).spacing(t.icon_gap).align_y(Alignment::Center).push_maybe(icon).push(label))
                 .center_y(m.height - 2.0 * t.inset)
                 .center_x(if self.fill { Length::Fill } else { Length::Shrink })
@@ -218,5 +225,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// How wide each item of three is, with these icons.
+    fn widths(icons: [bool; 3]) -> Vec<f32> {
+        use cosmic::iced::advanced::layout::{Limits, Node};
+        use cosmic::iced::advanced::{renderer::Headless, widget::Tree};
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let p = Palette::of(tokens::now(), false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+        let icon = || widget::icon::from_svg_bytes(b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/>".as_slice());
+        let items = ["Saver", "Auto", "High"].map(|name| (name.into(), false, ())).into();
+        let mut view = segmented(items, p).some_icons(icons.map(|has| has.then(icon)).into()).view();
+        let mut tree = Tree::new(&view);
+        let laid = view.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(cosmic::iced::Size::ZERO, cosmic::iced::Size::new(600.0, 100.0)));
+        let mut row: &Node = &laid;
+        while row.children().len() == 1 {
+            row = &row.children()[0];
+        }
+        row.children().iter().map(|item| item.size().width).collect()
+    }
+
+    /// Settings > Power: Saver and High have an icon, Auto none.
+    #[test]
+    fn an_item_without_an_icon_keeps_no_room_for_one() {
+        let t = &tokens::now().segmented;
+        let (none, some, all) = (widths([false; 3]), widths([true, false, true]), widths([true; 3]));
+        assert_eq!(none.len(), 3);
+        let wider = t.icon + t.icon_gap;
+        for i in 0..3 {
+            assert!((all[i] - none[i] - wider).abs() < 0.01, "{none:?} {all:?}");
+        }
+        assert_eq!(some, [all[0], none[1], all[2]]);
     }
 }
