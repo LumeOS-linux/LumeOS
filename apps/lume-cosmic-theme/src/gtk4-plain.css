@@ -7,9 +7,10 @@ popover.background > contents {
   color: var(--lume-ink);
   background-color: var(--lume-page);
 }
-/* Its line is a shadow, in gtk4.css: GTK's own would be a black one inside. */
+/* Its line is a shadow, in gtk4.css, and starts where GTK's own border ends.
+   Without that border: a clear one leaves a ring of what is behind the menu. */
 popover.background > contents {
-  border-color: transparent;
+  border-style: none;
 }
 .view, iconview, textview > text, list, listview, columnview, treeview.view {
   color: var(--lume-ink);
