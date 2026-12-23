@@ -175,7 +175,7 @@ pub(crate) fn ring(s: &mut widget::button::Style, set: &Set, p: &Palette) {
     s.border_width = set.control.focus_gap;
     s.border_color = Color::TRANSPARENT;
     s.outline_width = set.control.focus_w;
-    s.outline_color = p.accent;
+    s.outline_color = p.edge_accent();
 }
 
 /// A raised control's plate, from `top` to `base`, with its shadows.
