@@ -840,6 +840,13 @@ impl Tokens {
         palette::toward(self.ink, self.fg, &under, palette::SEEN)
     }
 
+    /// The plates of a tab that is not chosen, pointed at and held. Where the
+    /// glass is so clear that a row's go by steps ([`held_on_cards`]), both are
+    /// the chosen one's: it is told by its line and its letters.
+    fn tab_plates(&self) -> [Color; 2] {
+        if self.veil_hover == self.p.control.fill { [self.veil_hover, self.veil_pressed] } else { [self.row_on()[0]; 2] }
+    }
+
     /// The name of a tab that is not chosen, on their track, pointed at and
     /// held too: as near the secondary ink as it reads there.
     fn tab_ink(&self) -> Color {
@@ -848,7 +855,8 @@ impl Tokens {
         }
         let on = |behind: Color| {
             let track = palette::atop(self.well, palette::atop(self.shell_bg, behind));
-            [track, palette::atop(self.veil_hover, track), palette::atop(self.veil_pressed, track)]
+            let [hover, held] = self.tab_plates();
+            [track, palette::atop(hover, track), palette::atop(held, track)]
         };
         palette::toward(self.sec, self.fg, &glass::ENDS.map(on).concat(), WORDS)
     }
@@ -2089,19 +2097,22 @@ impl Island {
                     );
                 }
                 let [_, on_hover, on_pressed] = t.row_on();
+                let [off_hover, off_pressed] = t.tab_plates();
                 let mk = move |is_hover: bool, held: bool| {
+                    // In the new look, around the chosen one and one that is held.
+                    let edge = if t.drawn_anew && (active || held) { t.p.control.line } else { tab_edge };
                     let mut s = widget::button::Style::new();
                     s.border_radius = 999.0.into();
-                    s.border_width = if tab_edge.a > 0.0 { 1.0 } else { 0.0 };
-                    s.border_color = tab_edge;
+                    s.border_width = if edge.a > 0.0 { 1.0 } else { 0.0 };
+                    s.border_color = edge;
                     s.background = if active && is_hover && t.drawn_anew {
                         Some(Background::Color(if held { on_pressed } else { on_hover }))
                     } else if bg.a > 0.0 {
                         Some(Background::Color(bg))
                     } else if is_hover && !active {
                         Some(Background::Color(match t.drawn_anew {
-                            true if held => t.veil_pressed,
-                            true => t.veil_hover,
+                            true if held => off_pressed,
+                            true => off_hover,
                             false => t.well,
                         }))
                     } else {
@@ -4569,12 +4580,23 @@ mod tests {
                     reads(t.fg, field, 4.6, "what is written in it");
                     // The tabs: the chosen one, its number too, and one pointed at.
                     let track = palette::atop(t.well, sheet);
-                    for plate in t.row_on().into_iter().chain([t.veil_hover, t.veil_pressed]) {
+                    for plate in t.row_on().into_iter().chain(t.tab_plates()) {
                         reads(t.fg, palette::atop(plate, track), 4.6, "a tab's name");
                     }
-                    for plate in [Color::TRANSPARENT, t.veil_hover, t.veil_pressed] {
+                    reads(t.tab_ink(), track, 4.6, "a tab that is not chosen");
+                    for plate in t.tab_plates() {
                         reads(t.tab_ink(), palette::atop(plate, track), 4.6, "a tab that is not chosen");
                     }
+                    // The line of the chosen one, and of one that is held, on its
+                    // plate; and the plate of one pointed at, on the track.
+                    let drawn = |plate: Color| {
+                        let plate = palette::atop(plate, track);
+                        palette::contrast(palette::atop(t.p.control.line, plate), plate)
+                    };
+                    let lines = [t.row_on()[0], t.tab_plates()[1]].map(drawn);
+                    let pointed = palette::contrast(palette::atop(t.tab_plates()[0], track), track);
+                    println!("dark {dark}, {opacity}, over {behind:?}: a tab's line {lines:.3?}, one pointed at {pointed:.3}");
+                    assert!(lines.iter().all(|c| *c >= 1.15) && pointed >= 1.03, "a tab, dark {dark}, {opacity}, over {behind:?}: {lines:?} {pointed}");
                     let p = t.p.on_card();
                     let c = &p.control;
                     reads(p.fg, palette::atop(c.thumb, palette::atop(c.track, card)), 4.5, "the length in use");
