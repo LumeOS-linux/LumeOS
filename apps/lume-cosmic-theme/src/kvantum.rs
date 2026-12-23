@@ -252,7 +252,10 @@ mod tests {
             let look = Look::new(set, dark, lume_tokens::accent(None, dark));
             let svg = drawing(&look).unwrap();
             let shape = |svg: &str| svg.lines().map(|l| l.split('#').next().unwrap().to_string()).collect::<Vec<_>>();
-            assert_eq!(shape(&svg), shape(old), "dark {dark}: the drawing itself changed");
+            // One line more, which draws nothing: whose it is.
+            let whose = format!("\n  <desc>{MARK}</desc>");
+            assert_eq!(svg.matches(&whose).count(), 1, "dark {dark}: whose it is");
+            assert_eq!(shape(&svg.replace(&whose, "")), shape(old), "dark {dark}: the drawing itself changed");
             let drawn: String = svg.lines().filter(|l| !["pagecolor", "bordercolor", "deskcolor"].iter().any(|k| l.contains(k))).collect();
             for color in ["#3584e4", "#4990e7", "#ebebed", "#2e2e32"] {
                 // The colours of the old look, unless a token is the same.
