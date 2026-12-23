@@ -138,8 +138,16 @@ struct Live {
     list: List,
     /// The key being recorded: gone, the compositor stops.
     asking: Option<Handle>,
-    /// It is asked whether every shortcut goes to its default.
-    resetting: bool,
+    question: Option<Question>,
+}
+
+/// What is asked over the page before `lume-comp` changes anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Question {
+    /// Every shortcut to its default.
+    ResetAll,
+    /// The action gets keys that the apps use: they lose them.
+    Everywhere { id: String, keys: String },
 }
 
 #[derive(Debug, Clone)]
@@ -235,8 +243,8 @@ pub enum Msg {
     /// What it said of a change to the keys (none: off, or back to its
     /// default), and what to say when it is done.
     Changed(Result<List, Refused>, Option<String>, &'static str),
-    /// Every shortcut of `lume-comp` to its default, once it was asked.
-    ConfirmReset,
+    /// Yes, to what is asked over the page.
+    Confirmed,
     /// The folder a file is in.
     ShowFolder(std::path::PathBuf),
     Query(String),
@@ -498,32 +506,44 @@ impl Page {
     pub fn left(&mut self) {
         self.stop_recording();
         if let Some(live) = &mut self.live {
-            live.resetting = false;
+            live.question = None;
         }
         self.conflict = None;
         self.close_modal_immediately();
     }
 
     pub fn modal_open(&self) -> bool {
-        self.new_modal_open || self.live.as_ref().is_some_and(|live| live.resetting)
+        self.new_modal_open || self.live.as_ref().is_some_and(|live| live.question.is_some())
     }
 
-    fn reset_sheet<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let says = widgets::sheet_says("Every change you made here will be lost.", look);
-        let ask = lume_ui::shell::dialog::dialog("Reset all shortcuts?", look.palette)
-            .body(says)
+    fn question_sheet<'a>(&'a self, question: &Question, look: &Look) -> Element<'a, Msg> {
+        let (title, words, yes, kind) = match question {
+            Question::ResetAll => {
+                ("Reset all shortcuts?".to_string(), "Every change you made here will be lost.".to_string(), "Reset All", Kind::Danger)
+            }
+            Question::Everywhere { id, keys } => {
+                let (name, shown) = (self.title_of(id), shown_keys(&comp_shortcuts::shown(keys)));
+                let lost = match in_apps(keys) {
+                    Some(does) => format!("In most apps, {shown} is {does}. It will stop working there"),
+                    None => format!("Apps won't receive {shown} any more, whatever it does in them"),
+                };
+                let words = format!("{lost}, and will do \u{201c}{name}\u{201d} everywhere. Shortcuts with Super don't take keys from apps.");
+                (format!("Use {shown} in every app?"), words, "Use Anyway", Kind::Primary)
+            }
+        };
+        let ask = lume_ui::shell::dialog::dialog(title, look.palette)
+            .body(widgets::sheet_says(words, look))
             .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CloseNewModal), look))
-            .action(widgets::sheet_button("Reset All", Kind::Danger, Some(Msg::ConfirmReset), look));
+            .action(widgets::sheet_button(yes, kind, Some(Msg::Confirmed), look));
         widgets::sheet(ask, Some(Msg::CloseNewModal), 1.0, look)
     }
 
     pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
         if self.new_modal_open {
             Some(self.new_shortcut_modal(look))
-        } else if self.modal_open() {
-            Some(self.reset_sheet(look))
         } else {
-            None
+            let question = self.live.as_ref()?.question.as_ref()?;
+            Some(self.question_sheet(question, look))
         }
     }
 
@@ -814,7 +834,7 @@ impl Page {
                 Task::none()
             }
             // Nothing is recorded under a sheet.
-            Msg::StartRecord(_) if live.resetting => Task::none(),
+            Msg::StartRecord(_) if live.question.is_some() => Task::none(),
             Msg::StartRecord(id) => {
                 self.recording = Some(id.clone());
                 // Another line, while a key was waited for: the same one is.
@@ -837,6 +857,10 @@ impl Page {
                         let words = self.taken(keys, Some(owner));
                         self.set_status(words, true)
                     }
+                    Ok(key) if apps_use(&key.keys) => {
+                        live.question = Some(Question::Everywhere { id, keys: key.keys.clone() });
+                        Task::none()
+                    }
                     Ok(key) => self.give(id, Keys::To(key.keys.clone()), "Shortcut changed."),
                     Err(refused) => self.refusal(refused, None).map_or_else(Task::none, |why| self.set_status(why, true)),
                 }
@@ -850,18 +874,21 @@ impl Page {
             }
             Msg::ResetBind(id) => self.give(id.clone(), Keys::Factory, "Shortcut back to its default."),
             Msg::ResetAll => {
-                live.resetting = true;
+                live.question = Some(Question::ResetAll);
                 self.stop_recording();
                 Task::none()
             }
             Msg::CloseNewModal => {
-                live.resetting = false;
+                live.question = None;
                 Task::none()
             }
-            Msg::ConfirmReset => {
-                live.resetting = false;
-                Task::future(async { Msg::Changed(comp_shortcuts::reset().await, None, "All shortcuts back to their defaults.") })
-            }
+            Msg::Confirmed => match live.question.take() {
+                Some(Question::ResetAll) => {
+                    Task::future(async { Msg::Changed(comp_shortcuts::reset().await, None, "All shortcuts back to their defaults.") })
+                }
+                Some(Question::Everywhere { id, keys }) => self.give(id, Keys::To(keys), "Shortcut changed."),
+                None => Task::none(),
+            },
             _ => return None,
         })
     }
@@ -885,14 +912,13 @@ impl Page {
             Msg::ReadLive(base, list) => {
                 // Read again under what is being done.
                 let was = self.live.take();
-                let resetting = was.as_ref().is_some_and(|live| live.resetting);
-                let asking = was.and_then(|live| live.asking);
-                self.live = Some(Live { base, list: List::default(), asking, resetting });
+                let (asking, question) = was.map_or((None, None), |live| (live.asking, live.question));
+                self.live = Some(Live { base, list: List::default(), asking, question });
                 self.loaded = true;
                 self.show_live(list, ctx);
             }
             // Of `lume-comp`, which is not here any more.
-            Msg::Recorded(_) | Msg::Changed(..) | Msg::ConfirmReset => {}
+            Msg::Recorded(_) | Msg::Changed(..) | Msg::Confirmed => {}
             Msg::ShowFolder(at) => {
                 std::thread::spawn(move || {
                     if let Err(err) = lume_settings_core::devices::open_folder(&at.to_string_lossy()) {
@@ -1716,6 +1742,33 @@ fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<
     .into()
 }
 
+/// Whether the apps use such keys (`Ctrl+C`, `Alt+Left`): a shortcut of the
+/// compositor takes them from all of them. With Super they do not.
+fn apps_use(keys: &str) -> bool {
+    let mods: Vec<&str> = keys.split('+').rev().skip(1).collect();
+    !mods.contains(&"Super") && (mods.contains(&"Ctrl") || mods.contains(&"Alt"))
+}
+
+/// What nearly every app does with `keys`.
+fn in_apps(keys: &str) -> Option<&'static str> {
+    Some(match keys {
+        "Ctrl+A" => "Select All",
+        "Ctrl+C" => "Copy",
+        "Ctrl+F" => "Find",
+        "Ctrl+N" => "New",
+        "Ctrl+O" => "Open",
+        "Ctrl+P" => "Print",
+        "Ctrl+Q" => "Quit",
+        "Ctrl+S" => "Save",
+        "Ctrl+T" => "New Tab",
+        "Ctrl+V" => "Paste",
+        "Ctrl+W" => "Close",
+        "Ctrl+X" => "Cut",
+        "Ctrl+Z" => "Undo",
+        _ => return None,
+    })
+}
+
 /// Of an action that is off, in the place of its keys: words, not a key, that
 /// are pressed to give it some.
 fn off_button<'a>(on_press: Msg, look: &Look) -> Element<'a, Msg> {
@@ -2370,6 +2423,38 @@ mod tests {
         let _ = page.update(Msg::CloseNewModal, &mut ctx);
         assert!(!page.modal_open());
         assert!(page.all_entries().iter().any(|e| e.modified), "nothing went back");
+    }
+
+    /// Keys that the apps use are given only once it was asked, and the
+    /// question says what is lost.
+    #[test]
+    fn keys_of_the_apps_are_asked_about_first() {
+        for (keys, asked) in [
+            ("Ctrl+C", true),
+            ("Alt+K", true),
+            ("Ctrl+Shift+T", true),
+            ("Super+C", false),
+            ("Super+Ctrl+C", false),
+            ("Ctrl+Alt+K", true),
+            // Refused by the compositor.
+            ("Shift+K", false),
+            ("K", false),
+        ] {
+            assert_eq!(apps_use(keys), asked, "{keys}");
+        }
+        let (mut page, mut ctx) = live_page("everywhere");
+        let record = |page: &mut Page, ctx: &mut Ctx, keys: &str| {
+            let _ = page.update(Msg::StartRecord("toggle_fullscreen".into()), ctx);
+            let _ = page.update(pressed(keys, None), ctx);
+        };
+        record(&mut page, &mut ctx, "Ctrl+C");
+        let asks = Question::Everywhere { id: "toggle_fullscreen".into(), keys: "Ctrl+C".into() };
+        assert_eq!(page.live.as_ref().unwrap().question, Some(asks));
+        assert!(page.modal_open() && page.recording.is_none());
+        let _ = page.update(Msg::CloseNewModal, &mut ctx);
+        assert!(!page.modal_open());
+        record(&mut page, &mut ctx, "Super+Alt+Z");
+        assert!(!page.modal_open());
     }
 
     #[test]
