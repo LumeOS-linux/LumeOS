@@ -18,6 +18,7 @@ MAX_FAILS=${LUME_GREETER_MAX_FAILS:-3}
 WINDOW=${LUME_GREETER_WINDOW:-180}
 READY_SECS=${LUME_GREETER_READY_SECS:-20}
 FAILS="$STATE/fails"
+SCREEN_SECS=${LUME_GREETER_SCREEN_SECS:-10}
 DRM=${LUME_GREETER_DRM:-/sys/class/drm}
 
 say() { echo "lume-greeter-session: $*" >&2; }
@@ -33,11 +34,11 @@ fails_now() {
 
 # No screen at all: every connector says so. lume-comp, which has just asked
 # them, had nowhere to draw; neither would SDDM. No connector, or one that
-# does not know, is not that.
+# does not know, is not that; a card's Writeback is no screen.
 no_screen() {
     local s any=1
     for s in "$DRM"/card*-*/status; do
-        [[ -r "$s" ]] || continue
+        [[ -r "$s" && "$s" != *-Writeback-* ]] || continue
         [[ "$(cat "$s")" == disconnected ]] || return 1
         any=0
     done
@@ -153,6 +154,8 @@ say "the login screen ended with status $rc and no login"
 # Not a failure to give up after: the next try may find the screen turned on.
 if no_screen; then
     say "no screen is connected: trying again"
+    # Not at once either: systemd gives up on a greetd that starts too often.
+    for ((i = 0; i < SCREEN_SECS; i++)); do sleep 1; no_screen || break; done
     exit 1
 fi
 # A failure that cannot be counted would never add up to the text login.
