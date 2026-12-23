@@ -999,6 +999,9 @@ fn exit_towards(
             host.track = None;
             Motion::to(GONE)
         }
+        // The new one is on screen, whole: see-through on its way, this one
+        // showed what is behind it.
+        _ if feel.covers() => Motion::to(GONE),
         (track, Some(rest)) => {
             let from = track.map_or(rest, |t| t.seen(now));
             host.track = Some(applet_morph::Track::exit(rest, from, to, now, feel));
@@ -2310,7 +2313,7 @@ impl Registry {
         host.popover_gen = host.popover_gen.wrapping_add(1);
         host.popover_anim = Some(PopoverAnim::open(true, fade_in, fade_out, host.popover_gen));
         host.reveal_open(false, false, true);
-        let back = applet_morph::entrance(host.pivot, &feel);
+        let back = applet_morph::back(host.pivot, &feel);
         let mut tasks: Vec<_> =
             host.window_ids().into_iter().map(|id| motion::surface_motion(id, back).discard()).collect();
         if let Some(id) = host.id() {
@@ -4041,6 +4044,46 @@ mod popover_tests {
         let (mut reg, bt, _, _) = bluetooth_then_sound(&b);
         let close = asked(reg.close("sound"));
         assert!(close.motions.iter().any(|(id, m)| *id == bt && fading(m)), "{:?}", close.motions);
+        TEST_MOVES.set(None);
+    }
+
+    /// From one card to the next, and back, one of them is always whole: the
+    /// glass goes with the card's opacity, so two half gone showed what is
+    /// behind them sharp (the owner, 23/12). Quicker than a card takes to come
+    /// in, too.
+    #[test]
+    fn a_whole_card_is_always_there_from_one_to_the_next() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let (mut reg, bt, snd, swap) = bluetooth_then_sound(&b);
+        let opacity = |asked: &Asked, id| {
+            asked.motions.iter().filter(|(i, _)| *i == id).map(|(_, m)| (m.from.and_then(|f| f.opacity), m.to.opacity, m.duration.is_zero())).collect::<Vec<_>>()
+        };
+        // Sound comes with its first frame, whole; Bluetooth is left alone.
+        assert_eq!(opacity(&swap, snd), [(None, Some(1.0), true)]);
+        assert!(opacity(&swap, bt).is_empty(), "{:?}", swap.motions);
+        // On screen: it sets off, never less than whole, and Bluetooth goes at once.
+        let off = asked(reg.morph_off("sound", reg.sound.host.popover_gen));
+        assert_eq!(opacity(&off, snd), [(None, Some(1.0), false)]);
+        assert_eq!(opacity(&off, bt), [(None, Some(0.0), true)]);
+        // Wi-Fi at once after it, Sound still on its way: Sound stays whole
+        // until Wi-Fi is there.
+        let next = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        let wifi = reg.wifi.host.id().unwrap();
+        assert_eq!(opacity(&next, wifi), [(None, Some(1.0), true)]);
+        assert!(opacity(&next, snd).is_empty(), "{:?}", next.motions);
+        let off = asked(reg.morph_off("wifi", reg.wifi.host.popover_gen));
+        assert_eq!(opacity(&off, snd), [(None, Some(0.0), true)]);
+        // Back to Sound, gone but not taken down yet: whole at once.
+        let back = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        assert_eq!(reg.sound.host.id(), Some(snd), "the same card");
+        assert_eq!(opacity(&back, snd), [(Some(1.0), Some(1.0), false)]);
+        assert_eq!(opacity(&back, wifi), [(None, Some(0.0), true)]);
+        let order = |id| back.motions.iter().position(|(i, _)| *i == id);
+        assert!(order(snd) < order(wifi), "the one that stays first");
         TEST_MOVES.set(None);
     }
 
