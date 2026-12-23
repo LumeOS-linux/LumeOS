@@ -23,6 +23,7 @@
 
 mod guide;
 mod loupe;
+mod skin;
 mod toolbar;
 
 use std::cell::RefCell;
@@ -37,25 +38,26 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell};
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, KeyboardInteractivity, Layer};
 use cosmic::iced::widget::{pin, row, stack};
 use cosmic::iced::{
-    Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Point, Rectangle, Shadow, Size,
-    Subscription, Vector, event, mouse, window,
+    Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Point, Rectangle, Size,
+    Subscription, event, mouse, window,
 };
 use cosmic::iced::runtime::image as image_cache;
-use cosmic::widget::{self, container, image, mouse_area, svg, text};
+use cosmic::widget::{self, container, image, mouse_area, svg};
 use lume_shell_core::shot::{self, Action, Config, OutputInfo, Rect, Report, Session, TakeRequest, Target};
 use lume_shell_core::{icons, notifications};
-use lume_ui::{anim, palette, tokens};
+use lume_ui::anim;
 
 use self::loupe::Magnifier;
+use self::skin::{Ink, Say, Skin};
 pub use self::toolbar::ToolbarBtn;
 use self::toolbar::{
     DockedSlot, DockedTarget, TOOLBAR_H, ToolbarParams, Zone, bottom_y, estimate_actions_width,
-    estimate_slot_width, meets, plate_colors, toolbar_blocks, toolbar_x, toolbar_zone, top_y,
+    estimate_slot_width, meets, toolbar_blocks, toolbar_x, toolbar_zone, top_y,
 };
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit, run};
 use crate::Look;
@@ -81,13 +83,6 @@ const HANDLE_HIT: f32 = 12.0;
 const DEFAULT_WATCHDOG_MS: u64 = 120_000;
 /// Delay after dismissing an on-screen shot toast before running `grim` (~2 frames).
 const TOAST_UNMAP_DELAY: Duration = Duration::from_millis(40);
-
-/// Dim colour outside the lit hole (`SelectorWindow.qml`: near-black in both modes).
-const DIM_COLOR: Color = Color::from_rgba(0.02, 0.02, 0.02, 0.52);
-/// 1 px dark outer halo outside the 2 px accent outline (`SelectorWindow.qml`).
-const HALO_COLOR: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
-/// Dark border of the white adjust handle circles (`SelectorWindow.qml`).
-const HANDLE_BORDER: Color = Color::from_rgb(0x11 as f32 / 255.0, 0x11 as f32 / 255.0, 0x14 as f32 / 255.0);
 
 fn watchdog_duration() -> Duration {
     let ms = std::env::var("LUME_SHOT_WATCHDOG_MS")
@@ -1580,7 +1575,7 @@ impl Overlay for Selector {
             active_grab,
             flash,
             shown,
-            accent: look.accent,
+            ink: Skin::of(&look).ink(),
             moved: self.moved.clone(),
         });
 
@@ -1789,69 +1784,41 @@ fn build_target_info(frame: &OutputFrame, hit: Option<&Target>, hole: Rect) -> D
     DockedTarget { title, app_id, is_window: hit.is_some(), size_label }
 }
 
-fn chip_style(look: &Look) -> cosmic::style::Container<'static> {
-    let (fill, edge, shadow) = plate_colors(look);
-    cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: Some(Background::Color(fill)),
-        border: Border { radius: tokens::RADIUS_CTL.into(), width: 1.0, color: edge },
-        shadow: Shadow { color: shadow, offset: Vector::new(0.0, 2.0), blur_radius: 10.0 },
-        ..Default::default()
-    }))
-}
-
 fn target_chip<'a>(icon: Element<'a, Msg>, title: &str, size_label: &str, look: &Look) -> Element<'a, Msg> {
+    let skin = Skin::of(look);
     let title_el = container(
-        text(title.to_string())
-            .size(lume_ui::text::px(13.0))
-            .wrapping(Wrapping::None)
-            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-            .class(cosmic::style::Text::Color(look.fg)),
+        skin.say(title.to_string(), Say::Label, look.fg).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
     )
     .max_width(340.0);
-    let size_el = text(size_label.to_string())
-        .size(lume_ui::text::px(12.0))
-        .wrapping(Wrapping::None)
-        .class(cosmic::style::Text::Color(look.fg_subtle));
+    let size_el = skin.say(size_label.to_string(), Say::Quiet, look.fg_subtle);
     let content = row![icon, title_el, size_el].spacing(8).align_y(Alignment::Center);
     container(content)
         .height(CHIP_H)
         .max_width(480.0)
         .padding([0, 12])
         .align_y(Alignment::Center)
-        .class(chip_style(look))
+        .class(skin.chip().class())
         .into()
 }
 
 fn size_chip<'a>(size_text: &str, scale_text: &str, adjusting: bool, armed: bool, look: &Look) -> Element<'a, Msg> {
+    let skin = Skin::of(look);
     let mut items: Vec<Element<'a, Msg>> = vec![
-        text(size_text.to_string())
-            .size(lume_ui::text::px(13.0))
-            .font(cosmic::font::semibold())
-            .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg))
-            .into(),
+        skin.say(size_text.to_string(), Say::Strong, look.fg).into(),
     ];
     if !scale_text.is_empty() {
         items.push(
-            text(scale_text.to_string())
-                .size(lume_ui::text::px(12.0))
-                .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
-                .into(),
+            skin.say(scale_text.to_string(), Say::Quiet, look.fg_subtle).into(),
         );
     }
     if adjusting {
-        let bg = if armed { palette::over(look.accent, Color::BLACK, 0.16) } else { look.accent };
-        let btn_box = container(kit::icon("checkmark_alt", 14.0, look.fg_on_accent))
+        let (plate, ink) = skin.take_small(armed);
+        let btn_box = container(kit::icon("checkmark_alt", 14.0, ink))
             .width(22)
             .height(22)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(bg)),
-                border: Border { radius: 5.0.into(), ..Default::default() },
-                ..Default::default()
-            })));
+            .class(plate.class());
         // Fire on release (when armed) so the layer's input zone never clears mid-press.
         let btn = mouse_area(btn_box)
             .interaction(mouse::Interaction::Pointer)
@@ -1865,7 +1832,7 @@ fn size_chip<'a>(size_text: &str, scale_text: &str, adjusting: bool, armed: bool
         .height(CHIP_H)
         .padding(Padding { top: 0.0, right: pad_r, bottom: 0.0, left: 12.0 })
         .align_y(Alignment::Center)
-        .class(chip_style(look))
+        .class(skin.chip().class())
         .into()
 }
 
@@ -2164,7 +2131,7 @@ struct SelectorSurface {
     /// How much of the dim, outline, aim and handles shows (the open and
     /// close fades of `Motion`).
     shown: f32,
-    accent: Color,
+    ink: Ink,
     /// [`Selector::moved`].
     moved: Rc<RefCell<Option<(String, Point)>>>,
 }
@@ -2355,7 +2322,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
         };
 
         let fade = |c: Color| Color { a: c.a * self.shown, ..c };
-        let (dim, halo, accent) = (fade(DIM_COLOR), fade(HALO_COLOR), fade(self.accent));
+        let (dim, halo, accent) = (fade(self.ink.dim), fade(self.ink.halo), fade(self.ink.accent));
 
         // 1. Dim outside the lit hole (4 non-overlapping rects, zero overdraw on the hole).
         if !self.whole_output {
@@ -2405,12 +2372,12 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
             && self.aim_lines
             && let Some(p) = self.pointer
         {
-            let aim = Color { a: 0.22 * self.shown, ..self.accent };
+            let aim = Color { a: 0.22 * self.shown, ..self.ink.accent };
             quad(shot::snap(p.x, self.k), 0.0, 1.0, sh, aim, 0.0, Color::TRANSPARENT, 0.0);
             quad(0.0, shot::snap(p.y, self.k), sw, 1.0, aim, 0.0, Color::TRANSPARENT, 0.0);
         }
 
-        // 4. Adjust handles: white 10 px circles with 1 px dark border.
+        // 4. Adjust handles: 10 px circles with their line.
         if self.adjusting {
             for &(_, fx, fy) in &Grab::HANDLES {
                 if (fx == 0.5 && self.hole.w < 40.0) || (fy == 0.5 && self.hole.h < 40.0) {
@@ -2418,7 +2385,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 }
                 let cx = self.hole.x + fx * self.hole.w;
                 let cy = self.hole.y + fy * self.hole.h;
-                quad(cx - 5.0, cy - 5.0, 10.0, 10.0, fade(Color::WHITE), 1.0, fade(HANDLE_BORDER), 5.0);
+                let half = 5.0 + self.ink.handle_out;
+                let size = 2.0 * half;
+                quad(cx - half, cy - half, size, size, fade(self.ink.handle), self.ink.handle_line_w, fade(self.ink.handle_line), half);
             }
         }
 

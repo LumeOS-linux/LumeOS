@@ -9,15 +9,15 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell};
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::row;
 use cosmic::iced::{
-    Alignment, Background, Border, Color, Event, Length, Padding, Point, Rectangle, Shadow, Size, Vector, mouse,
+    Alignment, Background, Event, Length, Padding, Point, Rectangle, Size, mouse,
 };
-use cosmic::widget::{self, container, mouse_area, svg, text};
+use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::shot::{Action, Rect};
-use lume_ui::{palette, tokens};
 
+use super::skin::{Plate, Say, Skin, Touch};
 use super::{Msg, kit};
 use crate::Look;
 use crate::topbar::AppIcon;
@@ -36,9 +36,8 @@ pub(super) const BAR_H: f32 = 38.0;
 pub(super) const UNDER_BAR_GAP: f32 = 16.0;
 /// Minimum horizontal inset of the toolbar card from screen edges (`SelectorWindow.qml:728`).
 const MIN_X: f32 = 8.0;
-/// KeyCap dimensions and corner radius (`KeyCap.qml:12-16`).
+/// A key's cap (`KeyCap.qml:12-16`).
 const KEYCAP_H: f32 = 18.0;
-const KEYCAP_RADIUS: f32 = 4.0;
 /// Fixed right-aligned width for `"0000 × 0000"` (`SizeReadout.qml:13-22`).
 const SIZE_READOUT_W: f32 = 82.0;
 /// Framework7 icon optical scale (`main.rs` `F7_SCALE`, `Theme.macIconScale`).
@@ -163,62 +162,25 @@ pub(super) fn toolbar_blocks(tb_x: f32, tb_w: f32, y: f32, hole: Rect, floating_
     false
 }
 
-/// `Theme.overlay(a)` (`common/Theme.qml:39-41`), derived from `Look`.
-pub(super) fn overlay(look: &Look, a: f32) -> Color {
-    let ink = if look.dark { look.fg_on_accent } else { Color::BLACK };
-    Color { a: if look.dark { a } else { a * 0.75 }, ..ink }
-}
-
-/// ShotSurface.qml's fill in the dark: GNOME's --popover-bg-color, not the
-/// theme's plate (#26262b), so the toolbar, the chips and the selected
-/// segment over them read as the QML's. White in the light.
-const SHOT_SURFACE_DARK: Color = Color::from_rgb(0x2e as f32 / 255.0, 0x2e as f32 / 255.0, 0x33 as f32 / 255.0);
-
-/// Opaque popover plate colors (`ShotSurface.qml`, shared with `chip_style`).
-pub(super) fn plate_colors(look: &Look) -> (Color, Color, Color) {
-    let fill = if look.dark { SHOT_SURFACE_DARK } else { Color::WHITE };
-    let ink = if look.dark { look.fg_on_accent } else { Color::BLACK };
-    let edge = palette::over(fill, ink, 0.16);
-    let shadow = Color { a: look.card.shadow.a * 0.4, ..look.card.shadow };
-    (fill, edge, shadow)
-}
-
 /// Key hint keycap (`KeyCap.qml`).
 fn keycap(key: &str, on_accent: bool, look: &Look) -> Element<'static, Msg> {
-    let border_color = if on_accent {
-        Color { a: 0.32, ..look.fg_on_accent }
-    } else {
-        overlay(look, 0.32)
-    };
-    let text_color = if on_accent {
-        Color { a: 0.72, ..look.fg_on_accent }
-    } else {
-        look.fg_subtle
-    };
+    let (plate, ink, pad) = Skin::of(look).key(on_accent);
     let width = if key.chars().count() <= 1 { Length::Fixed(KEYCAP_H) } else { Length::Shrink };
     container(
-        text(key.to_string())
-            .size(lume_ui::text::px(10.0))
-            .font(cosmic::font::semibold())
-            .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(text_color)),
+        Skin::of(look).say(key.to_string(), Say::Key, ink),
     )
     .height(KEYCAP_H)
     .width(width)
-    .padding([0, if key.chars().count() <= 1 { 0 } else { 4 }])
+    .padding([0, if key.chars().count() <= 1 { 0 } else { pad }])
     .align_x(Alignment::Center)
     .align_y(Alignment::Center)
-    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: None,
-        border: Border { radius: KEYCAP_RADIUS.into(), width: 0.5, color: border_color },
-        ..Default::default()
-    })))
+    .class(plate.class())
     .into()
 }
 
 /// 13 × 28 slot holding a centred 1 × 16 vertical divider (`ShotToolbar.qml:207-216,248-257`).
 fn divider(look: &Look) -> Element<'static, Msg> {
-    let color = overlay(look, 0.14);
+    let color = Skin::of(look).divider();
     container(
         container(widget::Space::new().width(1).height(16)).class(cosmic::style::Container::Custom(Box::new(move |_| {
             container::Style { background: Some(Background::Color(color)), ..Default::default() }
@@ -235,11 +197,7 @@ fn divider(look: &Look) -> Element<'static, Msg> {
 fn size_readout(size_text: &str, scale_text: &str, look: &Look) -> Element<'static, Msg> {
     let mut items: Vec<Element<'static, Msg>> = vec![
         container(
-            text(size_text.to_string())
-                .size(lume_ui::text::px(13.0))
-                .font(cosmic::font::semibold())
-                .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg)),
+            Skin::of(look).say(size_text.to_string(), Say::Strong, look.fg),
         )
         .width(SIZE_READOUT_W)
         .align_x(Alignment::End)
@@ -248,11 +206,7 @@ fn size_readout(size_text: &str, scale_text: &str, look: &Look) -> Element<'stat
     ];
     if !scale_text.is_empty() {
         items.push(
-            text(scale_text.to_string())
-                .size(lume_ui::text::px(12.0))
-                .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
-                .into(),
+            Skin::of(look).say(scale_text.to_string(), Say::Quiet, look.fg_subtle).into(),
         );
     }
     row(items).spacing(8).align_y(Alignment::Center).into()
@@ -273,28 +227,14 @@ struct SegSpec<'a> {
 /// One segment button in the toolbar (`ShotToolbar.qml:72-112` `Seg` + `HoverButton.qml`).
 fn seg(output: &str, spec: SegSpec<'_>, look: &Look) -> Element<'static, Msg> {
     let inked = spec.on && spec.primary;
-    let bg = if spec.on {
-        if spec.primary {
-            if spec.pressed {
-                Some(palette::over(look.accent, Color::BLACK, 0.16))
-            } else if spec.hovered {
-                Some(palette::over(look.accent, Color::WHITE, 0.08))
-            } else {
-                Some(look.accent)
-            }
-        } else {
-            // Selected mode: quiet grey fill, not the accent (`ShotToolbar.qml:17-18,84-85`).
-            Some(overlay(look, 0.17))
-        }
-    } else if spec.pressed {
-        Some(overlay(look, 0.17))
-    } else if spec.hovered {
-        Some(overlay(look, 0.09))
-    } else {
-        None
+    let skin = Skin::of(look);
+    let touch = match (spec.pressed, spec.hovered) {
+        (true, _) => Touch::Held,
+        (_, true) => Touch::Over,
+        _ => Touch::Rest,
     };
+    let (plate, fg) = skin.button(spec.on, spec.primary, touch, SEG_H);
 
-    let fg = if inked { look.fg_on_accent } else { look.fg };
     let icon_sz = if spec.f7_icon { (18.0 * F7_SCALE).round() } else { 18.0 };
     // `fill: b.on ? 1 : 0` (ShotToolbar.qml `Seg`): the selected mode's glyph is the filled one.
     let icon_name = match (spec.on, spec.icon) {
@@ -320,13 +260,7 @@ fn seg(output: &str, spec: SegSpec<'_>, look: &Look) -> Element<'static, Msg> {
             .into()
     } else {
         let mut items: Vec<Element<'static, Msg>> = vec![icon_el];
-        let mut lbl = text(spec.label.to_string())
-            .size(lume_ui::text::px(13.0))
-            .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(fg));
-        if spec.on {
-            lbl = lbl.font(cosmic::font::semibold());
-        }
+        let lbl = skin.say(spec.label.to_string(), if spec.on { Say::Strong } else { Say::Label }, fg);
         items.push(lbl.into());
         if !spec.hint.is_empty() {
             items.push(keycap(spec.hint, inked, look));
@@ -339,11 +273,7 @@ fn seg(output: &str, spec: SegSpec<'_>, look: &Look) -> Element<'static, Msg> {
             .into()
     };
 
-    let styled = container(content).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: bg.map(Background::Color),
-        border: Border { radius: tokens::RADIUS_CTL.into(), ..Default::default() },
-        ..Default::default()
-    })));
+    let styled = container(content).class(plate.class());
 
     // Fire on release when armed so the layer's input zone never clears mid-press.
     let out = output.to_string();
@@ -376,6 +306,7 @@ pub(super) struct ToolbarParams<'a> {
 /// Builds the full-screen positioned toolbar layer (`ShotToolbar.qml` + `SelectorWindow.qml:715-741`).
 pub(super) fn view(p: ToolbarParams<'_>) -> Element<'static, Msg> {
     let look = p.look;
+    let skin = Skin::of(look);
     let is_hov = |b| p.hovered_btn == Some(b);
     let is_prs = |b| p.armed_btn == Some(b);
 
@@ -493,17 +424,10 @@ pub(super) fn view(p: ToolbarParams<'_>) -> Element<'static, Msg> {
                 None => kit::icon(if target.is_window { "select_window" } else { "monitor" }, 16.0, look.fg),
             };
             let title_el = container(
-                text(target.title.clone())
-                    .size(lume_ui::text::px(13.0))
-                    .wrapping(Wrapping::None)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .class(cosmic::style::Text::Color(look.fg)),
+                skin.say(target.title.clone(), Say::Label, look.fg).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
             )
             .max_width(200.0);
-            let size_el = text(target.size_label.clone())
-                .size(lume_ui::text::px(12.0))
-                .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle));
+            let size_el = skin.say(target.size_label.clone(), Say::Quiet, look.fg_subtle);
             let target_row: Element<'static, Msg> = row![icon_el, title_el, size_el].spacing(8).align_y(Alignment::Center).into();
             let opacity = if *dimmed { 0.55 } else { 1.0 };
             (true, opacity, row![target_row, divider(look)].spacing(8).align_y(Alignment::Center).into())
@@ -514,7 +438,6 @@ pub(super) fn view(p: ToolbarParams<'_>) -> Element<'static, Msg> {
     // Always keep Motion in the slot tree so dimming 1.0 <-> 0.55 never resets child state.
     let slot_el: Element<'static, Msg> = widget::motion(slot_inner).opacity(slot_opacity).into();
 
-    let (fill, edge, shadow) = plate_colors(look);
     let pin = ToolbarPin {
         output: p.output.to_string(),
         children: [slot_el, actions],
@@ -523,9 +446,7 @@ pub(super) fn view(p: ToolbarParams<'_>) -> Element<'static, Msg> {
         enter_offset: p.enter_offset,
         slot_t: p.slot_t.clamp(0.0, 1.0),
         interactive: p.interactive,
-        fill,
-        edge,
-        shadow,
+        plate: skin.bar(),
     };
 
     widget::motion(Element::new(pin)).opacity(p.opacity.clamp(0.0, 1.0)).into()
@@ -545,9 +466,7 @@ struct ToolbarPin<'a> {
     enter_offset: f32,
     slot_t: f32,
     interactive: bool,
-    fill: Color,
-    edge: Color,
-    shadow: Color,
+    plate: Plate,
 }
 
 #[derive(Default)]
@@ -790,15 +709,15 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ToolbarPin<'_> {
             height: state.slot_clip.height,
         };
 
-        // Opaque popover plate (`ShotSurface.qml`, radius 12).
+        // Opaque popover plate (`ShotSurface.qml`).
         renderer.fill_quad(
             renderer::Quad {
                 bounds: card_rect,
-                border: Border { radius: tokens::RADIUS_GROUP.into(), width: 1.0, color: self.edge },
-                shadow: Shadow { color: self.shadow, offset: Vector::new(0.0, 2.0), blur_radius: 10.0 },
+                border: self.plate.border(),
+                shadow: self.plate.shadow,
                 ..renderer::Quad::default()
             },
-            Background::Color(self.fill),
+            Background::Color(self.plate.fill),
         );
 
         let mut child_layouts = layout.children();
