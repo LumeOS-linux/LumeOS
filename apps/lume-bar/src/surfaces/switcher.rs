@@ -350,6 +350,8 @@ struct Entry {
     origin: Option<i32>,
     /// Number of grouped windows represented by this entry (`>= 1`).
     group_count: usize,
+    /// The window's own width, before any scale.
+    width: f32,
 }
 
 impl Entry {
@@ -594,6 +596,7 @@ fn build_entries(
                 monitor_name: monitor_name(c.monitor, ws_id),
                 origin,
                 group_count: 1,
+                width: c.size[0] as f32,
             };
             if !key.is_empty() {
                 by_class.insert(key, out.len());
@@ -615,6 +618,7 @@ fn build_entries(
                     monitor_name: monitor_name(c.monitor, ws_id),
                     origin,
                     group_count: 1,
+                    width: c.size[0] as f32,
                 }
             })
             .collect()
@@ -815,6 +819,24 @@ impl Switcher {
         });
         self.rebuild(shared, false);
         image_cache::evict(evicted)
+    }
+
+    /// Starts by the host (`lume-bar msg toggle switcher`), not by a key.
+    fn begin_by_host(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
+        self.slot = SwitcherSlot::AltTab;
+        self.profile = SwitcherConfig::read().alt_tab;
+        let evict = self.begin(Mode::Window, shared);
+        let focused = self.effective_focused(shared);
+        self.selected = self.initial(1, &focused);
+        self.shown = true;
+        self.resolve_icons();
+        self.screen = (screen.width, screen.height);
+        let epoch = self.epoch;
+        let refresh = cosmic::task::future(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Msg::Refresh(epoch, 5)
+        });
+        Task::batch([evict, refresh])
     }
 
     /// The card shows: icons, fresh titles, captures.
@@ -1317,6 +1339,16 @@ impl Switcher {
 
 // ── The card (lume-switcher) ───────────────────────────────────────────────
 
+/// The corner of a capture drawn `drawn` wide: its box's (`boxed`), or that of
+/// the window it shows, `full` wide, at the same scale. A capture narrower or
+/// shorter than its box had square corners.
+fn window_corner(boxed: f32, drawn: f32, full: f32) -> f32 {
+    if full <= 0.0 {
+        return boxed;
+    }
+    boxed.max(lume_ui::tokens::now().sheet.radius * (drawn / full).min(1.0))
+}
+
 /// What the bar gives the card: the captures and icons it holds, iced's
 /// `stack`, the ring where its glide has got to, and its messages.
 struct BarHost<'a, 'l> {
@@ -1358,7 +1390,8 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
         let fit = (w / t.width).min(h / t.height);
         let (iw, ih) = ((t.width * fit).round().max(1.0), (t.height * fit).round().max(1.0));
         let (ix, iy) = (((w - iw) / 2.0).round(), ((h - ih) / 2.0).round());
-        let r = (radius - ix.max(iy)).max(0.0);
+        let boxed = (radius - ix.max(iy)).max(0.0);
+        let r = if super::kit::nevoa() { window_corner(boxed, iw, e.width) } else { boxed };
         stack([
             base.into(),
             pin(image(t.handle.clone())
@@ -1526,29 +1559,31 @@ impl Surface for Switcher {
         Some(Point::new(((screen.width - card_w) / 2.0).round(), top))
     }
 
-    fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
-        // Opened by the host (`lume-bar msg toggle switcher`), not by a key.
-        if !self.active {
-            let cfg = SwitcherConfig::read();
-            self.slot = SwitcherSlot::AltTab;
-            self.profile = cfg.alt_tab;
-            let evict = self.begin(Mode::Window, shared);
-            let focused = self.effective_focused(shared);
-            self.selected = self.initial(1, &focused);
-            self.shown = true;
-            self.open_started = Some(Instant::now());
-            self.resolve_icons();
-            self.screen = (screen.width, screen.height);
-            let epoch = self.epoch;
-            let refresh = cosmic::task::future(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                Msg::Refresh(epoch, 5)
-            });
-            return Task::batch([evict, refresh]);
+    /// Its card takes another list while open (Super+Tab over Alt+Tab, the
+    /// minimized windows).
+    const GROWS: bool = true;
+
+    /// The list first: the card is as wide as it is long. By a key it is made
+    /// already, and shows even when there is nothing minimized to list.
+    fn before_open(&mut self, shared: &Shared, screen: &Screen) -> (bool, Task<Msg>) {
+        if self.active {
+            return (true, Task::none());
         }
+        let task = self.begin_by_host(shared, screen);
+        let opens = !self.entries.is_empty();
+        if !opens {
+            // The new epoch drops the refresh too.
+            self.on_close();
+        }
+        (opens, task)
+    }
+
+    fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
+        // Only in a preview, where nothing is measured first.
+        let task = if self.active { Task::none() } else { self.begin_by_host(shared, screen) };
         self.open_started = Some(Instant::now());
         self.screen = (screen.width, screen.height);
-        Task::none()
+        task
     }
 
     fn on_close(&mut self) {
@@ -1654,8 +1689,33 @@ fn input_event(event: Event, _status: event::Status, _id: window::Id) -> Option<
 }
 
 #[cfg(test)]
-mod tests {
+impl Switcher {
+    /// The message that reads its list again.
+    pub(super) fn refreshed(&self) -> Msg {
+        Msg::Refresh(self.epoch, 0)
+    }
+
+    /// Alt+Tab, and its delay gone by.
+    pub(super) fn pressed(&self) -> [Msg; 2] {
+        [Msg::Cycle(SwitcherSlot::AltTab, 1), Msg::Show(self.epoch.wrapping_add(1))]
+    }
+
+    /// Alt up.
+    pub(super) fn let_go() -> Msg {
+        Msg::Commit(SwitcherSlot::AltTab)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
+
+    /// `n` windows on the desktop shown.
+    pub(in crate::surfaces) fn desktop(n: i32) -> hypr::State {
+        let monitor = hypr::Monitor { id: 0, name: "DP-1".into(), focused: true, ..Default::default() };
+        let clients = (0..n).map(|i| client(&format!("0x{i}"), "org.lumeos.Files", 1, "1", 0, i)).collect();
+        hypr::State { monitors: vec![monitor], clients, active: 1, ..Default::default() }
+    }
 
     fn client(address: &str, class: &str, ws: i32, name: &str, monitor: i32, history: i32) -> hypr::Client {
         hypr::Client {
@@ -1740,6 +1800,15 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_keeps_its_windows_corner() {
+        let whole = lume_ui::tokens::now().sheet.radius;
+        assert_eq!(window_corner(0.0, 250.0, 1000.0), whole / 4.0, "square before");
+        assert_eq!(window_corner(12.0, 250.0, 10_000.0), 12.0, "never less than its box's");
+        assert_eq!(window_corner(0.0, 250.0, 100.0), whole, "nor more than the window's");
+        assert_eq!(window_corner(3.0, 250.0, 0.0), 3.0, "no size told");
+    }
+
+    #[test]
     fn captures_go_outward_and_failures_last() {
         let entry = |a: &str| Entry {
             address: a.into(),
@@ -1749,6 +1818,7 @@ mod tests {
             monitor_name: String::new(),
             origin: None,
             group_count: 1,
+            width: 0.0,
         };
         let mut s = Switcher { entries: ["a", "b", "c", "d"].map(entry).into(), selected: 2, ..Default::default() };
         assert_eq!(s.next_grab().as_deref(), Some("c"));
@@ -1790,6 +1860,7 @@ mod tests {
             monitor_name: String::new(),
             origin: None,
             group_count: 1,
+            width: 0.0,
         };
         let mut s = Switcher {
             entries: ["a", "b"].map(entry).into(),

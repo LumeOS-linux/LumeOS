@@ -1,16 +1,51 @@
-//! Windows mode: the open windows, asked from Hyprland's request socket
-//! (`j/clients`), filtered by a substring of the title or the class and
-//! listed by name.
+//! Windows mode: the open windows, asked from the compositor (lume-comp, or
+//! Hyprland's request socket, `j/clients`), filtered by a substring of the
+//! title or the class and listed by name.
 
+use lume_wm::{CompositorKind, WmState};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::util::collate;
 
+/// How long the compositor has to answer: the person is typing.
+const PATIENCE: Duration = Duration::from_millis(500);
+
 /// The open windows, as the compositor tells them.
 pub fn clients() -> Option<Vec<Value>> {
+    let lume_comp = || of_lume_comp(lume_wm::lume_comp::socket_path(), PATIENCE);
+    first_of(lume_wm::detect_compositor(), lume_comp, of_hyprland)
+}
+
+/// This program may outlive the session it was started in, with the variables of
+/// that one: a compositor that does not answer is not the last word.
+fn first_of<T>(kind: CompositorKind, lume_comp: impl FnOnce() -> Option<T>, hyprland: impl FnOnce() -> Option<T>) -> Option<T> {
+    match kind {
+        CompositorKind::LumeComp => lume_comp().or_else(hyprland),
+        _ => hyprland().or_else(lume_comp),
+    }
+}
+
+/// lume-wm waits for longer than that. Its thread ends by itself.
+fn of_lume_comp(socket: PathBuf, patience: Duration) -> Option<Vec<Value>> {
+    let (told, answer) = mpsc::channel();
+    std::thread::spawn(move || told.send(lume_wm::lume_comp::snapshot_blocking_at(&socket)));
+    Some(as_clients(&answer.recv_timeout(patience).ok()?.ok()?))
+}
+
+/// In Hyprland's words, those of [`results`].
+fn as_clients(state: &WmState) -> Vec<Value> {
+    let client = |w: &lume_wm::WmWindow| {
+        json!({ "address": w.id, "class": w.app_id, "title": w.title, "workspace": { "id": w.workspace_id } })
+    };
+    state.windows.iter().map(client).collect()
+}
+
+fn of_hyprland() -> Option<Vec<Value>> {
     let run = std::env::var("XDG_RUNTIME_DIR").ok()?;
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let mut s = UnixStream::connect(format!("{run}/hypr/{sig}/.socket.sock")).ok()?;
@@ -85,6 +120,53 @@ mod tests {
 
     fn client(address: &str, class: &str, title: &str, ws: i64) -> Value {
         json!({ "address": address, "class": class, "title": title, "workspace": { "id": ws } })
+    }
+
+    #[test]
+    fn lume_comp_tells_its_windows_and_is_not_waited_for() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("lume-launcherd-windows-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Nothing there, and at once.
+        assert!(of_lume_comp(path.clone(), Duration::from_secs(5)).is_none());
+
+        let listener = UnixListener::bind(&path).unwrap();
+        let comp = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut asked = String::new();
+            BufReader::new(conn.try_clone().unwrap()).read_line(&mut asked).unwrap();
+            assert_eq!(asked.trim(), r#"{"op":"snapshot"}"#);
+            let windows = json!([
+                { "id": "7", "app_id": "org.lumeos.Files", "title": "Documents", "workspace_id": 2 },
+                { "id": "9", "app_id": "an.unknown.Program", "title": "Notes", "workspace_id": 1, "minimized": true },
+            ]);
+            writeln!(conn, "{}", json!({ "ok": true, "state": { "windows": windows } })).unwrap();
+            // The second one is taken, and never answered.
+            listener.accept().unwrap()
+        });
+        let rows = results(of_lume_comp(path.clone(), Duration::from_secs(5)).unwrap(), "", whose);
+        let said = |r: &Value| ["name", "sub", "address"].map(|k| r[k].as_str().unwrap().to_string());
+        assert_eq!(said(&rows[0]), ["Documents", "Files  ·  workspace 2", "7"]);
+        assert_eq!(said(&rows[1]), ["Notes", "workspace 1", "9"]);
+
+        let since = std::time::Instant::now();
+        assert!(of_lume_comp(path.clone(), Duration::from_millis(50)).is_none());
+        assert!(since.elapsed() < Duration::from_secs(1), "{:?}", since.elapsed());
+        drop(comp.join().unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_other_compositor_is_asked_when_the_first_is_gone() {
+        use CompositorKind::{Hyprland, LumeComp, Unknown};
+        let ask = |kind, lume: Option<&'static str>, hypr| first_of(kind, || lume, || hypr);
+        assert_eq!(ask(LumeComp, Some("lume"), Some("hypr")), Some("lume"));
+        assert_eq!(ask(LumeComp, None, Some("hypr")), Some("hypr"));
+        assert_eq!(ask(Hyprland, Some("lume"), Some("hypr")), Some("hypr"));
+        assert_eq!(ask(Hyprland, Some("lume"), None), Some("lume"), "left from a session of Hyprland");
+        assert_eq!(ask(Unknown, Some("lume"), None), Some("lume"));
+        assert_eq!(ask(Unknown, None, None), None);
     }
 
     #[test]

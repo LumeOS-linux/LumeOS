@@ -1279,7 +1279,11 @@ impl App {
                 let popup_id = window::Id::unique();
                 let settings = select::popup_settings(parent, popup_id, &req);
                 let active_id = req.select_id;
-                let state = select::PopupState::new(popup_id, req);
+                let mut state = select::PopupState::new(popup_id, req);
+                // The popups' material, only where lume-comp has it (B3 of R-F70).
+                let blur_enabled = self.ctx.store.bool("blur_enabled", false);
+                let material = self.ctx.store.get(lume_ui::palette::POPUP_TRANSPARENCY_KEY);
+                state.opacity = lume_ui::tone::popup_opacity(material, blur_enabled);
                 select::set_active_select(Some(active_id));
                 self.select_popup = Some(state);
                 let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
@@ -1477,15 +1481,12 @@ impl Application for App {
         {
             let shell_opacity = self.ctx.store.f64("shell_opacity", f64::from(lume_ui::tokens::shell::OPACITY)).clamp(0.5, 1.0) as f32;
             let blur_enabled = self.ctx.store.bool("blur_enabled", false);
-            // The popups' material, only where lume-comp has it (B3 of R-F70).
-            let popup_opacity =
-                lume_ui::tone::popup_opacity(self.ctx.store.get(lume_ui::palette::POPUP_TRANSPARENCY_KEY), blur_enabled);
             let list = select::popup_view(
                 pop,
                 &self.ctx.look,
                 shell_opacity,
                 blur_enabled,
-                popup_opacity,
+                pop.opacity,
                 Message::SelectHover,
                 Message::SelectClick,
                 Message::SelectClose,
