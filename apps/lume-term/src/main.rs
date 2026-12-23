@@ -1630,6 +1630,7 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        lume_ui::shell::window::own_frame(&mut core.window);
         let all_palettes = palettes::all(&flags.config);
         let pane_model = TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build());
         let mut terminal_ids = HashMap::new();
