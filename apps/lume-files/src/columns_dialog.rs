@@ -14,6 +14,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, mouse}
 use cosmic::widget;
 
 use crate::Message;
+use crate::dlg::{self, Act};
 use crate::viewprefs::{Column, Columns, Place};
 
 /// Compact macOS Finder View Options inspector width.
@@ -477,6 +478,9 @@ fn reorder_button<'a>(
 }
 
 fn secondary_pill<'a>(label: &'static str, msg: Message, fg: Color, dark: bool) -> Element<'a, Message> {
+    if dlg::nevoa() {
+        return dlg::new_button(label, Act::Plain, Some(msg));
+    }
     // macOS Tahoe capsule secondary button (30 px height, full pill radius).
     let base = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.11) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.08) };
     let hover = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.18) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.14) };
@@ -511,6 +515,9 @@ fn secondary_pill<'a>(label: &'static str, msg: Message, fg: Color, dark: bool) 
 }
 
 fn primary_pill<'a>(label: &'static str, msg: Message, accent: Color) -> Element<'a, Message> {
+    if dlg::nevoa() {
+        return dlg::new_button(label, Act::Main, Some(msg));
+    }
     // Authentic macOS Tahoe Finder "Done" primary pill button (30 px tall, 13 px Semibold, capsule).
     let hover = Color {
         r: (accent.r * 0.90).clamp(0.0, 1.0),

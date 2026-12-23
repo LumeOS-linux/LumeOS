@@ -22,6 +22,7 @@ mod chrome;
 mod columns_dialog;
 mod dates;
 mod dbus;
+mod dlg;
 mod dnd;
 mod drop_spot;
 mod float;

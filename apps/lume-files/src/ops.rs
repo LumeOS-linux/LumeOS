@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 
 use crate::Message;
 use crate::anim::{self, Tween};
+use crate::dlg::{self, Act};
 use crate::float;
 
 /// How long an error banner stays visible before auto-dismissing.
@@ -1179,10 +1180,7 @@ impl Ops {
                                 .class(cosmic::style::Text::Custom(lume_ui::dim))
                                 .width(Length::Fill),
                         )
-                        .push(
-                            widget::button::text("Keep Open")
-                                .on_press(Message::ClosePromptDismiss),
-                        )
+                        .push(dlg::small_button("Keep Open", false, Message::ClosePromptDismiss))
                         .spacing(8)
                         .align_y(Alignment::Center);
                     rows.push(notice.into());
@@ -1214,10 +1212,7 @@ impl Ops {
                         .class(cosmic::style::Text::Custom(lume_ui::dim))
                         .width(Length::Fill),
                     )
-                    .push(
-                        widget::button::destructive("Close Anyway")
-                            .on_press(Message::CloseForceExit),
-                    )
+                    .push(dlg::small_button("Close Anyway", true, Message::CloseForceExit))
                     .spacing(8)
                     .align_y(Alignment::Center);
                 rows.push(force_row.into());
@@ -1281,7 +1276,7 @@ impl Ops {
                 }
                 let mut col = widget::column::with_capacity(4)
                     .push(lume_ui::text::headline("New Folder"))
-                    .push(input)
+                    .push(dlg::field(input))
                     .spacing(space.space_s);
                 if let Err(reason) = validation
                     && !reason.is_empty()
@@ -1293,14 +1288,8 @@ impl Ops {
                 }
                 let actions = widget::row::with_capacity(3)
                     .push(widget::space::horizontal())
-                    .push(
-                        widget::button::standard("Cancel")
-                            .on_press(Message::Op(Event::DialogCancel)),
-                    )
-                    .push(
-                        widget::button::suggested("Create")
-                            .on_press_maybe(can_create.then_some(Message::Op(Event::DialogConfirm))),
-                    )
+                    .push(dlg::button("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel))))
+                    .push(dlg::button("Create", Act::Main, can_create.then_some(Message::Op(Event::DialogConfirm))))
                     .spacing(space.space_xs)
                     .align_y(Alignment::Center);
                 (400.0, col.push(actions).into())
@@ -1391,25 +1380,13 @@ impl Ops {
                             .on_toggle(|v| Message::Op(Event::ReplaceApplyToAll(v))),
                     );
                 }
+                let answer = |a| Some(Message::Op(Event::ReplaceAnswer(a)));
                 let actions = widget::row::with_capacity(5)
-                    .push(
-                        widget::button::standard("Cancel")
-                            .on_press(Message::Op(Event::ReplaceAnswer(ReplaceResult::Cancel))),
-                    )
+                    .push(dlg::button("Cancel", Act::Plain, answer(ReplaceResult::Cancel)))
                     .push(widget::space::horizontal())
-                    .push(
-                        widget::button::standard("Skip")
-                            .on_press(Message::Op(Event::ReplaceAnswer(ReplaceResult::Skip(apply)))),
-                    )
-                    .push(
-                        widget::button::standard("Keep Both")
-                            .on_press(Message::Op(Event::ReplaceAnswer(ReplaceResult::KeepBoth))),
-                    )
-                    .push(
-                        widget::button::suggested("Replace").on_press(Message::Op(
-                            Event::ReplaceAnswer(ReplaceResult::Replace(apply)),
-                        )),
-                    )
+                    .push(dlg::button("Skip", Act::Plain, answer(ReplaceResult::Skip(apply))))
+                    .push(dlg::button("Keep Both", Act::Plain, answer(ReplaceResult::KeepBoth)))
+                    .push(dlg::button("Replace", Act::Overwrite, answer(ReplaceResult::Replace(apply))))
                     .spacing(space.space_xs)
                     .align_y(Alignment::Center);
                 (500.0, col.push(actions).into())
@@ -1486,22 +1463,13 @@ impl Ops {
                     );
                 }
                 let mut actions = widget::row::with_capacity(4)
-                    .push(
-                        widget::button::standard("Cancel")
-                            .on_press(Message::ClosePromptDismiss),
-                    )
+                    .push(dlg::button("Cancel", Act::Plain, Some(Message::ClosePromptDismiss)))
                     .push(widget::space::horizontal());
                 if !all_finishing {
-                    actions = actions.push(
-                        widget::button::destructive("Cancel & Close")
-                            .on_press(Message::CloseCancelAndExit),
-                    );
+                    actions = actions.push(dlg::button("Cancel & Close", Act::Danger, Some(Message::CloseCancelAndExit)));
                 }
                 actions = actions
-                    .push(
-                        widget::button::suggested("Close When Finished")
-                            .on_press(Message::CloseWaitForFinish),
-                    )
+                    .push(dlg::button("Close When Finished", Act::Main, Some(Message::CloseWaitForFinish)))
                     .spacing(space.space_xs)
                     .align_y(Alignment::Center);
                 (500.0, col.push(actions).into())
@@ -1602,8 +1570,8 @@ fn confirm_card<'a>(
     let space = theme::spacing();
     let actions = widget::row::with_capacity(3)
         .push(widget::space::horizontal())
-        .push(widget::button::standard("Cancel").on_press(Message::Op(Event::DialogCancel)))
-        .push(widget::button::destructive(confirm_label).on_press(on_confirm))
+        .push(dlg::button("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel))))
+        .push(dlg::button(confirm_label, Act::Danger, Some(on_confirm)))
         .spacing(space.space_xs)
         .align_y(Alignment::Center);
     widget::column::with_capacity(3)
@@ -1647,7 +1615,7 @@ fn network_auth_card<'a>(uri: &'a str, auth: &'a MounterAuth, input_id: &widget:
         if std::mem::take(&mut first) {
             input = input.id(input_id.clone());
         }
-        col = col.push(input);
+        col = col.push(dlg::field(input));
     }
     if let Some(remember) = auth.remember_opt {
         col = col.push(
@@ -1658,12 +1626,12 @@ fn network_auth_card<'a>(uri: &'a str, auth: &'a MounterAuth, input_id: &widget:
     }
     let mut actions = widget::row::with_capacity(4).spacing(space.space_xs).align_y(Alignment::Center);
     if auth.anonymous_opt.is_some() {
-        actions = actions.push(widget::button::text("Connect Anonymously").on_press(Message::Op(Event::AuthAnonymous)));
+        actions = actions.push(dlg::aside("Connect Anonymously", Message::Op(Event::AuthAnonymous)));
     }
     actions = actions
         .push(widget::space::horizontal())
-        .push(widget::button::standard("Cancel").on_press(Message::Op(Event::DialogCancel)))
-        .push(widget::button::suggested("Connect").on_press(confirm()));
+        .push(dlg::button("Cancel", Act::Plain, Some(Message::Op(Event::DialogCancel))))
+        .push(dlg::button("Connect", Act::Main, Some(confirm())));
     col.push(actions).into()
 }
 

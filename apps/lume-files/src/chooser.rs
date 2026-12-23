@@ -15,6 +15,7 @@ use cosmic_files::item::Item;
 use serde::{Deserialize, Serialize};
 
 use crate::Message;
+use crate::dlg::{self, Act};
 
 /// What kind of XDG FileChooser portal request we are serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +387,7 @@ impl ChooserState {
                 .on_input(|s| Message::Chooser(Event::SaveNameInput(s)))
                 .on_submit(|_| Message::Chooser(Event::Confirm))
                 .width(Length::Fill);
+            let input = dlg::field(input);
             rows.push(
                 widget::row::with_capacity(2)
                     .push(label)
@@ -498,6 +500,7 @@ impl ChooserState {
                 self.accept_label(),
                 can_confirm.then_some(Message::Chooser(Event::Confirm)),
                 accent,
+                Act::Main,
             ))
             .spacing(10)
             .align_y(Alignment::Center)
@@ -665,6 +668,7 @@ impl ChooserState {
                 "Replace".to_string(),
                 Some(Message::Chooser(Event::OverwriteConfirm)),
                 destructive,
+                Act::Overwrite,
             ))
             .spacing(10)
             .align_y(Alignment::Center);
@@ -836,6 +840,9 @@ fn secondary_pill<'a>(
     dark: bool,
     with_chevron: bool,
 ) -> Element<'a, Message> {
+    if dlg::nevoa() && !with_chevron {
+        return dlg::new_button(label, Act::Plain, msg);
+    }
     let base = if dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.11)
     } else {
@@ -900,7 +907,10 @@ fn secondary_pill<'a>(
     .into()
 }
 
-fn primary_pill<'a>(label: String, msg: Option<Message>, accent: Color) -> Element<'a, Message> {
+fn primary_pill<'a>(label: String, msg: Option<Message>, accent: Color, act: Act) -> Element<'a, Message> {
+    if dlg::nevoa() {
+        return dlg::new_button(label, act, msg);
+    }
     let hover = Color {
         r: (accent.r * 0.90).clamp(0.0, 1.0),
         g: (accent.g * 0.90).clamp(0.0, 1.0),

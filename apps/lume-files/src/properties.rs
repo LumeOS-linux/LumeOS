@@ -28,7 +28,7 @@ use cosmic::{Element, theme};
 use cosmic_files::item::{Item, ItemMetadata, ItemThumbnail};
 use cosmic_files::mime_app::Mime;
 
-use crate::{Message, dates, ops, view};
+use crate::{Message, dates, dlg, ops, view};
 
 /// Modal width (px), matching the other dialogs in `ops.rs`.
 pub const DIALOG_WIDTH: f32 = 420.0;
@@ -519,10 +519,7 @@ impl Properties {
     fn footer_view(&self) -> Element<'_, Message> {
         widget::row::with_capacity(2)
             .push(widget::space::horizontal())
-            .push(
-                widget::button::standard("Close")
-                    .on_press(Message::Op(ops::Event::DialogCancel)),
-            )
+            .push(dlg::button("Close", dlg::Act::Plain, Some(Message::Op(ops::Event::DialogCancel))))
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .into()
