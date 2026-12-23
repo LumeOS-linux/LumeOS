@@ -583,6 +583,7 @@ impl App {
             Message::PlaybackError(err) => {
                 log::warn!("playback error: {err}");
                 self.error = Some(CANNOT_PLAY.into());
+                self.set_paused(true);
             }
             Message::Tags(tags) => {
                 if self.meta.merge(&tags) {
@@ -752,7 +753,14 @@ impl App {
                     self.preview.exit();
                 }
             }
-            Message::ControlsHover(on) => self.controls_hovered = on,
+            Message::ControlsHover(on) => {
+                self.controls_hovered = on;
+                // Out of them, and it may be out of the window with no move
+                // told: the time they have starts now.
+                if !on {
+                    return self.show_controls();
+                }
+            }
             Message::VideoClick => {
                 if self.menu.take().is_some() {
                     return Task::none();
@@ -907,5 +915,11 @@ mod tests {
         let message = heard(Event::Mouse(MouseEvent::CursorEntered), event::Status::Ignored).expect("it is heard");
         let _ = app.update(message);
         assert!(app.controls);
+        // Over them the time to hide passed and nobody waits for it: it
+        // starts again as the pointer leaves them.
+        let _ = app.update(Message::ControlsHover(true));
+        app.hide_armed = false;
+        let _ = app.update(Message::ControlsHover(false));
+        assert!(app.hide_armed);
     }
 }
