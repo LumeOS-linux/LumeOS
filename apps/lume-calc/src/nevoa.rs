@@ -9,7 +9,7 @@ use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Padding, Pixels, Size};
 use cosmic::widget::{self, container};
-use lume_ui::palette::{Palette, accent_text};
+use lume_ui::palette::{Palette, accent_text, contrast, mix, over};
 use lume_ui::shell::button::{self, Kind, Look};
 use lume_ui::shell::segmented::segmented;
 use lume_ui::shell::window;
@@ -39,11 +39,28 @@ const WHOLE: Size = Size::new(60.0, 54.0);
 /// A button by the display, and its icon.
 const SMALL: f32 = 24.0;
 const SMALL_ICON: f32 = 14.0;
+const CLOCK: f32 = 15.0;
 /// The history's title and its button, over the history's column.
 const HISTORY_HEAD_W: f32 = 104.0;
+/// The contrast of a large sign, or an icon, with what is under it.
+const READS: f64 = 3.0;
+/// The least an error is, of its size, to be read whole.
+const LEAST_ERROR: f32 = 0.8;
 /// An exponent: how large, of its number, and how far up.
 const EXPONENT: f32 = 0.62;
 const EXPONENT_UP: f32 = 0.41;
+
+/// The narrowest window whose bar has the modes whole beside its buttons: of
+/// use with large letters, where they take more than the keys do.
+pub fn least_width() -> f32 {
+    let set = tokens::now();
+    let (w, t) = (&set.window, &set.segmented);
+    let modes: f32 = ["Basic", "Scientific"]
+        .iter()
+        .map(|label| text::width(label, Style::Control.font_emphasized(), text::px(t.small_text)) + 2.0 * t.small_pad_x)
+        .sum();
+    (2.0 * w.pad_x + 4.0 * w.button + 2.0 * w.gap + modes + t.gap + 2.0 * t.inset).ceil()
+}
 
 /// The keys' size in a window of `size` with `aside` taken by the history.
 fn keys(size: Size, aside: f32, cols: usize) -> Size {
@@ -75,6 +92,16 @@ fn exponent(label: &str) -> (String, String) {
     (base, label.chars().filter_map(plain).collect())
 }
 
+/// The accent as it is drawn on the page and on a raised key: as it is where
+/// it reads there, else as near to it as does. The user picks any.
+fn mark(p: &Palette) -> Color {
+    let c = &p.control;
+    let page = p.window.page;
+    let under = [page, over(page, c.top, c.top.a), over(page, c.base, c.base.a), over(page, c.hover, c.hover.a), over(page, p.window.pressed, p.window.pressed.a)];
+    let ink = accent_text(p.accent, p.dark);
+    (0..=10).map(|i| mix(ink, p.fg, i as f32 / 10.0)).find(|ink| under.iter().all(|u| contrast(*ink, *u) >= READS)).unwrap_or(p.fg)
+}
+
 /// A key's plate and what is written on it.
 fn face(role: Role, key: Key_, p: &Palette) -> (plate::Raised, Color) {
     let set = tokens::now();
@@ -88,7 +115,7 @@ fn face(role: Role, key: Key_, p: &Palette) -> (plate::Raised, Color) {
         }
         Role::Digit | Role::Operator => {
             let l = Look::new(Kind::Neutral, p);
-            let ink = if role == Role::Operator { accent_text(p.accent, p.dark) } else { p.fg };
+            let ink = if role == Role::Operator { mark(p) } else { p.fg };
             (plate::Raised { rest: l.rest, hover: l.hover, pressed: held, relief: raised, radius }, ink)
         }
         Role::Tool | Role::Function => {
@@ -162,7 +189,7 @@ impl App {
         }
         let mut head = vec![text::headline("History").width(Length::Fill).into()];
         if !self.history.is_empty() {
-            head.push(self.small(sym::TRASH, false, Message::ClearHistory));
+            head.push(self.small(sym::TRASH, SMALL_ICON, false, Message::ClearHistory));
         }
         let head = widget::row::with_children(head).align_y(Alignment::Center);
         bar.end(container(head).padding(Padding { left: 14.0, ..Padding::ZERO }).width(HISTORY_HEAD_W)).view()
@@ -170,10 +197,10 @@ impl App {
 
     /// A button with an icon alone, flat until the pointer is on it; `on`:
     /// what it opens is open.
-    fn small(&self, icon: Symbol, on: bool, message: Message) -> Element<'_, Message> {
+    fn small(&self, icon: Symbol, size: f32, on: bool, message: Message) -> Element<'_, Message> {
         let p = self.look;
         let radius = tokens::now().control.radius_small;
-        let ink = if on { accent_text(p.accent, p.dark) } else { p.fg };
+        let ink = if on { mark(&p) } else { p.fg };
         let style = move |fill: Option<Color>| widget::button::Style {
             background: fill.map(Background::Color),
             border_radius: radius.into(),
@@ -182,7 +209,7 @@ impl App {
             ..Default::default()
         };
         let rest = on.then_some(p.control.chosen);
-        let icon = symbol(icon, SMALL_ICON, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(ink));
+        let icon = symbol(icon, size, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(ink));
         widget::button::custom(container(icon).center(Length::Fill))
             .on_press(message)
             .width(SMALL)
@@ -199,9 +226,9 @@ impl App {
 
     fn nevoa_display(&self, room: f32) -> Element<'_, Message> {
         let p = self.look;
-        let mut line = vec![self.small(sym::CLOCK, self.history_open, Message::ToggleHistory)];
+        let mut line = vec![self.small(sym::CLOCK, CLOCK, self.history_open, Message::ToggleHistory)];
         if !self.expression.is_empty() {
-            line.push(self.small(sym::DOC_ON_DOC, false, Message::Copy));
+            line.push(self.small(sym::DOC_ON_DOC, SMALL_ICON, false, Message::Copy));
         }
         if self.drawn.0 {
             let unit = if self.prefs.degrees { "Deg" } else { "Rad" };
@@ -209,13 +236,18 @@ impl App {
         }
         // By the buttons there is less room: an error is smaller, to be read whole.
         line.push(match &self.error {
-            Some(error) => one_line(error, Style::Body, p.danger).into(),
+            Some(error) => {
+                let buttons = SMALL * (line.len() as f32) + 6.0 * (line.len() as f32 + 1.0);
+                let wide = text::width(error, Style::Body.font(), Style::Body.size()) + 2.0;
+                let share = ((room - buttons) / wide).clamp(LEAST_ERROR, 1.0);
+                one_line(error, Style::Body, p.danger).size(Pixels(Style::Body.size() * share)).into()
+            }
             None if self.busy => one_line("…", Style::Title3, p.fg_subtle).into(),
             None if self.fresh => one_line(&self.asked, Style::Title3, p.fg_subtle).into(),
             None => widget::Space::new().width(Length::Fill).into(),
         });
         let line = widget::row::with_children(line).spacing(6).height(LINE_H).align_y(Alignment::Center);
-        let field = container(self.field_view(room, accent_text(p.accent, p.dark))).height(FIGURES_H);
+        let field = container(self.field_view(room, mark(&p))).height(FIGURES_H);
         widget::column::with_children(vec![line.into(), field.into()])
             .padding(Padding { top: DISPLAY_TOP, right: TEXT_IN, bottom: 0.0, left: TEXT_IN })
             .height(DISPLAY_H)
@@ -252,7 +284,7 @@ impl App {
                     base.into()
                 } else {
                     let raise = Padding { bottom: style.size() * share * EXPONENT_UP, ..Padding::ZERO };
-                    let up = container(sized(up, style, share * EXPONENT)).padding(raise);
+                    let up = container(sized(up, style, share * EXPONENT).font(style.font_emphasized())).padding(raise);
                     widget::row::with_children(vec![base.into(), up.into()]).align_y(Alignment::Center).into()
                 }
             }
@@ -295,7 +327,6 @@ impl App {
 mod tests {
     use super::*;
     use crate::width;
-    use lume_ui::palette::{contrast, over};
 
     fn set() -> lume_tokens::Set {
         lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set
@@ -308,7 +339,7 @@ mod tests {
         let tall = |h: f32| h - bar + window::height();
         for (scientific, n) in [(false, BASIC_COLS), (true, SCIENTIFIC_COLS)] {
             let k = keys(Size::new(width(scientific, false), tall(HEIGHT)), 0.0, n);
-            assert!((k.height - 66.6).abs() < 0.01 && k.width > 65.0 && k.width <= 66.5, "{k:?}");
+            assert!((k.height - 66.6).abs() < 0.01 && k.width > 65.0 && k.width < 67.0, "{k:?}");
             assert_eq!(keys(Size::new(width(scientific, true), tall(HEIGHT)), HISTORY_W, n), k);
         }
         // The shortest: whole keys still, their labels smaller.
@@ -320,6 +351,16 @@ mod tests {
         // The scientific in a narrow one: all of them in it.
         let k = keys(Size::new(440.0, tall(HEIGHT)), 0.0, SCIENTIFIC_COLS);
         assert!(8.0 * k.width + 7.0 * GAP <= 410.0 + 0.01);
+    }
+
+    /// The drawing's own accents are drawn as they are.
+    #[test]
+    fn an_accent_that_reads_is_kept() {
+        let set = set();
+        for (dark, accent) in [(true, 0xABB1FF_u32), (false, 0x4149BE)] {
+            let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+            assert_eq!(mark(&Palette::of(&set, dark, accent, 1.0, false)), accent);
+        }
     }
 
     #[test]
@@ -341,8 +382,9 @@ mod tests {
                     let (plate, ink) = face(pad.role, pad.key, &p);
                     for fill in [plate.rest, plate.hover, plate.pressed].concat() {
                         let c = contrast(ink, over(ground, fill, fill.a));
-                        // Large letters: 3:1.
-                        assert!(c >= 3.0, "{} dark {dark} {accent:?}: {c:.2}", pad.label);
+                        // The functions' letters are not large ones.
+                        let least = if pad.role == Role::Function { 4.5 } else { READS };
+                        assert!(c >= least, "{} dark {dark} {accent:?}: {c:.2}", pad.label);
                     }
                 }
             }

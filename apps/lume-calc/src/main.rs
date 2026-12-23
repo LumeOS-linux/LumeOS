@@ -86,8 +86,10 @@ const fn cols(scientific: bool) -> usize {
 }
 
 /// The window's width in a mode, with the history or not.
-const fn width(scientific: bool, history: bool) -> f32 {
-    keys_across(cols(scientific), KEY) + 2.0 * PAD + if history { HISTORY_W } else { 0.0 }
+fn width(scientific: bool, history: bool) -> f32 {
+    let keys = keys_across(cols(scientific), KEY) + 2.0 * PAD;
+    let keys = if nevoa::on() { keys.max(nevoa::least_width()) } else { keys };
+    keys + if history { HISTORY_W } else { 0.0 }
 }
 
 /// The window's height as it opens, and its least, in the look in use.
