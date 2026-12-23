@@ -5,6 +5,7 @@
 use cosmic::iced::Color;
 use lume_shell_core::overview as ov;
 use lume_switcher::skin::card_fill;
+use lume_ui::palette::Place;
 use lume_ui::text::Style;
 use lume_ui::tokens;
 
@@ -184,7 +185,9 @@ impl Skin {
         let none = Color::TRANSPARENT;
         match what {
             Badge::Focused => (Face::new(p.accent, none, 0.0), if self.drawn { p.control.on_accent } else { p.fg_on_accent }),
-            Badge::OnScreen => (Face::new(ground, p.accent, 1.0), p.accent),
+            // Its plate is solid: an accent picked in Settings goes lighter or
+            // darker until it reads there. Today's is as it is.
+            Badge::OnScreen => (Face::new(ground, p.accent, 1.0), Look { place: Place::Solid, glass: None, ..*p }.accent_text()),
             Badge::Faint => (Face::new(none, none, 0.0), self.faint()),
             Badge::Other => (Face::new(ground, none, 0.0), p.fg),
         }
@@ -211,6 +214,7 @@ impl Skin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lume_ui::palette::contrast;
 
     fn skins() -> Vec<(bool, Skin, Skin)> {
         [true, false]
@@ -231,6 +235,28 @@ mod tests {
             assert_eq!(today.column(Column::Shown), Face::new(veil(0.085), veil(0.32), 1.0));
             assert_eq!(today.window(false).line, veil(0.32));
             assert_eq!(today.box_radius(300.0, 200.0), ov::BOX_ROUND);
+        }
+    }
+
+    /// Before: 3.3:1 in the dark, with the owner's accent.
+    #[test]
+    fn drawn_the_numbers_read_with_an_accent_picked_in_settings() {
+        // Its colours are only in a build of its own (LUME_VISUAL).
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
+            for dark in [true, false] {
+                let base = Look::new(dark, accent, 1.0);
+                for look in [base, base.with_popup_material(Some(0.86)).popup_look(if dark { 1.0 } else { 0.0 })] {
+                    let skin = Skin::of(&look);
+                    for what in [Badge::Focused, Badge::OnScreen, Badge::Other] {
+                        let (face, ink) = skin.badge(what);
+                        let c = contrast(ink, Color { a: 1.0, ..face.fill });
+                        assert!(c >= 4.5, "{what:?}, {accent:?}, dark {dark}: {c}");
+                    }
+                }
+            }
         }
     }
 
