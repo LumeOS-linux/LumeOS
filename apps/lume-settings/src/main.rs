@@ -175,7 +175,6 @@ enum Message {
     Key(Key, Modifiers),
     Page(PageMsg),
     /// What had the keyboard when a sheet opened.
-    SheetOpener(Option<usize>),
     Instance(Request),
     StoreChanged,
     /// The shell's look changed (light/dark, accent): lume_ui::theme.
@@ -219,7 +218,6 @@ struct App {
     /// cancels recording instead of dismissing a modal or closing Settings.
     shortcut_recording: Option<String>,
     /// See `sheet_focus`.
-    sheet_opener: Option<usize>,
     ctx: Ctx,
     pages: Pages,
     section: Section,
@@ -1244,8 +1242,8 @@ impl App {
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
                 let task = match (asked, self.pages.has_modal(self.section)) {
                     // Before a field of the sheet takes the keyboard.
-                    (false, true) if widgets::nevoa() => sheet_focus::held().chain(task),
-                    (true, false) if widgets::nevoa() => Task::batch([task, sheet_focus::back(self.sheet_opener.take())]),
+                    (false, true) if widgets::nevoa() => sheet_focus::turned().chain(sheet_focus::start()).chain(task),
+                    (true, false) if widgets::nevoa() => Task::batch([task, sheet_focus::turned()]),
                     _ => task,
                 };
                 // A Displays picture drawn anew, or dragged (drawn as paths):
@@ -1257,7 +1255,6 @@ impl App {
                     None => task,
                 };
             }
-            Message::SheetOpener(at) => self.sheet_opener = at,
             Message::Instance(req) => match req {
                 Request::Open(id) => return self.show(open_target(&id)),
                 Request::Close => return self.hide(),
@@ -1422,7 +1419,6 @@ impl Application for App {
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
-            sheet_opener: None,
             ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
             pages: Pages::default(),
             section,
@@ -1540,6 +1536,8 @@ impl Application for App {
         // opening a modal or `LumeSelect` popup never changes the root widget
         // type (which would drop the widget tree, reset `FastWheel` scroll to
         // 0, and regenerate every `LumeSelect`'s `State::id`).
+        let covered = widgets::nevoa() && self.pages.has_modal(self.section);
+        let main = sheet_focus::under(main, self.section, covered);
         let mut stack = Stack::new().push(main).width(Length::Fill).height(Length::Fill);
         if let Some(modal) = self.pages.modal(self.section, &self.ctx) {
             stack = stack.push(modal.map(Message::Page));
