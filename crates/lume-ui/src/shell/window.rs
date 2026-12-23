@@ -224,6 +224,13 @@ impl Veils {
             Veils { hover: p.control.fill_2, pressed: w.pressed, ink: None }
         }
     }
+
+    /// Of a control whose menu is open: its glyph, its disc at rest, and the
+    /// rest; as a button that is chosen.
+    fn open(p: &Palette) -> (Color, Option<Color>, Veils) {
+        let look = button::Look::new(button::Kind::Chosen, p);
+        (look.icon, Some(look.rest[0]), Veils { hover: look.hover[0], pressed: look.pressed[0], ink: None })
+    }
 }
 
 /// A control of the app's own in the bar, as the window's buttons are:
@@ -235,13 +242,9 @@ pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl I
         return crate::header_button(glyph, open, on_press);
     }
     let icon = widget::icon::icon(glyph).size(set.window.glyph.round() as u16);
-    let mut veils = Veils::of(&palette, None);
-    let rest = open.then_some(veils.hover);
-    if open {
-        veils.hover = veils.pressed;
-    }
+    let (ink, rest, veils) = if open { Veils::open(&palette) } else { (palette.fg, None, Veils::of(&palette, None)) };
     let name = name.into();
-    let button = disc(icon.into(), name.clone(), palette.fg, rest, veils, &palette, on_press);
+    let button = disc(icon.into(), name.clone(), ink, rest, veils, &palette, on_press);
     if open { button } else { focus::tip(button, name, palette) }
 }
 
@@ -470,6 +473,16 @@ mod tests {
                         let (ink, under) = (v.ink.unwrap_or(ink), over(bar, veil, veil.a));
                         assert!(contrast(ink, under) >= 3.0, "dark {dark} {light:?}: {:.2}", contrast(ink, under));
                     }
+                }
+            }
+            // One whose menu is open: in the accent of the drawing, and in
+            // any the user picked, at 4.5:1.
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xD6, 0x0A), Color::from_rgb8(0x22, 0x22, 0x22)] {
+                let p = Palette::of(&set, dark, accent, 1.0, false);
+                let (ink, rest, v) = Veils::open(&p);
+                for plate in [rest.unwrap(), v.hover, v.pressed] {
+                    let under = over(bar, plate, plate.a);
+                    assert!(contrast(ink, under) >= 4.5, "dark {dark} {accent:?}: {:.2}", contrast(ink, under));
                 }
             }
             let (close, rest) = (Veils::of(&p, Some(Light::Close)), Veils::of(&p, None));

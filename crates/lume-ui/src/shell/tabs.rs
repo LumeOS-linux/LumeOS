@@ -2,6 +2,8 @@
 //! use on a raised plate, its × beside its name. The values are `[tab]`; in
 //! the set `hoje` they are drawn as [`crate::header_tabs`] always were.
 
+use std::borrow::Cow;
+
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
@@ -180,7 +182,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     if !closable {
         return pill;
     }
-    let close = close(set, &p, look.ink, item.on_close);
+    let close = close(set, &p, look.ink, "Close Tab".into(), item.on_close);
     let around = (t.close_button - t.close) / 2.0;
     if !shared {
         return Element::new(Grown { parts: [pill, close], active, room, edge: t.pad_x - around, height: t.height });
@@ -196,7 +198,9 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     }
 }
 
-fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, on_press: M) -> Element<'a, M> {
+/// The × of a tab, and of a place in the sidebar; `name` is for who hears the
+/// screen.
+pub(crate) fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, name: Cow<'a, str>, on_press: M) -> Element<'a, M> {
     let t = &set.tab;
     let (hover, pressed) = (p.control.fill, p.control.fill_2);
     let style = move |veil: Option<Color>| {
@@ -220,7 +224,7 @@ fn close<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, ink: Color, on_
             pressed: Box::new(move |_, _| style(Some(pressed))),
         })
         .on_press(on_press);
-    focus::named(button, "Close Tab", t.close_button / 2.0, p).inside().no_tip().into()
+    focus::named(button, name, t.close_button / 2.0, p).inside().no_tip().into()
 }
 
 /// A tab as wide as its name, and wider by its × while it has one: the one in

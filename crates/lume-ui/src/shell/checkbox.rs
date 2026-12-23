@@ -101,11 +101,11 @@ impl<'a, M: Clone + 'static> From<Checkbox<'a, M>> for Element<'a, M> {
 /// A button that the space bar presses too: libcosmic's hears Enter alone.
 struct Space<'a, M>(Element<'a, M>);
 
-/// `event` as the button hears it.
+/// `event` as the button hears it: held down, it is one press.
 fn heard(event: &Event) -> Option<Event> {
     match event {
         Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, physical_key, location, modifiers, text, repeat })
-            if matches!(key, Key::Character(c) if c == " ") =>
+            if !repeat && matches!(key, Key::Character(c) if c == " ") =>
         {
             Some(Event::Keyboard(keyboard::Event::KeyPressed {
                 key: Key::Named(Named::Enter),
