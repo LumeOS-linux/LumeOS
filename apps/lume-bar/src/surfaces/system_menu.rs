@@ -50,7 +50,8 @@ pub(super) fn inks(look: &Look, enabled: bool, lit: f32, closes: bool) -> Inks {
     // Over the light glass the danger's colour does not read on its own soft plate.
     let danger = if look.dark || !on_glass { look.danger } else { look.fg };
     let ink = |rest: Color, to: Color| {
-        let c = palette::over(rest, if closes { danger } else { to }, lit);
+        // Lit, it is that very colour: `over` rounds on its way there.
+        let c = palette::mix(rest, if closes { danger } else { to }, lit);
         if enabled { c } else { Color { a: c.a * share, ..c } }
     };
     let key = if look.dark && on_glass { look.fg } else { look.fg_subtle };
@@ -434,6 +435,11 @@ mod tests {
             assert_eq!((rest.text, rest.icon), (lit.text, lit.icon), "dark {dark}");
             let closing = inks(&look, true, 1.0, true);
             assert!([closing.text, closing.icon, closing.key].iter().all(|ink| *ink == look.danger), "dark {dark}");
+            if kit::nevoa() {
+                let plate = palette::atop(look.control.danger_soft, look.sheet.solid);
+                let c = palette::contrast(closing.text, plate);
+                assert!(c >= palette::READS, "on its own plate, dark {dark}: {c:.2}");
+            }
             assert_eq!(inks(&look, true, 0.0, true), rest, "only under the pointer");
             let off = inks(&look, false, 0.0, false);
             assert!((off.text.a - rest.text.a * lume_ui::tokens::now().menu.disabled).abs() < 0.001);
