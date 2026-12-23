@@ -21,6 +21,7 @@
 @define-color unfocused_borders @lume_line;
 @define-color error_color @lume_danger;
 @define-color success_color @lume_success;
+@define-color warning_color @lume_warn;
 @define-color accent_color @lume_accent;
 @define-color accent_bg_color @lume_accent;
 @define-color accent_fg_color @lume_on_accent;
@@ -315,7 +316,7 @@ switch:disabled, switch:backdrop:disabled {
   background-color: @lume_page;
 }
 switch slider, switch slider:hover, switch:backdrop slider, switch:disabled slider {
-  margin: $(switch.h - switch.knob / 2 - 1)px;
+  margin: $(switch.h - switch.knob / 2 - 1)px $(switch.w - switch.h - switch.knob / 2)px $(switch.h - switch.knob / 2 - 1)px $(switch.h - switch.knob / 2 - 1)px;
   min-width: $(switch.knob)px;
   min-height: $(switch.knob)px;
   border-color: transparent;
@@ -323,6 +324,7 @@ switch slider, switch slider:hover, switch:backdrop slider, switch:disabled slid
   box-shadow: none;
 }
 switch:checked > slider, switch:checked:backdrop > slider {
+  margin: $(switch.h - switch.knob / 2 - 1)px $(switch.h - switch.knob / 2 - 1)px $(switch.h - switch.knob / 2 - 1)px $(switch.w - switch.h - switch.knob / 2)px;
   border-color: transparent;
   background-image: image(@lume_on_accent);
 }
@@ -387,12 +389,12 @@ menu, .menu, .context-menu, menu:backdrop, .menu:backdrop, .context-menu:backdro
   padding: $(menu.pad)px;
   border-radius: $(menu.radius)px;
   color: @lume_ink;
-  border-color: @lume_solid_line;
-  background-color: @lume_page;
+  border-color: @lume_sheet_line;
+  background-color: @lume_sheet;
 }
 .csd.popup decoration {
   border-radius: $(menu.radius)px;
-  box-shadow: 0 1px 6px @lume_contact;
+  box-shadow: 0 $(sheet.contact-y)px 6px @lume_sheet_contact;
 }
 menu menuitem, .menu menuitem, .context-menu menuitem {
   min-height: $(menu.row-h - 8)px;
@@ -420,9 +422,9 @@ menubar > menuitem:hover, .menubar > menuitem:hover {
 }
 popover.background, popover.background:backdrop {
   border-radius: $(menu.radius)px;
-  border-color: @lume_solid_line;
-  background-color: @lume_page;
-  box-shadow: 0 1px 6px @lume_contact;
+  border-color: @lume_sheet_line;
+  background-color: @lume_sheet;
+  box-shadow: 0 $(sheet.contact-y)px 6px @lume_sheet_contact;
 }
 notebook > header, notebook > header:backdrop {
   border-color: @lume_line;

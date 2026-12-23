@@ -228,8 +228,8 @@ fn token_radii(set: &lume_tokens::Set) -> CornerRadii {
         radius_0: [0.0; 4],
         radius_xs: [lume::RADII[0]; 4],
         radius_s: [c.radius; 4],
-        radius_m: [set.card.plate_radius; 4],
-        radius_l: [set.radius_dialog; 4],
+        radius_m: [set.sheet.card_radius; 4],
+        radius_l: [set.sheet.radius; 4],
         radius_xl: [c.radius; 4],
     }
 }
@@ -327,6 +327,7 @@ fn builder(inp: &Inputs, dark: bool, icons_name: &str) -> ThemeBuilder {
     let secondary = of("solid-fill", rgba(secondary));
     let success = of("success", hex(success).unwrap().into()).color;
     let danger = of("danger", hex(danger).unwrap().into()).color;
+    let warn = nevoa.as_ref().and_then(|l| l.color("warn")).map(|c| srgba(c).color);
     let mut b = base
         .accent(Srgb::new(accent.r, accent.g, accent.b))
         .bg_color(bg)
@@ -340,6 +341,7 @@ fn builder(inp: &Inputs, dark: bool, icons_name: &str) -> ThemeBuilder {
         .icon_theme(icons_name);
     let _ = icons;
     b.secondary_container_bg = Some(secondary);
+    b.warning = warn.or(b.warning);
     // libcosmic clears EVERY surface of an app (popups and menus too) with the
     // opaque bg_color while it thinks the main window is maximized, which
     // squares off the rounded menus. This only keeps that clear transparent:

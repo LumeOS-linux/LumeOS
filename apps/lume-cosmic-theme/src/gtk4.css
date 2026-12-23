@@ -12,6 +12,7 @@
   --error-fg-color: var(--lume-on-danger);
   --error-color: var(--lume-danger);
   --success-color: var(--lume-success);
+  --warning-color: var(--lume-warn);
   --window-bg-color: var(--lume-page);
   --window-fg-color: var(--lume-ink);
   --view-bg-color: var(--lume-page);
@@ -27,9 +28,9 @@
   --secondary-sidebar-fg-color: var(--lume-ink);
   --card-bg-color: var(--lume-card);
   --card-fg-color: var(--lume-ink);
-  --popover-bg-color: var(--lume-page);
+  --popover-bg-color: var(--lume-sheet);
   --popover-fg-color: var(--lume-ink);
-  --dialog-bg-color: var(--lume-page);
+  --dialog-bg-color: var(--lume-sheet);
   --dialog-fg-color: var(--lume-ink);
   --border-color: var(--lume-line);
   --sidebar-border-color: var(--lume-line);
@@ -183,7 +184,7 @@ text > selection {
 }
 
 /* The switch: a small round knob in a ring while off, a larger one on the
-   accent when on. */
+   accent when on. GTK gives the knob, margins and all, half of the width. */
 switch {
   min-width: $(switch.w)px;
   min-height: $(switch.h)px;
@@ -197,7 +198,7 @@ switch:hover > slider,
 switch:active > slider {
   min-width: $(switch.knob-off)px;
   min-height: $(switch.knob-off)px;
-  margin: $(switch.h - switch.knob-off / 2)px;
+  margin: $(switch.h - switch.knob-off / 2)px $(switch.w - switch.h - switch.knob-off / 2)px $(switch.h - switch.knob-off / 2)px $(switch.h - switch.knob-off / 2)px;
   background: var(--lume-ink-3);
   box-shadow: none;
 }
@@ -212,7 +213,7 @@ switch:checked:hover > slider,
 switch:checked:active > slider {
   min-width: $(switch.knob)px;
   min-height: $(switch.knob)px;
-  margin: $(switch.h - switch.knob / 2)px;
+  margin: $(switch.h - switch.knob / 2)px $(switch.h - switch.knob / 2)px $(switch.h - switch.knob / 2)px $(switch.w - switch.h - switch.knob / 2)px;
   background: var(--lume-on-accent);
 }
 
@@ -261,20 +262,22 @@ progressbar > trough > progress {
 }
 
 /* Lists, cards and what is chosen in them. */
-.card,
+.card {
+  border-radius: $(card.radius)px;
+}
 list.boxed-list,
 list.content {
-  border-radius: $(card.radius)px;
+  border-radius: $(group.radius)px;
 }
 list.boxed-list > row:first-child,
 list.content > row:first-child {
-  border-top-left-radius: $(card.radius)px;
-  border-top-right-radius: $(card.radius)px;
+  border-top-left-radius: $(group.radius)px;
+  border-top-right-radius: $(group.radius)px;
 }
 list.boxed-list > row:last-child,
 list.content > row:last-child {
-  border-bottom-left-radius: $(card.radius)px;
-  border-bottom-right-radius: $(card.radius)px;
+  border-bottom-left-radius: $(group.radius)px;
+  border-bottom-right-radius: $(group.radius)px;
 }
 row:selected {
   color: var(--lume-ink);
@@ -283,7 +286,7 @@ row:selected {
 .navigation-sidebar > row,
 .navigation-sidebar > child,
 .navigation-sidebar > flowboxchild {
-  border-radius: $(selection.radius)px;
+  border-radius: $(side.radius)px;
 }
 .navigation-sidebar > row:selected,
 .navigation-sidebar > row:selected:hover,
@@ -349,13 +352,13 @@ window.window tabbar tab:selected {
 popover:not(.touch-selection):not(.magnifier) > contents {
   border-radius: $(menu.radius)px;
   color: var(--lume-ink);
-  background-color: var(--lume-page);
-  box-shadow: 0 0 0 1px var(--lume-solid-line), 0 2px 14px 3px var(--lume-contact);
+  background-color: var(--lume-sheet);
+  box-shadow: 0 0 0 $(sheet.line-w)px var(--lume-sheet-line), 0 $(sheet.contact-y)px $(sheet.contact-blur)px var(--lume-sheet-contact), 0 4px 14px var(--lume-sheet-shadow);
   backdrop-filter: none;
 }
 popover:not(.touch-selection):not(.magnifier) > arrow {
-  background-color: var(--lume-page);
-  border-color: var(--lume-solid-line);
+  background-color: var(--lume-sheet);
+  border-color: var(--lume-sheet-line);
 }
 popover.menu > contents > stack > box,
 popover.menu > contents > scrolledwindow > viewport > stack > box {
@@ -383,7 +386,7 @@ popover.menu listview > row:active {
 }
 floating-sheet > sheet,
 dialog.alert.floating sheet > widget > widget > windowhandle {
-  border-radius: $(dialog.radius)px;
+  border-radius: $(sheet.radius)px;
 }
 floating-sheet > sheet {
   outline: 1px solid var(--lume-line);
@@ -395,8 +398,8 @@ dialog.alert .response-area > button {
 }
 toast {
   color: var(--lume-ink);
-  background: var(--lume-page);
-  box-shadow: 0 0 0 1px var(--lume-solid-line), 0 2px 14px 3px var(--lume-contact);
+  background: var(--lume-sheet);
+  box-shadow: 0 0 0 $(sheet.line-w)px var(--lume-sheet-line), 0 $(sheet.contact-y)px $(sheet.contact-blur)px var(--lume-sheet-contact), 0 4px 14px var(--lume-sheet-shadow);
 }
 
 /* A window asks for no glass: what it draws is solid. */
