@@ -212,7 +212,7 @@ impl Raised {
         let end = |i: usize| mix(mix(self.rest[i], self.hover[i], over), self.pressed[i], down);
         let (top, base) = (end(0), end(1));
         let shadows = self.relief.shadows.map(|s| Shadow { color: Color { a: s.color.a * (1.0 - down), ..s.color }, ..s });
-        lume_ui::relief::Relief { shadows, ..self.relief.filled([top, mix(top, base, 0.5), base]) }
+        lume_ui::relief::Relief { shadows, ..self.relief.filled([top, mix(top, base, self.relief.mid), base]) }
     }
 }
 

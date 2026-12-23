@@ -5,9 +5,9 @@
 //! that asks which look it is. In `hoje` nothing of this is called.
 
 use cosmic::Element;
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Color, Length, Padding, Pixels, Size};
+use cosmic::iced::{Alignment, Background, Color, Length, Padding, Size};
 use cosmic::widget::{self, container};
 use lume_ui::palette::{Palette, accent_text, contrast, mix, over};
 use lume_ui::shell::button::{self, Kind, Look};
@@ -15,7 +15,7 @@ use lume_ui::shell::segmented::segmented;
 use lume_ui::shell::window;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
-use lume_ui::tokens;
+use lume_ui::{sidebar, tokens};
 
 use crate::{App, BASIC, BASIC_COLS, DISPLAY_H, DISPLAY_TOP, FIGURES_H, FUNCTIONS, HISTORY_W, Key_, LINE_H, Message, PAD, Pad, ROWS, Role, SCIENTIFIC_COLS, TEXT_IN, cols, plate};
 
@@ -53,11 +53,16 @@ const EXPONENT_UP: f32 = 0.41;
 /// The narrowest window whose bar has the modes whole beside its buttons: of
 /// use with large letters, where they take more than the keys do.
 pub fn least_width() -> f32 {
+    least_width_with(text::px(tokens::now().segmented.small_text))
+}
+
+/// The same with the modes' letters at `letters` px.
+fn least_width_with(letters: f32) -> f32 {
     let set = tokens::now();
     let (w, t) = (&set.window, &set.segmented);
     let modes: f32 = ["Basic", "Scientific"]
         .iter()
-        .map(|label| text::width(label, Style::Control.font_emphasized(), text::px(t.small_text)) + 2.0 * t.small_pad_x)
+        .map(|label| text::width(label, Style::Control.font_emphasized(), letters) + 2.0 * t.small_pad_x)
         .sum();
     (2.0 * w.pad_x + 4.0 * w.button + 2.0 * w.gap + modes + t.gap + 2.0 * t.inset).ceil()
 }
@@ -126,16 +131,18 @@ fn face(role: Role, key: Key_, p: &Palette) -> (plate::Raised, Color) {
     }
 }
 
-/// `s` in `style`, `share` of its size.
+/// `s` in `style`, `share` of its size, on a key.
 fn sized<'a>(s: String, style: Style, share: f32) -> text::Text<'a> {
-    text::text(s, style)
-        .size(Pixels(style.size() * share))
-        .line_height(LineHeight::Absolute(Pixels(style.line_height() * share)))
-        .wrapping(Wrapping::None)
+    text::scaled(s, style, share).wrapping(Wrapping::None)
 }
 
 fn one_line<'a>(s: &'a str, style: Style, ink: Color) -> text::Text<'a> {
-    text::text(s, style)
+    in_line(text::text(s, style), ink)
+}
+
+/// On one line, cut where the room ends, at its right.
+fn in_line(text: text::Text<'_>, ink: Color) -> text::Text<'_> {
+    text
         .class(cosmic::theme::Text::Color(ink))
         .wrapping(Wrapping::None)
         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
@@ -165,12 +172,16 @@ impl App {
             page.push(self.nevoa_history());
         }
         let page = widget::row::with_children(page).width(Length::Fill).height(Length::Fill);
+        // With the frame that draws the bar, and before it is made.
+        if let Some(id) = self.core.main_window_id() {
+            sidebar::declare_bar(id, self.lights.active);
+        }
         let window = widget::column::with_children(vec![self.nevoa_bar(), window::page(page, false, &p)]);
+        // Nothing under the bar: it would cover the glass there.
         container(window)
             .width(Length::Fill)
             .height(Length::Fill)
             .class(cosmic::theme::Container::custom(move |_| container::Style {
-                background: Some(Background::Color(p.window.page)),
                 text_color: Some(p.fg),
                 icon_color: Some(p.fg),
                 ..Default::default()
@@ -240,7 +251,7 @@ impl App {
                 let buttons = SMALL * (line.len() as f32) + 6.0 * (line.len() as f32 + 1.0);
                 let wide = text::width(error, Style::Body.font(), Style::Body.size()) + 2.0;
                 let share = ((room - buttons) / wide).clamp(LEAST_ERROR, 1.0);
-                one_line(error, Style::Body, p.danger).size(Pixels(Style::Body.size() * share)).into()
+                in_line(text::scaled(error.as_str(), Style::Body, share), p.danger).into()
             }
             None if self.busy => one_line("…", Style::Title3, p.fg_subtle).into(),
             None if self.fresh => one_line(&self.asked, Style::Title3, p.fg_subtle).into(),
@@ -326,7 +337,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::width;
+    use crate::{KEY, keys_across};
 
     fn set() -> lume_tokens::Set {
         lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set
@@ -337,10 +348,12 @@ mod tests {
         let bar = set().window.bar_h;
         // The bar of the set built in, which may not be this one's.
         let tall = |h: f32| h - bar + window::height();
-        for (scientific, n) in [(false, BASIC_COLS), (true, SCIENTIFIC_COLS)] {
-            let k = keys(Size::new(width(scientific, false), tall(HEIGHT)), 0.0, n);
+        for n in [BASIC_COLS, SCIENTIFIC_COLS] {
+            // Without what large letters may add to the bar.
+            let across = keys_across(n, KEY) + 2.0 * PAD;
+            let k = keys(Size::new(across, tall(HEIGHT)), 0.0, n);
             assert!((k.height - 66.6).abs() < 0.01 && k.width > 65.0 && k.width < 67.0, "{k:?}");
-            assert_eq!(keys(Size::new(width(scientific, true), tall(HEIGHT)), HISTORY_W, n), k);
+            assert_eq!(keys(Size::new(across + HISTORY_W, tall(HEIGHT)), HISTORY_W, n), k);
         }
         // The shortest: whole keys still, their labels smaller.
         let k = keys(Size::new(320.0, tall(MIN_HEIGHT)), 0.0, BASIC_COLS);
@@ -351,6 +364,15 @@ mod tests {
         // The scientific in a narrow one: all of them in it.
         let k = keys(Size::new(440.0, tall(HEIGHT)), 0.0, SCIENTIFIC_COLS);
         assert!(8.0 * k.width + 7.0 * GAP <= 410.0 + 0.01);
+    }
+
+    /// The window is wider for larger letters, by what the modes' take.
+    #[test]
+    fn large_letters_widen_the_window() {
+        let at = |letters: f32| least_width_with(letters);
+        assert!(at(11.0) < at(13.0) && at(13.0) < at(20.0), "{} {} {}", at(11.0), at(13.0), at(20.0));
+        // Twice the letters: past the keys, which are 320 wide with their sides.
+        assert!(at(24.0) > keys_across(BASIC_COLS, KEY) + 2.0 * PAD, "{}", at(24.0));
     }
 
     /// The drawing's own accents are drawn as they are.
