@@ -47,10 +47,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for EvenRow<'_, M> {
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        let offset = layout.virtual_offset();
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
             for ((card, tree), layout) in self.cards.iter_mut().zip(&mut tree.children).zip(layout.children()) {
-                card.as_widget_mut().operate(tree, layout, renderer, operation);
+                card.as_widget_mut().operate(tree, layout.with_virtual_offset(offset), renderer, operation);
             }
         });
     }
@@ -66,7 +67,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for EvenRow<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        let offset = layout.virtual_offset();
         for ((card, tree), layout) in self.cards.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            let layout = layout.with_virtual_offset(offset);
             card.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
         }
     }
@@ -79,8 +82,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for EvenRow<'_, M> {
         viewport: &Rectangle,
         renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
+        let offset = layout.virtual_offset();
         let cards = self.cards.iter().zip(&tree.children).zip(layout.children());
-        cards.map(|((card, tree), layout)| card.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)).max().unwrap_or_default()
+        let over = cards.map(|((card, tree), layout)| {
+            card.as_widget().mouse_interaction(tree, layout.with_virtual_offset(offset), cursor, viewport, renderer)
+        });
+        over.max().unwrap_or_default()
     }
 
     fn draw(
@@ -93,7 +100,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for EvenRow<'_, M> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let offset = layout.virtual_offset();
         for ((card, tree), layout) in self.cards.iter().zip(&tree.children).zip(layout.children()) {
+            let layout = layout.with_virtual_offset(offset);
             card.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
         }
     }

@@ -1800,10 +1800,13 @@ fn the_cards_of_an_even_row_are_as_tall_as_each_other() {
     use cosmic::iced::advanced::{layout::Limits, widget::Tree};
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
     for heights in [[30.0, 20.0, 20.0], [20.0, 20.0, 30.0], [20.0, 30.0, 25.0]] {
         let card = |h: f32| {
             let inside = cosmic::widget::container(cosmic::widget::Space::new().width(10.0).height(h)).width(cosmic::iced::Length::Fill);
-            cosmic::widget::button::custom(inside).padding(0).width(cosmic::iced::Length::Fill).into()
+            let button = cosmic::widget::button::custom(inside).padding(0).width(cosmic::iced::Length::Fill);
+            // As the page has them: with the keyboard's ring round each.
+            lume_ui::shell::focus::ring(button, 6.0, &look.palette).into()
         };
         let mut row: cosmic::Element<'_, ()> = crate::even_row::even_row(heights.map(card).into(), 8.0);
         let mut tree = Tree::new(&row);
