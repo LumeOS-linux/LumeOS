@@ -46,6 +46,9 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 const READ_MIN: Duration = Duration::from_millis(500);
 const BUTTON_H: f32 = 28.0;
 const BUTTON_GAP: f32 = 10.0;
+/// Cancel's share of the row and the other's: «Shut Down Anyway» takes 114 px of the 111 of a half.
+/// Always the same, so that neither moves under the pointer.
+const BUTTON_SHARES: (u16, u16) = (4, 7);
 const CARD_W: f32 = 260.0;
 const CARD_H: f32 = TOP_PAD + ICON_SIZE + 10.0 + TITLE_H + 3.0 + BODY_H + 12.0 + BUTTON_H + PAD;
 
@@ -282,8 +285,8 @@ impl Surface for LogOut {
             neutral_button(look, self.way.verb(), on_press, false)
         };
         let buttons = widget::row::with_children(vec![
-            cancel_button(look, Msg::Cancel, true),
-            confirm,
+            container(cancel_button(look, Msg::Cancel, true)).width(Length::FillPortion(BUTTON_SHARES.0)).into(),
+            container(confirm).width(Length::FillPortion(BUTTON_SHARES.1)).into(),
         ])
         .spacing(BUTTON_GAP)
         .width(Length::Fill);
