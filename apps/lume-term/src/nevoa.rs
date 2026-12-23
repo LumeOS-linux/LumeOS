@@ -77,8 +77,9 @@ pub const MENU_W: f32 = 276.0;
 const MENU_GAP: f32 = 4.0;
 pub const MENU_PAD_L: f32 = 48.0;
 pub const MENU_PAD_B: f32 = 64.0;
-/// Its two lines of controls: the space under each part of the first, and the
-/// height of the second.
+/// Its two lines of controls: how far a control is from the rows' edge, the
+/// space under each part of the first line, the height of the second.
+const MENU_CONTROL_X: f32 = 5.0;
 const MENU_LABEL_GAP: f32 = 5.0;
 const MENU_THEME_GAP: f32 = 4.0;
 const MENU_ZOOM_H: f32 = 34.0;
@@ -668,12 +669,13 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
 
 fn menu_theme<'a>(more: More, p: &Palette) -> Element<'a, Message> {
     let label = text::emphasized("Appearance", Style::Subheadline).class(ink(p.fg_subtle));
+    let label = container(label).padding(Padding { left: tokens::now().menu.text_pad_l, ..Padding::ZERO });
     let themes = [("Auto", AppTheme::System), ("Light", AppTheme::Light), ("Dark", AppTheme::Dark)];
     let marked = themes.iter().position(|(_, of)| more.focused == Some(MenuItem::Theme(*of)));
     let items = themes.map(|(label, of)| (Cow::Borrowed(label), more.theme == of, MenuItem::Theme(of).message()));
     let choices = segmented(items.into(), *p).small().fill().focused(marked);
     // As much under it as is told in `theme_h`.
-    let choices = container(choices.view()).padding(Padding { bottom: MENU_THEME_GAP, ..Padding::ZERO });
+    let choices = container(choices.view()).padding(Padding { right: MENU_CONTROL_X, bottom: MENU_THEME_GAP, left: MENU_CONTROL_X, ..Padding::ZERO });
     widget::column::with_children(vec![label.into(), choices.into()]).spacing(MENU_LABEL_GAP).into()
 }
 
@@ -700,7 +702,7 @@ fn menu_zoom<'a>(more: More, p: &Palette) -> Element<'a, Message> {
     let row = widget::row::with_children(vec![glass.into(), text::text("Zoom", Style::Row).width(Length::Fill).into(), steps.into()])
         .spacing(set.menu.icon_gap)
         .align_y(Alignment::Center);
-    row.into()
+    container(row).padding(Padding { right: MENU_CONTROL_X, left: set.menu.text_pad_l, ..Padding::ZERO }).into()
 }
 
 // ---------------------------------------------------------------------------
