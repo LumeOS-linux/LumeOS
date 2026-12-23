@@ -262,6 +262,13 @@ impl TurnGuard {
         }
     }
 
+    /// It went to a window on purpose, which is what a refusal asks for. A menu that is open stays in the way.
+    pub(crate) fn went_there(&mut self) {
+        if !self.by_menu {
+            self.way_is_free();
+        }
+    }
+
     /// The last Escape did not go out, and may try again: as often as anything else.
     fn kept_back(&mut self) {
         if self.escape == Escape::Going {
@@ -1461,10 +1468,10 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
     // The window beside may be none of the request, and is not asked then: only a menu over it is.
     let front = aimed.menu_of.clone();
     if front.is_none() {
-        let st = shared.lock().await;
-        // The menu of a GTK app takes the keyboard from every window, and nobody can say whose it is.
+        let mut st = shared.lock().await;
+        // The menu of a GTK app takes the keyboard from every window. An older lume-comp does not say whose it is.
         if focused_window(&st.wm_state).is_none() && !st.may_act_on(&aimed.window.id) {
-            return Err(MENU_OPEN.into());
+            return Err(held_by_a_menu(&mut st, Some(&aimed.window.id)).unwrap_or(MENU_OPEN).into());
         }
     }
     let only_a_menu = front.is_some() && !shared.lock().await.may_act_on(&aimed.window.id);
@@ -3081,6 +3088,18 @@ pub(crate) mod tests {
         }
         // four times 300 ms are one more try
         assert_eq!((guard.turned_down, stopped), (3, Some(9)));
+    }
+
+    #[test]
+    fn going_to_a_window_begins_the_count_of_the_refusals_again() {
+        for (menu, again) in [(false, 0), (true, 2)] {
+            let mut guard = TurnGuard::default();
+            for looks in 0..2 {
+                guard.turn_down(looks, menu, Instant::now());
+            }
+            guard.went_there();
+            assert_eq!(guard.turned_down, again, "menu: {menu}");
+        }
     }
 
     #[test]

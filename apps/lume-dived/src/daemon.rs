@@ -2676,11 +2676,11 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
 
 async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
     refresh_windows(shared).await;
-    act_on_window(shared, action).await
+    act_on_window(shared, action, Actor::Agent).await
 }
 
 /// The caller has just refreshed the windows.
-async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
+async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction, actor: Actor) -> DaemonReply {
     let _time = times::part(shared, Part::Hands).await;
     let epoch = task_gen(shared).await;
     let comp = {
@@ -2701,7 +2701,9 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
         Ok(()) => {
             // The model chose this one, so what it does next is for it.
             if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
-                shared.lock().await.shows(Some(id.clone()));
+                let mut st = shared.lock().await;
+                st.shows(Some(id.clone()));
+                st.guard(actor).went_there();
             }
             DaemonReply::ok()
         }
@@ -5020,7 +5022,7 @@ async fn run_plan(
             return Err(Halted::before_anything(format!("{NO_SUCH_WINDOW}{id:?}: choose one from WINDOWS"), plan));
         }
         let (act, sent) = begin_act(shared, Kind::Window, window_words(&action).into()).await;
-        let answer = act_on_window(shared, action.clone()).await;
+        let answer = act_on_window(shared, action.clone(), Actor::Voice).await;
         if let Some(err) = answer.error {
             let fate = proof::fate_of_failure(&err, shared.lock().await.sent() != sent);
             end_act(shared, act, fate, Some(&err)).await;
@@ -12388,6 +12390,26 @@ pub(crate) mod tests {
         let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
         assert_eq!((reply.error.as_deref(), inputs(&seen), shared.lock().await.left), (Some(crate::actions::MENU_OPEN), 0, None));
         crate::actions::tests::describe_screen(None);
+    }
+
+    /// Main acts at once here. It is as rare as a request made right after a login with a menu open, and costs one look.
+    #[tokio::test]
+    async fn a_request_that_begins_under_the_menu_of_nobody_goes_to_a_window_first() {
+        let nobody = || showing(&["1", "2"], None);
+        let (sock, seen) = fake_comp_showing("begins-under-menu", "ok", vec![Some(nobody())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("begins-under-menu").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        assert!(shared.lock().await.front.ours.is_empty());
+        after_inputs(&sock, 0, showing(&["1", "2"], Some("1")));
+        shared.lock().await.acts(Brings::Any);
+        update_wm_state(&mut *shared.lock().await, showing(&["1", "2"], Some("1")));
+        let act = || in_task(epoch, dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: vec!["Return".into()] }]));
+        assert_eq!((act().await, inputs(&seen)), (Err(GO_FIRST.into()), 0));
+        let there = lume_wm::WmAction::FocusWindow { id: "1".into() };
+        assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok);
+        assert_eq!((act().await, inputs(&seen)), (Ok("lume-comp"), 1));
     }
 
     #[tokio::test]
