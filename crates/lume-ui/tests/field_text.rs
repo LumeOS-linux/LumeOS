@@ -33,11 +33,19 @@ fn measured(typed: &str, font: Font) -> f32 {
     .min_width()
 }
 
-/// From the first column with ink to the last, of `typed` in a field.
-fn drawn(typed: &str, font: Font) -> f32 {
+/// From the first column with ink to the last, of `typed` in a field that was
+/// in each of `fonts` in turn and is in the last.
+fn drawn(typed: &str, fonts: &[Font]) -> f32 {
     let mut renderer = renderer();
-    let field: Element<'_, ()> = cosmic::widget::text_input("", typed).font(font).size(SIZE).width(Length::Fill).into();
-    let mut ui = UserInterface::build(field, ROOM, Cache::default(), &mut renderer);
+    let field = |font| -> Element<'_, ()> {
+        cosmic::widget::text_input("", typed).font(font).size(SIZE).width(Length::Fill).into()
+    };
+    let (now, before) = fonts.split_last().expect("a font");
+    let mut cache = Cache::default();
+    for font in before {
+        cache = UserInterface::build(field(*font), ROOM, cache, &mut renderer).into_cache();
+    }
+    let mut ui = UserInterface::build(field(*now), ROOM, cache, &mut renderer);
     let style = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
     ui.draw(&mut renderer, &cosmic::theme::Theme::light(), &style, mouse::Cursor::Unavailable);
     let (w, h) = (ROOM.width as usize, ROOM.height as usize);
@@ -59,7 +67,17 @@ fn a_field_s_text_is_as_wide_as_its_caret_goes() {
     // for the tracking to tell.
     let typed = "H".repeat(30);
     let font = cosmic::font::default();
-    let (measured, drawn) = (measured(&typed, font), drawn(&typed, font));
+    let (measured, drawn) = (measured(&typed, font), drawn(&typed, &[font]));
     assert!(measured < ROOM.width - 60.0, "it all fits: {measured}");
     assert!((measured - drawn).abs() < 5.0, "measured {measured}, drawn {drawn}");
+}
+
+#[test]
+fn a_field_s_text_follows_its_font() {
+    let typed = "H".repeat(30);
+    let (first, then) = (cosmic::font::default(), cosmic::font::mono());
+    let (old, new) = (drawn(&typed, &[first]), drawn(&typed, &[then]));
+    assert!((old - new).abs() > 10.0, "the two fonts are told apart: {old}, {new}");
+    let changed = drawn(&typed, &[first, then]);
+    assert!((changed - new).abs() < 1.0, "in the new font {new}, after the change {changed}");
 }
