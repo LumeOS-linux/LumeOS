@@ -1029,6 +1029,7 @@ success_soft = { dark = "button", light = "button" }
 [palette.window]
 page = { dark = "panel", light = "panel" }
 side = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
+side_ink = { dark = "fg", light = "fg" }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
@@ -1415,6 +1416,9 @@ on_own = { dark = "#1B1C20", light = "#FFFFFF" }
 [nevoa.palette.window]
 page = { dark = "#1B1C20", light = "#FFFFFF" }
 side = { dark = "#232428", light = "#F1F1F1" }
+# The whole ink on it with glass behind: as far as it goes in the dark, for the
+# row that is chosen to be seen and what is on it still read.
+side_ink = { dark = "white", light = "fg" }
 pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
 close_hover = { dark = "#B3261E", light = "#B3261E" }
 close_pressed = { dark = "#861D17", light = "#861D17" }

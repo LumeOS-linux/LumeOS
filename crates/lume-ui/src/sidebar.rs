@@ -218,10 +218,11 @@ pub fn sheet(palette: &Palette, focused: bool) -> Color {
     if opacity >= 1.0 {
         return if side { palette.window.side } else { palette.sheet.solid };
     }
-    let set = tokens::now();
+    if side {
+        return Color { a: opacity, ..palette.window.side_glass };
+    }
     // A window that is all glass is of the sheets'.
-    let gray = if side { &set.window.side_gray } else { &set.popup_glass.gray };
-    let gray = gray.get(palette.dark) / 255.0;
+    let gray = tokens::now().popup_glass.gray.get(palette.dark) / 255.0;
     Color { r: gray, g: gray, b: gray, a: opacity }
 }
 
@@ -378,7 +379,17 @@ mod tests {
                 let tint = if percent >= 100.0 { was.window.side } else { Color { r: gray, g: gray, b: gray, a: percent / 100.0 } };
                 let p = over_glass(&was, tint);
                 assert_eq!(over_glass(&p, tint), p, "twice is once");
-                assert_eq!((p.fg, p.accent), (was.fg, was.accent));
+                let whole = if percent < 100.0 && dark { Color::WHITE } else { was.fg };
+                assert_eq!((p.fg, p.accent), (whole, was.accent));
+                if percent == 70.0 {
+                    // On paper that is almost black the row chosen is told from
+                    // the side, and from one that is only pointed at.
+                    let near = over(Color::from_rgb8(20, 20, 20), tint, tint.a);
+                    let from = |plate: Color| (over(near, plate, plate.a).r - near.r).abs() * 255.0;
+                    let (chosen, pointed) = (from(p.control.row_on), from(p.control.fill));
+                    println!("dark {dark}, chosen {chosen:.1} and pointed {pointed:.1} levels off the side");
+                    assert!(!dark || chosen >= 18.0 && chosen > pointed, "{chosen:.1} and {pointed:.1}");
+                }
                 let behind = f32::from(u8::from(dark));
                 let ground = over(Color { r: behind, g: behind, b: behind, a: 1.0 }, tint, tint.a);
                 let on = |plate: Color| over(ground, plate, plate.a);

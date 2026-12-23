@@ -382,6 +382,9 @@ pub struct WindowColors {
     /// A sidebar where nothing shows through it, from the top of the window to
     /// its foot: never the page's.
     pub side: Color,
+    /// Its gray with glass behind, opaque here, and the whole ink there.
+    pub side_glass: Color,
+    pub side_ink: Color,
     /// A button's disc when pressed; the one that closes under the pointer
     /// and pressed, and its × then.
     pub pressed: Color,
@@ -582,6 +585,8 @@ impl Palette {
             window: WindowColors {
                 page: paint(values.window.page),
                 side: paint(values.window.side),
+                side_glass: as_light(set.window.side_gray.get(dark) / 255.0),
+                side_ink: paint(values.window.side_ink),
                 pressed: paint(values.window.pressed),
                 close_hover: paint(values.window.close_hover),
                 close_pressed: paint(values.window.close_pressed),
@@ -1455,6 +1460,9 @@ impl Palette {
         }
         self.place = Place::Window;
         self.card.bg = tint;
+        if tint.a < 1.0 && Color { a: 1.0, ..tint } == self.window.side_glass {
+            self.fg = self.window.side_ink;
+        }
         self.see_through(&[Color::TRANSPARENT]);
         self
     }
