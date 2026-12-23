@@ -294,6 +294,16 @@ impl MenuItem {
     }
 }
 
+/// Where `item`, the row the pointer is on, is of what the keyboard goes by.
+fn place_of(item: Option<MenuItem>, shape: Shape) -> Option<usize> {
+    item.and_then(|item| menu_items(shape).iter().position(|of| *of == item))
+}
+
+/// What Enter presses.
+fn pressed(focus: Option<usize>, shape: Shape) -> Option<MenuItem> {
+    focus.and_then(|at| menu_items(shape).get(at).copied())
+}
+
 fn menu_items(shape: Shape) -> Vec<MenuItem> {
     let mut items = vec![MenuItem::TabNew, MenuItem::SplitVertical, MenuItem::SplitHorizontal, MenuItem::Find];
     if shape.panes {
@@ -912,8 +922,7 @@ impl App {
         }
         let shape = self.menu_shape();
         if nav == MenuNav::Activate {
-            let items = menu_items(shape);
-            if let Some(item) = self.menu_focus.and_then(|idx| items.get(idx).copied()) {
+            if let Some(item) = pressed(self.menu_focus, shape) {
                 return self.update_body(item.message());
             }
             cosmic::iced::runtime::window::changed(None);
@@ -927,7 +936,7 @@ impl App {
     /// The pointer went to `item`, or left the rows: the one lit is where the
     /// pointer or the keyboard went last, and it is the one Enter presses.
     pub(crate) fn menu_point(&mut self, item: Option<MenuItem>) {
-        let at = item.and_then(|item| menu_items(self.menu_shape()).iter().position(|of| *of == item));
+        let at = place_of(item, self.menu_shape());
         let same = !self.menu_active() || at == self.menu_focus;
         if !same {
             self.menu_focus = at;
@@ -938,7 +947,7 @@ impl App {
     pub(crate) fn menu_popup_view(&self, chrome: lume::TermChrome) -> Element<'_, Message> {
         let config = shortcuts::ShortcutsConfig::new(self.config.shortcuts_custom.clone());
         let shape = self.menu_shape();
-        let focused_item = self.menu_focus.and_then(|idx| menu_items(shape).get(idx).copied());
+        let focused_item = pressed(self.menu_focus, shape);
         let maximized = self.pane_model.panes.maximized().is_some();
         let card = if nevoa::on() {
             let more = nevoa::More {
@@ -1894,6 +1903,18 @@ mod tests {
 
     /// The measures the menu always had, by hand: what `nevoa` brought in is
     /// not to move them.
+    /// Enter presses the row the pointer is on, and none once it is on the zoom.
+    #[test]
+    fn enter_presses_what_the_pointer_is_on_and_not_where_it_was() {
+        for shape in [ONE, SPLIT] {
+            for item in menu_items(shape) {
+                assert_eq!(pressed(place_of(Some(item), shape), shape), Some(item));
+            }
+            assert_eq!(pressed(place_of(None, shape), shape), None);
+        }
+        assert_eq!(place_of(Some(MenuItem::PaneClose), ONE), None, "of a menu that does not have it");
+    }
+
     #[test]
     fn in_hoje_the_menu_measures_what_it_did() {
         if nevoa::on() {

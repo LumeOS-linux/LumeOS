@@ -709,8 +709,8 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
     let on_sheet = p.on_sheet();
     lines.extend([
         menu::separator(),
-        menu::own(menu_theme(more, &on_sheet), theme_h()),
-        menu::own(menu_zoom(more, &on_sheet), MENU_ZOOM_H),
+        menu::own(leaves(menu_theme(more, &on_sheet), more), theme_h()),
+        menu::own(leaves(menu_zoom(more, &on_sheet), more), MENU_ZOOM_H),
         menu::separator(),
         item(MenuItem::Prefs, icons::prefs()),
         item(MenuItem::Shortcuts, crate::menu::icon_keyboard()),
@@ -718,6 +718,13 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
     let rows = rows(more.shape);
     let lit = rows.iter().position(|row| row.is_some() && *row == more.focused);
     menu(lines, p).width(MENU_W + f32::from(more.shape.wider)).lit(lit).on_pointer(move |i| Message::MenuPoint(rows.get(i).copied().flatten()))
+}
+
+/// A line of controls: the pointer that moves on it has left the row it was
+/// on, which is not to be what Enter presses after one of them is.
+fn leaves<'a>(line: Element<'a, Message>, more: More) -> Element<'a, Message> {
+    let area = widget::mouse_area(line);
+    if more.focused.is_some() { area.on_move(|_| Message::MenuPoint(None)).into() } else { area.into() }
 }
 
 /// What each line of [`more_menu`] is, where it is a row.
@@ -1150,16 +1157,22 @@ mod tests {
             let of = |focused| more_menu(&config, More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused }, Palette::current());
             let rows = rows(shape);
             let height = of(None).height();
+            // The first line that is no row is a separator, the theme and the zoom after it.
+            let first = rows.iter().position(Option::is_none).unwrap();
             for (i, row) in rows.iter().enumerate() {
                 let middle = |menu: &Menu<'_, Message>| (menu.line_y(i) + if i + 1 < rows.len() { menu.line_y(i + 1) } else { height - tokens::now().menu.card_pad }) / 2.0;
-                for lit in [None, *row] {
+                for lit in [None, *row, Some(MenuItem::Shortcuts)] {
                     let menu = of(lit);
                     let at = iced::Point::new(MENU_W / 2.0, middle(&menu));
                     let mut ui = UserInterface::build(menu.view(), Size::new(MENU_W, height), Cache::default(), &mut renderer);
                     let mut said = Vec::new();
                     let _ = ui.update(&[Event::Mouse(mouse::Event::CursorMoved { position: at })], mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut said);
                     let said: Vec<_> = said.iter().filter_map(|m| if let Message::MenuPoint(row) = m { Some(*row) } else { None }).collect();
-                    let want = if row.is_some() && lit.is_none() { vec![*row] } else { vec![] };
+                    let want = match row {
+                        Some(_) if lit != *row => vec![*row],
+                        None if (first + 1..=first + 2).contains(&i) && lit.is_some() => vec![None],
+                        _ => vec![],
+                    };
                     assert_eq!(said, want, "{shape:?}, line {i}, lit {lit:?}");
                 }
             }
