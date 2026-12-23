@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 libcosmic.workspace = true
 cosmic-edit.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "signal", "time"] }
 log.workspace = true
 lume-ui.workspace = true
 cosmic-text = { version = "0.19", features = ["syntect", "vi"] }

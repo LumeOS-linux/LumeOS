@@ -34,6 +34,7 @@ mod popup;
 mod portal;
 mod recent;
 mod find;
+mod leave;
 mod lines;
 mod session;
 mod sidebar;
@@ -234,6 +235,7 @@ pub enum Message {
     Recent(recent::Message),
     Sidebar(sidebar::Message),
     Session(session::Msg),
+    Leave(leave::Msg),
 }
 
 pub struct App {
@@ -283,6 +285,8 @@ pub struct App {
     unkept: Option<std::io::ErrorKind>,
     /// The button that does not quit.
     stay_id: widget::Id,
+    /// What logind holds a shutdown for.
+    hold: leave::State,
     /// The window or a tab has waited for that long enough to say so.
     waited: bool,
     /// Something is on its way, as of the last message: the frame that shows
@@ -926,6 +930,7 @@ impl Application for App {
             leaving: false,
             unkept: None,
             stay_id: widget::Id::unique(),
+            hold: leave::State::default(),
             waited: false,
             moving: false,
             auto_scroll: None,
@@ -996,7 +1001,11 @@ impl Application for App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.handle(message);
+        let mut task = self.handle(message);
+        let lost = if self.session.unwritten { leave::why(&self.docs) } else { None };
+        if let Some(why) = self.hold.follow(lost) {
+            task = Task::batch([task, cosmic::task::future(async { Message::Leave(leave::hold(why).await) })]);
+        }
         self.tab_motion.sync(self.active, self.docs.len(), Instant::now());
         self.note_motion();
         task
@@ -1157,9 +1166,13 @@ impl Application for App {
                 _ => None,
             }),
             watch::subscription().map(Message::Watch),
+            leave::terminated().map(Message::Leave),
             lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ];
+        if self.hold.listens() {
+            subscriptions.push(leave::shutdown().map(Message::Leave));
+        }
         if self.close.is_open() {
             subscriptions.push(close::escape_subscription().map(Message::Close));
         }
@@ -1534,7 +1547,8 @@ impl App {
             }
             Message::StillSaving => self.waited = self.closing_waits(),
             Message::QuitAnyway => {
-                let _ = self.session.save_sync(&self.docs, self.active, self.zoom);
+                self.session.keep(&self.docs, self.active, self.zoom, leave::PATIENCE);
+                self.session.over();
                 return iced::exit();
             }
             Message::Stay => {
@@ -1585,6 +1599,19 @@ impl App {
             }
             Message::Sidebar(sidebar::Message::Open(path)) => return self.open_path(path),
             Message::Sidebar(msg) => return self.sidebar.update(msg),
+            Message::Leave(leave::Msg::Terminated) => {
+                self.session.keep(&self.docs, self.active, self.zoom, leave::PATIENCE);
+                self.session.over();
+                return iced::exit();
+            }
+            Message::Leave(leave::Msg::ShuttingDown(start)) => {
+                if start {
+                    self.session.keep(&self.docs, self.active, self.zoom, leave::PATIENCE);
+                }
+                self.hold.shutting_down(start);
+            }
+            Message::Leave(leave::Msg::Held(why, lock)) => self.hold.held(&why, lock),
+            Message::Leave(leave::Msg::Refused) => {}
             Message::Session(msg) => {
                 match msg {
                     // Not one written before the disk was found full.
@@ -1599,6 +1626,21 @@ impl App {
             }
         }
         Task::none()
+    }
+}
+
+/// Gone without being asked to quit, as when the compositor ends: what was
+/// typed since the last draft goes to one.
+impl Drop for App {
+    fn drop(&mut self) {
+        // A test has a folder of its own, or keeps nothing.
+        #[cfg(test)]
+        if self.session.elsewhere.is_none() {
+            return;
+        }
+        if !std::thread::panicking() {
+            self.session.keep(&self.docs, self.active, self.zoom, leave::PATIENCE);
+        }
     }
 }
 
@@ -1890,6 +1932,63 @@ mod tests {
         let _ = app.update(Message::Session(session::Msg::Written(1, Ok(session::Outcome::Written))));
         assert!(matches!(app.banner(), Banner::Unkept(..)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_typed_is_kept_however_the_app_ends() {
+        let dir = std::env::temp_dir().join(format!("lume-edit-ends-{}", std::process::id()));
+        let kept = |dir: &Path, id: &str| std::fs::read_to_string(dir.join("drafts").join(format!("{id}.txt")));
+        for (name, end) in [("dropped", None), ("term", Some(leave::Msg::Terminated))] {
+            let mut app = app_with_typed(&["typed\n"]);
+            let (dir, id) = (dir.join(name), app.docs[0].draft_id.clone());
+            app.session.elsewhere = Some(dir.clone());
+            if let Some(end) = end {
+                let _ = app.update(Message::Leave(end));
+                assert!(app.session.quitting() && app.unkept.is_none(), "{name}");
+                assert_eq!(kept(&dir, &id).unwrap(), "typed\n", "{name}");
+            }
+            drop(app);
+            assert_eq!(kept(&dir, &id).unwrap(), "typed\n", "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_hangs_does_not_keep_the_app() {
+        let mut app = app_with_typed(&["typed\n"]);
+        let dir = std::env::temp_dir().join(format!("lume-edit-hangs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.session.elsewhere = Some(dir.clone());
+        let _hung = session::hang();
+        let since = Instant::now();
+        app.session.keep(&app.docs, 0, 0, Duration::from_millis(100));
+        assert!(since.elapsed() < Duration::from_secs(1) && app.session.unwritten);
+        app.session.over();
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn logind_is_told_what_would_be_lost_until_it_is_kept() {
+        let mut app = app_with_typed(&["", "a\n", "b\n"]);
+        let title = app.docs[1].title.clone();
+        let dir = std::env::temp_dir().join(format!("lume-edit-logind-{}", std::process::id()));
+        app.session.elsewhere = Some(dir.clone());
+        let _ = app.update(Message::Nop);
+        assert!(!app.hold.listens());
+        let failed = Message::Session(session::Msg::Written(u64::MAX - 1, Err(ErrorKind::StorageFull)));
+        let _ = app.update(failed);
+        assert!(app.hold.listens());
+        assert_eq!(leave::why(&app.docs).unwrap(), format!("Unsaved: “{title}” and 1 more couldn’t be saved."));
+        // Seeing the notice saves nothing.
+        let _ = app.update(Message::UndraftedSeen);
+        assert!(app.hold.listens());
+        let kept = session::Msg::Written(u64::MAX, Ok(session::Outcome::Written));
+        let _ = app.update(Message::Session(kept));
+        assert!(!app.hold.listens());
+        app.session.over();
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

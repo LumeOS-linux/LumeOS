@@ -80,6 +80,8 @@ pub struct State {
     heard: u64,
     /// Why that one was not written.
     pub failed: Option<io::ErrorKind>,
+    /// The last one of which it is known was not written, seen or not.
+    pub unwritten: bool,
     /// Where the tests keep it.
     #[cfg(test)]
     pub elsewhere: Option<PathBuf>,
@@ -120,6 +122,7 @@ impl State {
                 if done != Ok(Outcome::Skipped) && seq > self.heard {
                     self.heard = seq;
                     self.failed = done.err();
+                    self.unwritten = self.failed.is_some();
                 }
                 // Typed in while it was being written. Tried again after an
                 // error only once more is typed.
@@ -157,6 +160,7 @@ impl State {
             // One that is still heard of was written before.
             self.heard = LATEST_SEQ.load(Ordering::Acquire).max(self.heard);
         }
+        self.unwritten = done.is_err();
         done
     }
 
@@ -174,6 +178,32 @@ impl State {
         seq > self.heard
     }
 
+    /// The last drafts and session, as the app is ended: not waited for longer
+    /// than `patience`.
+    pub fn keep(&mut self, docs: &[Doc], active: usize, zoom: i8, patience: Duration) {
+        if self.quitting {
+            return;
+        }
+        let (dir, snapshot) = (self.dir(), Snapshot::capture(docs, active, zoom));
+        let (tell, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tell.send(write_newest(dir, snapshot).map_err(|e| e.kind()));
+        });
+        match done.recv_timeout(patience) {
+            Ok(done) => self.unwritten = done.is_err(),
+            Err(_) => {
+                self.unwritten = true;
+                log::warn!("the disk of the drafts does not answer: what was typed last may be lost");
+            }
+        }
+    }
+
+    /// Nothing is written from now on.
+    pub fn over(&mut self) {
+        self.quitting = true;
+        self.debounce_gen = self.debounce_gen.wrapping_add(1);
+    }
+
     /// Synchronously flushes drafts and session right before exiting. On an
     /// error the app may stay, and goes on keeping drafts.
     pub fn save_sync(&mut self, docs: &[Doc], active: usize, zoom: i8) -> Result<(), io::ErrorKind> {
@@ -181,8 +211,7 @@ impl State {
             return Ok(());
         }
         self.save_now(docs, active, zoom)?;
-        self.quitting = true;
-        self.debounce_gen = self.debounce_gen.wrapping_add(1);
+        self.over();
         Ok(())
     }
 
@@ -506,6 +535,12 @@ fn write_newest(dir: Option<PathBuf>, snapshot: Snapshot) -> io::Result<()> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     LATEST_SEQ.fetch_add(1, Ordering::AcqRel);
     write_at(dir, snapshot)
+}
+
+/// A disk that does not answer, for as long as it is held.
+#[cfg(test)]
+pub fn hang() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn write_at(dir: Option<PathBuf>, snapshot: Snapshot) -> io::Result<()> {
