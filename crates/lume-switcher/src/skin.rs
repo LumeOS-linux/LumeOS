@@ -375,6 +375,11 @@ impl Skin {
         if self.drawn { self.look.control.fill } else { palette::over(self.look.card.bg, self.look.button, 0.85) }
     }
 
+    /// The line around the picture itself: today's has none.
+    pub fn picture_line(&self) -> Color {
+        if self.drawn { self.look.control.line } else { Color::TRANSPARENT }
+    }
+
     /// The line around the list's preview.
     pub fn preview_line(&self) -> Color {
         if self.drawn { Color::TRANSPARENT } else { self.hair(0.11) }
@@ -525,6 +530,14 @@ mod tests {
             assert_eq!(s.min(Over::Min(At::List)), Color::from_rgba(0.75, 0.52, 0.12, 0.78));
             assert_eq!(s.action(true, true), (Face::plain(p.danger, p.danger, 1.0), p.fg_on_accent));
             assert!(s.bubbles());
+            assert_eq!(s.picture_line(), Color::TRANSPARENT);
+        }
+    }
+
+    #[test]
+    fn drawn_a_picture_has_the_line_of_a_control() {
+        for s in skins("nevoa") {
+            assert_eq!(s.picture_line(), s.look.control.line);
         }
     }
 
