@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use cosmic::Element;
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Font, Length, Padding, Shadow, Vector};
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::icons;
@@ -40,6 +40,8 @@ use crate::{Look, symbols};
 pub const CARD_W: f32 = lume_shell_core::notifications::CARD_WIDTH_DEFAULT;
 /// Main upper band height (Ultra Compact: 9+9 px padding + 16 px title + 2 px gap + 30 px 2-line body).
 pub const PILL_H: f32 = 68.0;
+/// One line of body text (Callout).
+const BODY_LINE_H: f32 = 15.0;
 /// Lower action strip height (1 px crisp divider + compact 24 px buttons).
 pub const FOOTER_H: f32 = 36.0;
 /// Top and left overhang reserved around the card so the floating top-left `×`
@@ -198,6 +200,20 @@ where
     lume_shell_core::detached::launch(program, args);
 }
 
+/// Lines a body gets with the stack count at `hint`: one while the pile is
+/// closed, two as soon as it starts to open.
+fn body_lines(hint: f32, nevoa: bool) -> usize {
+    if hint > if nevoa { 0.995 } else { 0.5 } { 1 } else { 2 }
+}
+
+/// The text widget keeps its laid-out paragraph while the text, the font, the
+/// wrapping and the size are the same: a new line cap alone is not seen, and
+/// the lead card of an opened pile stayed cut at one line. Another wrapping
+/// makes it lay the body out again; on one line it only lets a long word be cut.
+fn body_wrapping(max_lines: usize, nevoa: bool) -> Wrapping {
+    if nevoa && max_lines == 1 { Wrapping::WordOrGlyph } else { Wrapping::Word }
+}
+
 pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens, o: Opts, m: Msgs<M>) -> Element<'a, M> {
     let slot_count = o.count > 1;
     let (hint_count, hint_factor) = match o.stack_hint {
@@ -242,12 +258,12 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     let title_el = if color.is_some() {
         ui_text::mono(title_str, TextStyle::Body)
             .font(Font { weight: cosmic::iced::font::Weight::Bold, ..TextStyle::Body.font_mono() })
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .wrapping(Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
             .class(cosmic::style::Text::Color(look.fg))
     } else {
         ui_text::emphasized(title_str, TextStyle::Headline)
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .wrapping(Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
             .class(cosmic::style::Text::Color(if shot_failed(n) && !kit::nevoa() { look.danger } else { look.fg }))
     };
@@ -256,7 +272,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     if show_app_sub {
         left_head.push(
             ui_text::subheadline(format!("· {app_label}"))
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -272,7 +288,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     }
     head_items.push(
         ui_text::subheadline(time_text(n.received_at))
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg_subtle))
             .into(),
     );
@@ -304,17 +320,19 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     let mut text_col: Vec<Element<'a, M>> = vec![head_row.into()];
 
     if !body_text_str.is_empty() {
+        // Stacked cards also show "+N notifications" underneath, so cap body at 1 line.
+        let max_lines = body_lines(hint_factor, kit::nevoa());
         let b = ui_text::callout(body_text_str)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .wrapping(if expanded { Wrapping::Word } else { body_wrapping(max_lines, kit::nevoa()) })
             .class(cosmic::style::Text::Color(body_ink));
-        let b = if expanded {
-            b
+        let b = if expanded { b } else { b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines))) };
+        let b = b.width(Length::Fill);
+        if kit::nevoa() && !expanded && show_hint && max_lines > 1 {
+            // The second line takes the height the count releases: the title stays put.
+            text_col.push(container(b).max_height(BODY_LINE_H * (2.0 - hint_factor)).clip(true).width(Length::Fill).into());
         } else {
-            // Stacked cards also show "+N notifications" underneath, so cap body at 1 line.
-            let max_lines = if hint_factor > 0.5 { 1 } else { 2 };
-            b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines)))
-        };
-        text_col.push(b.width(Length::Fill).into());
+            text_col.push(b.into());
+        }
     }
 
     if show_hint {
@@ -326,7 +344,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         };
         let hint_col = Color { a: look.fg_subtle.a * hint_factor * hint_factor, ..look.fg_subtle };
         let hint_text = ui_text::emphasized(hint, TextStyle::Footnote)
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(hint_col));
         if hint_factor < 0.995 {
             // Smoothly release the footnote line's height while it dissolves so
@@ -689,7 +707,7 @@ fn footer_pill_button<M: Clone + 'static>(
 
     let content = container(
         ui_text::emphasized(label, TextStyle::Subheadline)
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .wrapping(Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
     )
     .width(Length::Fill)
@@ -1560,6 +1578,35 @@ mod tests {
         assert_eq!(color_hsl(255, 0, 1), "hsl(0, 100%, 50%)");
         assert_eq!(color_hsl(0, 255, 0), "hsl(120, 100%, 50%)");
         assert_eq!(color_hsl(0, 0, 255), "hsl(240, 100%, 50%)");
+    }
+
+    /// Opens and closes a pile on the same paragraph, as the widget tree does.
+    #[test]
+    fn the_lead_body_gets_its_second_line_back() {
+        use cosmic::iced::advanced::text::{self, Paragraph as _, paragraph::Plain};
+        type Line = Plain<<cosmic::Renderer as text::Renderer>::Paragraph>;
+        let body = "The tide table, the list of boats and what is left to load before noon.";
+        let lay = |line: &mut Line, hint: f32, nevoa: bool| {
+            let lines = body_lines(hint, nevoa);
+            line.update(text::Text {
+                content: body,
+                bounds: cosmic::iced::Size::new(320.0, 500.0),
+                size: cosmic::iced::Pixels(12.0),
+                line_height: text::LineHeight::Absolute(cosmic::iced::Pixels(BODY_LINE_H)),
+                font: Font::DEFAULT,
+                align_x: text::Alignment::Default,
+                align_y: cosmic::iced::alignment::Vertical::Top,
+                shaping: text::Shaping::Advanced,
+                wrapping: body_wrapping(lines, nevoa),
+                ellipsize: Ellipsize::End(EllipsizeHeightLimit::Lines(lines)),
+            });
+            line.raw().min_bounds().height
+        };
+        let mut line = Line::default();
+        assert_eq!(lay(&mut line, 1.0, true), BODY_LINE_H, "closed");
+        assert_eq!(lay(&mut line, 0.9, true), 2.0 * BODY_LINE_H, "opening");
+        assert_eq!(lay(&mut line, 0.0, true), 2.0 * BODY_LINE_H, "open");
+        assert_eq!(lay(&mut line, 1.0, true), BODY_LINE_H, "closed again");
     }
 
     #[test]
