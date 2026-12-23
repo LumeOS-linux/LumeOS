@@ -76,7 +76,7 @@ impl Page {
             if !widgets::nevoa() {
                 return widgets::card_ruled(rows, 14.0, 10.0, look);
             }
-            let line = |(i, row)| widgets::line_least(row, if i == 0 { 56.0 } else { 36.0 });
+            let line = |(i, row): (usize, Element<'a, Msg>)| widgets::line_least(row, if i == 0 { 56.0 } else { 36.0 });
             widgets::card_lines(rows.into_iter().enumerate().map(line).collect(), look)
         };
 

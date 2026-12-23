@@ -90,7 +90,7 @@ fn hero<'a>(look: &Look) -> Element<'a, Msg> {
         None => tile(Section::General, 42.0, 10.0, look),
     };
     const SAYS: [&str; 2] = ["LumeOS 1.0", "Manage system information, storage, time zone and default applications."];
-    let lines = if nevoa() {
+    let lines: [Element<'a, Msg>; 2] = if nevoa() {
         [
             widgets::styled::<Msg>(SAYS[0], Style::Title2, true, look.fg).into(),
             widgets::styled::<Msg>(SAYS[1], Style::Callout, false, look.fg_subtle).into(),
