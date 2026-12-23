@@ -1622,7 +1622,6 @@ impl App {
             Message::WindowFocus(id, focused) => {
                 if self.core.main_window_id() == Some(id) {
                     self.focused = focused;
-                    look::focus(focused);
                     // Keys let go elsewhere are never told here. Not in the
                     // middle of our drag: the drop moves the keyboard to the
                     // window it lands on before that one asks for our data,
@@ -4682,7 +4681,7 @@ impl App {
 
     /// The sidebar is see-through, over the compositor's blur.
     fn is_glass(&self) -> bool {
-        self.chooser.is_none() && lume_ui::sidebar::alpha(self.focused) < 1.0
+        self.chooser.is_none() && lume_ui::sidebar::alpha(self.active_window()) < 1.0
     }
 
     /// Where the content starts: past the floating sidebar and its insets.
@@ -4951,13 +4950,20 @@ impl App {
             .spacing(TOOLBAR_GAP)
             .align_y(Alignment::Center);
 
-        let bar = frame::bar(self.lights, p, |event| match event {
+        let lights = lume_ui::lights::State { active: self.active_window(), ..self.lights };
+        let bar = frame::bar(lights, p, |event| match event {
             frame::Event::Lights(event) => Message::Lights(event),
             frame::Event::Menu => Message::WindowMenu,
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
         bar.nav(nav, self.title_x()).title(self.toolbar_title()).end(tools).view()
+    }
+
+    /// Whether the window looks like the one in use. Its own menu is a surface
+    /// that takes the keyboard from it, and is still of it.
+    fn active_window(&self) -> bool {
+        self.focused || (look::nevoa() && self.menu_popup.is_some())
     }
 
     /// Right edge of the `⋯` actions capsule in window coordinates.
@@ -5238,6 +5244,7 @@ impl Application for App {
         self.sync_plate();
         self.ops.sync_pop();
         let menu_task = self.sync_menus(menu_before, bookmark_menu_before);
+        look::focus(self.active_window());
         self.tab_motion.sync(self.active, self.tabs.len(), Instant::now());
         Task::batch([task, menu_task])
     }
@@ -5318,7 +5325,7 @@ impl Application for App {
             };
             let edges = self.tab_motion.edges(now);
             header_col = header_col.push(if new {
-                let strip = lume_ui::shell::tabs::tabs(tabs, edges, look::palette()).shared().focused(self.focused).wrap(wrap);
+                let strip = lume_ui::shell::tabs::tabs(tabs, edges, look::palette()).shared().focused(self.active_window()).wrap(wrap);
                 // The items go under it as they scroll.
                 widget::container(strip).padding([4, 6]).height(tab_h).width(Length::Fill).class(view::fill(view::content_bg))
             } else {
@@ -5374,7 +5381,7 @@ impl Application for App {
             && let Some(id) = self.core.main_window_id()
         {
             // In the new look, with the bar over it: before that is made.
-            lume_ui::sidebar::declare(id, sidebar_w, self.focused);
+            lume_ui::sidebar::declare(id, sidebar_w, self.active_window());
         }
         // The Finder's sidebar: full-bleed left column with matching Settings 8 px horizontal gap.
         let sidebar = places::view(
@@ -5390,7 +5397,7 @@ impl Application for App {
                 Some(DropHover::Sidebar(i)) => Some(i),
                 _ => None,
             },
-            self.focused,
+            self.active_window(),
         );
         // Under everything, unless what is under the sidebar is the
         // compositor's glass (the folder has its own ground).
@@ -6438,6 +6445,30 @@ mod args_tests {
             assert!(seen[0] > 900.0 && seen[3] > seen[2], "{view:?} {seen:?}");
             assert!((seen[7] - 900.0).abs() < 0.6 && (seen[9] - 900.0).abs() < 0.6, "{view:?} {seen:?}");
         }
+    }
+
+    /// The menu takes the keyboard from the window, which looks as it did; and
+    /// the right button on another file, with it open, opens that one's.
+    #[test]
+    fn the_window_is_the_one_in_use_while_its_menu_is_open() {
+        use cosmic::Application;
+        let mut app = make_test_app();
+        let id = window::Id::unique();
+        app.core.set_main_window_id(Some(id));
+        let _ = app.update(Message::WindowFocus(id, true));
+        assert!(app.active_window());
+        let _ = app.update(Message::ContextEmpty(Some(Point::new(300.0, 300.0))));
+        let _ = app.update(Message::WindowFocus(id, false));
+        assert!(app.menu_popup.is_some());
+        assert_eq!(app.active_window(), look::nevoa());
+        let first = app.menu_popup;
+        let _ = app.update(Message::ContextEmpty(Some(Point::new(400.0, 500.0))));
+        assert!(app.menu_popup.is_some() && app.menu_popup != first, "it opens where the pointer is now");
+        assert_eq!(app.active_window(), look::nevoa());
+        let _ = app.update(Message::MenuClose);
+        assert!(app.menu_popup.is_none() && !app.active_window());
+        let _ = app.update(Message::WindowFocus(id, true));
+        assert!(app.active_window());
     }
 
     /// Keys let go in another window are never told here (R-F43 #1): a
