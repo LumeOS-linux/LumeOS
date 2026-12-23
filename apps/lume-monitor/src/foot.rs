@@ -243,14 +243,15 @@ fn numbers<'a, M: 'a>(list: Vec<Fact<'a>>, look: &Look) -> Element<'a, M> {
     card(facts(list, true, look), Length::Fixed(NUMBERS_W), look)
 }
 
-/// Whether the machine was read at all: it always runs a process.
-fn is_read(s: &System) -> bool {
-    s.processes > 0
+/// `words` once the machine was read; before, nothing is known. Not by its
+/// processes: the network's tab does not read them.
+fn known(s: &System, words: impl Into<String>) -> String {
+    if s.at > 0.0 { words.into() } else { fmt::NONE.into() }
 }
 
-/// `words` once the machine was read; before, nothing is known.
-fn known(s: &System, words: impl Into<String>) -> String {
-    if is_read(s) { words.into() } else { fmt::NONE.into() }
+/// How many of what every machine has: none is not read yet.
+fn some(many: u32) -> String {
+    if many > 0 { fmt::count(many.into()) } else { fmt::NONE.into() }
 }
 
 /// The parts of the memory in one bar, and what each one is.
@@ -383,8 +384,8 @@ impl<'a, M: 'a> Foot<'a, M> {
                         ("User", share(s.user), Some(look.first)),
                         ("System", share(s.kernel), Some(look.second)),
                         ("Idle", share(s.user.zip(s.kernel).map(|(u, k)| (100.0 - u - k).max(0.0))), None),
-                        ("Threads", known(s, fmt::count(s.threads.into())), None),
-                        ("Processes", known(s, fmt::count(s.processes.into())), None),
+                        ("Threads", some(s.threads), None),
+                        ("Processes", some(s.processes), None),
                         ("Temperature", degrees(s.cpu_temperature), None),
                     ],
                     look,
@@ -545,8 +546,10 @@ mod tests {
     fn nothing_is_told_of_a_machine_not_read_yet() {
         let mut s = System::default();
         assert_eq!(known(&s, fmt::count(0)), fmt::NONE);
-        s.processes = 1;
+        // The network's tab reads the machine and not its processes.
+        s.at = 100.0;
         assert_eq!(known(&s, fmt::count(0)), "0");
+        assert_eq!([some(s.processes), some(12)], [fmt::NONE, "12"]);
     }
 
     #[test]
