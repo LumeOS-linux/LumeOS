@@ -213,9 +213,9 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         self
     }
 
-    /// The line lit, by its place in the list, and no other: the pointer
-    /// lights none by itself then. For a menu the keyboard goes about, with
-    /// [`Menu::on_pointer`]; without either, the one under the pointer is.
+    /// The line lit, by its place in the list: where the keyboard is, or the
+    /// one whose menu is open. The one under the pointer is lit too, unless
+    /// it is told to the program ([`Menu::on_pointer`]): then no other is.
     #[must_use]
     pub fn lit(mut self, line: Option<usize>) -> Self {
         self.lit = line;
@@ -259,18 +259,23 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         let (left, on, most, above) = (self.marks_left, self.lit, self.most, self.above);
         let (on_pointer, scroll_id) = (self.on_pointer, self.scroll_id);
         // Whose it is to say which line is lit: the program's or the pointer's.
-        let told = on.is_some() || on_pointer.is_some() || self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.lit));
+        let told = on_pointer.is_some();
         let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked)));
         let lines = self.lines;
         sheet::sheet(self.palette, |p| {
             let rows = lines.into_iter().enumerate().map(|(i, line)| {
                 let lit = on == Some(i);
-                let message = on_pointer.as_ref().filter(|_| line.takes() && !lit).map(|message| message(i));
+                let message = on_pointer.as_ref().filter(|_| line.takes()).map(|message| message(i));
                 let row = one(line, p, Row { icons, left, tall, lit, told });
                 match message {
                     // On a move, not on coming in: that is told of a row that
-                    // comes under a pointer that is still, too.
-                    Some(message) => widget::mouse_area(row).on_move(move |_| message.clone()).into(),
+                    // comes under a pointer that is still, too. Lit it has
+                    // nothing to tell, and is the same widgets: a press that
+                    // began before it was is still its own.
+                    Some(message) => {
+                        let area = widget::mouse_area(row);
+                        if lit { area.into() } else { area.on_move(move |_| message.clone()).into() }
+                    }
                     None => row,
                 }
             });
@@ -411,4 +416,45 @@ fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<
         .on_press_maybe(message);
     let row = Lift::new(button, around, t.highlight_radius);
     if on { row.into() } else { row.under_pointer().into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::advanced::widget::{Tree, tree};
+
+    fn shape(tree: &Tree) -> Vec<tree::Tag> {
+        std::iter::once(tree.tag).chain(tree.children.iter().flat_map(shape)).collect()
+    }
+
+    /// A widget of another kind in its place would begin anew, and a press
+    /// that began on it would be lost.
+    #[test]
+    fn a_line_that_lights_is_the_same_widgets() {
+        let p = Palette::new(true, Color::BLACK, 1.0);
+        let view = |lit: Option<usize>, told: bool| {
+            let lines = vec![item("Open", 0).icon(widget::Space::new()).into(), separator(), item("Close", 1).key("Ctrl+W").closes().into()];
+            let menu = menu(lines, p).lit(lit);
+            let view: Element<'_, usize> = if told { menu.on_pointer(|i| i).view() } else { menu.view() };
+            shape(&Tree::new(view.as_widget()))
+        };
+        for told in [true, false] {
+            let still = view(None, told);
+            assert!(still.len() > 10, "all of it: {}", still.len());
+            for lit in [0, 2] {
+                assert!(view(Some(lit), told) == still, "line {lit}, told {told}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_begins_where_those_over_it_end() {
+        let p = Palette::new(true, Color::BLACK, 1.0);
+        let t = &tokens::now().menu;
+        let menu = menu(vec![item("Open", ()).into(), separator(), item("Close", ()).into()], p).above(widget::Space::new(), 40.0);
+        assert_eq!(menu.line_y(0), t.card_pad + 40.0);
+        assert_eq!(menu.line_y(2), menu.line_y(0) + t.row_h + 2.0 * t.sep_gap + t.sep_h);
+        assert_eq!(menu.height(), menu.line_y(2) + t.row_h + t.card_pad);
+        assert!(!menu.lines[1].takes() && menu.lines[2].takes());
+    }
 }
