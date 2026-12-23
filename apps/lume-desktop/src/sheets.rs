@@ -65,6 +65,8 @@ pub struct Look {
     track: Paint,
     good: Paint,
     bad: Paint,
+    /// The processor's, the memory's and the graphics'.
+    load: [Paint; 3],
 }
 
 /// Halves of a pixel, for the shadows to be compared.
@@ -95,7 +97,7 @@ impl Look {
     /// changes: not the card, which turns from tone to tone.
     pub fn written(&self) -> impl std::hash::Hash + use<> {
         let l = *self;
-        (l.dark, [l.ink, l.ink_2, l.ink_3, l.accent, l.on_accent, l.mark, l.line_on, l.track, l.good, l.bad])
+        (l.dark, l.load, [l.ink, l.ink_2, l.ink_3, l.accent, l.on_accent, l.mark, l.line_on, l.track, l.good, l.bad])
     }
 
     fn new(p: &Palette, ink: &Palette, radius: f32, fill: Color, line: Color) -> Look {
@@ -106,6 +108,9 @@ impl Look {
             (halves(t.card_shadow_y), halves(t.card_shadow_blur), Paint::new(p.sheet.card_shadow)),
             (halves(t.card_contact_y), halves(t.card_contact_blur), Paint::new(p.sheet.card_contact)),
         ];
+        let [cpu, memory, graphics] = glass::ring_colours(p.dark).map(Paint::hex);
+        // Today's orange is not seen on a light sheet.
+        let graphics = if p.dark { graphics } else { Paint::new(p.mark.warm) };
         Look {
             dark: p.dark,
             corner: halves(radius),
@@ -122,6 +127,7 @@ impl Look {
             track: Paint::new(p.control.fill_2),
             good: Paint::new(p.success),
             bad: Paint::new(p.danger),
+            load: [cpu, memory, graphics],
         }
     }
 }
@@ -288,7 +294,7 @@ pub fn parts(what: What, w: f64, h: f64, look: &Look, d: &Shown, lang: Lang) -> 
         What::System => {
             s += &heading(t.sys);
             let wide = w > h;
-            let colours = glass::ring_colours(look.dark).map(Paint::hex);
+            let colours = look.load;
             let mut items = vec![("CPU", d.cpu, colours[0]), (t.mem, d.mem, colours[1])];
             if wide && let Some(gpu) = d.gpu {
                 items.push(("GPU", gpu, colours[2]));
@@ -582,6 +588,21 @@ mod tests {
             assert_eq!(month.matches(&look.accent.fill()).count(), 1, "today's plate");
             assert!(month.contains(&look.on_accent.fill()));
             assert!(of(What::Clock, 170.0, 170.0).contains(&look.mark.stroke()), "the minutes' hand");
+        }
+    }
+
+    /// Of what is seen by its colour alone, on the solid sheet of each theme.
+    #[test]
+    fn the_bars_are_seen_on_the_sheet() {
+        if !crate::nevoa::on() {
+            return;
+        }
+        let seen = |Paint([r, g, b], _): Paint| Color::from_rgb8(r, g, b);
+        for look in looks().into_iter().filter(|l| l.fill.1 == 1000) {
+            for c in look.load.into_iter().chain([look.good, look.bad, look.mark]) {
+                let ratio = lume_ui::palette::contrast(seen(c), seen(look.fill));
+                assert!(ratio >= lume_ui::palette::SEEN, "{c:?} on {:?}: {ratio:.2}", look.fill);
+            }
         }
     }
 
