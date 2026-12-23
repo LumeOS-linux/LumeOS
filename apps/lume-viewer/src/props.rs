@@ -135,6 +135,49 @@ fn read_task(generation: u64, path: PathBuf) -> Task<crate::Message> {
     })
 }
 
+/// A title, and a name and a value to a row.
+type Group = (&'static str, Vec<(&'static str, String)>);
+
+impl State {
+    /// What is known of the image, by group; None while nothing is.
+    pub fn groups(&self, dims: Option<(u32, u32)>, animated: bool) -> Option<Vec<Group>> {
+        let props = self.props.as_ref()?;
+        let format = if animated { format!("{} (animated)", props.format) } else { props.format.clone() };
+        let named = |s: &String| (!s.is_empty()).then(|| s.clone());
+        let rows = |all: Vec<(&'static str, Option<String>)>| -> Vec<(&'static str, String)> {
+            all.into_iter().filter_map(|(name, value)| Some((name, value?))).collect()
+        };
+        let mut groups = vec![(
+            "IMAGE",
+            rows(vec![
+                ("File Name", named(&props.file_name)),
+                ("Folder", named(&props.folder)),
+                ("Format", Some(format)),
+                ("Dimensions", dims.map(|(w, h)| format_dims(w, h))),
+                ("File Size", props.file_size.clone()),
+                ("Created", props.created.clone()),
+                ("Modified", props.modified.clone()),
+            ]),
+        )];
+        if let Some(exif) = props.exif.as_ref().filter(|exif| !exif.is_empty()) {
+            groups.push((
+                "CAMERA",
+                rows(vec![
+                    ("Camera", exif.camera.clone()),
+                    ("Lens", exif.lens.clone()),
+                    ("Date Taken", exif.taken.clone()),
+                    ("Exposure", exif.exposure.clone()),
+                    ("Aperture", exif.aperture.clone()),
+                    ("ISO", exif.iso.clone()),
+                    ("Focal Length", exif.focal_length.clone()),
+                    ("GPS", exif.gps.clone()),
+                ]),
+            ));
+        }
+        Some(groups)
+    }
+}
+
 /// The LumeOS Properties inspector pane, beside the stage, when open.
 pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: ViewerLook) -> Option<Element<'_, crate::Message>> {
     if !state.open {
@@ -180,67 +223,9 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
     .padding([14, 16, 10, 16])
     .width(Length::Fill);
 
-    let body: Element<'_, crate::Message> = if let Some(props) = &state.props {
-        let mut image_rows: Vec<(&'static str, String)> = Vec::new();
-        if !props.file_name.is_empty() {
-            image_rows.push(("File Name", props.file_name.clone()));
-        }
-        if !props.folder.is_empty() {
-            image_rows.push(("Folder", props.folder.clone()));
-        }
-        let format = if animated {
-            format!("{} (animated)", props.format)
-        } else {
-            props.format.clone()
-        };
-        image_rows.push(("Format", format));
-        if let Some((w, h)) = dims {
-            image_rows.push(("Dimensions", format_dims(w, h)));
-        }
-        if let Some(size) = &props.file_size {
-            image_rows.push(("File Size", size.clone()));
-        }
-        if let Some(created) = &props.created {
-            image_rows.push(("Created", created.clone()));
-        }
-        if let Some(modified) = &props.modified {
-            image_rows.push(("Modified", modified.clone()));
-        }
-
-        let mut sections = widget::column::with_capacity(2)
-            .push(prop_group("IMAGE", image_rows, look))
-            .spacing(16);
-
-        if let Some(exif) = &props.exif {
-            let mut camera_rows: Vec<(&'static str, String)> = Vec::new();
-            if let Some(v) = &exif.camera {
-                camera_rows.push(("Camera", v.clone()));
-            }
-            if let Some(v) = &exif.lens {
-                camera_rows.push(("Lens", v.clone()));
-            }
-            if let Some(v) = &exif.taken {
-                camera_rows.push(("Date Taken", v.clone()));
-            }
-            if let Some(v) = &exif.exposure {
-                camera_rows.push(("Exposure", v.clone()));
-            }
-            if let Some(v) = &exif.aperture {
-                camera_rows.push(("Aperture", v.clone()));
-            }
-            if let Some(v) = &exif.iso {
-                camera_rows.push(("ISO", v.clone()));
-            }
-            if let Some(v) = &exif.focal_length {
-                camera_rows.push(("Focal Length", v.clone()));
-            }
-            if let Some(v) = &exif.gps {
-                camera_rows.push(("GPS", v.clone()));
-            }
-            if !camera_rows.is_empty() {
-                sections = sections.push(prop_group("CAMERA", camera_rows, look));
-            }
-        }
+    let body: Element<'_, crate::Message> = if let Some(groups) = state.groups(dims, animated) {
+        let groups = groups.into_iter().map(|(title, rows)| prop_group(title, rows, look));
+        let sections = widget::column::with_children(groups.collect::<Vec<_>>()).spacing(16);
 
         lume_ui::scroll::thin(widget::container(sections).padding([4, 14, 18, 14]).width(Length::Fill))
             .class(cosmic::style::iced::Scrollable::Minimal)

@@ -196,6 +196,10 @@ pub enum Message {
     UnreadSeen,
     /// And the one of a draft that could not be written.
     UndraftedSeen,
+    /// Quits, whatever is lost: only the button that says so.
+    QuitAnyway,
+    /// Not to quit, after all.
+    Stay,
     /// And the one of a file that could not be saved.
     UnsavedSeen,
     /// The text of the tab of this id is not written yet.
@@ -274,6 +278,11 @@ pub struct App {
     unsaved: Vec<Unsaved>,
     /// The app goes once what is being saved is.
     leaving: bool,
+    /// Why quitting would lose what is not saved: it was asked for, and the
+    /// drafts could not be written.
+    unkept: Option<std::io::ErrorKind>,
+    /// The button that does not quit.
+    stay_id: widget::Id,
     /// The window or a tab has waited for that long enough to say so.
     waited: bool,
     /// Something is on its way, as of the last message: the frame that shows
@@ -428,7 +437,7 @@ impl App {
             // Drop the closed tab before persisting so it and its draft do not return on relaunch.
             self.docs[0] = self.new_doc();
             self.active = 0;
-            self.session.save_sync(&self.docs, self.active, self.zoom);
+            let _ = self.session.save_sync(&self.docs, self.active, self.zoom);
             return iced::exit();
         }
         if let Some(path) = self.docs[index].path() {
@@ -449,9 +458,19 @@ impl App {
             return self.update(Message::SaveAsDialog);
         }
         if self.doc().saving.is_none() && self.doc_mut().asks_to_save() {
+            self.quitting_answered();
             return Task::none();
         }
         self.start_save(self.active, None, false)
+    }
+
+    /// Saving answers the notice that quitting would lose something: what
+    /// comes of the save is said in its place. Asked to quit again, it asks
+    /// again.
+    fn quitting_answered(&mut self) {
+        if !self.leaving {
+            self.unkept = None;
+        }
     }
 
     /// Writes the text of tab `index` on a thread, to `to` or to its file:
@@ -464,6 +483,7 @@ impl App {
         if let Some(saving) = &mut doc.saving {
             saving.close |= close;
         }
+        self.quitting_answered();
         save.map_or_else(Task::none, |save| self.write(index, save))
     }
 
@@ -565,7 +585,10 @@ impl App {
 
     fn banner(&self) -> Banner<'_> {
         let doc = self.doc();
-        if self.waited && self.leaving {
+        let saving = self.docs.iter().any(|doc| doc.saving.is_some());
+        if let Some(why) = self.unkept.filter(|_| (self.waited || !saving) && self.docs.iter().any(|doc| doc.dirty)) {
+            Banner::Unkept(why, saving)
+        } else if self.waited && self.leaving {
             Banner::Leaving
         } else if self.waited && doc.saving.as_ref().is_some_and(|saving| saving.close) {
             Banner::Closing
@@ -625,13 +648,27 @@ impl App {
             // What is being saved is, first; asked twice, not even that.
             close::Outcome::Exit if !self.leaving && self.docs.iter().any(|doc| doc.saving.is_some()) => {
                 self.leaving = true;
-                self.session.save_now(&self.docs, self.active, self.zoom);
+                self.unkept = self.session.save_now(&self.docs, self.active, self.zoom).err();
                 still_saving_later()
             }
-            close::Outcome::Exit => {
-                self.session.save_sync(&self.docs, self.active, self.zoom);
-                iced::exit()
-            }
+            close::Outcome::Exit => match self.session.save_sync(&self.docs, self.active, self.zoom) {
+                // It would be lost: only who is told so quits.
+                Err(why) if self.docs.iter().any(|doc| doc.dirty) => {
+                    self.unkept = Some(why);
+                    if self.docs.iter().any(|doc| doc.saving.is_some()) {
+                        self.waited = true;
+                        return Task::none();
+                    }
+                    // A save later on is not to quit.
+                    self.leaving = false;
+                    let switch = match self.docs.iter().position(|doc| doc.dirty) {
+                        Some(index) if !self.doc().dirty => self.activate(index),
+                        _ => Task::none(),
+                    };
+                    Task::batch([switch, widget::button::focus(self.stay_id.clone())])
+                }
+                _ => iced::exit(),
+            },
         }
     }
 
@@ -731,6 +768,8 @@ impl App {
 
 /// The one notice over the text. Those further up cover those below.
 enum Banner<'a> {
+    /// Why the drafts are not kept, and whether something is being saved.
+    Unkept(std::io::ErrorKind, bool),
     Leaving,
     Closing,
     SaveOver,
@@ -789,6 +828,15 @@ fn unsaved_notice(path: &Path, e: &std::io::Error) -> String {
 /// What to say when what is typed is on the screen and nowhere else.
 fn undrafted_notice(kind: std::io::ErrorKind) -> String {
     format!("What you type isn’t kept if the app stops, until you save: {}.", why_not(&kind.into()))
+}
+
+/// What to say when quitting would lose what is not saved.
+fn unkept_notice(kind: std::io::ErrorKind, saving: bool) -> String {
+    use std::io::ErrorKind;
+    let what = if saving { "Still saving, and drafts can’t be kept" } else { "Drafts can’t be kept" };
+    let known = matches!(kind, ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::ReadOnlyFilesystem);
+    let why = if known { format!(": {}", why_not(&kind.into())) } else { String::new() };
+    format!("{what}{why}. If you quit now, unsaved changes are lost.")
 }
 
 fn why_not(e: &std::io::Error) -> String {
@@ -876,6 +924,8 @@ impl Application for App {
             unread: Vec::new(),
             unsaved: Vec::new(),
             leaving: false,
+            unkept: None,
+            stay_id: widget::Id::unique(),
             waited: false,
             moving: false,
             auto_scroll: None,
@@ -924,6 +974,9 @@ impl Application for App {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
+        if matches!(self.banner(), Banner::Unkept(_, false)) {
+            return self.update(Message::Stay);
+        }
         if self.close.is_open() {
             return self.update(Message::Close(close::Msg::Cancel));
         }
@@ -988,6 +1041,12 @@ impl Application for App {
         let banner = self.banner();
         doc.kept_shown(matches!(banner, Banner::Kept), now);
         let banner: Element<'_, Message> = match banner {
+            Banner::Unkept(why, saving) => {
+                let stay = (!saving).then(|| (self.stay_id.clone(), Message::Stay));
+                let elsewhere = (doc.dirty && doc.saving.is_none()).then_some(Message::SaveAsDialog);
+                let quit = ("Quit Now", Message::QuitAnyway);
+                chrome::asks_to_lose(unkept_notice(why, saving), stay, elsewhere, quit, &look)
+            }
             Banner::Leaving => {
                 let what = "Still saving. Closing again quits now: what isn’t saved is kept, and is here when you’re back.";
                 chrome::notice(what, vec![("Quit Now", Message::Quit)], &look)
@@ -1223,6 +1282,7 @@ impl App {
                 if !taken && !self.files_of_others(index).contains(&path) {
                     return self.start_save(index, Some(path), close);
                 }
+                self.quitting_answered();
                 let why = "it’s open in another tab. Save there, or choose another name";
                 self.unsaved.push(Unsaved { tab: id, path, why: Arc::new(std::io::Error::other(why)) });
                 return self.activate(index);
@@ -1473,6 +1533,14 @@ impl App {
                 }
             }
             Message::StillSaving => self.waited = self.closing_waits(),
+            Message::QuitAnyway => {
+                let _ = self.session.save_sync(&self.docs, self.active, self.zoom);
+                return iced::exit();
+            }
+            Message::Stay => {
+                (self.leaving, self.unkept) = (false, None);
+                return widget::text_input::focus(self.text_box_id.clone());
+            }
             Message::UndraftedSeen => {
                 self.session.failed = None;
                 return widget::text_input::focus(self.text_box_id.clone());
@@ -1517,7 +1585,18 @@ impl App {
             }
             Message::Sidebar(sidebar::Message::Open(path)) => return self.open_path(path),
             Message::Sidebar(msg) => return self.sidebar.update(msg),
-            Message::Session(msg) => return self.session.update(msg, &self.docs, self.active, self.zoom),
+            Message::Session(msg) => {
+                match msg {
+                    // Not one written before the disk was found full.
+                    session::Msg::Written(seq, Ok(session::Outcome::Written)) if self.session.is_news(seq) => {
+                        self.unkept = None;
+                    }
+                    // Typed since it was said that all is kept.
+                    session::Msg::Written(_, Err(why)) if self.leaving => self.unkept = Some(why),
+                    _ => {}
+                }
+                return self.session.update(msg, &self.docs, self.active, self.zoom);
+            }
         }
         Task::none()
     }
@@ -1646,6 +1725,179 @@ mod tests {
             assert!(there || app.docs[0].dirty);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An app of as many new tabs, with this text typed in them.
+    fn app_with_typed(texts: &[&str]) -> App {
+        cosmic_edit::init();
+        let (mut app, _) = App::init(Core::default(), Flags { paths: Vec::new() });
+        app.docs = texts.iter().map(|_| app.new_doc()).collect();
+        app.active = 0;
+        for (doc, text) in app.docs.iter_mut().zip(texts).filter(|(_, text)| !text.is_empty()) {
+            doc.tab.show(text);
+            doc.tab.editor.lock().unwrap().set_changed(true);
+            doc.refresh();
+        }
+        app
+    }
+
+    #[test]
+    fn quitting_never_loses_what_no_draft_has() {
+        let dir = std::env::temp_dir().join(format!("lume-edit-unkept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not a folder: nothing can be written in it, whoever runs this.
+        std::fs::write(dir.join("state"), "").unwrap();
+        for saving in [false, true] {
+            // The tab in front has nothing to lose, the other one does.
+            let mut app = app_with_typed(&["", "typed\n"]);
+            app.session.elsewhere = Some(dir.join("state"));
+            if saving {
+                assert!(app.docs[1].begin_save(Some(dir.join("a.txt"))).is_some());
+            }
+            // Asked twice, as closing the window does: it stays, and says so.
+            for _ in 0..2 {
+                let _ = app.update(Message::Quit);
+            }
+            assert!(matches!(app.banner(), Banner::Unkept(_, s) if s == saving), "{saving}");
+            assert!(!app.session.quitting() && app.leaving == saving);
+            assert_eq!(app.docs[1].text(), "typed\n");
+            drop(app.view());
+            if !saving {
+                assert_eq!(app.active, 1);
+                let _ = app.on_escape();
+                assert!(!matches!(app.banner(), Banner::Unkept(..)) && !app.session.quitting());
+            }
+            // The disk is well again: it quits, and the draft has the text.
+            let well = dir.join(format!("well-{saving}"));
+            app.session.elsewhere = Some(well.clone());
+            let _ = app.update(Message::Quit);
+            assert!(app.session.quitting());
+            let draft = well.join("drafts").join(format!("{}.txt", app.docs[1].draft_id));
+            assert_eq!(std::fs::read_to_string(draft).unwrap(), "typed\n");
+        }
+        // A folder that went away is made again.
+        let mut app = app_with_typed(&["typed\n"]);
+        app.session.elsewhere = Some(dir.join("gone/away"));
+        let _ = app.update(Message::Quit);
+        assert!(app.session.quitting());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whatever_the_disk_says_quitting_asks_first() {
+        let kinds = [
+            ErrorKind::StorageFull,
+            ErrorKind::QuotaExceeded,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+        ];
+        for why in kinds {
+            let mut app = app_with_typed(&["typed\n"]);
+            app.session.broken = Some(why);
+            let _ = app.update(Message::Quit);
+            assert!(matches!(app.banner(), Banner::Unkept(k, false) if k == why), "{why:?}");
+            assert!(!app.session.quitting());
+        }
+        // Nothing to lose: it quits, whatever becomes of the session.
+        let mut app = app_with_typed(&[""]);
+        app.session.broken = Some(ErrorKind::StorageFull);
+        let _ = app.update(Message::Quit);
+        assert!(app.unkept.is_none());
+    }
+
+    #[test]
+    fn it_never_says_that_what_is_not_kept_is() {
+        let mut app = app_with_typed(&["typed\n"]);
+        let dir = std::env::temp_dir().join(format!("lume-edit-says-{}", std::process::id()));
+        app.session.elsewhere = Some(dir.clone());
+        let save = app.docs[0].begin_save(Some("/proc/nothing".into())).unwrap();
+        let _ = app.update(Message::Quit);
+        let _ = app.update(Message::StillSaving);
+        assert!(matches!(app.banner(), Banner::Leaving));
+        // Typed meanwhile, and that does not fit.
+        let _ = app.update(Message::Session(session::Msg::Written(u64::MAX, Err(ErrorKind::StorageFull))));
+        assert!(matches!(app.banner(), Banner::Unkept(ErrorKind::StorageFull, true)));
+        // The save fails too: it stays, and a save later on does not quit.
+        app.session.broken = Some(ErrorKind::StorageFull);
+        let id = app.docs[0].draft_id.clone();
+        let _ = app.saved(&id, &save, Err(Arc::new(ErrorKind::StorageFull.into())));
+        assert!(matches!(app.banner(), Banner::Unkept(ErrorKind::StorageFull, false)));
+        assert!(!app.leaving && !app.session.quitting());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The notice that quitting would lose something gives way to what comes
+    /// of a save, and does not come back by itself.
+    #[test]
+    fn saving_is_an_answer_to_the_notice_of_quitting() {
+        let dir = std::env::temp_dir().join(format!("lume-edit-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap().join("note.txt");
+        std::fs::write(&path, "as it was\n").unwrap();
+        let asked = |texts: &[&str]| {
+            let mut app = app_with_typed(texts);
+            app.session.broken = Some(ErrorKind::StorageFull);
+            let _ = app.update(Message::Quit);
+            assert!(matches!(app.banner(), Banner::Unkept(ErrorKind::StorageFull, false)));
+            app
+        };
+        let save_as = |app: &App, path: &Path, taken| Message::SaveTo {
+            id: app.docs[0].draft_id.clone(),
+            path: path.into(),
+            close: false,
+            taken,
+        };
+        let late = || Message::Session(session::Msg::Written(u64::MAX, Err(ErrorKind::StorageFull)));
+
+        // Save As on the disk that is full: it says why, and still quits only
+        // after asking.
+        let mut app = asked(&["typed\n"]);
+        let to = path.with_file_name("other.txt");
+        let _ = app.update(save_as(&app, &to, false));
+        let id = app.docs[0].draft_id.clone();
+        app.docs[0].saving = None;
+        let save = app.docs[0].begin_save(Some(to.clone())).unwrap();
+        let _ = app.saved(&id, &save, Err(Arc::new(ErrorKind::StorageFull.into())));
+        assert!(matches!(app.banner(), Banner::Unsaved(u) if u.path == to));
+        // The draft that is tried then does not fit either.
+        let _ = app.update(late());
+        assert!(matches!(app.banner(), Banner::Unsaved(_)));
+        let _ = app.update(Message::Quit);
+        assert!(matches!(app.banner(), Banner::Unkept(..)) && !app.session.quitting());
+
+        // Save As over the file of another tab: refused, and it says so.
+        let mut app = asked(&["typed\n"]);
+        let _ = app.update(save_as(&app, &path, true));
+        assert!(matches!(app.banner(), Banner::Unsaved(u) if u.path == path));
+
+        // Ctrl+S on a file another program changed: it asks about that.
+        let mut app = app_with_typed(&[""]);
+        let mut doc = Doc::open(&app.config, path.clone()).unwrap();
+        doc.tab.editor.lock().unwrap().set_changed(true);
+        doc.refresh();
+        app.docs = vec![doc];
+        app.session.broken = Some(ErrorKind::StorageFull);
+        let _ = app.update(Message::Quit);
+        assert!(matches!(app.banner(), Banner::Unkept(..)));
+        std::fs::write(&path, "of another program\n").unwrap();
+        app.docs[0].disk_changed = true;
+        let _ = app.save();
+        assert!(matches!(app.banner(), Banner::SaveOver));
+
+        // One written before the disk was full says nothing of now.
+        let mut app = asked(&["typed\n"]);
+        let _ = app.update(Message::Session(session::Msg::Written(1, Ok(session::Outcome::Written))));
+        assert!(matches!(app.banner(), Banner::Unkept(..)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_quitting_would_lose_is_said() {
+        let full = unkept_notice(ErrorKind::StorageFull, true);
+        assert_eq!(full, "Still saving, and drafts can’t be kept: there’s no space left on the disk. If you quit now, unsaved changes are lost.");
+        let unknown = unkept_notice(ErrorKind::NotADirectory, false);
+        assert_eq!(unknown, "Drafts can’t be kept. If you quit now, unsaved changes are lost.");
     }
 
     #[test]

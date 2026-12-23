@@ -18,7 +18,7 @@ use lume_shell_core::hypr;
 use lume_ui::text::{self, Style};
 
 use super::kit;
-use super::trayquit::{TITLE_H, TITLE_LINE, cancel_button, destructive_button};
+use super::trayquit::{TITLE_H, TITLE_LINE, button_h, cancel_button, destructive_button};
 use super::{Cx, Placement, Screen, Shared, Surface};
 
 const PAD: f32 = 14.0;
@@ -60,6 +60,11 @@ impl Surface for LogOut {
     const SERVICES: &'static [&'static str] = &[];
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD_EXCLUSIVE: bool = true;
+
+    /// The new look's buttons are taller, and the card with them.
+    fn max_height(&self, _screen: &Screen) -> f32 {
+        CARD_H - BUTTON_H + button_h()
+    }
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
         *self = Self::default();
@@ -203,6 +208,9 @@ mod tests {
     #[test]
     fn the_card_is_as_tall_as_what_it_holds() {
         assert_eq!(CARD_H, 194.0);
+        let screen = Screen { name: "x".into(), width: 1920.0, height: 1080.0, bar: true, focused: true };
+        let room = LogOut::default().max_height(&screen) - (CARD_H - BUTTON_H);
+        assert_eq!(room, if kit::nevoa() { lume_ui::tokens::now().control.height } else { BUTTON_H }, "for the buttons");
     }
 
     /// Seen in the VM: the leg of «g» in «Log Out?» was cut at 18 px. The

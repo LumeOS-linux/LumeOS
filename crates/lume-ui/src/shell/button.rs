@@ -501,8 +501,18 @@ mod tests {
                 let solid = Palette::of(&set, dark, accent, 1.0, false);
                 let l = Look::new(Kind::Chosen, &solid);
                 if i == 0 {
-                    // The drawing's, which reads at 4.5 but under the pointer on a card.
                     assert_eq!((l.ink, l.icon, solid.accent_text()), (accent, accent, accent), "the factory's, dark {dark}");
+                    // The drawing's: 4.5 but on a dark card with the pointer
+                    // on it, 4.15 as approved. No less than that.
+                    let page = solid.sheet.solid;
+                    let card = over(page, solid.sheet.card_solid, solid.sheet.card_solid.a);
+                    for (ground, on_card) in [(page, false), (card, true)] {
+                        for (plate, pointed) in [(l.rest[0], false), (l.hover[0], true)] {
+                            let least = if dark && on_card && pointed { 4.1 } else { 4.5 };
+                            let c = contrast(l.ink, over(ground, plate, plate.a));
+                            assert!(c >= least, "the factory's, dark {dark}, card {on_card}, pointed {pointed}: {c:.2}");
+                        }
+                    }
                     continue;
                 }
                 assert_eq!(l.icon, l.ink, "an icon and its word are one");

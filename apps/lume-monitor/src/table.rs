@@ -154,6 +154,7 @@ impl Tab {
             gpu: matches!(self, Tab::Memory | Tab::Energy | Tab::Gpu),
             disk: self == Tab::Disk,
             network: self == Tab::Network,
+            fans: self == Tab::Energy,
         }
     }
 }

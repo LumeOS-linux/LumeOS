@@ -4,6 +4,7 @@
 //! or a compact generic Bluetooth card).
 
 pub(super) mod buds;
+mod look;
 mod phone;
 mod rings;
 
@@ -83,14 +84,20 @@ struct LayoutSig {
     phone_live: bool,
     phone_bt_shown: bool,
     phone_bt_len: usize,
+    phone_bt_tall: usize,
     phone_bt_err: bool,
     phone_can_send: bool,
     tablet_live: bool,
     tablet_bt_shown: bool,
     tablet_bt_len: usize,
+    tablet_bt_tall: usize,
     tablet_bt_err: bool,
     tablet_can_send: bool,
     buds_connected: bool,
+    /// Without a reading of the case its caption takes two lines, and an error as many as it needs.
+    /// It takes another line when the letters are large.
+    buds_case: String,
+    buds_error: String,
     buds_has_sink: bool,
     buds_expanded: bool,
     buds_others: usize,
@@ -344,7 +351,11 @@ impl Surface for Devices {
         let current = current_tab(self.selected.as_ref(), &tabs);
         let mut col: Vec<Element<'a, Msg>> = Vec::with_capacity(2);
         if tabs.len() > 1 {
-            col.push(rings::ring_strip(look, &tabs, current.as_ref(), Self::WIDTH));
+            col.push(if kit::nevoa() {
+                rings::level_strip(look, &tabs, current.as_ref(), Self::WIDTH)
+            } else {
+                rings::ring_strip(look, &tabs, current.as_ref(), Self::WIDTH)
+            });
         }
 
         let now = if self.now_ms > 0 { self.now_ms } else { now_ms() };
@@ -465,14 +476,18 @@ impl Devices {
             phone_live: p.reachable,
             phone_bt_shown: p.bt_known || p.bt_loading || !p.bt_error.is_empty(),
             phone_bt_len: p.bt.iter().filter(|d| d.kind == "audio" || d.kind == "watch").count(),
+            phone_bt_tall: phone::tall_rows(p),
             phone_bt_err: !p.bt_error.is_empty(),
             phone_can_send: p.can_send(),
             tablet_live: t.reachable,
             tablet_bt_shown: t.bt_known || t.bt_loading || !t.bt_error.is_empty(),
             tablet_bt_len: t.bt.iter().filter(|d| d.kind == "audio" || d.kind == "watch").count(),
+            tablet_bt_tall: phone::tall_rows(t),
             tablet_bt_err: !t.bt_error.is_empty(),
             tablet_can_send: t.can_send(),
             buds_connected: b.connected,
+            buds_case: buds::case_says(b.case_level, b.case_at, self.now_ms),
+            buds_error: b.bring_error.clone(),
             buds_has_sink: buds_sink_name(shared).is_some(),
             buds_expanded: self.buds_expanded,
             buds_others,
@@ -619,6 +634,15 @@ fn spinner_visible(shared: &Shared, current: Option<&TabId>) -> bool {
 /// Generic view for other connected Bluetooth devices with a battery (`DevicesIsland.qml` `btComp`).
 fn generic_bt_view<'a>(look: &Look, d: &bluetooth::Device) -> Element<'a, Msg> {
     let pct = d.battery.map(|b| format!("{b}%")).unwrap_or_default();
+    if kit::nevoa() {
+        return look::view(vec![
+            look::head(look, &d.name, &pct),
+            look::state("Connected · Bluetooth".into(), look.fg_subtle),
+            kit::rule(look),
+            kit::line_row(look, "Disconnect".into()).on_press_maybe(Some(Msg::DisconnectBt(d.mac.clone()))).view(),
+            kit::line_row(look, "Bluetooth Settings…".into()).on_press_maybe(Some(Msg::OpenBluetoothSettings)).view(),
+        ]);
+    }
     let col: Vec<Element<'a, Msg>> = vec![
         container(
             widget::row::with_children(vec![

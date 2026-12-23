@@ -10,14 +10,15 @@ use cosmic::iced::font::Weight;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point};
 use cosmic::widget::{self, Space, container, mouse_area};
 use lume_ui::relief::relief;
+use lume_ui::shell::button::Kind;
 use lume_ui::symbol::sym;
 
 use crate::icons::Icons;
 use crate::look::Look;
 use crate::table::{Scope, Target};
-use crate::{fmt, foot, text};
+use crate::{fmt, foot, nevoa, text};
 
-const MENU_W: f32 = 180.0;
+pub const MENU_W: f32 = 180.0;
 const DIALOG_W: f32 = 330.0;
 
 /// What a dialog asks or tells.
@@ -63,6 +64,7 @@ pub fn menu<'a, M: Clone + 'static>(
     pick: fn(Scope) -> M,
     enter: fn(Option<Scope>) -> M,
 ) -> Element<'a, M> {
+    let lit_radius = lume_ui::tokens::now().menu.highlight_radius;
     let rows = Scope::ALL.map(|scope| -> Element<'a, M> {
         let on = lit == Some(scope);
         let color = if on { look.on_accent } else { look.fg };
@@ -84,7 +86,7 @@ pub fn menu<'a, M: Clone + 'static>(
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(Background::Color(plate)),
-                border: Border { radius: 8.0.into(), ..Default::default() },
+                border: Border { radius: lit_radius.into(), ..Default::default() },
                 ..Default::default()
             })));
         mouse_area(row).on_press(pick(scope)).on_enter(enter(Some(scope))).on_exit(enter(None)).into()
@@ -105,27 +107,43 @@ pub struct Says<M> {
 }
 
 pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &Look, say: Says<M>) -> Element<'a, M> {
-    let button = |label: &'static str, ink: Color, rest: Color, hover: Color, on: M| -> Element<'a, M> {
+    let nevoa = look.nevoa;
+    let button = |kind: Kind, label: &'static str, ink: Color, rest: Color, hover: Color, on: M| -> Element<'a, M> {
+        if nevoa {
+            return nevoa::press(label, kind, look.palette, on);
+        }
         let label = container(text::label(label, 12.5, Weight::Medium, ink)).center_x(Length::Fill).center_y(Length::Fill);
         plate(label, rest, hover, 15.0, on).width(Length::Fill).height(30).into()
     };
-    let quiet = |label, on| button(label, look.fg, look.button, look.button_hover, on);
+    let quiet = |label, on| button(Kind::Neutral, label, look.fg, look.button, look.button_hover, on);
     let main = |label, on| {
         let deeper = lume_ui::palette::over(look.accent, Color::BLACK, 0.10);
-        button(label, look.on_accent, look.accent, deeper, on)
+        button(Kind::Primary, label, look.on_accent, look.accent, deeper, on)
     };
     let mark = |target: &Target| icons.view(&target.mark, 45.0, look.sub);
-    let title = |words: String| widget::text(words).size(lume_ui::text::px(14.0)).font(heading()).class(ink(look.fg));
-    let body = |words: Cow<'a, str>| widget::text(words).size(lume_ui::text::px(12.0)).class(ink(look.sub));
+    let title = |words: String| -> Element<'a, M> {
+        if nevoa {
+            return nevoa::heading(words, look);
+        }
+        widget::text(words).size(lume_ui::text::px(14.0)).font(heading()).class(ink(look.fg)).into()
+    };
+    let body = |words: Cow<'a, str>| -> Element<'a, M> {
+        if nevoa {
+            return nevoa::body(words, look);
+        }
+        widget::text(words).size(lume_ui::text::px(12.0)).class(ink(look.sub)).into()
+    };
+    // Under the mark, under the title, over the buttons, between them.
+    let [under_mark, under_title, over_buttons, between] = if nevoa { [6.0, 6.0, 18.0, 8.0] } else { [10.0, 5.0, 17.5, 7.5] };
 
     let mut items: Vec<Element<'a, M>> = Vec::new();
     let space = |items: &mut Vec<Element<'a, M>>, h: f32| items.push(Space::new().height(h).into());
     let buttons = match dialog {
         Dialog::Quit { target, again } => {
             items.push(mark(target));
-            space(&mut items, 10.0);
-            items.push(title(format!("Quit “{}”?", target.name)).into());
-            space(&mut items, 5.0);
+            space(&mut items, under_mark);
+            items.push(title(format!("Quit “{}”?", target.name)));
+            space(&mut items, under_title);
             let many = target.ids.len();
             let words = match (*again, many) {
                 (again, _) if !target.others.is_empty() => {
@@ -142,17 +160,17 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
                     fmt::count(many as u64)
                 ),
             };
-            items.push(body(words.into()).into());
+            items.push(body(words.into()));
             vec![
                 quiet("Cancel", say.cancel),
-                button("Force Quit", look.danger, look.button, look.button_hover, say.force),
+                button(Kind::Danger, "Force Quit", look.danger, look.button, look.button_hover, say.force),
                 main("Quit", say.quit),
             ]
         }
         Dialog::Details(target) => {
             items.push(mark(target));
-            space(&mut items, 10.0);
-            items.push(title(target.name.to_string()).into());
+            space(&mut items, under_mark);
+            items.push(title(target.name.to_string()));
             space(&mut items, 10.0);
             let u = &target.usage;
             let mut list = vec![
@@ -170,14 +188,17 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
             vec![quiet("Close", say.cancel)]
         }
         Dialog::Failed(name, why) => {
-            items.push(title(format!("“{name}” could not be quit")).into());
-            space(&mut items, 5.0);
-            items.push(body(why.as_str().into()).into());
+            items.push(title(format!("“{name}” could not be quit")));
+            space(&mut items, under_title);
+            items.push(body(why.as_str().into()));
             vec![main("OK", say.cancel)]
         }
     };
-    space(&mut items, 17.5);
-    items.push(widget::row::with_children(buttons).spacing(7.5).into());
+    space(&mut items, over_buttons);
+    items.push(widget::row::with_children(buttons).spacing(between).into());
+    if nevoa {
+        return nevoa::dialog(items, DIALOG_W, look);
+    }
     let card = container(widget::column::with_children(items)).padding(20).width(DIALOG_W);
     relief(card, look.floating(), 18.0).into()
 }
@@ -204,6 +225,24 @@ fn ink(color: Color) -> cosmic::style::Text {
     cosmic::style::Text::Color(color)
 }
 
+/// How far a graph's tip is from the pointer, beside it.
+const AWAY: f32 = 12.0;
+
+/// How wide a tip of these lines may be, with letters `scale` times the
+/// usual: never less than it is.
+fn tip_width(lines: &[(Color, String)], note: Option<&str>, scale: f32) -> f32 {
+    // Of the widest there is, "CPU + GPU  17.5 W", a letter takes 6.2.
+    let letters = |s: &str| s.chars().count() as f32 * 7.0 * scale;
+    let lines = lines.iter().map(|(_, words)| letters(words) + 13.5).fold(0.0, f32::max);
+    lines.max(note.map_or(0.0, letters)) + 2.0 * nevoa::TIP_PAD[1]
+}
+
+/// Whether a tip `wide` goes at the right of the pointer at `x`, in a window
+/// `width` wide; else it goes at the left, and is never over what is pointed.
+fn is_at_right(x: f32, wide: f32, width: f32) -> bool {
+    x + AWAY + wide <= width - 8.0
+}
+
 /// A graph's tip, over and right of the pointer, inside a window `width` wide.
 pub fn tip<'a, M: 'a>(
     at: Point,
@@ -213,6 +252,7 @@ pub fn tip<'a, M: 'a>(
     look: &Look,
 ) -> Element<'a, M> {
     const LINE: f32 = 15.0;
+    let wide = tip_width(&lines, note.as_deref(), lume_ui::text::scale());
     let many = lines.len() + usize::from(note.is_some());
     let mut items: Vec<Element<'a, M>> = lines
         .into_iter()
@@ -229,17 +269,55 @@ pub fn tip<'a, M: 'a>(
         .collect();
     items.extend(note.map(|n| container(text::number(n, 11.0, Weight::Normal, look.sub)).height(LINE).into()));
     let height = many as f32 * LINE + 10.0;
-    let card = container(widget::column::with_children(items)).padding([5.0, 8.0]);
-    let floating = lume_ui::relief::Relief { shadows: look.card().shadows, ..look.floating() };
-    // The widest tip there is stays inside.
-    let x = (at.x + 12.0).min(width - 160.0).max(8.0);
+    let lines = widget::column::with_children(items);
+    let card: Element<'a, M> = if look.nevoa {
+        nevoa::tip(lines, look)
+    } else {
+        let floating = lume_ui::relief::Relief { shadows: look.card().shadows, ..look.floating() };
+        relief(container(lines).padding([5.0, 8.0]), floating, 8.0).into()
+    };
     let y = (at.y - height - 8.0).max(8.0);
-    cosmic::iced::widget::pin(relief(card, floating, 8.0)).x(x.round()).y(y.round()).into()
+    if look.nevoa && !is_at_right(at.x, wide, width) {
+        // Its right side is what is known: laid out from there.
+        let card = container(card).width((at.x - AWAY).round()).align_x(Alignment::End);
+        return cosmic::iced::widget::pin(card).y(y.round()).into();
+    }
+    // The widest tip there is stays inside.
+    let last = if look.nevoa { f32::INFINITY } else { width - 160.0 };
+    let x = (at.x + AWAY).min(last).max(8.0);
+    cosmic::iced::widget::pin(card).x(x.round()).y(y.round()).into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tip_is_beside_the_pointer_and_inside_the_window() {
+        let line = |s: &str| (Color::WHITE, s.to_string());
+        let tips = [
+            (vec![line("CPU  70 °C"), line("GPU  57 °C")], Some("33 s ago")),
+            (vec![line("CPU + GPU  17.5 W")], Some("48 s ago")),
+            (vec![line("Written  99.9 MB/s"), line("Read  99.9 MB/s")], Some("120 s ago")),
+            (vec![], Some("Core 16: 100.0 %")),
+        ];
+        for scale in [1.0, 15.0 / 13.0] {
+            for width in [crate::MIN_SIZE.width, crate::SIZE.width, 2560.0] {
+                for (lines, note) in &tips {
+                    let wide = tip_width(lines, *note, scale);
+                    let sides = [10.0, 90.0, 200.0].map(|from_edge| {
+                        let x = width - from_edge;
+                        let right = is_at_right(x, wide, width);
+                        let (left, end) = if right { (x + AWAY, x + AWAY + wide) } else { (x - AWAY - wide, x - AWAY) };
+                        assert!(left >= 8.0 && end <= width - 8.0, "{from_edge}: {left} to {end} of {width}");
+                        assert!(left > x || end < x, "over the pointer");
+                        right
+                    });
+                    assert_eq!(sides, [false, false, true], "{lines:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_long_list_says_how_many_more() {

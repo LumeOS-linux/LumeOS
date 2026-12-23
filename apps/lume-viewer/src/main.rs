@@ -16,6 +16,7 @@
 
 mod actions;
 mod dbus;
+mod nevoa;
 mod props;
 mod stage;
 mod view;
@@ -57,6 +58,7 @@ fn main() -> cosmic::iced::Result {
         .size(Size::new(1100.0, 760.0))
         .size_limits(Limits::NONE.min_width(view::MIN_WIDTH).min_height(260.0));
     let settings = lume_ui::settings(settings);
+    lume_ui::sidebar::init(<App as Application>::APP_ID);
     cosmic::app::run::<App>(settings, Flags { path })
 }
 
@@ -299,7 +301,7 @@ impl App {
         self.current()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Image Viewer".to_string())
+            .unwrap_or_else(|| "Viewer".to_string())
     }
 
     /// The zoom in percent of the image's real size, for the header. The
@@ -512,7 +514,8 @@ fn apply_loaded(
         Err(e) => {
             log::warn!("{}: {e}", path.display());
             viewport.set_image(None, None, false);
-            *error = Some(e);
+            // The decoder's own words are for the log.
+            *error = Some("Something went wrong while reading it".to_string());
         }
     }
 }
@@ -541,6 +544,8 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        // F11 is full screen here.
+        core.set_f11_maximizes(false);
         let mut app = App {
             core,
             nav: NavState::new(),
@@ -746,13 +751,27 @@ impl Application for App {
             Message::WindowMode(mode) => {
                 if mode.fullscreen != self.fullscreen {
                     self.fullscreen = mode.fullscreen;
+                    lume_ui::sidebar::set_fullscreen(mode.fullscreen);
                     self.menu_open = false;
                 }
             }
-            Message::Look(look) => self.look = look,
+            Message::Look(look) => {
+                self.look = look;
+                lume_ui::sidebar::reload();
+            }
             Message::Nop => {}
         }
         Task::none()
+    }
+
+    fn style(&self) -> Option<iced::theme::Style> {
+        // In the new look the bar, which may be clear, and the page paint all
+        // of the window.
+        nevoa::on().then_some(iced::theme::Style {
+            background_color: cosmic::iced::Color::TRANSPARENT,
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -802,7 +821,7 @@ fn window_size(event: &window::Event) -> Option<Size> {
 fn stage_room(window: Size, fullscreen: bool, props_open: bool) -> Size {
     let mut stage = window;
     if !fullscreen {
-        stage.height -= view::STRIP_H + 1.0;
+        stage.height -= if nevoa::on() { nevoa::bar_h() } else { view::STRIP_H + 1.0 };
         if props_open {
             stage.width -= props::PANE_WIDTH + 1.0;
         }
@@ -828,8 +847,9 @@ mod tests {
     #[test]
     fn the_stage_is_the_window_less_the_strip_and_the_pane() {
         let w = Size::new(1100.0, 760.0);
-        assert_eq!(stage_room(w, false, false), Size::new(1100.0, 760.0 - 53.0));
-        assert_eq!(stage_room(w, false, true), Size::new(1100.0 - props::PANE_WIDTH - 1.0, 760.0 - 53.0));
+        let bar = if nevoa::on() { nevoa::bar_h() } else { 53.0 };
+        assert_eq!(stage_room(w, false, false), Size::new(1100.0, 760.0 - bar));
+        assert_eq!(stage_room(w, false, true), Size::new(1100.0 - props::PANE_WIDTH - 1.0, 760.0 - bar));
         // Full screen: no strip, and the pane is not shown there.
         assert_eq!(stage_room(w, true, true), w);
         assert_eq!(stage_room(w, true, false), w);
@@ -1083,5 +1103,11 @@ mod tests {
         let shown = viewport.image().expect("prefetched neighbor displayed");
         assert_eq!((shown.width, shown.height), (120, 80));
         assert!(Arc::ptr_eq(viewport.working_image().unwrap(), &neighbor_arc));
+
+        // What could not be read is said in words, never the decoder's.
+        let raw = Err("Format error decoding Png: Invalid PNG signature.".to_string());
+        apply_loaded(Some(&current), &mut viewport, &mut canvas_cache, &mut error, &current, raw);
+        assert_eq!(error.as_deref(), Some("Something went wrong while reading it"));
+        assert!(viewport.image().is_none());
     }
 }

@@ -12,7 +12,7 @@ use lume_ui::virtual_list::{self, virtual_list};
 use crate::icons::Icons;
 use crate::look::Look;
 use crate::table::{Column, Field, Key, Row, Table};
-use crate::{fmt, foot, text};
+use crate::{fmt, foot, nevoa, text};
 
 pub const ROW_H: f32 = 25.0;
 pub const TITLES_H: f32 = 27.5;
@@ -26,6 +26,7 @@ const MARK: f32 = 17.5;
 const ARROW: f32 = 12.5;
 const GAP: f32 = 7.5;
 const RADIUS: f32 = 7.0;
+const TEXT: f32 = 12.5;
 /// The name's own inset, less than a cell's: the arrow stands out.
 const LEAD: f32 = 5.0;
 
@@ -62,6 +63,12 @@ fn title<'a, M: Clone + 'static>(column: &Column, table: &Table, look: &Look, sc
         .align_y(Alignment::Center);
     let press: Element<'a, M> = mouse_area(cell).on_press(say(column.field)).into();
     let press = match column.field.note() {
+        Some(note) if look.nevoa => {
+            widget::tooltip(press, nevoa::note(note, look), widget::tooltip::Position::Bottom)
+                .gap(2)
+                .class(cosmic::theme::Container::custom(|_| container::Style::default()))
+                .into()
+        }
         Some(note) => widget::tooltip(press, text::label(note, 11.0, Weight::Normal, look.fg), widget::tooltip::Position::Bottom)
             .gap(2)
             .class(cosmic::theme::Container::custom({
@@ -113,8 +120,9 @@ fn row<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     let selected = table.selected.as_ref() == Some(&row.key);
     let faded = |c: Color| if row.gone { Color { a: c.a * 0.4, ..c } } else { c };
-    let (fg, sub) = if selected { (look.on_accent, look.on_accent) } else { (faded(look.fg), faded(look.sub)) };
+    let (fg, sub) = if selected && !look.nevoa { (look.on_accent, look.on_accent) } else { (faded(look.fg), faded(look.sub)) };
 
+    let size = if look.nevoa { nevoa::row_size() } else { TEXT };
     let mut name: Vec<Element<'a, M>> = Vec::with_capacity(6);
     let arrow: Element<'a, M> = match row.open {
         Some(open) => {
@@ -130,7 +138,7 @@ fn row<'a, M: Clone + 'static>(
     name.push(Space::new().width(GAP).into());
     name.push(icons.view(&row.mark, MARK, sub));
     name.push(Space::new().width(GAP).into());
-    name.push(text::label(&*row.name, 12.5, Weight::Normal, fg).into());
+    name.push(text::label(&*row.name, size, Weight::Normal, fg).into());
     if let Some(count) = &row.count {
         name.push(Space::new().width(GAP).into());
         name.push(text::number(count.as_str(), 11.0, Weight::Normal, sub).into());
@@ -150,9 +158,9 @@ fn row<'a, M: Clone + 'static>(
         let color = if column.field == sorted { fg } else { sub };
         let numeric = column.field.numeric();
         let value = if value == fmt::NONE || !numeric {
-            text::label(value.as_str(), 12.5, Weight::Normal, color)
+            text::label(value.as_str(), size, Weight::Normal, color)
         } else {
-            text::number(value.as_str(), 12.5, Weight::Normal, color)
+            text::number(value.as_str(), size, Weight::Normal, color)
         };
         items.push(
             container(value)
@@ -162,17 +170,23 @@ fn row<'a, M: Clone + 'static>(
                 .into(),
         );
     }
-    let plate = match () {
-        () if selected => Some(look.accent),
-        () if at % 2 == 0 => Some(look.zebra),
-        () => None,
+    let (plate, line) = match () {
+        () if selected && look.nevoa => {
+            let (plate, line) = nevoa::chosen(look);
+            (Some(plate), line)
+        }
+        () if selected => (Some(look.accent), Color::TRANSPARENT),
+        () if at % 2 == 0 => (Some(look.zebra), Color::TRANSPARENT),
+        () => (None, Color::TRANSPARENT),
     };
+    let radius = if look.nevoa { lume_ui::tokens::now().control.radius } else { RADIUS };
+    let line_w = if line.a > 0.0 { 1.0 / scale } else { 0.0 };
     let cells = container(widget::row::with_children(items).align_y(Alignment::Center).height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: plate.map(Background::Color),
-            border: Border { radius: RADIUS.into(), ..Default::default() },
+            border: Border { radius: radius.into(), width: line_w, color: line },
             ..Default::default()
         })));
     let mut area = mouse_area(cells).on_press((say.select)(row.key.clone()));

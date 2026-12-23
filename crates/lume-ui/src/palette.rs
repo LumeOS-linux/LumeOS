@@ -1516,7 +1516,7 @@ impl Palette {
 
     /// What is seen under an ink on each of `plates`, where this palette
     /// writes, at rest and, if it is `pointed` at, under the pointer.
-    fn under(&self, plates: &[Color], pointed: bool) -> Vec<Color> {
+    pub(crate) fn under(&self, plates: &[Color], pointed: bool) -> Vec<Color> {
         let page = self.sheet.solid;
         let grounds = match self.place {
             // The page, and a card on it.

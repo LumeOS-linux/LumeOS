@@ -18,6 +18,7 @@ pub mod ipc;
 pub mod kit;
 pub mod overlay;
 pub use lume_ui::tone;
+use lume_ui::palette::is_popup_namespace as is_popup;
 mod applet_morph;
 
 #[allow(unused_imports)]
@@ -48,8 +49,29 @@ pub const TOP: f32 = BAR_H + 6.0;
 /// Top padding inside a popup's own layer surface (the layer starts at `BAR_H`,
 /// strictly below `lume_bar`, so popup blur/shadow never overlaps the topbar).
 const TOP_PAD: f32 = TOP - BAR_H;
-/// Room around the card for its shadow.
+/// Room around the card for its shadow, until the new look: [`bleed`].
 pub const BLEED: f32 = 32.0;
+
+/// Room at the card's sides for its shadow, and under it: the new look's
+/// sheet casts a wide one, further down than to the sides.
+pub fn bleed() -> (f32, f32) {
+    let set = lume_ui::tokens::now();
+    if !set.nevoa() {
+        return (BLEED, BLEED);
+    }
+    let reach = set.sheet.shadow_blur.max(BLEED);
+    (reach, reach + set.sheet.shadow_y)
+}
+
+/// From the bar to a card placed so. The new look's pills open theirs 2 px
+/// lower than the menus and the Control Center.
+fn top_pad(placement: Placement) -> f32 {
+    match placement {
+        Placement::TopEdge => 0.0,
+        Placement::UnderPill if lume_ui::tokens::now().nevoa() => TOP_PAD + 2.0,
+        _ => TOP_PAD,
+    }
+}
 /// The card stays this far inside the screen's ends.
 const EDGE: f32 = 8.0;
 
@@ -188,6 +210,18 @@ pub trait Surface: Default + 'static {
     /// Its corners on the popups' material (F70): 24 for a popover, 18 for a
     /// menu (`MENU`), as the approved preview; the Control Center its own.
     const GLASS_RADIUS: f32 = if Self::MENU { 18.0 } else { 24.0 };
+    /// Its card's corners now, on the popups' material (`glass`) or not. The
+    /// new look has two: a menu's, and a sheet's for everything else.
+    fn corners(glass: bool) -> f32 {
+        let set = lume_ui::tokens::now();
+        if set.nevoa() {
+            if Self::MENU { set.menu.card_radius } else { set.sheet.radius }
+        } else if glass {
+            Self::GLASS_RADIUS
+        } else {
+            Self::RADIUS
+        }
+    }
     /// When true, `Slot::view` does NOT wrap the surface in `kit::card_frame`:
     /// the surface paints its own individual floating cards (Notification Center).
     const FRAMELESS: bool = false;
@@ -389,6 +423,19 @@ pub enum Event {
     /// material come or gone): the overlays work out again what they keep of
     /// it (`Overlay::on_look`) and their layers are synced after them.
     Look,
+}
+
+/// Asks lume-comp for no glass under the new layer `id`.
+fn no_glass(id: window::Id) -> Task<Message> {
+    overlay::set_blur_region(id, Some(Vec::new())).discard()
+}
+
+/// Whether news of a service may change the height of card `name`, which is
+/// then measured again. The bar already does it for `power` and `audio`;
+/// `sys` only moves figures, and every second or two; the island measures
+/// itself.
+fn resizes(name: &str, service: &str) -> bool {
+    name != "island" && !matches!(service, "power" | "audio" | "sys")
 }
 
 /// What the bar hands the host on each event.
@@ -983,8 +1030,7 @@ impl<S: Surface> Slot<S> {
         let card: Element<'a, Message> = if S::FRAMELESS {
             container(content).width(width).into()
         } else {
-            let radius = if shared.look.glass.is_some() { S::GLASS_RADIUS } else { S::RADIUS };
-            kit::card_frame(width, radius, &shared.look, content)
+            kit::card_frame(width, S::corners(shared.look.glass.is_some()), &shared.look, content)
         };
         let card = if primary { container(card).id(card_id(self.name)) } else { container(card) };
         let card: Element<'a, Message> = if let Some(anim) = &self.host.popover_anim {
@@ -1000,7 +1046,7 @@ impl<S: Surface> Slot<S> {
                 .into()
         } else {
             container(card)
-                .padding(Padding { top: TOP_PAD, left: inset, right: 0.0, bottom: 0.0 })
+                .padding(Padding { top: top_pad(S::PLACEMENT), left: inset, right: 0.0, bottom: 0.0 })
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -1057,8 +1103,8 @@ impl<S: Surface> AnySlot for Slot<S> {
     fn size(&self, shared: &Shared, screen: Option<&Screen>) -> (u32, u32) {
         let h = screen.map_or(S::MAX_HEIGHT, |s| self.surface.max_height(s));
         let w = screen.map_or(S::WIDTH, |s| self.surface.width(shared, s));
-        let top_pad = if S::PLACEMENT == Placement::TopEdge { 0.0 } else { TOP_PAD };
-        ((w + 2.0 * BLEED).ceil() as u32, (top_pad + h + BLEED).ceil() as u32)
+        let (side, below) = bleed();
+        ((w + 2.0 * side).ceil() as u32, (top_pad(S::PLACEMENT) + h + below).ceil() as u32)
     }
     fn placement(&self) -> Placement {
         S::PLACEMENT
@@ -1098,7 +1144,8 @@ impl<S: Surface> AnySlot for Slot<S> {
     /// surface is never resized before its first configure.
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings {
         let is_top_edge = S::PLACEMENT == Placement::TopEdge;
-        let top_pad = if is_top_edge { 0.0 } else { TOP_PAD };
+        let top_pad = top_pad(S::PLACEMENT);
+        let (side, below) = bleed();
         let (size, margin, input) = match open_at {
             Some((top, left, inset, size)) => (
                 size,
@@ -1110,8 +1157,8 @@ impl<S: Surface> AnySlot for Slot<S> {
                 vec![Rectangle::new(
                     Point::new(if is_top_edge { 0.0 } else { inset }, top_pad),
                     Size::new(
-                        if is_top_edge { size.0 as f32 } else { (size.0 as f32 - 2.0 * BLEED).max(1.0) },
-                        if is_top_edge { S::MAX_HEIGHT + BLEED } else { 300.0 },
+                        if is_top_edge { size.0 as f32 } else { (size.0 as f32 - 2.0 * side).max(1.0) },
+                        if is_top_edge { S::MAX_HEIGHT + below } else { 300.0 },
                     ),
                 )],
             ),
@@ -1134,8 +1181,10 @@ impl<S: Surface> AnySlot for Slot<S> {
         }
     }
     fn mirror_layer(&self, id: window::Id, output: WlOutput, (top, left, inset, size): (f32, f32, f32, (u32, u32))) -> SctkLayerSurfaceSettings {
-        let card_w = (size.0 as f32 - 2.0 * BLEED).max(1.0);
-        let card_h = (size.1 as f32 - TOP_PAD - BLEED).max(1.0);
+        let (side, below) = bleed();
+        let top_pad = top_pad(S::PLACEMENT);
+        let card_w = (size.0 as f32 - 2.0 * side).max(1.0);
+        let card_h = (size.1 as f32 - top_pad - below).max(1.0);
         SctkLayerSurfaceSettings {
             id,
             layer: Layer::Overlay,
@@ -1146,7 +1195,7 @@ impl<S: Surface> AnySlot for Slot<S> {
             margin: IcedMargin { top: top as i32, right: 0, bottom: 0, left: left as i32 },
             size: Some((Some(size.0), Some(size.1))),
             exclusive_zone: -1,
-            input_zone: Some(vec![Rectangle::new(Point::new(inset, TOP_PAD), Size::new(card_w, card_h))]),
+            input_zone: Some(vec![Rectangle::new(Point::new(inset, top_pad), Size::new(card_w, card_h))]),
             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
             ..Default::default()
         }
@@ -1297,6 +1346,7 @@ impl Registry {
         let bar = env.bar_window;
         self.reach = Reach::Everything;
         let applets = self.applet_open();
+        let regions = self.follow_material(&shared.look);
         let mut task = self.event(event, shared, env);
         // The bar's pills listen to the pointer only with an applet's card
         // open (`right::segment`): it draws again when that changes.
@@ -1313,6 +1363,9 @@ impl Registry {
             self.reach.extend(flipped);
             task = Task::batch([sync, task]);
         }
+        if let Some(regions) = regions {
+            task = Task::batch([regions, task]);
+        }
         let now = self.overlays.slots().iter().flat_map(|o| o.showing()).collect();
         match std::mem::take(&mut self.reach) {
             Reach::Everything => {
@@ -1323,6 +1376,20 @@ impl Registry {
             Reach::Only(names) => window::changed(self.windows_to_draw(&names, bar, now)),
         }
         task
+    }
+
+    /// The new look's popups are glass only over a lume-comp with the same
+    /// values (`tone::material_confirmed`, which `popup_opacity` follows):
+    /// over another their sheets are solid, and they ask for no glass under
+    /// them, which lume-comp would lay by their name. The open cards follow
+    /// when that changes; the overlays do as their layers are synced.
+    fn follow_material(&mut self, look: &Look) -> Option<Task<Message>> {
+        let bare = kit::nevoa() && look.popup_opacity.is_none();
+        if std::mem::replace(&mut self.bare, bare) == bare {
+            return None;
+        }
+        let open: Vec<_> = self.slots().iter().filter(|s| is_popup(s.namespace())).flat_map(|s| s.host().window_ids()).collect();
+        Some(Task::batch(open.into_iter().map(|id| overlay::set_blur_region(id, bare.then(Vec::new)).discard())))
     }
 
     /// The windows that show any of `names`, but for the layers whose last
@@ -1405,7 +1472,7 @@ impl Registry {
         piece.is_none_or(|p| self.pieces.owns(p))
     }
 
-    fn open_names(&self) -> Vec<&'static str> {
+    pub fn open_names(&self) -> Vec<&'static str> {
         NAMES.iter().copied().filter(|n| self.is_open(n)).collect()
     }
 
@@ -1427,11 +1494,12 @@ impl Registry {
     fn sync_overlays(&mut self, screens: &[(Screen, WlOutput)]) -> (Task<Message>, Vec<&'static str>) {
         let open = self.open_names();
         let pieces = self.pieces.clone();
+        let bare = self.bare;
         let mut tasks = Vec::new();
         let mut flipped = Vec::new();
         for (&name, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots_mut()) {
             let live = o.piece().is_none_or(|p| pieces.owns(p));
-            let (t, vis_changed) = o.sync(screens, &open, live);
+            let (t, vis_changed) = o.sync(screens, &open, live, bare);
             tasks.push(t);
             if vis_changed {
                 flipped.push(name);
@@ -1518,12 +1586,15 @@ impl Registry {
                     .filter(|s| s.services().contains(&changed))
                     .map(|s| s.name())
                     .collect();
+                // An open card may have grown or shrunk with it.
+                let mut tasks = vec![task];
+                tasks.extend(names.iter().filter(|n| resizes(n, changed)).map(|n| self.measure_soon(n)));
                 names.extend(affected_overlays);
                 if bar_reads_service(changed) {
                     names.push(BAR_TARGET);
                 }
                 self.reach = if names.is_empty() { Reach::Nothing } else { Reach::Only(names) };
-                task
+                Task::batch(tasks)
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
@@ -1588,11 +1659,17 @@ impl Registry {
                 let Some(slot) = self.slot_mut(name) else { return Task::none() };
                 if let Some(b) = bounds {
                     let host = slot.host_mut();
+                    // As it was: nothing to draw again.
+                    let same = host.card_h == b.height && host.card_at.is_none_or(|at| at.height == b.height);
                     host.card_h = b.height;
                     if let Some(at) = host.card_at.as_mut() {
                         at.height = b.height;
                     }
+                    if same {
+                        self.reach = Reach::Nothing;
+                    }
                 }
+                let Some(slot) = self.slot(name) else { return Task::none() };
                 match (slot.host().id(), bounds) {
                     (Some(window), Some(b)) if slot.host().is_open() && !slot.leaving() => {
                         // Room for the slide.
@@ -1877,7 +1954,9 @@ impl Registry {
                 .unwrap_or(0.0);
             self.island.surface.set_anchor_rect(seg, pill_dx);
         }
+        let bare = self.bare;
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
+        let bare = bare && is_popup(slot.namespace());
         let w = slot.width(shared, &screen);
         slot.host_mut().screen = Some(screen.clone());
         let corner = screen_w - w / 2.0 - 16.0;
@@ -1889,23 +1968,25 @@ impl Registry {
         };
         let anchor = slot.anchor(&screen);
         let card_x = anchor.map_or(center - w / 2.0, |p| p.x).clamp(EDGE, (screen_w - w - EDGE).max(EDGE));
-        let left = (card_x - BLEED).max(0.0).round();
+        let (side, below) = bleed();
+        let pad = top_pad(slot.placement());
+        let left = (card_x - side).max(0.0).round();
         let inset = card_x - left;
         let (sw, sh) = slot.size(shared, Some(&screen));
         // Start bar-anchored popups strictly at `BAR_H` (below `lume_bar`) so
         // their layer surface and blur pass never overlap or glitch the topbar.
         let placed = match slot.placement() {
-            Placement::Center => ((screen.height - (sh as f32 - TOP_PAD - BLEED)) / 2.0 - TOP_PAD).max(BAR_H).round(),
-            // The card sits TOP_PAD down its surface.
-            Placement::Spotlight => (BAR_H + ((screen.height - BAR_H) * 0.16).round() - TOP_PAD).max(BAR_H),
+            Placement::Center => ((screen.height - (sh as f32 - pad - below)) / 2.0 - pad).max(BAR_H).round(),
+            // The card sits `pad` down its surface.
+            Placement::Spotlight => (BAR_H + ((screen.height - BAR_H) * 0.16).round() - pad).max(BAR_H),
             Placement::TopEdge => 0.0,
             _ => BAR_H,
         };
-        // At its anchor: the card sits TOP_PAD down its surface.
+        // At its anchor: the card sits `pad` down its surface.
         let top = if slot.placement() == Placement::TopEdge {
             0.0
         } else {
-            anchor.map_or(placed, |p| (p.y - TOP_PAD).max(BAR_H).round())
+            anchor.map_or(placed, |p| (p.y - pad).max(BAR_H).round())
         };
         if let Some((old, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(old));
@@ -1915,6 +1996,7 @@ impl Registry {
         }
         let id = window::Id::unique();
         tasks.push(get_layer_surface(slot.layer(id, output.clone(), Some((top, left, inset, (sw, sh))))));
+        tasks.extend(bare.then(|| no_glass(id)));
         slot.host_mut().window = Some((id, output_name.clone()));
         if !on_bar && monitor_policy == SurfaceMonitor::All {
             for (scr, wl) in &env.screens {
@@ -1924,13 +2006,14 @@ impl Registry {
                 let ew = slot.width(shared, scr);
                 let eanchor = slot.anchor(scr);
                 let ecard_x = eanchor.map_or((scr.width - ew) / 2.0, |p| p.x).clamp(EDGE, (scr.width - ew - EDGE).max(EDGE));
-                let eleft = (ecard_x - BLEED).max(0.0).round();
+                let eleft = (ecard_x - side).max(0.0).round();
                 let einset = ecard_x - eleft;
                 let (esw, esh) = slot.size(shared, Some(scr));
-                let eplaced = ((scr.height - (esh as f32 - TOP_PAD - BLEED)) / 2.0 - TOP_PAD).max(BAR_H).round();
-                let etop = eanchor.map_or(eplaced, |p| (p.y - TOP_PAD).max(BAR_H).round());
+                let eplaced = ((scr.height - (esh as f32 - pad - below)) / 2.0 - pad).max(BAR_H).round();
+                let etop = eanchor.map_or(eplaced, |p| (p.y - pad).max(BAR_H).round());
                 let extra_id = window::Id::unique();
                 tasks.push(get_layer_surface(slot.mirror_layer(extra_id, wl.clone(), (etop, eleft, einset, (esw, esh)))));
+                tasks.extend(bare.then(|| no_glass(extra_id)));
                 slot.host_mut().extra_windows.push((extra_id, scr.name.clone(), einset, scr.clone()));
             }
         }
@@ -1944,9 +2027,9 @@ impl Registry {
         host.keyboard_on = own_keys;
         host.inset = inset;
         host.origin = origin;
-        host.pivot = Point::new(inset + w / 2.0, TOP_PAD);
-        let card_h = if host.card_h > 0.0 { host.card_h } else { (sh as f32 - TOP_PAD - BLEED).max(1.0) };
-        let rest = Rectangle { x: card_x, y: top + TOP_PAD, width: w, height: card_h };
+        host.pivot = Point::new(inset + w / 2.0, pad);
+        let card_h = if host.card_h > 0.0 { host.card_h } else { (sh as f32 - pad - below).max(1.0) };
+        let rest = Rectangle { x: card_x, y: top + pad, width: w, height: card_h };
         host.card_at = applet.then_some(rest);
         host.track = None;
         host.waits = false;
@@ -2710,6 +2793,8 @@ macro_rules! surfaces {
             place_gen: u64,
             /// Whether overlay layers may mount (deferred by Bar until after its first frame).
             overlays_ready: bool,
+            /// The popups go without glass (`follow_material`).
+            bare: bool,
         }
 
         impl Default for Registry {
@@ -2725,6 +2810,7 @@ macro_rules! surfaces {
                     showing: Vec::new(),
                     place_gen: 0,
                     overlays_ready: true,
+                    bare: false,
                 }
             }
         }
@@ -3361,6 +3447,8 @@ mod popover_tests {
         zones: Vec<(window::Id, Option<Vec<Rectangle>>)>,
         /// Keyboard modes given (window, taking keys).
         keys: Vec<(window::Id, bool)>,
+        /// Glass regions asked for (window, region).
+        glass: Vec<(window::Id, Option<Vec<Rectangle>>)>,
         _kept: Vec<cosmic::iced::runtime::Action<cosmic::Action<Message>>>,
     }
 
@@ -3378,6 +3466,9 @@ mod popover_tests {
                 RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::Motion(id, motion, _))) => {
                     out.motions.push((*id, *motion));
                 }
+                RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::BlurSurface(id, region))) => {
+                    out.glass.push((*id, region.clone()));
+                }
                 RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
                     layer_surface::Action::InputZone { id, zone },
                 ))) => out.zones.push((*id, zone.clone())),
@@ -3389,6 +3480,32 @@ mod popover_tests {
             out._kept.push(action);
         }
         out
+    }
+
+    /// The new look over a lume-comp without its material: a card asks for no
+    /// glass as it opens, and has it back when the material comes. Today's
+    /// look never asks.
+    #[test]
+    fn a_card_without_the_material_asks_for_no_glass() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let with = |opacity| Shared { look: Look::new_with_blur(false, Color::BLACK, 1.0, true).with_popup_material(opacity), ..b.shared() };
+        let mut reg = Registry::default();
+        reg.set_overlays_ready(false);
+        let _ = asked(reg.handle(Event::Look, &with(None), b.env()));
+        let opened = asked(reg.open("battery", None, None, false, &with(None), b.env()));
+        let id = reg.battery.host.id().unwrap();
+        let come = asked(reg.handle(Event::Look, &with(Some(0.86)), b.env()));
+        let same = asked(reg.handle(Event::Look, &with(Some(0.86)), b.env()));
+        let gone = asked(reg.handle(Event::Look, &with(None), b.env()));
+        if kit::nevoa() {
+            assert_eq!(opened.glass, [(id, Some(Vec::new()))]);
+            assert_eq!(come.glass, [(id, None)]);
+            assert_eq!(gone.glass, [(id, Some(Vec::new()))]);
+        } else {
+            assert!(opened.glass.is_empty() && come.glass.is_empty() && gone.glass.is_empty());
+        }
+        assert!(same.glass.is_empty(), "only when it changes");
     }
 
     /// Bluetooth's card open, then Sound's in its place (by the compositor,
@@ -3820,6 +3937,55 @@ mod edge_tests {
         ];
         for (name, p) in elsewhere {
             assert!(!p.under_the_bar(), "{name}: {p:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    /// The bar's cards, the menus and the island all name our apps by this.
+    #[test]
+    fn the_viewer_and_the_player_go_by_their_names() {
+        for (id, name) in [("org.lumeos.Viewer", "Viewer"), ("org.lumeos.Player", "Player"), ("org.lumeos.Files", "Files")] {
+            assert_eq!(island::pretty_app_name(id), name);
+        }
+    }
+
+    #[test]
+    fn a_card_is_measured_again_when_its_rows_may_change() {
+        for (name, service) in [("sound", "buds"), ("sound", "bt"), ("wifi", "net"), ("bluetooth", "bt"), ("notifications", "notifications")] {
+            assert!(resizes(name, service), "{name}, {service}");
+        }
+        for (name, service) in [("sound", "audio"), ("battery", "power"), ("procs", "sys"), ("island", "media")] {
+            assert!(!resizes(name, service), "{name}, {service}");
+        }
+    }
+
+    /// Where a card is, the room for its shadow and its corners: today's as
+    /// they were, the new look's as the approved screens have them.
+    #[test]
+    fn a_card_has_the_measures_of_its_look() {
+        let set = lume_ui::tokens::now();
+        let cc = <cc::ControlCenter as Surface>::corners;
+        let wifi = <wifi::Wifi as Surface>::corners;
+        let menu = <system_menu::SystemMenu as Surface>::corners;
+        assert_eq!(top_pad(Placement::TopEdge), 0.0);
+        for p in [Placement::TopLeft, Placement::TopRight, Placement::TopCenter, Placement::Center, Placement::Spotlight] {
+            assert_eq!(top_pad(p), 6.0, "{p:?}");
+        }
+        if set.nevoa() {
+            assert_eq!(BAR_H + top_pad(Placement::UnderPill), 46.0);
+            assert_eq!([wifi(true), wifi(false), cc(true), menu(true), menu(false)], [24.0, 24.0, 24.0, 18.0, 18.0]);
+            let (side, below) = bleed();
+            assert!(side >= set.sheet.shadow_blur && below >= side + set.sheet.shadow_y);
+        } else {
+            assert_eq!(top_pad(Placement::UnderPill), 6.0);
+            assert_eq!(bleed(), (32.0, 32.0));
+            assert_eq!([wifi(true), wifi(false)], [24.0, 22.0]);
+            assert_eq!(cc(true), <cc::ControlCenter as Surface>::GLASS_RADIUS);
+            assert_eq!([menu(true), menu(false)], [18.0, <system_menu::SystemMenu as Surface>::RADIUS]);
         }
     }
 }

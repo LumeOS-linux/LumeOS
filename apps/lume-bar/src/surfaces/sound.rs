@@ -11,12 +11,16 @@ use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Length, Padding};
 use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_settings_core::audio::{self as notif_audio, NotificationAudio, SinkIconKind};
 use lume_shell_core::{audio, buds, observer, shell};
 
+use lume_ui::text::Style as TextStyle;
+
+use super::bluetooth::{figures, panel_column};
 use super::devices::{self, buds::buds_view};
 use super::kit::{self, KNOB, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
@@ -149,7 +153,13 @@ impl Surface for Sound {
     const NAMESPACE: &'static str = "lume_sound_popover";
     type Msg = Msg;
     const WIDTH: f32 = 290.0;
-    const SERVICES: &'static [&'static str] = &["audio", "bt"];
+    const SERVICES: &'static [&'static str] = &["audio", "bt", "buds"];
+
+    /// With the Buds and a few apps the card passes the default's height, and
+    /// its last rows were cut.
+    fn max_height(&self, screen: &Screen) -> f32 {
+        (screen.height - 100.0).clamp(Self::MAX_HEIGHT, 960.0)
+    }
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         cosmic::task::future(async {
@@ -268,6 +278,9 @@ impl Surface for Sound {
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
         let v = self.volume_drag.unwrap_or(if a.muted { 0.0 } else { a.volume.min(1.0) });
         let vol_label = if a.muted { "Muted".to_string() } else { format!("{}%", (v * 100.0).round() as i32) };
+        if kit::nevoa() {
+            return self.panel(shared, v, vol_label, buds_out);
+        }
         col.push(
             container(
                 widget::row::with_children(vec![
@@ -383,6 +396,52 @@ impl Surface for Sound {
 }
 
 impl Sound {
+    /// The approved panel: the system's volume, the notifications', each
+    /// app's, and where it plays.
+    fn panel<'a>(&'a self, shared: &Shared<'a>, volume: f32, says: String, buds_out: bool) -> Element<'a, Msg> {
+        let (look, a, n) = (&shared.look, &shared.sv.audio, &self.notif);
+        let says = mouse_area(figures(says, TextStyle::Callout, true, look.fg_subtle)).on_press(Msg::Mute);
+        let system = lume_ui::text::styled("System", TextStyle::Subheadline, true).class(cosmic::style::Text::Color(look.fg_subtle));
+        let bell = symbol(look, if n.muted { "bell_slash_fill" } else { "bell_fill" }, n.muted);
+        let mut col = vec![
+            kit::head(look, "Sound", Some(says.into())),
+            container(system).padding(Padding { top: 8.0, right: PAD, bottom: LABEL_GAP, left: PAD }).into(),
+            volume_row(look, volume, Msg::Mute, Msg::VolumeDrag, Msg::VolumeRelease),
+            kit::gap(12.0),
+            mixer_row(look, "Notifications".into(), bell, n.muted, n.volume, Msg::NotifMute, Msg::NotifDrag, Msg::NotifRelease),
+            kit::gap(12.0),
+        ];
+        let apps = groups(&a.streams);
+        if !apps.is_empty() {
+            col.push(kit::rule(look));
+            // Of the panel's own ink: it is no group of rows.
+            col.push(kit::heading(&Look { fg_subtle: look.fg, ..*look }, "Apps".into(), None));
+            let last = apps.len() - 1;
+            for (i, g) in apps.into_iter().enumerate() {
+                let dragged = self.group_drag.as_ref().filter(|(key, _)| *key == g.key).map(|(_, v)| *v);
+                let (mute, key) = (Msg::GroupMute(g.key.clone()), g.key.clone());
+                let drag = move |v| Msg::GroupDrag(key.clone(), v);
+                let value = dragged.unwrap_or(g.volume.min(1.0));
+                col.push(mixer_row(look, g.name.clone(), app_icon(look, &g), g.muted, value, mute, drag, Msg::GroupRelease));
+                col.push(kit::gap(if i == last { 12.0 } else { 6.0 }));
+            }
+        }
+        col.push(kit::rule(look));
+        col.push(kit::heading(look, "Output".into(), None));
+        for s in &a.sinks {
+            let on = s.name == a.default;
+            let (icon, words) = (sink_icon(&s.name, &shared.sv.bt.connected), on.then(|| "Active output".to_string()));
+            col.push(kit::well_row(look, icon, s.description.clone(), words, on, on, None, Msg::SetSink(s.name.clone())));
+        }
+        if buds_out {
+            col.extend([kit::gap(6.0), kit::rule(look)]);
+            col.push(buds_view(shared, now_ms(), false, None, None, true).map(Msg::Buds));
+        }
+        col.push(kit::rule(look));
+        col.push(kit::row_item(look, None, "Sound Settings…".into(), false, true, Msg::OpenSettings));
+        panel_column(col)
+    }
+
     /// The write [`NOTIF_DEBOUNCE`] after this move, unless another comes first.
     fn notif_later(&mut self) -> Task<Msg> {
         self.notif_gen += 1;
@@ -403,6 +462,17 @@ impl Sound {
     }
 }
 
+/// The column of the sliders' icons.
+fn icon_w() -> f32 {
+    if kit::nevoa() { 24.0 } else { 18.0 }
+}
+
+/// Between a slider's icon and its track, which in today's look has the
+/// knob's room at its ends.
+fn track_gap() -> f32 {
+    if kit::nevoa() { 10.0 } else { 10.0 - KNOB / 2.0 }
+}
+
 /// The system volume: the speaker (a click mutes) · the track · the loud speaker.
 fn volume_row<M: Clone + 'static>(
     look: &Look,
@@ -411,13 +481,15 @@ fn volume_row<M: Clone + 'static>(
     on_change: impl Fn(f32) -> M + 'static,
     on_release: M,
 ) -> Element<'static, M> {
+    // In the new look its track starts right after the speaker.
+    let speaker_w = if kit::nevoa() { 15.0 } else { icon_w() };
     container(
         widget::row::with_children(vec![
-            container(mouse_area(kit::icon("speaker_fill", 15.0, look.fg)).on_press(on_mute)).center_x(18).into(),
+            container(mouse_area(kit::icon("speaker_fill", 15.0, look.fg)).on_press(on_mute)).center_x(speaker_w).into(),
             container(kit::track(look, value, on_change, on_release)).width(Length::Fill).into(),
             container(kit::icon("speaker_3_fill", 17.0, look.fg)).center_x(22).into(),
         ])
-        .spacing(10.0 - KNOB / 2.0)
+        .spacing(track_gap())
         .align_y(Alignment::Center),
     )
     .padding([0, PAD as u16])
@@ -442,20 +514,22 @@ fn mixer_row<M: Clone + 'static>(
 ) -> Element<'static, M> {
     let name = text(name)
         .size(lume_ui::text::px(12.0))
+        .width(Length::Fill)
         .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
         .class(cosmic::style::Text::Color(if muted { look.fg_subtle } else { look.fg }));
     widget::column::with_children(vec![
-        container(name).padding([0, PAD as u16]).height(16).width(Length::Fill).into(),
+        container(name).padding([0, PAD as u16]).height(if kit::nevoa() { 15.0 } else { 16.0 }).width(Length::Fill).into(),
         kit::gap(LABEL_GAP),
         container(
             widget::row::with_children(vec![
-                container(mouse_area(container(icon).center(18)).on_press(on_toggle)).center_x(18).into(),
+                container(mouse_area(container(icon).center(18)).on_press(on_toggle)).center_x(icon_w()).into(),
                 container(kit::track(look, if muted { 0.0 } else { value }, on_change, on_release))
                     .width(Length::Fill)
                     .into(),
                 widget::Space::new().width(22).into(),
             ])
-            .spacing(10.0 - KNOB / 2.0)
+            .spacing(track_gap())
             .align_y(Alignment::Center),
         )
         .padding([0, PAD as u16])
@@ -564,6 +638,20 @@ mod tests {
         assert_eq!(firefox.volume, 0.8, "the loudest stands for the app");
         assert!(!firefox.muted, "muted only when every stream is");
         assert!(g[0].muted && g[0].key == "mpv");
+    }
+
+    #[test]
+    fn the_card_has_room_for_the_buds_and_two_apps() {
+        // The approved panel's height, with both.
+        for (height, room) in [(1440.0, 796.0), (1125.0, 796.0), (720.0, Sound::MAX_HEIGHT)] {
+            let screen = Screen { height, ..Default::default() };
+            assert!(Sound::default().max_height(&screen) >= room, "{height}");
+        }
+    }
+
+    #[test]
+    fn what_the_buds_say_redraws_the_card() {
+        assert!(<Sound as Surface>::SERVICES.contains(&"buds"));
     }
 
     #[test]

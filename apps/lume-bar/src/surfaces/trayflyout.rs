@@ -89,6 +89,15 @@ impl Surface for TrayFlyout {
     const MAX_HEIGHT: f32 = 400.0;
     const SERVICES: &'static [&'static str] = &[];
 
+    /// In the new look it is as small as a menu, and has a menu's corners.
+    fn corners(glass: bool) -> f32 {
+        match () {
+            () if kit::nevoa() => lume_ui::tokens::now().menu.card_radius,
+            () if glass => Self::GLASS_RADIUS,
+            () => Self::RADIUS,
+        }
+    }
+
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
         match msg {
             Msg::SetItems(entries) => {
@@ -181,7 +190,7 @@ pub fn close_task() -> Task<Message> {
 }
 
 fn cell_view<'a>(look: &Look, entry: &'a Entry) -> Element<'a, Msg> {
-    let hover_bg = over(look.card.bg, look.fg, 0.08);
+    let hover_bg = if kit::nevoa() { look.control.fill_2 } else { over(look.card.bg, look.fg, 0.08) };
     let icon = render_icon(&entry.icon, look);
     let inner = container(icon)
         .width(CELL - 2.0)

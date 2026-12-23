@@ -822,7 +822,8 @@ _watch_ui_slice_fallbacks
         systemctl --user daemon-reload 2>/dev/null || true
         for _unit in xdg-desktop-portal-hyprland.service xdg-desktop-portal-gnome.service \
             xdg-desktop-portal-kde.service xdg-desktop-portal-wlr.service xdg-desktop-portal-gtk.service \
-            org.freedesktop.impl.portal.desktop.cosmic.service xdg-desktop-portal-gr08-files.service; do
+            org.freedesktop.impl.portal.desktop.cosmic.service xdg-desktop-portal-gr08-files.service \
+            xdg-desktop-portal-lume-files.service; do
             systemctl --user is-active --quiet "$_unit" 2>/dev/null && systemctl --user stop "$_unit" 2>/dev/null || true
         done
         systemctl --user try-restart xdg-desktop-portal.service 2>/dev/null || true

@@ -18,6 +18,7 @@ use cosmic::widget::{self, container, text};
 use lume_settings_core::store::{self, Store};
 use lume_shell_core::{brightness, dim, shell};
 use lume_ui::shell::switch;
+use lume_ui::text::Style;
 
 use super::kit::{self, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
@@ -225,11 +226,17 @@ impl Surface for Display {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let mut col: Vec<Element<'static, Msg>> = Vec::new();
-        col.push(container(kit::title("Display", look.fg)).padding([0, PAD as u16]).height(20).into());
+        // The new look's head and rule have its measures; the rest is the kit's.
+        let nevoa = kit::nevoa();
+        col.push(if nevoa {
+            kit::head(look, "Display", None)
+        } else {
+            container(kit::title("Display", look.fg)).padding([0, PAD as u16]).height(20).into()
+        });
         col.push(kit::gap(8.0));
         if shared.sv.dim.supported {
             let label = text("Extra Dimming")
-                .size(lume_ui::text::px(13.0))
+                .size(Style::Body.size())
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .width(Length::Fill);
@@ -246,7 +253,7 @@ impl Surface for Display {
         let rows = self.rows(shared);
         if !self.read && self.outputs.is_empty() {
             col.push(
-                container(text("Reading displays…").size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
+                container(text("Reading displays…").size(Style::Callout.size()).class(cosmic::style::Text::Color(look.fg_subtle)))
                     .padding([0, PAD as u16])
                     .height(40)
                     .align_y(Alignment::Center)
@@ -261,7 +268,7 @@ impl Surface for Display {
                     col.push(
                         container(
                             text(row.name.to_uppercase())
-                                .size(lume_ui::text::px(11.0))
+                                .size(Style::Subheadline.size())
                                 .font(cosmic::font::bold())
                                 .class(cosmic::style::Text::Color(look.fg)),
                         )
@@ -299,8 +306,12 @@ impl Surface for Display {
                 col.push(kit::gap(DISPLAY_GAP));
             }
         }
-        col.push(kit::divider(look));
-        col.push(kit::gap(4.0));
+        if nevoa {
+            col.push(kit::rule(look));
+        } else {
+            col.push(kit::divider(look));
+            col.push(kit::gap(4.0));
+        }
         col.push(kit::row_item(look, None, "Displays Settings…".into(), false, true, Msg::OpenSettings));
         kit::column(col)
     }

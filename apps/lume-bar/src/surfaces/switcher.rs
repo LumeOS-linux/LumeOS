@@ -358,7 +358,7 @@ impl Entry {
     }
 
     fn display_app(&self) -> String {
-        app_name(&self.class, &self.title)
+        app_name(icons::app_name(&self.class), &self.class, &self.title)
     }
 
     fn display_title(&self) -> String {
@@ -450,8 +450,13 @@ enum Grab {
     Failed(u8),
 }
 
-/// "Google Chrome" from "google-chrome", the title for a PWA.
-fn app_name(class: &str, title: &str) -> String {
+/// The name in the app's desktop entry; without one, "Google Chrome" from
+/// "google-chrome", or the title for a PWA.
+fn app_name(entry: Option<&str>, class: &str, title: &str) -> String {
+    if let Some(name) = entry {
+        // Its own programs, without the system's name.
+        return name.strip_prefix("LumeOS ").unwrap_or(name).into();
+    }
     if class.is_empty() {
         return if title.is_empty() { "App".into() } else { title.into() };
     }
@@ -1759,9 +1764,12 @@ mod tests {
 
     #[test]
     fn names_and_origins() {
-        assert_eq!(app_name("org.gnome.Nautilus", ""), "Nautilus");
-        assert_eq!(app_name("google-chrome", "x"), "Google Chrome");
-        assert_eq!(app_name("chrome-abc-Default", "WhatsApp"), "WhatsApp");
+        assert_eq!(app_name(None, "org.gnome.Nautilus", ""), "Nautilus");
+        assert_eq!(app_name(None, "google-chrome", "x"), "Google Chrome");
+        assert_eq!(app_name(None, "chrome-abc-Default", "WhatsApp"), "WhatsApp");
+        // Before: "Term" and "Edit", the last part of the class.
+        assert_eq!(app_name(Some("LumeOS Terminal"), "org.lumeos.Term", "garden"), "Terminal");
+        assert_eq!(app_name(Some("YouTube Music"), "chrome-abc-Default", "A song"), "YouTube Music");
     }
 
     /// The geometry and the entrance's samples are tested where they live (lume-switcher).

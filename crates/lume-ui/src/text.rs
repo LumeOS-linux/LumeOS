@@ -328,6 +328,13 @@ pub fn styled<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, emphasized: boo
     build(s, style, font)
 }
 
+/// `s` in `style` made `share` of its size, the line with it: for what
+/// shrinks with its window, a calculator's key.
+pub fn scaled<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, share: f32) -> Text<'a> {
+    let line = LineHeight::Absolute(Pixels((style.line_height() * share).round()));
+    text(s, style).size(Pixels(style.size() * share)).line_height(line)
+}
+
 /// `s` in the interface's monospace, at `style`'s size.
 pub fn mono<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style) -> Text<'a> {
     build(s, style, style.font_mono())

@@ -200,7 +200,7 @@ impl MediaPlayer2 {
 
     #[zbus(property)]
     fn identity(&self) -> &'static str {
-        "Media"
+        "Player"
     }
 
     #[zbus(property)]
@@ -649,7 +649,7 @@ async fn run_command_loop(
                         SCREENSAVER_OBJECT_PATH,
                         Some(SCREENSAVER_INTERFACE),
                         "Inhibit",
-                        &("Media", "Playing video"),
+                        &("Player", "Playing video"),
                     )
                     .await
                 {
