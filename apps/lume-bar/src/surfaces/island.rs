@@ -947,18 +947,20 @@ fn hold_on_cards(mut p: Look, drawn: &palette::ControlColors) -> (Look, Option<[
     let same = |one: fn(&palette::ControlColors) -> Color, other: fn(&palette::ControlColors) -> Color| {
         one(&*c).a - other(&*c).a < (one(drawn).a - other(drawn).a) / 2.0
     };
-    let tight = same(|c| c.row_on, |c| c.fill) || same(|c| c.pressed, |c| c.hover);
+    // A row's plates are weaker than a button's: they are full for longer.
+    let (rows, buttons) = (same(|c| c.row_on, |c| c.fill), same(|c| c.pressed, |c| c.hover));
     let most = c.row_on;
-    let rows = tight.then(|| match told() {
+    let rows = rows.then(|| match told() {
         States::Steps => [part(most, 1.0 / 3.0), part(most, 2.0 / 3.0)],
         States::Line | States::Weight => [c.fill; 2],
     });
-    if tight {
+    if rows.is_some() {
         (c.row_on_hover, c.row_on_pressed) = (most, most);
-        (c.hover, c.pressed) = (part(most, 0.75), most);
-        for plate in [&mut c.top, &mut c.base, &mut c.fill] {
-            *plate = part(most, 0.5);
-        }
+        c.fill = part(most, 0.5);
+    }
+    if buttons {
+        let most = c.pressed;
+        (c.top, c.base, c.hover) = (part(most, 0.5), part(most, 0.5), part(most, 0.75));
     }
     // Their buttons take the pointer's veil. Where next to nothing would be
     // left of a red or a green plate, it is a plain button's, still seen as
