@@ -388,6 +388,8 @@ pub struct Switcher {
     selected: usize,
     /// The window the pointer is over, moved or not.
     under: Option<usize>,
+    /// It came there moving: it chooses that window too, once.
+    chooses: bool,
     /// The one it lights: a pointer that rests where the card opens, or where
     /// the card moves under it, lights nothing until it moves.
     hovered: Option<usize>,
@@ -435,6 +437,7 @@ impl Default for Switcher {
             entries: Vec::new(),
             selected: 0,
             under: None,
+            chooses: false,
             hovered: None,
             hover_action: None,
             pointer: None,
@@ -778,6 +781,17 @@ impl Switcher {
         self.selected = i.unwrap_or(if keep { self.selected.min(self.entries.len().saturating_sub(1)) } else { 0 });
         self.hover_origin = None;
         self.unlight();
+    }
+
+    /// Which window has the first place of the card, where the choice moves
+    /// the windows from place to place: always on the strip, that keeps it in
+    /// the middle, and on a list too long to show whole.
+    fn slots(&self) -> usize {
+        match self.active_style() {
+            SwitcherStyle::CoverStrip => self.selected,
+            SwitcherStyle::SpotlightList => SpotlightGeo::first(self.entries.len(), self.selected),
+            SwitcherStyle::TahoeCards | SwitcherStyle::MacosIcons => 0,
+        }
     }
 
     /// The list changes, and the card with it: what is under the pointer now
@@ -1320,7 +1334,7 @@ impl Switcher {
                 let moved = self.pointer.replace(p).is_some_and(|was| was != p);
                 if let Some(i) = self.under.filter(|&i| moved && i < self.entries.len() && self.hovered != Some(i)) {
                     self.hovered = Some(i);
-                    if self.hover_armed {
+                    if std::mem::take(&mut self.chooses) {
                         self.selected = i;
                     }
                 }
@@ -1328,6 +1342,7 @@ impl Switcher {
             }
             Msg::HoverEntry(i) => {
                 self.under = Some(i);
+                self.chooses = self.hover_armed;
                 Task::none()
             }
             Msg::HoverExit(i) => {
@@ -1668,7 +1683,14 @@ impl Surface for Switcher {
     /// on a new one (an open, a window gone) or when ring glide is `0 ms`.
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         let (list, selected, at) = (self.list, self.selected, self.ring());
+        let slots = self.slots();
         let task = self.handle(msg, cx);
+        // Another window is under the pointer now, and nothing says so: the
+        // place it is over has not changed.
+        if self.slots() != slots {
+            self.under = None;
+            self.unlight();
+        }
         if self.list != list {
             self.slide = None;
         } else if self.selected != selected && self.active_style() == SwitcherStyle::TahoeCards {
@@ -1986,6 +2008,32 @@ pub(super) mod tests {
         assert_eq!(say(&[Msg::MinimizeWindow(0), to(40.0), to(40.0)]).0, None);
         assert_eq!(say(&[to(41.0)]).0, Some(4));
         assert_eq!(say(&[Msg::HoverExit(4), to(200.0)]).0, None);
+    }
+
+    /// Where the choice moves the windows, the pointer that rested on one is on
+    /// another after the keys: its motion neither lights nor chooses the first.
+    #[test]
+    fn the_keys_move_the_windows_from_under_the_pointer() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let to = |x: f32| Msg::PointerMoved(Point::new(x, 100.0));
+        let after = |style, count, selected, under| {
+            let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+            slot.surface = Switcher { entries: vec![an_entry(); count], selected, active: true, shown: true, ..Default::default() };
+            slot.surface.profile.style = style;
+            let tab = || Msg::Move(Step::Next);
+            for m in [Msg::HoverEntry(under), to(50.0), tab(), tab(), tab(), to(60.0), to(70.0)] {
+                let _ = slot.update(m, &shared);
+            }
+            (slot.surface.hovered, slot.surface.selected)
+        };
+        assert_eq!(after(SwitcherStyle::CoverStrip, 6, 1, 2), (None, 4));
+        assert_eq!(after(SwitcherStyle::SpotlightList, 13, 4, 6), (None, 7));
+        // Where they keep their places it lights the one it rested on, and
+        // leaves the choice to the keys.
+        assert_eq!(after(SwitcherStyle::SpotlightList, 6, 1, 2), (Some(2), 4));
+        assert_eq!(after(SwitcherStyle::TahoeCards, 13, 4, 6), (Some(6), 7));
+        assert_eq!(after(SwitcherStyle::MacosIcons, 13, 4, 6), (Some(6), 7));
     }
 
     /// Up and Down go by the grid of the monitor in use, whatever the columns
