@@ -26,16 +26,21 @@ const RADIUS: f32 = 34.0;
 const PAD: f32 = 18.0;
 pub const AIR: f32 = 24.0;
 /// The surface: the card centered in it, room to grow (Details, a note).
-pub const SURFACE: (u32, u32) = ((CARD_WIDTH + 2.0 * AIR) as u32, 640);
+const SURFACE: (u32, u32) = ((CARD_WIDTH + 2.0 * AIR) as u32, 640);
+
+/// The size of the dialog's surface, in the drawing that is built in.
+pub fn surface() -> (u32, u32) {
+    if lume_ui::tokens::now().nevoa() { crate::view::SURFACE } else { SURFACE }
+}
 
 /// The most bullets (or echoed characters) the field shows: what fits.
 const FIELD_SHOWS: usize = 32;
 
-const LOCK_SVG: &[u8] = include_bytes!("../assets/lock_fill.svg");
-const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/chevron_right.svg");
-const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/chevron_down.svg");
-const CHECK_SVG: &[u8] = include_bytes!("../assets/check.svg");
-const ALERT_SVG: &[u8] = include_bytes!("../assets/exclamationmark_circle_fill.svg");
+pub(crate) const LOCK_SVG: &[u8] = include_bytes!("../assets/lock_fill.svg");
+pub(crate) const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/chevron_right.svg");
+pub(crate) const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/chevron_down.svg");
+pub(crate) const CHECK_SVG: &[u8] = include_bytes!("../assets/check.svg");
+pub(crate) const ALERT_SVG: &[u8] = include_bytes!("../assets/exclamationmark_circle_fill.svg");
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -88,7 +93,7 @@ pub struct Dialog {
     pub echo: bool,
     pub busy: bool,
     pub note: Option<Note>,
-    icon: Option<PathBuf>,
+    pub(crate) icon: Option<PathBuf>,
 }
 
 impl Dialog {
@@ -128,6 +133,10 @@ impl Dialog {
     }
 
     pub fn view<'a>(&'a self, look: &Palette, offset_x: f32) -> Element<'a, Msg> {
+        // The drawing of `view.rs`. What follows is today's, whole, until it goes.
+        if lume_ui::tokens::now().nevoa() {
+            return crate::view::view(self, look, offset_x);
+        }
         let fg = look.fg;
         let subtle = look.fg_subtle;
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
@@ -657,7 +666,7 @@ fn centered<'a>(t: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
         .into()
 }
 
-fn glyph<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
+pub(crate) fn glyph<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
     svg(svg::Handle::from_memory(bytes))
         .width(size)
         .height(size)
@@ -944,7 +953,7 @@ mod tests {
         let look = Palette::new(true, Color::WHITE, 1.0);
         let new = <cosmic::Renderer as Headless>::new(Font::DEFAULT, 14.0.into(), Some("tiny-skia"));
         let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
-        let size = Size::new(SURFACE.0 as f32, SURFACE.1 as f32);
+        let size = Size::new(surface().0 as f32, surface().1 as f32);
         let mut ui = UserInterface::build(dialog.view(&look, 0.0), size, Cache::default(), &mut renderer);
         let style = Style { icon_color: Color::WHITE, text_color: Color::WHITE, scale_factor: 1.0 };
         ui.draw(&mut renderer, &cosmic::theme::system_dark(), &style, mouse::Cursor::Unavailable);
