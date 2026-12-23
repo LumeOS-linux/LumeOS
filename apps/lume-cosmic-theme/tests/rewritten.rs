@@ -78,6 +78,8 @@ fn a_theme_written_over_is_written_again() {
         assert!(home.run(), "{some} written over, and it says that nothing changed");
         home.fonts("Adwaita Sans");
         assert!(!home.run(), "it does not settle");
+        let left: Vec<_> = std::fs::read_dir(home.0.join(".cache/lumeos")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["cosmic-theme.stamp"], "something was left behind");
     }
 
     // A file taken out, and a stamp of before this one, without the disk's.
@@ -94,9 +96,10 @@ fn a_theme_written_over_is_written_again() {
     home.fonts("Inter");
 }
 
-/// The icons and the pointer are Settings' to write, and stay.
+/// The icons and the pointer another program wrote there are no reason to
+/// write again.
 #[test]
-fn what_settings_writes_there_stays() {
+fn other_icons_stay() {
     let home = Home::new("icons");
     home.settings("{}");
     assert!(home.run());
