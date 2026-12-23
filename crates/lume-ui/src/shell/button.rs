@@ -423,12 +423,12 @@ mod tests {
         }
     }
 
-    /// On the window's own ground (#F8F8F6, #1B1C20): the plates are drawn
+    /// On the window's own ground (#FFFFFF, #1B1C20): the plates are drawn
     /// over it, so what is read is worked out with it.
     #[test]
     fn in_nevoa_every_label_reads_at_4_5_in_every_state() {
         let set = set("nevoa");
-        for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))] {
+        for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)] {
             let p = Palette::of(&set, dark, accent(&set, dark), 1.0, false);
             for kind in KINDS {
                 let l = Look::new(kind, &p);
@@ -573,7 +573,7 @@ mod tests {
     }
 
     fn grounds() -> [(bool, Color); 2] {
-        [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))]
+        [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)]
     }
 
     fn hex(c: Color) -> String {
