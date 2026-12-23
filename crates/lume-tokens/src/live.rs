@@ -8,7 +8,7 @@ const FILE: &str = include_str!("../tokens.toml");
 
 /// The tables a program reads from `now()`; the rest it takes from the
 /// constants, built in, until its widgets are written again.
-const FOLLOWED: [&str; 20] = [
+const FOLLOWED: [&str; 25] = [
     "palette.",
     "text.style.",
     "control.",
@@ -29,6 +29,11 @@ const FOLLOWED: [&str; 20] = [
     "side.",
     "key.",
     "bar.",
+    "wall.",
+    "toast.",
+    "glance.",
+    "checkbox.",
+    "level.",
 ];
 
 /// Agreed with the compositor, which was built with them too: never one side
