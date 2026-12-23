@@ -5,6 +5,7 @@
 //! looks, which ask there which of the two to draw.
 
 use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container, text};
@@ -133,6 +134,18 @@ pub fn title<'a, M: 'a>(look: &Look, label: &'a str) -> Element<'a, M> {
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(look.fg));
     card(look, container(label).height(30).padding([0, 13]).align_y(Alignment::Center), 15.0, Length::Shrink, false)
+}
+
+/// A group's name over its cards, on a small sheet: the centre opens over
+/// windows too, where the wallpaper says nothing of what is behind.
+pub fn group_name<'a, M: 'a>(look: &Look, name: String) -> Element<'a, M> {
+    const H: f32 = 24.0;
+    let label = lume_ui::text::emphasized(name, lume_ui::text::Style::Callout)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .class(cosmic::style::Text::Color(look.fg));
+    let label = container(label).height(H).padding([0, 10]).align_y(Alignment::Center);
+    card(look, label, H / 2.0, Length::Shrink, false)
 }
 
 /// The calendar's arrows and its Today.

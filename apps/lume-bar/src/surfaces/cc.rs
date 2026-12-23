@@ -916,7 +916,16 @@ impl Surface for ControlCenter {
         if SETTLED.load(Ordering::Acquire) >= self.persist_seq {
             self.settings = CcSettings::load();
         }
-        cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) })
+        let outputs = cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) });
+        // `--preview cc` has no pointer to get to its other views with.
+        if lume_shell_core::observer::on() {
+            match std::env::var("LUME_PREVIEW_VIEW").as_deref() {
+                Ok("edit") => self.edit_mode = true,
+                Ok("audio") => self.view = View::Audio,
+                _ => {}
+            }
+        }
+        outputs
     }
 
     fn on_close(&mut self) {

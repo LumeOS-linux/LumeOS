@@ -505,7 +505,12 @@ impl Overlay for Toasts {
         } else {
             Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::Nothing)
         };
-        Subscription::batch([state, tick, thumbs])
+        let turns = if self.toasts.is_empty() || !super::kit::nevoa() {
+            Subscription::none()
+        } else {
+            Subscription::run(pill::turns).map(|()| Msg::Nothing)
+        };
+        Subscription::batch([state, tick, thumbs, turns])
     }
 }
 

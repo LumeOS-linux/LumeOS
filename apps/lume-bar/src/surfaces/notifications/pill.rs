@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
@@ -240,7 +241,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         ui_text::emphasized(title_str, TextStyle::Headline)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-            .class(cosmic::style::Text::Color(if shot_failed(n) { look.danger } else { look.fg }))
+            .class(cosmic::style::Text::Color(if shot_failed(n) && !kit::nevoa() { look.danger } else { look.fg }))
     };
 
     let mut left_head: Vec<Element<'a, M>> = vec![title_el.into()];
@@ -857,10 +858,54 @@ fn is_system(n: &Notification) -> bool {
     n.app_name == "System" || !n.shot_kind().is_empty()
 }
 
-/// "14:32" today, "dd/MM HH:mm" another day.
+/// How long a notification says "now" for, in ms.
+const NOW_MS: i64 = 60_000;
+
+/// Whether what came at `ms` is still "now" at `clock`. A clock set back
+/// leaves it in the future: that is not now.
+fn is_now(ms: i64, clock: i64) -> bool {
+    (0..NOW_MS).contains(&(clock - ms))
+}
+
+/// When the next of `times` stops being "now", if any still is.
+fn next_turn(times: impl Iterator<Item = i64>, clock: i64) -> Option<Duration> {
+    times.filter(|&ms| is_now(ms, clock)).map(|ms| Duration::from_millis((ms + NOW_MS - clock) as u64)).min()
+}
+
+/// One message each time a notification stops being "now", and none
+/// meanwhile: nobody has to touch the card for its hour to come.
+pub fn turns() -> impl cosmic::iced::futures::Stream<Item = ()> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let Some(mut rx) = lume_shell_core::notifications::watch() else { return };
+        loop {
+            let next = {
+                let state = rx.borrow_and_update();
+                let times = state.list.iter().map(|n| n.received_at);
+                next_turn(times, chrono::Local::now().timestamp_millis())
+            };
+            let turned = async {
+                match next {
+                    // Past the minute, never on its edge.
+                    Some(left) => tokio::time::sleep(left + Duration::from_millis(20)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = turned => if out.send(()).await.is_err() { return },
+                changed = rx.changed() => if changed.is_err() { return },
+            }
+        }
+    })
+}
+
+/// "14:32" today, "dd/MM HH:mm" another day; the new look, "now" at first.
 pub fn time_text(ms: i64) -> String {
     use chrono::{Local, TimeZone};
     let Some(at) = Local.timestamp_millis_opt(ms).single() else { return String::new() };
+    if kit::nevoa() && is_now(ms, Local::now().timestamp_millis()) {
+        return "now".into();
+    }
     if at.date_naive() == Local::now().date_naive() {
         at.format("%H:%M").to_string()
     } else {
@@ -1492,6 +1537,20 @@ mod tests {
         assert_eq!(color_hsl(255, 0, 1), "hsl(0, 100%, 50%)");
         assert_eq!(color_hsl(0, 255, 0), "hsl(120, 100%, 50%)");
         assert_eq!(color_hsl(0, 0, 255), "hsl(240, 100%, 50%)");
+    }
+
+    #[test]
+    fn a_notification_is_now_for_its_first_minute() {
+        let at = 1_000_000;
+        assert!(is_now(at, at));
+        assert!(is_now(at, at + NOW_MS - 1));
+        assert!(!is_now(at, at + NOW_MS));
+        assert!(!is_now(at, at - 1), "the clock was set back");
+        // Woken for the first that turns, and not at all with none.
+        let clock = at + 50_000;
+        assert_eq!(next_turn([at, at + 20_000, at - NOW_MS].into_iter(), clock), Some(Duration::from_secs(10)));
+        assert_eq!(next_turn([at - NOW_MS, at - 5 * NOW_MS].into_iter(), clock), None);
+        assert_eq!(next_turn(std::iter::empty(), clock), None);
     }
 
     #[test]

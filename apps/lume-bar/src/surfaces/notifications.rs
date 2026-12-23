@@ -72,6 +72,8 @@ pub enum Msg {
     CalSelect(u32),
     /// A screenshot thumbnail finished decoding (only redraws).
     ThumbReady,
+    /// A notification is no longer "now" (only redraws).
+    Turned,
     /// Fires after `IDLE_EVICT_AFTER` closed to release screenshot thumbnails.
     IdleEvict(u64),
 }
@@ -366,7 +368,7 @@ impl Surface for NotificationCenter {
                 return Task::none();
             }
             // The well keeps its size: nothing to remeasure, the message itself redraws.
-            Msg::ThumbReady => return Task::none(),
+            Msg::ThumbReady | Msg::Turned => return Task::none(),
             Msg::IdleEvict(epoch) => {
                 if !self.open && epoch == self.idle_gen {
                     self.idle_armed = false;
@@ -584,7 +586,11 @@ impl Surface for NotificationCenter {
             return Subscription::none();
         }
         // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
-        Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::ThumbReady)
+        let thumbs = Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::ThumbReady);
+        if !kit::nevoa() {
+            return thumbs;
+        }
+        Subscription::batch([thumbs, Subscription::run(pill::turns).map(|()| Msg::Turned)])
     }
 }
 
@@ -765,16 +771,18 @@ impl NotificationCenter {
         } else {
             pill::glass_card(look, clear_btn, 12.0)
         };
-        // On the wallpaper itself, as the bar.
-        let name_ink = if kit::nevoa() { look.bar.get(true).ink } else { Color::WHITE };
 
         container(
             widget::row::with_children(vec![
-                ui_text::emphasized(g.name.clone(), TextStyle::Title3)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(name_ink))
-                    .width(Length::Fill)
-                    .into(),
+                if kit::nevoa() {
+                    container(nevoa::group_name(look, g.name.clone())).width(Length::Fill).clip(false).into()
+                } else {
+                    ui_text::emphasized(g.name.clone(), TextStyle::Title3)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .class(cosmic::style::Text::Color(Color::WHITE))
+                        .width(Length::Fill)
+                        .into()
+                },
                 widget::row::with_children(vec![less_btn, clear_btn])
                     .spacing(6)
                     .align_y(Alignment::Center)
