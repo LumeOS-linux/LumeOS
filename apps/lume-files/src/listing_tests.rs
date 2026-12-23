@@ -205,7 +205,7 @@ impl Sim {
 
     fn look(&mut self) -> Look {
         let mut look = Look::default();
-        let id = self.app.tab().scroll_id.clone();
+        let id = view::listing_id();
         let mut ui =
             UserInterface::build(Application::view(&self.app), self.size, std::mem::take(&mut self.cache), &mut self.renderer);
         ui.operate(&self.renderer, &mut Reader(&mut look, id));
