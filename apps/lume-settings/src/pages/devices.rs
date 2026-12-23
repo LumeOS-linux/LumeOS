@@ -422,7 +422,7 @@ impl Page {
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
                     match res {
-                        Ok(()) => Msg::ActionDone { ok: true, message: "lumed restarted".into(), refresh: true },
+                        Ok(()) => Msg::ActionDone { ok: true, message: widgets::said("lumed restarted", "Lume Connect restarted").into(), refresh: true },
                         Err(e) => {
                             log::warn!("restart of lumed: {e}");
                             Msg::ActionDone { ok: false, message: not_restarted(&e), refresh: true }
@@ -872,13 +872,17 @@ impl Page {
             let sock = if self.connect.socket_exists { "Socket ready" } else { "Socket missing" };
             format!("Running · {sock} · {online_count} of {total_count} online")
         } else {
-            "Daemon stopped · Start or restart lumed to accept peer connections".to_string()
+            widgets::said(
+                "Daemon stopped · Start or restart lumed to accept peer connections",
+                "Not running · Press Restart to connect your devices",
+            )
+            .to_string()
         };
 
         let hub_header = widget::row::with_children(vec![
             status_dot(dot_color, 9.0),
             widget::column::with_children(vec![
-                name("Desktop Hub (lumed)", 14.0, look),
+                name(widgets::said("Desktop Hub (lumed)", "Desktop Hub"), 14.0, look),
                 about(hub_status, look),
             ])
             .spacing(2)
