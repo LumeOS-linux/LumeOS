@@ -406,6 +406,11 @@ pub struct TopbarConfig {
     pub notification_width: f32,
 }
 
+/// The bar's style until Settings says, which is to read the same.
+fn style() -> TopbarStyle {
+    if surfaces::kit::nevoa() { TopbarStyle::Transparent } else { TopbarStyle::Glass }
+}
+
 /// Whether the veil over the wallpaper is on until Settings says, which is to
 /// read the same.
 fn veil_on() -> bool {
@@ -415,7 +420,7 @@ fn veil_on() -> bool {
 impl Default for TopbarConfig {
     fn default() -> Self {
         Self {
-            topbar_style: TopbarStyle::Glass,
+            topbar_style: style(),
             island_enabled: true,
             island_skin: IslandSkin::Obsidian,
             island_style: IslandStyle::Floating,
@@ -481,8 +486,7 @@ impl TopbarConfig {
             topbar_style: v
                 .get("topbar_style")
                 .and_then(|x| x.as_str())
-                .map(TopbarStyle::parse)
-                .unwrap_or_default(),
+                .map_or_else(style, TopbarStyle::parse),
             island_enabled: flag("island_enabled", true),
             // Locked to 100% opaque Obsidian design for maximum fluidity & zero blur overhead.
             island_skin: IslandSkin::Obsidian,

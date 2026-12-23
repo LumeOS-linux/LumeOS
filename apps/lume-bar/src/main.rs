@@ -479,13 +479,10 @@ impl Bar {
         Some(b)
     }
 
-    /// How strong the veil over the wallpaper is, at its top; 0: none.
-    fn veil(&self) -> f32 {
-        match self.backing() {
-            Some(b) => b.veil,
-            None if self.config.topbar_tahoe_scrim => self.config.topbar_tahoe_scrim_opacity.clamp(0.04, 0.75),
-            None => 0.0,
-        }
+    /// The veil over the wallpaper.
+    fn veil(&self) -> backing::Veil {
+        let own = if self.config.topbar_tahoe_scrim { self.config.topbar_tahoe_scrim_opacity.clamp(0.04, 0.75) } else { 0.0 };
+        self.backing().map_or(backing::Veil::drawn(own), |b| b.veil)
     }
 
     /// The bar of the `Glass` style on the popups' material (F70, variation A
@@ -512,7 +509,8 @@ impl Bar {
             l.fg = bar.ink;
             l.fg_subtle = bar.ink_2;
             if let Some(b) = self.backing() {
-                (if white { &mut l.bar.dark } else { &mut l.bar.light }).on = b.on;
+                let bar = if white { &mut l.bar.dark } else { &mut l.bar.light };
+                (bar.on, bar.hover) = (b.on, b.hover);
             }
             l
         } else {
@@ -646,7 +644,7 @@ impl Bar {
     /// Mounts or removes the extended `Layer::Bottom` wallpaper scrim (`SCRIM_H` px tall,
     /// click-through, strictly above `hyprpaper` and behind all app windows).
     fn sync_scrim_surface(&mut self) -> Task<Message> {
-        let want = self.config.topbar_style == topbar::TopbarStyle::Transparent && self.veil() > 0.0;
+        let want = self.config.topbar_style == topbar::TopbarStyle::Transparent && !self.veil().is_none();
         if !want {
             return self
                 .scrim_surface
@@ -1330,13 +1328,13 @@ impl Application for Bar {
                 return self.sample_wallpaper();
             }
             Message::WallpaperSampled(key, top) => {
-                let was = (self.tahoe_white_ink(), self.veil(), self.backing());
+                let was = (self.tahoe_white_ink(), self.backing());
                 self.wallpaper_key = key;
                 self.wallpaper_top = top;
                 if top.is_none() {
                     log::warn!("no wallpaper to read: the bar's ink follows the theme");
                 }
-                let changed = (self.tahoe_white_ink(), self.veil(), self.backing()) != was;
+                let changed = (self.tahoe_white_ink(), self.backing()) != was;
                 let glyphs_changed = self.sync_bar_glyphs();
                 if changed || glyphs_changed {
                     window::changed(self.surface.iter().chain(self.scrim_surface.iter()).map(|(id, _)| *id));
@@ -1539,9 +1537,9 @@ impl Application for Bar {
         }
         if self.scrim_surface.as_ref().is_some_and(|(sid, _)| *sid == id) {
             let white_ink = self.tahoe_white_ink();
-            let (a, veil) = (self.veil(), self.look.bar.get(white_ink).veil);
-            let grad = backing::FALL.iter().fold(gradient::Linear::new(Radians(std::f32::consts::PI)), |g, (at, left)| {
-                g.add_stop(*at, Color { a: a * left, ..veil })
+            let color = self.look.bar.get(white_ink).veil;
+            let grad = self.veil().stops().into_iter().fold(gradient::Linear::new(Radians(std::f32::consts::PI)), |g, (at, a)| {
+                g.add_stop(at, Color { a, ..color })
             });
             return container(widget::Space::new().width(Length::Fill).height(Length::Fill))
                 .width(Length::Fill)

@@ -13,8 +13,9 @@ use lume_ui::tokens::{self, Pair};
 /// The least contrast of the bar's text.
 pub const READS: f64 = 4.5;
 
-/// The veil's gradient: where, down the layer, and how much of it is left.
-pub const FALL: [(f32, f32); 4] = [(0.0, 1.0), (0.36, 0.62), (0.68, 0.22), (1.0, 0.0)];
+/// The veil's gradient, as drawn: where, down the layer, and how much of it
+/// is left.
+const FALL: [(f32, f32); 4] = [(0.0, 1.0), (0.36, 0.62), (0.68, 0.22), (1.0, 0.0)];
 
 /// How much of the veil is left at `y` (0 to 1) down its layer.
 fn left_at(y: f32) -> f32 {
@@ -22,10 +23,53 @@ fn left_at(y: f32) -> f32 {
     at.unwrap_or(0.0)
 }
 
-/// How much of the veil is left under the bar's text, at its foot, where it
-/// is the weakest.
-pub fn left_under_text() -> f32 {
-    left_at((crate::BAR_H + crate::FONT_PX) / 2.0 / crate::SCRIM_H)
+/// The foot of the bar's text, down the veil's layer.
+fn foot() -> f32 {
+    (crate::BAR_H + crate::FONT_PX) / 2.0 / crate::SCRIM_H
+}
+
+/// The veil over the wallpaper: the `drawn` one, that strong at its top and
+/// falling from there, and, where the text needs more, `even` down to its foot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Veil {
+    pub drawn: f32,
+    pub even: f32,
+}
+
+impl Veil {
+    pub fn drawn(top: f32) -> Veil {
+        Veil { drawn: top, even: 0.0 }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.drawn <= 0.0 && self.even <= 0.0
+    }
+
+    /// At the foot of the text, where it is the weakest under it.
+    pub fn under_text(&self) -> f32 {
+        self.even.max(self.drawn * left_at(foot()))
+    }
+
+    /// Its gradient. Past the text it falls as the drawn one does.
+    pub fn stops(&self) -> Vec<(f32, f32)> {
+        let foot = foot();
+        let left = left_at(foot);
+        if self.even <= self.drawn * left {
+            return FALL.iter().map(|(y, l)| (*y, self.drawn * l)).collect();
+        }
+        let mut out = vec![(0.0, self.drawn.max(self.even))];
+        if self.drawn > self.even {
+            // Down to where the drawn one would go under the even one.
+            let (y, l) = FALL[1];
+            let y = y * (1.0 - self.even / self.drawn) / (1.0 - l);
+            if y < foot {
+                out.push((y, self.even));
+            }
+        }
+        out.push((foot, self.even));
+        out.extend(FALL.iter().filter(|(y, _)| *y > foot).map(|(y, l)| (*y, self.even / left * l)));
+        out
+    }
 }
 
 /// The hardest parts of a wallpaper to read on: for the light ink, and for the
@@ -103,10 +147,10 @@ pub struct Ask {
 pub struct Backing {
     /// In light ink.
     pub light: bool,
-    /// How strong the veil is at the top of its layer.
-    pub veil: f32,
-    /// The plate of an item with its card open.
+    pub veil: Veil,
+    /// The plate of an item with its card open, and of one under the pointer.
     pub on: Color,
+    pub hover: Color,
 }
 
 impl Ask {
@@ -122,14 +166,18 @@ impl Ask {
             if l == d { now } else { l < d }
         });
         let c = bar.get(light);
-        let left = left_under_text();
-        let veil = self.floor.max(need(light) / left).min(1.0);
-        // The plate too: in the veil's colour where the ink's would be too
+        let mut veil = Veil::drawn(self.floor);
+        if need(light) > veil.under_text() {
+            veil.even = need(light);
+        }
+        // The plates too: in the veil's colour where the ink's would be too
         // near the ink.
-        let under = veiled(wall.for_ink(light), c, veil * left);
-        let plate = Color { a: 1.0, ..c.on };
-        let on = if contrast(c.ink, mix(under, plate, c.on.a)) >= READS { c.on } else { Color { a: c.on.a, ..c.veil } };
-        Backing { light, veil, on }
+        let under = veiled(wall.for_ink(light), c, veil.under_text());
+        let plate = |p: Color| {
+            let reads = contrast(c.ink, mix(under, Color { a: 1.0, ..p }, p.a)) >= READS;
+            if reads { p } else { Color { a: p.a, ..c.veil } }
+        };
+        Backing { light, veil, on: plate(c.on), hover: plate(c.hover) }
     }
 }
 
@@ -150,9 +198,9 @@ mod tests {
         let pair = bar();
         let c = pair.get(b.light);
         for s in seen {
-            let under = veiled(color(*s), c, b.veil * left_under_text());
-            let open = mix(under, Color { a: 1.0, ..b.on }, b.on.a);
-            for (state, ground) in [("at rest", under), ("open", open)] {
+            let under = veiled(color(*s), c, b.veil.under_text());
+            let on = |p: Color| mix(under, Color { a: 1.0, ..p }, p.a);
+            for (state, ground) in [("at rest", under), ("open", on(b.on)), ("under the pointer", on(b.hover))] {
                 let r = contrast(c.ink, ground);
                 assert!(r >= READS - 0.01, "{what}, {s:?}, {state}: {r:.2} with {b:?}");
             }
@@ -177,7 +225,7 @@ mod tests {
             for floor in [0.0, tokens::now().bar.veil_opacity, 0.75] {
                 for ink in [None, Some(true), Some(false)] {
                     let b = Ask { floor, ink, ..ask(wall) }.answer(&bar(), false);
-                    assert!(b.veil >= floor && ink.is_none_or(|i| i == b.light));
+                    assert!(b.veil.drawn == floor && ink.is_none_or(|i| i == b.light));
                     reads(&[s], &b, "flat");
                 }
             }
@@ -211,9 +259,9 @@ mod tests {
         }
         for (v, light) in [(20, true), (240, false)] {
             let b = ask(Some(Hard::flat([v; 3]))).answer(&bar(), !light);
-            assert_eq!((b.light, b.veil), (light, tokens::now().bar.veil_opacity));
-            assert_eq!(b.on, bar().get(light).on);
-            assert_eq!(Ask { floor: 0.0, ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), light).veil, 0.0);
+            assert_eq!((b.light, b.veil), (light, Veil::drawn(tokens::now().bar.veil_opacity)));
+            assert_eq!((b.on, b.hover), (bar().get(light).on, bar().get(light).hover));
+            assert_eq!(Ask { floor: 0.0, ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), light).veil, Veil::drawn(0.0));
         }
     }
 
@@ -226,10 +274,22 @@ mod tests {
         assert_eq!(Hard::of(&[], &bar()), None);
     }
 
+    /// As drawn until the text needs more; then as strong at the top as at
+    /// the text's foot, never growing on the way down, and gone at the end.
     #[test]
-    fn the_veil_falls_as_drawn() {
+    fn the_veil_falls_as_drawn_and_is_even_past_that() {
         assert_eq!([0.0, 0.36, 0.68, 1.0].map(left_at), [1.0, 0.62, 0.22, 0.0]);
-        let foot = left_under_text();
-        assert!(foot > 0.62 && foot < 0.8, "{foot}");
+        assert_eq!(Veil::drawn(0.5).stops(), [(0.0, 0.5), (0.36, 0.31), (0.68, 0.11), (1.0, 0.0)]);
+        for (drawn, even, top) in [(0.25, 0.0, 0.25), (0.25, 0.2, 0.25), (0.25, 0.56, 0.56), (0.0, 0.56, 0.56)] {
+            let v = Veil { drawn, even };
+            let stops = v.stops();
+            assert_eq!((stops[0], stops[stops.len() - 1].1), ((0.0, top), 0.0));
+            assert!(stops.len() <= 8, "what a gradient takes");
+            assert!(stops.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 >= w[1].1), "{stops:?}");
+            if even > 0.0 {
+                assert!(stops.contains(&(foot(), v.under_text())), "{stops:?}");
+            }
+        }
+        assert!(Veil::drawn(0.0).is_none() && !Veil { drawn: 0.0, even: 0.1 }.is_none());
     }
 }
