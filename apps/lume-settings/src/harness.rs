@@ -1605,3 +1605,37 @@ fn a_secret_is_only_drawn_under_the_private_title() {
     }
     assert_eq!(seen(&mut b).0, PRIVATE);
 }
+
+/// A list opens as its field is pressed, and near the screen's end it may do so
+/// under the pointer: neither that click's release nor the second click of a
+/// double one is a choice.
+#[test]
+fn the_click_that_opens_a_list_picks_nothing_from_it() {
+    let button = |event: fn(mouse::Button) -> mouse::Event| Event::Mouse(event(mouse::Button::Left));
+    let mut b = Bench::new(Section::Multitasking);
+    let id = b.app.win.expect("window id");
+    let labels: Vec<String> = ["Left", "Center", "Right"].map(String::from).into();
+    let req = select::OpenRequest { select_id: u64::MAX, trigger: Rectangle::default(), labels, selected: Some(1) };
+    let size = select::popup_settings(id, id, &req).positioner.size.expect("the popup's size");
+    b.size = Size::new(size.0 as f32, size.1 as f32);
+    b.app.select_popup = Some(select::PopupState::new(id, req));
+    let [row, edge] = select::PopupState::first_row_and_edge();
+    b.cursor = mouse::Cursor::Available(row);
+    let chosen = |messages: &[Message]| messages.iter().any(|m| matches!(m, Message::SelectClick(0)));
+
+    let (messages, _) = b.send(button(mouse::Event::ButtonReleased));
+    assert!(!chosen(&messages), "the release of the press that opened it: {messages:?}");
+
+    b.send(button(mouse::Event::ButtonPressed));
+    let (messages, _) = b.send(button(mouse::Event::ButtonReleased));
+    if widgets::nevoa() {
+        assert!(chosen(&messages), "a click on a row: {messages:?}");
+        assert!(b.app.select_popup.is_some(), "too soon to be a choice");
+        b.cursor = mouse::Cursor::Available(edge);
+        let (messages, _) = b.send(button(mouse::Event::ButtonPressed));
+        assert!(!messages.iter().any(|m| matches!(m, Message::SelectClose)), "the menu's edge is the menu's: {messages:?}");
+        b.cursor = mouse::Cursor::Available(Point::new(2.0, 2.0));
+        let (messages, _) = b.send(button(mouse::Event::ButtonPressed));
+        assert!(messages.iter().any(|m| matches!(m, Message::SelectClose)), "a click on the shadow closes it: {messages:?}");
+    }
+}

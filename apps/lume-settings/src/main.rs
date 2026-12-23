@@ -183,6 +183,8 @@ enum Message {
     SelectOpen(select::OpenRequest),
     SelectHover(Option<usize>),
     SelectPick(usize),
+    /// A click on a row of the open list.
+    SelectClick(usize),
     SelectClose,
     Scale(f32),
     /// What the compositor says a window is: full screen, maximized.
@@ -1287,6 +1289,11 @@ impl App {
                     pop.hovered = hovered;
                 }
             }
+            Message::SelectClick(idx) => {
+                if self.select_popup.as_ref().is_some_and(|pop| pop.takes_clicks(std::time::Instant::now())) {
+                    return self.update(Message::SelectPick(idx));
+                }
+            }
             Message::SelectPick(idx) => {
                 select::set_active_select(None);
                 if let Some(pop) = self.select_popup.take() {
@@ -1470,7 +1477,7 @@ impl Application for App {
                 blur_enabled,
                 popup_opacity,
                 Message::SelectHover,
-                Message::SelectPick,
+                Message::SelectClick,
                 Message::SelectClose,
             );
         }

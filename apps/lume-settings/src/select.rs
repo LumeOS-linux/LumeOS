@@ -93,6 +93,8 @@ const MAX_MENU_H: f32 = 320.0;
 const TRIGGER_FONT_SIZE: f32 = crate::widgets::FONT_CTL;
 const FONT_SIZE: f32 = crate::widgets::FONT_ROW;
 const TYPEAHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+/// The second click of a double one on the field comes within this.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 const CHEVRON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="12" viewBox="0 0 12 14" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 5.2L6 2.4L8.8 5.2"/><path d="M3.2 8.8L6 11.6L8.8 8.8"/></svg>"##;
 const CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.4L4.7 9L10 3.2"/></svg>"##;
@@ -126,6 +128,7 @@ pub struct PopupState {
     pub hovered: Option<usize>,
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
+    opened: Instant,
 }
 
 impl PopupState {
@@ -139,7 +142,23 @@ impl PopupState {
             hovered: req.selected,
             typeahead: String::new(),
             typeahead_at: None,
+            opened: Instant::now(),
         }
+    }
+
+    /// The middle of the menu's first row, in its popup, and a place between
+    /// the menu's edge and that row.
+    #[cfg(test)]
+    pub(crate) fn first_row_and_edge() -> [cosmic::iced::Point; 2] {
+        let (menu, room) = (Menu::now(), Menu::room());
+        let x = room.side + MENU_W / 2.0;
+        [menu.pad + menu.row_h / 2.0, menu.pad / 2.0].map(|y| cosmic::iced::Point::new(x, room.top + y))
+    }
+
+    /// Whether a click on a row picks it. The new look's list may be over its
+    /// field, where the second click of a double one would pick what is there.
+    pub fn takes_clicks(&self, now: Instant) -> bool {
+        !nevoa() || now.saturating_duration_since(self.opened) > DOUBLE_CLICK
     }
 
     /// Computes the vertical scroll offset that brings `index` cleanly into the
@@ -274,8 +293,8 @@ pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenReques
     };
     // The new look's popup has a room for the shadow, not the same over the
     // menu as under it, and is not told which way it opened. So it does not
-    // turn over near the screen's end: it slides up as far as it has to, over
-    // its field if there is no other place, as a pop-up menu does.
+    // turn over near the screen's end: it slides up until it and the shadow
+    // fit, over its field if there is no other place, as a pop-up menu does.
     let (offset, constraint_adjustment) = if nevoa() {
         ((room.side as i32, (FIELD_GAP - room.top) as i32), 3)
     } else {
@@ -769,6 +788,13 @@ mod tests {
         assert_eq!(820.0 + at.offset.0 as f32 - room.side, 820.0);
         // Turned over, the room of one side would be the other's.
         assert_eq!(at.constraint_adjustment, 3);
+    }
+
+    #[test]
+    fn the_second_click_of_a_double_one_picks_nothing() {
+        let pop = sample_popup();
+        assert_eq!(pop.takes_clicks(pop.opened + Duration::from_millis(200)), !nevoa());
+        assert!(pop.takes_clicks(pop.opened + Duration::from_millis(500)));
     }
 
     #[test]
