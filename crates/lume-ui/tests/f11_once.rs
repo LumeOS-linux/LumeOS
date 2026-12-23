@@ -11,7 +11,7 @@ use source::{Source, rust_files, workspace};
 /// Whether `code`, an app's, has the key for its full screen and leaves
 /// libcosmic's in place.
 fn twice(code: &str) -> bool {
-    code.contains("Named::F11") && code.contains("set_mode(") && !code.contains("set_f11_maximizes(false)")
+    code.contains("Named::F11") && code.contains("window::set_mode(") && !code.contains("set_f11_maximizes(false)")
 }
 
 #[test]
@@ -27,7 +27,7 @@ fn an_app_with_its_own_f11_has_only_that_one() {
     assert!(apps.len() > 10, "the apps are found: {}", apps.len());
     // The two there are: with neither, the test would look at nothing.
     for app in ["lume-viewer", "lume-player"] {
-        assert!(apps[app].contains("Named::F11") && apps[app].contains("set_mode("), "{app} has its own F11");
+        assert!(apps[app].contains("Named::F11") && apps[app].contains("window::set_mode("), "{app} has its own F11");
     }
     let wrong: Vec<&str> = apps.iter().filter(|(_, code)| twice(code)).map(|(app, _)| app.as_str()).collect();
     assert!(wrong.is_empty(), "F11 maximizes and goes to full screen: {}", wrong.join(", "));
@@ -40,4 +40,6 @@ fn the_two_are_told_apart() {
     // A key that only goes through, as the Terminal's; and none.
     assert!(!twice("Named::F11"));
     assert!(!twice("window::set_mode(id, mode)"));
+    // The Settings: the key's name, and the wallpaper's way to fit.
+    assert!(!twice("Named::F11 => \"F11\" wallpapers::set_mode(mode)"));
 }
