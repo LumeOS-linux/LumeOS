@@ -1535,9 +1535,8 @@ impl Page {
             step("1.", "Copy the token on this computer.", Some(copy), look),
             step(
                 "2.",
-                // The names are the phone's app's.
-                "On your phone, open Lume Connect, go to Ajustes, Conexão e identidade, and paste it in Token do pareamento. \
-                 Fill in one of the addresses below and tap Salvar e reconectar.",
+                "On your phone, open the settings of Lume Connect, go to connection and identity, and paste it as the pairing token. \
+                 Fill in one of the addresses below, then save and reconnect.",
                 None,
                 look,
             ),
@@ -1560,13 +1559,13 @@ impl Page {
         }
     }
 
-    /// Where the phone finds this computer, under the names of its fields there.
+    /// Where the phone finds this computer, each named as its field there, in English.
     fn addresses(&self) -> Vec<(&'static str, String)> {
         let mut ways = Vec::with_capacity(2);
         if !self.connect.relay_url.is_empty() {
-            ways.push(("Endereço pela internet (WSS)", self.connect.relay_url.clone()));
+            ways.push(("Internet address (WSS)", self.connect.relay_url.clone()));
         }
-        ways.push(("Endereço no Tailscale", format!("ws://<this computer's Tailscale name>:{}/ws", self.connect.direct_port)));
+        ways.push(("Tailscale address", format!("ws://<this computer's Tailscale name>:{}/ws", self.connect.direct_port)));
         ways
     }
 
