@@ -1825,15 +1825,24 @@ fn live_shortcuts_snapshot() {
         [("claro", false, 1.0, (1100, 760)), ("escuro", true, 1.0, (1100, 760)), ("grande", false, 1.4, (1100, 760)), ("minima", true, 1.4, (900, 600))]
     {
         lume_ui::text::set_scale(letters);
-        for which in ["parada", "gravando", "recusada"] {
+        for which in ["parada", "gravando", "recusada", "voltar-tudo", "arquivo"] {
             let mut b = Bench::with_look(Section::Shortcuts, dark);
             b.size = Size::new(size.0 as f32, size.1 as f32);
             let mut say = |msg: Msg| {
                 let _ = b.app.update(Message::Page(PageMsg::Shortcuts(msg)));
             };
-            say(sample());
-            if which != "parada" {
+            say(match sample() {
+                Msg::ReadLive(base, mut list) if which == "arquivo" => {
+                    list.restored = Some("/home/maria/.config/lumeos/shortcuts.json.ruim-20260101-120000".into());
+                    Msg::ReadLive(base, list)
+                }
+                all => all,
+            });
+            if ["gravando", "recusada"].contains(&which) {
                 say(Msg::StartRecord("toggle_fullscreen".into()));
+            }
+            if which == "voltar-tudo" {
+                say(Msg::ResetAll);
             }
             if which == "recusada" {
                 say(Msg::Recorded(Ok(Recorded { keys: "Super+Q".into(), taken_by: Some("close_window".into()) })));

@@ -617,6 +617,7 @@ impl App {
                 }
             }
             pages::shortcuts::Msg::ResetAll
+            | pages::shortcuts::Msg::Recorded(_)
             | pages::shortcuts::Msg::OpenNewModal
             | pages::shortcuts::Msg::SubmitNewShortcut => {
                 self.shortcut_recording = None;
