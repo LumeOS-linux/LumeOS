@@ -938,7 +938,9 @@ impl SharedState {
                 self.user_stopped(DiveAbortReason::DoubleEscape);
             }
             "refused: session locked" | "refused: the session was locked after the request was accepted" => self.user_stopped(DiveAbortReason::SessionLocked),
-            "refused: the turn is over" | "refused: lume-comp was not listening when the request was accepted" => self.lose_control(),
+            "refused: the turn is over"
+            | "refused: lume-comp was not listening when the request was accepted"
+            | "refused: lume-comp is not listening" => self.lose_control(),
             "refused: dive is off in dive.json" => {
                 self.stopped_by.get_or_insert(TURNED_OFF);
                 self.lose_control();

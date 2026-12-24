@@ -176,3 +176,16 @@ async fn a_request_with_nobody_listening_does_not_begin() {
         assert!(finished(&mut events).await.0 && inputs(&seen) > 0, "{name}: asked again, it is done");
     }
 }
+
+/// It went to another terminal between the turn and the controls: the request ends, and nobody asks again by themselves.
+#[tokio::test]
+async fn a_lume_comp_that_stopped_listening_gives_no_controls_and_is_not_asked_again() {
+    let (sock, seen) = fake_comp("turn-elsewhere", "refused: lume-comp is not listening");
+    let shared = acting(&sock);
+    let mut events = shared.lock().await.events_tx.subscribe();
+    let _ = asks_as(&shared, Peer::Hud, &a_prompt("rola pra baixo")).await;
+    let (ok, summary) = finished(&mut events).await;
+    assert_eq!((ok, summary.as_str(), inputs(&seen)), (false, LOST, 0));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_acquire").count(), 1);
+}
