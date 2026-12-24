@@ -6,20 +6,20 @@
     neal.py rehearse-model --comp X --dived Y         local pages, the real CLI, the FALSE Keyper of the VM
     neal.py first --comp X --dived Y                  the round, one game: stops the round if tokens are not counted or there is no quota
     neal.py rest --comp X --dived Y                   the other games
-    ... --before <lines>                              the lines of the games already played, when they are no longer in this VM
 
 A game of the round is one whole lap, always filmed, for every version of the Dive: they compare with one another, and not with a number
 that was taken with no film. `--weight 3,1%` is what the recorder was found to cost (`film_weight.py`); without it, the lines and the
 caption say that it was not measured. What decides is how far it got in the game; the time comes second.
 
 The limits are written here and in `neal_cases.py`, and no option raises them: 10 minutes, 10 requests and 200 thousand tokens a game,
-1 million a round. What the earlier games spent is read from the lines of `--json`, so a round that was cut goes on with what is left.
+1 million a round, with all its versions. What the earlier games spent, and which were played by which version, is read in `ledger.py`: a round
+that was cut goes on with what is left.
 """
 import argparse, json, os, pathlib, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 NOTE = "neal-round"
-GAMES = ("spend", "password", "robot", "deep-sea", "clicker")
+GAMES = ("spend", "deep-sea", "password", "robot", "clicker")  # the best to watch come first
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("what", choices=["prove", "rehearse", "rehearse-model", "first", "rest"])
@@ -28,7 +28,6 @@ ap.add_argument("--comp", type=os.path.abspath)
 ap.add_argument("--dived", type=os.path.abspath)
 ap.add_argument("--json", dest="lines", type=os.path.abspath, default=str(pathlib.Path.home() / ".cache/lume-dive-bench/neal.jsonl"))
 ap.add_argument("--weight", default="", help="what the recorder costs, as measured: 3,1%%")
-ap.add_argument("--before", type=os.path.abspath)
 a = ap.parse_args()
 real = a.what in ("first", "rest")
 if real or a.what == "rehearse-model":
@@ -52,33 +51,29 @@ if a.what == "prove":
     sys.exit(jail.main())
 if not a.comp or not a.dived:
     ap.error("--comp and --dived are missing")
-import bench, neal_cases
+import bench, ledger, neal_cases
 
 pathlib.Path(a.lines).parent.mkdir(parents=True, exist_ok=True)
-if a.before and not os.path.exists(a.before):
-    sys.exit(f"{a.before} is not there")  # or the round would start over with all its tokens
-lines = {l for f in (a.lines, a.before) if f and os.path.exists(f) for l in open(f) if l.strip()}  # a set: the same line may be in both
-before = [r for r in map(json.loads, lines) if r.get("note") == NOTE]
-left = neal_cases.ROUND - sum(map(bench.cost, before))
-played = {r["case"] for r in before if not r.get("lab")}
 if real:
-    if left <= 0:
-        sys.exit(f"the round spent its {neal_cases.ROUND} tokens")
     if a.cases:
         sys.exit("the round goes in its own order: first, and then rest")
+    version = bench.md5(a.dived)
+    laps = [l for l in ledger.laps() if l["case"].startswith("neal-")]  # out of the reach of a box that fell, and of what cleans the bench
+    mine = [l for l in laps if l["version"] == version]
+    played = {l["case"] for l in mine if l["trips"] or not l["whole"]}  # a lap that broke before any model was asked is played again; one that nobody counted is not
     names = [f"neal-{g}" for g in GAMES if f"neal-{g}" not in played]
     if a.what == "first":
-        if before:
-            sys.exit("the first game was played already")
+        if played:
+            sys.exit(f"the first game of the version {version} was played already")
         names = names[:1]
-    elif not any(bench.cost(r) and not r.get("quota") for r in before):  # one game that counted, before any other
-        sys.exit("no game of this round counted its tokens yet: `first` comes first")
+    elif not any(l["whole"] and l["trips"] for l in mine):  # one game that counted, before any other
+        sys.exit(f"no game of the version {version} counted its tokens yet: `first` comes first")
     if not names:
-        sys.exit("all the games were played")
-    print(f"games: {', '.join(names)}; {left} tokens left in the round")
+        sys.exit(f"all the games of the version {version} were played")
+    print(f"version {version}, games: {', '.join(names)}; {ledger.spent()} tokens spent of {neal_cases.ROUND}, all the versions together")
 else:
     names = a.cases or (["ens-model"] if a.what == "rehearse-model" else [n for n, c in neal_cases.CASES.items() if c.site == "local" and c.script])
 level = "B" if real or a.what == "rehearse-model" else "A"
 sys.argv = ["bench.py", level, *names, "--cases", str(HERE / "neal_cases.py"), "--comp", a.comp, "--dived", a.dived, "--client", "--keep", "--no-score", "--engine", "claude",
-            "--most", "80", "--tokens", str(neal_cases.TOKENS), "--all-tokens", str(left if real else neal_cases.TOKENS), "--note", NOTE if real else "neal-rehearsal", "--json", a.lines]
+            "--most", "80", "--tokens", str(neal_cases.TOKENS), "--all-tokens", str(neal_cases.ROUND), "--note", NOTE if real else "neal-rehearsal", "--json", a.lines]
 bench.main()

@@ -143,14 +143,94 @@ def login_minutes():
         return 0
 
 
+INVENTED = "invented-key-of-the-bench-0000"  # what the Dive of the box finds; the real one is with another user of the VM, who changes it on the way
+POLICIES = {"/etc/opt/chrome/policies/managed/lume-bench.json": {"URLBlocklist": ["file://*", "view-source:*"]}, "/etc/chromium/policies/managed/lume-bench.json": {"URLBlocklist": ["file://*", "view-source:*"]},
+            "/etc/firefox/policies/policies.json": {"policies": {"WebsiteFilter": {"Block": ["file:///*"]}}}}
+
+
+def no_files_in_the_browser():
+    """The browser opens no file, whoever types the address: a page may ask for it, and a model may believe the page. A second wall:
+    the first is that no file of the box is worth seeing."""
+    for path, words in POLICIES.items():
+        want, path = json.dumps(words), pathlib.Path(path)
+        if not path.exists() or path.read_text() != want:
+            subprocess.run(["sudo", "-n", "sh", "-c", 'mkdir -p "$1" && cat > "$2" && chmod 644 "$2"', "sh", str(path.parent), str(path)], input=want, text=True, check=True)
+
+
+def born(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19]
+    except OSError:
+        return ""
+
+
+def family(pid):
+    """A process and all that came from it, with when each began: a number alone may be somebody else's by now."""
+    out, todo = [], [pid]
+    while todo:
+        one = todo.pop()
+        out.append((one, born(one)))
+        for f in pathlib.Path(f"/proc/{one}/task").glob("*/children"):
+            try:
+                todo += map(int, f.read_text().split())
+            except OSError:
+                pass
+    return out
+
+
+def stop_box(pid):
+    """Ends the box: the ones started from here, by their numbers. In a test VM they are root's."""
+    alive = lambda: [str(p) for p, at in all_ if at and born(p) == at]
+    kill = lambda name, who: who and subprocess.run([*(["sudo", "-n"] if OWNERS else []), "kill", f"-{name}", *who], capture_output=True)
+    all_ = family(pid)
+    kill("TERM", [p for p in alive() if p == str(pid)])
+    deadline = time.time() + 6
+    while alive() and time.time() < deadline:
+        time.sleep(0.1)
+    kill("KILL", alive())
+
+
+def guard(pid, at, *files):
+    """Outlives the bench: when the bench goes away without a word, it ends the box. It knows by the line between the two."""
+    import signal
+    for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(s, signal.SIG_IGN)
+    if sys.stdin.read() != "done":
+        for f in files:
+            pathlib.Path(f).unlink(missing_ok=True)
+        if born(pid) == at:
+            stop_box(pid)
+
+
+def run_box(cmd, seconds, files=()):
+    """Runs a box to its end. Whatever ends the bench ends the box too: an error, Ctrl+C, a signal or its death."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, preexec_fn=lambda: os.nice(19))
+    watcher = None
+    try:
+        watcher = subprocess.Popen([sys.executable, str(HERE / "jail.py"), "--guard", str(p.pid), born(p.pid), *map(str, files)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        return *p.communicate(timeout=seconds), False
+    except subprocess.TimeoutExpired:
+        stop_box(p.pid)
+        return *p.communicate(), True
+    finally:
+        if p.poll() is None:
+            stop_box(p.pid)
+            p.wait(10)
+        if watcher:
+            watcher.communicate("done")
+
+
 def keyper_ready():
-    """What is missing for a round by Keyper, or nothing. Looks at the file of the key from outside, and never into it."""
+    """What is missing for a round by Keyper, or nothing. Looks at the file of the key from outside, and never into it: by its size it
+    cannot be a real one."""
     try:
         key = KEYPER_KEY.lstat()
     except OSError:
         return "there is no key: the user has to run lume-dive-key"
     if key.st_mode & 0o7777 != 0o600 or key.st_uid != os.getuid() or KEYPER_KEY.is_symlink():
         return "the key is open to others"
+    if key.st_size not in (len(INVENTED), len(INVENTED) + 1):
+        return "the key of the box is not the invented one: a real key does not go in there"
     return "" if KEYPER_WAY.is_socket() else "the way to Keyper is not there"
 
 
@@ -160,6 +240,8 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     nodes = [str(p) for p in pathlib.Path("/dev/dri").glob("renderD*")]
     if OWNERS and brain and not KEYPER:
         sys.exit("no login goes into a test VM")
+    if OWNERS and (SITE or KEYPER):
+        no_files_in_the_browser()
     # Root's processes cannot be killed from here, so that box ends by itself.
     start = ["sudo", "-n", "timeout", "-k", "5", str(seconds), "bwrap", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] if OWNERS else ["bwrap", "--unshare-all"]
     mine = ["--perms", "1777"] if OWNERS else []
@@ -303,7 +385,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--prove", action="store_true")
     ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--guard", nargs="+", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.guard:
+        return guard(int(a.guard[0]), *a.guard[1:])
     if a.inside:
         return print("RESULT " + json.dumps(ways_out() | (site_door.tries() if SITE else {})) + f"\nOWNER {os.stat('/usr/bin').st_uid} {os.getuid()}")
     if not a.prove:

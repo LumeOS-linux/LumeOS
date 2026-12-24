@@ -24,7 +24,7 @@ class Recorder:
         self.how, self.cut = "pictures", False
         if shutil.which("wf-recorder"):
             out = self.folder / "screen.mkv"
-            self.p = subprocess.Popen(["nice", "-n19", "wf-recorder", "-y", "-r", "15", "-c", "libx264", "-p", "preset=ultrafast", "-p", "crf=28", "-x", "yuv420p", "-f", str(out)],
+            self.p = subprocess.Popen(["nice", "-n19", "wf-recorder", "-y", "-D", "-r", "15", "-c", "libx264", "-p", "preset=ultrafast", "-p", "crf=28", "-x", "yuv420p", "-f", str(out)],
                                       env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(self.folder / "recorder.log", "wb"))
             deadline = time.time() + 4
             while time.time() < deadline and self.p.poll() is None and not (out.exists() and out.stat().st_size):
@@ -61,8 +61,10 @@ class Recorder:
 
     def stop(self):
         """What the line of the result says of the film."""
+        time.sleep(2.5)  # the end stays on the screen long enough to be read
         died = bool(self.p and self.p.poll() is not None and not self.cut)
         self.on = False
+        (self.folder / "end.txt").write_text(str(time.time()))
         if self.p and self.p.poll() is None:
             self.p.send_signal(signal.SIGINT)
             try:
@@ -75,10 +77,10 @@ class Recorder:
 
 
 KIND = {"ai": "erro da IA", "hand": "erro da mão", "question": "pergunta à toa", "see": "a conferir no vídeo"}
-LIMITS = {"time": "10 minutos", "tokens": "tokens", "requests": "pedidos", "the bench stopped the model": "tokens"}
+LIMITS = {"time": "10 minutos", "tokens": "tokens", "requests": "pedidos", "tokens of the round": "tokens da rodada", "requests to the model": "idas ao modelo"}
 
 
-def captions(box, began, end):
+def captions(box, began, end, short=""):
     read = lambda name: json.loads((box / name).read_text()) if (box / name).exists() else {}
     r, g, v = read("result.json"), read("game.json"), read("versions.json")
     clock = lambda s: f"{int(s // 3600)}:{int(s // 60) % 60:02d}:{s % 60:05.2f}"
@@ -87,11 +89,15 @@ def captions(box, began, end):
     film = r.get("film") or {}
     head = "  |  ".join(filter(None, [f"neal.fun, {g['game']}" if g else v.get("case", ""), "ENSAIO: página local, não é o neal.fun" if v.get("site") == "local" else "", f"Lume Dive {v.get('dived', '?')}", f"compositor {v.get('comp', '?')}",
                                       "IA de verdade" if v.get("brain") == "model" else "cérebro de ROTEIRO, não é a IA" if v.get("brain") == "script" else "IA de MENTIRA (ensaio)",
-                                      "volta à parte, só para o vídeo" if film.get("apart") else f"com gravação ligada, peso {'de ' + v['weight'] if v.get('weight') else 'não medido'}", "VÍDEO INCOMPLETO" if film and not film["whole"] else ""]))
-    if r.get("ok"):
+                                      "volta à parte, só para o vídeo" if film.get("apart") else f"com gravação ligada, peso {'de ' + v['weight'] if v.get('weight') else 'não medido'}", short or ("VÍDEO INCOMPLETO" if film and not film["whole"] else "")]))
+    if r.get("why", "").startswith("NOT MEASURED"):
+        over = "NÃO MEDIDO: a página não disse até onde ele chegou"
+    elif r.get("ok"):
         over = "Fim: fez o que foi pedido" if not g else "Fim: parou no limite de " + LIMITS.get(g["why_it_ended"].split(":")[0], g["why_it_ended"])
     else:
         over = "FALHOU: " + (r.get("why") or "; ".join(r.get("side") or []) or "a bancada não registrou o fim")
+    if r.get("asked") and not r.get("asked_at"):  # it never got to the request
+        r |= {"asked_at": began, "total_ms": 0, "reply": "(o pedido não chegou a ser feito)"}
     turns = g.get("turns") or ([{"n": 1, "say": r["asked"], "at": r["asked_at"], "until": r["asked_at"] + (r.get("turn_ms") or r.get("total_ms") or 0) / 1000, "reply": r.get("reply") or "", "tokens": max(sum((r.get("tokens") or {}).values()), r.get("spent") or 0)}] if r.get("asked_at") else [])
     said = "[Script Info]\nPlayResX: 1600\nPlayResY: 1160\nWrapStyle: 0\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Alignment, MarginL, MarginR, MarginV\n"
     said += "Style: head,DejaVu Sans,16,&H00C0C0C0,7,14,14,98\nStyle: turn,DejaVu Sans,28,&H00FFFFFF,7,14,130,8\nStyle: clock,DejaVu Sans Mono,26,&H0000FFFF,9,14,14,8\nStyle: err,DejaVu Sans,20,&H008080FF,7,14,14,50\nStyle: note,DejaVu Sans,22,&H0000A5FF,7,14,14,124\nStyle: over,DejaVu Sans,24,&H0000FFFF,7,14,14,48\n"
@@ -130,11 +136,17 @@ def main():
         source = ["-f", "concat", "-safe", "0", "-i", "list.txt"]
     else:
         sys.exit("nothing was recorded")
-    captions(box, began, end)
+    # The clock of the machine against the one of the film: pictures that are missing in the middle or at the end show here.
+    ran = float((folder / "end.txt").read_text()) - (float((folder / "start.txt").read_text())) if (folder / "end.txt").exists() else 0
+    off = abs(ran - (end - began))
+    short = "" if ran and off <= max(2, ran * 0.03) else f"VÍDEO INCOMPLETO: {end - began:.0f} s de {ran:.0f} s"
+    captions(box, began, end, short)
     # The strip with the words is above the screen and covers none of it.
     subprocess.run(["nice", "-n19", "ffmpeg", "-y", "-v", "error", *source, "-vf", "scale=1600:1000:force_original_aspect_ratio=decrease,pad=1600:1160:(ow-iw)/2:160:color=0x202020,ass=captions.ass,fps=15",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)], cwd=folder, check=True)
-    print(out, f"{end - began:.0f} s")
+    print(out, f"{end - began:.0f} s", short)
+    if short:
+        sys.exit(short)
 
 
 if __name__ == "__main__":

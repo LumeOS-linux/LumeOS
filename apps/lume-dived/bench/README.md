@@ -72,6 +72,15 @@ An Esc pressed twice before the request is sent does not stop it: there is nothi
 **Adding a case:** put the request, the plan of the scripted brain and the check in `cases.py`. Make it fail once on
 purpose before you trust it, and check that a run where nothing happens fails too.
 
+## A round with a real model, by Keyper
+
+The key is not in the box, nor with the user of the bench: another user of the VM has it, takes the invented one off each request and
+puts the real one on. The same program counts, in a file outside of the box, and lets a trip to a model out only when it fits.
+`ledger.py` opens a lap for each case, with its limit, and closes it. A cost that nobody knows counts as the whole limit of its lap,
+and stops the round. The browser opens no `file://`, by policy. The box dies with the bench, however that ends.
+
+`lab/fixes_test.py` has what the review of 2026-12-24 found, each with a case that the bench before it fails.
+
 ## `lab/film.py`: one recorder for every case
 
 `BENCH_FILM=1 lab/bench.py ...` records the outer desktop, at real speed and with no cut, and `film.py <kept folder>` adds a strip
@@ -99,8 +108,7 @@ network. Its browser knows one proxy, which takes `CONNECT` to the names of `HOS
 everything else. How the list holds for DNS, CDNs and IPv6, and what it cannot see, is written at the top of that file. The
 browser starts with an empty profile and no login, and keeps its own sandbox, since the key of Keyper is in the box.
 
-**A game** ends at the first of 10 minutes, 10 requests and 200 thousand tokens; the round at 1 million. The cut by tokens comes
-after the answer that passes the limit. A real captcha ends the game: a captcha host asked for, or a page put in front of the
+**A game** ends at the first of 10 minutes, 10 requests and 200 thousand tokens; the round at 1 million. A real captcha ends the game: a captcha host asked for, or a page put in front of the
 site. So do leaving the site and three requests in a row with no action (`acted` in `neal_judge.py`; a scroll is one). No question of the Dive is ever answered.
 
 **The witness** is `eyes.py`: it listens to the page through the debugging port of the browser, in a world of its own, and never

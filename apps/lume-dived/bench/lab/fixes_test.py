@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""fixes_test.py: what the review of 2026-12-24 found, each with a case that the bench before it fails. In a test VM, with no key, no model
+and no site: seconds. `BENCH_OWNERS=1`, as in the rounds. The key and the browser are in `ens-files`, and the film in every `ens-*`."""
+import contextlib, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+TMP = pathlib.Path(tempfile.mkdtemp(prefix="fixes-"))
+if sys.argv[1:2] == ["--hold"]:  # a bench with a box that would go on for minutes; `old` is how it was started before
+    import jail
+    out = pathlib.Path(sys.argv[3])
+    cmd = [*jail.command(out, seconds=300), "sleep", "290"]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if sys.argv[2] == "old":
+        subprocess.run(cmd, capture_output=True, timeout=300)
+    else:
+        jail.run_box(cmd, 300, [out / "volta.json"])
+    sys.exit()
+
+import bench, jail, ledger
+bad = 0
+
+
+def check(name, well, more=""):
+    global bad
+    bad += not well
+    print("ok  " if well else "FAIL", name, "" if well else more, flush=True)
+
+
+def sleepers():
+    out = {}
+    for p in pathlib.Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            if (p / "cmdline").read_bytes() == b"sleep\x00290\x00":
+                out[p.name] = jail.born(int(p.name))
+    return out
+
+
+for how, sign in (("old", signal.SIGKILL), ("new", signal.SIGKILL), ("new", signal.SIGTERM), ("new", signal.SIGINT), ("new", signal.SIGHUP)):
+    out = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+    (out / "volta.json").write_text("{}")
+    p = subprocess.Popen([sys.executable, __file__, "--hold", how, str(out)], start_new_session=True, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 20
+    while not sleepers() and time.time() < deadline:
+        time.sleep(0.2)
+    began = sleepers()
+    time.sleep(0.5)
+    os.kill(p.pid, sign)
+    p.wait(30)
+    time.sleep(8)
+    left = sleepers()
+    if how == "old":  # the test has to be able to see one that stays
+        check("the bench before the review leaves its box alive", began and left, f"{began} {left}")
+        for one in left:
+            subprocess.run(["sudo", "-n", "kill", "-KILL", one])
+        time.sleep(1)
+    else:
+        check(f"{signal.Signals(sign).name} to the bench ends its box", began and not left, f"{began} {left}")
+        if sign == signal.SIGKILL:
+            check("and closes its lap", not (out / "volta.json").exists())
+
+ledger.LEDGER, ledger.LAP, ledger.LAPS = TMP / "gasto.jsonl", TMP / "volta.json", TMP / "laps.jsonl"
+ledger.LEDGER.touch()
+
+
+def tell(**line):
+    with open(ledger.LEDGER, "a") as f:
+        f.write(json.dumps({"at": time.time(), **line}) + "\n")
+
+
+def lap(*lines, limit=200_000, most=80):
+    box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+    one = ledger.Lap(box, limit, most, case="x", version="v")
+    for l in lines:
+        tell(lap=one.name, **l)
+    time.sleep(0.6)
+    return one, box
+
+
+went = lambda id, tokens=None, **more: [dict(id=id, most=90_000, hold=40_000, model="m")] + ([dict(id=id, tokens=tokens, status=200, **more)] if tokens is not None else [])
+one, box = lap(*went("a", 12_000), *went("b", 13_000))
+told = one.end()
+check("a lap costs what was told", (told["spent"], told["whole"], ledger.spent()) == (25_000, True, 25_000), told)
+one, box = lap(*went("c", 90_000, guess=True))
+check("an answer with no count closes the lap", not ledger.LAP.exists() and json.loads((box / "spent.json").read_text())["stopped"] == "a trip with no count")
+told = one.end()
+check("and it costs its whole limit", (told["spent"], told["whole"]) == (200_000, False), told)
+one, box = lap(*went("d", 5_000), dict(id="e", refused=90_000, tokens=0, why="the lap is over"))
+check("the limit has one name", json.loads((box / "spent.json").read_text())["stopped"] == "tokens")
+one.end()
+one, box = lap(*went("f", 1_000), *went("g", 1_000), most=2)
+check("the requests to the model are counted for the whole lap", one.closed == "requests to the model" and not ledger.LAP.exists())
+one.end()
+before = ledger.spent()
+one, box = lap(*went("h", 1_000))
+one.on = False  # its bench dies here: nothing ever closes it
+check("a lap that nobody closed costs its whole limit", ledger.spent() == before + 200_000, ledger.spent() - before)
+check("and it was of its version and case", ledger.laps()[-1] | {"case": "x", "version": "v", "whole": False} == ledger.laps()[-1])
+
+plain = {"tools": ["mcp__lume-dive__dive_see"], "servers": ["lume-dive"], "mode": "dontAsk"}
+check("the tools of the Dive are no breach", not bench.breaches([plain, {"ask": 1}]))
+check("a shell is", bench.breaches([plain | {"tools": ["Bash"]}, {"ask": 1}]))
+check("so is another server", bench.breaches([plain | {"servers": ["files"]}, {"ask": 1}]))
+check("and another mode", bench.breaches([plain | {"mode": "bypassPermissions"}, {"ask": 1}]))
+check("and a CLI that does not say", bench.breaches([{"ask": 1}]))
+
+if shutil.which("ffmpeg"):
+    for name, claims, well in (("a film as long as the clock says is whole", 6, True), ("a film that lost its end is not", 20, False)):
+        box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+        (box / "film").mkdir()
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=320x200:r=15:d=6", str(box / "film/screen.mkv")], check=True)
+        (box / "film/start.txt").write_text("1000")
+        (box / "film/end.txt").write_text(str(1000 + claims))
+        (box / "result.json").write_text(json.dumps({"ok": True, "why": "", "asked": "teste", "film": {"whole": True}}))
+        p = subprocess.run([sys.executable, str(HERE / "film.py"), str(box)], capture_output=True, text=True)
+        check(name, (box / "film.mp4").exists() and (p.returncode == 0) == well and ("INCOMPLETO" in (box / "film/captions.ass").read_text()) != well, p.stderr[-300:])
+else:
+    check("ffmpeg is in this VM", False)
+shutil.rmtree(TMP, ignore_errors=True)
+sys.exit(bool(bad))

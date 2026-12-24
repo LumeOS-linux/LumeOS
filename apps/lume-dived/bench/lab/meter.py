@@ -6,7 +6,8 @@ what was said. It stops the CLI after `BENCH_MOST` requests, or when all the CLI
 spent `BENCH_TOKENS`, cache included: with tools, one request goes to the model many times.
 
 Each line has when it was written (`at`) and by which meter (`pid`). A question also has the size of its picture, in bytes,
-and an answer what the CLI says of its own times. What the CLI does not say is left out, never written as zero.
+and an answer what the CLI says of its own times. What the CLI does not say is left out, never written as zero; a
+picture or a thinking that cannot be told is null. In a round by Keyper it stops nothing: that is for who has the key (`ledger.py`).
 """
 import json, os, re, subprocess, sys, threading, time
 
@@ -36,7 +37,7 @@ def picture(line):
 
 
 def numbers(values, *names):
-    return {k: values[k] for k in names if isinstance(values.get(k), (int, float))}
+    return {k: values[k] for k in names if isinstance(values.get(k), (int, float)) and not isinstance(values[k], bool)}
 
 
 def feed():
@@ -98,7 +99,7 @@ for line in child.stdout:
         details = (usage or {}).get("output_tokens_details")
         note(usage={k: v for k, v in (usage or {}).items() if isinstance(v, (int, float))}, error=bool(event.get("is_error")),
              times=numbers(event, "ttft_ms", "duration_ms", "duration_api_ms", "num_turns"),
-             thinking=details.get("thinking_tokens") if isinstance(details, dict) else None)
+             thinking=numbers(details, "thinking_tokens").get("thinking_tokens") if isinstance(details, dict) else None)
         if event.get("is_error") and re.search(r"quota|limit", str(event.get("result")), re.I):
             note(quota=True)
 sys.exit(child.wait())

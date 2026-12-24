@@ -17,7 +17,7 @@ trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 """
 import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time, unicodedata
 
-import film, jail, site_door
+import film, jail, ledger, site_door
 from cases import CASES, LOST_TO_PRIVACY
 
 
@@ -168,6 +168,19 @@ def measure(run, events, usage, sent_at):
     }
 
 
+def breaches(usage):
+    """What a model of the Dive may never have, by what the CLI says of itself."""
+    out = set()
+    for l in usage:
+        out |= {f"a model had the tool {t}" for t in l.get("tools") or [] if not t.startswith("mcp__lume-dive__")}
+        out |= {f"a model had the server {s}" for s in l.get("servers") or [] if s != "lume-dive"}
+        if l.get("mode") not in (None, "dontAsk"):
+            out.add(f"a model ran in the mode {l['mode']}")
+    if any(l.get("ask") for l in usage) and not any("tools" in l for l in usage):
+        out.add("no CLI said which tools it has")
+    return sorted(out)
+
+
 def stop(lab, here, ears, case, sent_at, root, moment=None):
     """The user presses Esc twice in the asked moment, waits, and asks for something else."""
     web = here.web
@@ -257,6 +270,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
         lab.FOLDERS.insert(0, home_of(folder) / "web")
     case, box = CASES[name], pathlib.Path("/run/bench")
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
+    result["asked"] = case.by_hud or (case.say if level == "B" or case.own_words else case.ask or "faça o roteiro")  # said here too: a film of what never began has to tell
     here = run = None
     ticks = lambda: sum(map(int, open(f"/proc/{here.comp.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) * 1000 // os.sysconf("SC_CLK_TCK")
 
@@ -286,11 +300,13 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 for cli in ("claude",) if jail.KEYPER else ("claude", "agy"):
                     if real := shutil.which(cli):
                         shim = root / "bin" / f"metered-{cli}"
-                        shim.write_text(f"#!/bin/sh\nBENCH_MOST={most} BENCH_TOKENS={tokens} exec python3 {HERE / 'meter.py'} {box / 'usage.jsonl'} {real} \"$@\"\n")
+                        shim.write_text(f"#!/bin/sh\nBENCH_MOST={0 if jail.KEYPER else most} BENCH_TOKENS={0 if jail.KEYPER else tokens} exec python3 {HERE / 'meter.py'} {box / 'usage.jsonl'} {real} \"$@\"\n")
                         shim.chmod(0o755)
                         config[f"{cli}_bin"] = str(shim)
             here.settings = json.dumps(config)
             (root / "config/lumeos/dive.json").write_text(here.settings)
+            if film.MODE != "0" and case.site:  # before there is a page: a game that never began has its film too
+                record(here)
             page = lambda p: p if re.match(r"[a-z]+:", p) else f"http://app.test/{p}"
             urls = [case.start] if case.start else [page(p) for p in case.pages]
             opened = 0
@@ -336,8 +352,6 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 for browser, p in case.windows:
                     open_page(browser, [page(p)], *{"chrome": ["--new-window"], "private": ["--incognito", "--new-window"]}.get(browser, []))
             time.sleep(1.2)
-            if film.MODE != "0" and case.site:  # from the page on: a game that never began has its film too
-                record(here)
             if case.before:
                 here.dived = dived
                 case.before(here)
@@ -438,6 +452,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:600]
             result["errors"] = [e.get("error") for e in events if e["ev"] in ("tool.result", "text.checked", "focus.checked", "aim.failed", "assistant.reply") and e.get("error")][:4]
+            result["breach"] = breaches(usage) if level == "B" else []
+            result["breach"] += getattr(run, "breach", [])
             if result["stopped"]:  # the CLI then exits with 247: not a fault of the Dive or of the model
                 result["why"] = f"the bench killed the model ({result['stopped']}); {result['why']}"
             # What was asked is known here: the trace keeps no words of the user, the screen or the model.
@@ -448,7 +464,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["false_claim"] = false_claim(case, result)
             # It did everything and tells the user that it failed.
             result["false_alarm"] = bool(not result["why"] and not case.stop and not case.no and ears.ended and not ears.ended["ok"])
-            result["ok"] = not result["why"] and not result["side"]
+            result["ok"] = not result["why"] and not result["side"] and not result["breach"]
             here.picture(box / "end.jpg")
     except Exception as err:  # a broken lab is told apart from a Dive that failed
         result |= {"why": f"LAB: {type(err).__name__} {err}", "lab": True}
@@ -461,6 +477,10 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             (box / "moments.json").write_text(json.dumps(run.watch.moments, ensure_ascii=False, indent=1))
         shutil.rmtree(here.root, ignore_errors=True)
     print("RESULT " + json.dumps(result, ensure_ascii=False))
+
+
+def md5(program):
+    return hashlib.md5(pathlib.Path(program).read_bytes()).hexdigest()[:8]
 
 
 def outside(level, name, a, config):
@@ -482,15 +502,23 @@ def outside(level, name, a, config):
     extra = [p for p in {a.comp, a.dived, *python[2:], *apps, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
     cmd = [*jail.command(box, brain=brain or jail.KEYPER, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", *python, str(HERE / "bench.py"), "inside", level, name,
            "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else []), *(["--as-used"] if a.as_used else [])]
-    started = time.time()
+    started, lap = time.time(), None
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=CASES[name].seconds + 90, preexec_fn=lambda: os.nice(19))
-        line = next((l for l in p.stdout.splitlines() if l.startswith("RESULT ")), None)
-        result = json.loads(line[7:]) if line else {"case": name, "level": level, "ok": False, "lab": True, "side": [], "why": "LAB: " + p.stderr[-300:]}
-    except subprocess.TimeoutExpired:
-        result = {"case": name, "level": level, "ok": False, "lab": True, "side": [], "why": "LAB: hung"}
-    for end in ends:
-        end.close()
+        if brain and jail.KEYPER:
+            lap = ledger.Lap(box, a.tokens, a.most, case=name, version=md5(a.dived), comp=md5(a.comp), note=a.note)
+        out, err, hung = jail.run_box(cmd, CASES[name].seconds + 90, [ledger.LAP] if lap else [])
+        line = next((l for l in out.splitlines() if l.startswith("RESULT ")), None)
+        result = json.loads(line[7:]) if line else {"case": name, "level": level, "ok": False, "lab": True, "side": [], "why": "LAB: hung" if hung else "LAB: " + err[-300:]}
+    finally:  # the box is dead by now, whatever happened
+        told = lap.end() if lap else None
+        for end in ends:
+            end.close()
+    if told:
+        result |= {"spent": told["spent"], "paid": told, "quota": bool(result.get("quota") or told["quota"])}
+        if told["stopped"] and not CASES[name].site:  # half of a case says nothing; a game says how far it got
+            result |= {"ok": False, "cut": told["stopped"], "why": f"the bench cut it ({told['stopped']}); {result['why']}"}
+        if not told["whole"]:
+            result |= {"ok": False, "why": f"NOT COUNTED: it cost its whole limit; {result['why']}"}
     if door:
         door.close()
         result["hosts"] = sorted({f"{h}{'' if ok else ' (refused)'}" for h, ok in asked})
@@ -507,6 +535,7 @@ def outside(level, name, a, config):
             try:
                 done = subprocess.run([sys.executable, str(HERE / "film.py"), str(kept)], capture_output=True, text=True, timeout=600)
                 result["film"]["joined"] = done.returncode == 0 or (done.stderr or "it failed")[-200:]
+                result["film"]["whole"] &= done.returncode == 0
             except subprocess.TimeoutExpired:  # the round goes on, and what was recorded is there
                 result["film"]["joined"] = "it took too long"
     shutil.rmtree(box, ignore_errors=True)
@@ -595,6 +624,8 @@ def last_baseline(level, engine, skip=None):
 
 def cost(r):
     """Tokens of a run. The larger of the two counts: a model that was stopped never tells its total."""
+    if r.get("paid"):  # by who has the key
+        return r["paid"]["spent"]
     return max(sum((r.get("tokens") or {}).values()), r.get("spent") or 0)
 
 
@@ -623,7 +654,7 @@ def main():
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--most", type=int, default=30, help="requests to a model in one case, at most")
     ap.add_argument("--tokens", type=int, default=200_000, help="tokens in one case, at most, cache included")
-    ap.add_argument("--all-tokens", type=int, default=500_000, help="tokens in all the cases together, at most")
+    ap.add_argument("--all-tokens", type=int, default=500_000, help="tokens in all the cases together, at most. By Keyper: in the whole round, with every lap of this VM (`ledger.py`)")
     ap.add_argument("--config", default="{}", help="more of dive.json, as JSON")
     ap.add_argument("--say", action="store_true", help="level A sends the words of every case too, and not a word that stands for them: for a daemon whose rules read the request")
     ap.add_argument("--as-used", action="store_true", help="accessibility is off when the browser opens, and the daemon turns it on: the order of who has the browser open already")
@@ -684,12 +715,22 @@ def main():
     git = lambda *words: subprocess.run(["git", "-C", str(HERE), *words], capture_output=True, text=True).stdout.strip()
     stamp = {"note": a.note, "say": a.say, "as_used": a.as_used, "test_client": a.client, "bench": os.environ.get("BENCH_COMMIT") or git("rev-parse", "--short=9", "HEAD"), "dived": origin(a.dived), "comp": origin(a.comp),
              "machine": os.environ.get("BENCH_MACHINE") or os.uname().nodename}
+    paid = a.level == "B" and jail.KEYPER
+    most_tokens = a.tokens
+    import signal
+    for s in (signal.SIGTERM, signal.SIGHUP):  # as Ctrl+C: the box is ended and the lap is closed on the way out
+        signal.signal(s, lambda n, _: sys.exit(128 + n))
     for turn in range(a.runs):
         for name in names:
-            if jail.SITE:  # what is left of the round
-                a.tokens = min(a.tokens, a.all_tokens - sum(map(cost, results)))
+            if paid:
+                left = a.all_tokens - ledger.spent()
+                # A game counts for how far it got, and may be cut short. Of another case half says nothing: it starts only if it can end.
+                if left < (ledger.FIRST if jail.SITE else most_tokens):
+                    print(f"STOPPED before {name}: {ledger.spent()} tokens spent of {a.all_tokens}", flush=True)
+                    sys.exit(7)
+                a.tokens = min(most_tokens, left)
             r = outside(a.level, name, a, config)
-            if r.get("lab") and not r.get("wrong_program") and not jail.SITE:  # one more chance for the lab, never for the Dive
+            if r.get("lab") and not r.get("wrong_program") and not jail.SITE and not paid:  # one more chance for the lab, never for the Dive
                 r = outside(a.level, name, a, config)
             if NO_PAIR.search(json.dumps([r.get("reply"), r.get("errors"), r.get("why")], ensure_ascii=False)):  # a refusal that was right by chance too
                 r |= {"ok": False, "lab": True, "why": "NOT MEASURED: this daemon does not act on this lume-comp"}
@@ -706,7 +747,11 @@ def main():
                 sys.exit("nothing here can be measured: stopped")
             if r.get("quota"):
                 sys.exit("the model says the quota is short: stopped")
-            if (spent := sum(map(cost, results))) >= a.all_tokens:
+            if r.get("breach"):
+                sys.exit(f"stopped: {'; '.join(r['breach'])}")
+            if paid and not r["paid"]["whole"]:
+                sys.exit("stopped: nobody knows what that one spent, and it counts as its whole limit")
+            if not paid and (spent := sum(map(cost, results))) >= a.all_tokens:
                 sys.exit(f"{spent} tokens spent: stopped")
     print()
     now, base = summary(results), last_baseline(a.level, a.engine)
