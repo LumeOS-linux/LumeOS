@@ -3946,12 +3946,65 @@ mod popover_tests {
         let mut reg = Registry::default();
         let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
         let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::power_osd(msg)), &shared, b.env()));
-        // Restart is the third one.
-        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))) && reg.is_open("power_osd"));
-        assert!(!left(&on(&mut reg, power_osd::Msg::Release(3))) && reg.is_open("power_osd"), "its neighbour");
-        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))));
-        assert!(left(&on(&mut reg, power_osd::Msg::Release(2))), "it asks to restart");
+        // Restart is the fifth one.
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(4))) && reg.is_open("power_osd"));
+        assert!(!left(&on(&mut reg, power_osd::Msg::Release(5))) && reg.is_open("power_osd"), "its neighbour");
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(4))));
+        assert!(left(&on(&mut reg, power_osd::Msg::Release(4))), "it asks to restart");
         assert!(!reg.is_open("power_osd"));
+    }
+
+    /// Super+Shift+E, from lume-comp: Log Out is chosen, and Enter is all it takes. Opened by its own
+    /// shortcut, the menu is on Suspend, and Log Out there is asked like the others.
+    #[test]
+    fn the_power_menu_opened_to_leave_logs_out_with_enter() {
+        use cosmic::iced::runtime::Action as RtAction;
+        let said = |asked: &Asked| -> Vec<String> {
+            let way = |a: &RtAction<_>| match a {
+                RtAction::Output(cosmic::Action::App(Message::Surfaces(Event::Ipc(verb, way)))) => Some(format!("{verb} {way}")),
+                _ => None,
+            };
+            asked._kept.iter().filter_map(way).collect()
+        };
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let shared = b.shared();
+        let mut reg = Registry::default();
+        let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::power_osd(msg)), &shared, b.env()));
+        reg.set_overlays_ready(false);
+        let _ = reg.handle(Event::Ipc("leave".into(), "menu".into()), &shared, b.env());
+        assert_eq!(reg.placing, Some("power_osd"));
+        let at = reg.place_gen;
+        placed(&mut reg, &b, at, "power_osd");
+        assert!(reg.is_open("power_osd"));
+        assert_eq!(said(&on(&mut reg, power_osd::Msg::Activate)), ["leave now"]);
+        assert!(!reg.is_open("power_osd"));
+
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
+        let _ = on(&mut reg, power_osd::Msg::Press(3));
+        assert_eq!(said(&on(&mut reg, power_osd::Msg::Release(3))), ["leave log-out"]);
+        // Open already, on Suspend: the shortcut moves it to Log Out.
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
+        let _ = on(&mut reg, power_osd::Msg::Leaving);
+        assert_eq!(said(&on(&mut reg, power_osd::Msg::Activate)), ["leave now"]);
+    }
+
+    /// From that menu with nothing unsaved there is no card; with something, there is.
+    #[test]
+    fn logging_out_from_the_menu_asks_only_over_unsaved_work() {
+        let unsaved = lume_shell_core::unsaved::Unsaved { app: "A".into(), what: "“a” couldn’t be saved.".into() };
+        for (read, card) in [(vec![], None), (vec![unsaved], Some("logout"))] {
+            let b = Bench::new();
+            let _runtime = b.rt.enter();
+            let shared = b.shared();
+            let mut reg = Registry::default();
+            reg.set_overlays_ready(false);
+            // The task that would ask the compositor is dropped, never run.
+            drop(reg.handle(Event::Msg(SurfaceMsg::logout(logout::Msg::Straight(read))), &shared, b.env()));
+            assert_eq!(reg.placing, card);
+        }
     }
 
     /// With nothing unsaved too: Restart and Shut Down did as told at once.

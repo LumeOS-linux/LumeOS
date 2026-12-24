@@ -4,6 +4,8 @@
 //! What they say and do is `pill.rs`'s and `notifications.rs`'s, in both
 //! looks, which ask there which of the two to draw.
 
+use std::cell::Cell;
+
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::core::widget::Tree;
@@ -85,7 +87,24 @@ fn most(fits: impl Fn(f32) -> bool) -> f32 {
 /// there. The card's veil and a button's plate add up: where the whole ink does
 /// not read on the two, both are weaker, by as much. Where a button is not told
 /// from its card then, the card gives way to it, and at last the letter does.
+///
+/// Every card with buttons asks it in every draw, all with one look: the last
+/// answer is kept.
 pub fn pointed_with_buttons(look: &Look) -> (Look, Look) {
+    thread_local! {
+        static LAST: Cell<Option<(Look, (Look, Look))>> = const { Cell::new(None) };
+    }
+    match LAST.get() {
+        Some((of, answer)) if of == *look => answer,
+        _ => {
+            let answer = work_out_buttons(look);
+            LAST.set(Some((*look, answer)));
+            answer
+        }
+    }
+}
+
+fn work_out_buttons(look: &Look) -> (Look, Look) {
     /// How far a plain button at rest is from its card.
     const TOLD: f32 = 6.0 / 255.0;
     let c = look.control;
@@ -111,7 +130,37 @@ pub fn pointed_with_buttons(look: &Look) -> (Look, Look) {
         }
     }
     let [top, base, hover, pressed, row_on, row_on_hover, row_on_pressed] = plates;
-    (hot, Look { control: ControlColors { top, base, hover, pressed, row_on, row_on_hover, row_on_pressed, ..c }, ..*look })
+    let mut keys = *look;
+    if look.dark {
+        // As drawn: on this glass the sheet's own red and green are nearly white.
+        let drawn = Look::new(true, look.accent, 1.0);
+        (keys.danger, keys.success) = (drawn.danger, drawn.success);
+    }
+    let danger_soft = backed(look, &hot, c.danger_soft, keys.danger);
+    let success_soft = backed(look, &hot, c.success_soft, keys.success);
+    let control = ControlColors { top, base, hover, pressed, row_on, row_on_hover, row_on_pressed, danger_soft, success_soft, ..c };
+    (hot, Look { control, ..keys })
+}
+
+/// The buttons of a card that has not the pointer on it, given `keys`, those it
+/// has under it: the red and the green ones are the same in both.
+pub fn unpointed(look: &Look, keys: &Look) -> Look {
+    let control = ControlColors { danger_soft: keys.control.danger_soft, success_soft: keys.control.success_soft, ..look.control };
+    Look { control, danger: keys.danger, success: keys.success, ..*look }
+}
+
+/// A red or a green button's `plate`, that its `ink` reads on over the card
+/// `hot`, under the pointer too: on clear dark glass the sheet's own colour is
+/// under it, as much as that takes.
+fn backed(look: &Look, hot: &Look, plate: Color, ink: Color) -> Color {
+    if !look.dark {
+        return plate;
+    }
+    let with = |clear: f32| atop(plate, Color { a: 1.0 - clear, ..ground(look) });
+    with(most(|clear| {
+        let rest = atop(with(clear), worst(hot));
+        [rest, atop(look.control.fill, rest)].into_iter().all(|under| contrast(ink, under) >= READS)
+    }))
 }
 
 /// What is small on a card (the app, the hour, how many more), in one ink with
@@ -507,7 +556,7 @@ mod tests {
                 assert!(step < room || reads.iter().all(|c| *c >= READS - 0.02), "{at}");
                 assert!(!dark || step < 72 || steps[2] >= 2.0, "{at}: it answers to the pointer");
                 if step >= whole {
-                    assert_eq!((hot, keys), (pointed(&look), look), "{at}: there is room for all");
+                    assert_eq!((hot, unpointed(&keys, &look)), (pointed(&look), look), "{at}: there is room for all");
                 }
                 // How far each is from the bare sheet.
                 let now = [card, rest, hover, pressed, first, first_hover, first_pressed].map(|c| away(c, sheet));
@@ -516,6 +565,38 @@ mod tests {
                 }
                 before = Some(now);
             }
+        }
+    }
+
+    /// The trash is red and what was copied green on any glass, and both read
+    /// with the pointer on the card, on the button and off them, in one ink.
+    #[test]
+    fn a_red_button_and_a_green_one_read_and_keep_their_colour() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        let base = Look::new_with_blur(true, lume_ui::theme::accent(None, true), 1.0, true);
+        let mut before: Option<[Color; 2]> = None;
+        for step in 30..=100 {
+            let look = base.with_popup_material(Some(step as f32 / 100.0)).popup_look(1.0).on_sheet();
+            let (hot, keys) = pointed_with_buttons(&look);
+            let away = unpointed(&look, &keys);
+            let seen = [Kind::Stop, Kind::Good].map(|kind| {
+                let [on, off] = [&keys, &away].map(|l| control::Look::new(kind, &l.on_sheet()));
+                assert_eq!(on, off, "{kind:?} at {step}: the pointer on the card changes nothing of it");
+                for (plate, card) in [(on.rest, &hot), (on.hover, &hot), (on.pressed, &hot), (on.rest, &look)] {
+                    let reads = contrast(on.ink, atop(plate[0], worst(card)));
+                    assert!(reads >= READS - 0.02, "{kind:?} at {step}: {reads:.2}");
+                }
+                let own = if kind == Kind::Stop { on.ink.r - on.ink.g } else { on.ink.g - on.ink.r };
+                assert!(own >= 0.2, "{kind:?} at {step}: it is still red or green, {:?}", on.ink);
+                atop(on.rest[0], worst(&hot))
+            });
+            if let Some(before) = before {
+                let near = |a: f32, b: f32| (a - b).abs() * 255.0 < 5.0;
+                assert!(seen.iter().zip(before).all(|(a, b)| near(a.r, b.r) && near(a.g, b.g) && near(a.b, b.b)), "at {step}: {before:?} to {seen:?}");
+            }
+            before = Some(seen);
         }
     }
 

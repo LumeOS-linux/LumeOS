@@ -5020,6 +5020,7 @@ mod tests {
                             notch: false,
                             grow_at: None,
                             leaving: false,
+                            gone_w: 88.0,
                             animated: true,
                             physics,
                             on_gone: Msg::Tick,
