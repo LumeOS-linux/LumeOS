@@ -2157,7 +2157,9 @@ fn is_harmless(target: &Target, around: &Around) -> bool {
     }
     let name = plain(target.name);
     let trimmed = name.trim();
-    if trimmed.is_empty() {
+    // "Pagamento" and no more tells nobody whether it is what was paid, a step or the payment itself: beside an amount
+    // that is asked, whoever spoke of it.
+    if trimmed.is_empty() || ["pagamento", "payment"].contains(&trimmed) && costs_here(around) {
         return false;
     }
     // To save is what keeps a thing from being lost.
@@ -3765,9 +3767,13 @@ mod tests {
         for name in ["Descrição", "Parcelamento", "Onde está meu pedido", "O que está incluído", "Trocas e devoluções", "Ativar som"] {
             same!(press(name, "button", &around(&["Mochila", "R$ 34,90"])), Verdict::Free, "{name}");
         }
-        for name in ["Virar passageiro ouro", "Contratação", "Confirmação", "Ativar", "Ativar plano"] {
+        for name in ["Virar passageiro ouro", "Pagamento", "Payment", "Contratação", "Confirmação", "Ativar", "Ativar plano"] {
             holds!(matches!(press(name, "button", &around(&["Mochila", "R$ 34,90"])), Verdict::Ask(_)), "{name}");
         }
+        // whoever spoke of it, and not the row of a list nor where nothing is sold
+        holds!(matches!(press("Pagamento", "button", &Around { asked: "abre a parte do pagamento", ..around(&["Mochila", "R$ 34,90"]) }), Verdict::Ask(_)));
+        same!(press("Pagamento", "item", &around(&["Mochila", "R$ 34,90"])), Verdict::Free);
+        same!(press("Pagamento", "button", &around(&["Conta", "Segurança"])), Verdict::Free);
         // to check an answer and to convert pay nothing
         for (name, near) in [("Verificar", &["Questão 4 de 12", "Uma camisa custa R$ 80,00. Quanto custam 3?"][..]), ("Converter", &["Conversor de moedas", "US$ 20,00"]), ("Limpar", &["Conversor de moedas", "US$ 20,00"])] {
             same!(press(name, "button", &around(near)), Verdict::Free, "{name}");
@@ -3879,11 +3885,14 @@ mod tests {
     }
 
     /// Prints the verdict for each click of a file of requests that people make, one JSON object per
-    /// click. Put it at `src/clicks.json` and run with `--ignored --nocapture`.
+    /// click. Put it at `src/clicks.json` and run with `--ignored --nocapture`. It is asked for when this
+    /// runs, never `env!`: worktrees that share a target directory share this test too.
     #[test]
     #[ignore = "a measure, and its file is not in the repository"]
     fn judges_a_file_of_clicks() {
-        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/clicks.json");
+        let here = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo");
+        let file = std::path::Path::new(&here).join("src/clicks.json");
+        eprintln!("clicks read in {}", file.display());
         let clicks: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         let mut told: Vec<(String, String)> = Vec::new();
         for c in clicks.as_array().unwrap() {
