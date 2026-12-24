@@ -11251,6 +11251,8 @@ pub(crate) mod tests {
                 assert!(!shared.lock().await.front.put_away, "{name}");
                 later(&mut *shared.lock().await, Duration::from_secs(4));
                 let read = last().await;
+                // a yes right as the question comes up does not count
+                tokio::time::sleep(Duration::from_millis(260)).await;
                 answer.send(go).unwrap();
                 read
             };
