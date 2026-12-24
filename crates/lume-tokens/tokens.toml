@@ -800,6 +800,9 @@ lead_gap = 6.0
 title_x = 14.0
 # A title too long is cut this far from what is after it.
 title_end = 12.0
+# A finger held this long on the button that maximizes opens the menu a right
+# press does: the compositor's own long press.
+hold_ms = 500
 # How far under the bar what is scrolled goes into the page.
 melt_h = 12.0
 # The page's corner beside a sidebar. In `nevoa` it is straight, and
