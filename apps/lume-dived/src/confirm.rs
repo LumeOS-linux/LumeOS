@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::protocol::DaemonEvent;
-use lume_dive_core::question::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, NAME_MAX, Nameless, Place, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
+use lume_dive_core::question::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, NAME_MAX, Place, Question, TEXT_MAX, TITLE_MAX, Which, pt, quoted};
 use lume_dive_core::safety::is_window_blocked;
 use futures_util::future::join_all;
 use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
@@ -62,7 +62,7 @@ pub const CHANGED: &str = "refused: the screen changed after the user's click, s
 
 pub const WINDOW_GONE: &str = "refused: that window is gone";
 /// Two windows that a question would call the same.
-pub const TWINS: &str = "refused: another window looks just like that one and has no title to show, so the user could not tell which one would close. \
+pub const TWINS: &str = "refused: another window looks just like that one, by its title too, so the user could not tell which one would close. \
      It was not done: tell them to bring the one they mean to the front and ask again";
 /// The entry that the user said yes to was in it, and another menu may have the same name for another thing.
 pub const MENU_CLOSED: &str = "refused: the menu closed while the user was asked, so nothing was pressed in it. They have to ask again";
@@ -87,9 +87,9 @@ pub struct Subject {
     pub title: String,
     /// The title stays out of the question.
     pub private: bool,
-    /// What the question says of a window that closes, when it shows no title. It is part of the yes: whoever was asked
-    /// about the one in front did not mean the same window once it is behind.
-    pub nameless: Option<Nameless>,
+    /// What the question says of a window that closes, when its title does not tell which one it is. It is part of the
+    /// yes: whoever was asked about the one in front did not mean the same window once it is behind.
+    pub which: Option<Which>,
     pub page: Page,
     pub keys: Option<String>,
     /// What stands around the target. A list that scrolls may give the same button to another row.
@@ -165,7 +165,7 @@ impl Subject {
             app_id: window.app_id.clone(),
             title: window.title.clone(),
             private: false,
-            nameless: None,
+            which: None,
             page: Page::None,
             object: None,
             role: String::new(),
@@ -372,7 +372,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         // A window on the blocklist gets no input, so it does not come this far.
         private: false,
         // Keys go to the window in front, and the question says so.
-        nameless: None,
+        which: None,
         page,
         object: at.element.map(|e| e.obj.clone()),
         role: at.element.map(|e| e.role.to_string()).unwrap_or_default(),
@@ -955,28 +955,42 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
     if free && !private {
         return Ok(None);
     }
-    let nameless = nameless(st, window);
-    if nameless.is_some() && st.wm_state.windows.iter().any(|w| w.id != *id && self::nameless(st, w) == nameless) {
+    let which = which(st, window);
+    if which.is_some() && st.wm_state.windows.iter().any(|w| w.id != *id && self::which(st, w) == which && (private || same_shown(w, window))) {
         return Err(TWINS.into());
     }
-    Ok(Some(Subject { private, nameless, role: "window".into(), name: "a janela toda".into(), ..Subject::of_window(Kind::Close, window) }))
+    Ok(Some(Subject { private, which, role: "window".into(), name: "a janela toda".into(), ..Subject::of_window(Kind::Close, window) }))
 }
 
-/// What a question says of `window` when it shows no title of it.
-fn nameless(st: &SharedState, window: &WmWindow) -> Option<Nameless> {
+/// Whether a question would show the same title for both.
+fn same_shown(a: &WmWindow, b: &WmWindow) -> bool {
+    quoted(&a.title, TITLE_MAX) == quoted(&b.title, TITLE_MAX)
+}
+
+/// What a question says of `window` when the title that it shows, if any, does not tell which one it is.
+fn which(st: &SharedState, window: &WmWindow) -> Option<Which> {
     let private = is_window_blocked(&window.app_id, &window.title, &st.config);
-    if !private && !quoted(&window.title, TITLE_MAX).is_empty() {
+    let wm = &st.wm_state;
+    let tells = !quoted(&window.title, TITLE_MAX).is_empty() && !wm.windows.iter().any(|w| w.id != window.id && same_shown(w, window));
+    if !private && tells {
         return None;
     }
     // Nobody is in front while the HUD has the keyboard: then it is the last one that was.
-    let front = crate::daemon::in_front(&st.wm_state).map(|w| w.id.clone()).or_else(|| st.confirm.inner().front.clone());
+    let front = crate::daemon::in_front(wm).map(|w| w.id.clone()).or_else(|| st.confirm.inner().front.clone());
     let place = match front {
         _ if window.minimized => Some(Place::Minimized),
         Some(front) if front == window.id => Some(Place::Front),
+        _ if is_elsewhere(wm, window) => Some(Place::Elsewhere),
         Some(_) => Some(Place::Behind),
         None => None,
     };
-    Some(Nameless { program: short_name(&window.app_id), private, place })
+    Some(Which { program: short_name(&window.app_id), private, place })
+}
+
+/// Whether `window` is on a desktop that no screen shows. Not when the compositor does not tell.
+fn is_elsewhere(wm: &WmState, window: &WmWindow) -> bool {
+    let mut shown = wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).peekable();
+    window.workspace_id > 0 && shown.peek().is_some() && shown.all(|id| id != window.workspace_id)
 }
 
 /// `text`, which goes into `window` without the signs that its program would change.
@@ -1203,7 +1217,7 @@ fn bare(id: u64, subject: &Subject) -> Question {
         id,
         does: Does::Press,
         what: String::new(),
-        nameless: None,
+        which: None,
         inside: String::new(),
         near: String::new(),
         guess: false,
@@ -1253,7 +1267,7 @@ fn question(id: u64, subject: &Subject) -> Question {
             false => quoted(&subject.name, NAME_MAX),
         },
         inside: quoted(&subject.inside, TEXT_MAX),
-        nameless: subject.nameless.clone(),
+        which: subject.which.clone(),
         near: match (subject.alike || subject.again) && !subject.dialog {
             true => {
                 // What stands beside it tells it from the others, and is not said twice.
@@ -1337,7 +1351,7 @@ pub(crate) mod tests {
             app_id: "firefox".into(),
             title: "Fotos".into(),
             private: false,
-            nameless: None,
+            which: None,
             object: None,
             role: "button".into(),
             name: "Excluir álbum".into(),
@@ -2152,6 +2166,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn windows_of_one_title_are_told_apart_by_where_they_are() {
+        let mut room = room("close-one-title").await;
+        let shared = Arc::clone(&room.shared);
+        untitled(&room, ["org.example.Reader", "org.example.Reader", "org.example.Editor"]).await;
+        {
+            let mut st = shared.lock().await;
+            st.wm_state.windows.iter_mut().for_each(|w| (w.title, w.workspace_id) = ("Contas".into(), 1));
+            st.wm_state.workspaces = [1, 2].map(|id| lume_wm::WmWorkspace { id, active: id == 1, ..Default::default() }).into();
+        }
+        for (id, desktop, line) in [
+            ("1", 1, "Fecho a janela «Contas» de «Reader», a que está na frente?"),
+            ("2", 1, "Fecho a janela «Contas» de «Reader», a que está atrás?"),
+            ("2", 2, "Fecho a janela «Contas» de «Reader», a que está em outra área de trabalho?"),
+            ("3", 1, "Fecho a janela «Contas» de «Editor», a que está atrás?"),
+        ] {
+            shared.lock().await.wm_state.windows[1].workspace_id = desktop;
+            let user = async {
+                let (ask, answer) = room.asked().await;
+                assert_eq!(ask.line(), line);
+                answer.send(false).unwrap();
+            };
+            let (done, ()) = tokio::join!(window_action(&shared, WmAction::CloseWindow { id: id.into() }, false), user);
+            assert_eq!(done, Err(SAID_NO.into()), "{id}");
+            shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+        }
+        // alone with its title, the title is enough
+        shared.lock().await.wm_state.windows[2].title = "Notas".into();
+        let st = shared.lock().await;
+        let asks = closing(&st, &WmAction::CloseWindow { id: "3".into() }, false).unwrap().unwrap();
+        assert_eq!(line(&asks), "Fecho a janela «Notas»?");
+    }
+
+    /// The refusal says to bring the right one to the front, and that has to be enough: with a title or without one, and
+    /// with the keyboard on the HUD, where the request is written.
+    #[tokio::test]
+    async fn after_the_refusal_of_two_alike_the_one_brought_to_the_front_closes() {
+        for title in ["", "Contas"] {
+            let mut room = room(if title.is_empty() { "close-twins-untitled" } else { "close-twins-titled" }).await;
+            let shared = Arc::clone(&room.shared);
+            untitled(&room, ["org.example.Editor", "org.example.Reader", "org.example.Reader"]).await;
+            shared.lock().await.wm_state.windows[1..].iter_mut().for_each(|w| w.title = title.into());
+            let close = || window_action(&shared, WmAction::CloseWindow { id: "3".into() }, false);
+            assert_eq!(close().await, Err(TWINS.into()));
+            assert!(room.cards.none_came() && closed(&room).is_empty());
+            // they do as it says, and ask again
+            brings_to_the_front(&shared, "3").await;
+            refresh_windows(&shared).await;
+            {
+                let mut st = shared.lock().await;
+                st.wm_state.windows.iter_mut().for_each(|w| w.focused = false);
+                st.wm_state.focused_window = None;
+                st.halt.fetch_add(1, Ordering::AcqRel);
+            }
+            let user = async {
+                let (ask, answer) = room.asked().await;
+                assert!(ask.line().ends_with(" de «Reader», a que está na frente?"), "{}", ask.line());
+                answer.send(true).unwrap();
+            };
+            let (done, ()) = tokio::join!(close(), user);
+            assert_eq!((done, closed(&room)), (Ok(()), vec!["3".to_string()]), "«{title}»");
+        }
+    }
+
+    #[tokio::test]
     async fn a_yes_to_the_window_in_front_closes_no_other_that_came_there() {
         let mut room = room("close-front-moves").await;
         let shared = Arc::clone(&room.shared);
@@ -2233,8 +2311,8 @@ pub(crate) mod tests {
         // a key that closes it says so too, and a private window tells what is lost without its title
         let keys = Subject { kind: Kind::Close, keys: Some("Ctrl+W".into()), title: "*ata.md".into(), role: String::new(), near: Vec::new(), dialog: false, ..delete_album() };
         assert!(line(&keys).starts_with("Aperto Ctrl+W e fecho «*ata.md»? O que não foi salvo se perde."), "{}", line(&keys));
-        let nameless = Some(Nameless { program: "KeePassXC".into(), private: true, place: Some(Place::Behind) });
-        let hidden = Subject { private: true, nameless, keys: None, role: "window".into(), ..keys.clone() };
+        let which = Some(Which { program: "KeePassXC".into(), private: true, place: Some(Place::Behind) });
+        let hidden = Subject { private: true, which, keys: None, role: "window".into(), ..keys.clone() };
         assert!(line(&hidden).starts_with("Fecho a janela privada de «KeePassXC», a que está atrás? O que não foi salvo se perde."), "{}", line(&hidden));
         assert!(!line(&Subject { title: "ata.md".into(), ..keys }).contains("se perde"));
         // the button that throws it away, and no button of another box

@@ -81,11 +81,13 @@ pub enum Place {
     Front,
     Behind,
     Minimized,
+    /// On a desktop that is not shown now.
+    Elsewhere,
 }
 
-/// What tells a window from the others when the question shows no title of it.
+/// What tells a window from the others when its title does not: it has none, none is shown, or another one has the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Nameless {
+pub struct Which {
     /// What its program is called. Empty when it does not say.
     pub program: String,
     /// It has a title, and that one is not shown.
@@ -100,9 +102,9 @@ pub struct Question {
     pub does: Does,
     /// The target, or the title of the window that would close. Empty when it has none.
     pub what: String,
-    /// For a window that would close and has no `what`.
+    /// For a window that would close, when `what` does not tell which one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nameless: Option<Nameless>,
+    pub which: Option<Which>,
     /// What is written on the target, when that is not its name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub inside: String,
@@ -157,7 +159,7 @@ impl std::fmt::Debug for Question {
 impl Question {
     /// The question for a listener that is not the HUD: that there is one, and none of its words.
     pub fn for_others(&self) -> Self {
-        Self { what: String::new(), nameless: None, inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), loses: false, already: None, ..self.clone() }
+        Self { what: String::new(), which: None, inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), loses: false, already: None, ..self.clone() }
     }
 
     /// The one line the user reads.
@@ -168,7 +170,7 @@ impl Question {
 
 /// All that the user reads of a question, in Portuguese. Another language is another module like this one.
 pub mod pt {
-    use super::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, Nameless, Place, Question, TEXT_MAX, TITLE_MAX, quoted};
+    use super::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, Place, Question, TEXT_MAX, TITLE_MAX, Which, quoted};
 
     pub const YES: &str = "Sim";
     pub const NO: &str = "Não";
@@ -206,7 +208,7 @@ pub mod pt {
                 let press = keys.as_ref().map_or("Clico em".into(), |keys| format!("Aperto {keys} em"));
                 format!("{press} {} e dou {}", named("algo que não sei o que é"), access(&question.gains))
             }
-            (Does::Close, None) => format!("Fecho a janela {}", named(&question.nameless.as_ref().map_or("sem título".into(), nameless))),
+            (Does::Close, None) => format!("Fecho a janela {}", question.which.as_ref().map_or_else(|| named("sem título"), |window| which(&what, window))),
             (Does::Close, Some(keys)) => format!("Aperto {keys} e fecho {}", named("o que está na frente")),
             (Does::Send, Some(_)) => match question.text.as_deref().map(|text| quoted(text, FORM_MAX)) {
                 Some(text) if !text.is_empty() => format!("Envio «{text}» em {}", named("um campo sem nome")),
@@ -262,15 +264,20 @@ pub mod pt {
         format!("{act}{near}?{already}{loses}{unseen}{site}")
     }
 
-    /// "sem título de «Firefox», a que está atrás". Never that it is in front when it is not.
-    fn nameless(window: &Nameless) -> String {
-        let kind = if window.private { "privada" } else { "sem título" };
+    /// "sem título de «Firefox», a que está atrás", or "«Contas» de «Firefox», …". Never that it is in front when it is not.
+    fn which(what: &str, window: &Which) -> String {
+        let kind = match window.private {
+            true => "privada".into(),
+            false if what.is_empty() => "sem título".into(),
+            false => format!("«{what}»"),
+        };
         let program = quoted(&window.program, TITLE_MAX);
         let of = if program.is_empty() { String::new() } else { format!(" de «{program}»") };
         let place = match window.place {
             Some(Place::Front) => ", a que está na frente",
             Some(Place::Behind) => ", a que está atrás",
             Some(Place::Minimized) => ", a que está minimizada",
+            Some(Place::Elsewhere) => ", a que está em outra área de trabalho",
             None => "",
         };
         format!("{kind}{of}{place}")
@@ -387,7 +394,7 @@ mod tests {
             id: 1,
             does: Does::Press,
             what: what.into(),
-            nameless: None,
+            which: None,
             inside: String::new(),
             near: String::new(),
             dialog: false,
@@ -429,9 +436,11 @@ mod tests {
             ("a», a que está na frente", false, Some(Place::Behind), "Fecho a janela sem título de «a, a que está na frente», a que está atrás?"),
             ("", false, None, "Fecho a janela sem título?"),
         ] {
-            let nameless = Some(Nameless { program: program.into(), private, place });
-            assert_eq!(Question { what: String::new(), nameless, ..close.clone() }.line(), line);
+            let which = Some(Which { program: program.into(), private, place });
+            assert_eq!(Question { what: String::new(), which, ..close.clone() }.line(), line);
         }
+        let twin = Some(Which { program: "Firefox".into(), private: false, place: Some(Place::Elsewhere) });
+        assert_eq!(Question { which: twin, ..close.clone() }.line(), "Fecho a janela «Conta» de «Firefox», a que está em outra área de trabalho?");
         let before = |already| Question { already: Some(already), ..press("Enviar") }.line();
         assert_eq!(before(Already::Sent), "Clico em «Enviar»? Este pedido já pode ter enviado algo. · loja.exemplo.com");
         assert_eq!(before(Already::Erased), "Clico em «Enviar»? Este pedido já pode ter apagado algo. · loja.exemplo.com");
@@ -544,7 +553,7 @@ mod tests {
 
     #[test]
     fn its_words_go_to_the_hud_alone() {
-        let send = Question { keys: Some("Return".into()), text: Some("segredo".into()), near: "segredo".into(), inside: "segredo".into(), nameless: Some(Nameless { program: "segredo".into(), private: true, place: None }), gains: vec!["segredo".into()], deal: Deal { amounts: vec!["segredo".into()], to: vec!["segredo".into()] }, ..press("segredo") };
+        let send = Question { keys: Some("Return".into()), text: Some("segredo".into()), near: "segredo".into(), inside: "segredo".into(), which: Some(Which { program: "segredo".into(), private: true, place: None }), gains: vec!["segredo".into()], deal: Deal { amounts: vec!["segredo".into()], to: vec!["segredo".into()] }, ..press("segredo") };
         assert!(!format!("{send:?}").contains("segredo"));
         let others = serde_json::to_string(&send.for_others()).unwrap();
         assert!(!others.contains("segredo") && !others.contains("exemplo"), "{others}");
