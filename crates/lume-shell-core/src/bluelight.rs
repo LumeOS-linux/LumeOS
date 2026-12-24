@@ -7,7 +7,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use lume_settings_core::store::{self, Store};
@@ -15,6 +15,9 @@ use crate::file_watch;
 use serde_json::{Map, Number, Value};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::{Connection, Dispatch, QueueHandle};
 
 use crate::hypr::publish;
 
@@ -31,6 +34,8 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// Night Light configuration mirrored from `~/.config/lumeos/bluelight.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
+    /// See [`supported`]. `false` until it was asked.
+    pub supported: bool,
     /// Whether the blue-light filter is currently active.
     pub enabled: bool,
     /// Filter warmth in `0.0..=1.0` (higher = warmer).
@@ -46,6 +51,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            supported: false,
             enabled: false,
             intensity: 0.6,
             schedule_enabled: false,
@@ -72,6 +78,7 @@ fn default_path() -> PathBuf {
 fn state_from_store(st: &Store) -> State {
     let def = State::default();
     State {
+        supported: def.supported,
         enabled: st.bool(KEY_ENABLED, def.enabled),
         intensity: st.f64(KEY_INTENSITY, f64::from(def.intensity)) as f32,
         schedule_enabled: st.bool(KEY_SCHEDULE_ENABLED, def.schedule_enabled),
@@ -185,6 +192,51 @@ fn local_minutes_since_midnight() -> u16 {
 enum SunsetBackend {
     Wlsunset(PathBuf),
     Hyprsunset(PathBuf),
+}
+
+/// What `wlsunset` colours the screens through.
+const GAMMA_CONTROL: &str = "zwlr_gamma_control_manager_v1";
+/// What `hyprsunset` does it through, on Hyprland.
+const CTM_CONTROL: &str = "hyprland_ctm_control_manager_v1";
+
+/// Whether the compositor lets the screens' colours be changed: without it
+/// Night Light does nothing, whatever `bluelight.json` says, and is not offered.
+///
+/// Asked once and kept: a new compositor is a new session. The first call waits
+/// for the compositor, so not on a window's thread. No compositor is a no.
+pub fn supported() -> bool {
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    *ANSWER.get_or_init(|| match offered() {
+        Ok(names) => can_colour(lume_wm::detect_compositor(), &names),
+        Err(e) => {
+            log::warn!("bluelight: the compositor was not asked for its colour control: {e}");
+            false
+        }
+    })
+}
+
+fn can_colour(compositor: lume_wm::CompositorKind, offered: &[String]) -> bool {
+    let has = |name: &str| offered.iter().any(|o| o == name);
+    has(GAMMA_CONTROL) || (compositor != lume_wm::CompositorKind::LumeComp && has(CTM_CONTROL))
+}
+
+/// The names of all the compositor offers.
+fn offered() -> Result<Vec<String>, String> {
+    struct Names;
+    impl Dispatch<WlRegistry, GlobalListContents> for Names {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
+    let (globals, _queue) = registry_queue_init::<Names>(&conn).map_err(|e| e.to_string())?;
+    Ok(globals.contents().with_list(|all| all.iter().map(|g| g.interface.clone()).collect()))
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -307,14 +359,10 @@ pub fn spawn() -> watch::Receiver<State> {
     tokio::spawn(file_watch::watch_to_channel("bluelight", path.clone(), ev_tx, || ()));
 
     tokio::spawn(async move {
+        let supported = tokio::task::spawn_blocking(supported).await.unwrap_or(false);
         let mut st = Store::open(&path);
-        let mut current = if st.is_read() {
-            let s = state_from_store(&st);
-            publish(&tx, s.clone());
-            s
-        } else {
-            State::default()
-        };
+        let mut current = State { supported, ..if st.is_read() { state_from_store(&st) } else { State::default() } };
+        publish(&tx, current.clone());
 
         let mut runner = SunsetRunner::new();
         runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
@@ -335,7 +383,7 @@ pub fn spawn() -> watch::Receiver<State> {
                     match st.reload() {
                         Ok(()) => {
                             let prev_sched = current.schedule_enabled;
-                            current = state_from_store(&st);
+                            current = State { supported, ..state_from_store(&st) };
                             if current.schedule_enabled != prev_sched {
                                 schedule_tick = make_schedule_tick(current.schedule_enabled);
                             }
@@ -416,6 +464,18 @@ mod tests {
     }
 
     #[test]
+    fn night_light_is_offered_only_where_the_colours_can_be_changed() {
+        use lume_wm::CompositorKind::{Hyprland, LumeComp, Unknown};
+        let names = |more: &[&str]| -> Vec<String> { ["wl_compositor", "wl_output"].iter().chain(more).map(|n| n.to_string()).collect() };
+        for compositor in [LumeComp, Hyprland, Unknown] {
+            assert!(!can_colour(compositor, &names(&[])));
+            assert!(can_colour(compositor, &names(&[GAMMA_CONTROL])));
+        }
+        // hyprsunset's own is of no use to the program lume-comp's session runs.
+        assert!(can_colour(Hyprland, &names(&[CTM_CONTROL])) && !can_colour(LumeComp, &names(&[CTM_CONTROL])));
+    }
+
+    #[test]
     fn json_roundtrip_keeps_unknown_keys() {
         let dir = tmpdir("roundtrip");
         let path = dir.join("bluelight.json");
@@ -443,6 +503,7 @@ mod tests {
                 schedule_enabled: true,
                 on_time: "20:30".into(),
                 off_time: "06:15".into(),
+                ..State::default()
             }
         );
 
@@ -468,6 +529,7 @@ mod tests {
                 schedule_enabled: true,
                 on_time: "20:30".into(),
                 off_time: "06:15".into(),
+                ..State::default()
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -527,6 +589,7 @@ mod tests {
             schedule_enabled: true,
             on_time: "21:00".into(),
             off_time: "07:00".into(),
+            ..State::default()
         };
         assert_eq!(effective_temperature(&scheduled, 22 * 60), Some(4150));
         assert_eq!(effective_temperature(&scheduled, 3 * 60), Some(4150));

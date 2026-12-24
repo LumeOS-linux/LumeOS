@@ -181,6 +181,7 @@ fn found_by(keyword: &str, shown: impl Fn(Unread) -> bool) -> bool {
     match keyword {
         "hover" | "raise" => shown(Unread::Focus),
         "numlock" => shown(Unread::NumLock),
+        "night light" => shown(Unread::NightLight),
         _ => true,
     }
 }
@@ -205,7 +206,7 @@ mod tests {
     /// by it; the words are of the pages all the same.
     #[test]
     fn a_control_that_is_not_shown_is_not_found() {
-        for (word, control) in [("hover", Unread::Focus), ("raise", Unread::Focus), ("numlock", Unread::NumLock)] {
+        for (word, control) in [("hover", Unread::Focus), ("raise", Unread::Focus), ("numlock", Unread::NumLock), ("night light", Unread::NightLight)] {
             assert!(ALL.iter().any(|i| i.keywords.contains(&word)), "{word}");
             assert!(found_by(word, |_| true));
             assert!(!found_by(word, |asked| asked != control), "{word}");

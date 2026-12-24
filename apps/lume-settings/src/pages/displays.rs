@@ -30,6 +30,7 @@ use cosmic::widget::{self, container};
 use serde_json::json;
 
 use super::Ctx;
+use super::decorations::{Unread, shown};
 use crate::demo::Drawn;
 use crate::lang::{pt, tr};
 use crate::look::Look;
@@ -1055,7 +1056,9 @@ impl Page {
                 if let Some(sel) = self.sel() {
                     blocks.push(self.monitor_card(sel, ctx));
                 }
-                blocks.push(self.night_light(look));
+                if shown(Unread::NightLight) {
+                    blocks.push(self.night_light(look));
+                }
             }
             DisplaysTab::DockAndEdges => {
                 let mut dock_cfg = DockConfig::from_store(&ctx.store);
