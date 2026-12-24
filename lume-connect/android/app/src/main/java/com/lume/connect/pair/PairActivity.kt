@@ -8,12 +8,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -68,15 +71,22 @@ internal fun PairPage(
                 Spacer(Modifier.height(18.dp))
                 Text(
                     v.code.chunked(3).joinToString(" "), Modifier.fillMaxWidth(), fontSize = 44.sp, lineHeight = 52.sp,
-                    fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, color = c.fg,
+                    fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, color = c.fg,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                 )
             }
             Spacer(Modifier.height(18.dp))
             when {
                 v.phase == Phase.COMPARE -> {
-                    LumeButton("São iguais", { same(v.code) })
+                    // Neither stands out, nor takes the touch meant for what was there before.
+                    var ready by remember { mutableStateOf(false) }
+                    LaunchedEffect(v.code) {
+                        delay(600)
+                        ready = true
+                    }
+                    LumeButton("São iguais", { if (ready) same(v.code) }, quiet = true)
                     Spacer(Modifier.height(10.dp))
-                    LumeButton("São diferentes", different, quiet = true)
+                    LumeButton("São diferentes", { if (ready) different() }, quiet = true)
                 }
                 v.phase.running -> LumeButton("Cancelar", leave, quiet = true)
                 v.foreign -> {
