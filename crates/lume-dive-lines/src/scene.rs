@@ -103,6 +103,28 @@ impl Color {
         };
         Some(Self::new(hue, shade))
     }
+
+    /// What it is on the screen, in the palette of Excalidraw, whose names and shades these are.
+    pub fn rgb(self) -> [u8; 3] {
+        let shades: [u32; 5] = match self.hue {
+            Hue::White => [0xff_ff_ff; 5],
+            Hue::Black => [0x1e_1e_1e; 5],
+            Hue::Gray => [0xf8_f9_fa, 0xe9_ec_ef, 0xce_d4_da, 0x86_8e_96, 0x34_3a_40],
+            Hue::Brown => [0xf8_f1_ee, 0xea_dd_d7, 0xd2_ba_b0, 0xa1_80_72, 0x84_63_58],
+            Hue::Red => [0xff_f5_f5, 0xff_c9_c9, 0xff_87_87, 0xfa_52_52, 0xe0_31_31],
+            Hue::Pink => [0xff_f0_f6, 0xfc_c2_d7, 0xf7_83_ac, 0xe6_49_80, 0xc2_25_5c],
+            Hue::Purple => [0xf8_f0_fc, 0xee_be_fa, 0xda_77_f2, 0xbe_4b_db, 0x9c_36_b5],
+            Hue::Violet => [0xf3_f0_ff, 0xd0_bf_ff, 0x97_75_fa, 0x79_50_f2, 0x67_41_d9],
+            Hue::Blue => [0xe7_f5_ff, 0xa5_d8_ff, 0x4d_ab_f7, 0x22_8b_e6, 0x19_71_c2],
+            Hue::Cyan => [0xe3_fa_fc, 0x99_e9_f2, 0x3b_c9_db, 0x15_aa_bf, 0x0c_85_99],
+            Hue::Teal => [0xe6_fc_f5, 0x96_f2_d7, 0x38_d9_a9, 0x12_b8_86, 0x09_92_68],
+            Hue::Green => [0xeb_fb_ee, 0xb2_f2_bb, 0x69_db_7c, 0x40_c0_57, 0x2f_9e_44],
+            Hue::Yellow => [0xff_f9_db, 0xff_ec_99, 0xff_d4_3b, 0xfa_b0_05, 0xf0_8c_00],
+            Hue::Orange => [0xff_f4_e6, 0xff_d8_a8, 0xff_a9_4d, 0xfd_7e_14, 0xe8_59_0c],
+        };
+        let [_, r, g, b] = shades[usize::from(self.shade.clamp(1, 5)) - 1].to_be_bytes();
+        [r, g, b]
+    }
 }
 
 /// The simple things that a figure is made of and that hands can draw. In this order they come from behind to the front.
