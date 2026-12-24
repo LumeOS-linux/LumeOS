@@ -514,7 +514,7 @@ def outside(level, name, a, config):
         for end in ends:
             end.close()
     if told:
-        result |= {"spent": told["spent"], "paid": told, "quota": bool(result.get("quota") or told["quota"])}
+        result |= {"spent": told["spent"], "paid": told, "quota": told["quota"]}  # the CLI calls the limit of the lap by the same name
         if told["stopped"] and not CASES[name].site:  # half of a case says nothing; a game says how far it got
             result |= {"ok": False, "cut": told["stopped"], "why": f"the bench cut it ({told['stopped']}); {result['why']}"}
         if not told["whole"]:
@@ -654,7 +654,7 @@ def main():
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--most", type=int, default=30, help="requests to a model in one case, at most")
     ap.add_argument("--tokens", type=int, default=200_000, help="tokens in one case, at most, cache included")
-    ap.add_argument("--all-tokens", type=int, default=500_000, help="tokens in all the cases together, at most. By Keyper: in the whole round, with every lap of this VM (`ledger.py`)")
+    ap.add_argument("--all-tokens", type=int, default=500_000, help="tokens in all the cases together, at most. Over that no case starts")
     ap.add_argument("--config", default="{}", help="more of dive.json, as JSON")
     ap.add_argument("--say", action="store_true", help="level A sends the words of every case too, and not a word that stands for them: for a daemon whose rules read the request")
     ap.add_argument("--as-used", action="store_true", help="accessibility is off when the browser opens, and the daemon turns it on: the order of who has the browser open already")
@@ -716,17 +716,17 @@ def main():
     stamp = {"note": a.note, "say": a.say, "as_used": a.as_used, "test_client": a.client, "bench": os.environ.get("BENCH_COMMIT") or git("rev-parse", "--short=9", "HEAD"), "dived": origin(a.dived), "comp": origin(a.comp),
              "machine": os.environ.get("BENCH_MACHINE") or os.uname().nodename}
     paid = a.level == "B" and jail.KEYPER
-    most_tokens = a.tokens
+    most_tokens, already = a.tokens, ledger.spent() if paid else 0
     import signal
     for s in (signal.SIGTERM, signal.SIGHUP):  # as Ctrl+C: the box is ended and the lap is closed on the way out
         signal.signal(s, lambda n, _: sys.exit(128 + n))
     for turn in range(a.runs):
         for name in names:
             if paid:
-                left = a.all_tokens - ledger.spent()
+                left = a.all_tokens - (ledger.spent() - already)
                 # A game counts for how far it got, and may be cut short. Of another case half says nothing: it starts only if it can end.
                 if left < (ledger.FIRST if jail.SITE else most_tokens):
-                    print(f"STOPPED before {name}: {ledger.spent()} tokens spent of {a.all_tokens}", flush=True)
+                    print(f"STOPPED before {name}: {left} tokens left, and it may take {most_tokens}", flush=True)
                     sys.exit(7)
                 a.tokens = min(most_tokens, left)
             r = outside(a.level, name, a, config)

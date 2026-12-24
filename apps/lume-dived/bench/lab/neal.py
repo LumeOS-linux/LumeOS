@@ -75,5 +75,5 @@ else:
     names = a.cases or (["ens-model"] if a.what == "rehearse-model" else [n for n, c in neal_cases.CASES.items() if c.site == "local" and c.script])
 level = "B" if real or a.what == "rehearse-model" else "A"
 sys.argv = ["bench.py", level, *names, "--cases", str(HERE / "neal_cases.py"), "--comp", a.comp, "--dived", a.dived, "--client", "--keep", "--no-score", "--engine", "claude",
-            "--most", "80", "--tokens", str(neal_cases.TOKENS), "--all-tokens", str(neal_cases.ROUND), "--note", NOTE if real else "neal-rehearsal", "--json", a.lines]
+            "--most", "80", "--tokens", str(neal_cases.TOKENS), "--all-tokens", str(neal_cases.ROUND - (ledger.spent() if level == "B" else 0)), "--note", NOTE if real else "neal-rehearsal", "--json", a.lines]
 bench.main()

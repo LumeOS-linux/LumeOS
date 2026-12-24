@@ -45,7 +45,7 @@ def state(lap, limit, lines=None):
     mine = trips(lines, lap)
     known = [t["tokens"] for t in mine.values() if t["tokens"] is not None]
     seen = [l["tokens"] for l in lines if "most" not in l and l.get("tokens") and not l.get("guess")]
-    said_no = [l.get("why", "") for l in lines if l.get("lap") == lap and "refused" in l]
+    said_no = [l["why"] for l in lines if l.get("why") and (l.get("lap") == lap or "lap" not in l and l["at"] >= float(lap) and l["why"].startswith("a tool"))]
     return {"spent": sum(known) + sum(t["most"] if t["back"] else t["hold"] for t in mine.values() if t["tokens"] is None), "limit": limit, "counted": sum(known), "trips": len(mine), "out": sum(not t["back"] for t in mine.values()),
             "unknown": sum(t["back"] and t["tokens"] is None for t in mine.values()), "next": max(seen, default=FIRST), "stopped": next((WHY.get(w, w) for w in said_no), ""),
             "quota": any(t.get("status") == 429 for t in mine.values())}
@@ -63,6 +63,7 @@ def laps():
 
 
 def spent():
+    """All the laps of this VM. More than the sum of `LEDGER` when one was lost: that one counts as its whole limit."""
     return sum(l["spent"] for l in laps())
 
 
@@ -122,3 +123,7 @@ class Lap:
         over = sum(sorted((t["most"] - t["hold"] for t in mine.values()), reverse=True)[:2])
         return {"spent": cost, "counted": now["counted"], "whole": whole, "stopped": now["stopped"], "quota": now["quota"], "most_it_could": self.limit + over, "models": sorted({str(t["model"]) for t in mine.values()}),
                 "trips": [{k: v for k, v in t.items() if k != "back"} for t in mine.values()]}
+
+
+if __name__ == "__main__":  # what the whole round spent so far
+    print(spent())
