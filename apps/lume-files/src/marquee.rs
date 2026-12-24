@@ -23,7 +23,7 @@ use cosmic::iced::advanced::{Clipboard, InputMethod, Renderer as _, Shell, mouse
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::{Background, Border, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
 
-use lume_ui::shell::melt;
+use lume_ui::shell::{fast_wheel::only_stopped, melt};
 
 use crate::dnd::{DropTo, Dropped, Payload};
 
@@ -860,6 +860,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         match state.phase {
             Phase::Idle => {
                 if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+                    let _ = only_stopped();
                     self.update_child(
                         state,
                         &mut tree.children[0],
@@ -871,6 +872,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                         shell,
                         viewport,
                     );
+                    // On its way, the list only stopped for it: no drag of
+                    // what is there now, and no box.
+                    if only_stopped() {
+                        return;
+                    }
                     let child_captured = shell.is_event_captured();
                     if let (Some(win_pos), Some(rel)) = (cursor.position(), cursor.position_in(bounds))
                         && rel.y >= self.sticky_top
