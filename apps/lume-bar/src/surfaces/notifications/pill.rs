@@ -219,9 +219,18 @@ where
 }
 
 /// Lines a body gets with the stack count at `hint`: one while the pile is
-/// closed, two as soon as it starts to open.
-fn body_lines(hint: f32, nevoa: bool) -> usize {
-    if hint > if nevoa { 0.995 } else { 0.5 } { 1 } else { 2 }
+/// closed, two as soon as it starts to open. In the new look a pile that closes
+/// has one from its first frame: the words are then as they stay, and none
+/// changes when the pile has all but stopped.
+fn body_lines(hint: f32, closing: bool, nevoa: bool) -> usize {
+    if nevoa && closing || hint > if nevoa { 0.995 } else { 0.5 } { 1 } else { 2 }
+}
+
+/// The height kept for the body of a pile that closes, whose second line is
+/// gone and whose count grows in its place: the title stays put.
+fn closing_body_h(body_w: f32, room: f32, hint: f32) -> f32 {
+    let lines = if body_w > room { 2.0 - hint.clamp(0.0, 1.0) } else { 1.0 };
+    TextStyle::Callout.line_height() * lines
 }
 
 pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens, o: Opts, m: Msgs<M>) -> Element<'a, M> {
@@ -332,13 +341,20 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     if !body_text_str.is_empty() {
         // Stacked cards also show "+N notifications" underneath, so cap body at 1 line.
-        let max_lines = body_lines(hint_factor, kit::nevoa());
+        let closing = kit::nevoa() && !expanded && slot_count && hint_factor < 0.995;
+        let max_lines = body_lines(hint_factor, closing, kit::nevoa());
+        let closing_h = closing.then(|| {
+            let wide = ui_text::width(&body_text_str, TextStyle::Callout.font(), TextStyle::Callout.size());
+            closing_body_h(wide, super::body_width(o.card_w) - media, hint_factor)
+        });
         let b = ui_text::callout(body_text_str)
             .wrapping(Wrapping::Word)
             .class(cosmic::style::Text::Color(body_ink));
         let b = if expanded { b } else { b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines))) };
         let b = b.width(Length::Fill);
-        if kit::nevoa() && !expanded && show_hint && max_lines > 1 {
+        if let Some(h) = closing_h {
+            text_col.push(container(b).height(h).clip(true).width(Length::Fill).into());
+        } else if kit::nevoa() && !expanded && show_hint && max_lines > 1 {
             // The second line takes the height the count releases: the title stays put.
             text_col.push(container(b).max_height(TextStyle::Callout.line_height() * (2.0 - hint_factor)).clip(true).width(Length::Fill).into());
         } else {
@@ -1626,7 +1642,7 @@ mod tests {
             });
             line.raw().min_bounds().height
         };
-        let cut = |hint: f32, nevoa: bool| Ellipsize::End(EllipsizeHeightLimit::Lines(body_lines(hint, nevoa)));
+        let cut = |hint: f32, nevoa: bool| Ellipsize::End(EllipsizeHeightLimit::Lines(body_lines(hint, false, nevoa)));
         for nevoa in [true, false] {
             let mut line = Line::default();
             assert_eq!(lay(&mut line, cut(1.0, nevoa)), line_h, "closed");
@@ -1636,6 +1652,20 @@ mod tests {
             assert_eq!(lay(&mut line, cut(0.0, nevoa)), 2.0 * line_h, "pressed again");
             assert_eq!(lay(&mut line, cut(1.0, nevoa)), line_h, "closed again");
         }
+    }
+
+    /// From the first frame of the way back the words are the closed pile's,
+    /// and what the second line leaves goes over to the count bit by bit.
+    #[test]
+    fn a_pile_that_closes_has_its_last_words_at_once() {
+        for hint in [0.0, 0.3, 0.9, 1.0] {
+            assert_eq!(body_lines(hint, true, true), body_lines(1.0, false, true), "{hint}");
+        }
+        let line = TextStyle::Callout.line_height();
+        let two = [0.0, 0.3, 0.9, 1.0].map(|hint| closing_body_h(700.0, 335.0, hint));
+        assert_eq!((two[0], two[3]), (2.0 * line, line));
+        assert!(two.windows(2).all(|h| h[0] > h[1]), "{two:?}");
+        assert_eq!(closing_body_h(200.0, 335.0, 0.0), line, "it never had a second one");
     }
 
     #[test]

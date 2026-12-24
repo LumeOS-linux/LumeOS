@@ -392,23 +392,41 @@ pub fn behind<'a, M: 'a>(look: &Look, height: f32, second: bool, peek: f32) -> E
     let space = widget::Space::new().width(Length::Fill).height(height);
     let deep = grounded(look, atop(depth_shade(look.sheet.shadow, if second { 2 } else { 1 }), ground(look)));
     let blade = card(&deep, space, tokens::now().menu.card_radius, Length::Fill, false);
-    Element::new(Foot { content: blade, shown: peek + FOOT_UNDER })
+    Element::new(Foot { content: blade, shown: peek })
 }
 
-/// How far under the card before it a foot begins: as much as that one's
-/// corners leave open where the foot's side comes down.
-pub const FOOT_UNDER: f32 = 3.0;
+/// How far under the card before it a foot begins: under that one's line, and
+/// no more. Any further, and the two sheets of glass show as a lighter strip.
+pub const FOOT_UNDER: f32 = 1.0;
 
-/// [`FOOT_UNDER`] for a card `inset` px narrower on each side than the one
-/// before it, as it slides out: it begins where its side meets that one's
-/// round corner, so that its cut top is never seen beside it.
+/// The same `inset` px in from the side of the card before it: as much as that
+/// one's round corner leaves open there, so that a cut top is never seen beside
+/// it.
 pub fn foot_under(inset: f32) -> f32 {
     let r = card_radius();
     let beside = (r - inset).clamp(0.0, r);
     (r - (r * r - beside * beside).sqrt()).max(FOOT_UNDER)
 }
 
-/// The last `shown` of `content`, which only looks: nothing in it is pressed.
+/// Where what is drawn of a card behind another begins, as columns `(x, top)`
+/// from its side, `own` px in from that one's, to its middle: `top` says it for
+/// an `x`. They follow the round corner, and a step of half a pixel is none.
+pub fn foot_columns(own: f32, top: impl Fn(f32) -> f32) -> Vec<(f32, f32)> {
+    // In radii of a card: by the last, a corner leaves open no more than its line.
+    const STEPS: [f32; 6] = [0.0, 0.1, 0.25, 0.4, 0.55, 0.75];
+    let mut columns: Vec<(f32, f32)> = Vec::with_capacity(STEPS.len());
+    for step in STEPS {
+        let x = own + card_radius() * step;
+        let top = top(x);
+        if columns.last().is_none_or(|&(_, before)| top - before > 0.5) {
+            columns.push((x, top));
+        }
+    }
+    columns
+}
+
+/// The last `shown` of `content`, and what the corners of the card before it
+/// leave open over that. It only looks: nothing in it is pressed.
 struct Foot<'a, M> {
     content: Element<'a, M>,
     shown: f32,
@@ -443,11 +461,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Foot<'_, M> {
     ) {
         use cosmic::iced::core::Renderer as _;
         let b = layout.bounds();
-        let top = (b.y + b.height - self.shown).max(viewport.y);
-        let clip = Rectangle { y: top, height: (viewport.y + viewport.height - top).max(0.0), ..*viewport };
-        renderer.with_layer(clip, |renderer| {
-            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, &clip);
-        });
+        let foot = b.y + b.height - self.shown;
+        let side = super::pill::PEEK_INSET;
+        let columns = foot_columns(side, |x| foot - foot_under(x));
+        for clip in super::deck::column_clips(&columns, *viewport, b.x - side, b.width + 2.0 * side) {
+            renderer.with_layer(clip, |renderer| {
+                self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, &clip);
+            });
+        }
     }
 }
 
@@ -458,7 +479,7 @@ mod tests {
     #[test]
     fn a_cards_cut_top_stays_under_the_round_corner_before_it() {
         let r = card_radius();
-        assert_eq!(foot_under(super::super::pill::PEEK_INSET), FOOT_UNDER, "at rest");
+        assert_eq!(foot_under(r), FOOT_UNDER, "past the corner, only its line");
         assert_eq!(foot_under(0.0), r);
         for inset in 0..=r as i32 {
             let inset = inset as f32;
