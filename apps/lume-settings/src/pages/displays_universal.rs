@@ -1258,7 +1258,7 @@ impl Devices {
                 }
             }
             Msg::Resume(serial, name) => {
-                self.note = None;
+                self.note = Some((false, format!("{name}: {}", tr("ligando…", "turning on…"))));
                 return Task::future(async move {
                     let done = tokio::task::spawn_blocking(move || uni::resume(&serial))
                         .await
@@ -1268,6 +1268,7 @@ impl Devices {
             }
             Msg::Resumed(name, done) => {
                 self.read_state();
+                self.note = None;
                 if let Err(e) = done {
                     log::warn!("turning on Universal Control: {e}");
                     let why = tr(
