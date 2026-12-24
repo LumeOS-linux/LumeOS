@@ -10,8 +10,7 @@
 
 use std::sync::Arc;
 
-use lume_dive_core::protocol::DiveMouseButton;
-use lume_wm::WmState;
+use lume_wm::{DiveMouseButton, WmState};
 
 use crate::scene::Scene;
 

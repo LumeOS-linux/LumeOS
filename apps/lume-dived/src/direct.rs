@@ -1566,7 +1566,7 @@ pub(crate) mod tests {
         };
         let frame = CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() };
         let epoch = shared.lock().await.halt.load(std::sync::atomic::Ordering::Acquire);
-        let went = daemon::in_task(epoch, carry_out_one(&shared, &act, Scale::of(&frame), epoch)).await;
+        let went = daemon::in_task(epoch, carry_out_one(&shared, &act, Scale::of(&frame), &mut Volta::default(), epoch)).await;
         let to = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap().to_string()).collect();
         (went, to)
     }
