@@ -394,12 +394,13 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .into()
     };
 
-    // The new look's card under the pointer, where it has buttons on it.
+    // The new look's card under the pointer, where it has buttons on it, and
+    // the look they are drawn with.
     let buttons = color.is_some() || is_shot || !btn_actions.is_empty();
     let hot = o.hovered && o.hover_veil;
-    let (hot_card, keys) = if kit::nevoa() && hot && buttons {
+    let (hot_card, keys) = if kit::nevoa() && o.hover_veil && buttons {
         let (card, keys) = nevoa::pointed_with_buttons(look);
-        (Some(card), keys)
+        if hot { (Some(card), keys) } else { (None, nevoa::unpointed(look, &keys)) }
     } else {
         (None, *look)
     };

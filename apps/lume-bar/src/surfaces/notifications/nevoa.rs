@@ -11,7 +11,7 @@ use cosmic::iced::core::{Layout, Rectangle, Widget, layout, mouse, renderer};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container, text};
-use lume_ui::palette::{CardColors, ControlColors, Place, READS, SheetColors, atop, contrast, on_any_ground};
+use lume_ui::palette::{CardColors, ControlColors, Place, READS, SheetColors, atop, contrast, mix, on_any_ground, toward};
 use lume_ui::shell::button::{self as control, Kind, Size};
 use lume_ui::shell::sheet;
 use lume_ui::tokens;
@@ -111,7 +111,37 @@ pub fn pointed_with_buttons(look: &Look) -> (Look, Look) {
         }
     }
     let [top, base, hover, pressed, row_on, row_on_hover, row_on_pressed] = plates;
-    (hot, Look { control: ControlColors { top, base, hover, pressed, row_on, row_on_hover, row_on_pressed, ..c }, ..*look })
+    // As drawn: on this glass the sheet's own red and green are nearly white.
+    let drawn = if look.dark { Look::new(true, look.accent, 1.0) } else { *look };
+    let (danger_soft, danger) = tinted(&hot, c.danger_soft, drawn.danger);
+    let (success_soft, success) = tinted(&hot, c.success_soft, drawn.success);
+    let control = ControlColors { top, base, hover, pressed, row_on, row_on_hover, row_on_pressed, danger_soft, success_soft, ..c };
+    (hot, Look { control, danger, success, ..*look })
+}
+
+/// The buttons of a card that has not the pointer on it, given `keys`, those it
+/// has under it: the red and the green ones are the same in both.
+pub fn unpointed(look: &Look, keys: &Look) -> Look {
+    let control = ControlColors { danger_soft: keys.control.danger_soft, success_soft: keys.control.success_soft, ..look.control };
+    Look { control, danger: keys.danger, success: keys.success, ..*look }
+}
+
+/// A red or a green button's `plate` and its `ink`, which read on the card
+/// `hot`, under the pointer too. On clear dark glass the ink alone would have to
+/// be white: it goes a little lighter, and the plate has as much shade under it
+/// as the ink still needs.
+fn tinted(hot: &Look, plate: Color, ink: Color) -> (Color, Color) {
+    if !hot.dark {
+        return (plate, ink);
+    }
+    let lighter = mix(ink, Color::WHITE, 0.2);
+    let shaded = |light: f32| atop(plate, Color { a: 1.0 - light, ..Color::BLACK });
+    let on = |plate: Color| {
+        let rest = atop(plate, worst(hot));
+        [rest, atop(hot.control.fill, rest)]
+    };
+    let plate = shaded(most(|light| on(shaded(light)).into_iter().all(|under| contrast(lighter, under) >= READS)));
+    (plate, toward(ink, lighter, &on(plate), READS))
 }
 
 /// What is small on a card (the app, the hour, how many more), in one ink with
@@ -507,7 +537,7 @@ mod tests {
                 assert!(step < room || reads.iter().all(|c| *c >= READS - 0.02), "{at}");
                 assert!(!dark || step < 72 || steps[2] >= 2.0, "{at}: it answers to the pointer");
                 if step >= whole {
-                    assert_eq!((hot, keys), (pointed(&look), look), "{at}: there is room for all");
+                    assert_eq!((hot, unpointed(&keys, &look)), (pointed(&look), look), "{at}: there is room for all");
                 }
                 // How far each is from the bare sheet.
                 let now = [card, rest, hover, pressed, first, first_hover, first_pressed].map(|c| away(c, sheet));
@@ -516,6 +546,38 @@ mod tests {
                 }
                 before = Some(now);
             }
+        }
+    }
+
+    /// The trash is red and what was copied green on any glass, and both read
+    /// with the pointer on the card, on the button and off them, in one ink.
+    #[test]
+    fn a_red_button_and_a_green_one_read_and_keep_their_colour() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        let base = Look::new_with_blur(true, lume_ui::theme::accent(None, true), 1.0, true);
+        let mut before: Option<[Color; 2]> = None;
+        for step in 30..=100 {
+            let look = base.with_popup_material(Some(step as f32 / 100.0)).popup_look(1.0).on_sheet();
+            let (hot, keys) = pointed_with_buttons(&look);
+            let away = unpointed(&look, &keys);
+            let seen = [Kind::Stop, Kind::Good].map(|kind| {
+                let [on, off] = [&keys, &away].map(|l| control::Look::new(kind, &l.on_sheet()));
+                assert_eq!(on, off, "{kind:?} at {step}: the pointer on the card changes nothing of it");
+                for (plate, card) in [(on.rest, &hot), (on.hover, &hot), (on.pressed, &hot), (on.rest, &look)] {
+                    let reads = contrast(on.ink, atop(plate[0], worst(card)));
+                    assert!(reads >= READS - 0.02, "{kind:?} at {step}: {reads:.2}");
+                }
+                let own = if kind == Kind::Stop { on.ink.r - on.ink.g } else { on.ink.g - on.ink.r };
+                assert!(own >= 0.2, "{kind:?} at {step}: it is still red or green, {:?}", on.ink);
+                atop(on.rest[0], worst(&hot))
+            });
+            if let Some(before) = before {
+                let near = |a: f32, b: f32| (a - b).abs() * 255.0 < 5.0;
+                assert!(seen.iter().zip(before).all(|(a, b)| near(a.r, b.r) && near(a.g, b.g) && near(a.b, b.b)), "at {step}: {before:?} to {seen:?}");
+            }
+            before = Some(seen);
         }
     }
 
