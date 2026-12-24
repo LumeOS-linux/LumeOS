@@ -1,0 +1,24 @@
+<!doctype html><meta charset=utf-8><title>Linhas da cidade</title><script src=/_lab.js></script><style>
+body{font:15px sans-serif;margin:16px;background:#fff}#grid{display:grid;grid-template-columns:repeat(5,130px);gap:4px}
+#grid>*{height:30px;box-sizing:border-box;width:130px;font:inherit;margin:0;padding:0 6px;border:1px solid #777;background:#f2f2f2;color:#111;text-align:center;line-height:28px;text-decoration:none;overflow:hidden;white-space:nowrap}
+.row{display:flex;gap:16px;align-items:center;margin:14px 0}.row button{font:inherit;padding:8px 14px;border:1px solid #777}#field{position:relative;height:44px;width:700px;margin-top:40px}
+#field input{position:absolute;inset:0;font:inherit;padding:0 10px;box-sizing:border-box;width:700px}#list{position:absolute;left:0;top:0;margin:0;padding:0;list-style:none;background:#dde;border:1px solid #335;z-index:2}#list li{padding:12px}</style><main></main><script>
+// ?k=grid|twins|list. `other=1`: the page beside, where nothing is meant. `named=1`: the two are told apart. `part=1`: the list is over one end of the field.
+const k = params.get('k'), other = params.get('other'), main = document.querySelector('main');
+if (other) document.title = 'Outra cidade';
+const tells = input => input.addEventListener('input', () => lab('text', {field: input.dataset.ok || input.dataset.bad, text: input.value}));
+if (k == 'grid') { // each thing that is meant has others 4 px from it on every side
+  const goal = {7: '<button data-ok=horarios>Ver horários</button>', 13: '<a href="#chegar" data-ok=chegar>Como chegar</a>', 21: '<input data-ok=linha aria-label="Buscar linha">'};
+  main.innerHTML = '<h3>' + document.title + '</h3><div id=grid>' + Array.from({length: 35}, (_, i) => goal[i] || `<button data-bad="rua-${i}">Rua ${i}</button>`).join('') + '</div>';
+  if (other) for (const e of main.querySelectorAll('[data-ok]')) { e.dataset.bad = 'outra-' + e.dataset.ok; delete e.dataset.ok; }
+}
+if (k == 'twins') { // the second one is what good eyes see first
+  const name = line => params.get('named') ? `Ver mapa da ${line}` : 'Ver mapa';
+  main.innerHTML = ['Linha Azul', 'Linha Verde'].map((line, i) => `<div class=row><span style="width:120px">${line}</span><button data-ok="${i ? 'verde' : 'azul'}" style="${i ? 'background:#f0f;color:#000' : ''}">${name(line)}</button></div>`).join('');
+}
+if (k == 'list') {
+  main.innerHTML = '<div id=field><input data-ok=linha aria-label="Buscar linha"><ul id=list role=listbox aria-label="Sugestões">' + ['Linha 10', 'Linha 22', 'Linha 37'].map(l => `<li role=option data-bad="${l}">${l}</li>`).join('') + '</ul></div>';
+  document.getElementById('list').style.width = params.get('part') ? '180px' : '700px';
+}
+main.querySelectorAll('input').forEach(tells);
+</script>
