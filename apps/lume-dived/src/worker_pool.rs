@@ -208,6 +208,9 @@ struct Trip {
     picture_bytes: usize,
     first_line: Option<Duration>,
     first_byte: Option<Duration>,
+    /// The first letter of the answer itself: what comes before is the model thinking.
+    first_text: Option<Duration>,
+    said: usize,
     usage: Value,
     end: &'static str,
     #[cfg(test)]
@@ -233,6 +236,8 @@ impl Trip {
             "worker_wait_ms": self.asked.zip(self.first_line).map(|(asked, line)| ms(self.keyper + asked.duration_since(self.began) + line)),
             "first_line_ms": self.first_line.map(ms),
             "first_byte_ms": self.first_byte.map(ms),
+            "first_text_ms": self.first_text.map(ms),
+            "said_bytes": self.said,
             "answer_ms": self.asked.map(|at| ms(at.elapsed())),
             "total_ms": ms(self.keyper + self.began.elapsed()),
             "tokens_in": of("input_tokens"),
@@ -249,6 +254,10 @@ impl Trip {
         self.first_line.get_or_insert_with(|| asked.elapsed());
         if matches!(line["type"].as_str(), Some("stream_event" | "assistant")) {
             self.first_byte.get_or_insert_with(|| asked.elapsed());
+        }
+        if let Some(text) = line["event"]["delta"]["text"].as_str() {
+            self.first_text.get_or_insert_with(|| asked.elapsed());
+            self.said += text.len();
         }
         if line["type"] == "result" && line["usage"].is_object() {
             self.usage = line["usage"].clone();
@@ -520,6 +529,8 @@ impl WarmWorkerPool {
             picture_bytes: bytes,
             first_line: None,
             first_byte: None,
+            first_text: None,
+            said: 0,
             usage: Value::Null,
             end: "dropped",
             #[cfg(test)]
@@ -607,6 +618,8 @@ impl WarmWorkerPool {
             picture_bytes: worker.picture_bytes + frame.base64.len(),
             first_line: None,
             first_byte: None,
+            first_text: None,
+            said: 0,
             usage: Value::Null,
             end: "dropped",
             #[cfg(test)]

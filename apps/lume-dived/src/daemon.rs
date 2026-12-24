@@ -4363,6 +4363,7 @@ pub(crate) async fn start_prompt_turn(
         let direct = direct.filter(|_| st.acts_on_windows());
         if let Some(allowed) = direct {
             st.direct = Some(turn);
+            st.times.routed(epoch, TurnPath::Fast);
             let (cancel_tx, _) = watch::channel(false);
             st.active_cancel = Some(cancel_tx);
             st.status.phase = DivePhase::Acting;
@@ -4748,7 +4749,11 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
         Ok(lease) => lease,
         Err(err) => return (Err(err.to_string()), false),
     };
+    let sent_at = Instant::now();
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
+    if sent.is_ok() {
+        times::mine(shared).await.acted(sent_at);
+    }
     let elsewhere = sent.as_ref().err().and_then(InputRefused::reason_of) == Some(DiveReason::PointerElsewhere);
     settle_lease(shared, lease, &sent).await;
     (sent.map_err(|err| err.to_string()), elsewhere)
@@ -4770,7 +4775,11 @@ pub(crate) async fn drag_direct(
         Ok(lease) => lease.into_client(),
         Err(err) => return (Err(err.to_string()), false),
     };
+    let sent_at = Instant::now();
     let went = lume_wm::drag::drag(lease, id, points, hold, halted(shared, epoch)).await;
+    if went.is_ok() {
+        times::mine(shared).await.acted(sent_at);
+    }
     let mut st = shared.lock().await;
     st.lent_to = None;
     let (client, went, elsewhere) = match went {
