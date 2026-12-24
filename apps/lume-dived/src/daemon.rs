@@ -2748,6 +2748,19 @@ async fn window_action(
     shared.lock().await.went_out();
     delivered();
     let sent_at = Instant::now();
+    send_admitted(shared, epoch, comp, &admitted, action).await?;
+    marks.acted(sent_at);
+    Ok(())
+}
+
+/// Sends a window action that was let through, for the turn that it was let through in.
+async fn send_admitted(
+    shared: &Arc<Mutex<SharedState>>,
+    epoch: u64,
+    comp: &LumeCompBackend,
+    admitted: &Admitted,
+    action: &lume_wm::WmAction,
+) -> Result<(), String> {
     if let Err(err) = admitted.brake.window(comp, action.clone(), admitted.turn).await {
         let mut st = shared.lock().await;
         // By its turn: nothing was done, and nothing more of the request goes out. The daemon may have heard of it meanwhile.
@@ -2756,7 +2769,6 @@ async fn window_action(
         }
         return Err(format!("lume-comp window action failed: {err}"));
     }
-    marks.acted(sent_at);
     Ok(())
 }
 
@@ -13702,6 +13714,25 @@ pub(crate) mod tests {
             assert!(said.starts_with("lume-comp window action failed: "), "{name}: {said}");
             assert_eq!(shared.lock().await.active_cancel.is_some(), in_turn, "{name}");
         }
+    }
+
+    /// lume-comp may hear of the next turn before an action of this one goes out.
+    #[tokio::test]
+    async fn a_window_action_says_the_turn_it_was_let_through_in() {
+        let (sock, seen) = fake_comp("turn-act-kept", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("turn-act-kept").bin);
+        turn_that_waits(&shared).await;
+        let (turn, epoch, comp) = {
+            let st = shared.lock().await;
+            (st.turns, st.turn_gen, st.comp.clone())
+        };
+        let focus = lume_wm::WmAction::FocusWindow { id: "1".into() };
+        let admitted = in_task(epoch, Brake::admit(&shared, &Action::Window(&focus))).await.unwrap();
+        // Only its number: a turn that begins pulls the brake of the one before as well, and nothing of that one goes out.
+        shared.lock().await.comp_turn.as_mut().expect("lume-comp knows it").number = turn + 1;
+        assert_eq!(send_admitted(&shared, epoch, &comp, &admitted, &focus).await, Ok(()));
+        assert_eq!(window_acts(&seen).iter().map(|r| r["turn"].as_u64()).collect::<Vec<_>>(), [Some(turn)]);
     }
 
     fn task_or_turn(st: &SharedState, in_turn: bool) -> u64 {

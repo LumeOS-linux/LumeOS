@@ -1862,6 +1862,26 @@ mod tests {
         (sock, asked)
     }
 
+    /// The bar and the other programs ask as they did before there were turns, whichever way they send.
+    #[tokio::test]
+    async fn only_the_dive_says_the_turn_of_an_action() {
+        let (sock, asked) = comp_answering("no-turn", r#"{"ok":true}"#);
+        let close = || WmAction::CloseWindow { id: "w1".into() };
+        send_action_at(&sock, close()).await.unwrap();
+        let (path, action) = (sock.clone(), close());
+        tokio::task::spawn_blocking(move || send_action_blocking_at(&path, action)).await.unwrap().unwrap();
+        Connection::open_at(&sock).await.unwrap().send_action(close()).await.unwrap();
+        let comp = LumeCompBackend::with_socket(&sock);
+        comp.send_action(close()).await.unwrap();
+        comp.send_action_of_turn(close(), Some(7)).await.unwrap();
+        let asked: Vec<String> = asked.lock().unwrap().iter().filter(|line| *line != "closed").cloned().collect();
+        let plain = r#"{"op":"action","action":{"type":"close_window","id":"w1"}}"#;
+        let of_turn = r#"{"op":"action","action":{"type":"close_window","id":"w1"},"turn":7}"#;
+        assert_eq!(asked, [plain, plain, plain, plain, of_turn]);
+        assert_eq!(exec_payload("true").unwrap().trim(), r#"{"op":"action","action":{"type":"exec","cmd":"true"}}"#);
+        let _ = std::fs::remove_file(&sock);
+    }
+
     #[tokio::test]
     async fn what_lume_comp_can_do_is_asked_with_a_lease_that_only_looks() {
         let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn"]}"#;
