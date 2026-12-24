@@ -200,6 +200,9 @@ pub(crate) struct SharedState {
     sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
+    /// The windows that got a right click which the app did not confirm, and the generation of the request it was for:
+    /// see [`Self::menu_in_doubt`].
+    menus_in_doubt: Vec<(u64, String)>,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     unsettled: Option<(String, Instant)>,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
@@ -346,6 +349,7 @@ impl SharedState {
             other_ids: Vec::new(),
             sends: false,
             unsure_text: false,
+            menus_in_doubt: Vec::new(),
             unsettled: None,
             given: None,
             agent_guard: TurnGuard::for_agent(),
@@ -989,6 +993,22 @@ impl SharedState {
     /// Whether the last text of the turn may not be whole where it went.
     pub(crate) fn text_is_unsure(&mut self, unsure: bool) {
         self.unsure_text = unsure && self.turn_open;
+    }
+
+    /// Whether the request of `epoch` sent the window `id` a right click that the app did not confirm. Its menu may open
+    /// at any time, and where the mouse of the user is by then, so nobody knows what a click or a key would choose. It
+    /// holds to the end of the request, whatever is on the screen: a menu that is not there may still come.
+    pub(crate) fn menu_in_doubt(&self, id: &str, epoch: u64) -> bool {
+        self.menus_in_doubt.iter().any(|(of, window)| *of == epoch && window == id)
+    }
+
+    /// Of a request that is over already nothing is kept, and what works for none is over with its answer.
+    fn doubts_the_menu_of(&mut self, id: &str) {
+        let now = self.halt.load(Ordering::Acquire);
+        self.menus_in_doubt.retain(|(of, _)| *of == now);
+        if own_task() == Some(now) && !self.menu_in_doubt(id, now) {
+            self.menus_in_doubt.push((now, id.into()));
+        }
     }
 
     pub(crate) fn holds_enter(&self) -> bool {
@@ -3507,6 +3527,7 @@ async fn start_prompt_turn(
         st.other_ids.clear();
         st.sends = asks_for_a_deed(&prompt);
         st.unsure_text = false;
+        st.menus_in_doubt.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -3933,6 +3954,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp refused the scroll: refused: stopped by the user", INTERRUPTED),
     ("lume-comp refused ", "o sistema recusou o controle da tela"),
     (UNCONFIRMED, APP_IS_SLOW),
+    (MENU_IN_DOUBT, "o programa demorou a responder ao clique direito, e o menu pode abrir em outro lugar da tela; confira na tela"),
     (TAKEN_UNCONFIRMED, INTERRUPTED),
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
@@ -7089,6 +7111,13 @@ pub(crate) async fn dispatch(
     if !nothing {
         shared.lock().await.escaped = if closes_menu { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
     }
+    let right = |op: &DiveInputOp| {
+        matches!(op, DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Right, .. } | DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Right, .. })
+    };
+    if refused.is_some_and(|r| r.reason == Some(DiveReason::NotConfirmed)) && ops.iter().any(right) {
+        // Before the controls are given back: whoever is next in line is held by it already.
+        shared.lock().await.doubts_the_menu_of(&only.id);
+    }
     if result.is_ok() {
         marks.acted(sent_at);
     }
@@ -7128,6 +7157,10 @@ pub(crate) const UNCONFIRMED: &str = "the app did not confirm this step in time,
      again, tell the user to look at the screen";
 pub(crate) const TAKEN_UNCONFIRMED: &str = "the user took the pointer before the app confirmed this step, and it may have happened: do NOT do it \
      again unless they ask";
+/// What everything else gets that is for a window with a right click that was not confirmed.
+pub(crate) const MENU_IN_DOUBT: &str = "refused: the app did not confirm your right click in this window, and its menu may be open, or open \
+     later, where the user's mouse is. Nothing but Escape goes to this window until the user asks again: stop here, and tell the user to look at \
+     the screen";
 const APP_IS_SLOW: &str = "o programa demorou a responder, e não sei se o passo aconteceu";
 
 /// No answer came to a batch that was sent.
@@ -7778,6 +7811,8 @@ pub(crate) mod tests {
 
     mod hidden_menu;
 
+    mod menu_in_doubt;
+
     mod at_the_start;
 
     mod accessibility;
@@ -7904,6 +7939,10 @@ pub(crate) mod tests {
                             // and in the middle of a scroll
                             Some("dive_input") if req["target_window_id"] == "slips-late" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("scroll")).count() > 3 => {
                                 json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // F88: only the right button waits for the app, and this one is slow
+                            Some("dive_input") if req["target_window_id"] == "slow-menu" && req["ops"].to_string().contains(r#""button":"right""#) => {
+                                json!({ "ok": false, "error": "refused: the app did not confirm the input in time", "reason": "not_confirmed", "ops_done": 1, "typed": 0 })
                             }
                             // it went out, and the app said nothing: once it is to scroll, or at once
                             Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("unsure")) && req["ops"].to_string().contains(if req["target_window_id"].as_str().unwrap().contains("scroll") { "scroll" } else { "" }) => {
@@ -16924,6 +16963,16 @@ sys.stdin.read()
             let page = |to: &str| worked("clicked \"Avançar\"", &format!("the page changed from \"antes\" to \"{to}\""), to);
             let turn = run("wizard", &[goes_on, goes_on, CLICK], vec![page("2"), page("3"), page("4")]).await;
             assert_eq!((turn.ok, turn.asked.len()), (true, 3), "{}", turn.answer);
+        }
+
+        /// The model without tools gets no other turn after a right click that the app did not confirm.
+        #[tokio::test]
+        async fn a_right_click_in_doubt_ends_the_request() {
+            let right = r#"{"ops":[{"type":"click","x":5,"y":5,"button":"right"}],"continue_loop":true}"#;
+            let entry = r#"{"ops":[{"type":"click","x":9,"y":9}]}"#;
+            let doubt = Report { fates: vec![Fate::Unknown], ..failed(UNCONFIRMED) };
+            let turn = run("right-doubt", &[right, entry, entry], vec![doubt]).await;
+            assert_eq!((turn.ok, turn.asked.len(), turn.inputs), (false, 1, 0), "{}", turn.answer);
         }
 
         #[tokio::test]
