@@ -53,7 +53,7 @@ const CLOSE_W: f32 = 440.0;
 const EDITED: &str = " — Edited";
 /// Between two of the bar's controls, and what parts two groups of them.
 const BETWEEN: f32 = 2.0;
-const APART: f32 = 8.0;
+const APART: f32 = 10.0;
 /// The name is not shorter than this while there is something to leave out,
 /// and the sidebar not narrower while the name is there.
 const NAME_LEAST: f32 = 60.0;
@@ -71,7 +71,7 @@ struct Fit {
     files: bool,
     find: bool,
     name: bool,
-    /// The most the sidebar takes.
+    /// The most the sidebar takes, open, closed or on its way.
     beside: f32,
 }
 
@@ -87,18 +87,16 @@ impl Fit {
         let find = more + APART + tool + BETWEEN;
         // The magnifier is by itself there, and parted from them here.
         let files = find + APART + 3.0 * (tool + BETWEEN);
-        let page = width - beside;
         let least = NAME_LEAST.min(name);
-        let fits = |tools: f32| page - bare(tools) >= least;
-        let (with_files, with_find) = (fits(files), fits(find));
-        let tools = if with_files { files } else if with_find { find } else { more };
-        let edited = page - bare(tools) >= name + edited;
-        if beside <= 0.0 || fits(more) {
-            return Fit { edited, files: with_files, find: with_find, name: fits(more), beside };
-        }
+        let fits = |tools: f32, beside: f32| width - beside - bare(tools) >= least;
+        let (with_files, with_find) = (fits(files, beside), fits(find, beside));
+        // Not back once it went, in the room the three leave.
+        let edited = with_files && width - beside - bare(files) >= name + edited;
+        // As if it were open: it is on its way out for a while after it closes.
         let left = width - bare(more);
-        let name = left - least >= SIDE_LEAST;
-        Fit { edited: false, files: false, find: false, name, beside: if name { left - least } else { left.min(SIDE_LEAST).max(0.0) } }
+        let most = if left - least >= SIDE_LEAST { left - least } else { left.min(SIDE_LEAST).max(0.0) }.min(sidebar::WIDTH);
+        let name = beside <= 0.0 && fits(more, 0.0) || beside > 0.0 && left - least >= SIDE_LEAST;
+        Fit { edited, files: with_files, find: with_find, name, beside: most }
     }
 }
 
@@ -572,6 +570,19 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 mod tests {
     use super::*;
 
+    /// Told to close, what it may be as wide as is what it was.
+    #[test]
+    fn the_sidebar_slides_out_in_any_window() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for width in [360.0, 520.0, 1000.0] {
+            let [closed, open] = [0.0, sidebar::WIDTH].map(|beside| Fit::new(width, beside, 300.0, 60.0).beside);
+            assert_eq!(closed, open, "{width}");
+            assert!(open > 100.0 && (width < 1000.0 || open == sidebar::WIDTH), "{width}: {open}");
+        }
+    }
+
     /// From wide to narrow each thing goes in its turn, and what the bar has is
     /// never wider than the page.
     #[test]
@@ -580,21 +591,22 @@ mod tests {
             return;
         }
         let t = &tokens::now().window;
-        for beside in [0.0, sidebar::WIDTH] {
+        for (beside, name, edited) in [(0.0, 300.0, 60.0), (sidebar::WIDTH, 300.0, 60.0), (0.0, 35.0, 55.0), (sidebar::WIDTH, 35.0, 55.0)] {
             let mut was: Option<Fit> = None;
             for width in (360..1200).rev() {
-                let fit = Fit::new(width as f32, beside, 300.0, 60.0);
-                let page = width as f32 - fit.beside;
-                let tools = [(fit.files, 104.0), (fit.find, 40.0)].into_iter().map(|(on, w)| if on { w } else { 0.0 }).sum::<f32>() + 30.0;
-                let taken = t.lead_x + 30.0 + t.lead_gap + 4.0 + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x + if fit.name { NAME_LEAST } else { 0.0 };
-                assert!(taken <= page + 0.01, "{width}, beside {beside}: {taken} in {page}: {fit:?}");
-                assert!(!fit.edited || fit.files, "{width}: {fit:?}");
-                assert!(!fit.files || fit.find, "{width}: {fit:?}");
-                assert!(!fit.find || fit.name && fit.beside == beside, "{width}: {fit:?}");
-                assert!(!fit.name || fit.beside >= beside.min(SIDE_LEAST), "{width}: {fit:?}");
+                let fit = Fit::new(width as f32, beside, name, edited);
+                let what = format!("{width}, beside {beside}, named {name}: {fit:?} after {was:?}");
+                let page = width as f32 - fit.beside.min(beside);
+                let tools = [(fit.files, 106.0), (fit.find, 42.0)].into_iter().map(|(on, w)| if on { w } else { 0.0 }).sum::<f32>() + 30.0;
+                let words = if fit.edited { name + edited } else if fit.name { NAME_LEAST.min(name) } else { 0.0 };
+                let taken = t.lead_x + 30.0 + t.lead_gap + 4.0 + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x + words;
+                assert!(taken <= page + 0.01, "{taken} in {page}: {what}");
+                assert!((!fit.edited || fit.files) && (!fit.files || fit.find) && (!fit.find || fit.name), "{what}");
+                // The sidebar gives way after the magnifier, and the name after it.
+                assert!(beside <= 0.0 || !fit.find || fit.beside == sidebar::WIDTH, "{what}");
+                assert!(!fit.name || fit.beside >= SIDE_LEAST || beside <= 0.0, "{what}");
                 if let Some(was) = was {
-                    assert!(fit.beside <= was.beside || was.name && !fit.name, "{width}: {fit:?} after {was:?}");
-                    assert!(was.edited >= fit.edited && was.files >= fit.files && was.find >= fit.find && was.name >= fit.name, "{width}");
+                    assert!(was.edited >= fit.edited && was.files >= fit.files && was.find >= fit.find && was.name >= fit.name, "{what}");
                 }
                 was = Some(fit);
             }
