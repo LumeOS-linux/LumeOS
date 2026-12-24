@@ -33,7 +33,11 @@ const RHYTHM: Duration = Duration::from_micros(12_500);
 const READS: Duration = Duration::from_millis(300);
 /// Rounds in a row in which no act went out: it is stuck.
 const STUCK: usize = 5;
-const NOBODY_THERE: &str = "no window is there: only windows can be reached, not the bar, the launcher or the empty desktop";
+/// The bar, the launcher, a notice and the empty desktop are no windows. A lume-comp that lets the direct Dive use them takes this as
+/// the target for whatever of that is there, and any other says that no such window exists, with nothing sent.
+pub(crate) const SCREEN: &str = "lume:screen";
+pub(crate) const NOBODY_THERE: &str = "only windows can be reached now, not the bar, the launcher, a notice or the empty desktop: open, close and \
+     switch programs with the acts of the system instead";
 /// Whether a word that a race keeps in its field is taken back and typed again. Off, the model gets to see it at once.
 const TAKES_BACK: bool = true;
 /// Letters that are taken back together: a stop counts between two of these.
@@ -768,7 +772,9 @@ impl Race {
             }
             let now = left.min(BACK_TOGETHER);
             let backs = (0..now).map(|_| DiveInputOp::KeyCombo { keys: vec!["BackSpace".into()] }).collect();
-            send_quietly(shared, backs, None).await?;
+            // Never to a launcher that opened meanwhile.
+            let front = in_front(&shared.lock().await.wm_state).map(|w| w.id.clone());
+            first_of(shared, backs, front.into_iter().collect()).await?;
             left -= now;
             tokio::time::sleep(RHYTHM).await;
         }
@@ -793,11 +799,11 @@ fn typed_from(letters: &[char], from: usize, at: usize) -> String {
     letters[from..at].iter().collect()
 }
 
-/// The windows that input at `at` may be for, the likeliest first: lume-comp tells which of them is really there. For keys it is
+/// What input at `at` may be for, the likeliest first, and [`SCREEN`] at the end: lume-comp tells which of them is really there. For keys it is
 /// the one in front.
 pub(crate) fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
     let front = in_front(wm).map(|w| w.id.clone());
-    let Some((x, y)) = at else { return front.into_iter().collect() };
+    let Some((x, y)) = at else { return front.into_iter().chain([SCREEN.into()]).collect() };
     let holds = |w: &&lume_wm::WmWindow| {
         let inside = |at: f64, from: i32, size: i32| at >= f64::from(from) && at < f64::from(from) + f64::from(size);
         !w.minimized && inside(x, w.x, w.width) && inside(y, w.y, w.height)
@@ -810,6 +816,7 @@ pub(crate) fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
             all.push(id);
         }
     }
+    all.push(SCREEN.into());
     all
 }
 
@@ -1394,5 +1401,41 @@ pub(crate) mod tests {
         let (_, seen, task) = turn_of("direct-blind", "traz a janela para a frente", script(vec![acts(vec![click()]), acts(vec![click()]), end])).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         assert_eq!(sent(&seen).len(), 1, "only the second one");
+    }
+
+    /// What each batch was for, and what was sent to whatever is no window.
+    async fn sends_to(name: &str, window: &str, act: Act) -> (Result<Option<String>, String>, Vec<String>) {
+        let (sock, seen) = daemon::tests::fake_comp(name, "ok");
+        let shared = daemon::tests::acting(&sock);
+        shared.lock().await.wm_state = WmState {
+            windows: vec![lume_wm::WmWindow { id: window.into(), width: 800, height: 600, focused: true, ..Default::default() }],
+            focused_window: Some(window.into()),
+            ..WmState::default()
+        };
+        let frame = CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() };
+        let epoch = shared.lock().await.halt.load(std::sync::atomic::Ordering::Acquire);
+        let went = daemon::in_task(epoch, carry_out_one(&shared, &act, Scale::of(&frame), epoch)).await;
+        let to = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap().to_string()).collect();
+        (went, to)
+    }
+
+    #[tokio::test]
+    async fn what_no_window_takes_is_for_the_bar_or_the_desktop() {
+        let click = || Act::Click { x: 400.0, y: 10.0, button: DiveMouseButton::Left, count: 1 };
+        let drag = || Act::Drag { points: vec![(400.0, 10.0), (500.0, 200.0)], hold: None };
+        let keys = || Act::Keys { keys: "ctrl+a".into() };
+        for (i, (window, act)) in [("astray", click()), ("menu-elsewhere", keys()), ("astray", drag())].into_iter().enumerate() {
+            let (went, to) = sends_to(&format!("has-screen-{i}"), window, act.clone()).await;
+            assert!(went.is_ok(), "{act:?}: {went:?}");
+            assert_eq!(to[..2], [window.to_string(), SCREEN.into()], "{act:?}");
+            // a lume-comp of windows only: the model reads what to do instead
+            let (went, _) = sends_to(&format!("windows-only-{i}"), window, act.clone()).await;
+            assert_eq!(went, Err(NOBODY_THERE.into()), "{act:?}");
+        }
+        // what a window takes goes nowhere else, and neither does what went out in part or was turned down for another reason
+        for (window, act) in [("1", click()), ("half-typed", keys()), ("grabbed", click())] {
+            let (_, to) = sends_to(&format!("has-screen-{window}"), window, act).await;
+            assert_eq!(to, [window]);
+        }
     }
 }
