@@ -702,6 +702,11 @@ async fn talk(
             _ = tokio::time::sleep_until(next_ping) => {
                 n = n.wrapping_add(1);
                 let now = Instant::now();
+                let quiet = now.saturating_duration_since(heard);
+                if visit.is_some() && quiet > VISIT_PING * 3 {
+                    let (works, waiting) = motion.as_ref().map_or((false, 0), |(m, _)| (m.works(now), m.waiting()));
+                    debug!(peer, ms = quiet.as_millis(), datagrams = works, waiting, channel_free = out.free(), "not heard");
+                }
                 next_ping = now + if visit.is_some() { VISIT_PING } else { idle_ping(resting) };
                 // Behind others that did not go it would say nothing of the device.
                 if out.free() {

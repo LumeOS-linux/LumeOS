@@ -343,12 +343,14 @@ class UniversalLink(
                 kotlinx.coroutines.delay(200)
                 val quiet = SystemClock.elapsedRealtime() - heard
                 if (quiet < KEYS_QUIET_MS) {
+                    if (keys) Log.i(TAG, "heard again")
                     keys = false
                     all = false
                     continue
                 }
                 if (!keys) {
                     keys = true
+                    Log.i(TAG, "nothing heard for $quiet ms")
                     letGo(false)
                 }
                 if (!all && quiet >= ALL_QUIET_MS) {
