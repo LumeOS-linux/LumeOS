@@ -8616,7 +8616,8 @@ pub(crate) mod tests {
                     st.last_press = None;
                     desk.lock().unwrap().acted.clear();
                 }
-                let (mut ends, mut hud) = (shared.lock().await.events_tx.subscribe(), hud(shared).await);
+                let mut ends = shared.lock().await.events_tx.subscribe();
+                let mut hud = hud(shared).await;
                 assert!(crate::daemon::start_prompt_turn(shared, prompt.into(), None, None).await.ok);
                 let socket = calls.join("dived.sock");
                 crate::daemon::tests::answers_the_model_at(&socket, shared).await;
