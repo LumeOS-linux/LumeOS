@@ -284,7 +284,7 @@ impl TurnGuard {
                          Do not repeat it; tell the user what was done"
                     .into(),
                 // An answer of the user is not something to try another way.
-                Some(error) if confirm::is_final(error) => error.clone(),
+                Some(error) if confirm::is_final(error) => error.to_string(),
                 Some(error) => format!(
                     "NOT done: this exact action failed a moment ago ({error}) and the screen is the same. \
                      Try a different way, or tell the user it did not work and why"
@@ -2912,7 +2912,7 @@ impl Seen {
     /// As if `window` had been looked at, for what the brake says after the look.
     #[cfg(test)]
     pub(crate) fn of(window: &str) -> Self {
-        Self { window: Some(window.into()), moves: false, asks: None, told: Vec::new(), looked: Instant::now() }
+        Self { window: Some(window.into()), moves: false, asks: None, told: Vec::new(), said: String::new(), looked: Instant::now() }
     }
 
     /// Whether that window is still in front.
