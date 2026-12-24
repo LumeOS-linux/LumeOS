@@ -72,7 +72,7 @@ const ROLE_TERMINAL: u32 = 60;
 /// What can take the keys of a terminal: a terminal, a text, an entry.
 const TERMINAL_FIELDS: &[u32] = &[ROLE_TERMINAL, 61, 79];
 /// Alert, dialog, file chooser and the like: what they say is about their buttons.
-const DIALOG_ROLES: &[u32] = &[2, 16, 19, 69];
+const BOXES_AROUND: &[u32] = &[2, 16, 19, 69];
 const ROLE_ICON: u32 = 26;
 const ROLE_IMAGE: u32 = 27;
 /// Icon, image, label, table cell, column header, row header, text, paragraph, heading, static: what says something and
@@ -85,7 +85,7 @@ const ROLE_FORM: u32 = 87;
 const ROLE_HEADING: u32 = 83;
 const ROLE_APPLICATION: u32 = 75;
 /// Menu, menu bar, popup menu, and the list that a combo box opens.
-const MENU_ROLES: &[u32] = &[33, 34, 41, 11];
+const MENUS_AROUND: &[u32] = &[33, 34, 41, 11];
 /// The way up to the page can be long, and the page slow.
 const ADDRESS_TIMEOUT: Duration = Duration::from_millis(900);
 /// All the time the text around one element may take.
@@ -2054,8 +2054,8 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
         let kids = children(conn, &up).await;
         form |= role == ROLE_FORM;
         tools |= role == ROLE_TOOL_BAR;
-        menu |= MENU_ROLES.contains(&role);
-        if DIALOG_ROLES.contains(&role) {
+        menu |= MENUS_AROUND.contains(&role);
+        if BOXES_AROUND.contains(&role) {
             level = kids;
             dialog = true;
             alert = role == ROLE_ALERT;

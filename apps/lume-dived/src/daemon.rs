@@ -4531,8 +4531,6 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
     (NO_ACCOUNT, CLAUDE_FAILED),
 ];
-/// For an error that nobody thought of. See [`without_words`].
-const NO_WORDS: &str = "algo não saiu como o esperado";
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
@@ -4566,7 +4564,7 @@ const LEFT_TO_THE_USER: [(&str, &str); 12] = [
     ("proving who the user is)", "provar quem você é fica só com você"),
 ];
 
-/// What the user reads of a failure that nobody gave words to.
+/// What the user reads of a failure that nobody gave words to. See [`without_words`].
 pub(crate) const NO_WORDS: &str = "algo não saiu como o esperado";
 
 /// A failure in the user's words. Only the beginning and the end of the error count, never a word
