@@ -3333,7 +3333,7 @@ mod tests {
         assert!(lines.contains("\"command\":\"register\""));
         d.mouse_settled("RXCT").await;
         assert_eq!(state_of(&mut d), ("active".into(), "wifi".into(), String::new()));
-        assert!(matches!(phone.recv().await, Some(ToDevice::HidLine { which: Which::Mouse, .. })), "parked");
+        assert!(matches!(phone.recv().await, Some(ToDevice::Press { buttons: 0, .. })), "parked");
         // Its `hid` died: with the connection; the app says what is left.
         d.net_event(net::Event::HidGone { peer: "s22".into(), id: 1, which: Which::Mouse }).await;
         settle(&mut d).await;
