@@ -4583,12 +4583,8 @@ pub(crate) async fn start_prompt_turn(
         let switch = shared_clone.lock().await.switch.clone();
         let before = shared_clone.lock().await.before.tells();
         let prompt = format!("{before}{}{prompt}", unsettled(&shared_clone).await);
-        let mut stopped = cancel_rx.clone();
-        let screen = tokio::select! {
-            screen = screen_for_a_long_request(Arc::clone(&shared_clone)) => screen,
-            // It is told as a stop below.
-            _ = stopped.wait_for(|stop| *stop) => Screen::default(),
-        };
+        // Stopped, it goes on with nothing, and is told as a stop below.
+        let screen = unless_stopped(screen_for_a_long_request(Arc::clone(&shared_clone)), cancel_rx.clone()).await;
         let deep = shared_clone.lock().await.warm_deep.clone();
         tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, screen, deep, cancel_rx.clone(), epoch, tx)));
 
@@ -4634,6 +4630,15 @@ pub(crate) async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// What `work` gives, or nothing once the user stops it.
+async fn unless_stopped<T: Default>(work: impl std::future::Future<Output = T>, mut cancel_rx: watch::Receiver<bool>) -> T {
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|stop| *stop) => T::default(),
+        done = work => done,
+    }
 }
 
 /// What the tools of a model tell of the screen, before it asks: the same calls, and so the same checks.
@@ -17358,6 +17363,50 @@ sys.stdin.read()
         crate::session::KEYPER_MISSES.with(|left| left.set(0));
         assert!(matches!(rx.recv().await, Some(TurnEvent::Finished { ok: false, .. })));
         assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_long_request_begins_with_the_screen_and_with_the_requests_before() {
+        let asked = std::env::temp_dir().join(format!("lume-dived-first-{}", std::process::id()));
+        let _ = fs::remove_file(&asked);
+        let claude = FakeCli::saying("first-look", &format!("IFS= read -r l; printf '%s\\n' \"$l\" >> '{}'; echo '{{\"type\":\"result\",\"result\":\"Pronto.\"}}'", asked.display()));
+        let mut scene = crate::scene::Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
+        scene.elements = vec![crate::scene::tests::element("Quadro novo", 80.0, 200.0, false)];
+        crate::actions::tests::describe_screen(Some(scene));
+        let (sock, seen) = fake_comp("first-look", "ok");
+        let shared = acting(&sock);
+        let (mut events, screen) = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.before.keep("abre a planilha de custos", "Fiz: abri a planilha.", "Pronto, abri.");
+            (st.events_tx.subscribe(), st.screen_cache.clone())
+        };
+        let picture = crate::capture::CapturedFrame { base64: "Rm90bw".into(), ..blank() };
+        screen.store(picture).await;
+        assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+        assert!(ok, "{summary}");
+        let first = fs::read_to_string(&asked).unwrap();
+        for words in ["Quadro novo", "Rm90bw", "\"image\"", "abre a planilha de custos", "abri a planilha", "compara os dois projetos"] {
+            assert!(first.contains(words), "{words}: {first}");
+        }
+        assert_eq!(inputs(&seen), 0, "it only looked");
+        let _ = fs::remove_file(&asked);
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_screen_is_read_does_not_wait_for_it() {
+        let (stop, stopped) = watch::channel(false);
+        let began = Instant::now();
+        let (screen, ()) = tokio::join!(unless_stopped(std::future::pending::<Screen>(), stopped.clone()), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        });
+        assert!(screen.list.is_empty() && screen.picture.is_none() && began.elapsed() < Duration::from_secs(1));
+        // Stopped before it began, it is not even looked at.
+        assert_eq!(unless_stopped(async { 7 }, stopped).await, 0);
+        let (_on, goes_on) = watch::channel(false);
+        assert_eq!(unless_stopped(async { 7 }, goes_on).await, 7);
     }
 
     #[tokio::test]
