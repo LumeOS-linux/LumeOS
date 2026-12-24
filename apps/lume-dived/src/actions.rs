@@ -2317,6 +2317,16 @@ fn looks_like_one_line(element: &Element, shows: Option<&str>, sends: bool) -> b
     !many && !sends && element.page.is_none() && element.role == "entry" && element.rect.h <= A_LINE && shows.is_some_and(|shows| !has_lines(shows))
 }
 
+/// Whether all of `text` is in a field that shows `shown`, whatever else is there: nobody took any of it.
+fn is_whole_in(shown: &str, before: Option<&str>, text: &str) -> bool {
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let (mut now, mut then, mut all) = (letters(shown), letters(before.unwrap_or_default()), letters(text));
+    if all.is_empty() {
+        (now, then, all) = (shown.into(), before.unwrap_or_default().into(), text.into());
+    }
+    !all.is_empty() && now.matches(&all).count() > then.matches(&all).count()
+}
+
 /// Whether a field that shows `shown` holds `text` and nothing else.
 fn is_alone(shown: &str, text: &str) -> bool {
     shown.split_whitespace().eq(text.split_whitespace())
@@ -2539,6 +2549,13 @@ async fn type_into(
         if let Some(why) = unsure {
             checked(None, why, retried, None);
             return Ok(None);
+        }
+        // The page of a typing race takes the words one by one, and a field that it changes meanwhile may be left with the end of the text
+        // and something else. Only where all of it is still in the field did the page take nothing.
+        if replace && !is_whole_in(&shown, before.as_deref(), text) {
+            checked(None, "taken_in_part", retried, None);
+            shared.lock().await.text_is_unsure(true);
+            return Err(format!("{GONE}holds something else now{GONE_WHERE}"));
         }
         if retried || !replace || holds != Holds::This {
             let why = not_shown(&element.name, &shown);
@@ -9427,6 +9444,81 @@ pub(crate) mod tests {
                 assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (None, &[Known::Checked][..]));
                 let desk = desk.lock().unwrap();
                 assert_eq!((desk.texts(), desk.widgets[0].text.as_str()), (2, "novo"));
+            });
+        }
+
+        /// A race that takes each word as it is done, and is behind the keys: what is left in the field is the end of the text, and not
+        /// only that. Typed again, all of it would be in the race twice.
+        #[test]
+        fn a_text_that_a_page_took_in_part_is_not_typed_again() {
+            let mut desk = Desk::new(Some(0), vec![widget("Corrida", ENTRY, "")]);
+            // What is left in the field is in the title of the window.
+            desk.reacts = |desk| {
+                if desk.texts() == 1 {
+                    desk.widgets[0].text = desk.title.into();
+                }
+            };
+            on("a_text_that_a_page_took_in_part_is_not_typed_again", desk, async |shared, desk| {
+                for (before, left) in [("", "ratroma"), ("velho", "roupa roma"), ("", "xroma")] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        desk.sent.clear();
+                        (desk.title, desk.widgets[0].text) = (left, before.into());
+                    }
+                    {
+                        let mut st = shared.lock().await;
+                        st.turn_guard = TurnGuard::default();
+                        st.text_is_unsure(false);
+                    }
+                    let report = run_at(&shared, &[types("o rato roeu a roupa do rei de roma")]).await;
+                    assert_eq!(typed(&report), [Known::Unchecked], "{left}");
+                    let error = report.error.unwrap();
+                    assert!(error.starts_with(GONE) && error.contains("do not type it again") && !error.contains(left), "{error}");
+                    let desk = desk.lock().unwrap();
+                    assert_eq!((desk.texts(), desk.widgets[0].text.as_str(), desk.acted.len()), (1, left, 0));
+                }
+            });
+        }
+
+        /// Seen in a typing race: 194 letters went out at once, and half a second later the field was empty, for the race had taken them. All
+        /// of them were typed a second time. An empty field never says that nothing came.
+        #[test]
+        fn a_field_that_is_empty_after_a_long_text_is_not_typed_into_again() {
+            let mut desk = Desk::new(Some(0), vec![widget("Corrida", ENTRY, ""), widget("0 palavras", BUTTON, "")]);
+            desk.reacts = |desk| {
+                // The first letter takes the place of what is selected.
+                if desk.widgets[0].text.chars().count() > 5 || desk.queue.is_empty() {
+                    desk.widgets[0].text.clear();
+                }
+                if desk.title == "muda" {
+                    desk.widgets[1].name = "38 palavras";
+                }
+            };
+            on("a_field_that_is_empty_after_a_long_text_is_not_typed_into_again", desk, async |shared, desk| {
+                let text = "o rato roeu a roupa do rei de roma ".repeat(6).chars().take(194).collect::<String>();
+                assert_eq!(text.chars().count(), 194);
+                for (before, page) in [("", "fica"), ("velho", "fica"), ("", "muda"), ("velho", "muda")] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        desk.sent.clear();
+                        desk.title = page;
+                        desk.widgets[0].text = before.into();
+                        desk.widgets[1].name = "0 palavras";
+                    }
+                    {
+                        let mut st = shared.lock().await;
+                        st.turn_guard = TurnGuard::default();
+                        st.text_is_unsure(false);
+                    }
+                    let report = run_at(&shared, &[types(&text)]).await;
+                    assert_eq!(typed(&report), [Known::Unchecked], "«{before}», {page}");
+                    let error = report.error.unwrap();
+                    assert!(error.starts_with(&format!("{GONE}is empty now")) && error.contains("the page may have taken it") && error.contains("do not type it again"), "{error}");
+                    let desk = desk.lock().unwrap();
+                    let selects = desk.sent.iter().filter(|op| op["type"] == "key_combo").count();
+                    // Only what was there before is selected, once, and before the text.
+                    assert_eq!((desk.texts(), selects), (1, usize::from(!before.is_empty())), "«{before}», {page}: {:?}", desk.sent);
+                }
             });
         }
 
