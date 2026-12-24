@@ -2785,6 +2785,27 @@ impl Clicked {
         st.clicked.clone().filter(|click| click.sent == st.sent() && click.at.elapsed() < LASTS && window.is_none_or(|window| window == click.window))
     }
 
+    /// Waits until the app names another field than the one before, where another one is listed at the point. Whether it did.
+    async fn arrives(&self, shared: &Arc<Mutex<SharedState>>) -> bool {
+        let deadline = Instant::now() + FOCUS_TIMEOUT;
+        loop {
+            let scene = read_scene(shared, &fresh_wm(shared).await).await;
+            if !scene.focused_field().is_some_and(|field| self.left(field) && scene.field_at(self.point).is_some()) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    /// A key that moves no keyboard went out: the click still tells which field comes next.
+    async fn goes_on(self, shared: &Arc<Mutex<SharedState>>) {
+        let mut st = shared.lock().await;
+        st.clicked = Some(Self { at: Instant::now(), sent: st.sent(), ..self });
+    }
+
     /// Whether the keyboard is still where it was, in a field beside the click.
     fn left(&self, field: &Element) -> bool {
         self.had.as_ref() == Some(&field.obj) && !field.rect.contains(self.point.0, self.point.1)
@@ -2833,6 +2854,13 @@ async fn field_in_use(shared: &Arc<Mutex<SharedState>>) -> Option<ObjRef> {
     #[cfg(test)]
     let scene = tests::described().or(scene);
     scene.and_then(|scene| scene.focused_field().map(|field| field.obj.clone()))
+}
+
+/// Whether these keys select, erase or replace the text of whatever has the keyboard, and leave the keyboard there.
+fn changes_text(keys: &[String]) -> bool {
+    let names = key_names(keys).unwrap_or_default();
+    let ctrl = names.iter().any(|name| name == "ctrl");
+    names.last().is_some_and(|key| ["backspace", "delete"].contains(&key.as_str()) || ctrl && ["a", "x", "v"].contains(&key.as_str()))
 }
 
 pub(crate) fn has_enter(keys: &[String]) -> bool {
@@ -5192,6 +5220,13 @@ async fn run_step(
                     other => return Err(other.why_not(NO_FIELD_FOR_ENTER).into()),
                 };
             }
+            let clicked = if changes_text(keys) { Clicked::last(shared, Some(&window.id)).await } else { None };
+            if let Some(clicked) = &clicked
+                && !clicked.arrives(shared).await
+            {
+                // It may be the draft in another field.
+                return Err(left(FOCUS_UNKNOWN.into()));
+            }
             let task = task_gen(shared).await;
             let folder = if enters { crate::named::NewFolder::of(shared, task).await } else { None };
             if let Some(why) = folder.as_ref().and_then(crate::named::NewFolder::is_taken) {
@@ -5210,6 +5245,9 @@ async fn run_step(
                 meaning(meant, send(shared, &[key], &window)).await
             };
             sent.map_err(left)?;
+            if let Some(clicked) = clicked {
+                clicked.goes_on(shared).await;
+            }
             let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
             hand.kept = Some(Kept { comes_by, ..Kept::at(&window, may_open_a_window(keys)) });
             let made = match &folder {
@@ -8646,6 +8684,34 @@ pub(crate) mod tests {
                 assert_eq!(run_at(&shared, &[types_at(0, "oi")]).await.error, None);
                 let desk = desk.lock().unwrap();
                 assert_eq!((desk.widgets[0].text.as_str(), selects(&desk)), ("oi", 1));
+            });
+        }
+
+        /// "Apaga e escreve oi": what is selected is the field that was clicked, or nothing.
+        #[test]
+        fn nothing_is_selected_before_the_field_that_was_clicked_has_the_keyboard() {
+            on("nothing_is_selected_before_the_field_that_was_clicked_has_the_keyboard", slow_to_tell(LATE, draft()), async |shared, desk| {
+                let steps = [click_at(1), json!({ "type": "key_combo", "keys": ["ctrl", "a"] }), types("oi")];
+                let report = run_at(&shared, &steps).await;
+                {
+                    let mut desk = desk.lock().unwrap();
+                    let shown = (desk.widgets[0].text.clone(), desk.widgets[1].text.clone(), selects(&desk), desk.texts());
+                    assert_eq!(shown, ("velho".to_string(), "oi".to_string(), 1, 1), "{:?}", report.error);
+                    // and now it never tells
+                    desk.widgets[1].text = "rascunho".into();
+                    (desk.focus, desk.stale, desk.late) = (Some(0), None, NEVER);
+                    desk.sent.clear();
+                }
+                later(&shared).await;
+                for steps in [&steps[..], &[click_at(1), key("Delete")], &[click_at(1), key("BackSpace")]] {
+                    later(&shared).await;
+                    let report = run_at(&shared, steps).await;
+                    assert_eq!(report.error.as_deref(), Some(FOCUS_UNKNOWN), "{steps:?}");
+                    let mut desk = desk.lock().unwrap();
+                    assert!(desk.sent.iter().all(|op| op["type"] != "key_combo" && op["type"] != "type_text"), "{:?}", desk.sent);
+                    assert_eq!(desk.widgets[1].text, "rascunho");
+                    (desk.focus, desk.stale) = (Some(0), None);
+                }
             });
         }
 
