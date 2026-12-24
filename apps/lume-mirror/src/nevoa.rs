@@ -315,6 +315,53 @@ mod tests {
         assert_eq!(stops.0, 0);
     }
 
+    /// The lock's notice has a field: all of it is in the narrowest window it is
+    /// in. `LUME_PROOF_OUT` leaves it there as it looks, dark and light.
+    #[test]
+    fn what_unlocks_the_phone_is_typed_in_the_window() {
+        use cosmic::iced::advanced::renderer::Headless;
+        use cosmic::iced::advanced::{Renderer as _, renderer, widget::Operation};
+        struct Fields(Vec<Rectangle>);
+        impl Operation for Fields {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, at: Rectangle, _: &mut dyn Focusable) {
+                self.0.push(at);
+            }
+        }
+        if !on() {
+            return;
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut paints = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let window = Rectangle::with_size(Size::new(265.0, 552.0));
+        for (dark, typed, unlock) in [(true, "2468", Unlock::Asks), (false, "", Unlock::Wrong)] {
+            let look = Palette::new(dark, Color::from_rgb8(0xAB, 0xB1, 0xFF), 1.0);
+            let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[], lock: view::Lock { typed, unlock } };
+            let mut all = notice(Notice::Locked, who, &look, 1.0, Duration::ZERO, |_| 0, |_| 1);
+            let mut tree = Tree::new(&all);
+            tree.diff(&mut all);
+            let node = all.as_widget_mut().layout(&mut tree, &paints, &Limits::new(Size::ZERO, window.size()));
+            let mut fields = Fields(Vec::new());
+            all.as_widget_mut().operate(&mut tree, Layout::new(&node), &paints, &mut fields);
+            assert!(fields.0.len() >= 3, "a field and two buttons: {:?}", fields.0);
+            for at in fields.0 {
+                let is_in = at.x >= SIDE && at.x + at.width <= window.width - SIDE && at.y >= 0.0 && at.y + at.height <= window.height;
+                assert!(is_in, "{at:?}");
+            }
+            let Some(out) = std::env::var_os("LUME_PROOF_OUT") else { continue };
+            paints.reset(window);
+            let style = renderer::Style { icon_color: look.fg, text_color: look.fg, scale_factor: 2.0 };
+            let theme = if dark { cosmic::Theme::dark() } else { cosmic::Theme::light() };
+            let away = cosmic::iced::advanced::mouse::Cursor::Unavailable;
+            all.as_widget().draw(&tree, &mut paints, &theme, &style, Layout::new(&node), away, &window);
+            let rgba = paints.screenshot(Size::new(530, 1104), 2.0, ground(&look));
+            let name = std::path::PathBuf::from(out).join(format!("lock-{}-530x1104.rgba", if dark { "dark" } else { "light" }));
+            std::fs::write(name, rgba).unwrap();
+        }
+    }
+
     #[test]
     fn the_notices_are_on_a_page_however_clear_the_windows_are() {
         if !on() {
