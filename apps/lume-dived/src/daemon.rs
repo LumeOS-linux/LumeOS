@@ -12087,7 +12087,8 @@ pub(crate) mod tests {
                 // either way the request goes on in its own window
                 let st = shared.lock().await;
                 assert!(st.active_cancel.is_some() && st.may_act_on("1"), "{name}");
-                assert_eq!(st.front.put_away, goes, "{name}");
+                // by the shortcut of the user it was theirs to close, and the request ends with it
+                assert_eq!(st.front.put_away, goes && !by_user, "{name}");
             }
             let next = [DiveInputOp::PointerMoveAbs { x: 10.0, y: 10.0 }];
             assert_eq!(in_task(epoch, dispatch_ops(&shared, &next)).await.err(), None, "{name}: the next step in the window of the request");
