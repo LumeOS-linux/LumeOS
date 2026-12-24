@@ -14658,18 +14658,24 @@ pub(crate) mod tests {
     /// The controls are there already, so nothing else asks lume-comp whether the turn goes on. The daemon did not hear of Esc.
     #[tokio::test]
     async fn a_window_action_right_after_esc_is_turned_down_by_its_turn() {
-        for (name, what, shortcut, why) in [
-            ("turn-act-esc", "esc_twice", false, ESCAPED),
-            ("turn-act-esc-key", "esc_twice", true, ESCAPED),
-            ("turn-act-over", "forgets_turns", false, LOST),
+        for (name, what, shortcut, waited, why) in [
+            ("turn-act-esc", "esc_twice", false, false, ESCAPED),
+            ("turn-act-esc-key", "esc_twice", true, false, ESCAPED),
+            ("turn-act-over", "forgets_turns", false, false, LOST),
+            // a request that waited for the Dive to wake up has the number that lume-comp got then, and not the count of the turns
+            ("turn-act-waited", "esc_twice", false, true, ESCAPED),
         ] {
             let (sock, seen) = fake_comp(name, "ok");
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
             turn_that_waits(&shared).await;
             let (turn, epoch, comp) = {
-                let st = shared.lock().await;
-                (st.turns, st.turn_gen, st.comp.clone())
+                let mut st = shared.lock().await;
+                let known = st.comp_turn.as_mut().expect("lume-comp knows it");
+                if waited {
+                    known.number = EARS + 7;
+                }
+                (known.number, st.turn_gen, st.comp.clone())
             };
             let focus = lume_wm::WmAction::FocusWindow { id: "1".into() };
             let act = || async {
@@ -14702,12 +14708,13 @@ pub(crate) mod tests {
             }
             let (turn, epoch, comp) = {
                 let st = shared.lock().await;
-                (st.turns, task_or_turn(&st, in_turn), st.comp.clone())
+                (st.comp_turn.as_ref().map(|turn| turn.number), task_or_turn(&st, in_turn), st.comp.clone())
             };
             let act = |id: &str| lume_wm::WmAction::FocusWindow { id: id.into() };
             let (good, bad) = (act("1"), act("turned-down"));
             assert_eq!(in_task(epoch, window_action(&shared, epoch, &comp, Action::Window(&good))).await, Ok(()), "{name}");
-            assert_eq!(window_acts(&seen)[0].get("turn").cloned(), says.then(|| json!(turn)), "{name}");
+            assert_eq!(window_acts(&seen)[0].get("turn").cloned(), turn.map(|number| json!(number)), "{name}");
+            assert_eq!(turn.is_some(), says, "{name}");
             let said = in_task(epoch, window_action(&shared, epoch, &comp, Action::Shortcut(&bad))).await.unwrap_err();
             assert!(said.starts_with("lume-comp window action failed: "), "{name}: {said}");
             assert_eq!(shared.lock().await.active_cancel.is_some(), in_turn, "{name}");
@@ -14723,7 +14730,7 @@ pub(crate) mod tests {
         turn_that_waits(&shared).await;
         let (turn, epoch, comp) = {
             let st = shared.lock().await;
-            (st.turns, st.turn_gen, st.comp.clone())
+            (st.comp_turn.as_ref().expect("lume-comp knows it").number, st.turn_gen, st.comp.clone())
         };
         let focus = lume_wm::WmAction::FocusWindow { id: "1".into() };
         let admitted = in_task(epoch, Brake::admit(&shared, &Action::Window(&focus))).await.unwrap();
