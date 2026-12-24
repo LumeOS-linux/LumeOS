@@ -8,12 +8,14 @@
 pub mod commands;
 pub mod elements;
 pub mod events;
+pub mod figuras;
 pub mod keys;
 pub mod mapping;
 #[rustfmt::skip]
 pub mod pyclass;
 mod reader;
 mod scan;
+pub mod scene;
 pub mod text;
 
 pub use reader::{Act, Bad, Button, Ending, Line, Read, Reader};

@@ -238,3 +238,33 @@ fn what_is_held_is_let_go_newest_first() {
     assert_eq!(out, ["mouse_up(cursor) right", "key_up(shift)", "key_up(control)"]);
     assert_eq!(held, HeldState::default());
 }
+
+#[test]
+fn a_drawing_is_read_line_by_line() {
+    use lume_dive_lines::scene::{Color, Hue, Kind, Part, Rect};
+    let answer = "say \"Desenhando\"\nscene ilustracao\nfig Casa 100 200 150 120 red2 brown\nfree green 0 400 500 300 1000 400 0 400\nline blue4 0 0 50 50\n\
+        arrow 10 10 200 50 \"sobe devagar\"\nfig casa 1 2\nlabel 300 900 \"Rio\"\ntitle \"O vale\"\nend\nline of prose\ndone \"Pronto.\"";
+    // in pieces that end anywhere
+    for size in [1, 7, 1000] {
+        let mut reader = Reader::pixels(1920, 1080);
+        reader.draws(500.0);
+        let letters: Vec<char> = answer.chars().collect();
+        let mut out: Vec<Read> = letters.chunks(size).flat_map(|piece| reader.feed(&piece.iter().collect::<String>())).collect();
+        out.extend(reader.end(Ending::Whole));
+        let parts: Vec<_> = out.iter().filter_map(|read| if let Read::Act(line) = read { if let Act::Draw(part) = &line.act { Some(part.clone()) } else { None } } else { None }).collect();
+        let red = Color::new(Hue::Red, 2);
+        assert_eq!(parts[0], Part::Scene(Kind::Illustration));
+        assert_eq!(parts[1], Part::Figure { name: "casa".into(), at: Rect { x: 100.0, y: 200.0, w: 150.0, h: 120.0 }, color: red, other: Some(Color::new(Hue::Brown, 3)) });
+        assert_eq!(parts[2], Part::Free { points: vec![(0.0, 400.0), (500.0, 300.0), (1000.0, 400.0)], color: Color::new(Hue::Green, 3) });
+        assert_eq!(parts[4], Part::Arrow { from: (10.0, 10.0), to: (200.0, 50.0), text: Some("sobe devagar".into()) });
+        assert!(parts.len() == 7 && parts[6] == Part::End, "{parts:?}");
+        let bad: Vec<_> = out.iter().filter_map(|read| if let Read::Bad(bad) = read { Some(bad.said.as_str()) } else { None }).collect();
+        assert_eq!(bad, ["fig casa 1 2", "label 300 900 \"Rio\""], "one is missing something, the other is outside");
+        assert_eq!(reader.prose(), ["line of prose"], "after its end the words are words again");
+        assert!(matches!(&out[0], Read::Act(line) if matches!(line.act, Act::Say { .. })) && matches!(out.last(), Some(Read::Act(line)) if matches!(line.act, Act::Done { .. })));
+        let order: Vec<usize> = out.iter().map(|read| match read { Read::Act(line) => line.index, Read::Bad(bad) => bad.index }).collect();
+        assert_eq!(order, (0..order.len()).collect::<Vec<_>>());
+    }
+    // where nothing can be drawn it is no command
+    assert!(read("scene ilustracao\nend").is_empty());
+}

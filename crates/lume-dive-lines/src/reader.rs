@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::scene::{self, Part};
 use serde_json::{Value, json};
 
 use crate::commands::{self, Command, Elements, GRID, LineParser, PIXELS, Parsed, Rejected, THINK_CLOSE, THINK_OPEN};
@@ -16,7 +17,7 @@ pub enum Button {
 }
 
 /// What a line says to do. The points are the ones the model wrote: who does it knows the screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Act {
     Move { x: i64, y: i64 },
     /// `double` is a click with a count of 2.
@@ -45,12 +46,14 @@ pub enum Act {
     /// An app, a folder or an address, as it was written. Nothing here says that it may be opened.
     Open { what: String },
     Done { text: String },
+    /// A line of a drawing, see [`crate::scene`].
+    Draw(Part),
     /// An act on the system: its name, and its values in the order of the line.
     Sys { name: String, fields: Vec<String> },
 }
 
 /// A line that is something to do. `said` is how the model wrote it, `index` which one it is of this answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     pub act: Act,
     pub said: String,
@@ -65,7 +68,7 @@ pub struct Bad {
     pub index: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Read {
     Act(Line),
     Bad(Bad),
@@ -86,6 +89,10 @@ const CUT: &str = "the reply was cut off inside this line, so it did not run. Wr
 #[derive(Debug, Clone)]
 pub struct Reader {
     lines: LineParser,
+    /// How high the free area of a drawing is, when this answer may be one.
+    height: Option<f64>,
+    /// Between `scene` and `end`.
+    draws: bool,
 }
 
 impl Reader {
@@ -98,7 +105,7 @@ impl Reader {
     pub fn pixels(width: i64, height: i64) -> Self {
         // It turns down only a space that it does not know, and this is one of its own.
         let lines = LineParser::new(Some(width), Some(height), PIXELS, None, true).expect("pixels is a space it knows");
-        Self { lines }
+        Self { lines, height: None, draws: false }
     }
 
     /// The numbered items the model was shown in this turn, and whether each is enabled. Without them no `#N` is taken.
@@ -107,8 +114,44 @@ impl Reader {
         self.lines.elements = Some(Elements { table: Value::Null, items });
     }
 
+    /// The answer may be a drawing, in a free area of this height, see [`crate::scene::Area::height`]. Without it `scene` is no command.
+    pub fn draws(&mut self, height: f64) {
+        self.height = Some(height);
+    }
+
     pub fn feed(&mut self, piece: &str) -> Vec<Read> {
-        self.lines.feed(piece).into_iter().map(read).collect()
+        if self.height.is_none() {
+            return self.lines.feed(piece).into_iter().map(read).collect();
+        }
+        // Line by line, for one of a drawing is prose to the others, and the order of all of them counts.
+        piece.split_inclusive('\n').flat_map(|piece| self.line(piece)).collect()
+    }
+
+    fn line(&mut self, piece: &str) -> Vec<Read> {
+        let before = self.lines.prose.len();
+        let out: Vec<_> = self.lines.feed(piece).into_iter().map(read).collect();
+        if out.is_empty() { self.drawn(before).into_iter().collect() } else { out }
+    }
+
+    /// The last line of prose, when it is one of a drawing. There were `before` of them.
+    fn drawn(&mut self, before: usize) -> Option<Read> {
+        let height = self.height?;
+        let said = self.lines.prose.get(before)?.replace(['“', '”', '„'], "\"");
+        let found = if self.draws { scene::part(&said, height).or_else(|| scene::begins(&said)) } else { scene::begins(&said) }?;
+        self.lines.prose.pop();
+        let index = index(self.lines.count);
+        self.lines.count += 1;
+        Some(match found {
+            Ok(part) => {
+                match part {
+                    Part::Scene(_) => self.draws = true,
+                    Part::End => self.draws = false,
+                    _ => {}
+                }
+                Read::Act(Line { act: Act::Draw(part), said, index })
+            }
+            Err(why) => Read::Bad(Bad { said, why, index }),
+        })
     }
 
     /// The end of the answer. After it the reader takes another one.
@@ -124,7 +167,12 @@ impl Reader {
             };
             self.lines.thinking = thinks && !open.contains(THINK_CLOSE);
         }
+        let before = self.lines.prose.len();
         let mut out: Vec<_> = self.lines.flush().into_iter().map(read).collect();
+        if out.is_empty() {
+            out.extend(self.drawn(before));
+        }
+        self.draws = false;
         if !cut.trim().is_empty() {
             out.push(Read::Bad(Bad { said: cut.trim().into(), why: CUT.into(), index: index(self.lines.count) }));
         }
