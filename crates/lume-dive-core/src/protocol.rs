@@ -174,6 +174,13 @@ pub enum ClientRequest {
     HudHide,
     /// Cancel any in-flight turn, release `lume-comp` lease, and clear ghost cursor.
     Stop,
+    /// The user wants to write while the Dive works on the request `turn`. Answered once nothing more of it goes out, and
+    /// nothing does until the next of these two: only then the window takes the keyboard.
+    Hold { turn: u64 },
+    /// The window let go of the keyboard, and nothing was written.
+    LetGo { turn: u64 },
+    /// The same with what the user wrote, which goes with the request.
+    Add { turn: u64, text: String },
     /// The user's answer to a [`DaemonEvent::Asked`]. Only from the HUD that shows it.
     Answer { id: u64, go: bool },
     /// Add or replace click-through overlay items on the screen.

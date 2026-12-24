@@ -58,6 +58,10 @@ const FIELD_W: f32 = 286.0;
 const FIELD_PILL_W: f32 = 420.0;
 /// How long a request waits, at most, for the keyboard to be back in the window it is about. It takes a frame.
 const LETS_GO_IN: Duration = Duration::from_millis(500);
+/// How long the field that the user opened over a request may wait for the keyboard. The Dive rests until then.
+const KEYBOARD_IN: Duration = Duration::from_secs(3);
+/// The Stop button beside the field.
+const STOP_W: f32 = 30.0;
 const BUBBLE_TTL: Duration = Duration::from_secs(9);
 /// On top of that, the time it takes to read a longer answer.
 const READING: Duration = Duration::from_millis(60);
@@ -350,6 +354,12 @@ enum Msg {
     OpenAnswer,
     RequestResult(Result<(), String>),
     Question(question::Touch),
+    /// The user wants to write to the request that runs.
+    WriteNow,
+    /// Whether nothing more of the turn goes out, as the daemon says to the ask of this number.
+    Rests(u64, u64, Result<(), String>),
+    /// The keyboard had its time to come to the field of this number.
+    NoKeyboard(u64),
     /// What the daemon answered to the prompt of this number, which it does once the turn began: which one, if it runs.
     PromptTaken(u64, Result<Option<u64>, String>),
 }
@@ -384,12 +394,23 @@ struct Guide {
 struct Sent {
     number: u64,
     text: String,
+    /// The turn that it goes with, when it is no request of its own.
+    adds: Option<u64>,
     /// Taken once: by the task, which writes the request then, or by the Esc that keeps it from going out.
     taken: Arc<AtomicBool>,
     /// Whether it was written.
     written: watch::Receiver<bool>,
     /// The turn that it began, by the answer of the daemon, until the daemon tells everybody of that turn.
     turn: Option<u64>,
+}
+
+/// The user writes to a request that runs. The pill has the keyboard only while this is `open`: the hands of the Dive type
+/// in the window until the daemon says that they rest.
+#[derive(Clone, Copy)]
+struct Writes {
+    number: u64,
+    turn: u64,
+    open: bool,
 }
 
 struct DiveApp {
@@ -409,6 +430,7 @@ struct DiveApp {
     /// What Dive asks before it acts. It takes the place of the answer.
     question: Option<question::Asked>,
     sent: Option<Sent>,
+    writes: Option<Writes>,
     prompts: u64,
     /// The last turn that the daemon said runs or ended.
     told_turn: u64,
@@ -463,6 +485,13 @@ fn overlay_surface(monitor: &Monitor) -> SctkLayerSurfaceSettings {
         exclusive_zone: -1,
         input_zone: Some(Vec::new()),
         ..Default::default()
+    }
+}
+
+/// Waits for the pill to let go of the keyboard, as long as that may take.
+async fn wait_until(gone: Option<watch::Receiver<bool>>) {
+    if let Some(mut gone) = gone {
+        let _ = tokio::time::timeout(LETS_GO_IN, gone.wait_for(|gone| *gone)).await;
     }
 }
 
@@ -531,8 +560,8 @@ impl DiveApp {
     }
 
     fn capsule_width(&self) -> f32 {
-        if self.offers_field() {
-            return FIELD_PILL_W;
+        if self.offers_field() || self.may_write() {
+            return FIELD_PILL_W + if self.offers_stop() { STOP_W } else { 0.0 };
         }
         let label = self.capsule_label();
         let chars = label.chars().count() as f32;
@@ -867,6 +896,7 @@ impl DiveApp {
         self.going = Going::default();
         self.voice_partial.clear();
         self.status.voice_listening = false;
+        self.writes = None;
         let sent = self.sent.take()?;
         self.stopped = Some(sent.number);
         Some(sent.written)
@@ -876,6 +906,8 @@ impl DiveApp {
     fn heard_of_turn(&mut self) {
         self.told_turn = self.status.turn;
         let told = self.told_turn;
+        // Of another turn the hands do not rest.
+        self.writes.take_if(|writes| writes.turn != told);
         self.sent.take_if(|sent| sent.turn.is_some_and(|turn| turn <= told));
     }
 
@@ -883,6 +915,8 @@ impl DiveApp {
     fn turn_over(&mut self) {
         self.heard_of_turn();
         self.going = Going::default();
+        // What stands in the field stays, for the next request.
+        self.writes = None;
         if self.sent.is_none() {
             self.active_task = None;
         }
@@ -896,10 +930,63 @@ impl DiveApp {
         cosmic::task::future(async move { Msg::RequestResult(wire::end(&daemon, written, asks, beside).await) })
     }
 
-    /// Whether the pill has the field to write in. Not while the Dive works, nor while it would take nothing. When a request is
-    /// over the field is there again and waits for a click or for the shortcut: the user may be typing in their window.
+    /// Whether the user may write in the pill. While the Dive works only once its hands rest: see [`Self::may_write`]. When a
+    /// request is over the field is there again and waits for a click or for the shortcut: the user may be typing in their window.
     fn offers_field(&self) -> bool {
-        self.daemon_connected && self.config.enabled && !self.comes_on() && self.question.is_none() && !self.offers_stop()
+        self.takes_words() && (!self.offers_stop() || self.writes.is_some_and(|writes| writes.open))
+    }
+
+    /// Whether the Dive is there and does not wait for a yes.
+    fn takes_words(&self) -> bool {
+        self.daemon_connected && self.config.enabled && !self.comes_on() && self.question.is_none()
+    }
+
+    /// Whether the field is there for the request that runs. It takes no keyboard before it is asked for, by a click on it or
+    /// by the shortcut.
+    fn may_write(&self) -> bool {
+        self.takes_words() && self.is_busy() && self.sent.is_none() && !self.status.voice_listening && self.told_turn > 0 && self.status.turn == self.told_turn
+    }
+
+    /// Opens the field: over a request that runs, once the hands of the Dive rest.
+    fn write_now(&mut self) -> Task<Msg> {
+        if !self.hud_visible || !self.may_write() {
+            return self.grab();
+        }
+        if self.writes.is_some() {
+            return Task::none();
+        }
+        self.prompts += 1;
+        let (number, turn, daemon) = (self.prompts, self.status.turn, self.daemon.clone());
+        self.writes = Some(Writes { number, turn, open: false });
+        cosmic::task::future(async move { Msg::Rests(number, turn, wire::answered(&daemon, &ClientRequest::Hold { turn }).await) })
+    }
+
+    /// Closes the field over a request that runs, which goes on once the window has the keyboard again. Never for Esc, which
+    /// stops the request.
+    fn stops_writing(&mut self) -> Task<Msg> {
+        let Some(Writes { turn, .. }) = self.writes.take() else { return Task::none() };
+        self.grabs = false;
+        let gone = self.waits_for_the_window();
+        Task::batch([self.sync_panel(), self.gives_back(turn, gone)])
+    }
+
+    /// Tells the daemon that the hands may go on, after `gone`. A turn that ended meanwhile has none.
+    fn gives_back(&self, turn: u64, gone: Option<watch::Receiver<bool>>) -> Task<Msg> {
+        let daemon = self.daemon.clone();
+        cosmic::task::future(async move {
+            wait_until(gone).await;
+            let _ = wire::answered(&daemon, &ClientRequest::LetGo { turn }).await;
+            Msg::RequestResult(Ok(()))
+        })
+    }
+
+    /// What tells that the pill let go of the keyboard, when it has it.
+    fn waits_for_the_window(&mut self) -> Option<watch::Receiver<bool>> {
+        self.focused.then(|| {
+            let (tells, gone) = watch::channel(false);
+            self.lets_go_of = Some(tells);
+            gone
+        })
     }
 
     /// What the surface of the pill asks lume-comp for. On demand the user may leave it for any window.
@@ -1133,23 +1220,21 @@ impl DiveApp {
         let number = self.prompts;
         let (writes, written) = watch::channel(false);
         let taken = Arc::new(AtomicBool::new(false));
-        self.sent = Some(Sent { number, text: prompt.clone(), taken: Arc::clone(&taken), written, turn: None });
+        let adds = self.writes.take().filter(|writes| writes.open && self.is_busy()).map(|writes| writes.turn);
+        self.sent = Some(Sent { number, text: prompt.clone(), adds, taken: Arc::clone(&taken), written, turn: None });
         let daemon = self.daemon.clone();
-        let ask = ClientRequest::Prompt { text: prompt, mode: Some(self.status.mode), engine: Some(self.status.engine) };
+        let ask = match adds {
+            Some(turn) => ClientRequest::Add { turn, text: prompt },
+            None => ClientRequest::Prompt { text: prompt, mode: Some(self.status.mode), engine: Some(self.status.engine) },
+        };
         // The user asked now, however long it takes to get there.
         let beside = Beside { asked_ms: Some(lume_dive_core::clock::now_ms()), of_turn: None };
         // The pill lets go of the keyboard first, and the request goes out when it is gone: to the window, or nowhere.
-        let gone = self.focused.then(|| {
-            let (tells, gone) = watch::channel(false);
-            self.lets_go_of = Some(tells);
-            gone
-        });
+        let gone = self.waits_for_the_window();
         Task::batch([
             self.sync_panel(),
             cosmic::task::future(async move {
-                if let Some(mut gone) = gone {
-                    let _ = tokio::time::timeout(LETS_GO_IN, gone.wait_for(|gone| *gone)).await;
-                }
+                wait_until(gone).await;
                 if taken.swap(true, Ordering::AcqRel) {
                     // Kept back. Nobody waits for this answer any more.
                     return Msg::PromptTaken(number, Ok(None));
@@ -1159,8 +1244,8 @@ impl DiveApp {
         ])
     }
 
-    /// Whether the HUD has a field to type in now. While the Dive works only its question has one: what it types is for the
-    /// window in front.
+    /// Whether the HUD has a field to type in now. While the Dive works only its question has one, or the user who asked for
+    /// it: what it types is for the window in front.
     fn takes_keyboard(&self) -> bool {
         self.hud_visible && (self.offers_field() || self.question.is_some())
     }
@@ -1421,6 +1506,7 @@ impl Application for DiveApp {
             going: Going::default(),
             question: None,
             sent: None,
+            writes: None,
             prompts: 0,
             told_turn: 0,
             stopped: None,
@@ -1472,6 +1558,7 @@ impl Application for DiveApp {
                     self.bubble_text.clear();
                 }
                 self.question = None;
+                self.writes = None;
                 // Another daemon counts anew. What was answered already is not waited for, for nobody may tell of it now; the
                 // answer to the rest comes by itself.
                 self.told_turn = 0;
@@ -1607,7 +1694,14 @@ impl Application for DiveApp {
                         self.settings_open = false;
                     }
                     self.drag = None;
-                    return if visible && !greeted { self.grab() } else { self.sync_panel() };
+                    // The shortcut again closes the field over a request, and the request goes on.
+                    if self.writes.is_some_and(|writes| writes.open) && (toggled || !visible) {
+                        return self.stops_writing();
+                    }
+                    if visible && !greeted {
+                        return if self.may_write() { Task::batch([self.sync_panel(), self.write_now()]) } else { self.grab() };
+                    }
+                    return self.sync_panel();
                 }
                 DaemonEvent::HudOpenSettings => {
                     self.hud_visible = true;
@@ -1618,6 +1712,37 @@ impl Application for DiveApp {
                     return Task::batch([self.answer(false), self.sync_panel()]);
                 }
             },
+            Msg::WriteNow => return self.write_now(),
+            Msg::Rests(number, turn, said) => {
+                let Some(writes) = self.writes.as_mut().filter(|writes| writes.number == number) else {
+                    // The user left before the answer. The daemon may have read that first.
+                    let another = self.writes.is_some_and(|writes| writes.turn == turn);
+                    return if said.is_ok() && !another { self.gives_back(turn, None) } else { Task::none() };
+                };
+                match said {
+                    Ok(()) => {
+                        writes.open = true;
+                        return Task::batch([self.grab(), after(KEYBOARD_IN, Msg::NoKeyboard(number))]);
+                    }
+                    Err(why) => {
+                        self.writes = None;
+                        if self.offers_field() {
+                            // It ended meanwhile: the field is there for the next one.
+                            return self.grab();
+                        }
+                        // The words for a model are none for the user.
+                        if !why.starts_with("refused: ") {
+                            self.say(why);
+                        }
+                        return self.sync_panel();
+                    }
+                }
+            }
+            Msg::NoKeyboard(number) => {
+                if !self.focused && self.writes.is_some_and(|writes| writes.number == number) {
+                    return self.stops_writing();
+                }
+            }
             Msg::PromptChanged(val) => {
                 self.prompt = val;
             }
@@ -1857,7 +1982,7 @@ impl Application for DiveApp {
                 let from_orb = self.drag.as_ref().is_some_and(|d| d.from_orb);
                 let (click, settle) = self.end_drag(at);
                 if click && from_orb {
-                    return Task::batch([settle, self.grab()]);
+                    return Task::batch([settle, self.write_now()]);
                 }
                 return settle;
             }
@@ -1959,7 +2084,7 @@ impl Application for DiveApp {
                     sent.turn = Some(turn);
                     return Task::none();
                 }
-                self.sent = None;
+                let sent = self.sent.take();
                 if said.is_err() || !self.is_busy() {
                     // Of a turn that goes on nobody keeps the words.
                     self.active_task = None;
@@ -1967,6 +2092,11 @@ impl Application for DiveApp {
                 if let Err(err) = said {
                     self.bubble_text = err;
                     self.bubble_updated_at = Some(Instant::now());
+                    if let Some(Sent { adds: Some(turn), text, .. }) = sent {
+                        // The hands may rest still, and nobody read the words.
+                        self.prompt = text;
+                        return Task::batch([self.sync_panel(), self.gives_back(turn, None)]);
+                    }
                 }
                 return self.sync_panel();
             }
@@ -2080,8 +2210,10 @@ impl DiveApp {
         }
         if let Some(gone) = self.lets_go_of.take() {
             gone.send_replace(true);
+            return Task::none();
         }
-        Task::none()
+        // The user went to a window: the request goes on, and what they wrote stays in the field.
+        if self.writes.is_some_and(|writes| writes.open) { self.stops_writing() } else { Task::none() }
     }
 
     /// Keeps the request that is not written yet from going out, and gives its words back. Whether it could.
@@ -2100,6 +2232,11 @@ impl DiveApp {
     /// Esc with the keyboard in the pill: ends what is on its way or runs, else closes the settings if they are open, else
     /// the pill.
     fn escaped(&mut self) -> Task<Msg> {
+        if let Some(sent) = self.sent.take_if(|sent| sent.adds.is_some()) {
+            // It was to go with the request that ends here. If it is not written yet, it never is.
+            sent.taken.store(true, Ordering::Release);
+            self.prompt = sent.text;
+        }
         if self.keeps_back() {
             self.ended_by_esc = Some(Instant::now());
             // It was letting go of the keyboard, which may be gone by now.
@@ -2177,7 +2314,7 @@ impl DiveApp {
 
         // 3. The field to ask in, or what the Dive is doing (also draggable)
         let ask_or_label: Element<'_, Msg> = if self.offers_field() {
-            text_input("Ask Lume Dive…", &self.prompt)
+            text_input(if self.offers_stop() { "Add to this request…" } else { "Ask Lume Dive…" }, &self.prompt)
                 .id(Self::field())
                 .on_input(Msg::PromptChanged)
                 .on_submit(|_| Msg::SubmitPrompt)
@@ -2186,6 +2323,22 @@ impl DiveApp {
                 .size(13.0)
                 .width(Length::Fixed(FIELD_W))
                 .into()
+        } else if self.may_write() {
+            // It looks like the field, and becomes it once the Dive rests: a real one would take the click for itself.
+            let words = if self.prompt.trim().is_empty() { self.capsule_label() } else { truncate_chars(self.prompt.trim(), 36) };
+            mouse_area(
+                container(text(words).size(13.0).class(cosmic::theme::Text::Color(Color::from_rgba(0.76, 0.82, 0.90, 0.80))))
+                    .padding(Padding::from([5, 11]))
+                    .width(Length::Fixed(FIELD_W))
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
+                        border: Border { radius: 13.0.into(), width: 1.0, color: Color::from_rgba(1.0, 1.0, 1.0, 0.14) },
+                        ..container::Style::default()
+                    }),
+            )
+            .on_press(Msg::WriteNow)
+            .interaction(mouse::Interaction::Text)
+            .into()
         } else {
             mouse_area(
                 container(
@@ -3348,6 +3501,132 @@ mod tests {
         let _ = hud.update(in_window(DivePhase::Acting, "notas.txt"));
         let _ = hud.update(in_window(DivePhase::Idle, "notas.txt"));
         assert!(hud.offers_field() && !hud.grabs);
+    }
+
+    /// The Dive types in the window: until it says that it stopped, the pill has no keyboard.
+    #[test]
+    fn the_field_over_a_request_opens_only_once_the_dive_rests() {
+        let works = || {
+            let mut hud = at_login();
+            let _ = hud.update(in_window(DivePhase::Acting, "Notas"));
+            hud
+        };
+        let shortcut = || event(DaemonEvent::HudVisibility { visible: true, toggled: true });
+        for by_click in [true, false] {
+            let mut hud = works();
+            assert!(hud.may_write() && !hud.offers_field() && hud.keyboard() == KeyboardInteractivity::None);
+            let _ = hud.update(if by_click { Msg::WriteNow } else { shortcut() });
+            assert_eq!((hud.keyboard(), hud.grabs), (KeyboardInteractivity::None, false), "{by_click}: it was only asked for");
+            let number = hud.writes.unwrap().number;
+            let _ = hud.update(Msg::Rests(number, 1, Ok(())));
+            assert_eq!((hud.keyboard(), hud.grabs), (KeyboardInteractivity::OnDemand, true), "{by_click}");
+            let _ = hud.keyboard_moved(true);
+            assert!(hud.offers_field() && hud.offers_stop());
+        }
+        // the shortcut again, and a window that the user goes to, close it as well; the words stay
+        for away in [true, false] {
+            let mut hud = works();
+            let _ = hud.update(shortcut());
+            let number = hud.writes.unwrap().number;
+            let _ = hud.update(Msg::Rests(number, 1, Ok(())));
+            let _ = hud.keyboard_moved(true);
+            let _ = hud.update(Msg::PromptChanged("no outro".into()));
+            let _ = if away { hud.keyboard_moved(false) } else { hud.update(shortcut()) };
+            assert!(hud.writes.is_none() && hud.offers_stop() && hud.prompt == "no outro", "{away}");
+        }
+        // it does not rest, or the keyboard never comes
+        let mut hud = works();
+        let _ = hud.update(Msg::WriteNow);
+        let number = hud.writes.unwrap().number;
+        let _ = hud.update(Msg::Rests(number, 1, Err("later".into())));
+        assert_eq!((hud.writes.is_none(), hud.keyboard(), hud.current_bubble().as_deref()), (true, KeyboardInteractivity::None, Some("later")));
+        let _ = hud.update(Msg::WriteNow);
+        let number = hud.writes.unwrap().number;
+        let _ = hud.update(Msg::Rests(number, 1, Ok(())));
+        let _ = hud.update(Msg::NoKeyboard(number));
+        assert!(hud.writes.is_none(), "it does not rest for ever");
+        // over a question nothing else is written
+        let _ = hud.update(event(DaemonEvent::Asked { question: question::tests::question(4) }));
+        assert!(!hud.may_write());
+        // it ends while the user writes: the words are the next request
+        let mut hud = works();
+        let _ = hud.update(Msg::WriteNow);
+        let number = hud.writes.unwrap().number;
+        let _ = hud.update(Msg::Rests(number, 1, Ok(())));
+        let _ = hud.keyboard_moved(true);
+        let _ = hud.update(Msg::PromptChanged("e salva".into()));
+        let _ = hud.update(in_window(DivePhase::Idle, "Notas"));
+        let _ = hud.update(over());
+        assert!(hud.writes.is_none() && hud.offers_field() && hud.focused && hud.prompt == "e salva");
+    }
+
+    /// Esc is the stop. After one the Dive does nothing more, wherever the words of the user were on their way.
+    #[tokio::test]
+    async fn one_esc_in_the_field_stops_the_request_and_keeps_the_words() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let sock = std::env::temp_dir().join(format!("lume-dive-esc-stops-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        for way in ["empty", "written", "sent"] {
+            let mut hud = at_login();
+            hud.daemon = sock.clone();
+            let _ = hud.update(in_window(DivePhase::Acting, "Notas"));
+            let _ = hud.update(Msg::WriteNow);
+            let number = hud.writes.unwrap().number;
+            let _ = hud.update(Msg::Rests(number, 1, Ok(())));
+            let _ = hud.keyboard_moved(true);
+            let words = if way == "empty" { "" } else { "no outro" };
+            let _ = hud.update(Msg::PromptChanged(words.into()));
+            // Enter, and the pill has not let go of the keyboard yet
+            let goes = (way == "sent").then(|| tokio::spawn(carried_out(hud.update(Msg::SubmitPrompt))));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let stops = tokio::spawn(carried_out(hud.on_escape()));
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect(way).unwrap();
+            let line = BufReader::new(stream).lines().next_line().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<ClientRequest>(&line).unwrap(), ClientRequest::Stop, "{way}");
+            stops.await.unwrap();
+            assert!(hud.writes.is_none() && hud.sent.is_none() && hud.hud_visible && hud.prompt == words, "{way}: {}", hud.prompt);
+            // the second of a pair closes nothing
+            let _ = hud.on_escape();
+            assert!(hud.hud_visible && hud.prompt == words, "{way}");
+            if let Some(goes) = goes {
+                for told in goes.await.unwrap() {
+                    let _ = hud.update(told);
+                }
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "{way}: nothing goes out after it");
+            assert_eq!(hud.prompt, words, "{way}");
+        }
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn enter_over_a_request_adds_to_it_once_the_window_has_the_keyboard() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let sock = std::env::temp_dir().join(format!("lume-dive-adds-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        for closes in [false, true] {
+            let mut hud = at_login();
+            hud.daemon = sock.clone();
+            let _ = hud.update(in_window(DivePhase::Acting, "Notas"));
+            let _ = hud.update(Msg::WriteNow);
+            let number = hud.writes.unwrap().number;
+            let _ = hud.update(Msg::Rests(number, 1, Ok(())));
+            let _ = hud.keyboard_moved(true);
+            let _ = hud.update(Msg::PromptChanged("no outro".into()));
+            let shortcut = event(DaemonEvent::HudVisibility { visible: true, toggled: true });
+            let task = hud.update(if closes { shortcut } else { Msg::SubmitPrompt });
+            let goes = tokio::spawn(carried_out(task));
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "{closes}: the pill has the keyboard");
+            let _ = hud.keyboard_moved(false);
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("then it goes").unwrap();
+            let line = BufReader::new(stream).lines().next_line().await.unwrap().unwrap();
+            let expects = if closes { ClientRequest::LetGo { turn: 1 } } else { ClientRequest::Add { turn: 1, text: "no outro".into() } };
+            assert_eq!(serde_json::from_str::<ClientRequest>(&line).unwrap(), expects);
+            goes.await.unwrap();
+        }
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]

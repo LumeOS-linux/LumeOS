@@ -30,6 +30,21 @@ pub(crate) async fn tell(sock: &Path, req: &ClientRequest) -> Result<(), String>
     write(sock, req, Beside::default()).await.map(drop)
 }
 
+/// How long an ask waits for its answer. Whatever is on its way in the window may take three seconds to get there.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
+
+/// Sends `req` and waits for whether the daemon took it.
+pub(crate) async fn answered(sock: &Path, req: &ClientRequest) -> Result<(), String> {
+    let asked = async {
+        let stream = write(sock, req, Beside::default()).await?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.map_err(|e| e.to_string())?;
+        let reply: DaemonReply = serde_json::from_str(line.trim()).map_err(|_| "lume-dived went away before it answered".to_string())?;
+        if reply.ok { Ok(()) } else { Err(reply.error.unwrap_or_else(|| "lume-dived turned it down".into())) }
+    };
+    tokio::time::timeout(ANSWERED_WITHIN, asked).await.unwrap_or_else(|_| Err("lume-dived does not answer".into()))
+}
+
 /// Sends a prompt, says through `written` that it is on its way, and waits for the answer. The daemon answers once the turn
 /// began, which may take seconds while the Dive wakes up. Returns the turn, if it runs by then.
 pub(crate) async fn ask(sock: &Path, req: &ClientRequest, beside: Beside, written: watch::Sender<bool>) -> Result<Option<u64>, String> {
