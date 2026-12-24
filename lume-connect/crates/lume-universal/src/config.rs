@@ -19,6 +19,9 @@ use crate::wire::{Edge, SPAN_ONE, Span};
 pub struct Config {
     #[serde(default)]
     pub devices: Vec<DeviceLink>,
+    /// The paired devices may come by Bluetooth when no network joins them to this computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bluetooth: bool,
     /// What else the file has (newer Settings), kept when the CLI saves.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,

@@ -1,6 +1,11 @@
 package com.lume.connect.remote
 
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
@@ -37,7 +42,6 @@ import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.StandardSocketOptions
 import java.nio.ByteBuffer
 import java.nio.channels.DatagramChannel
@@ -49,6 +53,10 @@ data class UniversalState(
     /** The desktop waits for this device: it sits beyond an edge there. */
     val wanted: Boolean = false,
     val connected: Boolean = false,
+    /** What it is connected by. */
+    val by: By = By.WIFI,
+    /** The desktop takes it by Bluetooth, and the person has not allowed that here. */
+    val radioAsks: Boolean = false,
     val inject: Inject = Inject.NONE,
 )
 
@@ -84,6 +92,7 @@ class UniversalLink(
         override fun onAvailable(network: Network) {
             lan += network
             kick.trySend(Unit)
+            session?.betterWay()
         }
 
         override fun onLost(network: Network) {
@@ -109,8 +118,42 @@ class UniversalLink(
             .apply { setReferenceCounted(false) }
     }
 
+    private val radioTurn = RadioTurn(SystemClock::elapsedRealtime)
+    /** The desktop's Bluetooth addresses, as last looked at. */
+    @Volatile
+    private var radio: List<String> = emptyList()
+
+    /** The desktop came near (its Bluetooth joined this one), or Bluetooth was turned on. */
+    private val onRadio = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (session != null) return
+            when (i.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    if (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, 0) != BluetoothAdapter.STATE_ON) return
+                    radioTurn.reset()
+                }
+                BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                    @Suppress("DEPRECATION")
+                    val with = i.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)?.address
+                    if (with == null || with !in radio || !radioTurn.near()) return
+                }
+                else -> return
+            }
+            kick.trySend(Unit)
+        }
+    }
+
+    /** The person allowed Bluetooth, or took it back. */
+    fun radioAllowed() {
+        radioTurn.reset()
+        kick.trySend(Unit)
+    }
+
     fun start() {
         if (job?.isActive == true) return
+        context.registerReceiver(onRadio, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+        }, Context.RECEIVER_EXPORTED)
         displays().registerDisplayListener(onDisplay, main)
         runCatching {
             networks().registerNetworkCallback(
@@ -150,6 +193,7 @@ class UniversalLink(
         displays().unregisterDisplayListener(onDisplay)
         runCatching { networks().unregisterNetworkCallback(onNetwork) }
         runCatching { networks().unregisterNetworkCallback(onVpn) }
+        runCatching { context.unregisterReceiver(onRadio) }
         lan.clear()
         // Ends the read under way, and with it whatever was held.
         session?.close()
@@ -166,7 +210,8 @@ class UniversalLink(
         if (key() == null) return
         val hosts = UniversalHosts.parse(payload) ?: return
         UniversalHosts.keep(context, payload)
-        if (hosts.hosts.isEmpty()) session?.close()
+        if (hosts.radio != radio) radioTurn.reset()
+        if (hosts.hosts.isEmpty() && hosts.radio.isEmpty()) session?.close()
         kick.trySend(Unit)
     }
 
@@ -194,39 +239,52 @@ class UniversalLink(
             val key = key()
             val target = UniversalHosts.target(context, key)
             val cfg = settings.load()
-            _state.value = _state.value.copy(possible = key != null, wanted = target != null)
+            _state.value = _state.value.copy(
+                possible = key != null, wanted = target != null,
+                radioAsks = target != null && target.radio.isNotEmpty() && !RadioWay.allowed(context),
+            )
             if (target == null) {
                 kick.receive()
                 continue
             }
             var refused = false
             var upMs: Long? = null
-            for (host in target.hosts) {
-                val s = Session(host, target.port)
+            radio = target.radio
+            val near = if (radioTurn.mayDial()) RadioWay.to(context, target.radio) else emptyList()
+            // The network first: it is faster, and the radio is the headphones' too.
+            val ways = target.hosts.asSequence().map { LanWay(it, target.port) } + near.asSequence().map { RadioWay(it, scope) }
+            for (way in ways) {
+                val s = Session(way)
                 val why = runCatching { s.run(target.key, cfg.deviceId, cfg.deviceName) }.exceptionOrNull()
                 s.close()
+                if (way.by == By.BLUETOOTH) if (s.wasUp) radioTurn.reset() else radioTurn.failed()
                 if (s.wasUp) {
                     upMs = SystemClock.elapsedRealtime() - s.upSince
                     Log.i(TAG, "sealed channel over: ${why?.message}")
                     break
                 }
-                Log.d(TAG, "${host.hostAddress}: ${why?.message}")
+                Log.d(TAG, "${way.name}: ${why?.message}")
                 refused = refused || why is UniversalChannel.Refused
             }
             // The network and the desktop say when they change ([kick]). Away from any Wi-Fi
-            // there is nothing to find by trying again.
+            // there is nothing to find by trying again, but by Bluetooth.
             val wait = redial.after(refused, upMs)
-            val kicked = if (lan.isEmpty()) kick.receive() else withTimeoutOrNull(wait) { kick.receive() }
-            if (kicked != null) redial.reset()
+            val kicked = if (lan.isEmpty() && target.radio.isEmpty()) kick.receive() else withTimeoutOrNull(wait) { kick.receive() }
+            if (kicked != null) {
+                redial.reset()
+            }
         }
     }
 
-    private inner class Session(private val host: InetAddress, private val port: Int) {
-        private val sock = Socket()
+    private inner class Session(private val way: Way) {
         private var sealer: UniversalChannel.Sealer? = null
         private var out: OutputStream? = null
         private val hid = arrayOfNulls<OutputStream>(Which.entries.size)
+        @Volatile
         private var visiting = false
+        /** By Bluetooth, and a network came up since. */
+        @Volatile
+        private var better = false
         private var resting = false
         private var motion: UniversalMotion? = null
         private var datagrams: DatagramChannel? = null
@@ -243,13 +301,10 @@ class UniversalLink(
             val before = Process.getThreadPriority(Process.myTid())
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
             try {
-                sock.tcpNoDelay = true
-                // Expedited forwarding: Wi-Fi sends it ahead of bulk traffic.
-                sock.trafficClass = 0xb8
-                sock.connect(InetSocketAddress(host, port), CONNECT_MS)
-                sock.soTimeout = HANDSHAKE_MS
-                val input = DataInputStream(sock.getInputStream().buffered(8192))
-                val output = sock.getOutputStream()
+                way.connect()
+                way.silence = if (way.by == By.BLUETOOTH) RADIO_HANDSHAKE_MS else HANDSHAKE_MS
+                val input = DataInputStream(way.input.buffered(8192))
+                val output = way.output
                 val keys = UniversalChannel.dial(input, output, key, id, name)
                 synchronized(this) {
                     sealer = UniversalChannel.Sealer(keys.device)
@@ -260,14 +315,14 @@ class UniversalLink(
                 session = this
                 // Stopped meanwhile, or the key went: nobody would close it.
                 if (job == null || key()?.contentEquals(key) != true) return
-                _state.value = _state.value.copy(connected = true)
-                Log.i(TAG, "sealed channel to ${host.hostAddress}")
+                _state.value = _state.value.copy(connected = true, by = way.by)
+                Log.i(TAG, "sealed channel to ${way.name}")
                 tellStatus()
                 val moves = UniversalMotion(keys, SystemClock::elapsedRealtime, ::take, ::take)
                 motion = moves
-                listen(moves)
+                (way as? LanWay)?.let { listen(it, moves) }
                 val reader = UniversalChannel.Reader(keys.desktop, input)
-                sock.soTimeout = idleSilence()
+                way.silence = idleSilence()
                 while (true) {
                     val m = reader.next()
                     heard = SystemClock.elapsedRealtime()
@@ -287,23 +342,23 @@ class UniversalLink(
         }
 
         /** The datagrams: an old desktop does not understand where, and sends none. */
-        private fun listen(moves: UniversalMotion) {
+        private fun listen(lan: LanWay, moves: UniversalMotion) {
             val c = runCatching {
                 DatagramChannel.open().apply {
                     setOption(StandardSocketOptions.IP_TOS, 0xb8)
-                    bind(InetSocketAddress(sock.localAddress, 0))
+                    bind(InetSocketAddress(lan.sock.localAddress, 0))
                 }
             }.getOrNull() ?: return
             datagrams = c
             Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
-                runCatching { read(c, moves) }
+                runCatching { read(c, lan.host, moves) }
                 runCatching { c.close() }
             }, "lume-universal-motion").start()
             say(ToDesktop.motion((c.localAddress as InetSocketAddress).port))
         }
 
-        private fun read(c: DatagramChannel, moves: UniversalMotion) {
+        private fun read(c: DatagramChannel, host: InetAddress, moves: UniversalMotion) {
             val buf = ByteBuffer.allocate(2048)
             while (true) {
                 val all = ArrayList<ByteArray>(1)
@@ -369,24 +424,32 @@ class UniversalLink(
                 FromDesktop.Enter -> {
                     visiting = true
                     // The desktop pings four times a second meanwhile.
-                    sock.soTimeout = VISIT_SILENCE_MS
+                    way.silence = VISIT_SILENCE_MS
                     watch()
-                    runCatching { wifiLock.acquire() }
+                    if (way.by == By.WIFI) runCatching { wifiLock.acquire() }
                     PointerService.instance?.takeIf { hid[0] == null }?.take(m)
                 }
                 FromDesktop.Leave -> {
                     leave()
-                    sock.soTimeout = idleSilence()
+                    way.silence = idleSilence()
+                    if (better) close()
                 }
                 is FromDesktop.Rest -> {
                     resting = m.on
-                    if (!visiting) sock.soTimeout = idleSilence()
+                    if (!visiting) way.silence = idleSilence()
                 }
                 is FromDesktop.HidOpen -> open(m)
                 is FromDesktop.HidLine -> write(m.which, m.line)
                 is FromDesktop.HidClose -> shut(m.which)
                 is FromDesktop.Pointer, is FromDesktop.Text, is FromDesktop.Key -> PointerService.instance?.take(m)
             }
+        }
+
+        /** A network came up. In a visit it stays as it is until the end. */
+        fun betterWay() {
+            if (way.by != By.BLUETOOTH) return
+            better = true
+            if (!visiting) close()
         }
 
         private fun leave() {
@@ -462,14 +525,14 @@ class UniversalLink(
         }
 
         fun close() {
-            runCatching { sock.close() }
+            runCatching { way.close() }
         }
     }
 
     companion object {
         private const val TAG = "LumeUniversal"
-        private const val CONNECT_MS = 2_000
         private const val HANDSHAKE_MS = 2_000
+        private const val RADIO_HANDSHAKE_MS = 6_000
         /** The desktop pings every 25 s, and four times a second during a visit. */
         private const val IDLE_SILENCE_MS = 60_000
         /** On the cable it pings every 10 min. */

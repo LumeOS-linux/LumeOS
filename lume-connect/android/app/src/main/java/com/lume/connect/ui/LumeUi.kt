@@ -59,6 +59,7 @@ interface LumeActions {
     fun clipSync(on: Boolean) {}
     fun allowDrag() {}
     fun allowPointer() {}
+    fun allowRadio() {}
     fun sidecar(to: SidecarUi) {}
     fun startSidecar() {}
     fun moveHeadset(to: String) {}

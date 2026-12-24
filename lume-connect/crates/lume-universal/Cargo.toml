@@ -7,7 +7,8 @@ description = "Universal Control for Lume Connect: the desktop mouse and keyboar
 
 [features]
 default = []
-bt = ["dep:zbus", "dep:futures-util"]
+# The HID peripheral and its probe.
+bt = []
 
 [[bin]]
 name = "lume-universal"
@@ -31,5 +32,5 @@ lume-secure = { path = "../lume-secure" }
 # The desktop's keyboard layout, for a device that takes text and not keys.
 wayland-client = "0.31"
 xkbcommon = { version = "0.8", default-features = false }
-futures-util = { workspace = true, optional = true }
-zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+futures-util = { workspace = true }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

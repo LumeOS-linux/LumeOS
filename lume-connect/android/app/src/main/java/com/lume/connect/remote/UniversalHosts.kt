@@ -21,8 +21,11 @@ object UniversalHosts {
     private const val PROTOCOL = 2
     private const val PREFS = "lume_universal_hosts"
     private const val KEY = "announced"
+    private const val MAX_RADIO = 4
+    private val RADIO = Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}")
 
-    data class Hosts(val hosts: List<InetAddress>, val port: Int)
+    /** [radio]: the desktop's Bluetooth addresses, while it takes the channel by them too. */
+    data class Hosts(val hosts: List<InetAddress>, val port: Int, val radio: List<String> = emptyList())
 
     /** Null: not an announcement this app understands. */
     fun parse(payload: String): Hosts? {
@@ -36,17 +39,21 @@ object UniversalHosts {
         val home = said.mapNotNull { HomeAddress.of(it, tailnet = false) }
         val hosts = (home + said.mapNotNull { HomeAddress.of(it, tailnet = true) })
             .distinct().take(SidecarHosts.MAX_HOSTS)
-        return Hosts(hosts, port)
+        val air = j.optJSONArray("bluetooth")
+        val radio = (0 until (air?.length() ?: 0)).map { air!!.optString(it, "").uppercase() }.filter(RADIO::matches)
+        return Hosts(hosts, port, radio.distinct().take(MAX_RADIO))
     }
 
     /** Where to dial, and with what. Only [of] makes one. */
-    class Target private constructor(val hosts: List<InetAddress>, val port: Int, val key: ByteArray) {
+    class Target private constructor(
+        val hosts: List<InetAddress>, val port: Int, val radio: List<String>, val key: ByteArray,
+    ) {
         companion object {
             /** Null without a [key], whatever was announced. */
             fun of(payload: String?, key: ByteArray?): Target? {
                 if (payload == null || key == null) return null
-                val h = parse(payload)?.takeIf { it.hosts.isNotEmpty() } ?: return null
-                return Target(h.hosts, h.port, key)
+                val h = parse(payload)?.takeIf { it.hosts.isNotEmpty() || it.radio.isNotEmpty() } ?: return null
+                return Target(h.hosts, h.port, h.radio, key)
             }
         }
     }

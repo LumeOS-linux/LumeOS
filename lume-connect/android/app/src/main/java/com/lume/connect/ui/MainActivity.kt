@@ -38,6 +38,9 @@ import com.lume.routines.ui.BlurPanelActivity
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<LumeModel>()
+    private val askRadio = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        (application as LumeApp).universal.radioAllowed()
+    }
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { model.checkHealth() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,6 +95,8 @@ class MainActivity : ComponentActivity() {
         override fun allowPointer() {
             runCatching { startActivity(com.lume.connect.remote.PointerService.settingsIntent(this@MainActivity)) }
         }
+
+        override fun allowRadio() = askRadio.launch(Manifest.permission.BLUETOOTH_CONNECT)
 
         override fun allowDrag() {
             runCatching { startActivity(DragToComputer.settingsIntent(this@MainActivity)) }

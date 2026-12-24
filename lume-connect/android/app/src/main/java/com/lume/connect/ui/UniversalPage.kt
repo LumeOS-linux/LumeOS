@@ -15,6 +15,7 @@ import com.lume.brand.LumeCard
 import com.lume.brand.LumeRow
 import com.lume.brand.LumeScreen
 import com.lume.brand.LumeSection
+import com.lume.connect.remote.By
 import com.lume.connect.remote.Inject
 
 /** The computer's mouse and keyboard here: what works now, and what the person may allow. */
@@ -25,7 +26,7 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
     LumeScreen("Controle universal", wide, act::back) {
         LumeCard {
             LumeRow(
-                "Pelo Wi‑Fi",
+                if (u.connected && u.by == By.BLUETOOTH) "Pelo Bluetooth" else if (u.radioAsks) "Sem o cabo" else "Pelo Wi‑Fi",
                 when {
                     !u.possible -> "Ainda não: por enquanto, só com o cabo"
                     u.inject == Inject.NONE -> "Falta permitir"
@@ -50,6 +51,15 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
             if (u.possible && u.inject == Inject.NONE) {
                 Spacer(Modifier.height(14.dp))
                 LumeButton("Abrir a acessibilidade", act::allowPointer)
+            }
+            if (u.radioAsks) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Sem rede entre os dois, o controle também pode vir pelo Bluetooth já pareado com o computador.",
+                    fontSize = 13.sp, lineHeight = 18.sp, color = c.sub,
+                )
+                Spacer(Modifier.height(10.dp))
+                LumeButton("Permitir o Bluetooth", act::allowRadio)
             }
         }
         Spacer(Modifier.height(12.dp))

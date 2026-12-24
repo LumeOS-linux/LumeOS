@@ -27,6 +27,7 @@ pub mod net;
 pub mod pause;
 pub mod peers;
 pub mod pointer;
+pub mod rfcomm;
 pub mod rtt;
 pub mod session;
 pub mod typist;

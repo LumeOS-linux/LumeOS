@@ -268,18 +268,10 @@ enum Via {
     Wifi { id: u64, touch: bool },
 }
 
-impl Via {
-    fn name(self) -> &'static str {
-        match self {
-            Via::Usb => "usb",
-            Via::Wifi { .. } => "wifi",
-        }
-    }
-}
-
 /// A paired device on the sealed channel.
 struct NetDev {
     id: u64,
+    by: net::By,
     tx: mpsc::Sender<ToDevice>,
     /// What it last said of itself.
     status: Option<Status>,
@@ -431,6 +423,8 @@ struct Daemon {
     cable_rtt: Option<(String, oneshot::Sender<()>)>,
     /// The pairing ids worth listening for.
     peers: watch::Sender<BTreeSet<String>>,
+    /// By Bluetooth too: the configuration says so.
+    bluetooth: watch::Sender<bool>,
     /// A connection turned out dead, or a visit ended: which way each device
     /// goes is looked at again after this event.
     reroute: bool,
@@ -502,7 +496,7 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
     let online = opts.net.online.clone();
     let (net_tx, mut net_rx) = mpsc::channel(64);
     let mut d = Daemon::new(opts, tx, apk_tx);
-    let net = net::serve(d.opts.net.clone(), d.peers.subscribe(), net_tx);
+    let net = net::serve(d.opts.net.clone(), d.peers.subscribe(), d.bluetooth.subscribe(), net_tx);
     // Ends with this future: nothing listens on behalf of a daemon that is gone.
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(net);
@@ -591,6 +585,7 @@ impl Daemon {
             nets: HashMap::new(),
             cable_rtt: None,
             peers: watch::channel(BTreeSet::new()).0,
+            bluetooth: watch::channel(false).0,
             reroute: false,
             layout: Layout::default(),
             known: peers::load(&known_path),
@@ -814,10 +809,10 @@ impl Daemon {
             .map(|(serial, mode, peer)| {
                 let net = peer.as_ref().and_then(|p| self.nets.get(p));
                 let via = match self.devs.get(serial) {
-                    Some(d) => d.via.name(),
+                    Some(d) if d.via != Via::Usb => net.map_or("wifi", |n| n.by.name()),
+                    Some(_) => "usb",
                     None if self.on_cable.iter().any(|c| &c.serial == serial) => "usb",
-                    None if net.is_some() => "wifi",
-                    None => "",
+                    None => net.map_or("", |n| n.by.name()),
                 };
                 let (state, detail) = if let Some(what) = self.paused.get(serial) {
                     ("paused_sidecar", what.clone())
@@ -832,7 +827,7 @@ impl Daemon {
                         Some(d) if d.ctl.is_some() && matches!(d.via, Via::Wifi { touch: true, .. }) => ("active", "touch only".to_string()),
                         Some(d) if d.ctl.is_some() => ("active", String::new()),
                         Some(_) => ("idle", "linking".to_string()),
-                        None if via == "wifi" && net.is_some_and(|n| n.status.is_none_or(|s| s.inject == Inject::None)) => {
+                        None if via != "usb" && net.is_some_and(|n| n.status.is_none_or(|s| s.inject == Inject::None)) => {
                             ("idle", "not allowed in the app".to_string())
                         }
                         None if via.is_empty() && peer.as_ref().is_some_and(|p| self.has_key(p)) => {
@@ -1164,6 +1159,8 @@ impl Daemon {
             *p = peers;
             changed
         });
+        let on = cfg.bluetooth;
+        self.bluetooth.send_if_modified(|b| std::mem::replace(b, on) != on);
     }
 
     /// The layout may have changed since the last visit: read off the main loop.
@@ -1177,9 +1174,9 @@ impl Daemon {
     async fn net_event(&mut self, ev: net::Event) {
         self.state_dirty = true;
         match ev {
-            net::Event::Up { peer, id, tx } => {
+            net::Event::Up { peer, id, by, tx } => {
                 // A newer connection of the same device replaces the older.
-                self.nets.insert(peer, NetDev { id, tx, status: None, resting: false });
+                self.nets.insert(peer, NetDev { id, by, tx, status: None, resting: false });
             }
             net::Event::Status { peer, id, status } => {
                 let Some(n) = self.nets.get_mut(&peer).filter(|n| n.id == id) else {
@@ -2954,7 +2951,7 @@ mod tests {
     /// Connection `id` of the paired phone comes up and says what it takes.
     async fn phone_up(d: &mut Daemon, id: u64, inject: Inject) -> mpsc::Receiver<ToDevice> {
         let (tx, rx) = mpsc::channel(64);
-        d.net_event(net::Event::Up { peer: "s22".into(), id, tx }).await;
+        d.net_event(net::Event::Up { peer: "s22".into(), id, by: net::By::Wifi, tx }).await;
         phone_says(d, id, inject).await;
         rx
     }

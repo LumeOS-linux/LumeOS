@@ -7,20 +7,25 @@
 //! Lume Connect bus. A connection that has not proved the pairing within [`HANDSHAKE_WAIT`] is
 //! closed, and so is one of a device that is not waited for.
 //!
+//! With Bluetooth turned on, the same channel comes by it too ([`crate::rfcomm`]).
+//!
 //! A device that takes them gets its positions in datagrams too ([`crate::motion`]): sent from
 //! here to the port it names on the channel, so nothing more listens on this side.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, UnixStream};
 use tokio::process::Command;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -29,6 +34,7 @@ use tracing::{debug, info, warn};
 
 use crate::channel::{self, FromDevice, Reader, Sealer, Status, ToDevice, Which};
 use crate::motion::Motion;
+use crate::rfcomm::{self, Dialled};
 use crate::rtt::Rtts;
 
 pub const DEFAULT_PORT: u16 = 4786;
@@ -37,6 +43,8 @@ pub const HOSTS_TOPIC: &str = "universal_hosts";
 /// 2: proved with the key of the pair, no more with the token.
 pub const PROTOCOL: u32 = 2;
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(1);
+/// By Bluetooth: a radio that was asleep takes its time.
+const HANDSHAKE_WAIT_BLUETOOTH: Duration = Duration::from_secs(5);
 /// Connections still proving themselves at once; more are closed.
 const MAX_PENDING: usize = 8;
 /// Messages waiting for a device, motion apart. A device further behind than that is not there
@@ -120,17 +128,39 @@ impl Options {
     }
 }
 
+/// What a channel goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Wifi,
+    Bluetooth,
+}
+
+impl By {
+    pub fn name(self) -> &'static str {
+        match self {
+            By::Wifi => "wifi",
+            By::Bluetooth => "bluetooth",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     /// Device `peer` (its pairing id) proved itself on connection `id`.
-    Up { peer: String, id: u64, tx: mpsc::Sender<ToDevice> },
+    Up { peer: String, id: u64, by: By, tx: mpsc::Sender<ToDevice> },
     Status { peer: String, id: u64, status: Status },
     HidGone { peer: String, id: u64, which: Which },
     Down { peer: String, id: u64 },
 }
 
-/// Listens for the devices named on `peers`, until every receiver of `events` is gone.
-pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, events: mpsc::Sender<Event>) {
+/// Listens for the devices named on `peers`, until every receiver of `events` is gone. By
+/// Bluetooth too while `bluetooth` says so.
+pub async fn serve(
+    opts: Options,
+    mut peers: watch::Receiver<BTreeSet<String>>,
+    mut bluetooth: watch::Receiver<bool>,
+    events: mpsc::Sender<Event>,
+) {
     let Some(keys) = opts.keys.clone() else {
         info!("no keys shared with the devices: Universal Control only over the cable");
         return;
@@ -146,7 +176,9 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
     let (net_tx, mut net_rx) = mpsc::channel::<()>(1);
     let mut watcher: Option<JoinHandle<()>> = None;
     let mut open: BTreeMap<Place, JoinHandle<()>> = BTreeMap::new();
-    let mut told: (BTreeSet<String>, BTreeSet<IpAddr>) = Default::default();
+    let (radio_tx, mut radio) = watch::channel(BTreeSet::<String>::new());
+    let mut air: Option<JoinHandle<()>> = None;
+    let mut told: (BTreeSet<String>, BTreeSet<IpAddr>, BTreeSet<String>) = Default::default();
     let mut teller: Option<JoinHandle<()>> = None;
     loop {
         rekeyed.mark_unchanged();
@@ -191,16 +223,26 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
                 }
             }
         }
-        let now = (wanted, open.keys().map(|p| p.0).collect::<BTreeSet<_>>());
+        if *bluetooth.borrow_and_update() && !wanted.is_empty() {
+            if air.as_ref().is_none_or(JoinHandle::is_finished) {
+                air = Some(tokio::spawn(by_bluetooth(radio_tx.clone(), shared.clone())));
+            }
+        } else if let Some(t) = air.take() {
+            // With it goes its place on the bus, and with that the service.
+            t.abort();
+            let _ = t.await;
+            radio_tx.send_replace(BTreeSet::new());
+        }
+        let now = (wanted, open.keys().map(|p| p.0).collect::<BTreeSet<_>>(), radio.borrow_and_update().clone());
         if now != told {
             // Devices no longer waited for are told that nothing listens.
             let gone: Vec<String> = told.0.difference(&now.0).cloned().collect();
-            let mut say: Vec<(String, Value)> = gone.into_iter().map(|p| (p, payload(&BTreeSet::new(), opts.port))).collect();
+            let mut say: Vec<(String, Value)> = gone.into_iter().map(|p| (p, payload(&BTreeSet::new(), &BTreeSet::new(), opts.port))).collect();
             let say_at = match opts.announce {
                 Some(ip) if !now.1.is_empty() => BTreeSet::from([ip]),
                 _ => now.1.clone(),
             };
-            say.extend(now.0.iter().map(|p| (p.clone(), payload(&say_at, opts.port))));
+            say.extend(now.0.iter().map(|p| (p.clone(), payload(&say_at, &now.2, opts.port))));
             if let Some(t) = teller.take() {
                 t.abort();
             }
@@ -217,6 +259,8 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
         tokio::select! {
             r = peers.changed() => if r.is_err() { break },
             r = rekeyed.changed() => if r.is_err() { break },
+            Ok(()) = bluetooth.changed() => {}
+            Ok(()) = radio.changed() => {}
             _ = events.closed() => break,
             Some(()) = net_rx.recv() => {
                 // An address change comes as several lines.
@@ -226,7 +270,7 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
             _ = again => {}
         }
     }
-    for t in open.into_values().chain(watcher).chain(teller) {
+    for t in open.into_values().chain(watcher).chain(teller).chain(air) {
         t.abort();
     }
 }
@@ -246,9 +290,13 @@ fn bind((ip, dev): &Place, port: u16) -> std::io::Result<TcpListener> {
     s.listen(64)
 }
 
-fn payload(ips: &BTreeSet<IpAddr>, port: u16) -> Value {
+fn payload(ips: &BTreeSet<IpAddr>, radio: &BTreeSet<String>, port: u16) -> Value {
     let ips: Vec<String> = ips.iter().map(IpAddr::to_string).collect();
-    json!({ "host_ips": ips, "port": port, "protocol": PROTOCOL })
+    let mut v = json!({ "host_ips": ips, "port": port, "protocol": PROTOCOL });
+    if !radio.is_empty() {
+        v["bluetooth"] = json!(radio);
+    }
+    v
 }
 
 /// Hands the announcements to `lumed`, which keeps the last one of each device for when it comes
@@ -372,7 +420,7 @@ async fn listen(l: TcpListener, shared: Arc<Shared>) {
                 Ok((s, addr)) => {
                     let shared = shared.clone();
                     conns.spawn(async move {
-                        if let Err(why) = connection(s, addr, &shared).await {
+                        if let Err(why) = connection(Line::Tcp(s), &addr.to_string(), &shared).await {
                             debug!(%addr, why, "Universal Control connection refused");
                         }
                     });
@@ -387,7 +435,141 @@ async fn listen(l: TcpListener, shared: Arc<Shared>) {
     }
 }
 
-async fn connection(mut s: TcpStream, addr: SocketAddr, shared: &Shared) -> Result<(), String> {
+/// The same by Bluetooth, while it is on.
+async fn by_bluetooth(addresses: watch::Sender<BTreeSet<String>>, shared: Arc<Shared>) {
+    let (tx, mut rx) = mpsc::channel::<Dialled>(MAX_PENDING);
+    let mut conns = tokio::task::JoinSet::new();
+    let offer = rfcomm::serve(tx, addresses);
+    tokio::pin!(offer);
+    loop {
+        tokio::select! {
+            () = &mut offer => return,
+            Some(d) = rx.recv() => {
+                let shared = shared.clone();
+                conns.spawn(async move {
+                    let r = match Line::bluetooth(d.fd) {
+                        Ok(s) => connection(s, &d.from, &shared).await,
+                        Err(e) => Err(e.to_string()),
+                    };
+                    if let Err(why) = r {
+                        debug!(addr = d.from, why, "Universal Control connection refused");
+                    }
+                });
+            }
+            Some(_) = conns.join_next() => {}
+        }
+    }
+}
+
+/// What a channel goes by, each a stream that is asked without waiting.
+enum Line {
+    Tcp(TcpStream),
+    /// An RFCOMM socket: read, written and waited for like any stream.
+    Bluetooth(UnixStream),
+}
+
+impl Line {
+    fn bluetooth(fd: OwnedFd) -> std::io::Result<Self> {
+        let s = std::os::unix::net::UnixStream::from(fd);
+        s.set_nonblocking(true)?;
+        // As [`keep_little`]: what waits is to wait here.
+        static LITTLE: libc::c_int = 2048;
+        // SAFETY: a valid socket and a c_int of its size; a failure only means what it was before.
+        unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const LITTLE).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        Ok(Line::Bluetooth(UnixStream::from_std(s)?))
+    }
+
+    fn by(&self) -> By {
+        match self {
+            Line::Tcp(_) => By::Wifi,
+            Line::Bluetooth(_) => By::Bluetooth,
+        }
+    }
+
+    fn try_write(&self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Line::Tcp(s) => s.try_write(b),
+            Line::Bluetooth(s) => s.try_write(b),
+        }
+    }
+
+    fn try_read(&self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Line::Tcp(s) => s.try_read(b),
+            Line::Bluetooth(s) => s.try_read(b),
+        }
+    }
+
+    async fn writable(&self) -> std::io::Result<()> {
+        match self {
+            Line::Tcp(s) => s.writable().await,
+            Line::Bluetooth(s) => s.writable().await,
+        }
+    }
+
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self {
+            Line::Tcp(s) => s.poll_read_ready(cx),
+            Line::Bluetooth(s) => s.poll_read_ready(cx),
+        }
+    }
+
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self {
+            Line::Tcp(s) => s.poll_write_ready(cx),
+            Line::Bluetooth(s) => s.poll_write_ready(cx),
+        }
+    }
+}
+
+/// The two halves of a [`Line`], for the handshake and for reading beside [`Outbox`].
+struct Halves<'a>(&'a Line);
+
+impl tokio::io::AsyncRead for Halves<'_> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        loop {
+            std::task::ready!(self.0.poll_read_ready(cx))?;
+            match self.0.try_read(buf.initialize_unfilled()) {
+                Ok(n) => {
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Halves<'_> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        loop {
+            std::task::ready!(self.0.poll_write_ready(cx))?;
+            match self.0.try_write(b) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                r => return Poll::Ready(r),
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn connection(s: Line, addr: &str, shared: &Shared) -> Result<(), String> {
     // Before any key is asked for: one that goes from here on is not missed.
     let mut rekeyed = shared.keys.changed();
     rekeyed.mark_unchanged();
@@ -402,7 +584,8 @@ async fn connection(mut s: TcpStream, addr: SocketAddr, shared: &Shared) -> Resu
             of = Some(id);
             Some(key)
         };
-        tokio::time::timeout(HANDSHAKE_WAIT, channel::accept(&mut s, key_of))
+        let wait = if s.by() == By::Bluetooth { HANDSHAKE_WAIT_BLUETOOTH } else { HANDSHAKE_WAIT };
+        tokio::time::timeout(wait, channel::accept(&mut Halves(&s), key_of))
             .await
             .map_err(|_| "handshake not done in time".to_string())?
             .map_err(|e| e.to_string())
@@ -415,12 +598,16 @@ async fn connection(mut s: TcpStream, addr: SocketAddr, shared: &Shared) -> Resu
     };
     let peer = hello.device_id;
     let of = of.ok_or("no key")?;
-    let _ = s.set_nodelay(true);
-    set_tos(&s);
+    let by = s.by();
+    if let Line::Tcp(s) = &s {
+        let _ = s.set_nodelay(true);
+        set_tos(s);
+        keep_little(s);
+    }
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel(QUEUE);
-    info!(%peer, %addr, id, "device on the sealed channel");
-    let up = Event::Up { peer: peer.clone(), id, tx };
+    info!(%peer, addr, by = by.name(), id, "device on the sealed channel");
+    let up = Event::Up { peer: peer.clone(), id, by, tx };
     if shared.events.send(up).await.is_err() {
         return Ok(());
     }
@@ -463,7 +650,6 @@ impl Drop for Gone {
 }
 
 fn set_tos(s: &TcpStream) {
-    use std::os::fd::AsRawFd;
     // SAFETY: a valid socket and a c_int of its size; a failure only means no priority.
     unsafe {
         libc::setsockopt(
@@ -479,7 +665,6 @@ fn set_tos(s: &TcpStream) {
 /// Beside the channel, to where the device takes datagrams: out by the same address and
 /// interface. Nothing listens here for it: what comes back comes from there alone.
 fn datagrams(s: &TcpStream, port: u16) -> std::io::Result<UdpSocket> {
-    use std::os::fd::AsRawFd;
     let u = std::net::UdpSocket::bind(SocketAddr::new(s.local_addr()?.ip(), 0))?;
     let mut dev = [0u8; libc::IFNAMSIZ];
     let mut len = dev.len() as libc::socklen_t;
@@ -500,7 +685,6 @@ fn datagrams(s: &TcpStream, port: u16) -> std::io::Result<UdpSocket> {
 /// What is not sent yet stays here, where of many positions only the last goes: not in the
 /// kernel, behind a packet that was lost.
 fn keep_little(s: &TcpStream) {
-    use std::os::fd::AsRawFd;
     static LITTLE: libc::c_int = 256;
     // SAFETY: a valid socket and a c_int of its size; a failure only means what it was before.
     unsafe {
@@ -517,7 +701,7 @@ fn keep_little(s: &TcpStream) {
 /// What the channel has not taken yet.
 struct Outbox<'a> {
     sealer: Sealer,
-    s: &'a TcpStream,
+    s: &'a Line,
     buf: Vec<u8>,
     since: Instant,
 }
@@ -557,15 +741,14 @@ impl Outbox<'_> {
 
 /// Both ways until something ends it.
 async fn talk(
-    s: TcpStream,
+    s: Line,
     keys: &channel::Keys,
     mut rx: mpsc::Receiver<ToDevice>,
     peer: &str,
     id: u64,
     events: &mpsc::Sender<Event>,
 ) -> std::io::Result<()> {
-    keep_little(&s);
-    let mut reader = Reader::new(TcpReader(&s), &keys.device);
+    let mut reader = Reader::new(Halves(&s), &keys.device);
     let mut out = Outbox { sealer: Sealer::new(&keys.desktop), s: &s, buf: Vec::new(), since: Instant::now() };
     // For a device that takes no datagrams, while the channel takes nothing.
     let mut pending: VecDeque<ToDevice> = VecDeque::new();
@@ -590,7 +773,7 @@ async fn talk(
                 let Some(m) = m else { return Ok(()) };
                 match m {
                     ToDevice::Enter => {
-                        visit = Some(Rtts::new(peer, "wifi"));
+                        visit = Some(Rtts::new(peer, s.by().name()));
                         heard = Instant::now();
                         next_ping = heard;
                     }
@@ -665,9 +848,10 @@ async fn talk(
                         continue;
                     }
                     Some(FromDevice::Motion(port)) => {
-                        // Once: the steps are counted from the start of the connection.
-                        if motion.is_none() {
-                            let sock = datagrams(&s, port).inspect_err(|e| warn!(peer, error = %e, "no datagrams to the device")).ok();
+                        // Once: the steps are counted from the start of the connection. By
+                        // Bluetooth there is no such way.
+                        if let (None, Line::Tcp(tcp)) = (&motion, &s) {
+                            let sock = datagrams(tcp, port).inspect_err(|e| warn!(peer, error = %e, "no datagrams to the device")).ok();
                             debug!(peer, port, "the device takes datagrams");
                             let mut m = Motion::new(keys, heard);
                             for old in pending.drain(..) {
@@ -711,29 +895,6 @@ async fn talk(
         }
         if !out.free() && out.since.elapsed() > STUCK {
             return Err(std::io::Error::other("the device takes nothing"));
-        }
-    }
-}
-
-/// The reading half, beside [`Outbox`].
-struct TcpReader<'a>(&'a TcpStream);
-
-impl tokio::io::AsyncRead for TcpReader<'_> {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        loop {
-            std::task::ready!(self.0.poll_read_ready(cx))?;
-            match self.0.try_read(buf.initialize_unfilled()) {
-                Ok(n) => {
-                    buf.advance(n);
-                    return std::task::Poll::Ready(Ok(()));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return std::task::Poll::Ready(Err(e)),
-            }
         }
     }
 }
@@ -851,7 +1012,7 @@ pub(crate) mod tests {
             lumed: "/nonexistent".into(),
             online: Arc::default(),
         };
-        tokio::spawn(serve(opts, prx, etx));
+        tokio::spawn(serve(opts, prx, watch::channel(false).1, etx));
         Bench { ring, port, peers, events }
     }
 
@@ -880,7 +1041,7 @@ pub(crate) mod tests {
         let mut b = bench().await;
         let mut s = b.connect().await;
         let keys = channel::dial(&mut s, &[7; 32], &hello("phone")).await.unwrap();
-        let Event::Up { peer, id, tx } = b.event().await else { panic!() };
+        let Event::Up { peer, id, tx, .. } = b.event().await else { panic!() };
         assert_eq!(peer, "phone");
         let (r, mut w) = s.into_split();
         let mut reader = Reader::new(r, &keys.desktop);
