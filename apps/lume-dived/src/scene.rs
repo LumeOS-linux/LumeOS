@@ -161,6 +161,12 @@ impl Rect {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
 
+    /// Whether `now`, the same thing a moment later, is so far from here that a point on it may be on the next one.
+    pub(crate) fn is_elsewhere(&self, now: &Self) -> bool {
+        let ((x, y), (now_x, now_y)) = (self.center(), now.center());
+        (now_x - x).abs() > self.w / 4.0 || (now_y - y).abs() > self.h / 4.0
+    }
+
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }

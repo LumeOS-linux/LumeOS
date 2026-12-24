@@ -560,27 +560,30 @@ pub(crate) fn is_browser(app_id: &str) -> bool {
 #[derive(Debug, Clone)]
 struct Entry {
     element: Element,
-    /// The other entries that were at its place in the list.
-    over: Vec<ObjRef>,
+    /// All that is listed in the open menus, itself too.
+    menu: Vec<(ObjRef, Rect)>,
 }
 
 impl Entry {
     fn of(scene: &Scene, element: &Element) -> Self {
-        Self { element: element.clone(), over: Self::over(scene, element) }
+        let menu = scene.elements.iter().filter(|e| e.menu && !e.offscreen).map(|e| (e.obj.clone(), e.rect)).collect();
+        Self { element: element.clone(), menu }
     }
 
-    fn over(scene: &Scene, element: &Element) -> Vec<ObjRef> {
-        let (x, y) = element.rect.center();
-        scene.elements.iter().filter(|e| e.menu && !e.offscreen && e.obj != element.obj && e.rect.contains(x, y)).map(|e| e.obj.clone()).collect()
+    /// The other entries at its place in the list.
+    fn over(&self) -> impl Iterator<Item = &ObjRef> {
+        let (x, y) = self.element.rect.center();
+        self.menu.iter().filter(move |(obj, rect)| *obj != self.element.obj && rect.contains(x, y)).map(|(obj, _)| obj)
     }
 
-    /// Whether the point of the picture may be of something else by now: `now`, the entry of that name in `scene`, stands
-    /// elsewhere in its menu, or another one came to its place. The app tells places from the corner of the menu, so a menu
-    /// that moves as a whole tells nothing here. One that is scrolled does, and so another picture is taken.
-    fn moved(&self, scene: &Scene, now: &Element) -> bool {
-        let ((x, y), (now_x, now_y)) = (self.element.rect.center(), now.rect.center());
-        let slack = self.element.rect.h / 4.0;
-        (now_x - x).abs() > self.element.rect.w / 4.0 || (now_y - y).abs() > slack || Self::over(scene, now).iter().any(|obj| !self.over.contains(obj))
+    fn has_more_over_it_than(&self, was: &Self) -> bool {
+        self.over().any(|obj| !was.over().any(|old| old == obj))
+    }
+
+    /// Whether the point of the picture may be of something else by now: the entry, or another one of the menus, is `now`
+    /// elsewhere, or another one came to its place.
+    fn moved(&self, now: &Self) -> bool {
+        self.element.rect.is_elsewhere(&now.element.rect) || now.has_more_over_it_than(self)
     }
 }
 
@@ -3747,7 +3750,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let entry = listed.next().filter(|_| listed.next().is_none()).cloned();
                 if let (Some(was), Some(now)) = (&meant.entry, &entry)
                     && in_menu
-                    && was.moved(&scene, now)
+                    && was.moved(&Entry::of(&scene, now))
                 {
                     return Err(ENTRY_MOVED.into());
                 }
@@ -4796,9 +4799,11 @@ async fn run_step(
             let mut pressed = meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await;
             if pressed.as_ref().is_err_and(|err| err == ENTRY_MOVED) {
                 // Nothing was pressed. The menu was scrolled or filled in meanwhile: one more picture, and no third.
+                let was = aimed.entry.take();
                 aimed = resolve(shared, at, space).await?;
-                if aimed.entry.is_none() {
-                    // The menu is gone, and what has that name now is something else.
+                // The menu is gone, and what has that name now is something else. Or another entry came over it and stays.
+                let Some((was, now)) = was.as_ref().zip(aimed.entry.as_ref()) else { return Err(TARGET_CHANGED.into()) };
+                if now.has_more_over_it_than(was) {
                     return Err(TARGET_CHANGED.into());
                 }
                 if aims_again(shared, hand, at, (*button == DiveMouseButton::Right, false), &aimed).await {
@@ -5406,11 +5411,11 @@ pub(crate) mod tests {
             (&[("Abrir", 0.0), ("Excluir", 0.0)], true),
         ] {
             let now = menu(rows);
-            assert_eq!(was.moved(&now, &named(&now)), moved, "{rows:?}");
+            assert_eq!(was.moved(&Entry::of(&now, &named(&now))), moved, "{rows:?}");
         }
         // an app that puts all of them at one place tells nothing by it
         let heap = menu(&[("Abrir", 0.0), ("Excluir", 0.0)]);
-        assert!(!Entry::of(&heap, &named(&heap)).moved(&heap, &named(&heap)));
+        assert!(!Entry::of(&heap, &named(&heap)).moved(&Entry::of(&heap, &named(&heap))));
     }
 
     #[test]
