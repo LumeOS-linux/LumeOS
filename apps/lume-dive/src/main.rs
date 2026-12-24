@@ -14,6 +14,8 @@ use std::io::{IsTerminal, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cosmic::app::{Core, Settings, Task};
@@ -69,6 +71,9 @@ const ANSWER_COLS: usize = 50;
 const HANDOVER: Duration = Duration::from_millis(30);
 /// Guide surfaces outlive their last item this long, since a turn draws many in a row.
 const GUIDE_LINGER: Duration = Duration::from_millis(1500);
+
+/// Two presses of Esc within this are one gesture, as in lume-comp.
+const ESC_PAIR: Duration = Duration::from_millis(450);
 
 const GEMINI_FAST_MODELS: &[(&str, &str)] = &[
     ("Hydrogen Low", "gemini-4-hydrogen-low"),
@@ -329,6 +334,9 @@ struct Guide {
 /// What the daemon tells meanwhile may be of the turn before: only its answer to the prompt says which turn is of this one.
 struct Sent {
     number: u64,
+    text: String,
+    /// Taken once: by the task, which writes the request then, or by the Esc that keeps it from going out.
+    taken: Arc<AtomicBool>,
     /// Whether it was written.
     written: watch::Receiver<bool>,
     /// The turn that it began, by the answer of the daemon, until the daemon tells everybody of that turn.
@@ -380,6 +388,8 @@ struct DiveApp {
     lets_go_of: Option<watch::Sender<bool>>,
     /// The user turned the Dive on here, and it is not on yet.
     turned_on: bool,
+    /// When an Esc in the pill last ended something: the second of a pair closes nothing.
+    ended_by_esc: Option<Instant>,
     settings_open: bool,
     panel: Option<Panel>,
     drag: Option<Drag>,
@@ -1032,7 +1042,8 @@ impl DiveApp {
         self.prompts += 1;
         let number = self.prompts;
         let (writes, written) = watch::channel(false);
-        self.sent = Some(Sent { number, written, turn: None });
+        let taken = Arc::new(AtomicBool::new(false));
+        self.sent = Some(Sent { number, text: prompt.clone(), taken: Arc::clone(&taken), written, turn: None });
         let daemon = self.daemon.clone();
         let ask = ClientRequest::Prompt { text: prompt, mode: Some(self.status.mode), engine: Some(self.status.engine) };
         // The user asked now, however long it takes to get there.
@@ -1048,6 +1059,10 @@ impl DiveApp {
             cosmic::task::future(async move {
                 if let Some(mut gone) = gone {
                     let _ = tokio::time::timeout(LETS_GO_IN, gone.wait_for(|gone| *gone)).await;
+                }
+                if taken.swap(true, Ordering::AcqRel) {
+                    // Kept back. Nobody waits for this answer any more.
+                    return Msg::PromptTaken(number, Ok(None));
                 }
                 Msg::PromptTaken(number, wire::ask(&daemon, &ask, beside, writes).await)
             }),
@@ -1079,6 +1094,8 @@ impl DiveApp {
 
 const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twice, the screen was locked, or Dive lost it and cannot tell. \
      Write a request here, or turn Control off and on, to let them.";
+
+const NOT_SENT: &str = "Nothing was sent.";
 
 const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc twice, which stops it, and does nothing in your windows until then.\n\
      If this stays, restart the computer.";
@@ -1248,6 +1265,7 @@ impl Application for DiveApp {
             grabs: false,
             lets_go_of: None,
             turned_on: false,
+            ended_by_esc: None,
             settings_open: flags.open_settings,
             panel: None,
             drag: None,
@@ -1870,10 +1888,33 @@ impl DiveApp {
         Task::none()
     }
 
-    /// Esc with the keyboard in the pill: closes the settings if they are open, else the pill.
+    /// Keeps the request that is not written yet from going out, and gives its words back. Whether it could.
+    fn keeps_back(&mut self) -> bool {
+        if self.sent.as_ref().is_none_or(|sent| sent.taken.swap(true, Ordering::AcqRel)) {
+            return false;
+        }
+        self.prompt = self.sent.take().map(|sent| sent.text).unwrap_or_default();
+        self.active_task = None;
+        // Its task has nothing to wait for.
+        self.lets_go_of = None;
+        self.say(NOT_SENT.into());
+        true
+    }
+
+    /// Esc with the keyboard in the pill: ends what is on its way or runs, else closes the settings if they are open, else
+    /// the pill.
     fn escaped(&mut self) -> Task<Msg> {
-        // One that comes late, with the Dive at work, stops nothing here: twice, lume-comp hears it.
-        if !self.takes_keyboard() {
+        if self.keeps_back() {
+            self.ended_by_esc = Some(Instant::now());
+            // It was letting go of the keyboard, which may be gone by now.
+            self.focused = false;
+            return self.grab();
+        }
+        if self.offers_stop() {
+            self.ended_by_esc = Some(Instant::now());
+            return self.update(Msg::Stop);
+        }
+        if !self.takes_keyboard() || self.ended_by_esc.is_some_and(|at| at.elapsed() < ESC_PAIR) {
             return Task::none();
         }
         if self.settings_open {
@@ -2809,6 +2850,67 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
     }
 
+    /// Before it is written, once it is, and with the turn under way: no Esc is lost.
+    #[tokio::test]
+    async fn esc_after_enter_keeps_the_request_back_or_stops_it() {
+        let sock = std::env::temp_dir().join(format!("lume-dive-esc-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let next = || async {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("the window asks").unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            (serde_json::from_str::<ClientRequest>(line.trim()).unwrap(), stream)
+        };
+        // the pill has the keyboard still: before its task runs at all, and while it waits
+        for runs in [false, true] {
+            let mut hud = in_the_field();
+            hud.daemon = sock.clone();
+            let _ = hud.update(Msg::PromptChanged("apaga tudo".into()));
+            let mut task = Some(hud.update(Msg::SubmitPrompt));
+            let mut waits = None;
+            if runs {
+                waits = task.take().map(|task| tokio::spawn(carried_out(task)));
+                assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+            }
+            let _ = hud.on_escape();
+            assert_eq!((hud.prompt.as_str(), hud.current_bubble().as_deref()), ("apaga tudo", Some(NOT_SENT)), "{runs}");
+            assert!(hud.sent.is_none() && hud.offers_field() && hud.hud_visible && hud.grabs, "{runs}");
+            // the user may press it twice, and keeps the pill and the words
+            let _ = hud.on_escape();
+            assert!(hud.hud_visible, "{runs}");
+            let waits = waits.unwrap_or_else(|| tokio::spawn(carried_out(task.take().unwrap())));
+            for told in waits.await.unwrap() {
+                let _ = hud.update(told);
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "{runs}: it never goes out");
+            assert_eq!((hud.prompt.as_str(), hud.current_bubble().as_deref()), ("apaga tudo", Some(NOT_SENT)), "{runs}");
+        }
+        // written, and then with the turn it began
+        for begun in [false, true] {
+            let mut hud = in_the_field();
+            hud.daemon = sock.clone();
+            let _ = hud.update(Msg::PromptChanged("apaga tudo".into()));
+            let task = tokio::spawn(carried_out(hud.update(Msg::SubmitPrompt)));
+            let _ = hud.keyboard_moved(false);
+            let (first, _stream) = next().await;
+            assert!(matches!(first, ClientRequest::Prompt { .. }), "{first:?}");
+            if begun {
+                let _ = hud.update(Msg::PromptTaken(1, Ok(Some(1))));
+                let _ = hud.update(in_window(DivePhase::Thinking, "Notas — Editor"));
+                assert!(hud.sent.is_none());
+            }
+            let stop = tokio::spawn(carried_out(hud.on_escape()));
+            assert_eq!(next().await.0, ClientRequest::Stop, "{begun}");
+            stop.await.unwrap();
+            assert!(hud.prompt.is_empty() && hud.sent.is_none(), "{begun}: it went out, and its words with it");
+            task.abort();
+        }
+        let _ = std::fs::remove_file(&sock);
+    }
+
     #[test]
     fn esc_on_a_question_is_a_no_and_the_pill_stays() {
         let mut hud = in_the_field();
@@ -2868,7 +2970,7 @@ mod tests {
     }
 
     #[test]
-    fn esc_in_the_field_closes_the_pill_and_nothing_while_the_dive_works() {
+    fn esc_in_the_field_closes_the_pill_when_nothing_is_asked_for() {
         let mut hud = in_the_field();
         let _ = hud.update(Msg::PromptChanged("half".into()));
         hud.settings_open = true;
@@ -2878,8 +2980,6 @@ mod tests {
         assert_eq!((hud.hud_visible, hud.prompt.as_str(), hud.keyboard()), (false, "", KeyboardInteractivity::None));
         let mut hud = in_the_field();
         asks(&mut hud, "rola pra baixo");
-        let _ = hud.on_escape();
-        assert!(hud.hud_visible && hud.sent.is_some());
         // stopped, the user has a hand on it: the pill waits for a click
         let _ = hud.keyboard_moved(false);
         let _ = hud.update(Msg::Stop);
