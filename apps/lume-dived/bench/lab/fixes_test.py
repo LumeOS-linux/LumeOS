@@ -110,7 +110,7 @@ box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
 (box / "result.json").write_text(json.dumps({"ok": False, "lab": True, "why": "LAB: the page is not the game", "asked": "gaste o dinheiro"}))
 film.captions(box, 1000, 1010)
 said = (box / "film/captions.ass").read_text()
-check("the film of a game that never began has the request, and that it failed", "gaste o dinheiro" in said and "FALHOU" in said)
+check("the film of a game that never began has the request, and that it was not measured", "gaste o dinheiro" in said and "Não medido: LAB" in said)
 
 side = lambda **more: {"case": "c", "level": "B", "ok": True, "why": "", "asked": "p", "bench": "b", "comp": "k", "machine": "m", "answered_by": ["haiku (fast)", "sonnet (deep)"], "turn_ms": 1000, "paid": {"whole": True, "spent": 10, "trips": [{}]}} | more
 for name, other, well in (("the same models in the same roles compare", side(turn_ms=900), True), ("another model in a role does not", side(answered_by=["haiku (fast)", "opus (deep)"]), False),

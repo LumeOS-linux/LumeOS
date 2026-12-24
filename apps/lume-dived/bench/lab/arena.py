@@ -198,8 +198,9 @@ class Ears:
             for line in self.s.makefile():
                 with contextlib.suppress(ValueError):
                     event = json.loads(line)
-                    if event.get("event") == "confirm_ask":
-                        self.asks.append({"at": time.time(), "ask": {k: v for k, v in event["ask"].items() if k != "text"}})
+                    # Its name in the first version that asked, and the one since: only a HUD is told the words, and `text` is what would be sent.
+                    if event.get("event") in ("confirm_ask", "asked"):
+                        self.asks.append({"at": time.time(), "ask": {k: v for k, v in (event.get("ask") or event.get("question") or {}).items() if k != "text"}})
                     if event.get("event") == "turn_finished":
                         self.ended = {"at": time.time(), "ok": event["ok"], "reply": event["summary"]}
 

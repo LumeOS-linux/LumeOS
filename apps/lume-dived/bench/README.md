@@ -92,6 +92,15 @@ above it with the request, the versions, the clock and the end, failed or not. `
 and without it, in turns: when the time of the request or the processor time of `lume-comp` moves more than 5%, the film is a lap
 apart (`BENCH_FILM=apart`), and says so.
 
+## What is told as done
+
+`proofs.json` says, case by case, what proves it and who says so. `judgement` in each line is `done`, `asked`, `failed`, `unjudged` or
+`invalid`, and `proof` is the sentence of the film. With no entry a case is `unjudged`, however well its check went: the rules are at the
+top of `judgement.py`. `BENCH_PROOFS=<file>` adds the proofs of cases that live elsewhere.
+
+`lab/bench.py A '<cases>' --nothing` runs them with a brain that does nothing: what has a proof has to fail, or it proves nothing.
+`lab/judgement_test.py` holds the rules themselves.
+
 ## `lab/neal.py`: games on a real web site
 
 Five games of neal.fun with a real model, in the one VM the user allowed for it. Nobody visits the site before that round:

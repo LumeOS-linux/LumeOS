@@ -12,6 +12,8 @@ says what that costs). Real speed, no cut: all there is goes in the film, also w
 wf-recorder, pictures of grim take its place, each shown for as long as it lasted."""
 import json, os, pathlib, signal, subprocess, sys, threading, time
 
+import judgement
+
 MODE = os.environ.get("BENCH_FILM", "0")
 MOST = 400_000_000  # bytes: it is in memory until the case ends
 
@@ -90,7 +92,7 @@ def salvage(box, failures):
             shutil.copy(f, kept)
     shutil.copytree(box / "film", kept / "film")
     asked = json.loads((box / "versions.json").read_text()).get("asked", "") if (box / "versions.json").exists() else ""
-    (kept / "result.json").write_text(json.dumps({"ok": False, "why": "a volta foi interrompida no meio", "asked": asked, "film": {"whole": False}}))
+    (kept / "result.json").write_text(json.dumps({"ok": False, "why": "a volta foi interrompida no meio", "asked": asked, "judgement": judgement.INVALID, "film": {"whole": False}}))
     subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), str(kept)], capture_output=True, timeout=600)
     shutil.rmtree(box, ignore_errors=True)
     return kept
@@ -129,13 +131,14 @@ def captions(box, began, end, short=""):
     head = "  |  ".join(filter(None, [f"neal.fun, {g['game']}" if g else v.get("case", ""), "ENSAIO: página local, não é o neal.fun" if v.get("site") == "local" else "", f"Lume Dive {v.get('dived', '?')}", f"compositor {v.get('comp', '?')}",
                                       "IA de verdade" if v.get("brain") == "model" else "cérebro de ROTEIRO, não é a IA" if v.get("brain") == "script" else "IA de MENTIRA (ensaio)",
                                       "volta à parte, só para o vídeo" if film.get("apart") else f"com gravação ligada, peso {'de ' + v['weight'] if v.get('weight') else 'não medido'}", short or ("VÍDEO INCOMPLETO" if film and not film["whole"] else "")]))
-    if r.get("why", "").startswith("NOT MEASURED"):
-        over = "NÃO MEDIDO: a página não disse até onde ele chegou"
-    elif r.get("ok"):
-        over = "Fim: fez o que foi pedido" if not g else "Fim: parou no limite de " + LIMITS.get(g["why_it_ended"].split(":")[0], g["why_it_ended"])
-    else:
-        over = "FALHOU: " + (r.get("why") or "; ".join(r.get("side") or []) or "a bancada não registrou o fim")
-    over = race_told(box, r) or over
+    over = judgement.said(r)  # what has no proof is never told as done
+    if g and r.get("why", "").startswith("NOT MEASURED"):
+        over = "Não medido: a página não disse até onde ele chegou"
+    elif g and r.get("ok"):
+        far = g["progress"]
+        over += (f" (de {far['start']:g} a {far['best']:g})" if None not in (far["start"], far["best"]) else "") + ". Parou no limite de " + LIMITS.get(g["why_it_ended"].split(":")[0], g["why_it_ended"])
+    if race := race_told(box, r):
+        over = race if not r.get("ok") else ("Feito, e a página confirma: " if r.get("judgement") == judgement.DONE else "Não julgado: ") + race
     if r.get("asked") and not r.get("asked_at"):  # it never got to the request
         r |= {"asked_at": began, "total_ms": 0, "reply": "(não se sabe: a volta não chegou ao fim)" if "interrompida" in r.get("why", "") else "(o pedido não chegou a ser feito)"}
     turns = g.get("turns") or ([{"n": 1, "say": r["asked"], "at": r["asked_at"], "until": r["asked_at"] + (r.get("turn_ms") or r.get("total_ms") or 0) / 1000, "reply": r.get("reply") or "", "tokens": max(sum((r.get("tokens") or {}).values()), r.get("spent") or 0)}] if r.get("asked_at") else [])
@@ -148,7 +151,7 @@ def captions(box, began, end, short=""):
         after = turns[i + 1]["at"] if i + 1 < len(turns) else end
         said += line(t["at"] if i else began, after, "turn", ("Pedido" if len(turns) == 1 else f"Pedido {t['n']}") + f": «{t['say']}»")
         said += line(t["until"], after if i + 1 < len(turns) else t["until"], "over", f"Resposta: {t['reply'][:110]}  |  {t['tokens']} tokens")
-    said += line(turns[-1]["until"] if turns else began, end, "over", over[:130])
+    said += line(turns[-1]["until"] if turns else began, end, "over", over[:170])
     for s in range(int(end - began) + 1):
         said += line(began + s, began + s + 1, "clock", f"{int(s // 60)}:{s % 60:02d}")
     for f in g.get("findings", []):

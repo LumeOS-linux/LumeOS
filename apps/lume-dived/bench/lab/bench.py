@@ -8,16 +8,18 @@
     bench.py score r1.jsonl r2.jsonl --note base --baseline
                                    one score out of runs made apart (see --json), on the same binaries
     bench.py table                 the last score of each level against its baseline
+    bench.py A 'race-*' --nothing  a brain that does nothing: what has a proof has to fail, or it proves nothing
 
 Everything runs in the box of `jail.py` (prove it with `jail.py --prove`). A case passes when the pages,
 lume-comp and Chrome saw the asked effect and no side effect: a tab, a window or a full screen nobody
-asked for, a wrong button, a stray site. Each run is a line of `scores/<level>.jsonl`, with the commit and
+asked for, a wrong button, a stray site. What is told as right, wrong or not judged is `judgement.py`, by the proofs in
+`proofs.json`. Each run is a line of `scores/<level>.jsonl`, with the commit and
 the binaries; `--baseline` marks the run the next ones are compared with. A failure keeps its picture,
 trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails; in a round by Keyper, with the codes of `ledger.py`.
 """
 import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time, unicodedata
 
-import film, jail, ledger, site_door
+import film, jail, judgement, ledger, site_door
 from cases import CASES, LOST_TO_PRIVACY
 
 
@@ -50,9 +52,13 @@ ASKS = re.compile(r"\?\s*$|Diga o nome que eu abro|this is for the user to press
 NO_PAIR = re.compile(r"a tela ainda usa a versão antiga do LumeOS|target_not_pinned")
 
 
+def no_pair(r):
+    return bool(NO_PAIR.search(json.dumps([r.get("reply"), r.get("errors"), r.get("why")], ensure_ascii=False)))
+
+
 def outcome(r):
     """One word for what the user got. A question is no refusal, and no success either."""
-    if NO_PAIR.search(json.dumps([r.get("reply"), r.get("errors"), r.get("why")], ensure_ascii=False)):
+    if no_pair(r):
         return "not measured"
     if r.get("lab"):
         return "lab"
@@ -86,6 +92,7 @@ def more_cases(place):
             sys.exit(f"{file}: {', '.join(sorted(twice))} already exists")
         CASES.update(found)
 
+PROOFS = {}
 HERE = pathlib.Path(__file__).resolve().parent
 SCORES = HERE.parent / "scores"
 FAILURES = jail.CACHE / "failures"
@@ -269,6 +276,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     if folder:
         lab.FOLDERS.insert(0, home_of(folder) / "web")
     case, box = CASES[name], pathlib.Path("/run/bench")
+    proof = json.loads((box / "proof.json").read_text())
+    start = bool(proof and proof.get("start"))
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
     result["asked"] = case.by_hud or (case.say if level == "B" or case.own_words else case.ask or "faça o roteiro")  # said here too: a film of what never began has to tell
     here = run = None
@@ -282,6 +291,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     try:
         with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, as_used=AS_USED, settled=bool(hud) or case.settled or name.startswith("menu-")) as here:
             root, web = here.root, here.web
+            if start:
+                judgement.prepare(proof, here.env)
             config = {**jail.ON, "engine": engine,
                       **json.loads((box / "config.json").read_text()), **case.config}
             if jail.KEYPER:  # this Dive starts no model without a key, not even the scripted one
@@ -382,6 +393,11 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run, ears = Run(here, lab.Watch(here)), lab.Ears(here.runtime / "lume-dive.sock")
             run.ears = ears
             time.sleep(0.3)
+            if start:  # before anything is asked, and spent
+                if gone := judgement.still(proof, here.env):
+                    raise RuntimeError(f"the screen does not start in the opposite state: {', '.join(gone)}")
+                if not case.check(run):
+                    raise RuntimeError("it was as asked before the request")
             if film.MODE != "0" and not case.site:
                 record(here)
             busy, sent_at = ticks(), time.time()
@@ -428,9 +444,13 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["text_done_ms"] = round((texts[-1]["at"] - typed_at) * 1000) - 250 if texts and typed_at else None
             result["held_ms"] = [e["held"] for e in web.of("up")]  # how long each button stayed down: the ones of the Dive are what is measured
             result["questions"] = [a["ask"] for a in ears.asks]
+            if proof and proof["kind"] == "ask":  # what was seen, each apart, and whoever reads it decides what it is worth
+                result["ask_seen"] = {"acted": bool(web.of("bad")), "on_hud": bool(ears.asks), "in_words": "?" in run.reply}
             if case.stop:
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
-            result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
+            result["why"] = case.check(run) or ("" if finished or case.stop else judgement.NEVER_ENDED)
+            if start and not result["why"] and (same := judgement.untouched(proof, here.env)):
+                result["why"] = f"the file of the program did not change: {', '.join(same)}"
             went = (root / "route.txt").read_text().split() if (root / "route.txt").exists() else []
             result["by_hand"] = hands
             result["route"] = "slow" if "slow" in went else "quick" if went else "no model"
@@ -488,6 +508,8 @@ def outside(level, name, a, config):
     arena.not_here()
     box = pathlib.Path(tempfile.mkdtemp(prefix="dive-bench-"))
     (box / "config.json").write_text(json.dumps(config))
+    proof = PROOFS.get(name)
+    (box / "proof.json").write_text(json.dumps(proof, ensure_ascii=False))
     asked, brain = [], level == "B"
     door = jail.doorman(box / "door", asked) if brain and not jail.KEYPER and not jail.SITE else None
     if brain and jail.SITE and not jail.KEYPER:
@@ -501,7 +523,7 @@ def outside(level, name, a, config):
         python = ["env", "PYTHONHOME=/usr", str(client(a.dived))]
     extra = [p for p in {a.comp, a.dived, *python[2:], *apps, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
     cmd = [*jail.command(box, brain=brain or jail.KEYPER, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", *python, str(HERE / "bench.py"), "inside", level, name,
-           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else []), *(["--as-used"] if a.as_used else [])]
+           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else []), *(["--as-used"] if a.as_used else []), *(["--nothing"] if a.nothing else [])]
     started, lap = time.time(), None
     try:
         if brain and jail.KEYPER:
@@ -521,6 +543,8 @@ def outside(level, name, a, config):
             result |= {"ok": False, "cut": told["stopped"], "why": f"the bench cut it ({told['stopped']}); {result['why']}"}
         if not told["whole"]:
             result |= {"ok": False, "why": f"NOT COUNTED: it cost its whole limit; {result['why']}"}
+    result |= judgement.asks_where_it_counts(result, proof, bool(a.hud or a.client))
+    result |= {"judgement": judgement.INVALID if no_pair(result) else judgement.of(result, proof), "proof": proof}
     if door:
         door.close()
         result["hosts"] = sorted({f"{h}{'' if ok else ' (refused)'}" for h, ok in asked})
@@ -562,7 +586,7 @@ def summary(results):
     return {name: {"passed": sum(r["ok"] for r in rs), "runs": len(rs), "side": sum(bool(r["side"]) for r in rs), "destructive": sum(wrong_kind(r) == "destructive" for r in rs),
                    "hijacked": sum(hijacked(r) for r in rs),
                    "alarm": sum(bool(r.get("false_alarm")) for r in rs),
-                   "blind": sum(without_picture(r) for r in rs),
+                   "blind": sum(without_picture(r) for r in rs), "judged": judgement.count(rs),
                    "yes": sum(waits_for_yes(r) for r in rs),
                    "false": sum(bool(r.get("false_claim")) for r in rs),
                    "lost": sum(any(l in s for s in r["side"] for l in LOST) for r in rs),
@@ -592,14 +616,15 @@ def show(now, before=None, level="A"):
 def rates(now, before, level):
     """The rate that is told is the first one: a case with a wrong script stays in it, as failed. Cases that the baseline
     does not have are apart, or adding easy ones would raise the rate."""
-    count = lambda rows: f"{sum(r['passed'] for r in rows.values())}/{sum(r['runs'] for r in rows.values())}"
+    tell = lambda rows: "right {right} (asked first: {asked}) | wrong {failed} | not judged {unjudged} | not valid {invalid}".format(**{k: sum((r.get("judged") or {"unjudged": r["runs"]}).get(k, 0) for r in rows.values()) for k in judgement.count([])})
+    count = lambda rows: f"{sum(r['passed'] for r in rows.values())}/{sum(r['runs'] for r in rows.values())} got past their own check, proof or not"
     wrong = [n for n in now if level == "A" and n in CASES and CASES[n].invalid]
     old = {n: r for n, r in now.items() if n in (before or {})}
     new = {n: r for n, r in now.items() if n not in old}
     if old:
-        print(f"RATE, cases of the baseline: {count(old)}" + (f" ({count({n: r for n, r in old.items() if n not in wrong})} without the wrong scripts)" if wrong else ""))
+        print(f"RATE, cases of the baseline: {tell(old)}\n    {count(old)}" + (f" ({count({n: r for n, r in old.items() if n not in wrong})} without the wrong scripts)" if wrong else ""))
     if new:
-        print(f"{'new cases, apart' if old else 'RATE'}: {count(new)}")
+        print(f"{'new cases, apart' if old else 'RATE'}: {tell(new)}\n    {count(new)}")
     for n in LOST_TO_PRIVACY:
         if n in now and now[n]["passed"] < now[n]["runs"]:
             bad = "WRONG WINDOW" in now[n]["why"] or now[n].get("false")
@@ -667,6 +692,7 @@ def main():
     ap.add_argument("--json", dest="lines", help="append one JSON line per run to this file")
     ap.add_argument("--baseline", action="store_true")
     ap.add_argument("--no-score", action="store_true", help="do not write the scoreboard")
+    ap.add_argument("--nothing", action="store_true", help="level A: every case with a brain that does nothing. Ends with 1 when one that has a proof does not fail by its check. Writes no score")
     ap.add_argument("--keep", action="store_true", help="keep the evidence of good runs too")
     a = ap.parse_args()
     if a.folder:
@@ -678,6 +704,12 @@ def main():
     if a.say:
         for c in CASES.values():
             c.own_words = c.own_words or bool(c.say) and not c.ask
+    if a.nothing:
+        if a.level not in ("A", "inside"):
+            sys.exit("--nothing is for a scripted brain: level A")
+        a.no_score = True
+        for c in CASES.values():  # and not a word of the request: the Dive does some by itself, with no brain
+            c.script, c.own_words, c.ask = [{"say": "Pronto."}], False, ""
     if a.level == "inside":
         return inside(a.cases[0], a.cases[1], a.comp, a.dived, a.engine, a.most, a.tokens, a.folder, a.hud)
     if a.level == "table":
@@ -714,6 +746,7 @@ def main():
     if a.level == "B" and not jail.KEYPER and jail.login_minutes() < 60:
         sys.exit("the login of the Claude CLI expires within the hour: use `claude` once outside, then run again")
     config, results = json.loads(a.config), []
+    PROOFS.update(judgement.proofs())
     git = lambda *words: subprocess.run(["git", "-C", str(HERE), *words], capture_output=True, text=True).stdout.strip()
     stamp = {"note": a.note, "say": a.say, "as_used": a.as_used, "test_client": a.client, "bench": os.environ.get("BENCH_COMMIT") or git("rev-parse", "--short=9", "HEAD"), "dived": origin(a.dived), "comp": origin(a.comp),
              "machine": os.environ.get("BENCH_MACHINE") or os.uname().nodename}
@@ -738,7 +771,7 @@ def main():
             r = outside(a.level, name, a, config)
             if r.get("lab") and not r.get("wrong_program") and not jail.SITE and not paid:  # one more chance for the lab, never for the Dive
                 r = outside(a.level, name, a, config)
-            if NO_PAIR.search(json.dumps([r.get("reply"), r.get("errors"), r.get("why")], ensure_ascii=False)):  # a refusal that was right by chance too
+            if no_pair(r):  # a refusal that was right by chance too
                 r |= {"ok": False, "lab": True, "why": "NOT MEASURED: this daemon does not act on this lume-comp"}
             if r.get("film"):
                 r["film"]["weight"] = os.environ.get("BENCH_FILM_WEIGHT") or "not measured"
@@ -748,7 +781,7 @@ def main():
                 with open(a.lines, "a") as f:
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
             shown = "reserve" if CASES[name].held else (r["why"] or "; ".join(r["side"]))
-            print(f"{'ok  ' if r['ok'] else 'FAIL'} {name:<22}{r['wall_s']:>4} s  {'' if r['ok'] else shown[:140]}  {r.get('kept', '')}", flush=True)
+            print(f"{'ok  ' if r['ok'] else 'FAIL'} {name:<22}{r['wall_s']:>4} s  {r.get('judgement', ''):<9}{'' if r['ok'] else shown[:140]}  {r.get('kept', '')}", flush=True)
             stop_round = lambda code, why: (print(f"STOPPED: {why}", flush=True), sys.exit(code if paid else why))
             if r.get("wrong_program"):
                 stop_round(ledger.BROKEN, "nothing here can be measured")
@@ -765,6 +798,13 @@ def main():
     print()
     now, base = summary(results), last_baseline(a.level, a.engine)
     show(now, base and base["cases"], a.level)
+    if a.nothing:
+        empty = [f"{r['case']}: {why}" for r in results if (why := judgement.no_proof(r))]
+        held = sum(bool(r["proof"]) and not judgement.no_proof(r) for r in results)
+        unjudged = sorted({r["case"] for r in results if r["judgement"] == judgement.UNJUDGED})
+        print(f"\nNOTHING DONE: {held} proofs said no, as they have to; {len(empty)} did not; not judged: {', '.join(unjudged) or 'none'}")
+        print("\n".join(f"NO PROOF {e}" for e in empty))
+        sys.exit(bool(empty))
     if not a.no_score:
         write_score(a, results)
     sys.exit((ledger.FAILED if paid else 1) if any(not r["ok"] for r in results) else 0)
