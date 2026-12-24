@@ -324,6 +324,10 @@ impl App {
         if self.dark {
             session.tell(Told::Panel(false));
         }
+        // Nor darkened behind the lock of this computer.
+        if self.hidden {
+            session.show(false);
+        }
         self.session = Some(session);
         self.connecting_since = Instant::now();
         let events = hear.map(move |e| cosmic::Action::App(Message::Session(number, e)));
