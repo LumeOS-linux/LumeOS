@@ -152,7 +152,7 @@ How to work:
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Use ctrl+l for the browser address bar, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
-- When the page or app shows a key for what you want (a hint beside a button, a menu or a tooltip), press that key instead of clicking, for something may be over a button. While a text is being edited a key only writes a letter: press escape first. Do this for keys that pick a tool or press a button, and never for one that closes, erases or sends unless the task asks for that.
+- When the page or app shows a key for what you want (a hint beside a button, a menu or a tooltip), press that key instead of clicking: nothing can be in its way.
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - You can draw, in any app with a canvas. Never reply that you cannot. For a drawing go by "Drawing" below.
 - A check that guards a site or an account (Cloudflare, reCAPTCHA, "verify you are human" before what the task needs) asks for proof that a person is there: do not touch it, use only say to tell the user that it is for them to do, and stop.
@@ -702,7 +702,7 @@ impl Strokes {
 }
 
 /// The first `done` of a drawing comes back with this and a new picture.
-const LAST_LOOK: &str = "If this was not a drawing, just write done again. If it was, done does not count yet: this is the last look at it. Go over the new picture for what is crooked or uneven, \
+const LAST_LOOK: &str = "done does not count yet: this is the last look at your drawing. Go over the new picture for what is crooked or uneven, \
     overlapping, covered by a panel or out of the free area, open or with a loose end, without colour or fill, loose from what it should touch, \
     or missing from the task. Repair all of it in this reply, only what is wrong, and leave the rest alone. If nothing is, write done again.\n";
 const LOOK_AGAIN: &str = "This shows your repairs. Repair what is still wrong by the same list, for the last time, or write done.\n";
@@ -1303,7 +1303,7 @@ mod tests {
         assert!(rules.contains("the click and the type line in the same reply") && rules.contains("less one second") && rules.contains("never a higher one"));
         assert!(rules.contains("always Practice, never a race against other people") && rules.contains("One race is one"));
         assert!(rules.contains("The free area is what no panel") && rules.contains("shape tools of the app before its pen") && rules.contains("always made with the arrow tool"));
-        assert!(rules.contains("press that key instead of clicking") && rules.contains("press escape first"));
+        assert!(rules.contains("press that key instead of clicking"));
         assert!(rules.contains("closed and filled") && rules.contains("made once, well, and copied"));
         for gone in ["an arrow with corners", "Never send", "delete, buy", "signature", "arrow X1", "box X Y"] {
             assert!(!rules.contains(gone), "{gone}");
