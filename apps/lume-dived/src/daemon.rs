@@ -158,6 +158,8 @@ pub(crate) struct SharedState {
     pub(crate) asked: String,
     /// The window in front when they asked: the one that "a janela" is.
     pub(crate) asked_in: Option<String>,
+    /// A program of the request that a stop does not reach.
+    pub(crate) goes_on: crate::sistema::GoesOn,
     /// Every window that was there then: what "sem salvar" was said of.
     pub(crate) asked_among: Vec<crate::risk::Was>,
     /// What the Dive waits for: the name of a file, or which one of those it found.
@@ -406,6 +408,7 @@ impl SharedState {
             asked: String::new(),
             asked_with: String::new(),
             asked_in: None,
+            goes_on: crate::sistema::GoesOn::default(),
             asked_among: Vec::new(),
             name_asked: crate::named::NameAsked::default(),
             typed: crate::lumeos_apps::Typed::default(),
@@ -1064,7 +1067,7 @@ impl SharedState {
             log::warn!("lume-comp stopped the Dive: {reason:?}");
             self.cancel_turn_and_drop_lease(DivePhase::Aborted, Some(why.into()));
             self.clear_overlays();
-            let _ = self.events_tx.send(DaemonEvent::Aborted { reason: why.into() });
+            let _ = self.events_tx.send(DaemonEvent::Aborted { reason: self.goes_on.told().unwrap_or_else(|| why.into()) });
         } else {
             // The lease is kept open between steps (`arm_kill_switch`), so Esc twice to close two dialogs
             // revokes it while nothing runs: what moves stops, without a word.
@@ -1264,7 +1267,7 @@ impl SharedState {
         self.status.lease_active = false;
         self.status.phase = phase;
         if let Some(msg) = message {
-            self.status.last_message = Some(msg);
+            self.status.last_message = Some(self.goes_on.told().unwrap_or(msg));
         }
         self.broadcast_status();
     }
@@ -4112,7 +4115,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     // Whoever stopped it reads that alone.
     let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
-    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
+    let goes_on = std::mem::take(&mut st.goes_on).told().filter(|_| stopped.is_some());
+    let (ok, summary) = (ok && stopped.is_none(), goes_on.as_deref().or(doubt.as_deref()).or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
     let (asked, did) = (st.asked.clone(), st.proof.line().unwrap_or_default());
     st.before.keep(&asked, &did, summary);
     st.halt_motion();

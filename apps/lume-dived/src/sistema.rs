@@ -36,6 +36,17 @@ pub(crate) const ATOS: &[(&str, &str)] = &[
     (r#"sys telacheia "Firefox""#, "põe em tela cheia"),
     (r#"sys mover "Firefox" 2"#, "leva a janela para esse espaço de trabalho"),
     (r#"sys monitor "Firefox" HDMI-A-1"#, "leva a janela para esse monitor"),
+    ("sys energia desempenho", "modo de energia: desempenho, equilibrado ou economia"),
+    ("sys som 50", "volume em %, +10, -10, mudo ou ligado"),
+    (r#"sys saida "Caixa""#, "por onde o som sai"),
+    ("sys fone celular", "passa o fone Bluetooth para pc, celular ou tablet"),
+    ("sys celular bateria", "diz como o celular está; sys celular wifi desligar, também dados e aviao; sys celular copiar \"texto\" põe na área de transferência dele"),
+    ("sys wifi desligar", "liga ou desliga o Wi-Fi, ou entra numa rede já salva: sys wifi \"Casa\""),
+    (r#"sys bluetooth "JBL" ligar"#, "conecta ou desconecta um aparelho pareado; sem o nome, liga ou desliga o Bluetooth: sys bluetooth ligar"),
+    ("sys naoperturbe ligar", "liga ou desliga o não perturbe"),
+    ("sys tema escuro", "tema escuro ou claro"),
+    (r#"sys instalar "GIMP""#, "instala um app; a senha, se precisar, o usuário digita na janela do sistema, e nunca você"),
+    (r#"sys desinstalar "GIMP""#, "tira um app instalado"),
     ("sys brilho 40", "brilho em %, ou +10 e -10 a partir do que está; com mais um campo, só nesse monitor: sys brilho 40 DP-1"),
 ];
 
@@ -47,7 +58,7 @@ pub(crate) fn em_json() -> String {
         let mut fields = vec![format!(r#""type":"sistema","nome":{}"#, json!(ato.nome))];
         fields.extend([("alvo", &ato.alvo), ("valor", &ato.valor), ("monitor", &ato.monitor)].into_iter().filter(|(_, value)| !value.is_empty()).map(|(key, value)| format!(r#""{key}":{}"#, json!(value))));
         // What comes after the colon is how a line says it.
-        Some(format!("{{{}}} {}", fields.join(","), does.split(": sys ").next().unwrap_or(does)))
+        Some(format!("{{{}}} {}", fields.join(","), does.split("sys ").next().unwrap_or(does).trim_end_matches([':', ';', ' '])))
     };
     ATOS.iter().filter_map(line).collect::<Vec<_>>().join("\n")
 }
@@ -81,6 +92,9 @@ impl Ato {
         let (first, second) = (field(0), field(1));
         let (most, ato) = match nome.as_str() {
             "abrir" | "mover" => (2, Self { alvo: first, valor: second, ..Self::default() }),
+            "energia" | "som" | "naoperturbe" | "tema" => (1, Self { valor: first, ..Self::default() }),
+            "saida" | "fone" | "wifi" | "instalar" | "desinstalar" => (1, Self { alvo: first, ..Self::default() }),
+            "celular" | "bluetooth" => (2, Self { alvo: first, valor: second, ..Self::default() }),
             "monitor" => (2, Self { alvo: first, monitor: second, ..Self::default() }),
             "brilho" => (2, Self { valor: first, monitor: second, ..Self::default() }),
             "fechar" | "matar" | "focar" | "minimizar" | "restaurar" | "telacheia" => (1, Self { alvo: first, ..Self::default() }),
@@ -106,9 +120,18 @@ pub(crate) async fn faz(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato)
     let began = Instant::now();
     let done = in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| if why.starts_with("não foi feito") { why } else { format!("não foi feito: {why}") });
     let (ok, disse) = (done.is_ok(), done.as_ref().unwrap_or_else(|why| why));
-    trace::emit("sistema.ato", json!({ "nome": ato.nome, "alvo": ato.alvo, "valor": ato.valor, "monitor": ato.monitor, "ok": ok, "disse": disse, "ms": began.elapsed().as_millis() as u64 }));
+    // A text of the user may be a password: only how long it is.
+    let valor = if copies(ato) { format!("({} letras)", ato.valor.chars().count()) } else { ato.valor.clone() };
+    trace::emit("sistema.ato", json!({ "nome": ato.nome, "alvo": ato.alvo, "valor": valor, "monitor": ato.monitor, "ok": ok, "disse": disse, "ms": began.elapsed().as_millis() as u64 }));
     done
 }
+
+/// Whether it hands a text of the user to another device.
+fn copies(ato: &Ato) -> bool {
+    normalize_pt(&ato.nome) == "celular" && COPY.contains(&normalize_pt(&ato.alvo).as_str())
+}
+
+const COPY: &[&str] = &["copiar", "area de transferencia"];
 
 /// What the acts of one answer said, for the user.
 pub(crate) fn in_one_line(said: &[String]) -> String {
@@ -147,7 +170,15 @@ fn is_of_the_system(part: &str, wm: &WmState, apps: &[App]) -> bool {
     if has(&["brilho"]) {
         return begins(&["aument", "diminu", "abaix", "sub", "baix", "deix", "coloc", "colo", "poe", "ponha", "bot", "mud", "reduz", "ajust"]);
     }
+    let flips = || begins(&["lig", "deslig", "ativ", "desativ"]);
     match () {
+        () if has(&["volume", "som"]) => begins(&["aument", "diminu", "abaix", "sub", "baix", "deix", "coloc", "poe", "ponha", "mud", "reduz", "tir", "deslig", "lig"]) && !has(&["video", "musica", "aba"]),
+        () if has(&["desempenho", "economia", "equilibrado"]) => has(&["modo", "energia"]) && !flips() | has(&["modo"]),
+        () if has(&["wifi", "bluetooth", "perturbe"]) => flips() && !has(&["celular", "tablet"]) && rest.split(' ').count() <= 4,
+        () if has(&["tema", "modo"]) && has(&["escuro", "claro"]) => !has(&["site", "app", "pagina"]) && rest.split(' ').count() <= 5,
+        () if has(&["fone", "fones", "headset"]) => begins(&["mov", "mand", "pass", "lev", "troc", "conect", "bot", "coloc"]) && has(&["celular", "pc", "computador", "tablet", "notebook"]),
+        () if begins(&["instal"]) => (1..=3).contains(&spoken(rest).split(' ').count()) && !rest.is_empty(),
+        () if begins(&["desinstal"]) => is_an_app(rest),
         () if begins(&["abr", "inici"]) => is_an_app(rest),
         () if begins(&["fech", "encerr", "minimiz", "restaur", "mat"]) => is_a_window(rest),
         () if begins(&["forc"]) => has(&["fechamento", "fechar", "encerrar"]),
@@ -172,6 +203,17 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "telacheia" => by.window(&ato.alvo, "em tela cheia", |id| WmAction::ToggleFullscreen { id }, |w| w.fullscreen).await,
         "mover" => by.move_to(ato).await,
         "monitor" => by.to_monitor(ato).await,
+        "energia" => by.power(&ato.valor).await,
+        "som" => by.sound(&ato.valor).await,
+        "saida" => by.sink(&ato.alvo).await,
+        "fone" => by.headset(&ato.alvo).await,
+        "celular" => by.phone(ato).await,
+        "wifi" => by.wifi(&ato.alvo).await,
+        "bluetooth" => by.bluetooth(ato).await,
+        "naoperturbe" => by.quiet(&ato.valor).await,
+        "tema" => by.theme(&ato.valor).await,
+        "instalar" => by.install(&ato.alvo).await,
+        "desinstalar" => by.uninstall(&ato.alvo).await,
         "brilho" => by.brightness(ato).await,
         _ => Err(format!("não conheço o ato «{}»", ato.nome)),
     }
@@ -227,9 +269,31 @@ struct Family(Option<Pid>);
 
 impl Drop for Family {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
+        if let Some(pid) = self.0.filter(|pid| !out_of_reach(*pid)) {
             let _ = kill_process_group(pid, Signal::KILL);
         }
+    }
+}
+
+/// Whether a signal of the Dive does nothing to this process: it runs as root by now, as pacman does once the password was
+/// typed. Before that the window that asks for it goes with the program.
+fn out_of_reach(pid: Pid) -> bool {
+    #[cfg(test)]
+    if tests::AS_ROOT.lock().unwrap().contains(&pid.as_raw_nonzero().get()) {
+        return true;
+    }
+    matches!(test_kill_process(pid), Err(rustix::io::Errno::PERM))
+}
+
+/// What was started for a request and is not to be stopped halfway, if there is such a thing now.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GoesOn(Option<(Pid, String)>);
+
+impl GoesOn {
+    /// What the user reads when the request is stopped meanwhile: nothing of the Dive goes on, and this does.
+    pub(crate) fn told(&self) -> Option<String> {
+        let (_, what) = self.0.as_ref().filter(|(pid, _)| out_of_reach(*pid))?;
+        Some(format!("Parei o pedido, mas {what} continua: não dá para parar no meio."))
     }
 }
 
@@ -259,6 +323,11 @@ struct Hands<'a> {
 impl Hands<'_> {
     /// Runs a program to its end, for no longer than `limit`.
     async fn run(self, bin: &str, args: &[&str], limit: Duration) -> Result<Ran, String> {
+        self.run_as(bin, args, limit, None).await
+    }
+
+    /// The same. `what` it does, "a instalação de gimp", when it is not to be stopped halfway.
+    async fn run_as(self, bin: &str, args: &[&str], limit: Duration, what: Option<&str>) -> Result<Ran, String> {
         let known = place().programs.map_or_else(|| bin.to_string(), |dir| dir.join(bin).to_string_lossy().into_owned());
         if !(if known.contains('/') { Path::new(&known).is_file() } else { daemon::command_exists(&known) }) {
             return Err(format!("o programa «{bin}» não está instalado"));
@@ -272,42 +341,44 @@ impl Hands<'_> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+            // Its end is for `Family`, which has all of them.
+            .process_group(0);
         let admitted = Brake::admit(self.shared, &Action::Program).await?;
         let mut child = admitted.clear().await?.start(&mut cmd)?;
         let mut family = Family(child.id().and_then(|pid| Pid::from_raw(pid as i32)));
-        daemon::delivered();
-        self.shared.lock().await.went_out();
+        // Read to the end by themselves, whatever becomes of the request: a program that goes on would die of a pipe that nobody reads.
         let (said, complained) = (Arc::default(), Arc::default());
-        let out = child.stdout.take().map(|out| read_into(out, Arc::clone(&said)));
-        let err = child.stderr.take().map(|err| read_into(err, Arc::clone(&complained)));
+        let out = child.stdout.take().map(|out| tokio::spawn(read_into(out, Arc::clone(&said))));
+        let err = child.stderr.take().map(|err| tokio::spawn(read_into(err, Arc::clone(&complained))));
+        daemon::delivered();
+        {
+            let mut st = self.shared.lock().await;
+            st.went_out();
+            st.goes_on = GoesOn(family.0.zip(what.map(str::to_string)));
+        }
         let status = {
-            let reads = async {
-                tokio::join!(async { if let Some(out) = out { out.await } }, async { if let Some(err) = err { err.await } });
-            };
-            tokio::pin!(reads);
             let ends = async {
-                let mut read = false;
-                let status = loop {
-                    tokio::select! {
-                        status = child.wait() => break status,
-                        () = &mut reads, if !read => read = true,
+                let status = child.wait().await;
+                // Something that it left running may hold them open for good.
+                let reads = async {
+                    for read in [out, err].into_iter().flatten() {
+                        let _ = read.await;
                     }
                 };
-                if !read {
-                    // Something that it left running may hold them open for good.
-                    let _ = tokio::time::timeout(Duration::from_millis(200), &mut reads).await;
-                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), reads).await;
                 status
             };
             tokio::select! {
                 biased;
                 () = halted(self.shared, self.epoch) => return Err(STOPPED.into()),
-                ended = tokio::time::timeout(limit, ends) => ended.map_err(|_| format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()))?,
+                ended = tokio::time::timeout(limit, ends) => ended.map_err(|_| match (what, family.0) {
+                    (Some(what), Some(pid)) if out_of_reach(pid) => format!("{what} ainda não terminou, e continua: não dá para parar no meio"),
+                    _ => format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()),
+                })?,
             }
         };
         family.0 = None;
+        self.shared.lock().await.goes_on = GoesOn::default();
         let status = status.map_err(|err| err.to_string())?;
         let text = |bytes: Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
         Ok(Ran { ok: status.success(), said: text(said), complained: text(complained) })
@@ -347,9 +418,10 @@ impl Hands<'_> {
 
     /// The windows that `said` is about, at least one, and what to call them.
     async fn meant(self, said: &str) -> Result<(WmState, Vec<WmWindow>), String> {
-        let wm = self.windows().await?;
+        let apps = all_apps().await;
+        let wm = called(self.windows().await?, &apps);
         let front = in_front(&wm).map(|w| w.id.clone());
-        let found = windows_of(&wm, front.as_deref(), said, &all_apps().await);
+        let found = windows_of(&wm, front.as_deref(), said, &apps);
         if !found.is_empty() {
             return Ok((wm, found));
         }
@@ -380,9 +452,11 @@ impl Hands<'_> {
         for window in &found {
             self.send(WmAction::CloseWindow { id: window.id.clone() }).await?;
         }
+        let is_there = |wm: &WmState, closed: &WmWindow| wm.windows.iter().any(|w| w.id == closed.id);
         let gone = |wm: &WmState| !wm.windows.iter().any(|w| found.iter().any(|closed| closed.id == w.id));
         let all = self.until(WINDOW_WITHIN, gone).await?;
-        let left: Vec<String> = if all { Vec::new() } else { self.windows().await?.windows.iter().filter(|w| found.iter().any(|closed| closed.id == w.id)).map(title_of).collect() };
+        let now = self.windows().await?;
+        let left: Vec<String> = found.iter().filter(|closed| !all && is_there(&now, closed)).map(title_of).collect();
         if !left.is_empty() {
             return Err(format!("pedi para fechar, mas ainda está aberta, talvez perguntando se salva: {}", left.join("; ")));
         }
@@ -393,12 +467,19 @@ impl Hands<'_> {
     /// Ends the program behind a window. Only when the user said so in these words, and only the one that they named: what the
     /// model asks for says which act it is, and never on what.
     async fn force(self, said: &str) -> Result<String, String> {
-        let asked = self.shared.lock().await.asked.clone();
+        // "Essa janela" is the one that was in front when they asked: something may have come up since.
+        let (asked, front) = {
+            let st = self.shared.lock().await;
+            (st.asked.clone(), st.asked_in.clone().or_else(|| in_front(&st.wm_state).map(|w| w.id.clone())))
+        };
         if !asks_to_kill(&asked) {
             return Err("só encerro um programa à força quando você pede com essas palavras".into());
         }
+        if spares_one(&asked) {
+            return Err("o pedido poupa algum programa, e não sei separar com certeza: diga só o nome do que é para encerrar".into());
+        }
         let (wm, found) = self.meant(said).await?;
-        let named = to_kill(&asked, &wm, in_front(&wm).map(|w| w.id.as_str()), &all_apps().await);
+        let named = to_kill(&asked, &wm, front.as_deref(), &all_apps().await);
         if let Some(other) = found.iter().find(|w| !named.contains(&w.id)) {
             return Err(format!("o seu pedido não diz para encerrar «{}», e não encerrei nada", title_of(other)));
         }
@@ -453,6 +534,273 @@ impl Hands<'_> {
         }
     }
 
+    /// Runs what changes something, and `Err` with what it complained of when it did not go well.
+    async fn does(self, bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+        self.does_as(bin, args, limit, None).await
+    }
+
+    async fn does_as(self, bin: &str, args: &[&str], limit: Duration, what: Option<&str>) -> Result<String, String> {
+        let ran = self.run_as(bin, args, limit, what).await?;
+        if ran.ok { Ok(ran.said) } else { Err(complaint(&ran).unwrap_or_else(|| format!("«{}» falhou sem dizer por quê", short(bin)))) }
+    }
+
+    async fn power(self, said: &str) -> Result<String, String> {
+        const MODES: [(&str, &str); 3] = [("performance", "desempenho"), ("balanced", "equilibrado"), ("power-saver", "economia")];
+        let plain = normalize_pt(said);
+        let has = |all: &[&str]| all.iter().any(|begins| plain.split(' ').any(|word| word.starts_with(begins)));
+        let mode = match () {
+            () if has(&["desempenh", "performance", "maxim", "turbo"]) => MODES[0],
+            () if has(&["equilibr", "balance", "normal", "medio"]) => MODES[1],
+            () if has(&["econom", "poup", "saver", "bateria"]) => MODES[2],
+            () => return Err(format!("não conheço o modo de energia «{said}»: há desempenho, equilibrado e economia")),
+        };
+        let set = self.does("powerprofilesctl", &["set", mode.0], QUICK).await;
+        let now = self.does("powerprofilesctl", &["get"], QUICK).await?;
+        let shown = MODES.iter().find(|(id, _)| *id == now.trim()).map_or(now.trim(), |(_, name)| *name);
+        if now.trim() == mode.0 { Ok(format!("modo de energia agora: {shown}")) } else { Err(format!("o modo de energia continua em {shown}{}", because(set.err()))) }
+    }
+
+    async fn sound(self, said: &str) -> Result<String, String> {
+        const HERE: &str = "@DEFAULT_SINK@";
+        let mute = match normalize_pt(said).as_str() {
+            "mudo" | "mutar" | "silencio" | "sem som" | "0" => Some(true),
+            _ => on_or_off(said).map(|on| !on),
+        };
+        let read = async || -> Result<(Option<u32>, bool), String> {
+            let volume = self.does("pactl", &["get-sink-volume", HERE], QUICK).await?;
+            let muted = self.does("pactl", &["get-sink-mute", HERE], QUICK).await?;
+            Ok((volume.split_whitespace().find_map(|word| word.strip_suffix('%')?.parse().ok()), muted.contains("yes")))
+        };
+        if let Some(mute) = mute {
+            self.does("pactl", &["set-sink-mute", HERE, if mute { "1" } else { "0" }], QUICK).await?;
+            return match read().await? {
+                (volume, now) if now == mute => Ok(if now { "o som está mudo".into() } else { format!("o som está ligado, em {}%", volume.unwrap_or_default()) }),
+                _ => Err("pedi, e o som não mudou".into()),
+            };
+        }
+        let wanted = Level::of(said).ok_or_else(|| format!("não entendi o volume «{said}»"))?;
+        let before = read().await?.0.ok_or("não consegui ler o volume")?;
+        let aim = wanted.from(before);
+        self.does("pactl", &["set-sink-volume", HERE, &format!("{aim}%")], QUICK).await?;
+        self.does("pactl", &["set-sink-mute", HERE, "0"], QUICK).await?;
+        match read().await? {
+            (Some(now), false) if now.abs_diff(aim) <= 1 => Ok(format!("volume agora {now}% (era {before}%)")),
+            (now, muted) => Err(format!("pedi {aim}%, e o volume está em {}%{}", now.unwrap_or_default(), if muted { ", mudo" } else { "" })),
+        }
+    }
+
+    async fn sink(self, said: &str) -> Result<String, String> {
+        let list = self.does("pactl", &["-f", "json", "list", "sinks"], QUICK).await?;
+        let list: Value = serde_json::from_str(&list).map_err(|_| "não consegui ler as saídas de som")?;
+        let all: Vec<(&str, &str)> = list.as_array().into_iter().flatten().filter_map(|sink| Some((sink["name"].as_str()?, sink["description"].as_str().or(sink["name"].as_str())?))).collect();
+        let wanted = spoken(said);
+        let found = all.iter().find(|(name, shown)| normalize_pt(shown) == wanted || *name == said).or_else(|| all.iter().find(|(_, shown)| has_words(&normalize_pt(shown), &wanted)));
+        let Some(&(name, shown)) = found else {
+            return Err(format!("não achei a saída «{said}». Há: {}", all.iter().map(|(_, shown)| *shown).collect::<Vec<_>>().join("; ")));
+        };
+        self.does("pactl", &["set-default-sink", name], QUICK).await?;
+        let now = self.does("pactl", &["get-default-sink"], QUICK).await?;
+        if now.trim() == name { Ok(format!("o som agora sai por {shown}")) } else { Err(format!("pedi {shown}, e o som continua em {}", all.iter().find(|(name, _)| *name == now.trim()).map_or(now.trim(), |(_, shown)| *shown))) }
+    }
+
+    /// Asks the other devices of the user, through lumed.
+    async fn ctl(self, args: &[&str], limit: Duration) -> Result<Value, String> {
+        let ran = self.run("lume-ctl", args, limit).await?;
+        let answer: Value = serde_json::from_str(&ran.said).unwrap_or_default();
+        // It says of a headset that did not go that it asked for it.
+        match [&answer["error"], &answer["data"]["error"]].into_iter().find_map(Value::as_str) {
+            Some(why) => Err(why.chars().take(160).collect()),
+            None if ran.ok && answer["ok"] == true && answer["data"]["ok"] != false => Ok(answer["data"].clone()),
+            None => Err(complaint(&ran).unwrap_or_else(|| "o lumed não respondeu".into())),
+        }
+    }
+
+    async fn headset(self, said: &str) -> Result<String, String> {
+        let (to, name) = match normalize_pt(said).as_str() {
+            "pc" | "computador" | "notebook" | "desktop" => ("pc", "o PC"),
+            "celular" | "telefone" | "phone" | "fone" => ("phone", "o celular"),
+            "tablet" => ("tablet", "o tablet"),
+            _ => return Err(format!("não conheço o aparelho «{said}»: há pc, celular e tablet")),
+        };
+        let now = self.ctl(&["fone", to], Duration::from_secs(60)).await?;
+        let with = now["with"].as_str().unwrap_or_default();
+        let battery = now["battery"].as_i64().filter(|left| *left >= 0).map(|left| format!(", com {left}% de bateria")).unwrap_or_default();
+        match with {
+            "" => Ok(format!("mandei o fone para {name}, mas o sistema não disse com quem ele ficou")),
+            with if with == to || to == "pc" && !matches!(with, "phone" | "tablet") => Ok(format!("o fone agora está com {name}{battery}")),
+            with => Err(format!("o fone está com {with}")),
+        }
+    }
+
+    async fn phone(self, ato: &Ato) -> Result<String, String> {
+        let limit = Duration::from_secs(12);
+        let status = async || self.ctl(&["phone-status", "phone"], limit).await.map(|data| data["status"].clone());
+        let (what, value) = (normalize_pt(&ato.alvo), ato.valor.as_str());
+        if COPY.contains(&what.as_str()) {
+            self.ctl(&["clip", "--to", "phone", "--", value], limit).await?;
+            return Ok("mandei o texto para a área de transferência do celular; ele não confirma que recebeu".into());
+        }
+        let radio = match what.as_str() {
+            "wifi" | "wi fi" => Some(("wifi", "/wifi/on", "o Wi-Fi do celular")),
+            "dados" | "dados moveis" | "4g" | "5g" => Some(("data", "/mobile_data", "os dados do celular")),
+            "aviao" | "modo aviao" => Some(("airplane", "/airplane", "o modo avião do celular")),
+            _ => None,
+        };
+        let shows = |on: bool| if on { "ligado" } else { "desligado" };
+        if let Some((radio, at, name)) = radio.filter(|_| !value.is_empty()) {
+            let on = on_or_off(value).ok_or_else(|| format!("não entendi «{value}»: ligar ou desligar"))?;
+            self.ctl(&["phone-status", "phone", "--set", radio, "--state", if on { "on" } else { "off" }], limit).await?;
+            // Without that radio the phone may be out of reach from now on.
+            return match status().await.ok().and_then(|now| now.pointer(at)?.as_bool()) {
+                Some(now) if now == on => Ok(format!("{name}: {}", shows(now))),
+                Some(now) => Err(format!("{name} continua {}", shows(now))),
+                None => Ok(format!("pedi {name} {}, mas não consegui ler como ficou", shows(on))),
+            };
+        }
+        let now = status().await?;
+        let mut said = Vec::new();
+        if let Some(level) = now.pointer("/battery/level").and_then(Value::as_i64) {
+            said.push(format!("bateria {level}%{}", if now["battery"]["charging"] == true { ", carregando" } else { "" }));
+        }
+        if let Some(on) = now.pointer("/wifi/on").and_then(Value::as_bool) {
+            let net = now["wifi"]["ssid"].as_str().filter(|net| on && !net.is_empty()).map(|net| format!(" em {net}")).unwrap_or_default();
+            said.push(format!("Wi-Fi {}{net}", shows(on)));
+        }
+        said.extend(now["mobile_data"].as_bool().map(|on| format!("dados {}", if on { "ligados" } else { "desligados" })));
+        if said.is_empty() { Err("o celular não disse como está".into()) } else { Ok(format!("celular: {}", said.join("; "))) }
+    }
+
+    async fn wifi(self, said: &str) -> Result<String, String> {
+        if let Some(on) = on_or_off(said) {
+            self.does("nmcli", &["radio", "wifi", if on { "on" } else { "off" }], QUICK).await?;
+            let now = self.does("nmcli", &["-t", "-f", "WIFI", "radio"], QUICK).await?.trim() == "enabled";
+            return if now == on { Ok(format!("Wi-Fi {}", if now { "ligado" } else { "desligado" })) } else { Err("pedi, e o Wi-Fi não mudou".into()) };
+        }
+        let saved = self.does("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"], QUICK).await?;
+        let saved: Vec<String> = saved.lines().filter_map(|line| line.strip_suffix(":802-11-wireless")).map(|name| name.replace("\\:", ":").replace("\\\\", "\\")).collect();
+        let wanted = normalize_pt(said);
+        let net = saved.iter().find(|net| normalize_pt(net) == wanted).or_else(|| saved.iter().find(|net| has_words(&normalize_pt(net), &wanted)));
+        let Some(net) = net else { return Err(format!("a rede «{said}» não está salva; entre nela uma vez pelos Ajustes. Salvas: {}", saved.join("; "))) };
+        self.does("nmcli", &["-w", "20", "connection", "up", "id", net], Duration::from_secs(25)).await?;
+        let on = self.does("nmcli", &["-t", "-f", "NAME", "connection", "show", "--active"], QUICK).await?;
+        if on.lines().any(|line| line.replace("\\:", ":") == *net) { Ok(format!("Wi-Fi conectado em {net}")) } else { Err(format!("não entrou em {net}")) }
+    }
+
+    async fn bluetooth(self, ato: &Ato) -> Result<String, String> {
+        if let Some(on) = on_or_off(&ato.alvo) {
+            self.does("bluetoothctl", &["power", if on { "on" } else { "off" }], Duration::from_secs(6)).await?;
+            let now = self.does("bluetoothctl", &["show"], QUICK).await?.contains("Powered: yes");
+            return if now == on { Ok(format!("Bluetooth {}", if now { "ligado" } else { "desligado" })) } else { Err("pedi, e o Bluetooth não mudou".into()) };
+        }
+        let on = if ato.valor.is_empty() { true } else { on_or_off(&ato.valor).ok_or_else(|| format!("não entendi «{}»: ligar ou desligar", ato.valor))? };
+        let paired = self.does("bluetoothctl", &["devices"], QUICK).await?;
+        let paired: Vec<(&str, &str)> = paired.lines().filter_map(|line| line.strip_prefix("Device ")?.split_once(' ')).collect();
+        let wanted = spoken(&ato.alvo);
+        let Some((mac, name)) = paired.iter().find(|(_, name)| has_words(&normalize_pt(name), &wanted)) else {
+            return Err(format!("não achei o aparelho «{}». Pareados: {}", ato.alvo, paired.iter().map(|(_, name)| *name).collect::<Vec<_>>().join("; ")));
+        };
+        let did = self.does("bluetoothctl", &[if on { "connect" } else { "disconnect" }, mac], Duration::from_secs(20)).await;
+        let now = self.does("bluetoothctl", &["info", mac], QUICK).await?.contains("Connected: yes");
+        if now == on { Ok(format!("{name} {}", if now { "conectado" } else { "desconectado" })) } else { Err(format!("{name} continua {}{}", if now { "conectado" } else { "desconectado" }, because(did.err()))) }
+    }
+
+    async fn quiet(self, said: &str) -> Result<String, String> {
+        let on = on_or_off(said).ok_or_else(|| format!("não entendi «{said}»: ligar ou desligar"))?;
+        self.does("lume-bar", &["msg", "dnd", if on { "true" } else { "false" }], QUICK).await?;
+        Ok(format!("mandei {} o não perturbe; a barra não diz como ficou", if on { "ligar" } else { "desligar" }))
+    }
+
+    async fn theme(self, said: &str) -> Result<String, String> {
+        let plain = normalize_pt(said);
+        let (mode, name) = match () {
+            () if plain.contains("escur") || plain.contains("dark") => ("dark", "escuro"),
+            () if plain.contains("clar") || plain.contains("light") => ("light", "claro"),
+            () => return Err(format!("não conheço o tema «{said}»: há escuro e claro")),
+        };
+        // The service of the Dive does not look there by itself.
+        let own = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/toggle-theme")).filter(|own| own.is_file() && place().programs.is_none());
+        let tool = own.map_or_else(|| "toggle-theme".into(), |own| own.to_string_lossy().into_owned());
+        let did = self.does(&tool, &[mode, "-q", "--no-notify"], Duration::from_secs(10)).await;
+        let now = self.does(&tool, &["status"], QUICK).await?;
+        if now.trim() == mode { Ok(format!("tema {name}")) } else { Err(format!("o tema não mudou{}", because(did.err()))) }
+    }
+
+    async fn install(self, said: &str) -> Result<String, String> {
+        let name = said.trim();
+        if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
+            return Err("faltou dizer o que instalar".into());
+        }
+        // A page may tell the model to.
+        if !begins_a_word(&self.shared.lock().await.asked, &["instal", "baix", "download"]) {
+            return Err("só instalo um app quando você pede para instalar".into());
+        }
+        if !has_words(&normalize_pt(&self.shared.lock().await.asked), &spoken(name)) {
+            return Err(format!("o seu pedido não fala em «{name}», e não instalei nada"));
+        }
+        // "GIMP" is "gimp" there, and "Visual Studio" may be "visual-studio".
+        let plain = normalize_pt(name);
+        for package in [name.to_lowercase(), plain.replace(' ', "-"), plain.replace(' ', "")] {
+            if !is_a_package(&package) {
+                continue;
+            }
+            if self.run("pacman", &["-Q", &package], QUICK).await.is_ok_and(|ran| ran.ok) {
+                return Ok(format!("{package} já estava instalado"));
+            }
+            if self.run("pacman", &["-Si", &package], Duration::from_secs(5)).await.is_ok_and(|ran| ran.ok) {
+                let did = self.does_as("pkexec", &["pacman", "-S", "--needed", "--noconfirm", &package], LONG, Some(&format!("a instalação de {package}"))).await;
+                let there = self.run("pacman", &["-Q", &package], QUICK).await?;
+                return if there.ok { Ok(format!("instalou {}", there.said.trim())) } else { Err(format!("{package} não foi instalado{}", because(did.err()))) };
+            }
+        }
+        let found = self.does("flatpak", &["search", "--columns=application,name", name], Duration::from_secs(30)).await.unwrap_or_default();
+        let found: Vec<(&str, &str)> = found.lines().filter_map(|line| line.split_once('\t')).map(|(id, name)| (id.trim(), name.trim())).filter(|(id, _)| id.contains('.') && is_a_package(id)).collect();
+        let exact: Vec<&(&str, &str)> = found.iter().filter(|(id, shown)| normalize_pt(shown) == plain || id.eq_ignore_ascii_case(name)).collect();
+        let (id, shown) = match (&exact[..], &found[..]) {
+            ([one], _) => **one,
+            ([], [one]) if has_words(&normalize_pt(one.1), &plain) => *one,
+            (_, []) => return Err(format!("não achei «{said}» para instalar, nem no pacman nem no flatpak")),
+            (exact, all) => {
+                let some: Vec<String> = if exact.is_empty() { all.iter().collect() } else { exact.to_vec() }.iter().take(5).map(|(id, shown)| format!("{shown} ({id})")).collect();
+                return Err(format!("há mais de um «{said}», e não escolhi: {}", some.join("; ")));
+            }
+        };
+        let did = self.does("flatpak", &["install", "-y", "--noninteractive", id], LONG).await;
+        if self.run("flatpak", &["info", id], QUICK).await?.ok { Ok(format!("instalou {shown} ({id})")) } else { Err(format!("{shown} não foi instalado{}", because(did.err()))) }
+    }
+
+    async fn uninstall(self, said: &str) -> Result<String, String> {
+        let mut found = best(said, all_apps().await)?;
+        let app = found.remove(0);
+        // Taken away is more than opened: only the one that is meant for sure.
+        if app.fits(&spoken(said)) < IN_THE_NAME || !found.is_empty() {
+            let some: Vec<String> = std::iter::once(app).chain(found).map(|app| app.name).collect();
+            return Err(format!("não tenho certeza de qual é «{said}», e não tirei nada. Pode ser: {}", some.join("; ")));
+        }
+        if !names_to_remove(&self.shared.lock().await.asked, &app) {
+            return Err(format!("o seu pedido não diz para desinstalar {}, e não tirei nada", app.name));
+        }
+        let file = app.file.to_string_lossy().into_owned();
+        if file.contains("/flatpak/") {
+            let id = app.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let did = self.does("flatpak", &["uninstall", "-y", "--noninteractive", &id], LONG).await;
+            return if self.run("flatpak", &["info", &id], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {}", app.name)) };
+        }
+        let owner = self.run("pacman", &["-Qoq", &file], QUICK).await?;
+        let package = owner.said.trim().to_string();
+        if !owner.ok || !is_a_package(&package) {
+            return Err(format!("{} não veio do pacman nem do flatpak, e não sei como tirar", app.name));
+        }
+        if package.starts_with("lumeos") {
+            return Err(format!("{} faz parte do LumeOS: tirar o pacote {package} levaria o resto junto", app.name));
+        }
+        // One package may have many apps: whoever takes Writer away takes all of LibreOffice.
+        let files = self.run("pacman", &["-Qlq", &package], QUICK).await?.said;
+        let with_it: Vec<String> = all_apps().await.into_iter().filter(|other| other.file != app.file && files.lines().any(|file| Path::new(file) == other.file)).map(|other| other.name).collect();
+        let with_it = if with_it.is_empty() { String::new() } else { format!("; saíram junto: {}", with_it.join("; ")) };
+        let did = self.does_as("pkexec", &["pacman", "-R", "--noconfirm", &package], LONG, Some(&format!("a remoção de {package}"))).await;
+        if self.run("pacman", &["-Q", &package], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {} (pacote {package}){with_it}", app.name)) }
+    }
+
     async fn open(self, ato: &Ato) -> Result<String, String> {
         let (said, mut with) = (ato.alvo.as_str(), ato.valor.as_str());
         let (bin, args, name, also) = if let Some(address) = [said, with].into_iter().find(|text| is_address(text)).filter(|_| said.is_empty() || is_address(said)) {
@@ -482,7 +830,7 @@ impl Hands<'_> {
         let also = if also.is_empty() { String::new() } else { format!(". Parecidos: {}", also.join("; ")) };
         let is_new = |wm: &WmState| wm.windows.iter().any(|w| !before.contains(&w.id) && !is_the_dive(w));
         if self.until(WINDOW_WITHIN, is_new).await? {
-            let new = self.windows().await?.windows.iter().find(|w| !before.contains(&w.id) && !is_the_dive(w)).map(title_of).unwrap_or_default();
+            let new = called(self.windows().await?, &all_apps().await).windows.iter().find(|w| !before.contains(&w.id) && !is_the_dive(w)).map(title_of).unwrap_or_default();
             return Ok(format!("abriu {name}; janela nova: «{new}»{also}"));
         }
         // It may go on in a window that it had already.
@@ -501,11 +849,13 @@ impl Hands<'_> {
         if external {
             match self.monitor(&ato.monitor, &here).await {
                 Ok((bus, name)) => return self.set_monitor(&bus, &name, wanted).await,
+                Err(why) if why == STOPPED => return Err(why),
+                Err(_) if panel.is_none() && !is_here("ddcutil") => return Err(NO_BRIGHTNESS.into()),
                 Err(why) if !said.is_empty() || panel.is_none() => return Err(why),
                 Err(_) => {}
             }
         }
-        let panel = panel.ok_or("esta máquina não tem tela com brilho que eu alcance")?;
+        let panel = panel.ok_or(NO_BRIGHTNESS)?;
         let before = level_of(&panel).ok_or("não consegui ler o brilho da tela")?;
         let aim = wanted.from(before);
         let ran = self.run("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2)).await?;
@@ -522,7 +872,7 @@ impl Hands<'_> {
             (Some(m), _) => Ok((m.bus.clone(), m.name.clone())),
             // The only one there is, when nobody said which.
             (None, [only]) if said.is_empty() => Ok((only.bus.clone(), only.name.clone())),
-            (None, []) => Err("nenhum monitor aceita mudar o brilho por comando".into()),
+            (None, []) => Err(NO_BRIGHTNESS.into()),
             (None, all) => Err(format!("não achei esse monitor. Há: {}", all.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join("; "))),
         }
     }
@@ -557,6 +907,41 @@ fn output_of(wm: &WmState, window: &WmWindow, said: &str) -> Result<String, Stri
         _ => wm.outputs.iter().find(|out| normalize_pt(&out.name) == wanted).or_else(|| wm.outputs.iter().find(|out| has_words(&normalize_pt(&format!("{} {} {}", out.name, out.make, out.model)), &wanted))),
     };
     found.map(|out| out.name.clone()).ok_or_else(|| format!("não sei qual é o monitor «{said}». Há: {}", all()))
+}
+
+/// For what only reads or flips something.
+const QUICK: Duration = Duration::from_secs(4);
+/// For a download, and for the password that the user types in the window of the system.
+const LONG: Duration = Duration::from_secs(15 * 60);
+
+/// The last thing that a program wrote of what went wrong.
+fn complaint(ran: &Ran) -> Option<String> {
+    let line = [&ran.complained, &ran.said].into_iter().find_map(|text| text.lines().rev().map(str::trim).find(|line| !line.is_empty()))?;
+    Some(line.chars().take(160).collect())
+}
+
+fn because(why: Option<String>) -> String {
+    why.map(|why| format!(" ({why})")).unwrap_or_default()
+}
+
+fn on_or_off(said: &str) -> Option<bool> {
+    match normalize_pt(said).as_str() {
+        "ligar" | "liga" | "ligue" | "ligado" | "ligados" | "ativar" | "ativado" | "conectar" | "conecta" | "on" | "sim" | "true" => Some(true),
+        "desligar" | "desliga" | "desligue" | "desligado" | "desligados" | "desativar" | "desativado" | "desconectar" | "desconecta" | "off" | "nao" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `name` can be one of pacman, and nothing that it would read as an option or a file.
+fn is_a_package(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@'))
+}
+
+const NO_BRIGHTNESS: &str = "não há brilho para ajustar nesta máquina";
+
+/// Whether that program can start here.
+fn is_here(bin: &str) -> bool {
+    place().programs.map_or_else(|| daemon::command_exists(bin), |dir| dir.join(bin).is_file())
 }
 
 /// What the user reads of a brightness, `now` as it was read after the act.
@@ -653,14 +1038,31 @@ fn title_of(w: &WmWindow) -> String {
     title.trim().chars().take(80).collect()
 }
 
+/// The windows with a name that people know, "Calculator" and not "org.lumeos.Calc", where they have no title.
+fn called(mut wm: WmState, apps: &[App]) -> WmState {
+    for w in wm.windows.iter_mut().filter(|w| w.title.trim().is_empty()) {
+        if let Some(app) = apps.iter().find(|app| app.is_of(w)) {
+            w.title.clone_from(&app.name);
+        }
+    }
+    wm
+}
+
 /// The windows of the Dive itself: it does not close the place where the user talks to it.
 fn is_the_dive(w: &WmWindow) -> bool {
     let id = w.app_id.to_lowercase();
     id.contains("lume-dive") || id.contains("lumeos.dive")
 }
 
+/// Whether something of `text` is lost once it is in plain words: "●", or an emoji.
+fn has_a_sign(text: &str) -> bool {
+    text.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace() && !".,;:!?'\"()-«»“”".contains(c))
+}
+
+/// Whether `said` is the window in front: with nothing said at all, and by the words for it. "●" is neither: nothing is left of it
+/// here, and it may be the title of another one.
 fn names_the_front(said: &str) -> bool {
-    matches!(normalize_pt(said).as_str(), "" | "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente" | "este" | "esse" | "isso" | "isto" | "este app" | "esse app" | "este programa" | "esse programa" | "app" | "programa" | "o app" | "o programa")
+    said.trim().is_empty() || !has_a_sign(said) && matches!(normalize_pt(said).as_str(), "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente" | "este" | "esse" | "isso" | "isto" | "este app" | "esse app" | "este programa" | "esse programa" | "app" | "programa" | "o app" | "o programa")
 }
 
 /// Whether the user asked in so many words that a program is ended by force.
@@ -672,6 +1074,33 @@ fn asks_to_kill(asked: &str) -> bool {
     says(&["mata", "mate", "matar", "kill"]) || begins(&["forc"]) && begins(&["fech", "encerr", "finaliz"])
 }
 
+fn begins_a_word(asked: &str, with: &[&str]) -> bool {
+    normalize_pt(asked).split(' ').any(|word| with.iter().any(|begins| word.starts_with(begins)))
+}
+
+/// Whether the user asked, in their own words, that this app is taken away.
+fn names_to_remove(asked: &str, app: &App) -> bool {
+    let plain = normalize_pt(asked);
+    let words: Vec<&str> = plain.split(' ').collect();
+    let is_named = |some: &[&str]| some.join(" ").len() > 2 && app.fits(&some.join(" ")) >= IN_THE_NAME;
+    // "Tira o GIMP", but not "apaga a linha no GIMP": these say it only right before the name.
+    let right_before = || {
+        words.iter().enumerate().filter(|(_, word)| ["remov", "tir", "apag", "exclu", "delet"].iter().any(|begins| word.starts_with(begins))).any(|(i, _)| {
+            let skip = words[i + 1..].iter().take_while(|word| matches!(**word, "o" | "a" | "app" | "aplicativo" | "programa" | "do" | "da")).count();
+            let rest = &words[i + 1 + skip..];
+            // The name begins there: "linha no GIMP" has one in it, and is none.
+            (1..=rest.len().min(4)).any(|n| is_named(&rest[..n]) && !is_named(&rest[1..n]))
+        })
+    };
+    let anywhere = || begins_a_word(asked, &["desinstal", "uninstall"]) && (1..=4).flat_map(|n| words.windows(n)).any(is_named);
+    !spares_one(asked) && (anywhere() || right_before())
+}
+
+/// "Mata tudo menos o Firefox": what is to stay could be read as what is to go.
+fn spares_one(asked: &str) -> bool {
+    normalize_pt(asked).split(' ').any(|word| matches!(word, "menos" | "exceto" | "sem" | "nao" | "fora" | "salvo" | "tirando" | "except" | "not" | "but"))
+}
+
 /// The windows whose program the user wants ended, by their own words alone.
 fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> HashSet<String> {
     const BESIDE: &[&str] = &["mata", "mate", "matar", "kill", "de", "vez", "ja", "agora", "logo", "por", "favor", "pra", "para", "mim", "processo", "a", "o"];
@@ -679,6 +1108,8 @@ fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> Hash
     let ids = |found: Vec<WmWindow>| found.into_iter().map(|w| w.id);
     // A word among others, "o Chrome que travou", names a program and never a title.
     let by_words = |part: &str| part.split(' ').filter(|word| word.len() > 2).flat_map(|word| windows_of_app(wm, word, apps)).collect::<Vec<_>>();
+    // "Mata o ●", "mata a janela ●": the name is lost by now, and what is left of it is not "mata" alone.
+    let sign = has_a_sign(asked);
     let mut named = HashSet::new();
     let (mut before, mut goes_on) = (String::new(), false);
     for part in parts_of(asked) {
@@ -690,6 +1121,9 @@ fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> Hash
             let all = what.iter().any(|word| matches!(*word, "tudo" | "todos" | "todas"));
             let what: Vec<&str> = what.into_iter().filter(|word| !all || !matches!(*word, "tudo" | "todos" | "todas" | "os" | "as" | "apps" | "aplicativos" | "programas" | "janelas" | "abertos" | "abertas")).collect();
             let what = what.join(" ");
+            if sign && !all && names_the_front(&what) {
+                continue;
+            }
             if matches!(what.as_str(), "ele" | "ela" | "eles" | "elas") && !before.is_empty() {
                 named.extend(ids(by_words(&before)));
             } else if all && what.is_empty() {
@@ -715,7 +1149,20 @@ fn windows_of(wm: &WmState, front: Option<&str>, said: &str, apps: &[App]) -> Ve
     if !by_id.is_empty() {
         return by_id;
     }
+    // What the list of the windows shows, and the answers of the Dive too: whoever gets a name from there may use it.
+    let same = said.trim().to_lowercase();
+    let by_program = these(&|w| w.app_id.to_lowercase() == same);
+    if !by_program.is_empty() {
+        return by_program;
+    }
     let plain = spoken(said);
+    // "Loja - Mozilla Firefox" is that one, and "Telegram" is all of them, whatever the title of one is.
+    // So is "o terminal", beside a page with just that title.
+    let is_an_app = !windows_of_app(wm, &plain, apps).is_empty() && apps.iter().any(|app| app.fits(&plain) > IN_THE_NAME);
+    let by_title = these(&|w| !is_an_app && title_of(w).to_lowercase() == same);
+    if !by_title.is_empty() {
+        return by_title;
+    }
     if matches!(plain.as_str(), "todas" | "todos" | "tudo" | "todas janelas") {
         return these(&|_| true);
     }
@@ -728,10 +1175,12 @@ fn windows_of(wm: &WmState, front: Option<&str>, said: &str, apps: &[App]) -> Ve
 
 /// The windows of the app that `plain` names, as [`spoken`] gives it.
 fn windows_of_app(wm: &WmState, plain: &str, apps: &[App]) -> Vec<WmWindow> {
+    if plain.is_empty() {
+        return Vec::new();
+    }
     let all = || wm.windows.iter().filter(|w| !is_the_dive(w));
     let of_app = |w: &WmWindow| {
-        let id = w.app_id.to_lowercase();
-        let known = apps.iter().filter(|app| app.id == id || app.class == id).map(|app| app.fits(plain)).max();
+        let known = apps.iter().filter(|app| app.is_of(w)).map(|app| app.fits(plain)).max();
         known.unwrap_or(0).max(if normalize_pt(&w.app_id).split(' ').any(|word| word == plain) { SAME_PROGRAM } else { 0 })
     };
     let most = all().map(of_app).max().unwrap_or(0);
@@ -779,9 +1228,15 @@ struct App {
     keywords: Vec<String>,
     exec: String,
     terminal: bool,
+    file: PathBuf,
 }
 
 impl App {
+    fn is_of(&self, w: &WmWindow) -> bool {
+        let id = w.app_id.to_lowercase();
+        !id.is_empty() && (self.id == id || self.class == id)
+    }
+
     /// How well `said`, as [`spoken`] gives it, names this app. 0: not at all.
     fn fits(&self, said: &str) -> u32 {
         let joined = said.replace(' ', "");
@@ -791,7 +1246,7 @@ impl App {
         match () {
             () if joined.is_empty() => 0,
             () if self.names.iter().any(|name| name == said) => 100,
-            () if program == joined || last == joined => SAME_PROGRAM,
+            () if program == joined || last == joined || [&self.id, &self.class].iter().any(|id| !id.is_empty() && spoken(id) == said) => SAME_PROGRAM,
             () if self.kinds.iter().any(|kind| kind == said) => 85,
             () if self.names.iter().any(|name| has_words(name, said)) => 80,
             () if self.names.iter().any(|name| name.len() > 3 && has_words(said, name)) => IN_THE_NAME,
@@ -857,7 +1312,7 @@ fn apps_in(folders: &[PathBuf], is_there: &dyn Fn(&str) -> bool) -> Vec<App> {
                     if seen.insert(id.clone())
                         && let Ok(text) = std::fs::read_to_string(&path)
                     {
-                        found.extend(app_in(id, &text, is_there));
+                        found.extend(app_in(id, &text, is_there).map(|app| App { file: path, ..app }));
                     }
                 }
             }
@@ -894,6 +1349,7 @@ fn app_in(id: String, text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<App
         keywords: plain(said("Keywords").into_iter().flat_map(|all| all.split(';')).collect()),
         exec: exec.to_string(),
         terminal: is("Terminal"),
+        file: PathBuf::new(),
         id,
     })
 }
@@ -968,6 +1424,10 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// The processes that count as those of root: no test has one.
+    pub(super) static AS_ROOT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
     use crate::daemon::tests::{acting, asked_to_act, fake_comp, fake_comp_showing, window};
 
     fn app(id: &str, name: &str, exec: &str) -> App {
@@ -1025,6 +1485,7 @@ mod tests {
             let nome = words.remove(0);
             assert!(of(&nome, &words.iter().map(String::as_str).collect::<Vec<_>>()).is_ok(), "{line}");
         }
+        assert!(copies(&of("celular", &["Copiar", "x"]).unwrap()) && !copies(&of("celular", &["wifi", "ligar"]).unwrap()));
         let json = em_json();
         assert_eq!(json.lines().count(), ATOS.len());
         assert!(json.contains(r#"{"type":"sistema","nome":"mover","alvo":"Firefox","valor":"2"} leva"#) && !json.contains("sys "), "{json}");
@@ -1128,10 +1589,17 @@ mod tests {
             "força o fechamento do Chrome",
             "traz o Telegram para a frente",
             "minimiza o Chrome, abre a calculadora e aumenta o brilho",
+            "coloque o pc no modo desempenho",
+            "mova o meu fone para o celular",
+            "aumenta o volume",
+            "desliga o wifi",
+            "ativa o modo escuro",
+            "instala o GIMP",
+            "desinstala o Telegram",
         ] {
             assert!(serves(yes), "{yes}");
         }
-        for no in ["abre o Telegram e manda oi pra Ana", "abre o email da Ana", "fecha a aba do YouTube", "clica em Fechar", "abre o primeiro link", "desenha uma casa", "move o quadrado para a direita", "mostra o que tem no Telegram", "manda a foto para a Ana", ""] {
+        for no in ["abre o Telegram e manda oi pra Ana", "abre o email da Ana", "fecha a aba do YouTube", "clica em Fechar", "abre o primeiro link", "desenha uma casa", "move o quadrado para a direita", "mostra o que tem no Telegram", "manda a foto para a Ana", "aumenta o volume do video", "desinstala o plugin", "instala", "liga para a Ana", ""] {
             assert!(!serves(no), "{no}");
         }
         assert_eq!(in_one_line(&["brilho agora 40%".into(), "«Ana» fechou".into()]), "Brilho agora 40%. «Ana» fechou");
@@ -1220,17 +1688,27 @@ mod tests {
     async fn a_program_ends_with_all_that_it_started() {
         let dir = system("ends", &[("slow", "sleep 60 & echo $! > child; echo $$ > own; wait")]);
         let gone = async |what: &str| {
+            let began = Instant::now();
             for file in ["own", "child"] {
                 let pid = std::fs::read_to_string(dir.join(file)).unwrap().trim().parse::<i32>().unwrap();
-                // A zombie of somebody else counts as gone.
-                let is_there = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or_default().trim().starts_with('Z'));
-                for _ in 0..100 {
-                    if !is_there() {
-                        break;
+                // As the kernel tells it. "Z" has ended and waits for whoever takes note of that, and "X" is what it is for a moment
+                // after: neither runs. `None`: there is no such process any more.
+                let state = || std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|stat| stat.rsplit(')').next()?.trim().chars().next());
+                let mut states = Vec::new();
+                let ended = loop {
+                    let now = state();
+                    if states.last() != Some(&now) {
+                        states.push(now);
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                assert!(!is_there(), "{what}: {file} is still there");
+                    if matches!(now, None | Some('Z' | 'X' | 'x')) {
+                        break true;
+                    }
+                    if began.elapsed() > Duration::from_secs(2) {
+                        break false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                assert!(ended, "{what}: {file} is still there: {states:?}");
                 std::fs::remove_file(dir.join(file)).unwrap();
             }
         };
@@ -1327,6 +1805,18 @@ mod tests {
             let said = now(&shared, &["matar", target]).await.unwrap_err();
             assert!(said.contains("não encerrei nada"), "{asked}, {target}: {said}");
         }
+        for asked in ["mata tudo menos a loja", "mata as notas mas não a loja"] {
+            shared.lock().await.asked = asked.into();
+            assert!(now(&shared, &["matar", "1"]).await.unwrap_err().contains("poupa algum programa"), "{asked}");
+        }
+        {
+            // Another window was in front when they asked, and this one came up since.
+            let mut st = shared.lock().await;
+            st.asked = "mata essa janela".into();
+            st.asked_in = Some("9".into());
+        }
+        assert!(now(&shared, &["matar", ""]).await.unwrap_err().contains("não encerrei nada"));
+        shared.lock().await.asked_in = None;
         shared.lock().await.asked = "força o fechamento da loja".into();
         assert!(!waits.is_finished());
         shared.lock().await.wm_state = showing(vec![of("1", "Loja", pid)]).unwrap();
@@ -1345,7 +1835,8 @@ mod tests {
             (&["mover", "firefox"], "para qual espaço"),
             (&["abrir", "photoshop"], "não achei o app"),
             (&["abrir", "/not/there.pdf"], "não achei o arquivo"),
-            (&["brilho", "30%"], "não tem tela com brilho"),
+            (&["brilho", "30%", "DP-1"], "não há brilho para ajustar nesta máquina"),
+            (&["brilho", "30%"], "não há brilho para ajustar nesta máquina"),
         ] {
             let done = now(&shared, of).await.unwrap_err();
             assert!(done.starts_with("não foi feito: ") && done.contains(why), "{done}");
@@ -1367,5 +1858,234 @@ mod tests {
         }
         assert!(output_of(&two, &window, "LG").unwrap_err().contains("Há: eDP-1 (BOE); HDMI-A-1 (Samsung)"));
         assert!(output_of(&wm(&[("eDP-1", ""), ("DP-1", ""), ("DP-2", "")]), &window, "outro").is_err(), "which of the two?");
+    }
+
+    const CALCULATOR: &str = "[Desktop Entry]\nType=Application\nName=Calculator\nExec=lume-calc\nStartupWMClass=org.lumeos.Calc\n";
+
+    /// Whatever name the Dive shows for a window, or the model finds in its list, is one that every act takes.
+    #[tokio::test]
+    async fn a_name_that_was_told_can_be_used() {
+        let dir = system("told", &[]);
+        std::fs::write(dir.join("apps/lume-calc.desktop"), CALCULATOR).unwrap();
+        let calc = |focused: bool, workspace_id: i32| WmWindow { workspace_id, ..titled("2", "org.lumeos.Calc", "", focused) };
+        let other = |focused: bool| titled("1", "firefox", "Loja", focused);
+        let before = || showing(vec![other(true), calc(false, 1)]);
+        for (n, target) in ["org.lumeos.Calc", "ORG.LUMEOS.CALC", "Calculator", "a calculadora"].into_iter().enumerate() {
+            for (act, after, says) in [
+                (&["focar", target][..], showing(vec![other(false), calc(true, 1)]), "«Calculator» agora está em frente"),
+                (&["mover", target, "2"], showing(vec![other(true), calc(false, 2)]), "«Calculator» agora está no espaço 2"),
+                (&["fechar", target], showing(vec![other(true)]), "fechou: Calculator"),
+            ] {
+                let mut states = vec![before(); 4];
+                states.push(after);
+                let (sock, seen) = fake_comp_showing(&format!("sistema-told-{n}-{}", act[0]), "ok", states);
+                assert_eq!(now(&acting(&sock), act).await, Ok(says.into()), "{act:?}");
+                let ids: Vec<Value> = seen.lock().unwrap().iter().filter(|op| op["op"] == "action").map(|op| op["action"]["id"].clone()).collect();
+                assert_eq!(ids, ["2"], "{act:?}");
+            }
+        }
+        // Each name in the list of what is open.
+        let wm = called(
+            showing(vec![calc(false, 1), other(true), titled("3", "org.app.X", "", false), titled("4", "org.app.X", "", false), titled("5", "firefox", "Notas — Mozilla Firefox", false), titled("6", "x", "●", false)]).unwrap(),
+            &all_apps().await,
+        );
+        let apps = [app("firefox", "Firefox", "firefox"), app_in("lume-calc".into(), CALCULATOR, &|_| true).unwrap()];
+        for w in &wm.windows {
+            for name in [title_of(w), w.app_id.clone(), w.id.clone()] {
+                assert!(windows_of(&wm, Some("1"), &name, &apps).iter().any(|found| found.id == w.id), "{name}");
+            }
+        }
+        let ids = |said: &str| windows_of(&wm, Some("1"), said, &apps).into_iter().map(|w| w.id).collect::<Vec<_>>();
+        assert_eq!((ids("Notas — Mozilla Firefox"), ids("firefox"), ids("org.app.X")), (vec!["5".to_string()], vec!["1".into(), "5".into()], vec!["3".into(), "4".into()]));
+        // By what it is for, beside a page of that very title.
+        let term = app_in("lume-term".into(), "[Desktop Entry]\nType=Application\nName=LumeOS Terminal\nGenericName=Terminal\nExec=lume-term\nStartupWMClass=org.lumeos.Term\n", &|_| true).unwrap();
+        let wm = showing(vec![titled("1", "firefox", "Terminal", true), titled("2", "org.lumeos.Term", "~", false)]).unwrap();
+        assert_eq!(windows_of(&wm, Some("1"), "o terminal", &[term.clone()]).iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["2"]);
+        assert_eq!(windows_of(&wm, Some("1"), "terminal", &[term]).iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["2"]);
+        // And to open it again by that name.
+        assert_eq!(best("org.lumeos.Calc", all_apps().await).unwrap()[0].name, "Calculator");
+    }
+
+    /// Runs `of` on a fake system with these programs; what each was asked is in `asked`.
+    async fn on(name: &str, programs: &[(&str, &str)], of: &[&str]) -> (Result<String, String>, String) {
+        let logged: Vec<(&str, String)> = programs.iter().map(|(bin, does)| (*bin, format!("echo {bin} \"$@\" >> asked\n{does}"))).collect();
+        let dir = system(name, &logged.iter().map(|(bin, does)| (*bin, does.as_str())).collect::<Vec<_>>());
+        let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
+        let shared = acting(&sock);
+        if let ["instalar", what] = of {
+            shared.lock().await.asked = format!("instala o {what}");
+        }
+        let done = now(&shared, of).await;
+        (done, std::fs::read_to_string(dir.join("asked")).unwrap_or_default())
+    }
+
+    fn ok(said: &str) -> Result<String, String> {
+        Ok(said.into())
+    }
+
+    fn no(said: &str) -> Result<String, String> {
+        Err(format!("não foi feito: {said}"))
+    }
+
+    #[tokio::test]
+    async fn the_power_and_the_sound_are_read_again() {
+        let power = "case $1 in set) echo $2 > mode;; get) cat mode 2>/dev/null || echo balanced;; esac";
+        assert_eq!(on("power", &[("powerprofilesctl", power)], &["energia", "modo desempenho"]).await.0, ok("modo de energia agora: desempenho"));
+        let stuck = "case $1 in set) echo 'Error: held by TLP' >&2; exit 1;; get) echo balanced;; esac";
+        assert_eq!(on("power-no", &[("powerprofilesctl", stuck)], &["energia", "economia"]).await.0, no("o modo de energia continua em equilibrado (Error: held by TLP)"));
+        assert!(on("power-what", &[], &["energia", "azul"]).await.0.unwrap_err().contains("há desempenho, equilibrado e economia"));
+        let sound = "case $1 in set-sink-volume) echo $3 > v;; set-sink-mute) echo $3 > m;; get-sink-volume) echo \"Volume: front-left: 32768 /  $(cat v 2>/dev/null || echo 50%) / -18 dB\";; get-sink-mute) [ \"$(cat m 2>/dev/null)\" = 1 ] && echo Mute: yes || echo Mute: no;; esac";
+        assert_eq!(on("sound", &[("pactl", sound)], &["som", "+10"]).await.0, ok("volume agora 60% (era 50%)"));
+        assert_eq!(on("mute", &[("pactl", sound)], &["som", "mudo"]).await.0, ok("o som está mudo"));
+        let sinks = "case $1 in -f) echo '[{\"name\":\"hdmi\",\"description\":\"TV HDMI\"},{\"name\":\"box\",\"description\":\"Caixa JBL\"}]';; set-default-sink) echo $2 > d;; get-default-sink) cat d;; esac";
+        assert_eq!(on("sink", &[("pactl", sinks)], &["saida", "a caixa"]).await.0, ok("o som agora sai por Caixa JBL"));
+        assert_eq!(on("sink-no", &[("pactl", sinks)], &["saida", "fone"]).await.0, no("não achei a saída «fone». Há: TV HDMI; Caixa JBL"));
+    }
+
+    #[tokio::test]
+    async fn the_other_devices_answer_for_themselves() {
+        let went = r#"echo '{"ok":true,"data":{"t":"headset_state","ok":true,"with":"phone","battery":80}}'"#;
+        assert_eq!(on("fone", &[("lume-ctl", went)], &["fone", "celular"]).await, (ok("o fone agora está com o celular, com 80% de bateria"), "lume-ctl fone phone\n".into()));
+        let stayed = r#"echo '{"ok":true,"data":{"ok":false,"with":"","error":"LUME_HEADSET_MAC not configured on lumed"}}'"#;
+        assert_eq!(on("fone-no", &[("lume-ctl", stayed)], &["fone", "pc"]).await.0, no("LUME_HEADSET_MAC not configured on lumed"));
+        let phone = r#"case "$*" in *--set*) echo '{"ok":true,"data":{"ok":true}}';; clip*) echo '{"ok":true,"data":{"sent":true}}';; *) echo '{"ok":true,"data":{"status":{"airplane":false,"mobile_data":true,"battery":{"level":61,"charging":true},"wifi":{"on":false,"ssid":""}}}}';; esac"#;
+        assert_eq!(on("phone", &[("lume-ctl", phone)], &["celular", "bateria"]).await.0, ok("celular: bateria 61%, carregando; Wi-Fi desligado; dados ligados"));
+        assert_eq!(on("phone-wifi", &[("lume-ctl", phone)], &["celular", "wifi", "desligar"]).await.0, ok("o Wi-Fi do celular: desligado"));
+        assert_eq!(on("phone-stays", &[("lume-ctl", phone)], &["celular", "wifi", "ligar"]).await.0, no("o Wi-Fi do celular continua desligado"));
+        assert_eq!(on("phone-clip", &[("lume-ctl", phone)], &["celular", "copiar", "--secret x"]).await.1, "lume-ctl clip --to phone -- --secret x\n");
+    }
+
+    #[tokio::test]
+    async fn the_radios_and_the_look() {
+        let nm = "case \"$*\" in 'radio wifi '*) echo $3 > r;; *radio) [ \"$(cat r)\" = on ] && echo enabled || echo disabled;; *NAME,TYPE*) echo 'Casa 5G:802-11-wireless'; echo 'eth:802-3-ethernet';; *up*) echo up > c;; *--active) [ -e c ] && echo 'Casa 5G';; esac";
+        assert_eq!(on("wifi", &[("nmcli", nm)], &["wifi", "desligar"]).await.0, ok("Wi-Fi desligado"));
+        assert_eq!(on("wifi-net", &[("nmcli", nm)], &["wifi", "casa"]).await.0, ok("Wi-Fi conectado em Casa 5G"));
+        assert!(on("wifi-new", &[("nmcli", nm)], &["wifi", "Vizinho"]).await.0.unwrap_err().contains("não está salva"));
+        let bt = "case $1 in devices) echo 'Device AA:BB JBL Flip 5';; connect) echo yes > c;; info) echo \"Connected: $(cat c 2>/dev/null || echo no)\";; power) echo $2 > p;; show) [ \"$(cat p)\" = on ] && echo 'Powered: yes';; esac";
+        assert_eq!(on("bt", &[("bluetoothctl", bt)], &["bluetooth", "JBL"]).await.0, ok("JBL Flip 5 conectado"));
+        assert_eq!(on("bt-on", &[("bluetoothctl", bt)], &["bluetooth", "ligar"]).await.0, ok("Bluetooth ligado"));
+        let theme = "case $1 in status) cat t;; *) echo $1 > t;; esac";
+        assert_eq!(on("theme", &[("toggle-theme", theme)], &["tema", "escuro"]).await.0, ok("tema escuro"));
+        assert_eq!(on("dnd", &[("lume-bar", "")], &["naoperturbe", "ligar"]).await, (ok("mandei ligar o não perturbe; a barra não diz como ficou"), "lume-bar msg dnd true\n".into()));
+    }
+
+    #[tokio::test]
+    async fn an_app_comes_and_goes_and_is_looked_for_again() {
+        let pacman = "case $1 in -Q) [ \"$(cat has 2>/dev/null)\" = $2 ] && echo $2 1.0;; -Si) [ $2 = gimp ];; -Qoq) [ -e mine ] && cat mine;; -Qlq) echo $PWD/apps/gimp.desktop; echo $PWD/apps/draw.desktop;; esac";
+        let root = "case $2 in -S) echo $5 > has;; -R) rm has;; esac";
+        let flat = "case $1 in search) printf 'org.a.Foto\\tFoto\\norg.b.Foto\\tFoto Pro\\norg.c.Nota\\tFoto Nota\\n';; install) echo $4 > flat;; info) [ \"$(cat flat 2>/dev/null)\" = $2 ];; esac";
+        let (done, asked) = on("install", &[("pacman", pacman), ("pkexec", root)], &["instalar", "GIMP"]).await;
+        assert_eq!(done, ok("instalou gimp 1.0"));
+        assert!(asked.contains("pkexec pacman -S --needed --noconfirm gimp\n"), "{asked}");
+        assert_eq!(on("install-flat", &[("pacman", pacman), ("flatpak", flat)], &["instalar", "foto"]).await.0, ok("instalou Foto (org.a.Foto)"));
+        let (many, asked) = on("install-many", &[("pacman", pacman), ("flatpak", flat)], &["instalar", "fotos"]).await;
+        assert!(many.unwrap_err().contains("não escolhi: Foto (org.a.Foto); Foto Pro") && !asked.contains("flatpak install"), "{asked}");
+        // The user closed the window that asks for the password.
+        let closed = "echo 'Error executing command as another user: Request dismissed' >&2; exit 126";
+        assert_eq!(on("install-no", &[("pacman", pacman), ("pkexec", closed)], &["instalar", "gimp"]).await.0, no("gimp não foi instalado (Error executing command as another user: Request dismissed)"));
+        assert!(on("install-option", &[("pacman", pacman)], &["instalar", "--root=/x"]).await.0.is_err());
+
+        for (name, package, says) in [("remove", "gimp", ok("desinstalou GIMP (pacote gimp); saíram junto: Desenho")), ("remove-ours", "lumeos-desktop", no("GIMP faz parte do LumeOS: tirar o pacote lumeos-desktop levaria o resto junto"))] {
+            let dir = system(name, &[("pacman", pacman), ("pkexec", root)]);
+            std::fs::write(dir.join("mine"), package).unwrap();
+            std::fs::write(dir.join("has"), package).unwrap();
+            // A path that this fake finds: what is there is asked for by the whole of it.
+            std::fs::write(dir.join("apps/gimp.desktop"), "[Desktop Entry]\nType=Application\nName=GIMP\nExec=/bin/sh\n").unwrap();
+            std::fs::write(dir.join("apps/draw.desktop"), "[Desktop Entry]\nType=Application\nName=Desenho\nExec=/bin/sh\n").unwrap();
+            let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
+            let shared = acting(&sock);
+            for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP", "apaga a linha no GIMP", "tira a foto e abre o GIMP", "remove o fundo no GIMP", "remova a camada do GIMP", "remove a extensão do Firefox"] {
+                shared.lock().await.asked = asked.into();
+                assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, no("o seu pedido não diz para desinstalar GIMP, e não tirei nada"), "{asked}");
+                assert!(now(&shared, &["instalar", "gimp"]).await.is_err(), "{asked}");
+            }
+            assert!(!std::fs::read_to_string(dir.join("asked")).unwrap_or_default().contains("pkexec"));
+            for asked in ["tira o GIMP", "remove o GIMP", "remova o app do GIMP, por favor"] {
+                assert!(all_apps().await.iter().any(|app| names_to_remove(asked, app)), "{asked}");
+            }
+            let firefox = app("firefox", "Firefox", "firefox");
+            assert!(!names_to_remove("remove a extensão do Firefox", &firefox) && names_to_remove("remove o Firefox", &firefox));
+            shared.lock().await.asked = "baixa o arquivo deste site".into();
+            assert_eq!(now(&shared, &["instalar", "gimp"]).await, no("o seu pedido não fala em «gimp», e não instalei nada"));
+            shared.lock().await.asked = "desinstala o Gimp, por favor".into();
+            assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, says);
+        }
+    }
+
+    /// Esc does not reach what runs as root. It goes on to its end, whatever it writes, and the user reads that.
+    #[tokio::test]
+    async fn what_cannot_be_stopped_halfway_is_not_told_as_stopped() {
+        // More than a pipe holds, once the request is over.
+        let dir = system("goes-on", &[("pkexec", "echo $$ > own; while [ ! -e go ]; do sleep 0.02; done; i=0; while [ $i -lt 9000 ]; do echo 0123456789012345 || exit 1; i=$((i+1)); done; echo > whole")]);
+        let (sock, _) = fake_comp("sistema-goes-on", "ok");
+        let shared = acting(&sock);
+        let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+        let by = Hands { shared: &shared, epoch };
+        let stops = async {
+            let pid = loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if let Some(pid) = std::fs::read_to_string(dir.join("own")).ok().and_then(|pid| pid.trim().parse::<i32>().ok()) {
+                    break pid;
+                }
+            };
+            // The window that asks for the password is still there: that one goes, and nothing goes on.
+            assert_eq!(shared.lock().await.goes_on.told(), None);
+            AS_ROOT.lock().unwrap().push(pid);
+            let mut st = shared.lock().await;
+            st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
+            st.status.last_message.clone()
+        };
+        let (ended, told) = tokio::join!(in_task(epoch, by.run_as("pkexec", &[], Duration::from_secs(60), Some("a instalação de gimp"))), stops);
+        assert_eq!(ended.unwrap_err(), STOPPED);
+        assert_eq!(told.as_deref(), Some("Parei o pedido, mas a instalação de gimp continua: não dá para parar no meio."));
+        std::fs::write(dir.join("go"), "").unwrap();
+        for _ in 0..500 {
+            if dir.join("whole").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dir.join("whole").exists(), "it died halfway");
+    }
+
+    /// A name of signs alone is that name or none: never the window in front, and never all of them.
+    #[tokio::test]
+    async fn a_name_of_signs_is_no_window_in_front() {
+        system("signs", &[]);
+        let two = |sign_in_front: bool| showing(vec![titled("1", "firefox", "Loja", !sign_in_front), titled("2", "x", "●", sign_in_front)]);
+        for (n, act) in ["focar", "minimizar", "mover", "fechar"].into_iter().enumerate() {
+            for sign_in_front in [false, true] {
+                let after = match act {
+                    "focar" => showing(vec![titled("1", "firefox", "Loja", false), titled("2", "x", "●", true)]),
+                    "fechar" => showing(vec![titled("1", "firefox", "Loja", true)]),
+                    _ => showing(vec![titled("1", "firefox", "Loja", true), WmWindow { minimized: true, workspace_id: 2, ..titled("2", "x", "●", false) }]),
+                };
+                let mut states = vec![two(sign_in_front); 4];
+                states.push(after);
+                let (sock, seen) = fake_comp_showing(&format!("sistema-signs-{n}-{sign_in_front}"), "ok", states);
+                let campos: &[&str] = if act == "mover" { &["mover", "●", "2"] } else { &[act, "●"] };
+                assert!(now(&acting(&sock), campos).await.is_ok(), "{act} {sign_in_front}");
+                let acted: Vec<Value> = seen.lock().unwrap().iter().filter(|op| op["op"] == "action").map(|op| op["action"]["id"].clone()).collect();
+                // One that is in front already is not asked to come there.
+                assert_eq!(acted, if act == "focar" && sign_in_front { vec![] } else { vec!["2"] }, "{act} {sign_in_front}");
+            }
+            // One that nobody has.
+            let (sock, seen) = fake_comp_showing(&format!("sistema-no-sign-{n}"), "ok", vec![two(false)]);
+            let campos: &[&str] = if act == "mover" { &["mover", "★", "2"] } else { &[act, "★"] };
+            let why = now(&acting(&sock), campos).await.unwrap_err();
+            assert!(why.contains("não achei a janela «★»"), "{act}: {why}");
+            assert!(!seen.lock().unwrap().iter().any(|op| op["op"] == "action"), "{act}");
+        }
+        let wm = two(false).unwrap();
+        let ids = |said: &str| windows_of(&wm, Some("1"), said, &[]).into_iter().map(|w| w.id).collect::<Vec<_>>();
+        for front in ["", "  ", "a janela", "Essa janela", "isso"] {
+            assert_eq!(ids(front), ["1"], "{front:?}");
+        }
+        assert_eq!((ids("●"), ids("…"), ids("🙂")), (vec!["2".to_string()], vec![], vec![]));
+        // And the same for what is killed, by the words of the user.
+        let named = |asked: &str| to_kill(asked, &wm, Some("1"), &[]);
+        assert!(ids("janela ●").is_empty() && named("mata a janela ●").is_empty());
+        assert!(named("mata o ●").is_empty() && named("mata o 🙂").is_empty());
+        assert_eq!((named("mata!").len(), named("mata essa janela").len(), named("mata tudo").len()), (1, 1, 2));
     }
 }
