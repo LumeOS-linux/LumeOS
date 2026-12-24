@@ -9349,7 +9349,10 @@ pub(crate) mod tests {
             // a yes for all of a kind is for the request that it was said in, too
             (st.in_doubt, st.yes_to) = (vec!["Próximo".into()], vec![(crate::scene::tests::element("Excluir", 0.0, 0.0, false).obj, "Praia".into())]);
         };
-        let left = || async { (shared.lock().await.request().answers, shared.lock().await.in_doubt.len()) };
+        let left = || async {
+            let st = shared.lock().await;
+            (st.request().answers, st.in_doubt.len())
+        };
         // typed, and the same once more
         asks().await;
         assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
@@ -9386,6 +9389,8 @@ pub(crate) mod tests {
             {
                 let mut st = shared.lock().await;
                 (st.turn_open, st.chosen) = (true, chose.clone());
+                // the end of the turn before moved it on
+                st.turn_gen = st.halt.load(Ordering::Acquire);
                 let turn = st.turns;
                 assert!(end_turn(&mut st, turn, true, says).is_some());
             }

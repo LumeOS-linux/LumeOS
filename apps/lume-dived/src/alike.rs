@@ -1072,7 +1072,7 @@ mod tests {
     fn all_of_a_kind_are_only_those_of_that_kind() {
         assert_eq!(meant("exclui todas as fotos", "Excluir", &["Foto da praia", "Vídeo da praia", "Foto da serra"]), Told::Kind(vec![0, 2]), "one of them is no photo");
         assert_eq!(meant("exclui todas as fotos", "Excluir", &["Praia", "Serra", "Contrato"]), Told::Kind(vec![0, 1, 2]), "nothing tells one kind from another");
-        assert_eq!(meant("exclui todas as fotos e o contrato", "Excluir", &["Praia", "Contrato"]), Told::Kind(vec![0, 1]));
+        assert_eq!(meant("exclui todas as fotos e o contrato", "Excluir", &["Praia", "Contrato"]), Told::Unsaid, "all of a kind and one more: it asks");
         assert_eq!(meant("exclui todas as fotos", "Excluir", &["Foto da praia", "Foto da serra"]), these(&[0, 1]), "it is on every one");
         assert_eq!(meant("exclui todos", "Excluir", &["Praia", "Contrato"]), these(&[0, 1]), "no kind was said");
         assert_eq!(meant("abre todas as fotos", "Abrir", &["Praia", "Contrato"]), these(&[0, 1]), "it can be taken back");
