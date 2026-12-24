@@ -58,6 +58,32 @@ for how, sign in (("old", signal.SIGKILL), ("new", signal.SIGKILL), ("new", sign
         if sign == signal.SIGKILL:
             check("and closes its lap", not (out / "volta.json").exists())
 
+# What a lume-comp looks at before it takes an order of the Dive: that the program of the process is the very file of a place of installation,
+# an ordinary one of the user that nobody else may write to. Seen from inside the box, where lume-comp is, for both programs of the Dive.
+LOOK = """import os, pathlib, subprocess, sys, time
+home = pathlib.Path(os.environ["HOME"]) / ".local/bin"
+for name in ("lume-dived", "lume-dive"):
+    p = subprocess.Popen([home / name, "20"])
+    time.sleep(0.5)
+    a, b = os.stat(f"/proc/{p.pid}/exe"), os.stat(home / name)
+    good = (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) and b.st_uid == os.getuid() and not b.st_mode & 0o022
+    print(name, "good" if good else f"{a} {b}", os.readlink(f"/proc/{p.pid}/exe"))
+    p.kill()
+print("home", sorted(f.name for f in home.iterdir()))"""
+out, folder = pathlib.Path(tempfile.mkdtemp(dir=TMP)), pathlib.Path(tempfile.mkdtemp(dir=jail.CACHE))
+for name in ("one", "two"):  # another name and another place on the machine
+    shutil.copy2("/usr/bin/sleep", folder / name)
+said, wrong, _ = jail.run_box([*jail.command(out, extra=bench.installed(str(folder / "one"), folder / "two"), seconds=30), sys.executable, "-c", LOOK], 40, [])
+home = bench.INSTALLED.parent
+check("the Dive of the box runs from a place of installation, and nothing else is there", said.splitlines() == [f"lume-dived good {home}/lume-dived", f"lume-dive good {home}/lume-dive", "home ['lume-dive', 'lume-dived']"], said + wrong[-300:])
+(folder / "one").chmod(0o775)
+try:
+    bench.installed(str(folder / "one"))
+    check("a Dive that others may write to is turned down", False)
+except SystemExit as err:
+    check("a Dive that others may write to is turned down", "others may write" in str(err), err)
+shutil.rmtree(folder)
+
 ledger.LEDGER, ledger.LAP, ledger.LAPS = TMP / "gasto.jsonl", TMP / "volta.json", TMP / "laps.jsonl"
 ledger.LEDGER.touch()
 

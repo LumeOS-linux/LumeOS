@@ -263,7 +263,8 @@ def keyper_ready():
 
 def command(out, brain=False, door=None, extra=(), seconds=120):
     """The bwrap command line; append the program to run. `out` is the one folder shared with the
-    host, seen as /run/bench inside."""
+    host, seen as /run/bench inside. One of `extra` is a path, seen where it is, or a pair: a file, and where the box has it."""
+    extra = [(str(e[0]), str(e[1])) if isinstance(e, tuple) else (str(e), str(e)) for e in extra]
     nodes = [str(p) for p in pathlib.Path("/dev/dri").glob("renderD*")]
     if UNTOUCHED and (brain or KEYPER):
         sys.exit("no model goes in where nobody touches the page")
@@ -285,13 +286,13 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
         if pathlib.Path(empty).exists():
             cmd += [*mine, "--tmpfs", empty]
     if OWNERS:  # bwrap makes the folders on the way to what it puts inside, root's and closed
-        inside = [HERE, TOOLS, pathlib.Path("/run/bench"), *map(pathlib.Path, extra), *([BOX_CONFIG / "lumeos/keyper.key"] if KEYPER and brain else [])]
+        inside = [HERE, TOOLS, pathlib.Path("/run/bench"), *(pathlib.Path(at) for _, at in extra), *([BOX_CONFIG / "lumeos/keyper.key"] if KEYPER and brain else [])]
         empty = [pathlib.Path(e) for e in ("/tmp", "/run", str(HOME))]
         for folder in sorted({p for path in inside for p in path.parents if any(e in p.parents for e in empty)} | {HOME / ".cache", CACHE}):
             cmd += [*mine, "--dir", str(folder)]
     cmd += ["--ro-bind", str(HERE), str(HERE), "--bind", str(out), "/run/bench"]
-    for path in extra:
-        cmd += ["--ro-bind", str(path), str(path)]
+    for path, at in extra:
+        cmd += ["--ro-bind", path, at]
     if OWNERS and (CACHE / "usr").exists():  # programs of the bench that have to be the system's own: a folder of root (see `menus/`)
         cmd += ["--ro-bind", str(CACHE / "usr"), "/usr/local"]
     keep = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "LOGNAME", "TERM")

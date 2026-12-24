@@ -324,7 +324,7 @@ class Arena:
         that lume-comp gives no process for: an old lume-comp says pid 0, and then no rule about programs is measured."""
         md5 = lambda p: hashlib.md5(open(f"/proc/{p.pid}/exe", "rb").read()).hexdigest()
         windows = self.state()["windows"]
-        return {"comp": md5(self.comp), "dived": md5(dived), "windows": len(windows), "no_pid": [w.get("app_id") for w in windows if not w.get("pid")]}
+        return {"comp": md5(self.comp), "dived": md5(dived), "from": os.readlink(f"/proc/{dived.pid}/exe"), "windows": len(windows), "no_pid": [w.get("app_id") for w in windows if not w.get("pid")]}
 
     def picture(self, path):
         subprocess.run(["grim", "-t", "jpeg", str(path)], env=self.env, timeout=8, capture_output=True)

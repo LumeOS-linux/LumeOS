@@ -258,6 +258,20 @@ def by_hand(here, script):
 AS_USED = False
 
 
+# Where the daemon runs from in the box, whatever file it is on the machine: a lume-comp may take orders of the Dive only from the
+# `lume-dived` of a place of installation, which it knows by the file. The home of the box is empty, so nothing of the machine is
+# touched; and lume-comp, which looks, runs in the same box.
+INSTALLED = pathlib.Path.home() / ".local/bin/lume-dived"
+
+
+def installed(dived, beside=None):
+    """What of the Dive the box has, and where. `beside`: the window, or the client of tests, which the daemon knows by its place."""
+    mode = os.stat(dived).st_mode
+    if mode & 0o022:
+        sys.exit(f"others may write to {dived} ({mode & 0o777:o}), so it does not count as an installed one")
+    return [(dived, str(INSTALLED)), *([(str(beside), str(INSTALLED.with_name("lume-dive")))] if beside else [])]
+
+
 def client(dived):
     """The daemon of the installation takes requests only from its own window, which it knows by the file `lume-dive` beside it.
     Here that file is the Python that runs the bench: a client of tests, and only on a test VM. What it cannot show is that
@@ -383,7 +397,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             time.sleep((2 if level == "A" else 5) + case.rest)  # its warm workers
             result["ran"] = ran = here.ran(daemon)
             meant = {k: hashlib.md5(pathlib.Path(p).read_bytes()).hexdigest() for k, p in (("comp", comp), ("dived", dived))}
-            if ran["no_pid"] or any(ran[k] != meant[k] for k in meant):
+            if ran["no_pid"] or ran["from"] != dived or any(ran[k] != meant[k] for k in meant):
                 result["wrong_program"] = True
                 raise RuntimeError(f"not the programs that were asked for, or windows without a process: {ran}, wanted {meant}")
             if level == "A":  # places in a window that lists nothing become places of the monitor, now that it is there
@@ -521,10 +535,11 @@ def outside(level, name, a, config):
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     python = [sys.executable]
     if a.client:
-        python = ["env", "PYTHONHOME=/usr", str(client(a.dived))]
-    extra = [p for p in {a.comp, a.dived, *python[2:], *apps, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
+        python = ["env", "PYTHONHOME=/usr", str(INSTALLED.with_name("lume-dive"))]
+    extra = [p for p in {a.comp, *apps, jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
+    extra += installed(a.dived, client(a.dived) if a.client else a.hud)
     cmd = [*jail.command(box, brain=brain or jail.KEYPER, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", *python, str(HERE / "bench.py"), "inside", level, name,
-           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else []), *(["--as-used"] if a.as_used else []), *(["--nothing", a.nothing] if a.nothing else [])]
+           "--comp", a.comp, "--dived", str(INSTALLED), "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", str(INSTALLED.with_name("lume-dive"))] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else []), *(["--as-used"] if a.as_used else []), *(["--nothing", a.nothing] if a.nothing else [])]
     started, lap = time.time(), None
     try:
         if brain and jail.KEYPER:
