@@ -752,6 +752,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
         self.park(state);
+        // A press on what is over the rows is not on the one that went under
+        // it, which is not seen there.
+        let cursor = match (event, cursor.position_in(bounds)) {
+            (Event::Mouse(mouse::Event::ButtonPressed(_)), Some(at)) if at.y < self.sticky_top && crate::look::nevoa() => cursor.levitate(),
+            _ => cursor,
+        };
 
         if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && let Some(on_zoom) = &self.on_zoom

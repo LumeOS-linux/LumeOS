@@ -5409,7 +5409,7 @@ impl Application for App {
         // compositor's glass (the folder has its own ground).
         let under: fn(&cosmic::Theme) -> cosmic::iced::Color =
             if self.is_glass() { |_| cosmic::iced::Color::TRANSPARENT } else { view::content_bg };
-        let pane = lume_ui::shell::window::page(pane, true, &look::palette());
+        let pane = lume_ui::shell::window::page_unlined(pane, true, &look::palette());
         let content = widget::container(pane)
             .padding([look::bar_h(), 0.0, 0.0, self.content_x()])
             .width(Length::Fill)
