@@ -491,6 +491,7 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
             WmAction::CloseWindow { id }
             | WmAction::MinimizeWindow { id }
             | WmAction::MoveWindowToWorkspace { id, .. }
+            | WmAction::MoveWindowToOutput { id, .. }
             | WmAction::ToggleFloat { id }
             | WmAction::ToggleFullscreen { id },
             _,
