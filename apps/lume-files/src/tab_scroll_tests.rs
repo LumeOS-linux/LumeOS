@@ -1380,6 +1380,19 @@ fn a_title_of_two_letters_is_none() {
             }
         }
     }
+    // Without it the arrows and the tools are where they are with one, and a
+    // name of one letter is all there.
+    lume_ui::text::set_scale(18.0 / 13.0);
+    let bar = |sim: &mut Sim, title: &str| {
+        sim.app.tab_mut().title = title.into();
+        let words = words(sim, 520.0);
+        let bar = words.into_iter().filter(|(text, at)| at.y + at.height <= look::bar_h() && !text.is_empty() && text != title);
+        (sim.app.bar_title(), sim.app.bar_fit(), bar.map(|(text, at)| (text, at.x, at.width)).collect::<Vec<_>>())
+    };
+    let (none, one) = (bar(&mut sim, "Many"), bar(&mut sim, "M"));
+    assert_eq!((none.0.as_str(), one.0.as_str()), ("", "M"));
+    assert!(none.2.len() >= 5, "{none:?}");
+    assert_eq!((none.1, none.2), (one.1, one.2));
     assert!(gone.contains(&(18.0, 4, 520.0)) && !gone.iter().any(|&(size, len, _)| size < 13.0 && len == 4), "{gone:?}");
     lume_ui::text::set_scale(was);
 }
