@@ -1153,7 +1153,7 @@ impl Gliding {
     /// name that its row counts (`GRID_LINE`) and its button does not fill
     /// (`GRID_TEXT_LINE`): a press there is on nothing, on a still listing too.
     fn on_the_hair(&mut self, y: f32) -> bool {
-        self.sim.app.tab().view == View::Grid && self.item(y) != self.item(y + 0.5)
+        self.sim.app.tab().view == View::Grid && self.item(y).is_some() && self.item(y + 0.4).is_none()
     }
 
     fn click(&mut self, which: mouse::Button) {
