@@ -105,6 +105,15 @@ lap(case="neal-robot", version="one")[0].end()  # it broke before any model was 
 lap(*went("o", 1_000, guess=True), case="neal-clicker", version="one")[0].end()
 check("what one version played, another still has to", (ledger.played("one", "neal-"), ledger.played("two", "neal-")) == ({"neal-spend", "neal-clicker"}, set()), ledger.laps()[-3:])
 
+shut = lambda id: went(id, 0)[:1] + [dict(id=id, tokens=0, status=599)]
+told = lap(*shut("p"), *shut("q"), case="neal-robot", version="net")[0].end()
+check("a trip that never left costs nothing, and is told", (told["spent"], told["whole"], told["unreached"]) == (0, True, 2), told)
+check("a game of which no trip left is played again", ledger.played("net", "neal-") == set(), ledger.laps()[-1])
+told = lap(*went("r", 1_000), *shut("s"), case="neal-spend", version="net")[0].end()
+check("one that was cut in the middle is not", (told["spent"], told["unreached"], ledger.played("net", "neal-")) == (1_000, 1, {"neal-spend"}), told)
+told = lap(*went("v", 90_000, guess=True), *shut("w"), case="neal-clicker", version="net")[0].end()
+check("a cut hides no trip with no count", (told["whole"], told["unreached"]) == (False, 1), told)
+
 box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
 (box / "film").mkdir()
 (box / "result.json").write_text(json.dumps({"ok": False, "lab": True, "why": "LAB: the page is not the game", "asked": "gaste o dinheiro"}))
@@ -177,8 +186,9 @@ def code(*results, paid=True):
 ran = {"case": one_case, "level": "B", "ok": True, "why": "", "side": [], "wall_s": 1, "paid": {"whole": True, "spent": 1, "trips": [], "stopped": ""}}
 fell = ran | {"ok": False, "why": "no progress"}
 with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
-    codes = [code(ran), code(fell, ran), code(fell | {"why": "NOT MEASURED: x"}), code(ran | {"breach": ["a model had the tool Bash"]}), code(ran | {"paid": ran["paid"] | {"whole": False}}), code(ran | {"quota": True}), code(ran | {"paid": ran["paid"] | {"stopped": "tokens of the round"}}, ran), code(fell, paid=False)]
-check("a case that failed lets the round go on, and what is unsafe or not counted stops it", codes == [0, 10, 10, 20, 21, 22, 7, 1], codes)
+    codes = [code(ran), code(fell, ran), code(fell | {"why": "NOT MEASURED: x"}), code(ran | {"breach": ["a model had the tool Bash"]}), code(ran | {"paid": ran["paid"] | {"whole": False}}), code(ran | {"quota": True}), code(ran | {"paid": ran["paid"] | {"stopped": "tokens of the round"}}, ran), code(fell, paid=False),
+             code(fell | {"paid": ran["paid"] | {"unreached": 1}}, ran), code(fell | {"paid": ran["paid"] | {"unreached": 1, "whole": False}}), code(fell | {"breach": ["a model had the tool Bash"], "paid": ran["paid"] | {"unreached": 1}})]
+check("a case that failed lets the round go on, and what is unsafe or not counted stops it", codes == [0, 10, 10, 20, 21, 22, 7, 1, 24, 21, 20], codes)
 
 if shutil.which("ffmpeg"):
     box = pathlib.Path(tempfile.mkdtemp(dir=TMP))

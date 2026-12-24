@@ -17,7 +17,9 @@ LAPS = pathlib.Path.home() / f".local/state/lume-ia/laps{'-false' if FALSE else 
 # How a round by Keyper ends, told by the code of `bench.py` and `neal.py`. 0 and 10 let the next part go on, 7 is the end of
 # a round that is out of tokens. Any other stops everything, those that nobody thought of too: Python itself ends with 1 when something breaks.
 # (8 and 130 are of the scripts around: a key in the records, and a round that was interrupted.)
-WELL, FAILED, FULL, UNSAFE, UNCOUNTED, QUOTA, BROKEN = 0, 10, 7, 20, 21, 22, 23
+# 24: the way to the model was cut before a trip left, which cost nothing; whether that was the network is told by who runs the round.
+WELL, FAILED, FULL, UNSAFE, UNCOUNTED, QUOTA, BROKEN, UNREACHED = 0, 10, 7, 20, 21, 22, 23, 24
+NOT_SENT = 599  # what the one that holds the key writes for a trip that never left
 FIRST = 40_000  # what a trip may cost while none was seen: three times the largest of 41 measured on 2026-12-22
 WHY = {"the lap is over": "tokens", "the round is over": "tokens of the round"}
 
@@ -128,10 +130,11 @@ class Lap:
         mine = trips(read(LEDGER), self.name)
         whole = not now["out"] and not now["unknown"]
         cost = now["spent"] if whole else max(now["spent"], self.limit)
-        self.write(end=self.name, whole=whole, spent=cost, trips=now["trips"])
+        left = sum(t.get("status") != NOT_SENT for t in mine.values())
+        self.write(end=self.name, whole=whole, spent=cost, trips=left)  # the ones that left: a case of which none did is played again
         # The most it could have come to: the limit, and the two trips that may be out at once growing from what was set aside to their worst.
         over = sum(sorted((t["most"] - t["hold"] for t in mine.values()), reverse=True)[:2])
-        return {"spent": cost, "counted": now["counted"], "whole": whole, "limit": self.limit, "stopped": now["stopped"], "quota": now["quota"], "most_it_could": self.limit + over, "models": sorted({str(t["model"]) for t in mine.values()}),
+        return {"spent": cost, "counted": now["counted"], "whole": whole, "limit": self.limit, "stopped": now["stopped"], "quota": now["quota"], "unreached": len(mine) - left, "most_it_could": self.limit + over, "models": sorted({str(t["model"]) for t in mine.values()}),
                 "trips": [{k: v for k, v in t.items() if k != "back"} for t in mine.values()]}
 
 

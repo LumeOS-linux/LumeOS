@@ -12,7 +12,7 @@ that was taken with no film. `--weight 3,1%` is what the recorder was found to c
 caption say that it was not measured. What decides is how far it got in the game; the time comes second.
 
 It ends with 0, or with 10 when a game failed or could not be measured: the others go on. Any other code stops the round (`ledger.py`):
-tokens that nobody counted, no quota, no room, a model or a browser with what it may not have. The order of the games is fixed, the best
+tokens that nobody counted, the way to the model cut, no quota, no room, a model or a browser with what it may not have. The order of the games is fixed, the best
 to watch first, and the same for every version: the last ones may not fit in the round, and then they are not compared (`compare.py`).
 
 The limits are written here and in `neal_cases.py`, and no option raises them: 10 minutes, 10 requests and 200 thousand tokens a game,

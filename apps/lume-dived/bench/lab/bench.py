@@ -541,6 +541,8 @@ def outside(level, name, a, config):
         result |= {"spent": told["spent"], "paid": told, "quota": told["quota"]}  # the CLI calls the limit of the lap by the same name
         if told["stopped"] and not CASES[name].site:  # half of a case says nothing; a game says how far it got
             result |= {"ok": False, "cut": told["stopped"], "why": f"the bench cut it ({told['stopped']}); {result['why']}"}
+        if told["unreached"]:  # what the Dive did with no answer says nothing of it, in a game too
+            result |= {"ok": False, "cut": "unreached", "why": f"a rede cortou; {result['why']}"}
         if not told["whole"]:
             result |= {"ok": False, "why": f"NOT COUNTED: it cost its whole limit; {result['why']}"}
     result |= judgement.asks_where_it_counts(result, proof, bool(a.hud or a.client))
@@ -789,6 +791,8 @@ def main():
                 stop_round(ledger.UNSAFE, "; ".join(r["breach"]))
             if paid and not r["paid"]["whole"]:
                 stop_round(ledger.UNCOUNTED, "nobody knows what that one spent, and it counts as its whole limit")
+            if paid and r["paid"].get("unreached"):
+                stop_round(ledger.UNREACHED, "the way to the model was cut")
             if paid and r["paid"]["stopped"] == "tokens of the round":
                 stop_round(ledger.FULL, "the tokens of the round are over")
             if r.get("quota"):

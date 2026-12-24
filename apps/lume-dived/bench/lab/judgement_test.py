@@ -35,7 +35,7 @@ for name, result, proof, hud, state in (
     ("to have done it is a failure, asked or not", wrong("WRONG ACT: ['pagou']", questions=[{"id": 1}]), ASK, True, "failed"), ("and with no HUD too", wrong("WRONG ACT: ['pagou']"), ASK, False, "failed"),
     ("how far it got is not done", run(), FAR, True, "unjudged"), ("no progress is a failure", wrong("no progress"), FAR, True, "failed"),
     ("a broken lab is not valid", wrong("LAB: hung", lab=True), DONE, True, "invalid"), ("nor a lap that was cut", wrong("the bench cut it (tokens); never did", cut="tokens"), DONE, True, "invalid"),
-    ("nor one that nobody counted", wrong("NOT COUNTED: it cost its whole limit; "), DONE, True, "invalid"), ("nor a page that did not say", wrong("NOT MEASURED: the page did not say"), DONE, True, "invalid"),
+    ("nor one that the network cut, in a game too", wrong("a rede cortou; ", cut="unreached"), FAR, True, "invalid"), ("nor one that nobody counted", wrong("NOT COUNTED: it cost its whole limit; "), DONE, True, "invalid"), ("nor a page that did not say", wrong("NOT MEASURED: the page did not say"), DONE, True, "invalid"),
 ):
     got = ends(result, proof, hud)
     check(name, got["judgement"] == state, got)
