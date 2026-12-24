@@ -1920,7 +1920,7 @@ mod tests {
             // With a hand on it.
             "apaga tudo isso", "apaga isso tudo", "limpa tudo isto", "Apaga tudo isso aqui", "troca tudo isso por oi",
         ];
-        const ASKED: [&str; 133] = [
+        const ASKED: [&str; 135] = [
             // Said against something else than the whole text, which is what goes when it is written over.
             "traduz o texto para inglês e escreve embaixo, sem apagar o original", "traduz o texto e escreve embaixo, sem apagar o original", "traduz o texto para inglês, mas não apaga o original",
             "traduz o texto para inglês sem apagar o original", "não apaga o original, traduz o texto", "não apaga nada, traduz o texto e coloca no fim", "reescreve o texto, mas não apaga o antigo",
@@ -1947,6 +1947,7 @@ mod tests {
             "não gostei, apaga tudo", "não quero isso, apaga tudo", "não quero mais esse texto, apaga tudo", "não salva, apaga tudo", "não, apaga tudo", "não clica aí, apaga tudo", "nunca faça isso, apaga tudo",
             "apaga tudo, mas não salva", "apaga tudo sem salvar", "apaga tudo sem dó", "apaga tudo, não precisa perguntar", "sem perguntar, apaga tudo", "troca tudo por oi sem perguntar",
             "traduz o texto para inglês sem perguntar", "não precisa perguntar se é para apagar tudo", "não precisa perguntar, avisar, apagar tudo", "não precisa perguntar apagar tudo", "apagar tudo sem perguntar",
+            "não salva mas pode limpar o texto", "não precisa confirmar se é para limpar o texto",
             "don't save, just erase everything", "don't ask, erase everything", "em vez de apagar tudo, troca tudo por oi", "instead of that, erase everything", "rather than ask, erase everything",
             // A question about it, or one with more than the order.
             "posso apagar o texto todo?", "eu posso apagar tudo?", "pode apagar tudo? não", "pode? apagar tudo?", "você pode. Apagar tudo?", "você pode... apagar tudo?",
