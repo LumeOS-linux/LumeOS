@@ -188,8 +188,8 @@ impl Subject {
     pub fn of_app(kind: Kind, window: &WmWindow, asks: Asks, ops: &[DiveInputOp]) -> Self {
         let presses = ops.iter().any(|op| !matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } | DiveInputOp::TypeText { .. }));
         // The editor puts its mark of what is not saved there by itself, maybe while the user reads. In any other
-        // app it is part of a name.
-        let marked = window.app_id == EDITOR && kind != Kind::Close;
+        // app it is part of a name. Where the whole text goes, one that changed since is another text.
+        let marked = window.app_id == EDITOR && kind != Kind::Close && asks.does != Does::InApp(InApp::ChangeAll);
         let title = window.title.strip_prefix("\u{2022} ").filter(|_| marked).unwrap_or(&window.title);
         let app = AppAsk {
             does: asks.does,
@@ -1846,6 +1846,11 @@ pub(crate) mod tests {
         assert!(!holds(EDITOR, "\u{2022} outra", Kind::Other));
         assert!(!holds(EDITOR, "\u{2022} nota", Kind::Close), "what would be lost counts there");
         assert!(!holds("lume-viewer", "\u{2022} nota", Kind::Other));
+        let all = |title: &str| {
+            let asks = Asks { does: Does::InApp(InApp::ChangeAll), what: "nota".into(), keys: None, text: None };
+            Subject::of_app(Kind::Other, &WmWindow { app_id: EDITOR.into(), ..photo(title) }, asks, &key("ctrl+a"))
+        };
+        assert!(still_stands(&all("nota"), &all("nota")) && !still_stands(&all("nota"), &all("\u{2022} nota")), "the text is another one now");
     }
 
     #[tokio::test]
