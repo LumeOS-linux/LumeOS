@@ -1378,7 +1378,8 @@ fn is_a_polite_order(asked: &str, words: &[Word]) -> bool {
 
 /// "Traduzir o texto para inglês": the one act that also says into what, and only into one of these.
 fn is_a_translation(act: &str) -> bool {
-    const INTO: [&str; 3] = [" para ", " em ", " pro "];
+    // The longer one first: the first that is there parts the two.
+    const INTO: [&str; 5] = [" para o ", " para ", " pra ", " pro ", " em "];
     const TONGUES: [&str; 7] = ["portugues", "portugues do brasil", "ingles", "espanhol", "frances", "alemao", "italiano"];
     let into = INTO.iter().find_map(|into| act.split_once(into));
     act.starts_with("traduzir ") && into.is_some_and(|(act, tongue)| TONGUES.contains(&tongue) && is_plain_act(act, true))
@@ -1918,7 +1919,7 @@ mod tests {
     #[test]
     fn a_whole_text_is_changed_only_by_a_request_that_nothing_in_it_takes_back() {
         // Nothing that denies or doubts, or one of the few that are known word by word.
-        const DONE: [&str; 47] = [
+        const DONE: [&str; 50] = [
             "apaga tudo", "Dive, apaga tudo, por favor", "troca tudo no texto por oi", "apaga tudo no editor", "traduz o texto para inglês", "corrige o texto todo", "pode apagar tudo", "apaga tudo e escreve oi",
             "não precisa perguntar, apaga tudo", "não precisa me perguntar, apaga tudo", "não precisa me perguntar apaga tudo", "não precisa perguntar, pode apagar tudo", "não precisa perguntar pode apagar tudo",
             "não precisa confirmar, você já pode limpar o texto todo", "não precisa avisar, troca tudo", "não precisa me pedir confirmação, apaga o texto inteiro", "não precisa me perguntar. Apague tudo",
@@ -1934,8 +1935,9 @@ mod tests {
             // Into another language, too.
             "você pode traduzir o texto para inglês?", "consegue traduzir tudo pro espanhol?", "poderia traduzir o texto todo em francês, por favor?",
             "Dive, você pode traduzir o documento para português do Brasil?", "pode traduzir o texto para alemão?", "você consegue traduzir o texto para italiano?",
+            "você pode traduzir o texto pra inglês?", "você pode traduzir o texto para o inglês?", "consegue traduzir tudo para o português do Brasil?",
         ];
-        const ASKED: [&str; 149] = [
+        const ASKED: [&str; 150] = [
             // Said against something else than the whole text, which is what goes when it is written over.
             "traduz o texto para inglês e escreve embaixo, sem apagar o original", "traduz o texto e escreve embaixo, sem apagar o original", "traduz o texto para inglês, mas não apaga o original",
             "traduz o texto para inglês sem apagar o original", "não apaga o original, traduz o texto", "não apaga nada, traduz o texto e coloca no fim", "reescreve o texto, mas não apaga o antigo",
@@ -1973,7 +1975,7 @@ mod tests {
             "traduz o texto e mantenha o título", "traduz o texto, preserva o título", "traduz o texto e coloca embaixo do original", "translate the text and keep the original",
             "apaga tudo, tirando o título", "apaga tudo, espera", "espera, apaga tudo", "vê se apaga tudo", "muda o título e, se der, apaga tudo",
             // Into something else, more than that, or another act.
-            "você pode traduzir o texto para o João?", "você pode traduzir o texto para inglês e português?", "você pode traduzir o texto para inglês embaixo?",
+            "você pode traduzir o texto para o João?", "você pode traduzir o texto pra mim?", "você pode traduzir o texto para inglês e português?", "você pode traduzir o texto para inglês embaixo?",
             "você pode corrigir o texto para inglês?", "você pode trocar tudo em inglês?", "posso traduzir o texto para inglês?",
             "você pode traduzir o texto para inglês sem apagar o original?",
             // What is there stays, and the new goes beside it.
