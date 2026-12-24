@@ -79,6 +79,9 @@ puts the real one on. The same program counts, in a file outside of the box, and
 `ledger.py` opens a lap for each case, with its limit, and closes it. A cost that nobody knows counts as the whole limit of its lap,
 and stops the round. The browser opens no `file://`, by policy. The box dies with the bench, however that ends.
 
+`lab/compare.py` puts two versions side by side. It says `não comparável` by itself when a role had another model, or when the two were
+not taken in the same way.
+
 `lab/fixes_test.py` has what the review of 2026-12-24 found, each with a case that the bench before it fails.
 
 ## `lab/film.py`: one recorder for every case

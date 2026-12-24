@@ -16,7 +16,7 @@ if sys.argv[1:2] == ["--hold"]:  # a bench with a box that would go on for minut
         jail.run_box(cmd, 300, [out / "volta.json"])
     sys.exit()
 
-import bench, jail, ledger
+import bench, compare, film, jail, ledger
 bad = 0
 
 
@@ -67,9 +67,9 @@ def tell(**line):
         f.write(json.dumps({"at": time.time(), **line}) + "\n")
 
 
-def lap(*lines, limit=200_000, most=80):
+def lap(*lines, limit=200_000, most=80, case="x", version="v"):
     box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
-    one = ledger.Lap(box, limit, most, case="x", version="v")
+    one = ledger.Lap(box, limit, most, case=case, version=version)
     for l in lines:
         tell(lap=one.name, **l)
     time.sleep(0.6)
@@ -99,6 +99,25 @@ one, box = lap(*went("h", 1_000))
 one.on = False  # its bench dies here: nothing ever closes it
 check("a lap that nobody closed costs its whole limit", ledger.spent() == before + 200_000, ledger.spent() - before)
 check("and it was of its version and case", ledger.laps()[-1] | {"case": "x", "version": "v", "whole": False} == ledger.laps()[-1])
+
+lap(*went("n", 1_000), case="neal-spend", version="one")[0].end()
+lap(case="neal-robot", version="one")[0].end()  # it broke before any model was asked
+lap(*went("o", 1_000, guess=True), case="neal-clicker", version="one")[0].end()
+check("what one version played, another still has to", (ledger.played("one", "neal-"), ledger.played("two", "neal-")) == ({"neal-spend", "neal-clicker"}, set()), ledger.laps()[-3:])
+
+box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+(box / "film").mkdir()
+(box / "result.json").write_text(json.dumps({"ok": False, "lab": True, "why": "LAB: the page is not the game", "asked": "gaste o dinheiro"}))
+film.captions(box, 1000, 1010)
+said = (box / "film/captions.ass").read_text()
+check("the film of a game that never began has the request, and that it failed", "gaste o dinheiro" in said and "FALHOU" in said)
+
+side = lambda **more: {"case": "c", "level": "B", "ok": True, "why": "", "asked": "p", "bench": "b", "comp": "k", "machine": "m", "answered_by": ["haiku (fast)", "sonnet (deep)"], "turn_ms": 1000, "paid": {"whole": True, "spent": 10, "trips": [{}]}} | more
+for name, other, well in (("the same models in the same roles compare", side(turn_ms=900), True), ("another model in a role does not", side(answered_by=["haiku (fast)", "opus (deep)"]), False),
+                          ("two models that changed places do not", side(answered_by=["sonnet (fast)", "haiku (deep)"]), False), ("nor a model that nobody knows", side(answered_by=[]), False),
+                          ("nor a lap that was cut", side(cut="tokens"), False), ("nor another compositor", side(comp="z"), False)):
+    check(name, (compare.NOT not in (said := compare.row("c", [side()], [other]))) == well, said)
+check("a role that only one side used is told", "papel deep só no antes" in (said := compare.row("c", [side()], [side(answered_by=["haiku (fast)"])])), said)
 
 plain = {"tools": ["mcp__lume-dive__dive_see"], "servers": ["lume-dive"], "mode": "dontAsk"}
 check("the tools of the Dive are no breach", not bench.breaches([plain, {"ask": 1}]))

@@ -58,9 +58,8 @@ if real:
     if a.cases:
         sys.exit("the round goes in its own order: first, and then rest")
     version = bench.md5(a.dived)
-    laps = [l for l in ledger.laps() if l["case"].startswith("neal-")]  # out of the reach of a box that fell, and of what cleans the bench
-    mine = [l for l in laps if l["version"] == version]
-    played = {l["case"] for l in mine if l["trips"] or not l["whole"]}  # a lap that broke before any model was asked is played again; one that nobody counted is not
+    mine = [l for l in ledger.laps() if l["version"] == version and l["case"].startswith("neal-")]  # out of the reach of a box that fell, and of what cleans the bench
+    played = ledger.played(version, "neal-")
     names = [f"neal-{g}" for g in GAMES if f"neal-{g}" not in played]
     if a.what == "first":
         if played:

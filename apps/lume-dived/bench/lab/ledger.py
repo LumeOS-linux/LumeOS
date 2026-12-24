@@ -67,6 +67,12 @@ def spent():
     return sum(l["spent"] for l in laps())
 
 
+def played(version, prefix):
+    """The cases of a round that this version of the Dive is done with. One that broke before any model was asked is played again; one
+    that nobody counted is not."""
+    return {l["case"] for l in laps() if l["version"] == version and l["case"].startswith(prefix) and (l["trips"] or not l["whole"])}
+
+
 class Lap:
     def __init__(self, box, limit, most, **about):
         self.name, self.limit, self.most, self.box, self.on, self.closed = f"{time.time():.3f}", limit, most, box, True, ""
