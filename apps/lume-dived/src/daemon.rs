@@ -8957,6 +8957,33 @@ pub(crate) mod tests {
         crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped", "hangs-up", "half", "uncounted", "lets-go", "no-menu", "astray", "slips-next", "unsure", "unsure-zero", "unsure-hand", "unsure-new"])
     }
 
+    /// The user says yes to the next click by the picture in the window `id`, and to that one alone: the yeses of [`agreed`]
+    /// are gone. A click after it that stays in may lack a yes, so the test has to say which rule held it.
+    async fn agrees_once(shared: &Arc<Mutex<SharedState>>, id: &str) {
+        let told = &mut shared.lock().await.turn_guard.told;
+        let all = agreed();
+        told.retain(|told| !all.contains(told));
+        told.push(crate::actions::tests::agreed_once(id));
+    }
+
+    /// The page of the questions that [`says_yes`] answers.
+    const SHOP: &str = "https://loja.test/pedido";
+
+    /// A user at the HUD who reads each question and says yes. What comes back is the lines that they read, as they come.
+    async fn says_yes(shared: &Arc<Mutex<SharedState>>) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut hud, lines) = (confirm::tests::cards(&*shared.lock().await), Arc::clone(&read));
+        tokio::spawn(async move {
+            while let Some((question, answer)) = hud.recv().await {
+                lines.lock().unwrap().push(question.line());
+                // a yes right as the question comes up does not count
+                tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                let _ = answer.send(true);
+            }
+        });
+        read
+    }
+
     /// The socket of the daemon at `path`, for the tools of a model of the turn under way. Who really asks is told by
     /// its process, and here that is the test.
     pub(crate) async fn answers_the_model_at(path: &Path, shared: &Arc<Mutex<SharedState>>) {
@@ -10949,7 +10976,8 @@ pub(crate) mod tests {
         PORTAL.set(Some(fs::canonicalize("/usr/bin/cat").unwrap()));
         let mut dialog = alone("1", "firefox", PLACE);
         dialog.windows[0].focused = false;
-        dialog.windows.push(WmWindow { pid: portal.id(), ..window("3", "portal", PLACE, true) });
+        // what holds a text back is the window here, so its program has a rule of its own that lets it go
+        dialog.windows.push(WmWindow { pid: portal.id(), ..window("3", RULED, PLACE, true) });
         dialog.focused_window = Some("3".into());
         // it opens with the click: the quick way uses no shortcuts
         let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-portal-goes-on", std::process::id())).join("lume-comp.sock");
@@ -12060,7 +12088,8 @@ pub(crate) mod tests {
                 // either way the request goes on in its own window
                 let st = shared.lock().await;
                 assert!(st.active_cancel.is_some() && st.may_act_on("1"), "{name}");
-                assert_eq!(st.front.put_away, goes, "{name}");
+                // by the shortcut of the user it was theirs to close, and the request ends with it
+                assert_eq!(st.front.put_away, goes && !by_user, "{name}");
             }
             let next = [DiveInputOp::PointerMoveAbs { x: 10.0, y: 10.0 }];
             assert_eq!(in_task(epoch, dispatch_ops(&shared, &next)).await.err(), None, "{name}: the next step in the window of the request");
@@ -12534,6 +12563,7 @@ pub(crate) mod tests {
             let (sock, _seen) = fake_comp_showing(&format!("{id}-click"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
             let shared = acting(&sock);
             shared.lock().await.looked = Some(id.into());
+            agrees_once(&shared, id).await;
             let click = json!({ "type": "click", "x": 100, "y": 100 });
             let report = as_task(&shared, crate::actions::run_steps(&shared, &[click], None, Some("global"), Actor::Agent, None)).await;
             clicks.push((report.error, report.done, report.fates));
@@ -13712,8 +13742,16 @@ pub(crate) mod tests {
                 let first = in_task(epoch, dispatch_request(click(), &shared)).await;
                 assert_eq!((first.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 1), "{first:?}");
             }
+            // the button erases, and nobody asked for that: the user is asked, and what goes on is the window all the same
+            let asks = goes_on && name != "closed-own-key";
+            let read = says_yes(&shared).await;
+            crate::scene::tests::ADDRESS.set(Some(SHOP));
             let reply = in_task(epoch, dispatch_request(click(), &shared)).await;
-            assert_eq!((reply.ok, inputs(&seen)), (goes_on, 1 + usize::from(goes_on)), "{name}: {reply:?}");
+            crate::scene::tests::ADDRESS.set(None);
+            assert_eq!(*read.lock().unwrap(), vec!["Clico em «Excluir»? · loja.test"; usize::from(asks)], "{name}");
+            // the pointer comes back from the HUD before the click
+            assert_eq!((reply.ok, inputs(&seen)), (goes_on, 1 + usize::from(goes_on) + usize::from(asks)), "{name}: {reply:?}");
+            assert_eq!(seen.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("pointer_click")).count(), usize::from(asks), "{name}");
             if !goes_on {
                 assert!(finished(&mut events).await.1.starts_with(CLOSED), "{name}");
                 assert_eq!(shared.lock().await.left, Some(Left::Closed));
@@ -13775,11 +13813,18 @@ pub(crate) mod tests {
                 let (sock, seen) = fake_comp_showing(&own, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
                 let shared = acting(&sock);
                 shared.lock().await.config.claude_bin = Some(FakeCli::mute(&own).bin);
+                // nobody reads them until the end, and a question comes with more of them
+                shared.lock().await.events_tx = broadcast::channel(4096).0;
                 let mut events = shared.lock().await.events_tx.subscribe();
                 turn_that_waits(&shared).await;
                 let epoch = shared.lock().await.turn_gen;
                 let request = ClientRequest::McpWindowAction { action: action.clone() };
+                // to close it was not asked for, and the user says yes
+                let read = says_yes(&shared).await;
                 assert!(in_task(epoch, dispatch_request(request, &shared)).await.ok, "{name}");
+                let asks = usize::from(name == "away-close");
+                assert_eq!(*read.lock().unwrap(), vec![CLOSES_THE_FRONT; asks], "{name}");
+                assert_eq!(carried_out(&seen).iter().filter(|r| r.to_string().contains("close_window")).count(), asks, "{name}");
                 later(&mut *shared.lock().await, wait);
                 after_inputs(&sock, 0, then.clone());
                 update_wm_state(&mut *shared.lock().await, then.clone());
@@ -14151,25 +14196,53 @@ pub(crate) mod tests {
         assert!(shared.lock().await.active_cancel.is_none());
     }
 
+    /// What the user reads before a model closes a window without a title that they did not ask to close.
+    const CLOSES_THE_FRONT: &str = "Fecho a janela sem título de «firefox», a que está na frente?";
+    /// The same for one that is not in front.
+    const CLOSES_ANOTHER: &str = "Fecho a janela sem título de «firefox», a que não está na frente?";
+
     #[tokio::test]
     async fn a_whole_window_that_is_not_of_the_request_is_put_away_or_closed_without_going_there() {
         use lume_wm::WmAction as A;
         let id = || "2".to_string();
-        for (name, action) in [
-            ("close", A::CloseWindow { id: id() }),
-            ("minimize", A::MinimizeWindow { id: id() }),
-            ("move", A::MoveWindowToWorkspace { id: id(), workspace: 2 }),
-            ("float", A::ToggleFloat { id: id() }),
-            ("fullscreen", A::ToggleFullscreen { id: id() }),
+        let close = || A::CloseWindow { id: id() };
+        // nobody asked to close it, so the user is asked. `Some(false)` reads the question and never answers.
+        for (name, action, hud, goes) in [
+            ("close", close(), Some(true), true),
+            ("close-unanswered", close(), Some(false), false),
+            ("close-no-hud", close(), None, false),
+            ("minimize", A::MinimizeWindow { id: id() }, None, true),
+            ("move", A::MoveWindowToWorkspace { id: id(), workspace: 2 }, None, true),
+            ("float", A::ToggleFloat { id: id() }, None, true),
+            ("fullscreen", A::ToggleFullscreen { id: id() }, None, true),
         ] {
             let name = format!("beside-{name}");
-            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
             turn_that_waits(&shared).await;
             let epoch = shared.lock().await.turn_gen;
-            let reply = in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action }, &shared)).await;
-            assert!(reply.ok, "{name}: {reply:?}");
+            let closes = matches!(action, A::CloseWindow { .. });
+            let mut cards = if hud.is_some() { Some(confirm::tests::cards(&*shared.lock().await)) } else { None };
+            let user = async {
+                let Some(cards) = &mut cards else { return };
+                let (question, answer) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await.expect("a question").unwrap();
+                assert_eq!(question.line(), CLOSES_ANOTHER, "{name}");
+                assert!(!carried_out(&seen).iter().any(|r| r.to_string().contains("close_window")), "{name}: nothing is closed while they read");
+                tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                if hud == Some(true) {
+                    answer.send(true).unwrap();
+                }
+            };
+            let (reply, ()) = tokio::join!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action }, &shared)), user);
+            assert_eq!(reply.ok, goes, "{name}: {reply:?}");
+            let closed = carried_out(&seen).iter().filter(|r| r.to_string().contains("close_window")).count();
+            assert_eq!(closed, usize::from(goes && closes), "{name}: {reply:?}");
+            if !goes {
+                let why = reply.error.unwrap();
+                assert!(if hud.is_some() { why == confirm::NO_ANSWER } else { why.ends_with(confirm::OPEN_IT) }, "{name}: {why}");
+                continue;
+            }
             let st = shared.lock().await;
             assert!(st.active_cancel.is_some() && !st.may_act_on("2"), "{name}: and that is no leave to act in it");
         }

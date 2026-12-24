@@ -5168,6 +5168,11 @@ pub(crate) mod tests {
         windows.iter().flat_map(|id| std::iter::repeat_n(unnamed_in(id), 20)).collect()
     }
 
+    /// The same for a single click: the next one in that window has no yes.
+    pub(crate) fn agreed_once(window: &str) -> String {
+        unnamed_in(window)
+    }
+
     /// A program with a rule of its own that lets everything go: it describes nothing, and still gets clicks and keys.
     pub(crate) const RULED: &str = "com-regra-propria";
 
