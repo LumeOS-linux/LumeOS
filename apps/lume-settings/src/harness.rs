@@ -2259,6 +2259,9 @@ fn back_and_forward_are_where_the_page_begins() {
                 let after = lume_ui::shell::window::title_at(2.0 * NAV_BTN + NAV_GAP);
                 assert!((title.x - after).abs() <= 0.5, "{case}: {title:?}, and not from {after}");
             }
+            // The search, over the sidebar, has the presses on it.
+            let search = press_twice(&mut b, Point::new(200.0, y));
+            assert!(search.is_empty(), "{section:?} {width}: {search:?}");
             // Over the page, and by the search over the sidebar, not on it.
             for x in [width - 200.0, SIDEBAR_W - NAV_PAD_X / 2.0] {
                 let free = press_twice(&mut b, Point::new(x, y));
