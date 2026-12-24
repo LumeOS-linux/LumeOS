@@ -746,6 +746,8 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
     if !look::nevoa() {
         return;
     }
+    /// Enough to scroll as far as it does here: all of them are drawn, each time.
+    const ITEMS: usize = 90;
     /// The page's rows of px from the bar down, each with how far from the
     /// page's colour it gets, away from the sidebar's line and the scrollbar.
     fn below(sim: &mut Sim, scale: f32, x: [f32; 2]) -> Vec<u8> {
@@ -762,26 +764,36 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
             .map(|y| (x0..x1).flat_map(|x| (0..3).map(move |c| (4 * (y * w as usize + x) + c, c))).map(|(k, c)| shot[k].abs_diff(page[c])).max().unwrap())
             .collect()
     }
+    // All that shows, each with where it was seen.
+    let mut shown = Vec::new();
     // As it goes, before the app is told how far.
     let mut sim = Sim::new();
-    sim.read(View::Grid, 600);
+    sim.read(View::Grid, ITEMS);
     std::thread::sleep(Duration::from_millis(400));
     sim.frames();
     sim.app.tab_mut().select_all();
     let at = sim.swipe(40.0);
     assert!(at > 16.0 && sim.app.tab().scroll_y == 0.0, "it is at {at}, and the app has it at {}", sim.app.tab().scroll_y);
     let drawn = below(&mut sim, 1.0, [120.0, 300.0]);
-    assert!(drawn[0] <= 3 && drawn[14..].iter().any(|&d| d > 8), "going, at {at}: {drawn:?}");
+    assert!(drawn[14..].iter().any(|&d| d > 8), "going, at {at}, there are no icons to look at: {drawn:?}");
+    if drawn[0] > 3 {
+        shown.push(format!("going, at {at}: {:?}", &drawn[..3]));
+    }
+    // There is one at a time: the next waits for this one to be gone.
+    drop(sim);
     for view in [View::List, View::Grid] {
         let mut sim = Sim::new();
-        sim.read(view, 600);
+        sim.read(view, ITEMS);
         std::thread::sleep(Duration::from_millis(400));
         sim.frames();
         sim.app.tab_mut().select_all();
-        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+        // Where the bar ends is on a whole px in some, and in some on a part of
+        // one, over and under its half.
+        let scales = [1.0_f32, 16.0 / 15.0, 1.25, 1.3333, 1.5, 5.0 / 3.0, 2.0];
+        for (dark, scale) in scales.map(|scale| (false, scale)).into_iter().chain([(true, 1.0), (true, 1.3333)]) {
             look::set_dark(dark);
             sim.app.scale = scale;
-            for y in [0.0_f32, 200.0, 206.0, 212.0, 218.0, 224.0] {
+            for y in [0.0_f32, 200.0, 206.5, 218.5] {
                 let what = format!("{view:?}, dark {dark}, at {scale}, scrolled to {y}");
                 sim.app.tab_mut().scroll_y = y;
                 sim.done(view::scroll_task(y));
@@ -790,11 +802,14 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
                 let clear = if view == View::List { view::rows_inset(view, 0.0) } else { 1.0 };
                 let clear = (clear * scale).floor() as usize;
                 let over = drawn[..clear].iter().max().unwrap();
-                assert!(*over <= 3, "{what}: something shows over where the rows end ({over}): {drawn:?}");
+                if *over > 3 {
+                    shown.push(format!("{what}: {:?}", &drawn[..clear + 2]));
+                }
                 if y > 0.0 {
                     assert!(drawn[clear..].iter().any(|&d| d > 8), "{what}: there are no rows to look at");
                 }
             }
         }
     }
+    assert!(shown.is_empty(), "something shows over where the rows end:\n{}", shown.join("\n"));
 }

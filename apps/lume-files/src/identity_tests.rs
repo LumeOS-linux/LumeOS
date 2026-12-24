@@ -1074,7 +1074,7 @@ fn a_press_on_the_list_s_header_ends_a_name_being_written() {
     };
     sim.app.tab_mut().rename = Some(rename);
     sim.frame();
-    let at = Point::new(sim.app.content_x() + 200.0, look::bar_h() + 12.0);
+    let at = Point::new(sim.app.content_x() + 200.0, look::bar_h() + look::over_items() + 12.0);
     sim.point(at);
     sim.frame();
     sim.event(button(true));
