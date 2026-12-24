@@ -1022,6 +1022,7 @@ impl DiveApp {
     /// How to stop it. Esc twice reaches only what may act: lume-comp follows no turn that only looks.
     fn footer_text(&self) -> &'static str {
         match self.status.mode {
+            DiveMode::Act if self.status.one_escape => "Esc aborts",
             DiveMode::Act => "Esc 2x aborts",
             DiveMode::Guide => "Stop button ends the answer",
         }
@@ -1077,7 +1078,20 @@ impl DiveApp {
         {
             return Some(self.bubble_text.trim().to_string());
         }
-        self.going.under().filter(|_| self.has_work())
+        let lines = [self.going.under().filter(|_| self.has_work()), self.how_to_stop().map(Into::into)];
+        Some(lines.into_iter().flatten().collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
+    }
+
+    /// Which Esc stops the request that runs. With the keyboard in the pill it is one, whatever the request may do. In a window
+    /// it is for lume-comp to hear, which follows no turn that only looks.
+    fn how_to_stop(&self) -> Option<&'static str> {
+        if !self.is_busy() {
+            None
+        } else if self.focused {
+            Some(ONE_ESC)
+        } else {
+            (self.status.mode == DiveMode::Act).then_some(if self.status.one_escape { ONE_ESC } else { TWO_ESC })
+        }
     }
 
     /// Whether what stands under the pill is an answer that may fold: a longer one, with no button and nothing that goes on.
@@ -1301,6 +1315,8 @@ const A11Y_SETTING_ON: &str = "The accessibility setting is still on, but this s
 const A11Y_NO_WAY_BACK: &str = "Accessibility is on, but Dive could not tell or write down how it was before, so it cannot offer \
      to turn it off later. By hand: gsettings set org.gnome.desktop.interface toolkit-accessibility false, and sign in again.";
 
+const ONE_ESC: &str = "Esc para";
+const TWO_ESC: &str = "Esc duas vezes para";
 const NOT_RUNNING: &str = "Not running: its service is stopped or locked.";
 
 const A11Y_OFF: &str = "Turn accessibility off";
@@ -3501,6 +3517,33 @@ mod tests {
         let _ = hud.update(in_window(DivePhase::Acting, "notas.txt"));
         let _ = hud.update(in_window(DivePhase::Idle, "notas.txt"));
         assert!(hud.offers_field() && !hud.grabs);
+    }
+
+    /// As many times as it takes: lume-comp hears two in a window until it says otherwise, and the pill one.
+    #[test]
+    fn the_pill_says_which_esc_stops_the_request() {
+        let mut hud = at_login();
+        assert_eq!(hud.how_to_stop(), None, "nothing runs");
+        let _ = hud.update(in_window(DivePhase::Acting, "Notas"));
+        assert_eq!(hud.current_bubble().as_deref(), Some("Esc duas vezes para"));
+        hud.status.one_escape = true;
+        assert_eq!(hud.how_to_stop(), Some("Esc para"));
+        hud.status.one_escape = false;
+        let _ = hud.update(Msg::WriteNow);
+        let number = hud.writes.unwrap().number;
+        let _ = hud.update(Msg::Rests(number, 1, Ok(())));
+        assert_eq!(hud.how_to_stop(), Some("Esc duas vezes para"), "the keyboard is not here yet");
+        let _ = hud.keyboard_moved(true);
+        assert_eq!(hud.how_to_stop(), Some("Esc para"));
+        let _ = hud.on_escape();
+        assert!(hud.writes.is_none(), "one was enough");
+        let _ = hud.update(in_window(DivePhase::Idle, "Notas"));
+        assert_eq!(hud.how_to_stop(), None);
+        // what only looks is not stopped by an Esc in a window
+        let _ = hud.update(in_window(DivePhase::Acting, "Notas"));
+        hud.focused = false;
+        hud.status.mode = DiveMode::Guide;
+        assert_eq!(hud.how_to_stop(), None);
     }
 
     /// The Dive types in the window: until it says that it stopped, the pill has no keyboard.
