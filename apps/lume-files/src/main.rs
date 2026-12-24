@@ -835,8 +835,8 @@ pub enum Message {
     /// The window's state changed (or its size): libcosmic has just set
     /// its framed look back; take it away again once that has landed.
     Reframe,
-    /// A window went into full screen, or not.
-    Fullscreen(window::Id, bool),
+    /// What the compositor says a window is: full screen, maximized.
+    WindowMode(window::Id, lume_ui::window_state::Mode),
     /// Shell theme or UI font scale changed (`lume_ui::theme::subscription`).
     ThemeChanged,
     /// File chooser sheet actions (`--chooser`).
@@ -1062,6 +1062,9 @@ pub struct App {
     modifiers: Modifiers,
     window_w: f32,
     window_h: f32,
+    /// As the compositor says: `core.window.is_maximized` is always set here
+    /// ([`Application::update`]).
+    maximized: bool,
     scale: f32,
     /// The tab, the item (its path, or its name if it has none) and when.
     last_click: Option<(u64, PathBuf, Instant)>,
@@ -1718,9 +1721,10 @@ impl App {
                 }
             }
             Message::Reframe => return unframe_later(),
-            Message::Fullscreen(id, on) => {
+            Message::WindowMode(id, mode) => {
                 if self.core.main_window_id() == Some(id) {
-                    lume_ui::sidebar::set_fullscreen(on);
+                    lume_ui::sidebar::set_fullscreen(mode.fullscreen);
+                    self.maximized = mode.maximized;
                 }
                 return unframe_later();
             }
@@ -5102,7 +5106,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.nav(nav).title(self.bar_title()).end(tools).view()
+        bar.maximized(self.maximized).nav(nav).title(self.bar_title()).end(tools).view()
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface
@@ -5304,6 +5308,7 @@ impl Application for App {
             modifiers: Modifiers::empty(),
             window_w: initial_w,
             window_h: initial_h,
+            maximized: false,
             scale: 1.0,
             last_click: None,
             drop_hover: None,
@@ -5838,7 +5843,10 @@ fn listened(event: Event, status: event::Status, window: window::Id) -> Option<M
         Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
         Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowScale(window, scale)),
-        event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(window, on)),
+        Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
+            event::wayland::WindowEvent::WindowState(state),
+        ))) => Some(Message::WindowMode(window, lume_ui::window_state::Mode::from_state(state))),
+        _ => None,
     }
 }
 

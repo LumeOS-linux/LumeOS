@@ -30,8 +30,7 @@ use crate::popup::Kind;
 use crate::view::Look;
 use crate::{App, Message, find, recent, sidebar};
 
-/// Where the menu and the list of recent documents end, from the window's
-/// right edge: under the bar's own controls, before the window's.
+/// Into the bar's last control, from its end.
 const POPOVER_IN: f32 = 4.0;
 /// From the bar to the menu under it.
 const MENU_GAP: f32 = 2.0;
@@ -396,7 +395,8 @@ pub fn under_bar<'a>(card: Element<'a, Message>, close: Message, nop: Message) -
     .into()
 }
 
-/// From the window's right to a popover's: by its button, before the window's.
+/// Where the menu and the list of recent documents end, from the window's
+/// right edge: under the bar's own controls, before the window's.
 pub fn popover_x() -> f32 {
     window::buttons_w() + POPOVER_IN
 }

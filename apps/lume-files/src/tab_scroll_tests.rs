@@ -539,7 +539,7 @@ fn back_and_forward_never_move() {
         }
 
         fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
-            if bounds.y < 40.0 {
+            if bounds.y < look::bar_h() {
                 self.0.push((text.to_string(), bounds));
             }
         }
@@ -575,8 +575,9 @@ fn back_and_forward_never_move() {
             // An arrow does what it did, all over it; with nowhere to go it
             // does nothing, nor is it the bar, which drags the window and,
             // pressed twice, maximizes it.
+            let y = lume_ui::shell::window::line_h() / 2.0;
             let mut press = |x: f32, then: f32| {
-                let (at, then) = (Point::new(x, 20.0), Point::new(then, 20.0));
+                let (at, then) = (Point::new(x, y), Point::new(then, y));
                 let mut said = Vec::new();
                 let [down, up] = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased].map(|e| e(mouse::Button::Left));
                 let to = |position| mouse::Event::CursorMoved { position };
@@ -698,6 +699,7 @@ fn the_places_scroll_over_the_bar() {
     if !look::nevoa() {
         return;
     }
+    let line = lume_ui::shell::window::line_h() / 2.0;
     let folder = |n: usize| PathBuf::from(format!("/tmp/place {n:02}"));
     let mut sim = Sim::new();
     sim.app.bookmarks = (0..40).map(|n| (folder(n), format!("Place {n:02}"))).collect();
@@ -707,13 +709,13 @@ fn the_places_scroll_over_the_bar() {
     let after = favorites.places.len() - 32;
     locations.places.splice(0..0, favorites.places.split_off(after));
     sim.read(View::List, 40);
-    assert!((seen(&mut sim, "Favorites") - 20.0).abs() < 1.0, "it is on the line of the window's title");
-    assert_eq!(press(&mut sim, 20.0), (None, true), "on the title is the bar");
+    assert!((seen(&mut sim, "Favorites") - line).abs() < 1.0, "it is on the line of the window's title");
+    assert_eq!(press(&mut sim, line), (None, true), "on the title is the bar");
 
-    bring(&mut sim, "Place 03", 20.0);
+    bring(&mut sim, "Place 03", line);
     assert!(seen(&mut sim, "Favorites") < 0.0, "it went with the places");
-    assert_eq!(press(&mut sim, 20.0), (Some(folder(3)), false), "a place on the bar");
-    assert_eq!(drop_at(&mut sim, 20.0), Some(dnd::DropTo::Folder(folder(3))), "files let go on it");
+    assert_eq!(press(&mut sim, line), (Some(folder(3)), false), "a place on the bar");
+    assert_eq!(drop_at(&mut sim, line), Some(dnd::DropTo::Folder(folder(3))), "files let go on it");
     // It is the one shown: it has the plate, and its ink, over the bar's.
     sim.app.tab_mut().location = Location::Path(folder(3));
     sim.app.sync_plate();
@@ -735,9 +737,9 @@ fn the_places_scroll_over_the_bar() {
         let k = 4 * (y as usize * SIZE.width as usize + 12);
         (0..3).any(|c| shot[k + c] != side[c])
     };
-    assert_eq!([plated(20.0), plated(next)], [true, false], "the plate is not under the place shown");
+    assert_eq!([plated(line), plated(next)], [true, false], "the plate is not under the place shown");
     let between = (seen(&mut sim, "Place 03") + next) / 2.0;
-    assert!(between < 40.0, "{between} is under the bar");
+    assert!(between < look::bar_h(), "{between} is under the bar");
     assert_eq!(press(&mut sim, between), (None, true), "between two places is the bar");
 
     // Cut by the top of the window, what is left of it.
@@ -745,9 +747,38 @@ fn the_places_scroll_over_the_bar() {
     assert_eq!(press(&mut sim, 3.0), (Some(folder(5)), false), "a place that is cut");
     assert_eq!(drop_at(&mut sim, 3.0), Some(dnd::DropTo::Folder(folder(5))), "files let go on one that is cut");
 
-    bring(&mut sim, "Locations", 20.0);
+    bring(&mut sim, "Locations", line);
     assert!(seen(&mut sim, "Favorites") < 0.0 && seen(&mut sim, "Place 07") < 0.0);
-    assert_eq!(press(&mut sim, 20.0), (None, true), "on the second title is the bar too");
+    assert_eq!(press(&mut sim, line), (None, true), "on the second title is the bar too");
+}
+
+/// The corner of the screen closes a maximized window, and in one that is not
+/// it is the bar's: by what the compositor says, and not by what this app
+/// tells libcosmic.
+#[test]
+fn the_corner_closes_only_a_maximized_window() {
+    use lume_ui::lights::{Event as Of, Light};
+    if !look::nevoa() {
+        return;
+    }
+    let mut sim = sim(View::List);
+    for maximized in [false, true, false] {
+        sim.app.maximized = maximized;
+        // It says there that it is, whatever the window is.
+        sim.send(Message::None);
+        assert!(sim.app.core.window.is_maximized);
+        let mut press = |at: Point| {
+            let mut said = Vec::new();
+            for event in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+                sim.cache = ui.into_cache();
+            }
+            said.iter().any(|m| matches!(m, Message::Lights(Of::Press(Light::Close))))
+        };
+        assert_eq!(press(Point::new(SIZE.width - 0.5, 0.5)), maximized, "the corner");
+        assert!(press(Point::new(SIZE.width - 17.0, 17.0)), "maximized {maximized}: the button");
+    }
 }
 
 /// The sidebar is of one tone from the top of the window to its foot, and the
@@ -980,7 +1011,7 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
         }
 
         fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
-            if bounds.y < 40.0 {
+            if bounds.y < look::bar_h() {
                 self.0.push((text.to_string(), bounds));
             }
         }
@@ -1436,7 +1467,7 @@ fn the_bar_gives_way_in_order() {
     for w in (520..=1200).rev().map(|w| w as f32) {
         // The page's part of the bar, after back and forward and up to the
         // window's buttons.
-        let room = w - (w * 0.22).clamp(180.0, 260.0) - 134.0 - 79.0 - title_clear();
+        let room = w - (w * 0.22).clamp(180.0, 260.0) - lume_ui::shell::window::buttons_w() - lume_ui::tokens::now().window.gap - 79.0 - title_clear();
         let fit = BarFit::of(room, 300.0);
         let title = room - fit.tools(fit.search.unwrap_or(BAR_GLYPH));
         assert!(title >= if fit.views { TITLE_MIN_W } else { 44.0 }, "{w}: {title} for the title, {fit:?}");
