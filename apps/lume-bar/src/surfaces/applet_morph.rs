@@ -3,6 +3,13 @@
 //! of the old one, where it is and as wide as it is, and settles in its own
 //! place, while the old one goes the other way and fades (macOS, iOS).
 //!
+//! In the new look no card is see-through on the way ([`Feel::covers`]): the
+//! glass of a card is as opaque as the card, so between one going and one
+//! coming what was behind showed sharp, and more so on a quick run along the
+//! bar, where the new one went before it had come (the owner, 23/12). The new
+//! card is there whole from its first frame, over the old one, which then goes
+//! at once.
+//!
 //! The compositor runs both (`lume_surface_motion_v1`: offset, scale about the
 //! card's top centre, opacity): each card draws one frame, at rest, and nothing
 //! in the bar runs until it is over. Sent elsewhere on its way (a quick run
@@ -28,7 +35,8 @@ pub struct Feel {
     pub slide: f32,
     /// How much of the difference of their widths each one takes, 0 to 1.
     pub scale: f32,
-    /// How opaque the new card is as it comes out of the old one.
+    /// How opaque the new card is as it comes out of the old one; 1: it is
+    /// whole from the start, and the old one goes at once ([`Feel::covers`]).
     pub from_opacity: f32,
     /// With one open, the pointer over another applet opens its card…
     pub hover_switch: bool,
@@ -46,7 +54,7 @@ impl Default for Feel {
             out_curve: Curve::OutQuad,
             slide: 1.0,
             scale: 1.0,
-            from_opacity: 0.0,
+            from_opacity: if super::kit::nevoa() { 1.0 } else { 0.0 },
             hover_switch: true,
             hover_ms: 90,
         }
@@ -103,6 +111,11 @@ impl Feel {
 
     pub fn morphs(&self) -> bool {
         self.in_ms > 0
+    }
+
+    /// From one card to the next, one of them is always whole.
+    pub fn covers(&self) -> bool {
+        self.from_opacity >= 1.0
     }
 }
 
@@ -265,7 +278,7 @@ mod tests {
         // Its top centre on the old one's, as wide as it.
         assert_eq!(from.offset, Some(Vector::new((1300.0 + 160.0) - (1380.0 + 200.0), 0.0)));
         assert_eq!(from.scale, Some((320.0 / 400.0, origin)));
-        assert_eq!(from.opacity, Some(0.0));
+        assert_eq!(from.opacity, Some(if super::super::kit::nevoa() { 1.0 } else { 0.0 }));
         let m = entrance(origin, &Feel::default());
         assert!(m.from.is_none(), "from where it is seen");
         assert_eq!(m.to, Look::new().opacity(1.0).offset(Vector::ZERO).scale(1.0, origin));
@@ -325,6 +338,13 @@ mod tests {
         }
         assert!((progress(Curve::Spring, 1.0) - 0.99).abs() < 0.001);
         assert!((progress(Curve::InOutQuad, 0.5) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_card_whole_from_the_start_covers() {
+        assert!(feel("[applets]\nfrom_opacity = 1\n").covers());
+        assert!(!feel("[applets]\nfrom_opacity = 0.9\n").covers());
+        assert_eq!(Feel::default().covers(), super::super::kit::nevoa());
     }
 
     #[test]

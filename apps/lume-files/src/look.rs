@@ -48,6 +48,12 @@ pub fn on_glass() -> Palette {
     lume_ui::sidebar::on_glass(&palette())
 }
 
+/// What the name of a place and its symbol are drawn with, shown or not, on the
+/// sidebar `p` is for ([`on_glass`]).
+pub fn place_ink_in(p: &Palette) -> Color {
+    p.fg
+}
+
 /// What a plate of `from` takes over it to look as one of `to`: the same tone,
 /// stronger. None where it is no stronger.
 pub fn veil_to(from: Color, to: Color) -> Color {
@@ -658,13 +664,13 @@ mod tests {
                     for behind in [Color::WHITE, Color::BLACK] {
                         let glass = over(behind, tint, tint.a);
                         let on = |ground: Color, plate: Color| over(ground, plate, plate.a);
-                        let bare = contrast(p.fg, glass);
+                        let bare = contrast(place_ink_in(&p), glass);
                         for focused in [true, false] {
                             let plate = on(glass, chosen_plate(&p, focused, false));
                             let [over_it, pressed] = [false, true].map(|pressed| on(plate, veil_on_place_in(&p, focused, pressed)));
                             for (what, ground) in [("still", plate), ("pointed", over_it), ("pressed", pressed)] {
                                 let at = format!("dark {dark}, {percent}, over {behind:?}, focused {focused}, {what}");
-                                let name = contrast(p.fg, ground);
+                                let name = contrast(place_ink_in(&p), ground);
                                 println!("PLACE {at}: {name:.2} of {bare:.2}");
                                 assert!(name >= READS.min(bare) - 0.05, "{at}: the name is {name:.2} of {bare:.2}");
                                 let number = contrast(p.subtle_on(p.control.row_on_pressed), ground);
