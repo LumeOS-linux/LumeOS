@@ -3210,8 +3210,17 @@ fn order_to(kind: Kind) -> Option<&'static str> {
     }
 }
 
+/// Whether a button of this name only brings up the field or the box where one writes: nothing goes out by it. Beside a text
+/// that waits it may be the one that sends.
+fn only_opens_a_field(name: &str) -> bool {
+    const OPENS: &[&str] = &["respond", "coment", "encaminh", "compartilh", "partilh", "convid", "reply", "comment", "forward", "share", "invite"];
+    risk::plain(name).split_whitespace().next().is_some_and(|first| OPENS.iter().any(|opens| first.starts_with(opens)))
+}
+
 /// What `judged` of an act comes to once the order may be spent.
 struct Ordered {
+    /// What it is, when it is one that is asked about or that only an order lets out.
+    kind: Option<Kind>,
     asked_for: Option<Kind>,
     agreed: bool,
     /// What it spends when it goes out, with the order or with a yes.
@@ -3220,24 +3229,25 @@ struct Ordered {
     already: bool,
 }
 
-/// `kind`: what the act is when no order counts. `same_act`: it only opens the box that asks, or answers that box.
+/// `kind`: what the act is when no order counts. `same_act`: it only opens what comes before the act, or answers the box that
+/// the act brought up.
 fn once_for_all((asked_for, agreed): (Option<Kind>, bool), kind: impl FnOnce() -> Option<Kind>, told: &[String], same_act: bool) -> Ordered {
     let kind = asked_for.or_else(|| if agreed { kind() } else { None });
     let spends = kind.and_then(order_to);
     let already = spends.is_some_and(|order| told.iter().any(|told| told == order));
     let with_a_draft = kind == Some(Kind::Send) && told.iter().any(|told| told == WITH_A_DRAFT);
     if agreed && (already || with_a_draft) && !same_act {
-        return Ordered { asked_for: kind, agreed: false, spends, already };
+        return Ordered { kind, asked_for: kind, agreed: false, spends, already };
     }
-    Ordered { asked_for, agreed, spends, already }
+    Ordered { kind, asked_for, agreed, spends, already }
 }
 
 /// Kept in `told` when something is pressed that an order or a yes let out, to tell the box that it brings up from what was
-/// there. `entry`: the name of the entry of a menu, when it is one.
-fn pressed_at(entry: Option<&str>, front: &WmWindow, wm: &WmState, scene: &Scene, in_dialog: bool) -> String {
+/// there. `kind`: what that act was. `entry`: the name of the entry of a menu, when it is one.
+fn pressed_at(entry: Option<&str>, kind: Option<Kind>, front: &WmWindow, wm: &WmState, scene: &Scene, in_dialog: bool) -> String {
     let names: Vec<String> = scene.elements.iter().filter(|e| !e.menu).map(|e| risk::plain(&e.name)).collect();
     let windows: Vec<&str> = wm.windows.iter().map(|w| w.id.as_str()).collect();
-    json!({ "entry": entry, "window": front.id, "pid": front.pid, "windows": windows, "names": names, "dialog": in_dialog }).to_string()
+    json!({ "entry": entry, "kind": kind.map(|kind| format!("{kind:?}")), "window": front.id, "pid": front.pid, "windows": windows, "names": names, "dialog": in_dialog }).to_string()
 }
 
 /// The last of those.
@@ -3262,10 +3272,10 @@ pub(crate) fn gives_back(told: &mut Vec<String>, spent: &[String]) {
 }
 
 /// Whether the button `name` in `front` is of a box that `pressed` brought up, see [`pressed_at`]: a dialog in a window of its
-/// own, or one over the same window, in which there was none.
-async fn is_in_its_box(client: &SceneClient, wm: &WmState, front: &WmWindow, pressed: &Value, name: &str, in_dialog: bool) -> bool {
+/// own, or one over the same window, in which there was none. To erase brings up no box that sends: `kind` is the same.
+async fn is_in_its_box(client: &SceneClient, wm: &WmState, front: &WmWindow, pressed: &Value, (name, kind): (&str, Option<Kind>), in_dialog: bool) -> bool {
     let had = |list: &str, what: &str| pressed[list].as_array().is_none_or(|before| before.iter().any(|one| one == what));
-    if front.pid == 0 || pressed["pid"] != json!(front.pid) {
+    if front.pid == 0 || pressed["pid"] != json!(front.pid) || kind.is_none_or(|kind| pressed["kind"] != format!("{kind:?}").as_str()) {
         return false;
     }
     if pressed["window"] == front.id.as_str() {
@@ -3647,8 +3657,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         let around = Around { near: &near, dialog: text.dialog, form: text.form, twins: 1, danger, ..around };
                         let judged = |spent| decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { spent, ..around });
                         let told = shared.lock().await.turn_guard.told.clone();
-                        let Ordered { asked_for, spends: order, already, .. } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, false);
-                        spends.extend(order.map(String::from));
+                        let opens = only_opens_a_field(&words.name);
+                        let Ordered { kind, asked_for, spends: order, already, .. } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, opens);
+                        if let Some(order) = order.filter(|_| !opens) {
+                            spends.extend([order.into(), pressed_at(None, kind, front, &wm, &scene, text.dialog)]);
+                        }
                         // Still the same words at the same place.
                         if client.words_at(&scene, &wm, point).await.is_none_or(|now| now.obj != words.obj || now.name != words.name) {
                             return Err(TARGET_CHANGED.into());
@@ -3681,9 +3694,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         return Err(ONE_AT_A_TIME.into());
                     }
                     let told_now = shared.lock().await.turn_guard.told.clone();
-                    let order = order_to(kind);
+                    let order = order_to(kind).filter(|_| !only_opens_a_field(&meant.said));
                     let already = order.is_some_and(|order| told_now.iter().any(|told| told == order));
-                    spends.extend(order.map(String::from));
+                    if let Some(order) = order {
+                        // The box that it brings up is the rest of what the user says yes to.
+                        spends.extend([order.into(), pressed_at(None, Some(kind), front, &wm, &scene, false)]);
+                    }
                     let at = Setting { guess: Some(&meant.said), in_menu, already, ..Setting::new(kind, front, &scene) };
                     asks = Some(confirm::subject(&client, at).await?);
                     continue;
@@ -3728,9 +3744,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, tools: text.tools, inside: &inside, twins, writes, draft, danger, ..around };
                 let told = shared.lock().await.turn_guard.told.clone();
                 // The button of the box that the last press brought up is still the same act.
+                let judged = |spent| decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around });
+                let is = || judged(true).ok()?.0;
                 let pressed = last_pressed(&told).filter(|_| !element.menu);
                 let in_its_box = match &pressed {
-                    Some(pressed) => is_in_its_box(&client, &wm, front, pressed, &name, text.dialog).await,
+                    Some(pressed) => is_in_its_box(&client, &wm, front, pressed, (name.as_str(), is()), text.dialog).await,
                     None => false,
                 };
                 let spent = match told.iter().filter(|told| **told == name).count() {
@@ -3740,12 +3758,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 };
                 // "Excluir…" only opens the box that asks, and the yes is for the button there.
                 let asks_first = element.menu && ["…", "..."].iter().any(|end| element.name.trim_end().ends_with(end));
-                let judged = |spent| decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around });
-                let Ordered { asked_for, agreed, spends: order, already } = once_for_all(judged(spent)?, || judged(true).ok()?.0, &told, asks_first || in_its_box);
-                if !asks_first {
+                let opens = asks_first || !draft && only_opens_a_field(&name);
+                let Ordered { kind, asked_for, agreed, spends: order, already } = once_for_all(judged(spent)?, is, &told, opens || in_its_box);
+                if !opens {
                     spends.extend(order.map(String::from));
                     if order.is_some() || agreed && element.menu {
-                        spends.push(pressed_at(element.menu.then_some(name.as_str()), front, &wm, &scene, text.dialog));
+                        spends.push(pressed_at(element.menu.then_some(name.as_str()), kind, front, &wm, &scene, text.dialog));
                     }
                 }
                 if agreed && !asks_first {
@@ -3829,7 +3847,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 (asked_for, already) = (ordered.asked_for, ordered.already);
                 if way == Use::Enter {
                     if let Some(order) = ordered.spends {
-                        spends.extend([order.into(), pressed_at(None, front, &wm, &scene, text.dialog)]);
+                        spends.extend([order.into(), pressed_at(None, ordered.kind, front, &wm, &scene, text.dialog)]);
                     }
                     if ordered.agreed {
                         spends.push(once);
@@ -5549,6 +5567,16 @@ pub(crate) mod tests {
             assert!(has_enter(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()), "{keys:?}");
         }
         assert!(!has_enter(&["Tab".into()]) && !has_enter(&["e".into()]));
+    }
+
+    #[test]
+    fn a_button_that_only_opens_a_field_is_known_by_its_first_word() {
+        for name in ["Responder", "Responder a todos", "Comentar", "Encaminhar", "Compartilhar", "Convidar", "Convide alguém", "Reply", "Comment", "Forward", "Share", "Invite people"] {
+            assert!(only_opens_a_field(name), "{name}");
+        }
+        for name in ["Enviar", "Enviar resposta", "Enviar convite", "Publicar", "Postar", "Publicar comentário", "Send", "Send reply", "Post", "Excluir", ""] {
+            assert!(!only_opens_a_field(name), "{name}");
+        }
     }
 
     /// Typing against a compositor and an accessibility tree that are both made up here and share one
@@ -8496,7 +8524,7 @@ pub(crate) mod tests {
             }
 
             const MANDA: &str = "compara os dois projetos e manda oi no chat";
-            const SENT: &str = "Uma mensagem já saiu neste pedido.";
+            const SENT: &str = "Algo já foi enviado neste pedido.";
 
             fn enter() -> Value {
                 json!({ "type": "key_combo", "keys": ["Return"] })
@@ -8581,6 +8609,74 @@ pub(crate) mod tests {
                         assert_eq!((acted, asked.len()), (went.into_iter().map(String::from).collect::<Vec<_>>(), 1), "{user}: {asked:?}");
                         assert!(asked[0].contains("já volto oi") && !asked[0].contains(SENT), "{user}: {asked:?}");
                     }
+                });
+            }
+
+            /// The page as it is after the last click.
+            fn now_shows(desk: &Shared, widgets: Vec<Widget>, focus: Option<usize>, in_a_box: bool) {
+                let mut desk = desk.lock().unwrap();
+                (desk.widgets, desk.focus, desk.dialog) = (widgets, focus, in_a_box);
+                desk.wrap = if in_a_box { Some(&[]) } else { None };
+            }
+
+            /// "Responder" brings up the field, and nothing goes out by it: the order is still there for "Enviar". The one after
+            /// that is asked about.
+            #[test]
+            fn a_button_that_opens_the_field_spends_no_order_to_send() {
+                let about = || widget("Chat da Ana", PARAGRAPH, "Chat da Ana");
+                let desk = Desk::new(None, vec![about()]);
+                on("asked::a_button_that_opens_the_field_spends_no_order_to_send", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    for opens in ["Responder", "Compartilhar", "Reply"] {
+                        new_request(&shared).await;
+                        shared.lock().await.asked = "manda oi no chat".into();
+                        desk.lock().unwrap().acted.clear();
+                        now_shows(&desk, vec![about(), widget(opens, BUTTON, "")], None, false);
+                        assert_eq!(run_at(&shared, &[on_button(opens)]).await.error, None, "{opens}");
+                        now_shows(&desk, vec![about(), widget("Chat", ENTRY, ""), widget("Enviar", BUTTON, "")], Some(1), false);
+                        assert_eq!(run_at(&shared, &[types("oi")]).await.error, None, "{opens}");
+                        assert_eq!(run_at(&shared, &[on_button("Enviar")]).await.error, None, "{opens}: it is what was ordered");
+                        assert!(hud.none_came(), "{opens}: nothing was asked");
+                        let more = [on_button("Enviar")];
+                        let (report, asked) = tokio::join!(run_at(&shared, &more), user(&mut hud, vec![(false, nothing())]));
+                        assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO), "{opens}");
+                        assert!(asked[0].line().contains(SENT), "{opens}: {}", asked[0].line());
+                        assert_eq!(desk.lock().unwrap().acted, [format!("clicked {opens}"), "clicked Enviar".into()]);
+                    }
+                });
+            }
+
+            /// The box that a click brought up is of the same act, whether the click was on a button or on words. One that sends is
+            /// of no click that erased.
+            #[test]
+            fn the_box_of_an_act_is_of_that_kind_of_act() {
+                let about = || widget("Relatório", PARAGRAPH, "Relatório");
+                on("asked::the_box_of_an_act_is_of_that_kind_of_act", Desk::new(None, vec![about()]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let asks_for = async |asked: &str| {
+                        new_request(&shared).await;
+                        shared.lock().await.asked = asked.into();
+                        desk.lock().unwrap().acted.clear();
+                    };
+                    for by in [BUTTON, PARAGRAPH] {
+                        asks_for("exclui o relatório").await;
+                        now_shows(&desk, vec![about(), widget("Excluir", by, ""), widget("Menu", BUTTON, "")], None, false);
+                        assert_eq!(run_at(&shared, &[click_at(1)]).await.error, None, "{by}");
+                        now_shows(&desk, vec![about(), widget("Apagar", BUTTON, "")], None, true);
+                        assert_eq!(run_at(&shared, &[on_button("Apagar")]).await.error, None, "{by}");
+                        assert_eq!(desk.lock().unwrap().acted, ["clicked Excluir", "clicked Apagar"]);
+                    }
+                    asks_for("exclui o relatório e manda oi no chat").await;
+                    shared.lock().await.turn_guard.told.push(SENT_AS_ORDERED.into());
+                    now_shows(&desk, vec![about(), widget("Excluir", BUTTON, "")], None, false);
+                    assert_eq!(run_at(&shared, &[click_at(1)]).await.error, None);
+                    assert!(hud.none_came(), "nothing was asked");
+                    now_shows(&desk, vec![about(), widget("Chat", ENTRY, "oi"), widget("Enviar", BUTTON, "")], None, true);
+                    let sends = [on_button("Enviar")];
+                    let (report, asked) = tokio::join!(run_at(&shared, &sends), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
+                    assert!(asked[0].line().contains(SENT), "{}", asked[0].line());
+                    assert_eq!(desk.lock().unwrap().acted, ["clicked Excluir"]);
                 });
             }
 

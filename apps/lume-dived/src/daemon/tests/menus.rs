@@ -1655,3 +1655,45 @@ async fn an_entry_that_erases_at_once_erases_one_thing_for_one_order() {
     }
     describe_screen(None);
 }
+
+/// Nobody lists the entry, and the user says yes to it. The box that it brings up is the rest of that act: one question in all,
+/// whatever the model called the entry.
+#[tokio::test]
+async fn the_box_of_an_entry_that_nobody_lists_asks_no_second_time() {
+    for (name, said) in [("named", Some("Excluir")), ("unnamed", None)] {
+        let name = format!("menu-box-of-{name}");
+        let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(gtk())]);
+        let shared = acting(&sock);
+        a_picture();
+        describe_screen(Some(listed(vec![element("Ver detalhes", 185.0, 185.0, false)])));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        only_asks(&shared, "exclui este arquivo").await;
+        let mut hud = confirm::tests::cards(&*shared.lock().await);
+        let mut click = json!({ "type": "click", "x": 200, "y": 200 });
+        if let Some(said) = said {
+            click["name"] = json!(said);
+        }
+        let user = async {
+            let (_, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
+            tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+            answer.send(true).unwrap();
+        };
+        let (first, ()) = tokio::join!(steps_of(&shared, vec![click]), user);
+        assert!(first.ok && acts(&seen).len() == 1, "{name}: {first:?}");
+        let mut box_of_it = gtk();
+        box_of_it.popup_window = Some(None);
+        box_of_it.windows.push(window("3", "gtk", PLACE, true));
+        box_of_it.focused_window = Some("3".into());
+        after_inputs(&sock, 0, box_of_it);
+        shared.lock().await.looked = Some("3".into());
+        crate::scene::tests::ROLE.set(Some((16, false)));
+        let mut screen = listed(vec![element("Excluir", 500.0, 400.0, false)]);
+        screen.window_id = "3".into();
+        describe_screen(Some(screen));
+        let second = dispatch_request(step(json!({ "type": "click", "target": "Excluir" })), &shared).await;
+        assert!(second.ok && acts(&seen).len() == 2, "{name}: {second:?}");
+        assert!(hud.none_came(), "{name}: asked once");
+        crate::scene::tests::ROLE.set(None);
+        describe_screen(None);
+    }
+}

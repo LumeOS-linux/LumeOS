@@ -229,7 +229,7 @@ pub mod pt {
         };
         let loses = if question.loses { format!(" {LOSES}") } else { String::new() };
         let already = match question.already {
-            Some(Already::Sent) => " Uma mensagem já saiu neste pedido.",
+            Some(Already::Sent) => " Algo já foi enviado neste pedido.",
             Some(Already::Erased) => " Algo já foi apagado neste pedido.",
             None => "",
         };
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(close.line(), "Fecho a janela «Conta»?");
         assert_eq!(Question { loses: true, ..close.clone() }.line(), "Fecho a janela «Conta»? O que não foi salvo se perde.");
         let before = |already| Question { already: Some(already), ..press("Enviar") }.line();
-        assert_eq!(before(Already::Sent), "Clico em «Enviar»? Uma mensagem já saiu neste pedido. · loja.exemplo.com");
+        assert_eq!(before(Already::Sent), "Clico em «Enviar»? Algo já foi enviado neste pedido. · loja.exemplo.com");
         assert_eq!(before(Already::Erased), "Clico em «Enviar»? Algo já foi apagado neste pedido. · loja.exemplo.com");
         let keys = Question { keys: Some("ctrl+w".into()), ..close };
         assert_eq!(keys.line(), "Aperto ctrl+w e fecho «Conta»?");
