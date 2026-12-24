@@ -4434,7 +4434,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (ANOTHER_PICTURE, "a foto na tela mudou, então nada foi apagado"),
     ("Já existe \"", "já existe algo com esse nome nessa pasta, e a pasta nova ficou sem ele"),
     ("a line break here is an Enter", "o texto tinha uma quebra de linha, que ali já enviaria"),
-    (crate::actions::NOT_TO_TYPE, "o que estava ali podia enviar ou apagar algo, e eu só ia escrever, então não cliquei"),
+    (crate::actions::NOT_TO_TYPE, "o que estava ali era um botão que faz algo, e eu só ia escrever, então não cliquei"),
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
