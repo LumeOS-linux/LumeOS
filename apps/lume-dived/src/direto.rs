@@ -25,7 +25,6 @@ use crate::daemon::{self, SharedState, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
-use crate::actions::Place;
 use crate::router::normalize_pt;
 use crate::scene::{Element, Scene};
 use crate::times::{self, Part, Spent};
@@ -41,7 +40,10 @@ const LOOKS: usize = 4;
 const LISTS_IN: Duration = Duration::from_millis(900);
 /// A page comes to rest this long after the wheel turned.
 const ROLLS: Duration = Duration::from_millis(400);
+/// What moved less than this stayed where it was.
+const STAYS: f64 = 4.0;
 const MOST_LISTED: usize = 120;
+const SCROLLED: &str = "the page was scrolled since that picture, to show what an earlier line pressed, so this point is another place now: look at the new picture";
 const NOT_HERE: &str = "Parei: esta máquina não está mais liberada para o Dive direto.";
 /// Of those that fit what the model looks for.
 const MOST_FOUND: usize = 20;
@@ -690,6 +692,8 @@ struct Round {
     in_doubt: bool,
     /// It did not: it was turned down before anything was pressed.
     untouched: bool,
+    /// The page was scrolled for one of its lines: the points of its picture count no more.
+    scrolled: bool,
 }
 
 impl Round {
@@ -1047,7 +1051,7 @@ fn may_have_acted(act: &Act, why: &str) -> bool {
 
 /// Whether a line that failed for `why` did nothing at all. Anything else than these is a doubt.
 fn surely_nothing(why: &str) -> bool {
-    why.starts_with("não foi feito") || why == direct::NOBODY_THERE || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
+    why.starts_with("não foi feito") || why == SCROLLED || why == direct::NOBODY_THERE || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
 }
 
 /// What the user reads while the line runs. Never a text that is typed.
@@ -1074,27 +1078,46 @@ fn shown(act: &Act, scene: Option<&Scene>) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, this: &mut Round, epoch: u64) -> Result<(), String> {
-    let place = |x: i64, y: i64| scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"));
+    let is_old = this.scrolled;
+    let place = |x: i64, y: i64| {
+        if is_old {
+            return Err(SCROLLED.to_string());
+        }
+        scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"))
+    };
     // The reader took the number, so it was listed. Where it is by now: the list is as old as the thinking of the model.
     let item = async |item: i64| {
         let found = scene.and_then(|scene| Some((scene, named(scene).find(|e| i64::from(e.id) == item)?)));
         let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
         let look = || Box::pin(crate::actions::place_now(shared, scene, element));
-        let at = match look().await? {
-            Place::At(at) => return Ok(at),
-            Place::Perhaps(at) => at,
-            Place::Under { at, .. } if element.page.is_some() => at,
-            Place::Under { what, .. } => return Err(format!("it is covered by {what:?}")),
-        };
-        // A bar or an advertisement that stays at the edge of the window is not in the middle of it.
-        let turn = { crate::actions::to_the_middle(&shared.lock().await.wm_state, at) };
-        if let Some((middle, by)) = turn {
+        let turns = async |middle: (f64, f64), by: f64| {
             send(shared, vec![DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }, DiveInputOp::PointerScroll { dx: 0.0, dy: by }], Some(middle)).await?;
             tokio::time::sleep(ROLLS).await;
+            Ok::<_, String>(())
+        };
+        let first = look().await?;
+        let Some(what) = first.under else { return Ok((first.at, first.scrolled)) };
+        // A bar or an advertisement that stays at the edge of the window is not in the middle of it.
+        let turn = { crate::actions::to_the_middle(&shared.lock().await.wm_state, first.at) }.filter(|_| element.page.is_some());
+        let Some((middle, by)) = turn else { return Err(format!("it is covered by {what:?}")) };
+        turns(middle, by).await?;
+        let mut now = look().await?;
+        let stayed = |at: (f64, f64)| (at.1 - first.at.1).abs() < STAYS;
+        if stayed(now.at) {
+            // It is no part of what the wheel moves, which may be a drawing or a map: that goes back to where it was.
+            turns(middle, -by).await?;
+            match look().await {
+                Ok(back) if stayed(back.at) => now = back,
+                // The page was at its end, and only the way back moved it.
+                _ => {
+                    turns(middle, by).await?;
+                    now = look().await?;
+                }
+            }
         }
-        match look().await? {
-            Place::At(at) | Place::Perhaps(at) => Ok(at),
-            Place::Under { what, .. } => Err(format!("it is covered by {what:?}, also after the page was scrolled: close that first, or press the key that the page shows for it")),
+        match now.under {
+            None => Ok((now.at, first.scrolled || now.scrolled || !stayed(now.at))),
+            Some(what) => Err(format!("it is covered by {what:?}, also after the page was scrolled: close that first, or press the key that the page shows for it")),
         }
     };
     match act {
@@ -1102,7 +1125,8 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
         Act::PressItem { item: n } | Act::FocusItem { item: n } => {
             // Whatever it says, nothing was pressed yet.
-            let at = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            this.scrolled |= scrolled;
             hands.click(shared, at, DiveMouseButton::Left, 1).await
         }
         Act::Drag { x1, y1, x2, y2 } => hands.drag(shared, &[place(*x1, *y1)?, place(*x2, *y2)?]).await,
@@ -1117,7 +1141,8 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
         Act::TypeItem { item: n, text, wpm } => {
             // Whatever it says, nothing was pressed yet.
-            let at = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            this.scrolled |= scrolled;
             hands.click(shared, at, DiveMouseButton::Left, 1).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
             Box::pin(direct::write(shared, text, *wpm)).await

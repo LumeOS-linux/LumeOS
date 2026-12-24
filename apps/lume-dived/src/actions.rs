@@ -1442,19 +1442,15 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
 /// outside of it: whoever is dropped while waiting for them has stopped the request.
 const PLACED_IN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 2 });
 
-/// What came of looking for the place of an element.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Place {
-    /// It is there, and on top as far as its app tells.
-    At((f64, f64)),
-    /// In a page, near the edge where bars and advertisements stand, and the app does not tell what is on top there.
-    Perhaps((f64, f64)),
-    /// Something of the same page is over it.
-    Under { at: (f64, f64), what: String },
+/// Where an element is, and what its app tells of the place.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) at: (f64, f64),
+    /// What of the same window is over it. `None` also when its app does not tell.
+    pub(crate) under: Option<String>,
+    /// Its app scrolled to bring it into view, so no point of an older picture counts any more.
+    pub(crate) scrolled: bool,
 }
-
-/// Bars that stay in place take up to this part of a window, at its top and at its bottom.
-const EDGE: f64 = 0.2;
 
 /// How far the wheel has to turn for a point at `y` to come to the middle of the window that has it.
 pub(crate) fn to_the_middle(wm: &WmState, (x, y): (f64, f64)) -> Option<((f64, f64), f64)> {
@@ -1484,14 +1480,9 @@ pub(crate) async fn place_now(shared: &Arc<Mutex<SharedState>>, scene: &Scene, e
     };
     trace::emit("direct.place", json!({ "ms": began.elapsed().as_millis() as u64, "end": end, "moved": moved, "scrolled": scrolled }));
     match there {
-        Ok(there) if there.hit_test == "covered" => Ok(Place::Under { at: there.point, what: there.covered_by.unwrap_or_default() }),
         Ok(there) => {
-            let at_the_edge = {
-                let st = shared.lock().await;
-                let height = focused_window(&st.wm_state).map_or(0.0, |front| f64::from(front.height));
-                to_the_middle(&st.wm_state, there.point).is_some_and(|(_, by)| by.abs() > height * (0.5 - EDGE))
-            };
-            Ok(if there.hit_test == "unknown" && element.page.is_some() && at_the_edge { Place::Perhaps(there.point) } else { Place::At(there.point) })
+            let under = (there.hit_test == "covered").then(|| there.covered_by.unwrap_or_default());
+            Ok(Place { at: there.point, under, scrolled: there.scrolled })
         }
         Err((_, why)) => Err(why),
     }
@@ -7215,7 +7206,7 @@ pub(crate) mod tests {
                 let scene = scene_now(&shared).await;
                 let field = scene.elements.iter().find(|e| e.name == "Buscar nota").cloned().expect("it is listed");
                 let row = |place: Place| {
-                    let Place::At((x, y)) = place else { panic!("{place:?}") };
+                    let Place { at: (x, y), under: None, .. } = place else { panic!("{place:?}") };
                     assert!(x > 100.0, "{x}");
                     ((y - 100.0) / 40.0).floor() as usize
                 };
@@ -7230,7 +7221,7 @@ pub(crate) mod tests {
                 assert!(desk.lock().unwrap().rows.is_empty());
                 // something else stands on it
                 desk.lock().unwrap().rows = vec![0, 1, 1];
-                assert!(matches!(place().await, Ok(Place::Under { what, .. }) if what == "Observação"));
+                assert!(matches!(place().await, Ok(Place { under: Some(what), .. }) if what == "Observação"));
                 // the same place holds another one
                 {
                     let mut desk = desk.lock().unwrap();
