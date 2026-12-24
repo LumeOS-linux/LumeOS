@@ -742,12 +742,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             seen = None;
         }
         let looked = Instant::now();
-        let look = match look(shared, seen.as_ref().filter(|_| wanted.is_none())).await {
+        let mut look = match look(shared, seen.as_ref().filter(|_| wanted.is_none())).await {
             Ok(look) => look,
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
         let picture_ms = looked.elapsed().as_millis() as u64;
-        let scale = Scale::of(&look.frame);
+        let mut scale = Scale::of(&look.frame);
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
 
         doing::waits(shared, doing::FOR_THE_MODEL).await;
@@ -763,7 +763,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             },
         };
         // For the process that gets it: another one saw nothing yet.
-        let question = |fresh: bool| {
+        let question = |fresh: bool, look: &Look, scale: Scale| {
             let (width, height) = (look.frame.width, look.frame.height);
             let picture = if is_new || fresh {
                 format!("IMAGE={width}x{height}, the screen as it is now.\n")
@@ -790,7 +790,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         let answer = loop {
             let fresh = now.pictures == 0;
-            let text = question(fresh);
+            let text = question(fresh, &look, scale);
             let mut reader = Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height));
             reader.items(listed(look.scene.as_deref(), wanted.as_deref()).into_iter().map(|e| (i64::from(e.id), true)));
             let quiet: SharedQuiet = Arc::new(std::sync::Mutex::new(Quiet { since: Some(Instant::now()), most: Duration::ZERO }));
@@ -876,6 +876,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     Ok(talk) => talk,
                     Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
                 };
+                // The other one was mute for so long that its picture tells little of the screen by now.
+                look = match self::look(shared, None).await {
+                    Ok(look) => look,
+                    Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                };
+                scale = Scale::of(&look.frame);
                 continue;
             }
             // Of an answer that broke off the last line may be a half of one.
@@ -1020,10 +1026,16 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     match went {
         Ok(()) => this.ran.push(line.said),
         Err(why) => {
-            this.in_doubt = !this.untouched && !surely_nothing(&why);
+            this.in_doubt = !this.untouched && may_have_acted(&line.act, &why);
             this.broken = Some(format!("{:?} failed: {why}", line.said));
         }
     }
+}
+
+/// Whether an act that failed for `why` may have done something. A text goes out in many parts, and so does an act on the system:
+/// what the last part says tells nothing of the ones before.
+fn may_have_acted(act: &Act, why: &str) -> bool {
+    matches!(act, Act::Type { .. } | Act::TypeItem { .. } | Act::Sys { .. }) || !surely_nothing(why)
 }
 
 /// Whether a line that failed for `why` did nothing at all. Anything else than these is a doubt.
@@ -1147,7 +1159,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Sys { name, fields } => {
             hands.let_go(shared).await;
-            let ato = sistema::Ato::of(name, fields)?;
+            let ato = sistema::Ato::of(name, fields).inspect_err(|_| this.untouched = true)?;
             this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
             Ok(())
         }
@@ -1325,6 +1337,32 @@ mod tests {
         }
     }
 
+    /// Ten seconds went by, and the screen is another one: what the second model says is of the picture that it got.
+    #[tokio::test]
+    async fn the_one_that_is_asked_again_gets_a_new_picture() {
+        crate::capture::AFTER_SHOT.set(Some(Box::new(|| {
+            crate::capture::PICTURE.set(Some(CapturedFrame { width: 200, height: 150, logical_width: 800, logical_height: 600, base64: "bm92YQ".into(), ..CapturedFrame::default() }));
+        })));
+        let (_cli, mind, at) = mute_at_first("mute-picture", ":", "click 100 50\n");
+        let (shared, seen, task) = direct::tests::turn_of("mute-picture", "desenha", mind).await;
+        let click = async {
+            loop {
+                let found = seen.lock().unwrap().iter().flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).find(|op| op["type"] == "pointer_click");
+                if let Some(click) = found {
+                    break click;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let click = tokio::time::timeout(Duration::from_secs(20), click).await.expect("the other one clicks");
+        assert_eq!((click["x"].as_f64(), click["y"].as_f64()), (Some(400.0), Some(200.0)));
+        let asked = std::fs::read_to_string(at.join("asked")).unwrap();
+        assert!(asked.contains("IMAGE=200x150, the screen as it is now") && asked.contains("bm92YQ"), "{asked}");
+        shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("a stop ends it").unwrap();
+        let _ = std::fs::remove_dir_all(at);
+    }
+
     #[tokio::test]
     async fn one_that_did_something_or_thinks_is_not_asked_again() {
         let acts = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 9 9\nclick 5" } }));
@@ -1364,6 +1402,11 @@ mod tests {
         for why in ["refused: the app did not confirm the input in time", "it broke off half way", "lume-comp closed", ""] {
             assert!(!surely_nothing(why), "{why}");
         }
+        // some of a text may be there already, whatever its next part says
+        let clicks = Act::Click { x: 5, y: 900, button: Button::Left, count: 1 };
+        let types = [Act::Type { text: "oi".into(), wpm: None }, Act::TypeItem { item: 7, text: "oi".into(), wpm: None }, Act::Sys { name: "fechar".into(), fields: Vec::new() }];
+        assert!(!may_have_acted(&clicks, direct::NOBODY_THERE));
+        assert!(types.iter().all(|act| may_have_acted(act, direct::NOBODY_THERE)));
     }
 
     #[tokio::test]
