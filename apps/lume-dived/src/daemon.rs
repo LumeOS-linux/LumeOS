@@ -3053,19 +3053,31 @@ pub(crate) async fn launch(
     }
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
+    let last_act = shared.lock().await.last_act();
     let brake = in_task(epoch, Brake::admit(shared, &Action::Open(asks, yes))).await?.brake;
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    ready()?;
-    shared.lock().await.opens(bin, url);
+    if let Err(why) = ready() {
+        // No window is on its way: the next one that comes is the user's.
+        shared.lock().await.did_not_act(last_act);
+        return Err(why);
+    }
     // It either started or did not, with nothing to wait for in between.
     let started = {
         // Counted under the same lock: a stop between the two would take it for a request that did nothing.
         let mut st = shared.lock().await;
+        let opening = st.front.opening.take();
+        st.opens(bin, url);
         let started = brake.start(&mut cmd);
-        if let Ok(child) = &started {
-            delivered();
-            st.went_out();
-            st.opened_as(child.id());
+        match &started {
+            Ok(child) => {
+                delivered();
+                st.went_out();
+                st.opened_as(child.id());
+            }
+            Err(_) => {
+                st.front.opening = opening;
+                st.did_not_act(last_act);
+            }
         }
         started
     };
@@ -4198,6 +4210,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: stopped by the user", INTERRUPTED),
     ("refused: that task is over", "o pedido já tinha terminado"),
     ("stopped before this step", INTERRUPTED),
+    (crate::actions::NOBODY_LOOKED, INTERRUPTED),
     ("refused: this session cannot carry out what Dive does", "esta sessão é antiga demais para o Dive: saia e entre de novo no LumeOS"),
     ("refused: no focused window", "não há janela em uso para receber isso"),
     ("refused: no window has the focus", "não há janela em uso para receber isso"),
@@ -15850,6 +15863,28 @@ sys.stdin.read()
         pub(crate) static HOME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     }
 
+    /// F87 waits for the window of what the Dive opens. When nothing opens, the next one is not of the request.
+    #[tokio::test]
+    async fn what_did_not_open_is_waited_for_by_nobody() {
+        let (sock, _) = fake_comp("did-not-open", "ok");
+        let shared = acting(&sock);
+        let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+        // no program: the system does not start it
+        let broken = std::env::temp_dir().join(format!("lume-dived-broken-{}", std::process::id()));
+        fs::write(&broken, "x").unwrap();
+        let broken = broken.to_str().unwrap();
+        for (bin, ready) in [("/usr/bin/true", Err("the file changed".to_string())), (broken, Ok(()))] {
+            let before = shared.lock().await.sent();
+            assert!(launch(&shared, epoch, (bin, None), &[], (None, None), || ready).await.is_err(), "{bin}");
+            let st = shared.lock().await;
+            assert!(st.front.acted.is_none() && st.front.opening.is_none() && st.sent() == before, "{bin}: {:?}", st.front.opening);
+        }
+        let _ = fs::remove_file(broken);
+        assert_eq!(launch(&shared, epoch, ("/usr/bin/true", None), &[], (None, None), || Ok(())).await, Ok(()));
+        let st = shared.lock().await;
+        assert!(matches!(&st.front.acted, Some((_, Brings::Opened { bin, .. })) if bin == "/usr/bin/true") && st.front.opening.is_some());
+    }
+
     /// The whole way of "abre jogo.sh" from a model: nothing starts before the yes, nor after a no.
     #[tokio::test]
     async fn a_file_that_may_run_starts_only_after_the_yes_of_the_user() {
@@ -17566,7 +17601,7 @@ sys.stdin.read()
             TERMINALS_OFF, AGENTS_OFF, UNKNOWN_PROGRAM, DIVE_OFF, STOPPED, OLD_SESSION, crate::engine::NO_ANSWER,
             SHOWN_ONLY, SETTINGS_OFF, FRONT_CHANGED, FRONT_UNREAD, DEAF, SIGN_OUT,
             "refused: no focused window to send this input to", "refused: no window has the focus", PRESSED_ALONE, ESCAPE_ALONE,
-            OPEN_OPTIONS, OUT_OF_LOOKS, "missing url or app", "ops must have 1 to 6 steps",
+            OPEN_OPTIONS, OUT_OF_LOOKS, crate::actions::NOBODY_LOOKED, "missing url or app", "ops must have 1 to 6 steps",
             "lume-comp input batch rejected: refused: session locked",
             "'org.keepassxc.KeePassXC' is on the sensitive-app blocklist",
             "the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows",

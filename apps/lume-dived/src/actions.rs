@@ -946,9 +946,18 @@ enum Expect {
     Window,
 }
 
+/// Why a batch whose steps all went out is not `ok`: a stop cut the look that tells what the last press did.
+pub const NOBODY_LOOKED: &str = "stopped after the last step: the user took the controls back before anybody looked at the screen. What was pressed went out, \
+    an Enter too, and what it did is not known. Do not do any of it again without a look";
+const NOT_LOOKED_AT: &str = "not known: the user stopped it, and nobody looked at the screen after that";
+
 /// Waits for the window or page that `dive_open` asked for and says what came up.
 pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>) -> String {
+    let epoch = task_gen(shared).await;
     let after = settle(shared, before, Expect::Window, Awaits::Nothing).await;
+    if shared.lock().await.halt.load(Ordering::Acquire) != epoch {
+        return "it was started, and the user stopped the rest before anybody looked at what came up".into();
+    }
     trace::emit("scene.built", scene_event(&after, "after_opening"));
     if after.window_id == before.window_id && after.title == before.title {
         return "it was started, but no new window or page is there yet".into();
@@ -3245,7 +3254,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 Err(why.into())
             }
             Verdict::Ask(kind) => match crate::lumeos_apps::question(front, ops, &asked, &meant.said, &before) {
-                Some(question) => Ok(Found { asks: Some(Subject::of_app(kind, front, question, ops)), ..Found::default() }),
+                // The apps of LumeOS list no menu: only lume-comp says that one is open, and a yes to an entry of it is for that menu.
+                Some(question) => Ok(Found { asks: Some(Subject { in_menu: menu_over, ..Subject::of_app(kind, front, question, ops) }), ..Found::default() }),
                 None => Err(only_the_user(found).unwrap_or_default()),
             },
             Verdict::Free if crate::lumeos_apps::throws_away(front, ops, &meant.said) => Ok(Found { asks: None, told: vec![THROWN.into()] }),
@@ -4086,6 +4096,8 @@ async fn steps_now(
             after
         }
     };
+    // Any wait of that ends with a stop, and gives back the screen of before.
+    let cut = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     report.in_menu = in_menu;
@@ -4108,13 +4120,20 @@ async fn steps_now(
             Given::No => changed,
         };
     }
+    // A request that ended meanwhile shows what the user did, and not the press.
+    let ended = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
+    let unlooked = cut || ended && proof::fate_of_change(&changed) != Fate::Seen;
+    if unlooked {
+        changed = NOT_LOOKED_AT.into();
+        report.unseen = false;
+    }
     if let Some(words) = tips {
         let new = match &words {
             Some(words) => new_words(shared, &after, words).await,
             None => None,
         };
         // What could not be read is not told as nothing.
-        let idle = new == Some(false) && proof::fate_of_change(&after.change_since(&now)) != Fate::Seen;
+        let idle = !unlooked && new == Some(false) && proof::fate_of_change(&after.change_since(&now)) != Fate::Seen;
         if let Some(saw) = report.saw.last_mut() {
             saw.idle = idle;
         }
@@ -4125,9 +4144,10 @@ async fn steps_now(
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
     if let Some(last) = steps[..report.done.len()].iter().rposition(presses) {
-        // A request that ended meanwhile shows what the user did, and not the press.
-        let ended = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
         report.fates[last] = if ended { Fate::Ran } else { proof::fate_of_change(&changed) };
+        if unlooked && report.ok() && !report.made_a_folder() {
+            report.error = Some(NOBODY_LOOKED.into());
+        }
     }
     let before_window = before.window_id.clone();
     let opens = |(step, saw): (&Step, &Saw)| {
@@ -4177,7 +4197,8 @@ async fn steps_now(
     }
     drop(st);
     report.changed = Some(changed);
-    report.scene = Some(after);
+    // The screen of before is no answer to what came after.
+    report.scene = Some(after).filter(|_| !unlooked);
     report
 }
 
@@ -5416,6 +5437,8 @@ pub(crate) mod tests {
             inside: &'static str,
             /// The first window closed.
             gone: bool,
+            /// A menu of the first window has the keyboard.
+            menu: bool,
             /// How far down the pointer is.
             pointer: f64,
             /// The other window takes the front after this many looks at them.
@@ -5457,6 +5480,7 @@ pub(crate) mod tests {
                     dialog: false,
                     inside: "",
                     gone: false,
+                    menu: false,
                     pointer: 0.0,
                     steals: None,
                     width: 200,
@@ -5472,6 +5496,10 @@ pub(crate) mod tests {
                 let mut shown = windows(self.front, self.app);
                 shown.windows[0].title = self.title.into();
                 shown.windows.retain(|w| !self.gone || w.id != "1");
+                if self.menu {
+                    (shown.focused_window, shown.popup_window) = (None, Some(Some("1".into())));
+                    shown.windows.iter_mut().for_each(|w| w.focused = false);
+                }
                 match self.steals {
                     Some(1) => (self.front, self.steals) = ("2", None),
                     Some(looks) => self.steals = Some(looks - 1),
@@ -7263,6 +7291,37 @@ pub(crate) mod tests {
                 }
                 let _ = (editor.kill(), editor.wait());
 
+                // An entry of its menu: the yes is for the menu that was open, and what is under it gets no click.
+                let mut editor = open("lume-edit", "notas.txt", "sai do editor").await;
+                for (said, stays) in [("Quit Now", true), ("Quit Now", false), ("Discard", true), ("Discard", false)] {
+                    {
+                        let mut st = shared.lock().await;
+                        st.halt.fetch_add(1, Ordering::AcqRel);
+                        st.last_press = None;
+                    }
+                    desk.lock().unwrap().menu = true;
+                    let wm = fresh_wm(&shared).await;
+                    let only = Pinned { in_front: false, ..Pinned::at(&wm.windows[0]) };
+                    let before = sent();
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    let user = async {
+                        let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect(said).unwrap();
+                        assert!(question.line().contains(said) && sent() == before, "{}", question.line());
+                        desk.lock().unwrap().menu = stays;
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                        answer.send(true).unwrap();
+                    };
+                    let click = [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Left, count: 1 }];
+                    let meant = Meant { said: said.into(), ..Meant::default() };
+                    let (done, ()) = tokio::join!(meaning(meant, crate::daemon::dispatch_to(&shared, &click, &only)), user);
+                    let clicks = desk.lock().unwrap().sent[before..].iter().filter(|op| op["type"] == "pointer_click").count();
+                    assert_eq!((done.err().as_deref(), clicks), ((!stays).then_some(crate::confirm::MENU_CLOSED), usize::from(stays)), "{said}, stays: {stays}");
+                    assert!(hud.none_came(), "{said}: asked once");
+                    desk.lock().unwrap().menu = false;
+                    fresh_wm(&shared).await;
+                }
+                let _ = (editor.kill(), editor.wait());
+
                 // the shortcuts of the others, as steps of a model
                 for (name, title, keys) in [("lume-player", "a.mp4", ["alt", "Return"]), ("lume-player", "a.mp4", ["ctrl", "o"]), ("lume-calc", "Calculator", ["ctrl", "z"])] {
                     let mut app = open(name, title, "faz isso").await;
@@ -7978,6 +8037,40 @@ pub(crate) mod tests {
                 let report = run(&shared, &[types("um texto comprido")]).await;
                 assert!(report.error.unwrap().starts_with(crate::daemon::STOPPED) && started.elapsed() < Duration::from_secs(4));
                 assert_eq!(desk.lock().unwrap().texts(), 1);
+            });
+        }
+
+        /// What was pressed went out, and nobody looked: that is not "nothing happened", and not done either.
+        #[test]
+        fn a_stop_after_the_enter_says_that_nobody_looked() {
+            let desk = Desk::new(Some(0), vec![widget("Buscar", ENTRY, ""), widget("Ver detalhes", BUTTON, "")]);
+            on("a_stop_after_the_enter_says_that_nobody_looked", desk, async |shared, desk| {
+                let click = || json!({ "type": "click", "target": "Ver detalhes" });
+                // before the first look, and in the middle of the wait for a page
+                for (step, wait) in [(sends("oi"), 0), (sends("oi"), 400), (click(), 0)] {
+                    {
+                        let mut st = shared.lock().await;
+                        (st.turn_guard, st.agent_guard, st.last_press) = (TurnGuard::default(), TurnGuard::for_agent(), None);
+                        let mut desk = desk.lock().unwrap();
+                        desk.acted.clear();
+                        desk.widgets[0].text.clear();
+                        desk.focus = Some(0);
+                    }
+                    let stop = async {
+                        while desk.lock().unwrap().acted.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    };
+                    let steps = [step.clone()];
+                    let both = async { tokio::join!(run(&shared, &steps), stop) };
+                    let (report, ()) = tokio::time::timeout(Duration::from_secs(20), both).await.unwrap();
+                    assert_eq!(report.error.as_deref(), Some(NOBODY_LOOKED), "{step}, {wait}");
+                    assert_eq!((report.changed.as_deref(), report.fates.as_slice(), report.done.len()), (Some(NOT_LOOKED_AT), &[Fate::Ran][..], 1), "{step}, {wait}");
+                    assert!(report.scene.is_none() && !report.unseen, "{step}, {wait}");
+                    assert_eq!(desk.lock().unwrap().acted.len(), 1, "{step}, {wait}");
+                }
             });
         }
 
