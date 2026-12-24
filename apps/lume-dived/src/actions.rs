@@ -8021,7 +8021,6 @@ pub(crate) mod tests {
                     ("lume-files", "Downloads", "ctrl+v"),
                     ("lume-files", "Downloads", "ctrl+alt+v"),
                     ("lume-files", "Downloads", "ctrl+w"),
-                    ("lume-edit", "notas.txt", "ctrl+x"),
                     ("lume-edit", "notas.txt", "ctrl+v"),
                     ("lume-edit", "notas.txt", "ctrl+w"),
                     ("lume-edit", "notas.txt", "ctrl+s"),
@@ -8049,6 +8048,16 @@ pub(crate) mod tests {
                     drop(hud);
                     let _ = (app.kill(), app.wait());
                 }
+                // The editor has no rule for cutting: it is turned down, and nobody is asked, also with a HUD there.
+                let mut editor = open("lume-edit", "notas.txt", "arruma isso").await;
+                {
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    assert!(refused(&[combo("ctrl+x")]).await.starts_with("refused"));
+                    let step = json!({ "type": "key", "keys": ["ctrl", "x"] });
+                    assert!(run(&shared, &[step]).await.error.is_some());
+                    assert!(sent() == 0 && hud.none_came());
+                }
+                let _ = (editor.kill(), editor.wait());
                 let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
                 let _ = (editor.kill(), editor.wait());
