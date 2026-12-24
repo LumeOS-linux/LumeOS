@@ -846,11 +846,13 @@ impl Hands<'_> {
         if external {
             match self.monitor(&ato.monitor, &here).await {
                 Ok((bus, name)) => return self.set_monitor(&bus, &name, wanted).await,
+                Err(why) if why == STOPPED => return Err(why),
+                Err(_) if panel.is_none() && !is_here("ddcutil") => return Err(NO_BRIGHTNESS.into()),
                 Err(why) if !said.is_empty() || panel.is_none() => return Err(why),
                 Err(_) => {}
             }
         }
-        let panel = panel.ok_or("esta máquina não tem tela com brilho que eu alcance")?;
+        let panel = panel.ok_or(NO_BRIGHTNESS)?;
         let before = level_of(&panel).ok_or("não consegui ler o brilho da tela")?;
         let aim = wanted.from(before);
         let ran = self.run("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2)).await?;
@@ -867,7 +869,7 @@ impl Hands<'_> {
             (Some(m), _) => Ok((m.bus.clone(), m.name.clone())),
             // The only one there is, when nobody said which.
             (None, [only]) if said.is_empty() => Ok((only.bus.clone(), only.name.clone())),
-            (None, []) => Err("nenhum monitor aceita mudar o brilho por comando".into()),
+            (None, []) => Err(NO_BRIGHTNESS.into()),
             (None, all) => Err(format!("não achei esse monitor. Há: {}", all.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join("; "))),
         }
     }
@@ -930,6 +932,13 @@ fn on_or_off(said: &str) -> Option<bool> {
 /// Whether `name` can be one of pacman, and nothing that it would read as an option or a file.
 fn is_a_package(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@'))
+}
+
+const NO_BRIGHTNESS: &str = "não há brilho para ajustar nesta máquina";
+
+/// Whether that program can start here.
+fn is_here(bin: &str) -> bool {
+    place().programs.map_or_else(|| daemon::command_exists(bin), |dir| dir.join(bin).is_file())
 }
 
 /// What the user reads of a brightness, `now` as it was read after the act.
@@ -1123,7 +1132,8 @@ fn windows_of(wm: &WmState, front: Option<&str>, said: &str, apps: &[App]) -> Ve
     }
     let plain = spoken(said);
     // "Loja - Mozilla Firefox" is that one, and "Telegram" is all of them, whatever the title of one is.
-    let is_an_app = apps.iter().any(|app| app.fits(&plain) >= SAME_PROGRAM);
+    // So is "o terminal", beside a page with just that title.
+    let is_an_app = !windows_of_app(wm, &plain, apps).is_empty() && apps.iter().any(|app| app.fits(&plain) > IN_THE_NAME);
     let by_title = these(&|w| !is_an_app && title_of(w).to_lowercase() == same);
     if !by_title.is_empty() {
         return by_title;
@@ -1790,7 +1800,8 @@ mod tests {
             (&["mover", "firefox"], "para qual espaço"),
             (&["abrir", "photoshop"], "não achei o app"),
             (&["abrir", "/not/there.pdf"], "não achei o arquivo"),
-            (&["brilho", "30%"], "não tem tela com brilho"),
+            (&["brilho", "30%", "DP-1"], "não há brilho para ajustar nesta máquina"),
+            (&["brilho", "30%"], "não há brilho para ajustar nesta máquina"),
         ] {
             let done = now(&shared, of).await.unwrap_err();
             assert!(done.starts_with("não foi feito: ") && done.contains(why), "{done}");
@@ -1851,6 +1862,11 @@ mod tests {
         }
         let ids = |said: &str| windows_of(&wm, Some("1"), said, &apps).into_iter().map(|w| w.id).collect::<Vec<_>>();
         assert_eq!((ids("Notas — Mozilla Firefox"), ids("firefox"), ids("org.app.X")), (vec!["5".to_string()], vec!["1".into(), "5".into()], vec!["3".into(), "4".into()]));
+        // By what it is for, beside a page of that very title.
+        let term = app_in("lume-term".into(), "[Desktop Entry]\nType=Application\nName=LumeOS Terminal\nGenericName=Terminal\nExec=lume-term\nStartupWMClass=org.lumeos.Term\n", &|_| true).unwrap();
+        let wm = showing(vec![titled("1", "firefox", "Terminal", true), titled("2", "org.lumeos.Term", "~", false)]).unwrap();
+        assert_eq!(windows_of(&wm, Some("1"), "o terminal", &[term.clone()]).iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["2"]);
+        assert_eq!(windows_of(&wm, Some("1"), "terminal", &[term]).iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["2"]);
         // And to open it again by that name.
         assert_eq!(best("org.lumeos.Calc", all_apps().await).unwrap()[0].name, "Calculator");
     }
