@@ -2159,7 +2159,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
         // Of the turn under way are its own models, which got past the check above. For everybody else: Esc twice
         // may still come while the request waits for its turn, and then it is of before.
         let outside = peer != Peer::Model && crate::peer::acts(&req);
-        let epoch = {
+        let (epoch, stops) = {
             let st = shared.lock().await;
             let why = match peer {
                 _ if !outside => None,
@@ -2173,7 +2173,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
                 send_reply(&mut write_half, &DaemonReply::err(why)).await?;
                 continue;
             }
-            st.halt.load(Ordering::Acquire)
+            (st.halt.load(Ordering::Acquire), st.stops)
         };
 
         if matches!(req, ClientRequest::Subscribe) {
@@ -2234,7 +2234,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
                 None => return Ok(()),
             }
         } else {
-            work.await
+            STOPS_WHEN_ASKED.scope(stops, work).await
         };
         send_reply(&mut write_half, &reply).await?;
     }
@@ -3445,7 +3445,7 @@ async fn start_prompt_turn(
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, st.stops)
+        (st.turns, STOPS_WHEN_ASKED.try_with(|stops| *stops).unwrap_or(st.stops))
     };
     open_comp_turn(shared, turn).await;
     {
@@ -6116,6 +6116,9 @@ tokio::task_local! {
     static LOOSE: ();
     /// Set in what a program outside the Dive asked for: whether something of it went out.
     static OUTSIDE: Arc<AtomicBool>;
+    /// `stops` when the request was taken. A prompt may wait for the Dive to wake up before its turn begins, and
+    /// the user may stop it meanwhile.
+    static STOPS_WHEN_ASKED: u64;
 }
 
 /// What this task sent out went out, whole or in part: when a program outside asked for it, Esc twice is listened for
