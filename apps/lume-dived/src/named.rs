@@ -73,6 +73,8 @@ const REST: usize = 1;
 pub(crate) struct Search {
     /// With exactly that name, and in which part.
     exact: Vec<(usize, Found)>,
+    /// The same words with something else between them, see [`is_same`]. They count as exact when nothing has the very name.
+    near: Vec<(usize, Found)>,
     /// With a name like it. Never opens without a question.
     alike: Vec<Found>,
     /// The parts that were seen whole.
@@ -92,9 +94,13 @@ impl Search {
         self.whole == [true; 2]
     }
 
-    /// The ones in a folder called `shown`, which Files shows and tells only by its name, then part by
+    /// Once a search is over. The ones in a folder called `shown`, which Files shows and tells only by its name, then part by
     /// part, the last changed first.
     fn sort(&mut self, shown: &str) {
+        let near = std::mem::take(&mut self.near);
+        if self.exact.is_empty() {
+            self.exact = near;
+        }
         let shown = low(shown);
         let first = |f: &Found| shown.is_empty() || f.folder().file_name().is_none_or(|n| low(&n.to_string_lossy()) != shown);
         let newest = |a: &Found, b: &Found| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path));
@@ -227,7 +233,7 @@ pub(crate) fn at(path: &str, home: &Path) -> Search {
         // Another search hangs there: nothing is known of it.
         let Some(found) = at_now(&whole, &homes) else { return };
         let exact = found.into_iter().map(|found| (COMMON, found)).collect();
-        *seen.lock().unwrap_or_else(|e| e.into_inner()) = Search { exact, alike: Vec::new(), whole: [true; 2] };
+        *seen.lock().unwrap_or_else(|e| e.into_inner()) = Search { exact, whole: [true; 2], ..Search::default() };
     })
 }
 
@@ -608,7 +614,7 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             launch(shared, epoch, ("lume-settings", None), &[page.into()], (None, None), || Ok(())).await?;
             return Ok("Abri as configurações nessa página.".to_string().into());
         }
-        Request::This(found) => (found.path.display().to_string(), Search { exact: vec![(COMMON, found)], alike: Vec::new(), whole: [true; 2] }),
+        Request::This(found) => (found.path.display().to_string(), Search { exact: vec![(COMMON, found)], whole: [true; 2], ..Search::default() }),
         Request::Path(path) => {
             let (of, home) = (path.clone(), home.clone());
             (path, tokio::task::spawn_blocking(move || at(&of, &home)).await.map_err(|err| err.to_string())?)
@@ -834,7 +840,8 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
     // `false` when it may be the one, and another search hangs on it.
     let hit = |part: usize, path: &Path, called: &str| {
         let exact = is_called(called, &name);
-        if !exact && !is_like(called, &name) {
+        let near = !exact && is_same(called, &name);
+        if !exact && !near && !is_like(called, &name) {
             return true;
         }
         if !enter(path) {
@@ -847,10 +854,16 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
             Wanted::File => found.kind != Kind::Folder,
         };
         add(&|seen| {
-            let known = seen.exact.iter().map(|(_, f)| f).chain(&seen.alike).any(|f| f.path == found.path);
+            if exact {
+                // The very name of something that a link had shown by another one.
+                seen.near.retain(|(_, f)| f.path != found.path);
+            }
+            let known = seen.exact.iter().chain(&seen.near).map(|(_, f)| f).chain(&seen.alike).any(|f| f.path == found.path);
             if fits && !known && exact && seen.exact.len() < MOST {
                 seen.exact.push((part, found.clone()));
-            } else if fits && !known && !exact && seen.alike.len() < MOST {
+            } else if fits && !known && near && seen.near.len() < MOST {
+                seen.near.push((part, found.clone()));
+            } else if fits && !known && !exact && !near && seen.alike.len() < MOST {
                 seen.alike.push(found.clone());
             }
         });
@@ -913,9 +926,14 @@ fn inside(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     (!rest.components().any(|c| is_closed(&low(&c.as_os_str().to_string_lossy())))).then_some(real.clone())
 }
 
-/// The whole name, or the name without its ending. Both in the form of [`low`]. Nobody says what is between the words, so
-/// "gastos 2025" is "gastos_2025.xlsx": with "gastos-2025.xlsx" beside it there are two, and the user is asked.
+/// The whole name, or the name without its ending. Both in the form of [`low`].
 fn is_called(called: &str, name: &str) -> bool {
+    called == name || called.rsplit_once('.').is_some_and(|(stem, _)| stem == name)
+}
+
+/// As [`is_called`], whatever is between the words: nobody says it, so "gastos 2025" is "gastos_2025.xlsx". With
+/// "gastos-2025.xlsx" beside it there are two, and the user is asked.
+fn is_same(called: &str, name: &str) -> bool {
     // Nothing is copied: this is asked of every name in the home.
     let between = |b: u8| matches!(b, b' ' | b'_' | b'-' | b'.');
     let same = |text: &str| text.len() == name.len() && text.bytes().zip(name.bytes()).all(|(a, b)| a == b || between(a) && between(b));
@@ -1156,7 +1174,7 @@ mod tests {
     fn half_a_search_opens_only_what_nothing_unseen_can_match() {
         let home = Home::new("half");
         let file = look(&home.put("Documents/a/nota.txt", b"x", 1)).unwrap();
-        let of = |part, whole| next("nota.txt", &Search { exact: vec![(part, file.clone())], alike: Vec::new(), whole }, &home.0);
+        let of = |part, whole| next("nota.txt", &Search { exact: vec![(part, file.clone())], whole, ..Search::default() }, &home.0);
         assert!(matches!(of(COMMON, [true, false]), Next::Open(_)) && matches!(of(REST, [true, true]), Next::Open(_)));
         for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
             assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
@@ -1173,6 +1191,7 @@ mod tests {
             exact: exact.iter().map(|(part, f)| (*part, (*f).clone())).collect(),
             alike: alike.iter().map(|f| (*f).clone()).collect(),
             whole: [true, false],
+            ..Search::default()
         };
         let seen = half(&[(COMMON, &one)], &[&other]);
         assert_eq!(next("nota.txt", &seen, &home.0), Next::Open(one.clone()));
@@ -1489,6 +1508,19 @@ mod tests {
         home.put("Downloads/gastos-2025.xlsx", b"PK", 1);
         let two = (0..20).any(|_| matches!(runtime.block_on(asked(&shared, "abre a planilha gastos 2025")), Some(Request::Seen(_, seen)) if seen.exact.len() == 2 && seen.only().is_none()));
         assert!(two, "it asks which one");
+        // who writes one of the two as it is means that one, with its ending or without, wherever the other is
+        for (said, file) in [
+            ("abre a planilha gastos_2025", "Documents/gastos_2025.xlsx"), ("abre a planilha gastos-2025", "Downloads/gastos-2025.xlsx"),
+            ("abre a planilha chamada gastos_2025.xlsx", "Documents/gastos_2025.xlsx"), ("abre gastos-2025.xlsx", "Downloads/gastos-2025.xlsx"),
+        ] {
+            let Some(Request::Name(name, _) | Request::Guess(name, _)) = request(said) else { panic!("{said}") };
+            assert_eq!(home.next(&name), Next::Open(look(&home.0.join(file)).unwrap()), "{said}");
+        }
+        home.put("Development/app/gastos 2025.xlsx", b"PK", 1);
+        assert!(matches!(home.next("gastos 2025"), Next::Open(f) if f.path.ends_with("app/gastos 2025.xlsx")), "the very name, though the others are nearer");
+        // two with the very name are two
+        home.put("Pictures/gastos_2025.xlsx", b"PK", 1);
+        assert!(matches!(home.next("gastos_2025"), Next::Which(why, _) if why.contains("Achei 2.")));
         assert_eq!(opens("abre o arquivo Relatório Final"), Some(home.0.join("Documents/Relatório Final.pdf")));
         // what is a name for sure is told to be missing, as ever
         for said in ["abre nada.pdf", "abre a pasta \"Nada\"", "abre o arquivo chamado nada", "abre ~/nada"] {
