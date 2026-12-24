@@ -1446,6 +1446,11 @@ impl MorphClip<'_> {
     }
 }
 
+/// How wide the island's window is asked for (`Slot::size`).
+fn asked_width() -> f32 {
+    (WIDTH + 2.0 * super::bleed().0).ceil()
+}
+
 impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.children[0]), Tree::new(&self.children[1])]
@@ -1613,7 +1618,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let (pill_shown, island_shown) = morph.fades();
         let bounds = self.capsule(open, &shape);
         // The nearer it is to the pill, the more on the bar's pixels.
-        let off = glass::off_the_grid(viewport.width, style.scale_factor as f32) * (1.0 - shape.p.clamp(0.0, 1.0));
+        let off = glass::off_the_grid(asked_width(), viewport.width, style.scale_factor as f32) * (1.0 - shape.p.clamp(0.0, 1.0));
         let bounds = Rectangle { x: bounds.x + off, ..bounds };
         // What of the pill is still this window's, once back in it.
         let share = if self.coat.glass && morph.is_closed() { glass::island_share() } else { 1.0 };
