@@ -25,6 +25,8 @@ pub fn on() -> bool {
 }
 
 const GAP: f32 = 8.0;
+/// The modes in the bar, after its own room: 10 from the window's edge.
+const MODES_IN: f32 = 4.0;
 /// The line between the bar and the page.
 const RULE: f32 = 1.0;
 /// What is under the bar in the window as it opens, and in the shortest one:
@@ -75,7 +77,7 @@ fn least_width_with(letters: f32) -> f32 {
         .iter()
         .map(|label| text::width(label, Style::Control.font_emphasized(), letters) + 2.0 * t.small_pad_x)
         .sum();
-    (2.0 * w.pad_x + 4.0 * w.button + 2.0 * w.gap + modes + t.gap + 2.0 * t.inset).ceil()
+    (2.0 * w.pad_x + MODES_IN + 3.0 * w.button + w.gap + modes + t.gap + 2.0 * t.inset).ceil()
 }
 
 /// The keys' size in a window of `size` with `aside` taken by the history.
@@ -212,7 +214,8 @@ impl App {
             vec![("Basic".into(), !self.advanced, Message::Advanced(false)), ("Scientific".into(), self.advanced, Message::Advanced(true))],
             p,
         );
-        let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized).tabs(modes.small());
+        let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized);
+        let bar = bar.tabs(container(modes.small()).padding(Padding { left: MODES_IN, ..Padding::ZERO }));
         if self.history_w() <= 0.0 {
             return bar.view();
         }

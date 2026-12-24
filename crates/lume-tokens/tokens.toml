@@ -796,6 +796,8 @@ focus_gap = 1.0
 # from the last one there to the name after it.
 lead_x = 11.0
 lead_gap = 6.0
+# A title too long is cut this far from what is after it.
+title_end = 12.0
 # How far under the bar what is scrolled goes into the page.
 melt_h = 12.0
 # The page's corner beside a sidebar. In `nevoa` it is straight, and

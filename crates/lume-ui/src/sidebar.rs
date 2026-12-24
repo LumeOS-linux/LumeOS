@@ -87,6 +87,10 @@ struct Sidebar {
 
 static SIDEBAR: Mutex<Sidebar> = Mutex::new(Sidebar { app_id: None, opacity: Opacity::SOLID, fullscreen: false, bar: None, beside: 0.0 });
 
+/// Held by each test that declares one, or draws a bar over what is declared.
+#[cfg(test)]
+pub(crate) static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn sidebar() -> std::sync::MutexGuard<'static, Sidebar> {
     SIDEBAR.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -498,6 +502,7 @@ mod tests {
     #[test]
     fn it_is_declared_as_it_is_drawn() {
         use cosmic::iced::platform_specific::shell::commands::glass::glass;
+        let _alone = DECLARING.lock().unwrap_or_else(PoisonError::into_inner);
         let id = window::Id::unique();
         sidebar().opacity = Opacity { active: 0.7, inactive: 1.0 };
         let p = Palette::new_with_blur(false, Color::BLACK, 1.0, true);
