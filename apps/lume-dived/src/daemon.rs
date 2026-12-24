@@ -2110,6 +2110,12 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
     serve(stream, shared, peer, turn).await
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PLANTED: a request runs under the generation of when it begins, not of when it was taken.
+    static PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Answers `peer`, which is a model of the turn `turn` if there is one.
 async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, turn: Option<u64>) -> io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
@@ -2217,8 +2223,15 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
         let owned = Arc::clone(&shared);
         let delivered = Arc::new(AtomicBool::new(false));
         let theirs = Arc::clone(&delivered);
+        #[cfg(test)]
+        let turn = turn.filter(|_| !PLANT.get());
+        #[cfg(test)]
+        let planted = PLANT.get();
+        #[cfg(not(test))]
+        let planted = false;
         let work = async move {
             match turn {
+                _ if planted => dispatch_request(req, &owned).await,
                 // The turn may stop, or be replaced, before this request gets to act.
                 Some(epoch) => in_task(epoch, dispatch_request(req, &owned)).await,
                 None if outside && takes_controls => {
@@ -3445,7 +3458,13 @@ async fn start_prompt_turn(
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, STOPS_WHEN_ASKED.try_with(|stops| *stops).unwrap_or(st.stops))
+        (st.turns, {
+            #[cfg(test)]
+            let asked = STOPS_WHEN_ASKED.try_with(|stops| *stops).ok().filter(|_| !PLANT.get());
+            #[cfg(not(test))]
+            let asked = STOPS_WHEN_ASKED.try_with(|stops| *stops).ok();
+            asked.unwrap_or(st.stops)
+        })
     };
     open_comp_turn(shared, turn).await;
     {

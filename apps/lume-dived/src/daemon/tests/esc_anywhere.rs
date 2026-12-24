@@ -125,6 +125,10 @@ async fn wherever_esc_finds_a_request_nothing_of_it_goes_out() {
 /// begins; the next one does.
 #[tokio::test]
 async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
+    stopped_while_it_waits().await;
+}
+
+async fn stopped_while_it_waits() {
     for (name, how) in [("button", 0), ("esc", 1), ("nobody", 2)] {
         let (sock, seen) = fake_comp(&format!("esc-asleep-{name}"), "ok");
         let shared = acting(&sock);
@@ -148,4 +152,78 @@ async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
             assert!(finished(&mut events).await.0 && inputs(&seen) > 0, "{name}: what is asked after the stop goes on");
         }
     }
+}
+
+/// BANCADA: the test as it is on main, over and over beside the whole suite. What was it told, and what went out?
+#[tokio::test(flavor = "current_thread")]
+async fn bancada_the_old_test_over_and_over() {
+    let mut told = std::collections::BTreeMap::<(String, usize, bool), usize>::new();
+    let began = Instant::now();
+    let mut rounds = 0;
+    while began.elapsed() < Duration::from_secs(100) {
+        let (sock, seen) = fake_comp_showing(&format!("esc-old-{}", rounds % 50), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
+        let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+        let held = gate.lock().await;
+        let ours = Arc::strong_count(&gate);
+        let (mut lines, mut write) = connect_as(&shared, Peer::Other);
+        send_line(&mut write, &a_key()).await;
+        let waits = async {
+            while shared.lock().await.holders == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), waits).await.expect("it waits for the controls");
+        on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, None);
+        let in_line = Arc::strong_count(&gate) > ours;
+        shared.lock().await.shut_outside(false);
+        drop(held);
+        let said: DaemonReply = serde_json::from_str(&answer(&mut lines).await).unwrap();
+        *told.entry((said.error.unwrap_or_else(|| "OK".into()), inputs(&seen), in_line)).or_default() += 1;
+        rounds += 1;
+    }
+    println!("ANTIGO {rounds} voltas");
+    for ((said, went, in_line), n) in told {
+        println!("ANTIGO {n}x entradas={went} na_fila={in_line} «{said}»");
+    }
+}
+
+/// BANCADA: with the defect planted, where does Esc let something through?
+#[tokio::test]
+async fn bancada_with_the_defect_something_goes_out() {
+    let cases = [
+        ("outside-key", Asks::Outside, a_key()),
+        ("outside-window", Asks::Outside, focus_on("1")),
+        ("model-key", Asks::Model, a_key()),
+        ("model-window", Asks::Model, focus_on("1")),
+    ];
+    for planted in [false, true] {
+        PLANT.set(planted);
+        for (name, asks, ask) in &cases {
+            let (mut all, mut through) = (Vec::new(), Vec::new());
+            for at in 0.. {
+                let told = esc_at(&format!("esc-p{planted}-{name}-{at}"), *asks, ask, Some(at)).await;
+                if told.over || told.late {
+                    break;
+                }
+                all.push((at, told.counted, told.in_line, told.went, told.said.error.clone()));
+                if told.went > 0 {
+                    through.push(at);
+                }
+            }
+            println!("PLANTADO={planted} {name}: {} pontos, passou em {through:?}", all.len());
+            for one in all {
+                println!("  PONTO {one:?}");
+            }
+        }
+    }
+}
+
+/// BANCADA: without the fix, a request stopped while it waited begins. It has to fail.
+#[tokio::test]
+#[should_panic(expected = "button")]
+async fn bancada_without_the_fix_the_stopped_request_begins() {
+    PLANT.set(true);
+    stopped_while_it_waits().await;
 }
