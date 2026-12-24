@@ -15948,6 +15948,17 @@ pub(crate) mod tests {
         let ops = [DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] }, DiveInputOp::TypeText { text: "oi".into() }];
         let said = lumeos_apps::judge(lumeos_apps::App::Editor, "notas.txt", "apaga tudo", "", &typed, &ops);
         assert_eq!(said, lumeos_apps::Say::Never(lumeos_apps::NOT_OPEN));
+        // The same of a place that is no name of a file: there they are asked, by the name of the one in front.
+        st.heard("vai para a lista de compras");
+        st.coming_on = true;
+        drop(st);
+        assert_eq!(dispatch_request(ask("apaga tudo neste"), &shared).await.error.as_deref(), Some(WAKING));
+        let mut st = shared.lock().await;
+        st.coming_on = false;
+        st.heard("apaga tudo");
+        let typed = st.typed_now(st.halt.load(Ordering::Acquire));
+        let said = lumeos_apps::judge(lumeos_apps::App::Editor, "notas.txt", "apaga tudo", "", &typed, &ops[..1]);
+        assert!(matches!(said, lumeos_apps::Say::Ask(_)), "{said:?}");
     }
 
     #[tokio::test]
