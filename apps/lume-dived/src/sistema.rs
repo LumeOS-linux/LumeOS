@@ -14,18 +14,18 @@ use std::time::{Duration, Instant};
 
 use lume_wm::{WmAction, WmState, WmWindow};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake};
 use crate::daemon::{self, STOPPED, SharedState, halted, in_front, in_task, refresh_windows};
+use crate::direct::Allowed;
 use crate::router::normalize_pt;
 use crate::trace;
 
 /// The acts, for the text of the model: a line that asks for it, and what it does.
-#[allow(dead_code)]
 pub(crate) const ATOS: &[(&str, &str)] = &[
     (r#"sys abrir "Telegram""#, "abre um app instalado, um endereço ou um arquivo; com mais um campo, abre o endereço ou arquivo nesse app: sys abrir \"Firefox\" https://exemplo.com"),
     (r#"sys fechar "Firefox""#, "fecha as janelas do app, ou uma pelo título ou id; sem campo, a da frente; com todas, todas"),
@@ -40,7 +40,6 @@ pub(crate) const ATOS: &[(&str, &str)] = &[
 ];
 
 /// The same as JSON, for a model that answers with that.
-#[allow(dead_code)]
 pub(crate) fn em_json() -> String {
     let line = |(line, does): &(&str, &str)| {
         let mut words = words_of(line).unwrap_or_default().into_iter().skip(1);
@@ -54,7 +53,7 @@ pub(crate) fn em_json() -> String {
 }
 
 /// One act, with its fields by what they are.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Ato {
     pub(crate) nome: String,
     #[serde(default, deserialize_with = "text")]
@@ -103,7 +102,6 @@ const TOGGLED_WITHIN: Duration = Duration::from_millis(1000);
 const MAX_OUTPUT: usize = 64 * 1024;
 
 /// Does one act for the task of `epoch`. What it says is for the user and for the model: what changed, or why nothing did.
-#[allow(dead_code)]
 pub(crate) async fn faz(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<String, String> {
     let began = Instant::now();
     let done = in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| if why.starts_with("não foi feito") { why } else { format!("não foi feito: {why}") });
@@ -112,9 +110,56 @@ pub(crate) async fn faz(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato)
     done
 }
 
+/// What the acts of one answer said, for the user.
+pub(crate) fn in_one_line(said: &[String]) -> String {
+    let begins = |text: &String| text.chars().next().map(|first| first.to_uppercase().chain(text.chars().skip(1)).collect::<String>()).unwrap_or_default();
+    said.iter().map(begins).collect::<Vec<_>>().join(". ")
+}
+
+/// Whether acts of the system are all that `request` asks for, as far as that is plain. A no costs a picture, and a wrong yes
+/// a question to the model: anything in doubt is a no.
+pub(crate) async fn serves(shared: &Arc<Mutex<SharedState>>, request: &str) -> bool {
+    let apps = all_apps().await;
+    let wm = shared.lock().await.wm_state.clone();
+    let mut parts = parts_of(request).into_iter().peekable();
+    parts.peek().is_some() && parts.all(|part| is_of_the_system(&part, &wm, &apps))
+}
+
+/// What a request asks for, one after the other, in plain words.
+fn parts_of(request: &str) -> Vec<String> {
+    const BEFORE: &[&str] = &["por", "favor", "dive", "lume", "pode", "poderia", "voce", "agora", "depois", "entao", "ai", "me", "quero", "que", "tambem", "ja"];
+    let commas = request.split([',', ';', '!', '?', '\n']).flat_map(|part| part.split(". ")).map(|part| normalize_pt(&part.replace('%', " ")));
+    let whole: Vec<String> = commas.flat_map(|part| part.split(" e ").map(str::to_string).collect::<Vec<_>>()).collect();
+    let bare = |part: &String| {
+        let part = part.trim().trim_end_matches(" por favor").trim_end_matches(" pra mim").trim_end_matches(" para mim");
+        part.split(' ').skip_while(|word| BEFORE.contains(word)).collect::<Vec<_>>().join(" ")
+    };
+    whole.iter().map(bare).filter(|part| !part.is_empty()).collect()
+}
+
+fn is_of_the_system(part: &str, wm: &WmState, apps: &[App]) -> bool {
+    let (verb, rest) = part.split_once(' ').unwrap_or((part, ""));
+    let begins = |with: &[&str]| with.iter().any(|w| verb.starts_with(w));
+    let has = |all: &[&str]| rest.split(' ').any(|word| all.contains(&word));
+    let is_an_app = |said: &str| apps.iter().any(|app| app.fits(&spoken(said)) >= IN_THE_NAME && spoken(said).split(' ').count() <= 3);
+    let is_a_window = |said: &str| said.contains("janela") && spoken(said).split(' ').count() <= 2 || matches!(spoken(said).as_str(), "tudo" | "todos" | "todas") || is_an_app(said) || said.split(' ').count() <= 3 && !windows_of(wm, in_front(wm).map(|w| w.id.as_str()), said, apps).is_empty();
+    let to = |said: &str| ["para", "pra", "pro", "em"].iter().filter_map(|to| said.split_once(&format!(" {to} ")).map(|(what, _)| what.to_string())).next().unwrap_or_else(|| said.to_string());
+    if has(&["brilho"]) {
+        return begins(&["aument", "diminu", "abaix", "sub", "baix", "deix", "coloc", "colo", "poe", "ponha", "bot", "mud", "reduz", "ajust"]);
+    }
+    match () {
+        () if begins(&["abr", "inici"]) => is_an_app(rest),
+        () if begins(&["fech", "encerr", "minimiz", "restaur", "mat"]) => is_a_window(rest),
+        () if begins(&["forc"]) => has(&["fechamento", "fechar", "encerrar"]),
+        () if begins(&["foc", "trag", "traz", "mostr"]) => is_a_window(&to(rest)) && (verb.starts_with("foc") || has(&["frente", "foco"])),
+        () if begins(&["mov", "lev", "mand", "pass", "joga", "jogue"]) => has(&["monitor", "espaco", "workspace"]) && is_a_window(&to(rest)),
+        _ => false,
+    }
+}
+
 async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<String, String> {
-    if !(cfg!(test) || std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|cpu| is_a_vm(&cpu))) {
-        return Err("os atos de sistema só rodam em máquina virtual por enquanto".into());
+    if !(cfg!(test) || Allowed::here().is_some()) {
+        return Err("os atos de sistema só rodam numa máquina virtual liberada para o Dive direto".into());
     }
     let by = Hands { shared, epoch };
     match normalize_pt(&ato.nome).replace(' ', "").as_str() {
@@ -130,11 +175,6 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "brilho" => by.brightness(ato).await,
         _ => Err(format!("não conheço o ato «{}»", ato.nome)),
     }
-}
-
-/// The processor of a guest says so.
-fn is_a_vm(cpuinfo: &str) -> bool {
-    cpuinfo.lines().any(|line| line.starts_with("flags") && line.split_whitespace().any(|flag| flag == "hypervisor"))
 }
 
 /// Where the programs and the files of the system are.
@@ -367,7 +407,7 @@ impl Hands<'_> {
         let pids: Vec<Pid> = pids.into_iter().filter_map(|pid| Pid::from_raw(pid as i32)).collect();
         for signal in [Signal::TERM, Signal::KILL] {
             let clear = Brake::admit(self.shared, &Action::Program).await?.clear().await?;
-            clear.touch(async { pids.iter().for_each(|&pid| drop(kill_process(pid, signal))) }).await?;
+            clear.touch(async { pids.iter().for_each(|&pid| { let _ = kill_process(pid, signal); }) }).await?;
             let end = Instant::now() + Duration::from_millis(1500);
             while Instant::now() < end {
                 if pids.iter().all(|&pid| test_kill_process(pid).is_err()) {
@@ -907,12 +947,6 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_is_told_by_its_processor() {
-        assert!(is_a_vm("processor : 0\nflags\t\t: fpu vme hypervisor lahf_lm\n"));
-        assert!(!is_a_vm("model name : hypervisor of nothing\nflags\t\t: fpu vme\n"));
-    }
-
-    #[test]
     fn an_app_is_found_by_what_people_call_it() {
         let entry = "[Desktop Entry]\nType=Application\nName=Telegram\nName[pt_BR]=Telegram Desktop\nGenericName[pt_BR]=Mensageiro\nKeywords=tg;chat;\nExec=Telegram -- %u\nStartupWMClass=org.telegram.desktop\n[Desktop Action quit]\nName=Quit\nExec=x\n";
         let all = || {
@@ -986,6 +1020,35 @@ mod tests {
         for (said, ids) in [("", &["1"][..]), ("a janela", &["1"]), ("3", &["3"]), ("chrome", &["1", "3"]), ("o Telegram", &["2"]), ("loja", &["3"]), ("todas as janelas", &["1", "2", "3"]), ("gimp", &[]), ("lume dive", &[])] {
             assert_eq!(windows_of(&wm, Some("1"), said, &apps).iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ids, "{said}");
         }
+    }
+
+    #[test]
+    fn a_picture_is_left_out_only_where_the_system_does_it_all() {
+        let wm = showing(vec![titled("1", "google-chrome", "Notas - Google Chrome", true), titled("2", "org.telegram.desktop", "Ana", false)]).unwrap();
+        let apps = [app("google-chrome", "Google Chrome", "google-chrome-stable %U"), app("org.telegram.desktop", "Telegram", "Telegram"), app("lume-calc", "Calculator", "lume-calc")];
+        let serves = |request: &str| {
+            let parts = parts_of(request);
+            !parts.is_empty() && parts.iter().all(|part| is_of_the_system(part, &wm, &apps))
+        };
+        for yes in [
+            "abre o Telegram",
+            "Abra a calculadora, por favor.",
+            "diminua o brilho",
+            "coloca o brilho em 40% e fecha o Chrome",
+            "mova a janela para o monitor HDMI",
+            "move o Telegram para o espaço 2",
+            "fecha essa janela",
+            "feche tudo",
+            "força o fechamento do Chrome",
+            "traz o Telegram para a frente",
+            "minimiza o Chrome, abre a calculadora e aumenta o brilho",
+        ] {
+            assert!(serves(yes), "{yes}");
+        }
+        for no in ["abre o Telegram e manda oi pra Ana", "abre o email da Ana", "fecha a aba do YouTube", "clica em Fechar", "abre o primeiro link", "desenha uma casa", "move o quadrado para a direita", "mostra o que tem no Telegram", "manda a foto para a Ana", ""] {
+            assert!(!serves(no), "{no}");
+        }
+        assert_eq!(in_one_line(&["brilho agora 40%".into(), "«Ana» fechou".into()]), "Brilho agora 40%. «Ana» fechou");
     }
 
     #[test]
