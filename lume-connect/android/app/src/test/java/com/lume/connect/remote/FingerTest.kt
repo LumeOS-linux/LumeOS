@@ -7,7 +7,10 @@ import org.junit.Test
 
 class FingerTest {
     private val sent = mutableListOf<Finger.Piece>()
-    private val f = Finger { sent += it }
+    private val at = mutableListOf<Long>()
+    private var now = 1_000L
+    private val waiting = ArrayDeque<Pair<Long, () -> Unit>>()
+    private val f = Finger({ now }, { ms, go -> waiting += now + ms to go }) { sent += it; at += now }
 
     /** Android's rule: a piece that continues starts where the last one ended, finger still down. */
     private fun checkChain() = sent.zipWithNext { a, b ->
@@ -17,7 +20,11 @@ class FingerTest {
 
     private fun drain() {
         var n = -1
-        while (n != sent.size) { n = sent.size; f.done() }
+        while (n != sent.size) {
+            n = sent.size
+            f.done()
+            waiting.removeFirstOrNull()?.let { (t, go) -> now = maxOf(now, t); go() }
+        }
     }
 
     @Test
@@ -54,6 +61,48 @@ class FingerTest {
         assertEquals(2, sent.count { it.first })
         assertEquals(2, sent.count { it.last })
         checkChain()
+    }
+
+    @Test
+    fun theSecondClickComesNoSoonerThanAButtonTakesIt() {
+        f.press(3f, 3f); f.done(); f.release(3f, 3f); f.done()
+        val up = now
+        // The button came down and up again, both before its turn.
+        now += 40; f.press(4f, 3f)
+        now += 20; f.release(4f, 3f)
+        assertEquals(2, sent.size)
+        drain()
+        assertEquals(up + Finger.REST_MS, at[sent.indexOfLast { it.first }])
+        assertEquals(2, sent.count { it.last })
+        checkChain()
+        // One that is late enough does not wait, and neither does the first after a scroll.
+        now += Finger.REST_MS; f.press(5f, 5f)
+        assertEquals(now, at.last())
+        assertTrue(sent.last().first)
+        f.release(5f, 5f); drain()
+        now += Finger.REST_MS; f.wheel(5f, 5f, 0f, 60f); drain()
+        f.press(6f, 6f)
+        assertTrue(sent.last().first && sent.last().x0 == 6f)
+    }
+
+    @Test
+    fun aPressHeldThroughTheWaitGoesOnAsADrag() {
+        f.press(3f, 3f); f.done(); f.release(3f, 3f); f.done()
+        now += 40; f.press(4f, 3f); f.move(30f, 3f)
+        drain()
+        assertEquals(4f, sent[2].x0)
+        assertEquals(30f, sent.last().x1)
+        assertFalse(sent.last().last)
+        checkChain()
+    }
+
+    @Test
+    fun aClickWaitingItsTurnDoesNotComeAfterTheVisit() {
+        f.press(3f, 3f); f.done(); f.release(3f, 3f); f.done()
+        now += 40; f.press(4f, 3f); f.release(4f, 3f)
+        f.lift()
+        drain()
+        assertEquals(1, sent.count { it.first })
     }
 
     @Test

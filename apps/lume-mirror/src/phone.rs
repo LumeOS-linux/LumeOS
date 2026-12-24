@@ -1,6 +1,12 @@
-//! Which phone, and how to run something on it: through adb. The way through
-//! Lume Connect (`lumed`, which reaches it over the network or its relay, with
-//! Shizuku at the other end) waits for [`CONNECT`].
+//! Which phone, and how to run something on it: through adb where it is plugged
+//! in, and else through Lume Connect (`lumed`, which reaches it over the network
+//! or its relay, with Shizuku at the other end).
+//!
+//! By adb there is nobody in between. By Lume Connect there is its relay, which
+//! could answer instead of the phone, show this computer what it likes and read
+//! what is typed: so nothing is asked of a `lumed` that does not seal it with
+//! the key of the two devices ([`SEAL`]), nothing goes there without
+//! `require_key`, and no answer counts that was not sealed.
 //!
 //! A phone is opened if it is the one the person picked, or goes by the name
 //! the settings have for it. In doubt the person is asked ([`Trouble::Choose`]).
@@ -15,13 +21,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// Whether to go by Lume Connect, which is all that `Way::Connect` leads to:
-/// its `exec`, the phone's own address and the relay. Not until what it is
-/// asked to run is sealed with a key of the two devices (`require_key`): its
-/// relay could answer instead of the phone, with a key of its own, show this
-/// computer what it likes and read what is typed. By adb, there is nobody in
-/// between.
-pub const CONNECT: bool = false;
+/// What `lumed` says in its status when it seals what is run on a phone. One
+/// from before would run it in the open, whatever is asked of it.
+const SEAL: u64 = 1;
+/// How much longer than the command itself `lumed` may take: it has to open the
+/// seal, wake the shell there and give up.
+const SEALS: Duration = Duration::from_secs(30);
 
 /// Why there is no picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +35,10 @@ pub enum Trouble {
     Away,
     /// It is there, but Shizuku is not running on it.
     Shizuku,
+    /// It is there, but has no key of the two devices: the cable brings it.
+    NoKey,
+    /// Whoever answered did not prove to be the phone.
+    Unproven,
     /// There are some, but which it is only the person knows.
     Choose(Vec<There>),
     /// Closed by the person, here.
@@ -102,48 +111,46 @@ pub fn meant(wanted: &Wanted) -> Wanted {
     }
 }
 
-/// Who is meant, if it is there.
+/// Who is meant, if it is there: on its cable, or else by Lume Connect.
 pub fn find(wanted: &Wanted, how: &Pick) -> Result<Phone, Trouble> {
     if let Wanted::Serial(serial) = wanted {
         return adb_phone(Some(serial));
     }
-    if !CONNECT {
-        return by_adb(wanted, how);
+    let plugged = by_adb(wanted, how);
+    // To choose from there are those of adb.
+    if *how != Pick::Usual || plugged.is_ok() {
+        return plugged;
     }
-    let status = match ask(json!({"cmd": "status"}), Duration::from_secs(2)) {
+    let Wanted::Device(id) = meant(wanted) else { return plugged };
+    let status = match ask(&json!({"cmd": "status"}), Duration::from_secs(2)) {
         Ok(status) => status,
-        // No Lume Connect here: what is plugged in.
-        Err(e) if *wanted == Wanted::Any => {
-            log::info!("no lumed ({e}): trying adb");
-            return adb_phone(None);
+        Err(e) => {
+            log::info!("no lumed: {e:?}");
+            return plugged;
         }
-        Err(e) => return Err(Trouble::Failed(e)),
     };
-    let settings = lume_ui::theme::settings().unwrap_or_default();
-    let id = match wanted {
-        Wanted::Device(id) => Some(id.clone()),
-        _ => setting(&settings, "phone_device_id"),
-    };
-    choose(&status, id.as_deref()).ok_or(Trouble::Away)
+    by_connect(&status, &id, plugged)
 }
 
-/// `id`, or the first Android device, a phone before a tablet.
-fn choose(status: &Value, id: Option<&str>) -> Option<Phone> {
+/// `id`, if `lumed` has it and seals what goes there. Else what there is to
+/// say of the cable.
+fn by_connect(status: &Value, id: &str, plugged: Result<Phone, Trouble>) -> Result<Phone, Trouble> {
+    if status.get("exec_seal").and_then(Value::as_u64) != Some(SEAL) {
+        log::info!("lumed does not seal what is run on the phone: only by its cable");
+        return plugged;
+    }
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    let online: Vec<(String, String)> = status
-        .get("online")?
-        .as_array()?
-        .iter()
-        .filter(|p| text(p, "role") == "android")
-        .map(|p| (text(p, "device_id"), text(p, "name")))
-        .collect();
-    let is_tablet = |(id, name): &&(String, String)| format!("{id} {name}").to_lowercase().contains("tab");
-    let (id, name) = match id {
-        Some(id) => online.iter().find(|p| p.0 == id)?,
-        None => online.iter().find(|p| !is_tablet(p)).or(online.first())?,
+    let online = status.get("online").and_then(Value::as_array);
+    let Some(it) = online.and_then(|all| all.iter().find(|p| text(p, "device_id") == id && text(p, "role") == "android"))
+    else {
+        return plugged;
     };
-    let name = if name.is_empty() { id } else { name };
-    Some(Phone { name: name.clone(), way: Way::Connect(id.clone()) })
+    let state = status.get("keys").and_then(|keys| keys.get(id)?.get("state")?.as_str());
+    if state != Some("keyed") {
+        return if plugged == Err(Trouble::Away) { Err(Trouble::NoKey) } else { plugged };
+    }
+    let name = Some(text(it, "name")).filter(|name| !name.is_empty());
+    Ok(Phone { name: name.unwrap_or_else(|| id.to_string()), way: Way::Connect(id.to_string()) })
 }
 
 fn adb_phone(serial: Option<&str>) -> Result<Phone, Trouble> {
@@ -435,42 +442,55 @@ impl Phone {
             Way::Connect(id) => {
                 let request = json!({
                     "cmd": "exec", "device": id, "command": command, "timeout_ms": patience.as_millis() as u64,
+                    "require_key": true,
                 });
-                // It waits a little longer than the phone does.
-                let data = ask(request, patience + Duration::from_secs(5)).map_err(Trouble::Failed)?;
-                printed(&data)
+                // Never again by itself, whatever is wrong: it may have run.
+                printed(&ask(&request, patience + SEALS)?)
             }
             Way::Adb(serial) => adb(Some(serial), &["shell", command], patience),
         }
     }
 }
 
-/// What a command printed. The app tells a failure in the text, too.
+/// What a command printed, if it came back sealed. The app tells a failure in
+/// the text, too.
 fn printed(data: &Value) -> Result<String, Trouble> {
-    let out = data.get("stdout").and_then(Value::as_str).unwrap_or_default();
+    if data.get("sealed").and_then(Value::as_bool) != Some(true) {
+        return Err(Trouble::Unproven);
+    }
+    let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+    let (out, error) = (text("stdout"), text("error"));
     let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if ok && !out.starts_with("ERROR:") && !out.starts_with("EXIT=") {
         return Ok(out.to_string());
     }
-    if out.contains("Shizuku") {
+    if out.contains("Shizuku") || error.contains("shell_unavailable") {
         return Err(Trouble::Shizuku);
     }
-    Err(Trouble::Failed(out.trim().to_string()))
+    Err(Trouble::Failed([out.trim(), error].join(" ").trim().to_string()))
 }
 
 /// One request to lumed, over its socket: what is asked is on no command line.
-fn ask(request: Value, patience: Duration) -> Result<Value, String> {
+fn ask(request: &Value, patience: Duration) -> Result<Value, Trouble> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("no XDG_RUNTIME_DIR")?;
-    let mut sock = UnixStream::connect(PathBuf::from(dir).join("lume-connect.sock")).map_err(|e| e.to_string())?;
-    sock.set_read_timeout(Some(patience)).map_err(|e| e.to_string())?;
-    writeln!(sock, "{request}").map_err(|e| e.to_string())?;
+    let mut sock = UnixStream::connect(PathBuf::from(dir).join("lume-connect.sock"))?;
+    sock.set_read_timeout(Some(patience))?;
+    writeln!(sock, "{request}")?;
     let mut line = String::new();
-    BufReader::new(sock).read_line(&mut line).map_err(|e| e.to_string())?;
-    let answer: Value = serde_json::from_str(&line).map_err(|e| format!("lumed's answer: {e}"))?;
+    BufReader::new(sock).read_line(&mut line)?;
+    answered(serde_json::from_str(&line)?)
+}
+
+fn answered(mut answer: Value) -> Result<Value, Trouble> {
     if answer.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(answer.get("data").cloned().unwrap_or_default());
+        return Ok(answer.get_mut("data").map(Value::take).unwrap_or_default());
     }
-    Err(answer.get("error").and_then(Value::as_str).unwrap_or("lumed said no").to_string())
+    match answer.get("code").and_then(Value::as_str) {
+        Some("no_pair_key") => Err(Trouble::NoKey),
+        // It proved the key before anything was sent: after that an answer was lost, and no more.
+        Some("seal_failed") if answer.get("sent").and_then(Value::as_bool) != Some(true) => Err(Trouble::Unproven),
+        _ => Err(Trouble::Failed(answer.get("error").and_then(Value::as_str).unwrap_or("lumed said no").into())),
+    }
 }
 
 /// Where the relay is and its token, for a phone that is on another network.
@@ -523,18 +543,56 @@ mod tests {
     }
 
     #[test]
-    fn the_phone_asked_for_is_never_another_one() {
-        let status = json!({"online": [
-            {"device_id": "desk", "name": "gr08", "role": "desktop"},
-            {"device_id": "tab", "name": "Tab S7", "role": "android"},
-            {"device_id": "s22", "name": "Galaxy S22 Ultra", "role": "android"},
-        ]});
-        let id = |id| choose(&status, id).map(|p| p.way);
-        assert_eq!(id(None), Some(Way::Connect("s22".into())));
-        assert_eq!(id(Some("tab")), Some(Way::Connect("tab".into())));
-        // Away: not the one that happens to be there.
-        assert_eq!(id(Some("moto")), None);
-        assert_eq!(id(Some("desk")), None);
+    fn by_lume_connect_only_the_one_asked_for_with_its_key_from_a_lumed_that_seals() {
+        let status = json!({
+            "exec_seal": 1,
+            "online": [
+                {"device_id": "desk", "name": "gr08", "role": "desktop"},
+                {"device_id": "tab", "name": "Tab S7", "role": "android"},
+                {"device_id": "s22", "name": "Galaxy S22 Ultra", "role": "android"},
+            ],
+            "keys": {
+                "desk": {"state": "keyed", "pending": false},
+                "s22": {"state": "keyed", "pending": false},
+                "tab": {"state": "old", "pending": false},
+                "moto": {"state": "keyed", "pending": false},
+            },
+        });
+        let away = || Err(Trouble::Away);
+        let by = |status: &Value, id| by_connect(status, id, away()).map(|p| p.way);
+        assert_eq!(by(&status, "s22"), Ok(Way::Connect("s22".into())));
+        assert_eq!(by(&status, "tab"), Err(Trouble::NoKey));
+        // Not there, or no phone: not one that happens to be.
+        assert_eq!((by(&status, "moto"), by(&status, "desk")), (Err(Trouble::Away), Err(Trouble::Away)));
+
+        let with = |key: &str, value: Value| {
+            let mut status = status.clone();
+            status[key] = value;
+            status
+        };
+        // It would run in the open there.
+        for seal in [json!(null), json!(0), json!(2), json!("1"), json!(true)] {
+            assert_eq!(by(&with("exec_seal", seal.clone()), "s22"), Err(Trouble::Away), "{seal}");
+        }
+        for keys in [json!(null), json!({}), json!({"s22": "keyed"}), json!({"s22": {"state": "closed"}}), json!({"s22": {"state": "KEYED"}})] {
+            assert_eq!(by(&with("keys", keys.clone()), "s22"), Err(Trouble::NoKey), "{keys}");
+        }
+        // Others are plugged in: they can be chosen where this one cannot be had.
+        let others = || Err(Trouble::Choose(vec![There::new("Tab S7", "SM-T735", "T7")]));
+        assert_eq!(by_connect(&status, "tab", others()), others());
+        assert!(by_connect(&status, "s22", others()).is_ok());
+    }
+
+    #[test]
+    fn what_lumed_refuses_says_what_is_missing() {
+        let said = |answer| answered(answer);
+        assert_eq!(said(json!({"ok": true, "data": {"a": 1}})), Ok(json!({"a": 1})));
+        assert_eq!(said(json!({"ok": false, "code": "no_pair_key", "error": "x", "sent": false})), Err(Trouble::NoKey));
+        assert_eq!(said(json!({"ok": false, "code": "seal_failed", "error": "x", "sent": false})), Err(Trouble::Unproven));
+        assert_eq!(said(json!({"ok": false, "code": "seal_failed", "error": "x"})), Err(Trouble::Unproven));
+        assert_eq!(said(json!({"ok": false, "code": "seal_failed", "error": "x", "sent": true})), Err(Trouble::Failed("x".into())));
+        assert_eq!(said(json!({"ok": false, "error": "x"})), Err(Trouble::Failed("x".into())));
+        assert_eq!(said(json!({})), Err(Trouble::Failed("lumed said no".into())));
     }
 
     #[test]
@@ -675,10 +733,19 @@ mod tests {
 
     #[test]
     fn a_failure_told_in_the_text_is_one() {
-        let said = |ok: bool, out: &str| printed(&json!({"ok": ok, "stdout": out}));
+        let said = |ok: bool, out: &str| printed(&json!({"ok": ok, "stdout": out, "sealed": true}));
         assert_eq!(said(true, "fine"), Ok("fine".into()));
         assert_eq!(said(false, "ERROR: Shizuku is not ready (STOPPED)"), Err(Trouble::Shizuku));
         assert_eq!(said(true, "EXIT=1\nno"), Err(Trouble::Failed("EXIT=1\nno".into())));
         assert_eq!(said(true, "ERROR: x"), Err(Trouble::Failed("ERROR: x".into())));
+        let slow = json!({"ok": false, "error": "shell_unavailable", "sealed": true});
+        assert_eq!(printed(&slow), Err(Trouble::Shizuku));
+    }
+
+    #[test]
+    fn an_answer_in_the_open_is_none() {
+        for data in [json!({"ok": true, "stdout": "fine"}), json!({"ok": true, "stdout": "fine", "sealed": false}), json!({"ok": true, "stdout": "fine", "sealed": "true"})] {
+            assert_eq!(printed(&data), Err(Trouble::Unproven), "{data}");
+        }
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! It listens only while the configuration has a device to wait for, only on the home network's
 //! own addresses (the private ones of the interfaces with a default route: never every
-//! interface, never a container's or a VPN's), and tells each of those devices where, over the
+//! interface, never a container's or a VPN's) and what comes in by that interface, and tells each of those devices where, over the
 //! Lume Connect bus. A connection that has not proved the pairing within [`HANDSHAKE_WAIT`] is
 //! closed, and so is one of a device that is not waited for.
 
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -30,7 +30,8 @@ use crate::rtt::Rtts;
 pub const DEFAULT_PORT: u16 = 4786;
 /// Topic of the Lume Connect bus that tells a device where this listens.
 pub const HOSTS_TOPIC: &str = "universal_hosts";
-pub const PROTOCOL: u32 = 1;
+/// 2: proved with the key of the pair, no more with the token.
+pub const PROTOCOL: u32 = 2;
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(1);
 /// Connections still proving themselves at once; more are closed.
 const MAX_PENDING: usize = 8;
@@ -49,13 +50,23 @@ const REST_SILENCE: Duration = Duration::from_secs(630);
 /// Expedited forwarding: Wi-Fi (WMM) sends it ahead of bulk traffic.
 static TOS: libc::c_int = 0xb8;
 
+/// What only this desktop and each device know (`lumed`'s `pair_keys`). Never the pairing token:
+/// the relay has that one too, and whoever has it could be the desktop to the device.
+pub trait Keys: Send + Sync {
+    /// The key for this of `peer`, and which of its keys made it. Asked at each handshake.
+    fn key(&self, peer: &str) -> Option<(KeyId, [u8; 32])>;
+    /// Whether that is still its key.
+    fn is_current(&self, peer: &str, id: &KeyId) -> bool;
+    /// Told after any of them came, went or was replaced.
+    fn changed(&self) -> watch::Receiver<u64>;
+}
+
+pub type KeyId = [u8; 8];
+
 #[derive(Clone)]
 pub struct Options {
-    /// What only this desktop and the device know. Without it nothing listens and nobody is told
-    /// where to dial. Never the pairing token: the relay has that one too, and whoever has it
-    /// could be the desktop to the device, from anywhere. Nothing makes this key yet, so for now
-    /// Universal Control goes over the cable only.
-    pub pair_key: Option<String>,
+    /// Without it nothing listens and nobody is told where to dial.
+    pub keys: Option<Arc<dyn Keys>>,
     pub port: u16,
     /// Only this address, whatever the network (`LUME_UNIVERSAL_NET_BIND`; test benches).
     pub bind: Option<IpAddr>,
@@ -71,7 +82,7 @@ pub struct Options {
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
-            .field("pair_key", &self.pair_key.is_some())
+            .field("keys", &self.keys.is_some())
             .field("port", &self.port)
             .field("bind", &self.bind)
             .field("announce", &self.announce)
@@ -84,7 +95,7 @@ impl Options {
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         Self {
-            pair_key: None,
+            keys: None,
             port: var("LUME_UNIVERSAL_NET_PORT").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT),
             bind: var("LUME_UNIVERSAL_NET_BIND").and_then(|v| v.parse().ok()),
             announce: var("LUME_UNIVERSAL_NET_ANNOUNCE").and_then(|v| v.parse().ok()),
@@ -108,12 +119,13 @@ pub enum Event {
 
 /// Listens for the devices named on `peers`, until every receiver of `events` is gone.
 pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, events: mpsc::Sender<Event>) {
-    let Some(key) = opts.pair_key.clone().filter(|k| !k.is_empty()) else {
-        info!("no key shared with a device: Universal Control only over the cable");
+    let Some(keys) = opts.keys.clone() else {
+        info!("no keys shared with the devices: Universal Control only over the cable");
         return;
     };
+    let mut rekeyed = keys.changed();
     let shared = Arc::new(Shared {
-        key,
+        keys: keys.clone(),
         peers: peers.clone(),
         events: events.clone(),
         pending: Semaphore::new(MAX_PENDING),
@@ -121,15 +133,18 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
     });
     let (net_tx, mut net_rx) = mpsc::channel::<()>(1);
     let mut watcher: Option<JoinHandle<()>> = None;
-    let mut open: BTreeMap<IpAddr, JoinHandle<()>> = BTreeMap::new();
+    let mut open: BTreeMap<Place, JoinHandle<()>> = BTreeMap::new();
     let mut told: (BTreeSet<String>, BTreeSet<IpAddr>) = Default::default();
     let mut teller: Option<JoinHandle<()>> = None;
     loop {
-        let wanted = peers.borrow_and_update().clone();
-        let want: BTreeSet<IpAddr> = if wanted.is_empty() {
+        rekeyed.mark_unchanged();
+        // One without a key comes by the cable alone, and is told nothing.
+        let wanted: BTreeSet<String> =
+            peers.borrow_and_update().iter().filter(|p| keys.key(p).is_some()).cloned().collect();
+        let want: BTreeSet<Place> = if wanted.is_empty() {
             BTreeSet::new()
         } else if let Some(ip) = opts.bind {
-            BTreeSet::from([ip])
+            BTreeSet::from([(ip, None)])
         } else {
             home_addresses().await
         };
@@ -140,22 +155,23 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
         } else if watcher.is_none() {
             watcher = Some(tokio::spawn(watch_network(net_tx.clone())));
         }
-        open.retain(|ip, task| {
-            let keep = want.contains(ip) && !task.is_finished();
+        open.retain(|place, task| {
+            let keep = want.contains(place) && !task.is_finished();
             if !keep {
                 task.abort();
             }
             keep
         });
         let mut retry = false;
-        for ip in &want {
-            if open.contains_key(ip) {
+        for place in &want {
+            if open.contains_key(place) {
                 continue;
             }
-            match TcpListener::bind(SocketAddr::new(*ip, opts.port)).await {
+            let ip = place.0;
+            match bind(place, opts.port) {
                 Ok(l) => {
                     info!(%ip, port = opts.port, "Universal Control listens for paired devices");
-                    open.insert(*ip, tokio::spawn(listen(l, shared.clone())));
+                    open.insert(place.clone(), tokio::spawn(listen(l, shared.clone())));
                 }
                 Err(e) => {
                     warn!(%ip, port = opts.port, error = %e, "cannot listen for Universal Control");
@@ -163,7 +179,7 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
                 }
             }
         }
-        let now = (wanted, open.keys().copied().collect::<BTreeSet<_>>());
+        let now = (wanted, open.keys().map(|p| p.0).collect::<BTreeSet<_>>());
         if now != told {
             // Devices no longer waited for are told that nothing listens.
             let gone: Vec<String> = told.0.difference(&now.0).cloned().collect();
@@ -188,6 +204,7 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
         };
         tokio::select! {
             r = peers.changed() => if r.is_err() { break },
+            r = rekeyed.changed() => if r.is_err() { break },
             _ = events.closed() => break,
             Some(()) = net_rx.recv() => {
                 // An address change comes as several lines.
@@ -200,6 +217,21 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
     for t in open.into_values().chain(watcher).chain(teller) {
         t.abort();
     }
+}
+
+/// An address, and the interface it is of.
+type Place = (IpAddr, Option<String>);
+
+/// Bound to the interface too: an address alone also answers what comes in by another one, a VPN
+/// or a container's bridge.
+fn bind((ip, dev): &Place, port: u16) -> std::io::Result<TcpListener> {
+    let s = if ip.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    s.set_reuseaddr(true)?;
+    if let Some(dev) = dev {
+        s.bind_device(Some(dev.as_bytes()))?;
+    }
+    s.bind(SocketAddr::new(*ip, port))?;
+    s.listen(64)
 }
 
 fn payload(ips: &BTreeSet<IpAddr>, port: u16) -> Value {
@@ -231,7 +263,7 @@ async fn tell(sock: PathBuf, say: Vec<(String, Value)>) {
 }
 
 /// The private IPv4 addresses of the interfaces that have a default route.
-async fn home_addresses() -> BTreeSet<IpAddr> {
+async fn home_addresses() -> BTreeSet<Place> {
     let ip = |args: &'static [&'static str]| async move {
         let out = Command::new("ip").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().await.ok()?;
         serde_json::from_slice::<Value>(&out.stdout).ok()
@@ -243,7 +275,7 @@ async fn home_addresses() -> BTreeSet<IpAddr> {
     parse_home(&routes.unwrap_or_default(), &addrs.unwrap_or_default())
 }
 
-fn parse_home(routes: &Value, addrs: &Value) -> BTreeSet<IpAddr> {
+fn parse_home(routes: &Value, addrs: &Value) -> BTreeSet<Place> {
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     // A VPN that takes every route is not the home network.
     let vpn = |d: &str| ["tailscale", "tun", "tap", "wg", "ppp"].iter().any(|p| d.starts_with(p));
@@ -256,10 +288,10 @@ fn parse_home(routes: &Value, addrs: &Value) -> BTreeSet<IpAddr> {
     list(addrs)
         .iter()
         .filter(|a| a["ifname"].as_str().is_some_and(|n| devs.contains(n)))
-        .flat_map(|a| list(&a["addr_info"]))
-        .filter_map(|i| i["local"].as_str()?.parse::<Ipv4Addr>().ok())
-        .filter(Ipv4Addr::is_private)
-        .map(IpAddr::V4)
+        .flat_map(|a| list(&a["addr_info"]).into_iter().map(move |i| (i, a["ifname"].as_str().map(str::to_string))))
+        .filter_map(|(i, dev)| Some((i["local"].as_str()?.parse::<Ipv4Addr>().ok()?, dev)))
+        .filter(|(ip, _)| ip.is_private())
+        .map(|(ip, dev)| (IpAddr::V4(ip), dev))
         .collect()
 }
 
@@ -292,7 +324,7 @@ async fn watch_network(tx: mpsc::Sender<()>) {
 }
 
 struct Shared {
-    key: String,
+    keys: Arc<dyn Keys>,
     peers: watch::Receiver<BTreeSet<String>>,
     events: mpsc::Sender<Event>,
     pending: Semaphore,
@@ -324,16 +356,33 @@ async fn listen(l: TcpListener, shared: Arc<Shared>) {
 }
 
 async fn connection(mut s: TcpStream, addr: SocketAddr, shared: &Shared) -> Result<(), String> {
+    // Before any key is asked for: one that goes from here on is not missed.
+    let mut rekeyed = shared.keys.changed();
+    rekeyed.mark_unchanged();
+    let mut of = None;
     let keys_of = async {
         let _slot = shared.pending.try_acquire().map_err(|_| "too many at once".to_string())?;
-        let wanted = |who: &channel::Hello| shared.peers.borrow().contains(&who.device_id);
-        tokio::time::timeout(HANDSHAKE_WAIT, channel::accept(&mut s, &shared.key, wanted))
+        let key_of = |who: &channel::Hello| {
+            if !shared.peers.borrow().contains(&who.device_id) {
+                return None;
+            }
+            let (id, key) = shared.keys.key(&who.device_id)?;
+            of = Some(id);
+            Some(key)
+        };
+        tokio::time::timeout(HANDSHAKE_WAIT, channel::accept(&mut s, key_of))
             .await
             .map_err(|_| "handshake not done in time".to_string())?
             .map_err(|e| e.to_string())
     };
-    let (hello, keys) = keys_of.await?;
+    // A key changed: whoever is still proving one begins again.
+    let (hello, keys) = tokio::select! {
+        biased;
+        _ = rekeyed.changed() => return Err("the keys changed".into()),
+        r = keys_of => r?,
+    };
     let peer = hello.device_id;
+    let of = of.ok_or("no key")?;
     let _ = s.set_nodelay(true);
     set_tos(&s);
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
@@ -349,7 +398,12 @@ async fn connection(mut s: TcpStream, addr: SocketAddr, shared: &Shared) -> Resu
         events: shared.events.clone(),
     };
     let mut peers = shared.peers.clone();
+    let revoked = async {
+        while shared.keys.is_current(&peer, &of) && rekeyed.changed().await.is_ok() {}
+    };
     let why = tokio::select! {
+        biased;
+        () = revoked => "its key is not that one any more".into(),
         r = talk(s, &keys, rx, &peer, id, &shared.events) => r.err().map_or("closed".into(), |e| e.to_string()),
         _ = peers.wait_for(|p| !p.contains(&peer)) => "not a Universal Control device any more".into(),
     };
@@ -506,7 +560,7 @@ async fn write_in_time<W: AsyncWriteExt + Unpin>(w: &mut W, out: &[u8]) -> std::
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::channel::{Hello, Inject};
 
@@ -522,23 +576,59 @@ mod tests {
             one("tailscale0", "100.85.137.118"), one("docker0", "172.17.0.1"),
             one("virbr0", "192.168.122.1"), one("wwan0", "200.1.2.3")
         ]);
-        let got: Vec<String> = parse_home(&routes, &addrs).iter().map(ToString::to_string).collect();
-        assert_eq!(got, ["192.168.0.102", "192.168.0.108"]);
+        let got: Vec<String> = parse_home(&routes, &addrs).iter().map(|(ip, dev)| format!("{ip} {}", dev.as_deref().unwrap())).collect();
+        assert_eq!(got, ["192.168.0.102 enp5s0", "192.168.0.108 wlan0"]);
         assert!(parse_home(&Value::Null, &Value::Null).is_empty());
     }
 
+    /// The devices' keys: a byte each, which is its id too.
+    pub(crate) struct Ring(std::sync::Mutex<BTreeMap<String, u8>>, watch::Sender<u64>);
+
+    impl Ring {
+        pub(crate) fn new(of: &[(&str, u8)]) -> Arc<Self> {
+            let of = of.iter().map(|(p, k)| (p.to_string(), *k)).collect();
+            Arc::new(Self(std::sync::Mutex::new(of), watch::channel(0).0))
+        }
+
+        fn set(&self, peer: &str, key: Option<u8>) {
+            let mut of = self.0.lock().unwrap();
+            match key {
+                Some(k) => of.insert(peer.into(), k),
+                None => of.remove(peer),
+            };
+            drop(of);
+            self.1.send_modify(|n| *n += 1);
+        }
+    }
+
+    impl Keys for Ring {
+        fn key(&self, peer: &str) -> Option<(KeyId, [u8; 32])> {
+            self.0.lock().unwrap().get(peer).map(|k| ([*k; 8], [*k; 32]))
+        }
+
+        fn is_current(&self, peer: &str, id: &KeyId) -> bool {
+            self.key(peer).is_some_and(|(i, _)| i == *id)
+        }
+
+        fn changed(&self) -> watch::Receiver<u64> {
+            self.1.subscribe()
+        }
+    }
+
     struct Bench {
+        ring: Arc<Ring>,
         port: u16,
         peers: watch::Sender<BTreeSet<String>>,
         events: mpsc::Receiver<Event>,
     }
 
-    async fn bench(token: &str) -> Bench {
+    async fn bench() -> Bench {
+        let ring = Ring::new(&[("phone", 7), ("stranger", 8)]);
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (peers, prx) = watch::channel(BTreeSet::from(["phone".to_string()]));
         let (etx, events) = mpsc::channel(16);
         let opts = Options {
-            pair_key: Some(token.into()),
+            keys: Some(ring.clone()),
             port,
             bind: Some("127.0.0.1".parse().unwrap()),
             announce: None,
@@ -546,7 +636,7 @@ mod tests {
             online: Arc::default(),
         };
         tokio::spawn(serve(opts, prx, etx));
-        Bench { port, peers, events }
+        Bench { ring, port, peers, events }
     }
 
     impl Bench {
@@ -571,9 +661,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_paired_device_talks_and_its_end_is_told() {
-        let mut b = bench("tok").await;
+        let mut b = bench().await;
         let mut s = b.connect().await;
-        let keys = channel::dial(&mut s, "tok", &hello("phone")).await.unwrap();
+        let keys = channel::dial(&mut s, &[7; 32], &hello("phone")).await.unwrap();
         let Event::Up { peer, id, tx } = b.event().await else { panic!() };
         assert_eq!(peer, "phone");
         let (r, mut w) = s.into_split();
@@ -594,37 +684,85 @@ mod tests {
     /// As `lumed` starts it: nothing listens, and no device is told anything.
     #[tokio::test]
     async fn without_a_key_of_their_own_nothing_listens() {
-        assert!(Options::from_env().pair_key.is_none());
-        for pair_key in [None, Some(String::new())] {
+        assert!(Options::from_env().keys.is_none());
+        {
             let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
             let (_peers, prx) = watch::channel(BTreeSet::from(["phone".to_string()]));
             let (etx, _events) = mpsc::channel(16);
             let bind = Some("127.0.0.1".parse().unwrap());
-            let opts = Options { pair_key, port, bind, ..Options::from_env() };
+            let opts = Options { keys: None, port, bind, ..Options::from_env() };
             tokio::time::timeout(Duration::from_secs(1), serve(opts, prx, etx)).await.expect("over at once");
             assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
         }
     }
 
+    /// With keys, but none of the device waited for: the same, until it has one.
+    #[tokio::test]
+    async fn it_listens_when_the_device_waited_for_gets_its_key() {
+        let mut b = bench().await;
+        drop(b.connect().await);
+        b.ring.set("phone", None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(TcpStream::connect(("127.0.0.1", b.port)).await.is_err());
+        b.ring.set("phone", Some(9));
+        let mut s = b.connect().await;
+        channel::dial(&mut s, &[9; 32], &hello("phone")).await.unwrap();
+        assert!(matches!(b.event().await, Event::Up { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_key_that_goes_takes_its_sessions_and_handshakes_at_once() {
+        for next in [None, Some(9)] {
+            let mut b = bench().await;
+            let mut open = b.connect().await;
+            channel::dial(&mut open, &[7; 32], &hello("phone")).await.unwrap();
+            // Its end is held: without it the session is over by itself.
+            let Event::Up { tx: _tx, .. } = b.event().await else { panic!() };
+            let mut half = b.connect().await;
+            half.write_all(channel::MAGIC).await.unwrap();
+            half.read_exact(&mut [0; 5]).await.unwrap();
+            let t = Instant::now();
+            // Another's key: the session stays, and the one halfway only begins again.
+            b.ring.set("stranger", Some(6));
+            let mut buf = [0u8; 256];
+            while half.read(&mut buf).await.unwrap_or(0) > 0 {}
+            assert!(b.events.try_recv().is_err());
+            b.ring.set("phone", next);
+            assert!(matches!(b.event().await, Event::Down { .. }));
+            assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+            while open.read(&mut buf).await.unwrap_or(0) > 0 {}
+        }
+    }
+
+    #[tokio::test]
+    async fn it_is_bound_to_the_interface_too() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let l = bind(&(ip, Some("lo".into())), 0).unwrap();
+        let to = l.local_addr().unwrap();
+        let (a, b) = tokio::join!(TcpStream::connect(to), l.accept());
+        assert!(a.is_ok() && b.is_ok());
+        assert!(bind(&(ip, Some("lume-none".into())), 0).is_err(), "never without it");
+    }
+
     #[tokio::test]
     async fn silence_strangers_and_the_unwanted_are_closed() {
-        let mut b = bench("tok").await;
+        let mut b = bench().await;
         // Says nothing: closed about a second later.
         let mut mute = b.connect().await;
         let t = Instant::now();
         let mut buf = [0u8; 64];
         assert_eq!(mute.read(&mut buf).await.unwrap_or(0), 0);
         assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
-        // Another token; the right token under a name nobody waits for.
+        // Another's key; its own under a name nobody waits for.
         let mut s = b.connect().await;
-        assert!(channel::dial(&mut s, "nope", &hello("phone")).await.is_err());
+        assert!(channel::dial(&mut s, &[8; 32], &hello("phone")).await.is_err());
         let mut s = b.connect().await;
-        let refused = channel::dial(&mut s, "tok", &hello("tablet")).await.err().map(|e| e.kind());
+        let refused = channel::dial(&mut s, &[8; 32], &hello("stranger")).await.err().map(|e| e.kind());
         assert_eq!(refused, Some(std::io::ErrorKind::UnexpectedEof), "no proof for who is not waited for");
         assert!(b.events.try_recv().is_err());
         // Turned off in Settings: the connection ends and nothing listens.
         let mut s = b.connect().await;
-        channel::dial(&mut s, "tok", &hello("phone")).await.unwrap();
+        channel::dial(&mut s, &[7; 32], &hello("phone")).await.unwrap();
         assert!(matches!(b.event().await, Event::Up { .. }));
         b.peers.send(BTreeSet::new()).unwrap();
         assert!(matches!(b.event().await, Event::Down { .. }));
@@ -634,9 +772,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_that_goes_quiet_in_a_visit_is_gone_in_about_a_second() {
-        let mut b = bench("tok").await;
+        let mut b = bench().await;
         let mut s = b.connect().await;
-        channel::dial(&mut s, "tok", &hello("phone")).await.unwrap();
+        channel::dial(&mut s, &[7; 32], &hello("phone")).await.unwrap();
         let Event::Up { tx, .. } = b.event().await else { panic!() };
         tx.send(ToDevice::Enter).await.unwrap();
         let t = Instant::now();

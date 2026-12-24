@@ -4,17 +4,18 @@
 //!
 //! The device dials. Handshake (each part after the magic is `len: u16 BE` + bytes):
 //!
-//! 1. both send `LMUC` + 1; the desktop then sends the challenge: a 32-byte nonce and an
+//! 1. both send `LMUC` + 2; the desktop then sends the challenge: a 32-byte nonce and an
 //!    ephemeral P-256 point;
 //! 2. the device sends its hello: a 32-byte nonce, its own ephemeral point, `{"device_id": ..,
-//!    "name": ..}`, and last 32 bytes of `HMAC(token, "LMUC1 device " || t)`;
-//! 3. the desktop answers `HMAC(token, "LMUC1 desktop " || t)`, only to a device that proved the
-//!    token.
+//!    "name": ..}`, and last 32 bytes of `HMAC(key, "LMUC2 device " || t)`;
+//! 3. the desktop answers `HMAC(key, "LMUC2 desktop " || t)`, only to a device that proved the
+//!    key.
 //!
-//! `t` is `SHA-256("LMUC1" || challenge || hello without its MAC)`: whatever is changed on the way,
+//! `t` is `SHA-256("LMUC2" || challenge || hello without its MAC)`: whatever is changed on the way,
 //! the points included, is refused on the spot. The keys are `HKDF-SHA256(salt = t, ikm = ECDH ||
-//! token, info = "LMUC1 device" | "LMUC1 desktop")`, one per direction. The token never goes on
-//! the wire, and one that leaks later does not open a session recorded before (the points are of
+//! key, info = "LMUC2 device" | "LMUC2 desktop")`, one per direction. `key` is what the pair's
+//! own key makes for this (`LMPK1 universal`, `lume_secure::pair`), never the pairing token: the
+//! relay has that one. It never goes on the wire, and one that leaks later does not open a session recorded before (the points are of
 //! one connection only).
 //!
 //! Then records: `len: u16 BE` (the additional data) + AES-256-GCM of one message (`kind: u8` +
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const MAGIC: &[u8; 5] = b"LMUC\x01";
+pub const MAGIC: &[u8; 5] = b"LMUC\x02";
 const MAX_HELLO: usize = 1024;
 /// The longest message: the line that registers a HID device is the longest there is.
 pub const MAX_MESSAGE: usize = 4096;
@@ -53,30 +54,30 @@ pub struct Keys {
 /// What both sides say of the handshake: the digest the MACs and the keys cover.
 pub fn transcript(challenge: &[u8], hello: &[u8]) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"LMUC1")
+        .chain_update(b"LMUC2")
         .chain_update(challenge)
         .chain_update(hello)
         .finalize()
         .into()
 }
 
-pub fn proof(role: &str, token: &str, t: &[u8; 32]) -> [u8; 32] {
-    let mut msg = format!("LMUC1 {role} ").into_bytes();
+pub fn proof(role: &str, key: &[u8; 32], t: &[u8; 32]) -> [u8; 32] {
+    let mut msg = format!("LMUC2 {role} ").into_bytes();
     msg.extend_from_slice(t);
-    hmac_sha256(token.as_bytes(), &msg)
+    hmac_sha256(key, &msg)
 }
 
-pub fn derive(token: &str, t: &[u8; 32], shared: &[u8; 32]) -> Keys {
+pub fn derive(key: &[u8; 32], t: &[u8; 32], shared: &[u8; 32]) -> Keys {
     let mut ikm = shared.to_vec();
-    ikm.extend_from_slice(token.as_bytes());
-    let key = |role: &str| {
-        hkdf_sha256(t, &ikm, format!("LMUC1 {role}").as_bytes(), 32)
+    ikm.extend_from_slice(key);
+    let make = |role: &str| {
+        hkdf_sha256(t, &ikm, format!("LMUC2 {role}").as_bytes(), 32)
             .try_into()
             .expect("32 bytes")
     };
     Keys {
-        device: key("device"),
-        desktop: key("desktop"),
+        device: make("device"),
+        desktop: make("desktop"),
     }
 }
 
@@ -101,17 +102,13 @@ async fn read_part<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> io::Result<Ve
     Ok(buf)
 }
 
-/// The desktop's side, up to the keys. The caller bounds its time. A device that proved the
-/// pairing but is not `wanted` gets no answer: it takes that for a refusal, and waits long.
+/// The desktop's side, up to the keys. The caller bounds its time. `key_of` says the key of who
+/// it says it is, before it proved anything; without one it gets no answer: it takes that for a
+/// refusal, and waits long.
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
-    token: &str,
-    wanted: impl FnOnce(&Hello) -> bool,
+    key_of: impl FnOnce(&Hello) -> Option<[u8; 32]>,
 ) -> io::Result<(Hello, Keys)> {
-    // An empty token would be a key everybody knows.
-    if token.is_empty() {
-        return Err(bad("not paired"));
-    }
     let mut magic = [0u8; 5];
     s.read_exact(&mut magic).await?;
     if &magic != MAGIC {
@@ -127,21 +124,19 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(bad("hello too short"));
     }
     let (body, mac) = hello.split_at(hello.len() - 32);
+    let who: Hello = serde_json::from_slice(&body[32 + POINT_LEN..]).map_err(|_| bad("hello not understood"))?;
+    let key = key_of(&who).ok_or_else(|| bad("not a Universal Control device"))?;
     let t = transcript(&challenge, body);
-    if !constant_time_eq(mac, &proof("device", token, &t)) {
+    if !constant_time_eq(mac, &proof("device", &key, &t)) {
         return Err(bad("the device did not prove the pairing"));
     }
-    let who: Hello = serde_json::from_slice(&body[32 + POINT_LEN..]).map_err(|_| bad("hello not understood"))?;
-    if !wanted(&who) {
-        return Err(bad("not a Universal Control device"));
-    }
     let shared = mine.agree(&body[32..32 + POINT_LEN]).ok_or_else(|| bad("no shared secret"))?;
-    write_part(s, &proof("desktop", token, &t)).await?;
-    Ok((who, derive(token, &t, &shared)))
+    write_part(s, &proof("desktop", &key, &t)).await?;
+    Ok((who, derive(&key, &t, &shared)))
 }
 
 /// The device's side, as the app does it (the tests' and the bench's stand-in for it).
-pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: &str, who: &Hello) -> io::Result<Keys> {
+pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, key: &[u8; 32], who: &Hello) -> io::Result<Keys> {
     s.write_all(MAGIC).await?;
     let mut magic = [0u8; 5];
     s.read_exact(&mut magic).await?;
@@ -157,14 +152,14 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: &str, who
     hello.extend_from_slice(&mine.public);
     hello.extend_from_slice(&serde_json::to_vec(who)?);
     let t = transcript(&challenge, &hello);
-    hello.extend_from_slice(&proof("device", token, &t));
+    hello.extend_from_slice(&proof("device", key, &t));
     write_part(s, &hello).await?;
     let answer = read_part(s, 32).await?;
-    if !constant_time_eq(&answer, &proof("desktop", token, &t)) {
+    if !constant_time_eq(&answer, &proof("desktop", key, &t)) {
         return Err(bad("the desktop did not prove the pairing"));
     }
     let shared = mine.agree(&challenge[32..]).ok_or_else(|| bad("no shared secret"))?;
-    Ok(derive(token, &t, &shared))
+    Ok(derive(key, &t, &shared))
 }
 
 pub struct Sealer(Gcm);
@@ -419,7 +414,15 @@ impl FromDevice {
 mod tests {
     use super::*;
 
-    const TOKEN: &str = "lume-test-token";
+    const KEY: [u8; 32] = {
+        let mut k = [0; 32];
+        let mut i = 0;
+        while i < 32 {
+            k[i] = i as u8;
+            i += 1;
+        }
+        k
+    };
 
     fn who() -> Hello {
         Hello {
@@ -429,32 +432,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_sides_end_with_the_same_keys_and_the_token_is_never_sent() {
+    async fn both_sides_end_with_the_same_keys_and_the_name_comes_with_them() {
         let (mut a, mut b) = tokio::io::duplex(4096);
         let w = who();
-        let (desk, dev) = tokio::join!(accept(&mut a, TOKEN, |_| true), dial(&mut b, TOKEN, &w));
+        let (desk, dev) = tokio::join!(accept(&mut a, |_| Some(KEY)), dial(&mut b, &KEY, &w));
         let ((said, desk), dev) = (desk.unwrap(), dev.unwrap());
         assert_eq!(said, w);
         assert!(desk.device == dev.device && desk.desktop == dev.desktop && desk.device != desk.desktop);
     }
 
     #[tokio::test]
-    async fn another_token_is_refused_by_either_side() {
+    async fn another_key_is_refused_by_either_side() {
         let (mut a, mut b) = tokio::io::duplex(4096);
         let w = who();
         let (desk, dev) = tokio::join!(
             async {
-                let r = accept(&mut a, TOKEN, |_| true).await;
+                let r = accept(&mut a, |_| Some(KEY)).await;
                 drop(a);
                 r
             },
-            dial(&mut b, "other", &w)
+            dial(&mut b, &[1; 32], &w)
         );
         assert!(desk.is_err() && dev.is_err());
-        // No pairing: nobody gets in, not even with the same empty token.
-        let (mut a, _b) = tokio::io::duplex(4096);
-        assert!(accept(&mut a, "", |_| true).await.is_err());
-        // A listener that does not know the token is refused by the device.
+        // No key for that device: no answer, whatever it proves.
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let (desk, dev) = tokio::join!(
+            async {
+                let r = accept(&mut a, |_| None).await;
+                drop(a);
+                r
+            },
+            dial(&mut b, &[0; 32], &w)
+        );
+        assert!(desk.is_err() && dev.is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof));
+        // One of before, which proved the token.
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        b.write_all(b"LMUC\x01").await.unwrap();
+        assert!(accept(&mut a, |_| Some(KEY)).await.is_err());
+        // A listener that does not know the key is refused by the device.
         let (mut a, mut b) = tokio::io::duplex(4096);
         let fake = async {
             let mut m = [0u8; 5];
@@ -466,11 +481,11 @@ mod tests {
             read_part(&mut a, MAX_HELLO).await.unwrap();
             write_part(&mut a, &[0u8; 32]).await.unwrap();
         };
-        let (_, dev) = tokio::join!(fake, dial(&mut b, TOKEN, &w));
+        let (_, dev) = tokio::join!(fake, dial(&mut b, &KEY, &w));
         assert!(dev.is_err());
     }
 
-    /// The point swapped on the way (a man in the middle without the token).
+    /// The point swapped on the way (a man in the middle without the key).
     #[tokio::test]
     async fn a_swapped_point_is_refused() {
         let (mut a, mut b) = tokio::io::duplex(4096);
@@ -483,12 +498,12 @@ mod tests {
             hello.extend_from_slice(&Ephemeral::new().unwrap().public);
             hello.extend_from_slice(&serde_json::to_vec(&who()).unwrap());
             // Proved over the true point, sent with another.
-            let mac = proof("device", TOKEN, &transcript(&challenge, &hello));
+            let mac = proof("device", &KEY, &transcript(&challenge, &hello));
             hello[32..97].copy_from_slice(&Ephemeral::new().unwrap().public);
             hello.extend_from_slice(&mac);
             write_part(&mut b, &hello).await.unwrap();
         };
-        let (desk, _) = tokio::join!(accept(&mut a, TOKEN, |_| true), middle);
+        let (desk, _) = tokio::join!(accept(&mut a, |_| Some(KEY)), middle);
         assert!(desk.is_err());
     }
 
@@ -496,7 +511,7 @@ mod tests {
     #[test]
     fn proofs_keys_and_a_record_are_the_same_as_the_apps() {
         let t = transcript(&[0x11; 97], &[0x22; 120]);
-        let keys = derive(TOKEN, &t, &[0x33; 32]);
+        let keys = derive(&KEY, &t, &[0x33; 32]);
         let mut rec = Vec::new();
         let mut s = Sealer::new(&keys.desktop);
         s.seal(&mut rec, &ToDevice::Text("olá".into()).encode()).unwrap();
@@ -504,8 +519,8 @@ mod tests {
         let hx = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let got = [
             hx(&t),
-            hx(&proof("device", TOKEN, &t)),
-            hx(&proof("desktop", TOKEN, &t)),
+            hx(&proof("device", &KEY, &t)),
+            hx(&proof("desktop", &KEY, &t)),
             hx(&keys.device),
             hx(&keys.desktop),
             hx(&rec),
@@ -515,12 +530,12 @@ mod tests {
 
     // Made by another implementation (Python: hmac and cryptography).
     const VECTORS: [&str; 6] = [
-        "a9b9c41d4b22283fed61d7516cf803dcded98b3082370ab5b6ce6cd311004def",
-        "2fbc35ea96f819233f2caa1705dd945cb66a421ff4e3ba68ad2ae10311d50023",
-        "f19c5a0ab7f1f51846e4a1248be3de9117149f2a80cd1cd86ba3e16727bcb41e",
-        "8512783b124fb05363e0b3e540aaee343013465494b650ca6a260a2e05030c8f",
-        "45e389e91418a79d6dd5ba1fa8b83afdc58ee05da134e68e6b57804eb630f24f",
-        "0015e6fb7c54384c4a51af9e438570e4b3730271f19fea00157569ec7fb49bce2c3eda656409d1c4811a0b4d2007",
+        "37d2d0ad79c54292731edaacaa0a710290847997b93d7654a80dbfc8a3d22b51",
+        "2cb5987a31532958524683ce433dc6b2606a22d231c7ec931d5091d92b4d3677",
+        "137a31bb90b39af5c233e2510b8b967cc168e31ba59cd56f98ece0f93a30bc37",
+        "92ce601f0620ceddbe4638527dd571864ddd7a8fb930b8cdd1608a3df0ab4e52",
+        "e476014df67465ef4792d8a7d97a6a37d300c74696e32d48ed1c57a34a287524",
+        "0015d43f8a950b4b671da7ebd478622b6b57cbaf5a53a100153a14a796745eca7007da74712339497c9021fd0a44",
     ];
 
     #[tokio::test]

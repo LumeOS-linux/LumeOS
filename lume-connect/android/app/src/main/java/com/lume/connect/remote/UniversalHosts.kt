@@ -12,13 +12,13 @@ import java.net.InetAddress
  * more).
  *
  * The bus may come through the relay, so whoever has the relay can say any of this. What stops
- * them is the key of the pair ([PairKey]), which the relay does not have: without it nothing is
+ * them is the key of the pair ([com.lume.connect.pair.PairRecord]), which the relay does not have: without it nothing is
  * kept and nothing is dialled. That only home addresses are taken ([HomeAddress]) is a
  * second barrier.
  */
 object UniversalHosts {
     const val TOPIC = "universal_hosts"
-    private const val PROTOCOL = 1
+    private const val PROTOCOL = 2
     private const val PREFS = "lume_universal_hosts"
     private const val KEY = "announced"
 
@@ -37,11 +37,11 @@ object UniversalHosts {
     }
 
     /** Where to dial, and with what. Only [of] makes one. */
-    class Target private constructor(val hosts: List<InetAddress>, val port: Int, val key: String) {
+    class Target private constructor(val hosts: List<InetAddress>, val port: Int, val key: ByteArray) {
         companion object {
             /** Null without a [key], whatever was announced. */
-            fun of(payload: String?, key: String?): Target? {
-                if (payload == null || key.isNullOrEmpty()) return null
+            fun of(payload: String?, key: ByteArray?): Target? {
+                if (payload == null || key == null) return null
                 val h = parse(payload)?.takeIf { it.hosts.isNotEmpty() } ?: return null
                 return Target(h.hosts, h.port, key)
             }
@@ -51,10 +51,7 @@ object UniversalHosts {
     fun keep(context: Context, payload: String) =
         prefs(context).edit().putString(KEY, payload).apply()
 
-    /** What was kept before there was a key to dial with. */
-    fun forget(context: Context) = prefs(context).edit().remove(KEY).apply()
-
-    fun target(context: Context, key: String?): Target? = Target.of(prefs(context).getString(KEY, null), key)
+    fun target(context: Context, key: ByteArray?): Target? = Target.of(prefs(context).getString(KEY, null), key)
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 }
