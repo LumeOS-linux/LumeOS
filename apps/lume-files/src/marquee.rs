@@ -1258,10 +1258,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         if whole > 0.0 {
             let veil = Rectangle { y: bounds.y + self.sticky_top, height: self.melt, ..bounds };
             let at = |a: f32| bg.scale_alpha(whole * a);
-            // Eased at both ends: no edge of its own.
+            // Whole for the px over it and its own first one, and then eased at
+            // both ends: no edge of its own.
             let grad = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
                 cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)).add_stop(0.0, at(1.0)),
-                |grad, t| grad.add_stop((1.0 + self.melt * t) / (1.0 + self.melt), at(1.0 - t * t * (3.0 - 2.0 * t))),
+                |grad, t| grad.add_stop((2.0 + (self.melt - 1.0) * t) / (1.0 + self.melt), at(1.0 - t * t * (3.0 - 2.0 * t))),
             );
             cover(veil.y, veil.height, veil, Background::Gradient(cosmic::iced::Gradient::Linear(grad)));
         }
