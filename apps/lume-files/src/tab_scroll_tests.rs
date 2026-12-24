@@ -441,6 +441,10 @@ fn the_keys_and_the_rubber_band_ask_for_the_thumbnails_they_get_to() {
             sim.send(Message::MarqueeStart(rect));
             sim.send(Message::MarqueeAutoScroll(1.0e6, rect));
             assert!(asked(&sim, 599), "{view:?}: a rubber band");
+            let at = sim.at();
+            sim.done(view::scroll_task(1.0e6));
+            let end = sim.at();
+            assert!((end - at).abs() < 1.0, "{view:?}: a rubber band ends at {at} of {end}");
         }
     }
 }
@@ -634,8 +638,8 @@ fn the_bar_is_of_the_sidebar_and_of_the_page() {
     }
 }
 
-/// The page's lines by the sidebar and under the bar are whole, whatever is
-/// shown there and however far it is scrolled: nothing is painted over them.
+/// The page's line by the sidebar is whole and none is under the bar, whatever
+/// is shown there and however far it is scrolled: nothing is painted over it.
 #[test]
 fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
     use cosmic::iced::Color;
@@ -650,7 +654,7 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
         let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
         let (view, cache) = if bare {
             // The page with nothing on it.
-            let page = lume_ui::shell::window::page(cosmic::widget::Space::new(), true, &look::palette());
+            let page = lume_ui::shell::window::page_unlined(cosmic::widget::Space::new(), true, &look::palette());
             let page = cosmic::widget::container(page).padding([y, 0.0, 0.0, x]).width(Length::Fill).height(Length::Fill);
             (cosmic::Element::from(page), Default::default())
         } else {
@@ -669,7 +673,7 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
         (0..SIDE * SIDE).map(|k| [0, 1, 2].map(|c| shot[at(k) + c])).collect()
     }
     let apart = |a: &[u8; 3], b: &[u8; 3]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
-    // The page's lines, up to where the folder's own things start.
+    // The page's line, up to where the folder's own things start.
     let check = |sim: &mut Sim, what: &str| {
         for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
             let what = format!("{what}, dark {dark}, at {scale}");
@@ -730,4 +734,78 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
     sim.send(Message::SearchInput("item".into()));
     sim.frames();
     check(&mut sim, "a search");
+}
+
+/// Under the bar there is no line, and what is scrolled ends clean: in a list,
+/// under a header of the page's colour and a little below its titles; in a
+/// grid, going into the page. At the top nothing is over the folder.
+#[test]
+fn what_is_scrolled_ends_clean_under_the_bar() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    /// The page's rows of px from the bar down, each with how far from the
+    /// page's colour it gets, away from the sidebar's line and the scrollbar.
+    fn below(sim: &mut Sim, scale: f32, x: [f32; 2]) -> Vec<u8> {
+        let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
+        let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+        sim.cache = ui.into_cache();
+        let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+        let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+        let page = look::palette().window.page.into_rgba8();
+        let [x0, x1] = x.map(|x| ((sim.app.content_x() + x) * scale) as usize);
+        let top = (look::bar_h() * scale).round() as usize;
+        (top..top + (80.0 * scale) as usize)
+            .map(|y| (x0..x1).flat_map(|x| (0..3).map(move |c| (4 * (y * w as usize + x) + c, c))).map(|(k, c)| shot[k].abs_diff(page[c])).max().unwrap())
+            .collect()
+    }
+    // All that shows, each with where it was seen.
+    let mut shown = Vec::new();
+    // As it goes, before the app is told how far.
+    let mut sim = Sim::new();
+    sim.read(View::Grid, 600);
+    std::thread::sleep(Duration::from_millis(400));
+    sim.frames();
+    sim.app.tab_mut().select_all();
+    let at = sim.swipe(40.0);
+    assert!(at > 16.0 && sim.app.tab().scroll_y == 0.0, "it is at {at}, and the app has it at {}", sim.app.tab().scroll_y);
+    let drawn = below(&mut sim, 1.0, [120.0, 300.0]);
+    assert!(drawn[14..].iter().any(|&d| d > 8), "going, at {at}, there are no icons to look at: {drawn:?}");
+    if drawn[0] > 3 {
+        shown.push(format!("going, at {at}: {:?}", &drawn[..3]));
+    }
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new();
+        sim.read(view, 600);
+        std::thread::sleep(Duration::from_millis(400));
+        sim.frames();
+        sim.app.tab_mut().select_all();
+        // Where the bar ends is on a whole px in some, and in some on a part of
+        // one, over and under its half.
+        let scales = [1.0_f32, 16.0 / 15.0, 1.25, 1.3333, 1.5, 5.0 / 3.0, 2.0];
+        for (dark, scale) in scales.map(|scale| (false, scale)).into_iter().chain([(true, 1.0), (true, 1.3333)]) {
+            look::set_dark(dark);
+            sim.app.scale = scale;
+            for y in [0.0_f32, 200.0, 206.5, 212.0, 218.5, 224.0] {
+                let what = format!("{view:?}, dark {dark}, at {scale}, scrolled to {y}");
+                sim.app.tab_mut().scroll_y = y;
+                sim.done(view::scroll_task(y));
+                // Over the names, where the header has nothing written.
+                let drawn = below(&mut sim, scale, [120.0, 300.0]);
+                let clear = if view == View::List { view::rows_inset(view, 0.0) } else { 1.0 };
+                let clear = (clear * scale).floor() as usize;
+                let over = drawn[..clear].iter().max().unwrap();
+                if *over > 3 {
+                    shown.push(format!("{what}: {:?}", &drawn[..clear + 2]));
+                }
+                if y > 0.0 {
+                    assert!(drawn[clear..].iter().any(|&d| d > 8), "{what}: there are no rows to look at");
+                }
+            }
+        }
+    }
+    assert!(shown.is_empty(), "something shows over where the rows end:\n{}", shown.join("\n"));
 }

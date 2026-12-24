@@ -2731,8 +2731,7 @@ impl App {
                 let content_w = self.content_w();
                 let header_h = self.header_h();
                 let tab = self.tab_mut();
-                let list_extra = if tab.view == View::List { 24.0 } else { 0.0 };
-                let total_h = view::rows(tab, &eff, content_w).height() + header_h + list_extra;
+                let total_h = view::rows(tab, &eff, content_w).height() + view::rows_inset(tab.view, header_h);
                 let max_y = (total_h - tab.viewport_h).max(0.0);
                 let new_y = (tab.scroll_y + delta).clamp(0.0, max_y);
                 let moved = (new_y - tab.scroll_y).abs() >= 0.25;
@@ -5409,7 +5408,7 @@ impl Application for App {
         // compositor's glass (the folder has its own ground).
         let under: fn(&cosmic::Theme) -> cosmic::iced::Color =
             if self.is_glass() { |_| cosmic::iced::Color::TRANSPARENT } else { view::content_bg };
-        let pane = lume_ui::shell::window::page(pane, true, &look::palette());
+        let pane = lume_ui::shell::window::page_unlined(pane, true, &look::palette());
         let content = widget::container(pane)
             .padding([look::bar_h(), 0.0, 0.0, self.content_x()])
             .width(Length::Fill)
