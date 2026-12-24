@@ -145,17 +145,23 @@ fn needed(wall: Color, c: BarColors) -> f32 {
     least(|veil| contrast(c.ink, veiled(wall, c, veil)) >= READS)
 }
 
+/// How light (0 to 1, on the mean) a wallpaper is for the bar to go to dark ink
+/// by itself, and how dark for it to come back: nearly white, or it is light
+/// ink, on a dark veil.
+const TO_DARK_INK: f64 = 0.75;
+const TO_LIGHT_INK: f64 = 0.68;
+
 /// What the settings and the moment say of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ask {
     /// None: a wallpaper that cannot be read.
     pub wall: Option<Hard>,
-    /// The ink picked in Settings; None: the one that takes less veil.
+    /// How light it is, on the mean; None as well.
+    pub luminance: Option<f64>,
+    /// The ink picked in Settings; None: as light as the wallpaper lets it be.
     pub ink: Option<bool>,
     /// The veil picked, or its own; none with it off.
     pub floor: f32,
-    /// Light ink with nothing to choose by, on a dark theme.
-    pub theme_dark: bool,
 }
 
 /// What the bar writes with, and on.
@@ -193,16 +199,12 @@ impl Backing {
 }
 
 impl Ask {
-    /// `now`: the ink it is in, kept when both take the same veil.
+    /// `now`: whether the ink it is in is the light one; near the edge it stays.
     pub fn answer(&self, bar: &Pair<BarColors>, now: bool) -> Backing {
         let wall = self.wall.unwrap_or(Hard::ANY);
         let need = |light: bool| needed(wall.for_ink(light), bar.get(light));
         let light = self.ink.unwrap_or_else(|| {
-            if self.wall.is_none() {
-                return self.theme_dark;
-            }
-            let (l, d) = (need(true), need(false));
-            if l == d { now } else { l < d }
+            self.luminance.is_none_or(|y| y < if now { TO_DARK_INK } else { TO_LIGHT_INK })
         });
         let c = bar.get(light);
         let veil = Veil { drawn: self.floor, least: need(light) };
@@ -240,7 +242,10 @@ mod tests {
     }
 
     fn ask(wall: Option<Hard>) -> Ask {
-        Ask { wall, ink: None, floor: tokens::now().bar.veil_opacity, theme_dark: false }
+        // The mean of its two ends.
+        let y = |c: [u8; 3]| contrast(of_bytes(c), Color::BLACK) * 0.05 - 0.05;
+        let luminance = wall.map(|w| (y(w.light) + y(w.dark)) / 2.0);
+        Ask { wall, luminance, ink: None, floor: tokens::now().bar.veil_opacity }
     }
 
     /// Reads on every colour of `seen`, open or not.
@@ -317,9 +322,9 @@ mod tests {
         assert_eq!(wall, Some(Hard::ANY));
         for floor in [0.0, tokens::now().bar.veil_opacity] {
             reads(&halves, &Ask { floor, ..ask(wall) }.answer(&bar(), false), "halves");
-            for theme_dark in [false, true] {
-                let b = Ask { floor, theme_dark, ..ask(None) }.answer(&bar(), !theme_dark);
-                assert_eq!(b.light, theme_dark, "the theme says, with nothing to read");
+            for now in [false, true] {
+                let b = Ask { floor, ..ask(None) }.answer(&bar(), now);
+                assert!(b.light, "light, with nothing to read");
                 reads(&halves, &b, "unread");
             }
         }
@@ -342,6 +347,21 @@ mod tests {
             // An empty desk's number, on the dark one, is the drawing's to the eye.
             assert!(!light || b.text - t.ws_empty < 0.02, "{b:?}");
             assert_eq!(Ask { floor: 0.0, ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), light).veil, Veil::drawn(0.0));
+        }
+    }
+
+    /// Dark ink by itself only on a nearly white one, and it stays near the edge;
+    /// the one picked in Settings is the one there is.
+    #[test]
+    fn the_ink_is_light_unless_the_wallpaper_is_nearly_white() {
+        for (y, from_light, from_dark) in [(0.0, true, true), (0.28, true, true), (0.67, true, true), (0.70, true, false), (0.76, false, false), (1.0, false, false)] {
+            for (now, want) in [(true, from_light), (false, from_dark)] {
+                let asked = Ask { luminance: Some(y), ..ask(Some(Hard::ANY)) };
+                assert_eq!(asked.answer(&bar(), now).light, want, "{y}, in light ink {now}");
+                for picked in [true, false] {
+                    assert_eq!(Ask { ink: Some(picked), ..asked }.answer(&bar(), now).light, picked);
+                }
+            }
         }
     }
 

@@ -460,13 +460,13 @@ impl Bar {
         }
         let ask = backing::Ask {
             wall: self.wallpaper_top.map(|w| w.hard),
+            luminance: self.wallpaper_top.map(|w| w.luminance),
             ink: match self.config.topbar_tahoe_ink {
                 topbar::TahoeInk::Light => Some(true),
                 topbar::TahoeInk::Dark => Some(false),
                 topbar::TahoeInk::Auto => None,
             },
             floor: if self.config.topbar_tahoe_scrim { self.config.topbar_tahoe_scrim_opacity } else { 0.0 },
-            theme_dark: self.look.dark,
         };
         let last = self.backing.get();
         if let Some((was, tokens, b)) = last
@@ -475,7 +475,7 @@ impl Bar {
         {
             return Some(b);
         }
-        let b = ask.answer(&self.look.bar, last.map_or(self.look.dark, |(_, _, b)| b.light));
+        let b = ask.answer(&self.look.bar, last.is_none_or(|(_, _, b)| b.light));
         self.backing.set(Some((ask, self.look.tokens, b)));
         Some(b)
     }
@@ -977,7 +977,8 @@ fn save_wallpaper_cache(cache_path: &Path, entries: &[WallpaperCacheEntry]) {
 /// picture is read.
 fn guess_wallpaper_top(cache_path: &Path, key: &WallpaperKey) -> Option<WallTop> {
     let e = load_wallpaper_cache(cache_path).into_iter().find(|e| e.key == *key)?;
-    let (luminance, gray) = if e.dark_top { (0.0, 0) } else { (1.0, u8::MAX) };
+    // Not dark says no more than that: how light, once it is read.
+    let (luminance, gray) = if e.dark_top { (0.0, 0) } else { (dark_to(), u8::MAX) };
     Some(WallTop { luminance: e.luminance.unwrap_or(luminance), hard: e.hard.unwrap_or(backing::Hard::flat([gray; 3])) })
 }
 
