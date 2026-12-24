@@ -846,7 +846,8 @@ mod tests {
         // How long it takes with nothing of the kind.
         let mut plain = morph;
         plain.close(PILL);
-        let frames = run(&mut plain, &mut now.clone(), 60.0).len();
+        let mut then = now;
+        let frames = run(&mut plain, &mut then, 60.0).len();
         morph.close(PILL);
         let mut last = morph.shape(CONTENT).dx;
         for n in 0.. {
