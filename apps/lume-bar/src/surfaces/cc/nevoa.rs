@@ -54,7 +54,7 @@ fn lit(id: TileId, look: &Look) -> (Color, Color) {
 /// Secondary words on a tile, in one ink at rest, under the pointer and
 /// pressed: over the dark glass only the whole one reads.
 fn sub_on_plate(look: &Look) -> Color {
-    if look.dark && look.place != Place::Solid { look.fg } else { look.subtle_on(Plate::button(look).pressed) }
+    if look.dark && look.place != Place::Solid { look.fg } else { look.subtle_on(Plate::tile(look).pressed) }
 }
 
 /// A plate's colours: at rest, under the pointer, pressed, and its ink.
@@ -64,28 +64,48 @@ pub(in crate::surfaces) struct Plate {
     hover: Color,
     pressed: Color,
     pub(in crate::surfaces) ink: Color,
+    /// Around it; none if clear.
+    line: Color,
+}
+
+/// What a tile takes over its plate under the pointer, and pressed. On the dark
+/// theme both are of one ink, and the two are no more than a button's.
+fn tile_veils(look: &Look) -> [Color; 2] {
+    [look.control.hover, look.control.pressed].map(|veil| if look.dark { kit::more(veil, tile_ground(look)) } else { veil })
+}
+
+/// A tile's plate: that of the cards under it (`sheet::card`).
+fn tile_ground(look: &Look) -> Color {
+    if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }
 }
 
 impl Plate {
     pub(in crate::surfaces) fn button(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: c.top, hover: c.hover, pressed: c.pressed, ink: look.fg }
+        Plate { rest: c.top, hover: c.hover, pressed: c.pressed, ink: look.fg, line: Color::TRANSPARENT }
+    }
+
+    /// A tile's, with the plate and the line of the cards under the tiles.
+    fn tile(look: &Look) -> Plate {
+        let rest = tile_ground(look);
+        let [hover, pressed] = tile_veils(look).map(|veil| atop(veil, rest));
+        Plate { rest, hover, pressed, ink: look.fg, line: look.sheet.line }
     }
 
     /// The row in use.
     fn chosen(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: c.row_on, hover: c.row_on_hover, pressed: c.row_on_pressed, ink: look.fg }
+        Plate { rest: c.row_on, hover: c.row_on_hover, pressed: c.row_on_pressed, ink: look.fg, line: Color::TRANSPARENT }
     }
 
     /// A row not in use, a veil under the pointer alone.
     fn row(look: &Look) -> Plate {
-        Plate { rest: Color::TRANSPARENT, hover: look.card.row_hover, pressed: look.card.row_pressed, ink: look.fg }
+        Plate { rest: Color::TRANSPARENT, hover: look.card.row_hover, pressed: look.card.row_pressed, ink: look.fg, line: Color::TRANSPARENT }
     }
 
     fn accent(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: look.accent, hover: c.accent_hover, pressed: c.accent_pressed, ink: c.on_accent }
+        Plate { rest: look.accent, hover: c.accent_hover, pressed: c.accent_pressed, ink: c.on_accent, line: Color::TRANSPARENT }
     }
 
     /// Over `ground`, for what hangs out of its card: nothing under it shows.
@@ -93,22 +113,23 @@ impl Plate {
         Plate { rest: atop(self.rest, ground), hover: atop(self.hover, ground), pressed: atop(self.pressed, ground), ..self }
     }
 
-    /// What makes the plate under the pointer, and pressed, of the one at rest:
-    /// for what is laid on it and has only a part of it to press.
-    fn veils(self) -> [Color; 2] {
-        [self.hover, self.pressed].map(|to| kit::more(to, self.rest))
+    /// Its border on `bg`: a border is drawn in place of what is under it.
+    fn border(self, bg: Color, radius: f32) -> Border {
+        let width = if self.line.a > 0.0 { 1.0 } else { 0.0 };
+        Border { radius: radius.into(), width, color: atop(self.line, bg) }
     }
 
     /// All in one colour: a small tile that is on.
     fn flat(look: &Look, color: Color, ink: Color) -> Plate {
-        Plate { rest: color, hover: atop(look.control.fill, color), pressed: color, ink }
+        Plate { rest: color, hover: atop(look.control.fill, color), pressed: color, ink, line: Color::TRANSPARENT }
     }
 
     fn class(self, radius: f32, ring: Color) -> cosmic::style::Button {
         let style = move |bg: Color, focused: bool| {
             let mut s = widget::button::Style::new();
             s.background = Some(bg.into());
-            s.border_radius = radius.into();
+            let border = self.border(bg, radius);
+            (s.border_radius, s.border_width, s.border_color) = (border.radius, border.width, border.color);
             s.text_color = Some(self.ink);
             s.icon_color = Some(self.ink);
             if focused { ringed(s, ring) } else { s }
@@ -125,7 +146,7 @@ impl Plate {
     fn style(self, radius: f32) -> cosmic::style::Container<'static> {
         cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(self.rest.into()),
-            border: Border { radius: radius.into(), ..Default::default() },
+            border: self.border(self.rest, radius),
             ..Default::default()
         }))
     }
@@ -245,7 +266,7 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
             let (fill, ink) = lit(slot.id, look);
             Plate::flat(look, fill, ink)
         } else {
-            Plate::button(look)
+            Plate::tile(look)
         };
         return (square(tile_icon(slot.id, shared, LONE_SYMBOL, plate.ink), TILE_COL_W, tile_h()).into(), plate);
     }
@@ -262,7 +283,7 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
         .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET });
-    (face.into(), Plate::button(look))
+    (face.into(), Plate::tile(look))
 }
 
 pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> {
@@ -284,8 +305,8 @@ pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> 
         .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: 9.0 });
-    let plate = Plate::button(look);
-    let rest = veiled_by(look, rest, None, plate.veils(), look.fg, [0.0, radius, radius, 0.0], Msg::OpenWifi).width(Length::Fill);
+    let plate = Plate::tile(look);
+    let rest = veiled_by(look, rest, None, tile_veils(look), look.fg, [0.0, radius, radius, 0.0], Msg::OpenWifi).width(Length::Fill);
     let row = widget::row::with_children(vec![widget::Space::new().width(DISC_INSET).into(), disc.into(), rest.into()])
         .align_y(Alignment::Center);
     container(row).width(slot_width(slot.span)).height(tile_h()).class(plate.style(radius)).into()
@@ -503,15 +524,16 @@ mod tests {
             assert_eq!(sub_on_plate(&solid), solid.fg_subtle, "dark {dark}");
             for opacity in [0.30, 0.50, 0.55, 0.65, 0.72, 0.86, 0.92, 1.0] {
                 let [look, clearer] = [1.0, 0.92].map(|shell| of(shell).with_popup_material(Some(opacity)).popup_look(if dark { 1.0 } else { 0.0 }).on_sheet());
-                let plate = Plate::button(&look);
-                let other = Plate::button(&clearer);
+                let plate = Plate::tile(&look);
+                let other = Plate::tile(&clearer);
+                assert_eq!((plate.rest, plate.line), (look.sheet.card, look.sheet.line), "of the cards under the tiles");
                 assert_eq!(
                     (look.card.bg, look.fg, sub_on_plate(&look), plate.rest, plate.hover, plate.pressed),
                     (clearer.card.bg, clearer.fg, sub_on_plate(&clearer), other.rest, other.hover, other.pressed),
                     "dark {dark} at {opacity}: the shell's opacity"
                 );
                 // The Wi-Fi's, a veil on the plate at rest, are the others'.
-                let [hover, pressed] = plate.veils().map(|veil| atop(veil, plate.rest));
+                let [hover, pressed] = tile_veils(&look).map(|veil| atop(veil, plate.rest));
                 for (wifi, others) in [(hover, plate.hover), (pressed, plate.pressed)] {
                     let far = [wifi.r - others.r, wifi.g - others.g, wifi.b - others.b, wifi.a - others.a];
                     assert!(far.iter().all(|d| d.abs() < 1e-3), "dark {dark} at {opacity}: {wifi:?}, {others:?}");
