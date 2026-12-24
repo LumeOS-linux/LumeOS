@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     ffi::CStr,
+    ops::{Deref, DerefMut},
     os::raw::{c_int, c_void},
     os::unix::{
         io::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
@@ -11,7 +12,7 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
     },
 };
 
@@ -190,9 +191,62 @@ struct ConnectionState {
     display_id: InnerObjectId,
     last_error: Option<WaylandError>,
     known_proxies: HashSet<*mut wl_proxy>,
+    shared: Arc<SharedDisplay>,
 }
 
 unsafe impl Send for ConnectionState {}
+
+/// What every `Backend` on one `wl_display` has in common (LumeOS).
+///
+/// A program has several on its connection: the toolkit's, the renderer's, the clipboard's, each on
+/// a thread of its own. An event of one can carry an object of another, so its user data is
+/// read, and freed, under a lock that is the same for all of them.
+#[derive(Debug)]
+struct SharedDisplay {
+    lock: Mutex<()>,
+}
+
+impl SharedDisplay {
+    fn of(display: *mut wl_display) -> Arc<Self> {
+        static DISPLAYS: Mutex<Vec<(usize, Weak<SharedDisplay>)>> = Mutex::new(Vec::new());
+
+        let mut displays = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
+        displays.retain(|(_, shared)| shared.strong_count() > 0);
+        let known = displays.iter().find(|(ptr, _)| *ptr == display as usize);
+        if let Some(shared) = known.and_then(|(_, shared)| shared.upgrade()) {
+            return shared;
+        }
+        let shared = Arc::new(Self { lock: Mutex::new(()) });
+        displays.push((display as usize, Arc::downgrade(&shared)));
+        shared
+    }
+
+    /// A panic of one `Backend` under it is not the end of the others.
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The state of a `Backend`, with the display it shares: always taken in this order. No code of
+/// the program (`ObjectData`, the drop of one) runs under it.
+struct StateGuard<'a> {
+    state: MutexGuard<'a, ConnectionState>,
+    _display: MutexGuard<'a, ()>,
+}
+
+impl Deref for StateGuard<'_> {
+    type Target = ConnectionState;
+
+    fn deref(&self) -> &ConnectionState {
+        &self.state
+    }
+}
+
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ConnectionState {
+        &mut self.state
+    }
+}
 
 #[derive(Debug)]
 struct Dispatcher;
@@ -200,6 +254,7 @@ struct Dispatcher;
 #[derive(Debug)]
 struct Inner {
     state: Mutex<ConnectionState>,
+    display: Arc<SharedDisplay>,
     dispatch_lock: Mutex<Dispatcher>,
     debug: bool,
 }
@@ -215,8 +270,9 @@ pub struct WeakInnerBackend {
 }
 
 impl InnerBackend {
-    fn lock_state(&self) -> MutexGuard<'_, ConnectionState> {
-        self.inner.state.lock().unwrap()
+    fn lock_state(&self) -> StateGuard<'_> {
+        let display = self.inner.display.lock();
+        StateGuard { state: self.inner.state.lock().unwrap(), _display: display }
     }
 
     pub fn downgrade(&self) -> WeakInnerBackend {
@@ -276,6 +332,7 @@ impl InnerBackend {
         let evq =
             unsafe { ffi_dispatch!(wayland_client_handle(), wl_display_create_queue, display) };
         let display_alive = owned.then(|| Arc::new(AtomicBool::new(true)));
+        let shared = SharedDisplay::of(display);
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(ConnectionState {
@@ -290,7 +347,9 @@ impl InnerBackend {
                     owns_display: owned,
                     last_error: None,
                     known_proxies: HashSet::new(),
+                    shared: shared.clone(),
                 }),
+                display: shared,
                 debug: has_debug_client_env(),
                 dispatch_lock: Mutex::new(Dispatcher),
             }),
@@ -533,7 +592,7 @@ impl InnerBackend {
         }
     }
 
-    fn destroy_object_inner(&self, mut guard: MutexGuard<ConnectionState>, id: &ObjectId) {
+    fn destroy_object_inner(&self, mut guard: StateGuard<'_>, id: &ObjectId) {
         if let Some(ref alive) = id.id.alive {
             // SAFTETY: the udata_ptr must be valid as we are in a rust-managed object, and we are done with using udata
             let udata = unsafe {
@@ -802,7 +861,7 @@ impl InnerBackend {
         ObjectId { id }: ObjectId,
         data: Arc<dyn ObjectData>,
     ) -> Result<(), InvalidId> {
-        let mut _guard = self.lock_state();
+        let guard = self.lock_state();
 
         if !id.alive.as_ref().map(|a| a.load(Ordering::Acquire)).unwrap_or(false) {
             return Err(InvalidId);
@@ -813,7 +872,6 @@ impl InnerBackend {
             return Err(InvalidId);
         }
 
-        let mut _guard = self.lock_state();
         let udata =
             unsafe { ffi_dispatch!(wayland_client_handle(), wl_proxy_get_user_data, id.ptr) };
         if udata.is_null() {
@@ -821,7 +879,10 @@ impl InnerBackend {
         }
         let udata = unsafe { &mut *(udata as *mut ProxyUserData) };
 
-        udata.data = data;
+        let before = std::mem::replace(&mut udata.data, data);
+        // the drop of the program's data may come back here
+        drop(guard);
+        drop(before);
 
         Ok(())
     }
@@ -853,7 +914,7 @@ impl InnerBackend {
         interface: &'static Interface,
         proxy: *mut wl_proxy,
         data: Arc<dyn ObjectData>,
-        guard: &mut MutexGuard<ConnectionState>,
+        guard: &mut ConnectionState,
     ) -> ObjectId {
         let alive = Arc::new(AtomicBool::new(true));
         let object_id = ObjectId {
@@ -1134,13 +1195,22 @@ impl Drop for ConnectionState {
             // are dropping the backend.
             // If the proxy is in `known_proxies`, it is managed by us and has not yet been
             // destroyed.
-            let _ = unsafe {
-                Box::from_raw(ffi_dispatch!(
+            let udata = unsafe {
+                let _display = self.shared.lock();
+                let udata =
+                    ffi_dispatch!(wayland_client_handle(), wl_proxy_get_user_data, proxy_ptr);
+                // an event of another `Backend` may still carry it
+                ffi_dispatch!(
                     wayland_client_handle(),
-                    wl_proxy_get_user_data,
-                    proxy_ptr
-                ) as *mut ProxyUserData)
+                    wl_proxy_set_user_data,
+                    proxy_ptr,
+                    ptr::null_mut()
+                );
+                let udata = Box::from_raw(udata as *mut ProxyUserData);
+                udata.alive.store(false, Ordering::Release);
+                udata
             };
+            drop(udata);
             unsafe {
                 ffi_dispatch!(wayland_client_handle(), wl_proxy_destroy, proxy_ptr);
             }
