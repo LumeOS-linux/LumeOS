@@ -1,5 +1,6 @@
 pub mod clipboard;
 mod image_head;
+pub mod pair_keys;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,6 +15,7 @@ use lume_protocol::{
     BtOp, ClipKind, DeviceRole, LocalRequest, LocalResponse, Message, PeerInfo, content_hash,
     parse_error,
 };
+use pair_keys::{PairKeys, Standing};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -38,6 +40,8 @@ pub struct DaemonConfig {
     pub relay_url: Option<String>,
     pub socket_path: PathBuf,
     pub state_file: PathBuf,
+    /// The devices' own keys ([`pair_keys`]).
+    pub pair_keys: PathBuf,
     pub headset_mac: Option<String>,
     pub enable_clipboard_watcher: bool,
     /// Told each time a paired device comes online (Universal Control waits for it).
@@ -63,6 +67,7 @@ pub struct DaemonState {
     /// listen, by topic and device: one that comes online later gets it too, without waiting
     /// for it to be said again.
     hosts: Arc<RwLock<HashMap<(String, Option<String>), Message>>>,
+    keys: Arc<PairKeys>,
 }
 
 impl DaemonState {
@@ -73,6 +78,7 @@ impl DaemonState {
             .map(PathBuf::from)
             .unwrap_or_else(default_runtime_dir);
         let self_device_id = cfg.device_id.clone();
+        let keys = Arc::new(PairKeys::open(cfg.pair_keys.clone()));
         Self {
             cfg: Arc::new(cfg),
             direct_peers: Arc::new(RwLock::new(HashMap::new())),
@@ -82,6 +88,7 @@ impl DaemonState {
             next_conn_id: Arc::new(AtomicU64::new(1)),
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
             hosts: Arc::new(RwLock::new(HashMap::new())),
+            keys,
         }
     }
 
@@ -463,12 +470,37 @@ impl DaemonState {
         }
     }
 
+    /// How each device stands, by its id.
+    fn keys_status(&self) -> serde_json::Value {
+        let of = |(id, standing, pending): (String, Standing, bool)| {
+            (id, json!({ "state": standing.name(), "pending": pending }))
+        };
+        self.keys.standings().into_iter().map(of).collect::<serde_json::Map<_, _>>().into()
+    }
+
+    /// Whether a command may go to `device` as it always went, for anyone on the way to read and
+    /// change.
+    fn may_exec(&self, device: &str) -> Result<(), LocalResponse> {
+        match self.keys.standing(device) {
+            Standing::Old => Ok(()),
+            Standing::Keyed => Err(LocalResponse::refuse(
+                "seal_failed",
+                format!("'{device}' only takes sealed commands, and this lumed seals none yet"),
+            )),
+            Standing::Closed => Err(LocalResponse::refuse(
+                "no_pair_key",
+                format!("'{device}' has no key: connect the cable once"),
+            )),
+        }
+    }
+
     pub async fn handle_local_request(&self, req: LocalRequest) -> LocalResponse {
         match req {
             LocalRequest::Status => LocalResponse::ok(json!({
                 "device_id": self.cfg.device_id,
                 "relay_connected": self.relay_tx.read().await.is_some(),
                 "online": self.online_devices().await,
+                "keys": self.keys_status(),
             })),
             LocalRequest::Devices => LocalResponse::ok(json!({
                 "online": self.online_devices().await,
@@ -478,6 +510,9 @@ impl DaemonState {
                 command,
                 timeout_ms,
             } => {
+                if let Err(refused) = self.may_exec(&device) {
+                    return refused;
+                }
                 let msg = Message::ShellReq {
                     rid: Uuid::new_v4().to_string(),
                     from: self.cfg.device_id.clone(),
@@ -1019,6 +1054,11 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
         let sock = tmp_dir.join("lume.sock");
         let state_file = tmp_dir.join("lume-devices.json");
+        let pair_keys = tmp_dir.join("pair-keys.json");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let settings = tmp_dir.join("settings.json");
+        std::fs::write(&settings, r#"{"phone_device_id":"phone"}"#).unwrap();
+        pair_keys::migrate_legacy(&pair_keys, &settings).unwrap();
         let cfg = DaemonConfig {
             device_id: "desktop".into(),
             device_name: "Desktop".into(),
@@ -1027,6 +1067,7 @@ mod tests {
             relay_url: Some(format!("ws://{relay_addr}")),
             socket_path: sock.clone(),
             state_file,
+            pair_keys,
             headset_mac: None,
             enable_clipboard_watcher: false,
             came_online: Arc::default(),
@@ -1105,6 +1146,17 @@ mod tests {
         assert_eq!(data["stdout"], "ran: whoami");
         assert_eq!(data["exit_code"], 0);
 
+        // 5. One the settings never named is sent nothing, wherever its name comes from.
+        let exec = |device: &str| LocalRequest::Exec {
+            device: device.into(),
+            command: "whoami".into(),
+            timeout_ms: 5000,
+        };
+        let res = send_local_request(&sock, &exec("other")).await.unwrap();
+        assert_eq!((res.ok, res.code.as_deref()), (false, Some("no_pair_key")));
+        let res = send_local_request(&sock, &LocalRequest::Status).await.unwrap();
+        assert_eq!(res.data.unwrap()["keys"], json!({ "phone": { "state": "old", "pending": false } }));
+
         android_task.abort();
         daemon_task.abort();
         relay_task.abort();
@@ -1128,6 +1180,7 @@ mod tests {
             relay_url: None,
             socket_path: sock.clone(),
             state_file: tmp_dir.join("lume-devices.json"),
+            pair_keys: tmp_dir.join("pair-keys.json"),
             headset_mac: None,
             enable_clipboard_watcher: false,
             came_online: Arc::default(),
@@ -1187,5 +1240,49 @@ mod tests {
 
         daemon_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_device_with_a_key_is_never_sent_a_command_in_the_open() {
+        let dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, r#"{"phone_device_id":"phone"}"#).unwrap();
+        pair_keys::migrate_legacy(&dir.join("pair-keys.json"), &settings).unwrap();
+        let state = DaemonState::new(DaemonConfig {
+            device_id: "desktop".into(),
+            device_name: "Desktop".into(),
+            token: "tok".into(),
+            direct_bind: None,
+            relay_url: None,
+            socket_path: dir.join("lume.sock"),
+            state_file: dir.join("lume-devices.json"),
+            pair_keys: dir.join("pair-keys.json"),
+            headset_mac: None,
+            enable_clipboard_watcher: false,
+            came_online: Arc::default(),
+        });
+        let refused = async || {
+            let exec = LocalRequest::Exec {
+                device: "phone".into(),
+                command: "whoami".into(),
+                timeout_ms: 100,
+            };
+            let res = state.handle_local_request(exec).await;
+            assert!(!res.ok);
+            res.code
+        };
+        // As it always was: only that nobody is there.
+        assert_eq!(refused().await, None);
+        let id = [7; 8];
+        let key = lume_secure::pair::PairKey::from_bytes([7; 32]);
+        state.keys.agree("phone", pair_keys::Keyed { id, key }).unwrap();
+        assert_eq!(refused().await.as_deref(), Some("no_pair_key"));
+        state.keys.promote("phone", &id).unwrap();
+        assert_eq!(refused().await.as_deref(), Some("seal_failed"));
+        let status = state.handle_local_request(LocalRequest::Status).await.data.unwrap();
+        assert_eq!(status["keys"]["phone"], json!({ "state": "keyed", "pending": false }));
+        assert!(!status.to_string().contains(&"07".repeat(8)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

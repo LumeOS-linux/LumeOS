@@ -572,6 +572,9 @@ pub struct LocalResponse {
     pub data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What kind of refusal it is, where the one who asked can do something about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl LocalResponse {
@@ -580,6 +583,14 @@ impl LocalResponse {
             ok: true,
             data: Some(data),
             error: None,
+            code: None,
+        }
+    }
+
+    pub fn refuse(code: &str, msg: impl Into<String>) -> Self {
+        Self {
+            code: Some(code.into()),
+            ..Self::err(msg)
         }
     }
 
@@ -588,6 +599,7 @@ impl LocalResponse {
             ok: false,
             data: None,
             error: Some(msg.into()),
+            code: None,
         }
     }
 }
