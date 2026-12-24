@@ -466,9 +466,11 @@ pub(crate) fn island_area(window: Rectangle, top: f32, notch: bool) -> Rectangle
 
 /// The island and the bar are two windows, and nothing makes a frame of one be
 /// seen with a frame of the other: whichever hands the pill over at once, there
-/// is a frame of both (two cards, twice as opaque) or of neither. So the bar's
-/// lens comes under the island's first, still bare; this long after, with both
-/// surely on screen, the island's goes and the one card fades into the other.
+/// is a frame of both (two cards, twice as opaque) or of neither. Two lenses, one
+/// over the other, are darker as well (three shades of 255 over a vivid
+/// wallpaper, on glass as clear as the owner's): so the bar's, still bare, takes
+/// the place of the island's in one go (`lens::trade`), and this long after, with
+/// that surely on screen, the one card fades into the other.
 const HOLD: Duration = Duration::from_millis(40);
 /// How long the fade takes: a frame late, either window is off by a step of it,
 /// which is to be no more than a shade of 255 or so over the most vivid of
@@ -487,9 +489,9 @@ enum Handover {
     /// The island's: the bar has not drawn its own yet.
     Asked,
     /// Going over, since the bar's first frame of it: how far into the fade the
-    /// last frame of the bar was and that of the island, whether the island
-    /// still has its lens, and the bar's frames of it so far.
-    Going { since: Instant, bar: f32, island: f32, lens: bool, frames: u8 },
+    /// last frame of the bar was and that of the island, and whether the island
+    /// still has its lens.
+    Going { since: Instant, bar: f32, island: f32, lens: bool },
 }
 
 thread_local! {
@@ -525,14 +527,14 @@ pub(crate) fn bar_frame(now: Instant) -> bool {
     HANDOVER.with(|h| match h.get() {
         Handover::Over => false,
         Handover::Asked => {
-            h.set(Handover::Going { since: now, bar: 0.0, island: 0.0, lens: true, frames: 0 });
+            h.set(Handover::Going { since: now, bar: 0.0, island: 0.0, lens: true });
             true
         }
-        Handover::Going { since, bar, island, lens, frames } => {
+        Handover::Going { since, bar, island, lens } => {
             // In step with the island, whichever has more frames than the
             // other: it goes on once the island is where it is.
-            let bar = if island >= bar { faded(since, now, bar) } else { bar };
-            h.set(Handover::Going { since, bar, island, lens, frames: frames.saturating_add(1) });
+            let bar = if island >= bar && !lens { faded(since, now, bar) } else { bar };
+            h.set(Handover::Going { since, bar, island, lens });
             bar < 1.0
         }
     })
@@ -544,10 +546,12 @@ pub(crate) fn island_frame(now: Instant) -> bool {
     HANDOVER.with(|h| match h.get() {
         Handover::Over => false,
         Handover::Asked => true,
-        Handover::Going { since, bar, frames, .. } => {
+        Handover::Going { since, bar, lens, .. } => {
             let island = bar;
-            let lens = frames < 2 || now.saturating_duration_since(since) < HOLD;
-            h.set(Handover::Going { since, bar, island, lens, frames });
+            // The bar was drawn: on this frame the lens is its own, and it all
+            // counts from here.
+            let since = if lens { now } else { since };
+            h.set(Handover::Going { since, bar, island, lens: false });
             island < 1.0
         }
     })
@@ -582,9 +586,22 @@ pub(crate) fn island_share() -> f32 {
     }
 }
 
+/// Whether the lens goes from the island to the bar just now: said by both as
+/// they are drawn, so that it does in one go.
+pub(crate) fn trade() {
+    let now = match HANDOVER.with(std::cell::Cell::get) {
+        Handover::Over => false,
+        Handover::Asked => true,
+        Handover::Going { bar, .. } => bar <= 0.0,
+    };
+    if now {
+        lens::trade();
+    }
+}
+
 /// Whether the island's lens is to be under its pill, folded back into it: the
-/// bar's is not surely on screen yet. The two together only blur a little more;
-/// past that, it would blur the bar's pill itself.
+/// bar has not drawn its own yet. Past that, it would blur the bar's pill
+/// itself.
 pub(crate) fn island_has_lens() -> bool {
     matches!(HANDOVER.with(std::cell::Cell::get), Handover::Asked | Handover::Going { lens: true, .. })
 }
@@ -1062,22 +1079,24 @@ mod tests {
         assert!(!handed_over() && island_has_lens() && bar_share() == 0.0, "drawn before it went back into the pill");
         assert!(island_frame(at(300)) && !handed_over(), "the bar is late");
         assert!(bar_frame(at(300)));
-        // Its lens is under the island's for a while, and nothing else yet.
-        assert!(island_frame(at(316)) && bar_frame(at(316)));
-        assert!(island_has_lens() && bar_share() == 0.0 && island_share() == 1.0);
-        assert!(bar_frame(at(400)) && island_frame(at(400)));
+        // Late, the island keeps its lens, and nothing goes over without it.
+        assert!(bar_frame(at(310)) && bar_frame(at(380)) && island_has_lens() && bar_share() == 0.0);
+        // Its lens takes the island's place, and nothing else yet.
+        assert!(island_frame(at(384)) && !island_has_lens() && bar_frame(at(400)));
+        assert!(bar_share() == 0.0 && island_share() == 1.0);
+        assert!(bar_frame(at(430)) && island_frame(at(430)));
         assert!(!island_has_lens() && bar_share() <= FADE_STEP && bar_share() > 0.0 && (bar_share() + island_share() - 1.0).abs() < 1e-6);
         // However few the frames, none is a step; and more of them on one of
         // the two do not take it ahead.
         for n in 0..5 {
-            bar_frame(at(410 + n));
+            bar_frame(at(440 + n));
         }
         assert!(2.0 * FADE_STEP - bar_share() > -1e-6);
         for n in 0..5 {
-            island_frame(at(420 + n));
+            island_frame(at(450 + n));
         }
         assert!((bar_share() + island_share() - 1.0).abs() < 1e-6);
-        let more = (1..90).take_while(|n| bar_frame(at(400 + 90 * n)) & island_frame(at(400 + 90 * n))).count();
+        let more = (1..90).take_while(|n| bar_frame(at(430 + 90 * n)) & island_frame(at(430 + 90 * n))).count();
         // Sixty steps in all, but for the last bit.
         assert!((57..=58).contains(&more), "{more}");
         assert!(handed_over() && bar_share() == 1.0);

@@ -1618,6 +1618,8 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             // window, which stays as large while it is open.
             if !morph.is_closed() || glass::island_has_lens() {
                 glass::set_lens(glass::island_area(*viewport, open.y, self.coat.notch), bounds, shape.r, self.coat.notch);
+            } else {
+                glass::trade();
             }
         }
         let px = lume_ui::frame::physical_px(style.scale_factor as f32);
