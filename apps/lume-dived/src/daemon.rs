@@ -67,7 +67,7 @@ use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
-use crate::brake::{ANOTHER_PICTURE, Action, Brake, HeldLease, Loan};
+use crate::brake::{ANOTHER_PICTURE, Action, Admitted, Brake, HeldLease, Loan};
 use crate::confirm::{self, ASKING, Subject, Try, Yes};
 use crate::peer::Peer;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
@@ -2219,14 +2219,14 @@ fn spawn_overlay_sweeper(shared: Arc<Mutex<SharedState>>) {
 }
 
 /// The process on the other end, if it is the user's, and for a model the turn it acts in.
-fn same_uid_peer(stream: &UnixStream) -> Option<(Peer, Option<u64>, Option<i32>)> {
+fn same_uid_peer(stream: &UnixStream) -> Option<(Peer, Option<u64>)> {
     let cred = stream.peer_cred().ok()?;
     if cred.uid() != current_uid() {
         return None;
     }
     let peer = Peer::of(cred.pid());
     let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok()).filter(|_| peer == Peer::Model);
-    Some((peer, pid.and_then(crate::peer::turn_of), cred.pid()))
+    Some((peer, pid.and_then(crate::peer::turn_of)))
 }
 
 pub(crate) fn current_uid() -> u32 {
@@ -2354,7 +2354,7 @@ async fn reading_ahead(
 }
 
 async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> io::Result<()> {
-    let Some((peer, turn, pid)) = same_uid_peer(&stream) else {
+    let Some((peer, turn)) = same_uid_peer(&stream) else {
         log::warn!("Rejected lume-dive IPC client with mismatched UID");
         return Ok(());
     };
@@ -2363,6 +2363,8 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
 
 /// Answers `peer`, which is a model of the turn `turn` if there is one.
 async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, turn: Option<u64>) -> io::Result<()> {
+    // Of the two HUDs that there may be, only the one that shows a question answers it.
+    let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     // What the client sent while its last request was carried out.
@@ -4437,6 +4439,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (ANOTHER_PICTURE, "a foto na tela mudou, então nada foi apagado"),
     ("Já existe \"", "já existe algo com esse nome nessa pasta, e a pasta nova ficou sem ele"),
     ("a line break here is an Enter", "o texto tinha uma quebra de linha, que ali já enviaria"),
+    (crate::actions::NOT_TO_TYPE, "o que estava ali era um botão que faz algo, e eu só ia escrever, então não cliquei"),
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
@@ -4533,8 +4536,6 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
     (NO_ACCOUNT, CLAUDE_FAILED),
 ];
-/// For an error that nobody thought of. See [`without_words`].
-const NO_WORDS: &str = "algo não saiu como o esperado";
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
@@ -4568,7 +4569,7 @@ const LEFT_TO_THE_USER: [(&str, &str); 12] = [
     ("proving who the user is)", "provar quem você é fica só com você"),
 ];
 
-/// What the user reads of a failure that nobody gave words to.
+/// What the user reads of a failure that nobody gave words to. See [`without_words`].
 pub(crate) const NO_WORDS: &str = "algo não saiu como o esperado";
 
 /// A failure in the user's words. Only the beginning and the end of the error count, never a word
