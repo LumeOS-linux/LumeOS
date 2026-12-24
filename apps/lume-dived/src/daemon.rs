@@ -146,7 +146,7 @@ pub(crate) struct SharedState {
     pub(crate) turns: u64,
     only_looks: Option<u64>,
     /// The generation the turn began with, for what its model asks through the socket.
-    turn_gen: u64,
+    pub(crate) turn_gen: u64,
     /// The end of the turn was not said yet.
     pub(crate) turn_open: bool,
     /// Where the time of a typed request goes.
