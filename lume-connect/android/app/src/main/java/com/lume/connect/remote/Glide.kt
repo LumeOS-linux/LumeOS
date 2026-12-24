@@ -1,28 +1,27 @@
 package com.lume.connect.remote
 
 /**
- * What a real mouse here gets, in the time the hand took and not as the air brought it. Android
- * accelerates by the speed it sees: motion that comes in a lump looks like a throw, and the
- * pointer went almost twice as far as over the cable.
- *
- * A stretch of motion is played over as long as it lasted, its first part at once, so on a good
- * network nothing waits. Behind by much it plays a little faster. A step (a button, a key) goes
- * in its place among them.
+ * What a real mouse here gets of the way the pointer is to go ([UniversalMotion]), at about the
+ * pace of the hand: what the air brought in a lump is a short glide, and no jump. It is never far
+ * behind: the more there is, the faster it plays, and [accel] sees to it that the way is the same
+ * at any speed. A step (a button, a key) goes in its place among the motion.
  *
  * Any thread may add; one calls [play]. Times are in ns.
  */
-internal class Glide(private val clock: () -> Long, private val write: (ByteArray) -> Unit) {
-    private class Way(var dx: Int, var dy: Int, var wheel: Int, var pan: Int, val buttons: Int, var ms: Float)
+internal class Glide(private val clock: () -> Long, val accel: Accel, private val write: (ByteArray) -> Unit) {
+    private class Way(var dx: Float, var dy: Float, var wheel: Int, var pan: Int, val buttons: Int, var ms: Float)
 
     private class Step(val hold: Int, val run: () -> Unit)
 
     private val queue = ArrayDeque<Any>()
     private val lock = Object()
+    /** Nothing before it; and when the motion so far is over, at its pace. */
     private var free = Long.MIN_VALUE
+    private var due = Long.MIN_VALUE
     private var over = false
 
-    /** The mouse went this far, and took [ms]. */
-    fun way(dx: Int, dy: Int, wheel: Int, pan: Int, ms: Int, buttons: Int) = synchronized(lock) {
+    /** So far, and the hand took [ms]. */
+    fun way(dx: Float, dy: Float, wheel: Int, pan: Int, ms: Int, buttons: Int) = synchronized(lock) {
         val last = queue.lastOrNull() as? Way
         if (last != null && last.buttons == buttons) {
             last.dx += dx
@@ -69,7 +68,9 @@ internal class Glide(private val clock: () -> Long, private val write: (ByteArra
             val now = clock()
             val out: () -> Unit = synchronized(lock) {
                 val next = queue.firstOrNull() ?: return null
-                if (now < free) return free - now
+                // A little early is no matter: the pace is kept, and nothing piles up.
+                val from = if (next is Way) maxOf(free, due - EARLY_MS * MS) else free
+                if (now < from) return from - now
                 when (next) {
                     is Step -> {
                         queue.removeFirst()
@@ -85,20 +86,21 @@ internal class Glide(private val clock: () -> Long, private val write: (ByteArra
     }
 
     private fun part(w: Way, now: Long): () -> Unit {
-        val behind = queue.sumOf { ((it as? Way)?.ms ?: 0f).toDouble() }.toFloat()
-        var rate = 1 + (behind - EASY_MS).coerceAtLeast(0f) / CATCH_UP_MS
+        val waits = queue.sumOf { ((it as? Way)?.ms ?: 0f).toDouble() }.toFloat()
+        var rate = 1 + (waits - TICK_MS).coerceAtLeast(0f) / CATCH_UP_MS
         // Something waits for it to be over.
         if (queue.size > 1) rate *= 2
         val share = TICK_MS * rate
         val all = w.ms <= share
         val f = if (all) 1f else share / w.ms
-        val dx = if (all) w.dx else Math.round(w.dx * f)
-        val dy = if (all) w.dy else Math.round(w.dy * f)
+        val (x, y) = w.dx * f to w.dy * f
+        val (dx, dy) = accel.give(now, x, y)
         val lines = UniversalMotion.reports(w.buttons, dx, dy, w.wheel, w.pan)
-        // At least a moment: two at the same time would be of endless speed.
-        free = now + ((if (all) w.ms / rate else TICK_MS).coerceAtLeast(LEAST_MS) * MS).toLong()
-        w.dx -= dx
-        w.dy -= dy
+        due = maxOf(due, now) + ((if (all) w.ms / rate else TICK_MS) * MS).toLong()
+        // Two at the same time would be of endless speed.
+        free = now + MS
+        w.dx -= x
+        w.dy -= y
         w.wheel = 0
         w.pan = 0
         w.ms -= share
@@ -109,10 +111,9 @@ internal class Glide(private val clock: () -> Long, private val write: (ByteArra
     companion object {
         private const val MS = 1_000_000L
         private const val TICK_MS = 8f
-        private const val LEAST_MS = 1f
-        /** So much behind is nothing; and beyond it, each so much more adds its own speed. */
-        private const val EASY_MS = 24f
-        private const val CATCH_UP_MS = 150f
+        private const val EARLY_MS = 6L
+        /** Each so much that waits adds its own speed. */
+        private const val CATCH_UP_MS = 25f
 
         private val DURATION = Regex("\"command\":\"delay\",\"duration\":(\\d+)")
 

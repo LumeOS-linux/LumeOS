@@ -229,7 +229,7 @@ class UniversalLink(
         private var visiting = false
         private var resting = false
         private var motion: UniversalMotion? = null
-        private val glide = Glide(System::nanoTime) { write(Which.MOUSE, it) }
+        private val glide = Glide(System::nanoTime, Accel()) { write(Which.MOUSE, it) }
         private var datagrams: DatagramChannel? = null
         /** When the desktop was last heard, and the last line its keyboard got. */
         @Volatile
@@ -451,7 +451,9 @@ class UniversalLink(
 
         fun tellStatus() {
             val (w, h) = screen(context)
-            say(ToDesktop.status(w, h, pointerSpeed(context), inject()))
+            val speed = pointerSpeed(context)
+            glide.accel.setting = speed
+            say(ToDesktop.status(w, h, speed, inject()))
         }
 
         private fun say(m: ByteArray) {

@@ -20,8 +20,12 @@ use lume_secure::{Gcm, TAG_LEN};
 use tokio::time::Instant;
 
 use crate::channel::{Keys, ToDevice};
+use crate::pointer::{AccelParams, Estimator, STOPPED_GAP};
 
-/// Positions no closer than this: a frame of a fast screen.
+/// Positions no closer than this on a quick network, as over the cable ...
+const QUICK_GAP: Duration = Duration::from_millis(4);
+const QUICK: Duration = Duration::from_millis(12);
+/// ... and on any other: a frame of a fast screen.
 const GAP: Duration = Duration::from_millis(8);
 /// Where answers take longer than [`SLOW`], the air is full: half as many of them.
 const SLOW_GAP: Duration = Duration::from_millis(16);
@@ -36,9 +40,7 @@ const AGAIN_STEP: Duration = Duration::from_millis(20);
 /// Without an answer for this long the datagrams do not get there: the channel has the
 /// positions too.
 const DEAF: Duration = Duration::from_millis(500);
-/// Android's own: a mouse still for this long has stopped.
-const STOPPED: Duration = Duration::from_millis(40);
-/// What the first motion after that took.
+/// What the first motion after a stop took.
 const START: Duration = Duration::from_millis(4);
 /// Steps in a datagram, and the longest of them that goes there.
 const STEPS: usize = 6;
@@ -52,7 +54,8 @@ pub enum At {
     /// Nowhere yet.
     #[default]
     None,
-    /// The way the mouse went on this connection, in its own steps. They wrap.
+    /// The way the pointer is to go on this connection: the mouse's own steps, each times the
+    /// acceleration Android gives it at the speed the hand had, in 1/[`FINE`]. They wrap.
     Way(i32, i32),
     /// In px of the screen.
     Px(f32, f32),
@@ -65,12 +68,14 @@ pub struct Place {
     /// Wheel steps so far. They wrap.
     pub wheel: i32,
     pub pan: i32,
-    /// How long the mouse was moving, in ms; it wraps. Android accelerates by speed: the app
-    /// gives it each stretch in the time the hand took, however it came.
+    /// How long the mouse was moving, in ms; it wraps. The app plays each stretch in about that
+    /// time, however it came.
     pub ms: u16,
 }
 
 pub const PLACE_LEN: usize = 20;
+/// Of a step of the mouse, in a [`At::Way`].
+pub const FINE: f32 = 16.0;
 
 impl Place {
     fn encode(&self, o: &mut Vec<u8>) {
@@ -90,13 +95,6 @@ impl Place {
     /// Takes `m` in, if it is no more than motion from here.
     fn go(&mut self, m: &ToDevice) -> bool {
         match *m {
-            ToDevice::Move { buttons, dx, dy, wheel, pan } if buttons == self.buttons => {
-                // It begins from 0, and at the other end too.
-                let (x, y) = if let At::Way(x, y) = self.at { (x, y) } else { (0, 0) };
-                self.at = At::Way(x.wrapping_add(dx), y.wrapping_add(dy));
-                self.roll(wheel, pan);
-                true
-            }
             ToDevice::Pointer { x, y, buttons, wheel, pan } if buttons == self.buttons => {
                 self.at = At::Px(x, y);
                 self.roll(wheel.into(), pan.into());
@@ -124,6 +122,10 @@ pub struct Motion {
     /// When the mouse last moved, and for how long in all.
     moved: Option<Instant>,
     moving: Duration,
+    /// Android's acceleration, as the hand's speed asks for it, and the way it makes, unrounded.
+    accel: Estimator,
+    began: Instant,
+    way: (f64, f64),
     step: u32,
     /// Not heard of yet, oldest first; none where it is too long for here.
     waiting: VecDeque<(u32, Option<Vec<u8>>)>,
@@ -154,6 +156,9 @@ impl Motion {
             place: Place::default(),
             moved: None,
             moving: Duration::ZERO,
+            accel: Estimator::new(AccelParams::default(), 1, 1),
+            began: now,
+            way: (0.0, 0.0),
             step: 0,
             waiting: VecDeque::new(),
             visit: false,
@@ -172,20 +177,41 @@ impl Motion {
         self.visit = true;
     }
 
+    /// The device's pointer speed setting. The app reckons with the same one.
+    pub fn speed(&mut self, setting: Option<i8>) {
+        self.accel.params.scale = (f32::from(setting.unwrap_or(0).clamp(-7, 7)) / 4.0).exp2();
+    }
+
+    /// The mouse went this far. Android would have given it `gain` times the way, by the speed
+    /// it had here; at the other end the air made it another.
+    fn moves(&mut self, dx: i32, dy: i32, now: Instant) {
+        if (dx, dy) != (0, 0) {
+            let since = self.moved.map_or(STOPPED_GAP, |t| now.saturating_duration_since(t));
+            self.moving += if since < STOPPED_GAP { since } else { START };
+            self.moved = Some(now);
+            let gain = self.accel.apply(now.saturating_duration_since(self.began), dx, dy).gain / self.accel.params.scale;
+            self.way.0 += f64::from(dx) * f64::from(gain);
+            self.way.1 += f64::from(dy) * f64::from(gain);
+        }
+        let fine = |v: f64| (v * f64::from(FINE)).round() as i64 as i32;
+        self.place.at = At::Way(fine(self.way.0), fine(self.way.1));
+        self.place.ms = self.moving.as_millis() as u16;
+    }
+
     /// `m` as it goes on the channel, if it does: motion waits for [`Self::due`].
     pub fn take(&mut self, m: ToDevice, now: Instant) -> Option<Vec<u8>> {
         if matches!(m, ToDevice::Ping(_) | ToDevice::Rest(_)) {
             return Some(m.encode());
         }
-        if let ToDevice::Move { dx, dy, .. } = m
-            && (dx, dy) != (0, 0)
+        if let ToDevice::Move { buttons, dx, dy, wheel, pan } = m
+            && buttons == self.place.buttons
         {
-            let since = self.moved.map_or(STOPPED, |t| now.saturating_duration_since(t));
-            self.moving += if since < STOPPED { since } else { START };
-            self.moved = Some(now);
+            self.moves(dx, dy, now);
+            self.place.roll(wheel, pan);
+            self.dirty = true;
+            return None;
         }
         if self.place.go(&m) {
-            self.place.ms = self.moving.as_millis() as u16;
             self.dirty = true;
             return None;
         }
@@ -213,7 +239,12 @@ impl Motion {
     pub fn due(&self) -> Option<Instant> {
         let soon = self.same < AGAINS;
         let gap = if self.dirty {
-            if self.takes > SLOW { SLOW_GAP } else { GAP }
+            match self.takes {
+                _ if self.heard.is_none() => GAP,
+                t if t > SLOW => SLOW_GAP,
+                t if t > QUICK => GAP,
+                _ => QUICK_GAP,
+            }
         } else if !self.waiting.is_empty() && (self.visit || soon) {
             if soon { AGAIN_STEP } else { AGAIN }
         } else if self.visit {
@@ -353,7 +384,7 @@ pub(crate) mod tests {
         fn go(&mut self, p: &[u8]) {
             if p[0] == 1 {
                 let i = |a: usize| i32::from_le_bytes(p[a..a + 4].try_into().unwrap());
-                self.place = (i(2), i(6));
+                self.place = (i(2) / FINE as i32, i(6) / FINE as i32);
             }
         }
 
@@ -397,8 +428,8 @@ pub(crate) mod tests {
         let (k, now) = (keys(), Instant::now());
         let (mut pc, mut app) = (Motion::new(&k, now), Taker::new(&k));
         let mut all = Vec::new();
-        for _ in 0..5 {
-            assert!(pc.take(mv(0, 10, -3), now).is_none(), "motion is no step");
+        for i in 0..5 {
+            assert!(pc.take(mv(0, 10, -3), now + STOPPED_GAP * i).is_none(), "motion is no step");
             all.push(pc.datagram(now, false).unwrap().0);
         }
         assert!(app.datagram(&all[0]).is_some());
@@ -420,7 +451,7 @@ pub(crate) mod tests {
         pc.take(mv(0, 100, 0), now);
         let _lost = pc.datagram(now, false).unwrap();
         let on_channel = pc.take(press(1), now).expect("a step");
-        assert!(pc.take(mv(1, 7, 0), now).is_none());
+        assert!(pc.take(mv(1, 7, 0), now + STOPPED_GAP).is_none());
         let answer = app.datagram(&pc.datagram(now, false).unwrap().0).unwrap();
         assert_eq!((app.steps.len(), app.place), (1, (107, 0)));
         app.step(&on_channel[1..]);
@@ -435,7 +466,7 @@ pub(crate) mod tests {
         let long = ToDevice::HidOpen { which: Which::Mouse, lines: "x".repeat(600) };
         let open = pc.take(long, now).unwrap();
         pc.take(press(1), now);
-        pc.take(mv(1, 7, 0), now);
+        pc.take(mv(1, 7, 0), now + STOPPED_GAP);
         app.datagram(&pc.datagram(now, false).unwrap().0).unwrap();
         assert_eq!((app.place, app.steps.len()), ((0, 0), 0), "too long for here, and nothing overtakes it");
         app.step(&open[1..]);
@@ -449,7 +480,7 @@ pub(crate) mod tests {
         let (mut pc, mut app) = (Motion::new(&k, t), Taker::new(&k));
         assert!(pc.due().is_none(), "nothing to say before a visit");
         pc.take(ToDevice::Enter, t).unwrap();
-        pc.take(mv(0, 5, 0), t);
+        pc.take(mv(0, 5, 0), t + STOPPED_GAP * 1);
         let (_, m) = pc.datagram(t, false).unwrap();
         assert!(m.is_none(), "the channel is full");
         assert_eq!(pc.due(), Some(t + GAP), "and what is new is not forgotten");
@@ -461,10 +492,10 @@ pub(crate) mod tests {
         let a = app.datagram(&d).unwrap();
         assert_eq!(app.place, (5, 0));
         assert_eq!(pc.answered(&mut a.clone(), t + GAP).unwrap().took, Some(GAP));
-        pc.take(mv(0, 5, 0), t);
+        pc.take(mv(0, 5, 0), t + STOPPED_GAP * 2);
         assert!(pc.datagram(t + GAP, true).unwrap().1.is_none(), "answered: the datagrams do");
         assert_eq!(pc.due(), Some(t + GAP + AGAIN));
-        pc.take(mv(0, 5, 0), t);
+        pc.take(mv(0, 5, 0), t + STOPPED_GAP * 3);
         assert!(pc.datagram(t + DEAF * 2, true).unwrap().1.is_some(), "deaf again");
     }
 
@@ -476,7 +507,18 @@ pub(crate) mod tests {
         for at in [0, 4, 8, 20, 500, 504] {
             pc.take(mv(0, 1, 0), t + Duration::from_millis(at));
         }
-        assert_eq!((pc.place.at, pc.place.ms), (At::Way(6, 0), 4 + 4 + 4 + 12 + 4 + 4));
+        assert_eq!((pc.place.at, pc.place.ms), (At::Way(6 * 16, 0), 4 + 4 + 4 + 12 + 4 + 4));
+        // 2000 px/s: 1 + 1500 / 2500 * 2. A slower setting brings it under what is accelerated.
+        for (setting, gain) in [(0, 2.2), (-7, 1.0)] {
+            let mut pc = Motion::new(&k, t);
+            pc.speed(Some(setting));
+            for i in 0..100 {
+                pc.take(mv(0, 8, 0), t + Duration::from_millis(4 * i));
+            }
+            let At::Way(x, _) = pc.place.at else { panic!() };
+            let whole = 8.0 * 99.0 * gain + 8.0;
+            assert!((x as f32 / FINE - whole).abs() < 2.0, "{x} {whole}");
+        }
     }
 
     /// `UniversalMotionTest.kt` opens the same one.
@@ -486,10 +528,10 @@ pub(crate) mod tests {
         let mut pc = Motion::new(&k, now);
         pc.take(ToDevice::Move { buttons: 0, dx: 300, dy: -2, wheel: -1, pan: 0 }, now);
         pc.take(press(1), now).unwrap();
-        pc.take(ToDevice::Move { buttons: 1, dx: 1, dy: 1, wheel: 0, pan: 2 }, now);
+        pc.take(ToDevice::Move { buttons: 1, dx: 1, dy: 1, wheel: 0, pan: 2 }, now + STOPPED_GAP);
         let d: String = pc.datagram(now, false).unwrap().0.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(d, VECTOR);
     }
 
-    const VECTOR: &str = "000000000000000137fdbdbbe4ebc16c33de724ed7ccbdc452024bc97ca3d9afc26157c393c0c71c1e98eac87cb993f743a008f3311bd8a2f1adc6cb6ed38f2c043757857201c2a58f5f846b530937ef";
+    const VECTOR: &str = "000000000000000137fdbdbbe4eb3c7f33de7d4ed7ccbdc452024bc97ca3d5afc26157c393c0c71c1e74f9c87ca793f743a008f3311bd8a2f1adc6cb6ed38f2c9523fda28f217cdf49c00110538487df";
 }

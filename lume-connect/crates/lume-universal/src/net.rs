@@ -570,6 +570,7 @@ async fn talk(
     // For a device that takes no datagrams, while the channel takes nothing.
     let mut pending: VecDeque<ToDevice> = VecDeque::new();
     let mut motion: Option<(Motion, Option<UdpSocket>)> = None;
+    let mut speed = None;
     let mut resting = false;
     let idle_ping = |resting| if resting { REST_PING } else { IDLE_PING };
     // Of the visit under way.
@@ -654,7 +655,13 @@ async fn talk(
             m = reader.next() => {
                 heard = Instant::now();
                 let ev = match FromDevice::decode(&m?) {
-                    Some(FromDevice::Status(status)) => Event::Status { peer: peer.into(), id, status },
+                    Some(FromDevice::Status(status)) => {
+                        speed = status.speed;
+                        if let Some((motion, _)) = &mut motion {
+                            motion.speed(speed);
+                        }
+                        Event::Status { peer: peer.into(), id, status }
+                    }
                     Some(FromDevice::HidGone(which)) => Event::HidGone { peer: peer.into(), id, which },
                     Some(FromDevice::Pong(n)) => {
                         if let Some(v) = &mut visit
@@ -670,6 +677,7 @@ async fn talk(
                             let sock = datagrams(&s, port).inspect_err(|e| warn!(peer, error = %e, "no datagrams to the device")).ok();
                             debug!(peer, port, "the device takes datagrams");
                             let mut m = Motion::new(keys, heard);
+                            m.speed(speed);
                             for old in pending.drain(..) {
                                 if let Some(step) = m.take(old, heard) {
                                     out.push(&step)?;
@@ -1035,6 +1043,8 @@ pub(crate) mod tests {
             let (r, w) = s.into_split();
             let taker = crate::motion::tests::Taker::new(&keys);
             let mut p = Self { taker, r: Reader::new(r, &keys.desktop), w, sealer: Sealer::new(&keys.device), udp, deaf: false };
+            // So slow a setting that nothing is accelerated.
+            p.say(FromDevice::Status(Status { width: 10, height: 20, speed: Some(-7), inject: Inject::Hid })).await;
             p.say(FromDevice::Motion(p.udp.local_addr().unwrap().port())).await;
             p
         }
@@ -1090,7 +1100,7 @@ pub(crate) mod tests {
             tx.send(ToDevice::Press { buttons: 1, lines: "press\n".into() }).await.unwrap();
             tx.send(ToDevice::Text("a".into())).await.unwrap();
             let there = async {
-                while phone.taker.steps.len() < 3 || phone.taker.place.0 != 150 {
+                while phone.taker.steps.len() < 3 || phone.taker.place.0 < 150 {
                     assert!(phone.next().await);
                 }
             };

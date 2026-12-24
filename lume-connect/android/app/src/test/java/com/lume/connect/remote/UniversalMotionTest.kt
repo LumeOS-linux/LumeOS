@@ -23,15 +23,15 @@ class UniversalMotionTest {
         }
     }
 
-    private fun way(dx: Int, dy: Int, wheel: Int, pan: Int, ms: Int, buttons: Int) {
-        got += "$dx $dy $wheel $pan in $ms, $buttons"
+    private fun way(dx: Float, dy: Float, wheel: Int, pan: Int, ms: Int, buttons: Int) {
+        got += "${dx.toInt()} ${dy.toInt()} $wheel $pan in $ms, $buttons"
     }
 
     private fun taken() = got.toList().also { got.clear() }
 
     private fun place(kind: Int, buttons: Int, a: Int, b: Int, wheel: Int = 0, pan: Int = 0, ms: Int = 0): ByteArray =
         ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).put(kind.toByte()).put(buttons.toByte())
-            .putInt(a).putInt(b).putInt(wheel).putInt(pan).putShort(ms.toShort()).array()
+            .putInt(if (kind == 1) a * 16 else a).putInt(if (kind == 1) b * 16 else b).putInt(wheel).putInt(pan).putShort(ms.toShort()).array()
 
     private fun int(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
 
@@ -52,10 +52,10 @@ class UniversalMotionTest {
     /** `motion.rs` made it. */
     @Test
     fun aDatagramOfTheDesktopsIsReadAndAnswered() {
-        val d = ("000000000000000137fdbdbbe4ebc16c33de724ed7ccbdc452024bc97ca3d9afc26157c393c0c71c1e98eac87cb993f743a008f3" +
-            "311bd8a2f1adc6cb6ed38f2c043757857201c2a58f5f846b530937ef").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val d = ("000000000000000137fdbdbbe4eb3c7f33de7d4ed7ccbdc452024bc97ca3d5afc26157c393c0c71c1e74f9c87ca793f743a008f3" +
+            "311bd8a2f1adc6cb6ed38f2c9523fda28f217cdf49c00110538487df").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val a = app.datagrams(listOf(d))
-        assertEquals(listOf("300 -2 -1 0 in 4, 0", "b1", "1 1 0 2 in 0, 1"), taken())
+        assertEquals(listOf("300 -2 -1 0 in 4, 0", "b1", "1 1 0 2 in 4, 1"), taken())
         assertEquals(1, app.buttons)
         val p = ByteBuffer.wrap(crypt(Cipher.DECRYPT_MODE, keys.motionDevice, 1, a!!.copyOfRange(8, a.size)))
         assertEquals(1, p.order(ByteOrder.LITTLE_ENDIAN).int)

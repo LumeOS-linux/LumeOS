@@ -13,14 +13,14 @@ import javax.crypto.spec.SecretKeySpec
  * button, a key) comes both ways and is taken once, in order, where it happened. The protocol is
  * in `lume-universal` (`motion.rs`), checked against the same vector.
  *
- * [way] gets how far the mouse went and in how many ms, with what pressed (dx, dy, wheel, pan,
- * ms, buttons); [move] where the pointer is; [step] what else there is.
+ * [way] gets how far the pointer is to go, in steps of a mouse too slow to be accelerated, and in
+ * how many ms, with what pressed (dx, dy, wheel, pan, ms, buttons); [move] where the pointer is; [step] what else there is.
  * Not for several threads at once.
  */
 class UniversalMotion(
     keys: UniversalChannel.Keys,
     private val clock: () -> Long,
-    private val way: (Int, Int, Int, Int, Int, Int) -> Unit,
+    private val way: (Float, Float, Int, Int, Int, Int) -> Unit,
     private val move: (FromDesktop.Pointer) -> Unit,
     private val step: (FromDesktop) -> Unit,
 ) {
@@ -141,7 +141,7 @@ class UniversalMotion(
                 val from = kind == WAY
                 val dx = a - if (from) wayX else 0
                 val dy = b - if (from) wayY else 0
-                if (dx != 0 || dy != 0 || dw != 0 || dp != 0) way(dx, dy, dw, dp, took, buttons)
+                if (dx != 0 || dy != 0 || dw != 0 || dp != 0) way(dx / FINE, dy / FINE, dw, dp, took, buttons)
             }
             PX -> if (kind != PX || a != wayX || b != wayY || dw != 0 || dp != 0) {
                 move(FromDesktop.Pointer(Float.fromBits(a), Float.fromBits(b), buttons, dw, dp))
@@ -157,6 +157,7 @@ class UniversalMotion(
         private const val WAY = 1
         private const val PX = 2
         private const val PLACE = 20
+        private const val FINE = 16f
         private const val TAG = 16
         private const val MAX = 1L shl 32
         private const val ANSWER_MS = 30L
