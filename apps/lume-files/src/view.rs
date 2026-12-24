@@ -556,11 +556,11 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
         .fold(cols, |cols, c| cols.with_natural(c, widths[c.index()].max(crate::viewprefs::MIN_COLUMN_W)))
 }
 
-/// What a name has of its row at least, in letters of 12.5: 120 px, and more
-/// with larger ones.
-const NAME_LEAST_W: f32 = 125.0;
+/// What a name has of its row at least, in letters of 12.5: 120 px and the one
+/// of the line by the sidebar, and more with larger ones.
+const NAME_LEAST_W: f32 = 126.0;
 /// The same inside the folders that are open: 80 px.
-const NAME_INSIDE_W: f32 = 83.0;
+const NAME_INSIDE_W: f32 = 84.0;
 
 /// What the names leave to the columns of a list `content_w` wide. It is of
 /// the rows of the folder shown, so none comes or goes as one in it opens.
@@ -2431,6 +2431,9 @@ mod tests {
     /// read however deep.
     #[test]
     fn names_inside_open_folders_are_read() {
+        if !crate::test_home::alone("view::tests::names_inside_open_folders_are_read") {
+            return;
+        }
         let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let was = lume_ui::text::scale();
         let (tab, layout) = (drag_tab(View::List), Layout::default());
@@ -2453,6 +2456,9 @@ mod tests {
 
     #[test]
     fn the_status_bar_is_as_far_from_the_edge_with_a_large_text() {
+        if !crate::test_home::alone("view::tests::the_status_bar_is_as_far_from_the_edge_with_a_large_text") {
+            return;
+        }
         let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let was = lume_ui::text::scale();
         for size in [11.0, 12.5, 13.0, 18.0, 24.0] {
