@@ -278,7 +278,6 @@ pub struct Marquee<'a, M> {
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
     parked: Option<&'a Cell<Option<Parked>>>,
-    lid: bool,
     melt: f32,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
@@ -330,13 +329,6 @@ impl<'a, M> Marquee<'a, M> {
     /// Where the tab keeps what it scrolled and `App` was not told yet.
     pub fn parked(mut self, parked: &'a Cell<Option<Parked>>) -> Self {
         self.parked = Some(parked);
-        self
-    }
-
-    /// What is scrolled goes under a lid of the page's colour, down to where it
-    /// is first seen.
-    pub fn lid(mut self, lid: bool) -> Self {
-        self.lid = lid;
         self
     }
 
@@ -408,7 +400,6 @@ pub fn marquee<'a, M: 'a>(
         on_zoom: None,
         on_pinch: None,
         parked: None,
-        lid: false,
         melt: 0.0,
     }
 }
@@ -1239,32 +1230,24 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             viewport,
         );
 
-        // Both go a px past where they show, which is clipped: on a scale where
-        // that is a part of a px, all of that px is covered.
-        let bounds = layout.bounds();
-        let bg = crate::view::content_bg(theme);
-        let mut cover = |top: f32, height: f32, shown: Rectangle, with: Background| {
-            if let Some(clip) = shown.intersection(viewport) {
-                let bounds = Rectangle { y: top - 1.0, height: height + 1.0, ..bounds };
-                renderer.with_layer(clip, |renderer| {
-                    renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, with);
-                });
-            }
-        };
-        if self.lid {
-            cover(bounds.y, self.sticky_top + 1.0, Rectangle { height: self.sticky_top, ..bounds }, Background::Color(bg));
-        }
         let whole = if self.melt > 0.0 { (state.scroll.effective_y(self.scope, self.scroll_y) / self.melt).clamp(0.0, 1.0) } else { 0.0 };
         if whole > 0.0 {
+            let bounds = layout.bounds();
             let veil = Rectangle { y: bounds.y + self.sticky_top, height: self.melt, ..bounds };
-            let at = |a: f32| bg.scale_alpha(whole * a);
-            // Whole for the px over it and its own first one, and then eased at
-            // both ends: no edge of its own.
-            let grad = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
-                cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)).add_stop(0.0, at(1.0)),
-                |grad, t| grad.add_stop((2.0 + (self.melt - 1.0) * t) / (1.0 + self.melt), at(1.0 - t * t * (3.0 - 2.0 * t))),
-            );
-            cover(veil.y, veil.height, veil, Background::Gradient(cosmic::iced::Gradient::Linear(grad)));
+            if let Some(clip) = veil.intersection(viewport) {
+                let bg = crate::view::content_bg(theme);
+                // Eased at both ends: no edge of its own.
+                let grad = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
+                    cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)),
+                    |grad, t| grad.add_stop(t, Color { a: bg.a * whole * (1.0 - t * t * (3.0 - 2.0 * t)), ..bg }),
+                );
+                renderer.with_layer(clip, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad { bounds: veil, ..renderer::Quad::default() },
+                        Background::Gradient(cosmic::iced::Gradient::Linear(grad)),
+                    );
+                });
+            }
         }
 
         // A drop into the folder shown (not one of ours from it): a ring
