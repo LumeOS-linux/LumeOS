@@ -924,7 +924,7 @@ pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)]
     let windows = aims(&shared.lock().await.wm_state, Some(from));
     let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
-        let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id).await;
+        let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id, pace()).await;
         went = sent;
         if !elsewhere {
             break;

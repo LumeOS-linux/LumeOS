@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Where a drawing app keeps its tools and its colours, and nothing of how the pointer moves: `lapis.rs` does that. Excalidraw is the
+//! first one. Its keys, names and colours are after its public source (`Tools.tsx`, `keyboardNavHandlers.ts`, `colors.ts`, MIT).
+
+use lume_dive_lines::scene::{Color, Hue};
+
+use crate::scene::{Element, Scene};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tool {
+    Rectangle,
+    Ellipse,
+    Arrow,
+    /// A click for each corner.
+    Line,
+    /// Along the way of the pointer.
+    Pencil,
+    Text,
+    Selection,
+}
+
+/// Which of the two colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Paints {
+    Fill,
+    Line,
+}
+
+/// A button by the names it has in the languages known here.
+pub(crate) type Names = &'static [&'static str];
+
+pub(crate) struct Board {
+    /// In the title of its window.
+    title: &'static str,
+    tools: &'static [(Tool, &'static str, Names)],
+    /// The tool stays after a shape, and what was drawn is not selected: a colour chosen then is of the next shape alone.
+    pub(crate) lock: (&'static str, Names),
+    /// What opens the colours, and the button that tells whether they are open.
+    fill: (&'static str, Names),
+    line: (&'static str, Names),
+    /// Straight strokes, sharp corners. Pressed once, with [`Tool::Rectangle`].
+    pub(crate) plain: &'static [Names],
+    /// An even fill, which is there once there is a fill.
+    pub(crate) solid: Names,
+    pub(crate) middle: Names,
+    /// The one at the bottom, which the free area ends above.
+    zoom: Names,
+    /// Two clicks closer than this, in pixels, are one place.
+    pub(crate) one_place: f64,
+    /// A stroke that is shorter is none.
+    pub(crate) shortest: f64,
+    /// The height of a letter of a name and of a title, in pixels.
+    pub(crate) letters: [f64; 2],
+    pub(crate) sizes: [Names; 2],
+}
+
+const EXCALIDRAW: Board = Board {
+    title: "excalidraw",
+    tools: &[
+        (Tool::Rectangle, "r", &["Rectangle", "Retângulo"]),
+        (Tool::Ellipse, "o", &["Ellipse", "Elipse"]),
+        (Tool::Arrow, "a", &["Arrow", "Flecha", "Seta"]),
+        (Tool::Line, "l", &["Line", "Linha"]),
+        (Tool::Pencil, "p", &["Draw", "Desenhar"]),
+        (Tool::Text, "t", &["Text", "Texto"]),
+        (Tool::Selection, "v", &["Selection", "Seleção"]),
+    ],
+    lock: ("q", &["Keep selected tool active after drawing", "Manter ativa a ferramenta selecionada após desenhar"]),
+    fill: ("g", &["Background", "Fundo", "Show background color picker", "Exibir seletor de cores do fundo"]),
+    line: ("s", &["Stroke", "Contorno", "Show stroke color picker", "Exibir seletor de cores do traço"]),
+    plain: &[&["Architect", "Arquiteto"], &["Sharp", "Pontudo"]],
+    solid: &["Solid", "Sólido"],
+    middle: &["Center", "Centralizar"],
+    zoom: &["Zoom in", "Aumentar zoom"],
+    one_place: 9.0,
+    shortest: 21.0,
+    letters: [20.0, 28.0],
+    sizes: [&["Medium", "Médio"], &["Large", "Grande"]],
+};
+
+impl Board {
+    /// The one that the window shows. It has to have all of its tools at hand: a small window hides them.
+    pub(crate) fn of(scene: &Scene) -> Option<&'static Self> {
+        let title = scene.title.to_lowercase();
+        [&EXCALIDRAW].into_iter().find(|board| title.contains(board.title) && board.tools.iter().all(|(_, _, names)| named(scene, names).is_some()))
+    }
+
+    pub(crate) fn tool(&self, tool: Tool) -> (&'static str, Names) {
+        let (_, key, names) = self.tools.iter().find(|(this, ..)| *this == tool).expect("every tool is in the table");
+        (key, names)
+    }
+
+    pub(crate) fn paints(&self, paints: Paints) -> (&'static str, Names) {
+        match paints {
+            Paints::Fill => self.fill,
+            Paints::Line => self.line,
+        }
+    }
+
+    /// The keys that choose `color` once the colours are open.
+    pub(crate) fn color(&self, color: Color) -> Vec<String> {
+        let family = match color.hue {
+            Hue::White => "w",
+            Hue::Black => "r",
+            Hue::Gray => "e",
+            Hue::Brown => "t",
+            Hue::Cyan => "a",
+            Hue::Blue => "s",
+            Hue::Violet => "d",
+            Hue::Purple => "f",
+            Hue::Pink => "g",
+            Hue::Green => "z",
+            Hue::Teal => "x",
+            Hue::Yellow => "c",
+            Hue::Orange => "v",
+            Hue::Red => "b",
+        };
+        let shade = (!matches!(color.hue, Hue::White | Hue::Black)).then(|| format!("shift+{}", color.shade.clamp(1, 5)));
+        std::iter::once(family.to_string()).chain(shade).collect()
+    }
+
+    /// What no bar and no panel covers, in points of the screen: x, y, width and height. `window` is the whole of it.
+    pub(crate) fn free(&self, scene: &Scene, window: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        let (left, top, right, bottom) = (window.0, window.1, window.0 + window.2, window.1 + window.3);
+        let bar = named(scene, self.tool(Tool::Rectangle).1).map_or(top + 60.0, |e| e.rect.y + e.rect.h);
+        // The panel shows while a tool is chosen, and it is at the left. As wide as it was measured, when it says nothing of itself.
+        let panel = named(scene, self.line.1).filter(|e| e.rect.x < left + window.2 / 4.0).map_or(left + 211.0, |e| (e.rect.x + 183.0).max(left + 211.0));
+        let foot = named(scene, self.zoom).filter(|e| e.rect.y > top + window.3 / 2.0).map_or(bottom - 52.0, |e| e.rect.y);
+        let (x, y) = (panel + 19.0, bar + 16.0);
+        (x, y, right - 20.0 - x, foot - 14.0 - y)
+    }
+}
+
+/// The button with one of these names, whole or before the key that the app writes after it.
+pub(crate) fn named<'a>(scene: &'a Scene, names: &[&str]) -> Option<&'a Element> {
+    let is = |e: &&Element| {
+        let name = e.name.trim();
+        names.iter().any(|wanted| name.to_lowercase().strip_prefix(&wanted.to_lowercase()).is_some_and(|rest| rest.is_empty() || rest.starts_with(" —") || rest.starts_with(" -")))
+    };
+    scene.elements.iter().filter(|e| !e.offscreen && !e.menu).find(is)
+}

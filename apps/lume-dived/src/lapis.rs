@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The hands of a drawing: one simple shape at a time, by the keys and the pointer, in an app that `quadro.rs` knows. Before a stroke the
+//! app has to tell that it has the tool: with another one the same stroke would drag away what the user drew. Nothing waits here for its
+//! turn: a stop drops the future of the one shape, and all after it with it.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lume_dive_lines::scene::{Area, Color, Paint, Point, Shape, Size};
+use lume_wm::drag::Pace;
+use lume_wm::{DiveInputOp, DiveMouseButton};
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use crate::daemon::{self, SharedState};
+use crate::direct;
+use crate::quadro::{Board, Names, Paints, Tool, named};
+use crate::scene::Scene;
+use crate::trace;
+
+/// From a key of a colour to the next one: the page draws what the first one did before it hears the second.
+const KEY: Duration = Duration::from_millis(40);
+/// The app shows a tool or a colour within this, or it is not chosen.
+const SHOWS: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 600 });
+/// A shape that two points make: nothing between them, and a frame on each side.
+const FORM: Pace = Pace { before: Duration::from_millis(17), after: Duration::from_millis(17), every: Duration::from_millis(12), rests: Duration::from_millis(20), stride: f64::INFINITY };
+/// Clicks in one batch. A stop comes between two of them.
+const TOGETHER: usize = 4;
+/// How far a corner may be from the way that is left without it, in pixels.
+const ASIDE: f64 = 1.5;
+
+/// A shape that did not go out as it should.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Missed {
+    /// For sure nothing of it was drawn, so it may be tried again at once.
+    pub(crate) nothing: bool,
+    pub(crate) why: String,
+}
+
+fn before(why: impl Into<String>) -> Missed {
+    Missed { nothing: true, why: why.into() }
+}
+
+fn after(why: impl Into<String>) -> Missed {
+    Missed { nothing: false, why: why.into() }
+}
+
+/// What the app is asked before anything goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sign {
+    /// A button is down or checked.
+    Is(Names),
+    /// The colours of this button are open.
+    Open(Names),
+    /// A text is being written.
+    Writes,
+}
+
+enum Eyes {
+    /// The app, by what it says of itself.
+    App,
+    #[cfg(test)]
+    Told(Box<dyn Fn(Sign) -> bool + Send + Sync>),
+}
+
+#[allow(dead_code)] // `cena.rs` of the drawing by lines is what calls it
+pub(crate) struct Lapis {
+    board: &'static Board,
+    window: String,
+    /// With the panel of [`Tool::Rectangle`].
+    scene: Arc<Scene>,
+    eyes: Eyes,
+    tool: Option<Tool>,
+    fill: Option<Color>,
+    line: Option<Color>,
+    size: Option<Size>,
+    /// Whether the user had the tools stay already.
+    was_locked: bool,
+    is_solid: bool,
+    /// The last thing that was done to the board is a shape of ours, which one undo takes away.
+    drew: bool,
+}
+
+#[allow(dead_code)]
+impl Lapis {
+    /// The app in front, when it is one that is known, and ready for the first shape. What the user is writing there is closed first.
+    pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>) -> Option<Self> {
+        Self::seen_by(shared, Eyes::App).await
+    }
+
+    async fn seen_by(shared: &Arc<Mutex<SharedState>>, eyes: Eyes) -> Option<Self> {
+        let scene = crate::actions::refresh_scene(shared, "lapis").await;
+        let board = Board::of(&scene)?;
+        let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
+        let mut lapis = Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, was_locked: false, is_solid: false, drew: false };
+        let ready = lapis.gets_ready(shared).await;
+        trace::emit("lapis.take", json!({ "ready": ready.is_ok(), "why": ready.as_ref().err().map(|missed| &missed.why) }));
+        ready.ok().map(|()| lapis)
+    }
+
+    async fn gets_ready(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        self.keys(shared, "escape").await?;
+        self.takes(shared, Tool::Rectangle).await?;
+        let (key, names) = self.board.lock;
+        self.was_locked = self.is(shared, Sign::Is(names)).await;
+        if !self.was_locked {
+            self.keys(shared, key).await?;
+            if !self.becomes(shared, Sign::Is(names), true).await {
+                return Err(before("the tools do not stay"));
+            }
+        }
+        // The panel came with the tool.
+        self.scene = crate::actions::refresh_scene(shared, "lapis").await;
+        for names in self.board.plain {
+            self.presses(shared, names).await?;
+        }
+        Ok(())
+    }
+
+    /// What is free to draw on, in points of the screen.
+    pub(crate) async fn area(&self, shared: &Arc<Mutex<SharedState>>) -> Area {
+        let window = {
+            let st = shared.lock().await;
+            let window = st.wm_state.windows.iter().find(|w| w.id == self.window);
+            window.map_or((0.0, 0.0, 0.0, 0.0), |w| (f64::from(w.x), f64::from(w.y), f64::from(w.width), f64::from(w.height)))
+        };
+        let (x, y, w, h) = self.board.free(&self.scene, window);
+        Area { x, y, w, h }
+    }
+
+    /// The height of a letter, in points of the screen.
+    pub(crate) fn letter(&self, size: Size) -> f64 {
+        self.board.letters[size as usize]
+    }
+
+    /// Draws one shape over all that is there. An `Ok` tells that the app had the tool and that all of it went out.
+    pub(crate) async fn draw(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape, area: &Area) -> Result<(), Missed> {
+        let began = Instant::now();
+        let mut ready = None;
+        let went = Box::pin(self.draws(shared, shape, area, &mut ready)).await;
+        self.drew = went.is_ok();
+        let kind = match shape {
+            Shape::Ellipse { .. } => "ellipse",
+            Shape::Rectangle { .. } => "rectangle",
+            Shape::Polygon { .. } => "polygon",
+            Shape::Line { .. } => "line",
+            Shape::Arrow { .. } => "arrow",
+            Shape::Text { .. } => "text",
+        };
+        let ms = |since: Instant| since.elapsed().as_millis() as u64;
+        trace::emit("lapis.drew", json!({ "kind": kind, "ms": ms(began), "ready_ms": ready.map(|at: Instant| at.duration_since(began).as_millis() as u64), "nothing": went.as_ref().err().map(|missed| missed.nothing), "why": went.as_ref().err().map(|missed| &missed.why) }));
+        went
+    }
+
+    async fn draws(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape, area: &Area, ready: &mut Option<Instant>) -> Result<(), Missed> {
+        let at = |points: &[Point]| points.iter().map(|point| area.screen(*point)).collect::<Vec<_>>();
+        match shape {
+            Shape::Ellipse { at: rect, paint } | Shape::Rectangle { at: rect, paint } => {
+                let tool = if matches!(shape, Shape::Ellipse { .. }) { Tool::Ellipse } else { Tool::Rectangle };
+                let ends = at(&[(rect.x, rect.y), (rect.x + rect.w, rect.y + rect.h)]);
+                self.chooses(shared, tool, Some(*paint), paint.line).await?;
+                *ready = Some(Instant::now());
+                self.strokes(shared, &ends, FORM).await
+            }
+            Shape::Polygon { points, paint } => {
+                let whole = at(points);
+                let corners = thin(&whole, self.board.one_place).filter(|corners| corners.len() > 2);
+                self.chooses(shared, if corners.is_some() { Tool::Line } else { Tool::Pencil }, Some(*paint), paint.line).await?;
+                *ready = Some(Instant::now());
+                match corners {
+                    // The last click is on the first corner, and closes it.
+                    Some(corners) => self.clicks(shared, &corners, Some(corners[0])).await,
+                    None => self.strokes(shared, &whole.iter().chain(whole.first()).copied().collect::<Vec<_>>(), Pace::SURE).await,
+                }
+            }
+            Shape::Line { points, color, smooth } => {
+                let whole = at(points);
+                let long = whole.windows(2).map(|two| far(two[0], two[1])).sum::<f64>();
+                let corners = thin(&whole, self.board.one_place).filter(|_| !smooth && long >= self.board.shortest);
+                self.chooses(shared, if corners.is_some() { Tool::Line } else { Tool::Pencil }, None, *color).await?;
+                *ready = Some(Instant::now());
+                match corners {
+                    Some(corners) if corners.len() == 2 => self.strokes(shared, &corners, FORM).await,
+                    Some(corners) => self.clicks(shared, &corners, None).await,
+                    None => self.strokes(shared, &whole, Pace::SURE).await,
+                }
+            }
+            Shape::Arrow { from, to, color } => {
+                let ends = at(&[*from, *to]);
+                if far(ends[0], ends[1]) < self.board.shortest {
+                    return Err(before("the arrow is too short"));
+                }
+                self.chooses(shared, Tool::Arrow, None, *color).await?;
+                *ready = Some(Instant::now());
+                self.strokes(shared, &ends, FORM).await
+            }
+            Shape::Text { at: middle, text, color, size } => {
+                self.chooses(shared, Tool::Text, None, *color).await?;
+                if self.size != Some(*size) {
+                    self.scene = crate::actions::refresh_scene(shared, "lapis").await;
+                    self.presses(shared, self.board.sizes[*size as usize]).await?;
+                    self.presses(shared, self.board.middle).await?;
+                    self.size = Some(*size);
+                }
+                *ready = Some(Instant::now());
+                self.send(shared, vec![click(area.screen(*middle))]).await.map_err(before)?;
+                // The letters of a text that has no field are keys, and each of them does something to the board.
+                if !self.becomes(shared, Sign::Writes, true).await {
+                    return Err(after("no field came for the text"));
+                }
+                direct::write(shared, text, None).await.map_err(after)?;
+                self.keys(shared, "escape").await.map_err(|missed| after(missed.why))?;
+                if !self.becomes(shared, Sign::Writes, false).await {
+                    return Err(after("the text stays open"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Takes away the last shape, and nothing else.
+    pub(crate) async fn undo(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        if !std::mem::take(&mut self.drew) {
+            return Err(before("the last thing on the board is no shape of this drawing"));
+        }
+        self.keys(shared, "ctrl+z").await
+    }
+
+    /// Closes a text that is open, and leaves the app with the tool that harms nothing.
+    pub(crate) async fn ends(&mut self, shared: &Arc<Mutex<SharedState>>) {
+        if self.is(shared, Sign::Writes).await {
+            let _ = self.keys(shared, "escape").await;
+            if !self.becomes(shared, Sign::Writes, false).await {
+                return;
+            }
+        }
+        if !self.was_locked {
+            let _ = self.keys(shared, self.board.lock.0).await;
+        }
+        let _ = self.keys(shared, self.board.tool(Tool::Selection).0).await;
+        self.tool = None;
+    }
+
+    // ---- what is chosen ----
+
+    async fn chooses(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool, paint: Option<Paint>, line: Color) -> Result<(), Missed> {
+        self.takes(shared, tool).await?;
+        if let Some(paint) = paint
+            && self.fill != Some(paint.fill)
+        {
+            self.fill = None;
+            self.colors(shared, Paints::Fill, paint.fill).await?;
+            self.fill = Some(paint.fill);
+            if !self.is_solid {
+                self.scene = crate::actions::refresh_scene(shared, "lapis").await;
+                self.presses(shared, self.board.solid).await?;
+                self.is_solid = true;
+            }
+        }
+        if self.line != Some(line) {
+            self.line = None;
+            self.colors(shared, Paints::Line, line).await?;
+            self.line = Some(line);
+        }
+        Ok(())
+    }
+
+    async fn takes(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> Result<(), Missed> {
+        let (key, names) = self.board.tool(tool);
+        if self.tool != Some(tool) {
+            self.tool = None;
+            self.keys(shared, key).await?;
+        }
+        // Also when it should have it: the user may have taken another one meanwhile.
+        if !self.becomes(shared, Sign::Is(names), true).await {
+            self.tool = None;
+            return Err(before(format!("the app does not say that it has the tool {tool:?}")));
+        }
+        self.tool = Some(tool);
+        Ok(())
+    }
+
+    async fn colors(&mut self, shared: &Arc<Mutex<SharedState>>, paints: Paints, color: Color) -> Result<(), Missed> {
+        let (key, names) = self.board.paints(paints);
+        self.keys(shared, key).await?;
+        if !self.becomes(shared, Sign::Open(names), true).await {
+            return Err(before("the colours did not open"));
+        }
+        for key in self.board.color(color) {
+            self.keys(shared, &key).await?;
+            tokio::time::sleep(KEY).await;
+        }
+        self.keys(shared, "escape").await?;
+        if !self.becomes(shared, Sign::Open(names), false).await {
+            return Err(before("the colours did not close"));
+        }
+        Ok(())
+    }
+
+    /// A button of the panel, unless it is down already.
+    async fn presses(&mut self, shared: &Arc<Mutex<SharedState>>, names: Names) -> Result<(), Missed> {
+        if self.is(shared, Sign::Is(names)).await {
+            return Ok(());
+        }
+        let at = named(&self.scene, names).map(|e| e.rect.center()).ok_or_else(|| before(format!("{:?} is not in the panel", names[0])))?;
+        self.send(shared, vec![click(at)]).await.map_err(before)?;
+        if self.becomes(shared, Sign::Is(names), true).await { Ok(()) } else { Err(before(format!("{:?} did not go down", names[0]))) }
+    }
+
+    // ---- what the app says ----
+
+    async fn is(&self, shared: &Arc<Mutex<SharedState>>, sign: Sign) -> bool {
+        match &self.eyes {
+            Eyes::App => {}
+            #[cfg(test)]
+            Eyes::Told(tells) => return tells(sign),
+        }
+        let client = shared.lock().await.scene_client.clone();
+        match sign {
+            Sign::Is(names) | Sign::Open(names) => match named(&self.scene, names) {
+                Some(element) if matches!(sign, Sign::Is(_)) => client.is_down(element).await == Some(true),
+                Some(element) => client.is_open(element).await == Some(true),
+                None => false,
+            },
+            Sign::Writes => crate::actions::refresh_scene(shared, "lapis").await.focused_field().is_some(),
+        }
+    }
+
+    async fn becomes(&self, shared: &Arc<Mutex<SharedState>>, sign: Sign, wanted: bool) -> bool {
+        let by = Instant::now() + SHOWS;
+        loop {
+            if self.is(shared, sign).await == wanted {
+                return true;
+            }
+            if Instant::now() >= by {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+    }
+
+    // ---- what goes out ----
+
+    /// To the window of the drawing and to no other, whatever is in front by now.
+    async fn send(&self, shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>) -> Result<(), String> {
+        direct::send_to(shared, ops, vec![self.window.clone()]).await.map(drop)
+    }
+
+    async fn keys(&self, shared: &Arc<Mutex<SharedState>>, keys: &str) -> Result<(), Missed> {
+        let keys = keys.split('+').map(String::from).collect();
+        self.send(shared, crate::actions::with_key_names(&[DiveInputOp::KeyCombo { keys }])).await.map_err(before)
+    }
+
+    async fn strokes(&self, shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], pace: Pace) -> Result<(), Missed> {
+        let began = Instant::now();
+        let (went, elsewhere) = daemon::drag_direct(shared, points, None, &self.window, pace).await;
+        trace::emit("input.sent", json!({ "backend": "direct", "ops": [{ "type": "drag", "points": points }], "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
+        went.map_err(|why| Missed { nothing: elsewhere, why })
+    }
+
+    /// One click for each corner, and the last one on `closes`, or a key that ends the line.
+    async fn clicks(&self, shared: &Arc<Mutex<SharedState>>, corners: &[(f64, f64)], closes: Option<(f64, f64)>) -> Result<(), Missed> {
+        let all: Vec<DiveInputOp> = corners.iter().chain(closes.iter()).map(|at| click(*at)).collect();
+        for (i, some) in all.chunks(TOGETHER).enumerate() {
+            self.send(shared, some.to_vec()).await.map_err(|why| if i == 0 { before(why) } else { after(why) })?;
+        }
+        if closes.is_none() {
+            self.keys(shared, "enter").await.map_err(|missed| after(missed.why))?;
+        }
+        Ok(())
+    }
+}
+
+fn click((x, y): (f64, f64)) -> DiveInputOp {
+    DiveInputOp::PointerClick { x: Some(x), y: Some(y), button: DiveMouseButton::Left, count: 1 }
+}
+
+fn far(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// The way without the points that an app takes for the one before. `None` when it is not the same way any more.
+fn thin(points: &[(f64, f64)], one_place: f64) -> Option<Vec<(f64, f64)>> {
+    let mut left: Vec<(f64, f64)> = Vec::new();
+    for point in points {
+        if left.last().is_none_or(|last| far(*last, *point) >= one_place) {
+            left.push(*point);
+        }
+    }
+    // Neither may the last one be on the first, which closes it, nor the end be cut off.
+    let last = *points.last()?;
+    if left.len() > 1 && left.last() != Some(&last) {
+        left.pop();
+        left.push(last);
+    }
+    let to_way = |p: (f64, f64)| {
+        let ends = left.iter().copied().zip(left.iter().copied().skip(1).chain(left.first().copied()));
+        ends.map(|(a, b)| {
+            let size = far(a, b).powi(2);
+            let part = if size == 0.0 { 0.0 } else { (((p.0 - a.0) * (b.0 - a.0) + (p.1 - a.1) * (b.1 - a.1)) / size).clamp(0.0, 1.0) };
+            far(p, (a.0 + part * (b.0 - a.0), a.1 + part * (b.1 - a.1)))
+        })
+        .fold(f64::INFINITY, f64::min)
+    };
+    let apart = left.windows(2).all(|two| far(two[0], two[1]) >= one_place);
+    (left.len() > 1 && apart && points.iter().all(|point| to_way(*point) <= ASIDE)).then_some(left)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as Shut;
+
+    use lume_dive_lines::scene::{Hue, Rect};
+    use serde_json::Value;
+
+    use super::*;
+    use crate::actions::tests::describe_screen;
+
+    /// Excalidraw as far as the hands know it: what it is after the inputs that a fake lume-comp saw.
+    fn board(seen: &Shut<Vec<Value>>, sign: Sign) -> bool {
+        let (mut tool, mut lock, mut open, mut writes, mut down) = ("v".to_string(), false, None::<&str>, false, vec![]);
+        for op in ops(seen) {
+            if op["type"] == "pointer_click" {
+                writes = tool == "t" && op["x"].as_f64().unwrap() > 250.0;
+                down.push(op["y"].as_f64().unwrap());
+            } else if op["type"] == "key_combo" {
+                let keys: Vec<String> = op["keys"].as_array().unwrap().iter().map(|key| key.as_str().unwrap().to_lowercase()).collect();
+                match (keys.join("+").as_str(), open) {
+                    ("escape", _) => (open, writes) = (None, false),
+                    (_, Some(_)) => {}
+                    ("g", _) => open = Some("Background"),
+                    ("s", _) => open = Some("Stroke"),
+                    ("q", _) => lock = !lock,
+                    (key, _) if key.len() == 1 => tool = key.into(),
+                    _ => {}
+                }
+            }
+        }
+        match sign {
+            Sign::Is(["Keep selected tool active after drawing", ..]) => lock,
+            Sign::Is(names) => {
+                let of = [("Rectangle", "r"), ("Ellipse", "o"), ("Arrow", "a"), ("Line", "l"), ("Draw", "p"), ("Text", "t")];
+                of.iter().find(|(name, _)| *name == names[0]).map_or_else(|| BUTTONS.iter().position(|name| *name == names[0]).is_some_and(|i| down.contains(&place(i).1)), |(_, key)| tool == *key)
+            }
+            Sign::Open(names) => open == Some(names[0]),
+            Sign::Writes => writes,
+        }
+    }
+
+    const BUTTONS: [&str; 17] = [
+        "Rectangle", "Ellipse", "Arrow", "Line", "Draw", "Text", "Selection", "Keep selected tool active after drawing", "Background", "Stroke", "Architect", "Sharp", "Solid", "Center", "Medium", "Large", "Zoom in",
+    ];
+
+    /// The middle of a button.
+    fn place(i: usize) -> (f64, f64) {
+        (120.0, 110.0 + 20.0 * i as f64)
+    }
+
+    fn ops(seen: &Shut<Vec<Value>>) -> Vec<Value> {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect()
+    }
+
+    fn shows(title: &str) {
+        let mut scene = Scene::empty(1, None, "");
+        scene.title = title.into();
+        scene.elements = BUTTONS.iter().enumerate().map(|(i, name)| crate::scene::tests::element(&format!("{name} — X"), place(i).0 - 20.0, place(i).1 - 10.0, false)).collect();
+        describe_screen(Some(scene));
+    }
+
+    async fn taken(name: &str) -> (Arc<Mutex<SharedState>>, Arc<Shut<Vec<Value>>>, Lapis) {
+        let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-{name}"), "ok");
+        let shared = daemon::tests::acting(&sock);
+        shows("Sem título - Excalidraw");
+        let sees = Arc::clone(&seen);
+        let lapis = daemon::as_task(&shared, Lapis::seen_by(&shared, Eyes::Told(Box::new(move |sign| board(&sees, sign))))).await.expect("it is known");
+        (shared, seen, lapis)
+    }
+
+    const AREA: Area = Area { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
+    const BLUE: Paint = Paint::plain(Color::new(Hue::Blue, 3));
+
+    fn box_at(x: f64, paint: Paint) -> Shape {
+        Shape::Rectangle { at: Rect { x, y: 300.0, w: 80.0, h: 60.0 }, paint }
+    }
+
+    /// What went out since `from`, in short.
+    fn told(seen: &Shut<Vec<Value>>, from: usize) -> Vec<String> {
+        let short = |op: &Value| match op["type"].as_str().unwrap() {
+            "key_combo" => op["keys"].as_array().unwrap().iter().map(|key| key.as_str().unwrap().to_lowercase()).collect::<Vec<_>>().join("+"),
+            "pointer_click" => format!("click {} {}", op["x"], op["y"]),
+            "pointer_button" => (if op["pressed"] == true { "down" } else { "up" }).into(),
+            "pointer_move_abs" => format!("to {} {}", op["x"], op["y"]),
+            other => format!("{other} {}", op["text"].as_str().unwrap_or_default()),
+        };
+        ops(seen)[from..].iter().map(short).collect()
+    }
+
+    #[tokio::test]
+    async fn a_colour_and_a_tool_are_chosen_once_and_a_form_goes_through_its_two_points() {
+        let (shared, seen, mut lapis) = taken("once").await;
+        let from = ops(&seen).len();
+        daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
+        let first = told(&seen, from);
+        let stroke = ["to 300.0 300.0", "down", "to 380.0 360.0", "up"];
+        assert_eq!(first[first.len() - 4..], stroke, "{first:?}");
+        assert!(first.windows(2).any(|two| two[0] == "g" && two[1] == "s") && first.iter().filter(|key| key.starts_with("shift")).count() == 2, "{first:?}");
+        let from = ops(&seen).len();
+        daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
+        assert_eq!(told(&seen, from), stroke, "all of it is chosen already");
+        // one undo is of that shape, and there is none for what was there before
+        daemon::as_task(&shared, lapis.undo(&shared)).await.unwrap();
+        assert!(daemon::as_task(&shared, lapis.undo(&shared)).await.is_err_and(|missed| missed.nothing));
+    }
+
+    /// With another tool the stroke would drag away what the user drew.
+    #[tokio::test]
+    async fn without_a_sign_of_the_tool_nothing_is_drawn() {
+        let (shared, seen, mut lapis) = taken("no-sign").await;
+        lapis.eyes = Eyes::Told(Box::new(|_| false));
+        let missed = daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap_err();
+        assert!(missed.nothing && missed.why.contains("Rectangle"), "{missed:?}");
+        assert!(!ops(&seen).iter().any(|op| op["type"] == "pointer_button"));
+        shows("Planilha de custos");
+        assert!(daemon::as_task(&shared, Lapis::take(&shared)).await.is_none(), "another app");
+    }
+
+    #[tokio::test]
+    async fn a_polygon_is_closed_and_a_small_curve_is_for_the_pencil() {
+        let (shared, seen, mut lapis) = taken("polygon").await;
+        let from = ops(&seen).len();
+        let points = vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)];
+        daemon::as_task(&shared, lapis.draw(&shared, &Shape::Polygon { points, paint: BLUE }, &AREA)).await.unwrap();
+        let sent = told(&seen, from);
+        assert_eq!(sent[sent.len() - 4..], ["click 400.0 300.0", "click 500.0 300.0", "click 450.0 380.0", "click 400.0 300.0"]);
+        let from = ops(&seen).len();
+        let curve = (0..40).map(|i| f64::from(i) * std::f64::consts::TAU / 40.0).map(|a| (500.0 + 20.0 * a.cos(), 400.0 + 20.0 * a.sin())).collect();
+        daemon::as_task(&shared, lapis.draw(&shared, &Shape::Polygon { points: curve, paint: BLUE }, &AREA)).await.unwrap();
+        let sent = told(&seen, from);
+        assert!(sent[0] == "p" && sent.iter().filter(|what| *what == "down").count() == 1 && !sent.iter().any(|what| what.starts_with("click")), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_text_is_written_only_in_a_field_and_the_field_is_closed() {
+        let (shared, seen, mut lapis) = taken("text").await;
+        let text = Shape::Text { at: (600.0, 400.0), text: "chuva".into(), color: Color::new(Hue::Black, 3), size: Size::Name };
+        daemon::as_task(&shared, lapis.draw(&shared, &text, &AREA)).await.unwrap();
+        let sent = told(&seen, 0);
+        assert!(sent.last().unwrap() == "escape" && sent.concat().contains("type_text"), "{sent:?}");
+        // no field came: its letters would each be a key
+        let sees = Arc::clone(&seen);
+        lapis.eyes = Eyes::Told(Box::new(move |sign| sign != Sign::Writes && board(&sees, sign)));
+        let from = ops(&seen).len();
+        let missed = daemon::as_task(&shared, lapis.draw(&shared, &text, &AREA)).await.unwrap_err();
+        assert!(!missed.nothing && !told(&seen, from).iter().any(|what| what.starts_with("type_text")), "{missed:?}");
+    }
+
+    /// Esc drops what draws, with all that was still to come.
+    #[tokio::test]
+    async fn a_stop_leaves_nothing_of_a_long_drawing_to_come() {
+        let (shared, seen, mut lapis) = taken("stop").await;
+        let all = async {
+            for n in 0..200 {
+                lapis.draw(&shared, &box_at(300.0 + f64::from(n), BLUE), &AREA).await.unwrap();
+            }
+        };
+        let stopped = daemon::as_task(&shared, tokio::time::timeout(Duration::from_millis(700), all)).await;
+        assert!(stopped.is_err(), "it was over before");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let sent = ops(&seen).len();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ops(&seen).len(), sent);
+    }
+
+    #[test]
+    fn points_that_are_one_place_for_the_app_are_left_out_only_when_the_way_stays() {
+        let line = |points: &[(f64, f64)]| thin(points, 9.0);
+        assert_eq!(line(&[(0.0, 0.0), (4.0, 0.0), (50.0, 0.0)]), Some(vec![(0.0, 0.0), (50.0, 0.0)]));
+        assert_eq!(line(&[(0.0, 0.0), (50.0, 0.0), (50.0, 5.0)]), None, "its corner would go");
+        assert_eq!(line(&[(0.0, 0.0), (3.0, 3.0)]), None);
+    }
+}

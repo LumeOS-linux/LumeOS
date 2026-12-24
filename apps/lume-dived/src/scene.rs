@@ -1285,6 +1285,22 @@ impl SceneClient {
 
     /// What a text field holds right now. `None` when the app does not say, or when the content
     /// is rich (embedded objects) and cannot be compared as plain text.
+    /// Whether a button stays down: pressed or checked. `None`: it is gone, or does not say.
+    pub(crate) async fn is_down(&self, element: &Element) -> Option<bool> {
+        const STATE_PRESSED: u32 = 20;
+        let states = self.states_of(element).await?;
+        Some([STATE_CHECKED, STATE_PRESSED, STATE_SELECTED].iter().any(|state| states >> state & 1 == 1))
+    }
+
+    /// Whether what a button opens is open.
+    pub(crate) async fn is_open(&self, element: &Element) -> Option<bool> {
+        Some(self.states_of(element).await? >> STATE_EXPANDED & 1 == 1)
+    }
+
+    async fn states_of(&self, element: &Element) -> Option<u64> {
+        read_states(&self.connection().await.ok()?, &element.obj).await
+    }
+
     pub async fn read_text(&self, element: &Element) -> Option<String> {
         #[cfg(test)]
         if let Some(shown) = tests::field_reading() {
