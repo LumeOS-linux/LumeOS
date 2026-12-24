@@ -6637,6 +6637,19 @@ pub(crate) mod tests {
             let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
             (desk.floats, desk.rows) = (true, vec![0, 5]);
             on("another_entry_on_top_in_a_menu_is_not_clicked", desk, async |shared, desk| {
+                // Where an entry is only a picture tells, and the one who looks at it finds the first row.
+                let found = json!({ "type": "result", "result": json!({ "found": true, "x": 150, "y": 115 }).to_string() });
+                let model = crate::model_cli::tests::FakeCli::saying("menu-aim", &format!("while read -r l; do cat <<'END'\n{found}\nEND\ndone"));
+                shared.lock().await.config.claude_bin = Some(model.bin.clone());
+                crate::capture::PICTURE.set(Some(CapturedFrame {
+                    mime_type: "image/jpeg".into(),
+                    base64: "x".into(),
+                    width: 800,
+                    height: 600,
+                    logical_width: 800,
+                    logical_height: 600,
+                    ..CapturedFrame::default()
+                }));
                 let click = || json!({ "type": "click", "target": "Próximo" });
                 assert_eq!(run(&shared, &[click()]).await.error, None, "it can be clicked there");
                 desk.lock().unwrap().acted.clear();
