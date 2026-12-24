@@ -39,6 +39,7 @@ const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
 const MOST_LISTED: usize = 120;
+const NOT_HERE: &str = "Parei: esta máquina não está mais liberada para o Dive direto.";
 /// Of those that fit what the model looks for.
 const MOST_FOUND: usize = 20;
 const LONGEST_WAIT: u64 = 10_000;
@@ -729,7 +730,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
-            return ended(false, "Parei: esta máquina não está mais liberada para o Dive direto.");
+            return ended(false, NOT_HERE);
         }
         if round > 1 && (round - 1) % TELLS_EVERY == 0 {
             let stops = daemon::how_to_stop(shared).await;
@@ -877,6 +878,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
                 };
                 // The other one was mute for so long that its picture tells little of the screen by now.
+                if Allowed::here().is_none() {
+                    return ended(false, NOT_HERE);
+                }
                 look = match self::look(shared, None).await {
                     Ok(look) => look,
                     Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
@@ -1360,6 +1364,19 @@ mod tests {
         assert!(asked.contains("IMAGE=200x150, the screen as it is now") && asked.contains("bm92YQ"), "{asked}");
         shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
         tokio::time::timeout(Duration::from_secs(5), task).await.expect("a stop ends it").unwrap();
+        let _ = std::fs::remove_dir_all(at);
+    }
+
+    /// The mark of the machine went away while the model was mute.
+    #[tokio::test]
+    async fn no_other_is_asked_where_the_direct_dive_may_not_run_any_more() {
+        crate::capture::AFTER_SHOT.set(Some(Box::new(|| direct::tests::STANDS_IN.set(false))));
+        let (_cli, mind, at) = mute_at_first("mute-not-here", ":", "click 9 9\n");
+        let (shared, seen, task) = direct::tests::turn_of("mute-not-here", "desenha", mind).await;
+        let (read, ok, summary) = ends(&shared, task).await;
+        assert!(!ok && summary == NOT_HERE, "{summary}");
+        assert!(!at.join("asked").exists(), "{read:?}");
+        assert_eq!(daemon::tests::inputs(&seen), 0);
         let _ = std::fs::remove_dir_all(at);
     }
 
