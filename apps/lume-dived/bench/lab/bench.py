@@ -288,6 +288,8 @@ def client(dived):
 def nobody_answers(key):
     """For the scripted brain: an invented key, and a port that takes a call, hangs up and is of nobody. The Dive looks at both before it
     starts any model. This is the network and the config of the box, that go away with it: the way to the real Keyper is never here."""
+    if os.environ.get("DIVE_BENCH_BOX") != "1":
+        sys.exit("an invented key is for the box alone")
     if os.path.lexists(key):
         raise RuntimeError("LAB: there is a key in the box already")
     with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
