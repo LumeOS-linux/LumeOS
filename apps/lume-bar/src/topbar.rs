@@ -23,6 +23,7 @@ use lume_settings_core::store;
 use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
 use lume_ui::{anim, tokens};
 
+use crate::surfaces::island::said::{Held, How, Inks, Said};
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
 
 /// Unified height (30 px inside the 38 px topbar -> 4 px top & bottom gap)
@@ -802,62 +803,53 @@ pub struct Topbar {
 
 /// What the island pill showed the last time it was built: it grows out of
 /// the dormant handle when something starts to show, and goes back into it
-/// with the media that was playing when that stops and nothing else is to
-/// show (anything else takes the pill from where it is instead).
-struct PillShift<P = media::Player> {
+/// with what it showed when that ends and nothing else is to show (anything
+/// else takes the pill from where it is instead).
+struct PillShift<P = surfaces::island::said::Held> {
     /// It showed something (not the dormant handle).
     live: Option<bool>,
     /// When it started to: a pill new since then grows out of the handle (one
     /// on each display, so a moment, not a flag one of them would take).
     grew_at: Option<Instant>,
-    /// It showed what is playing.
-    was_media: bool,
-    last_media: Option<P>,
+    /// What it showed last, if it goes back into the handle with it.
+    last: Option<P>,
     /// What it shows while it goes back into the handle.
     leaving: Option<P>,
 }
 
 impl<P> Default for PillShift<P> {
     fn default() -> Self {
-        Self { live: None, grew_at: None, was_media: false, last_media: None, leaving: None }
+        Self { live: None, grew_at: None, last: None, leaving: None }
     }
 }
 
-impl<P: Clone + PartialEq> PillShift<P> {
-    /// Before the pill is built: what it goes back into the handle with. The
-    /// media that just stopped, when it showed media, nothing `others` (a
-    /// recording, an activity, a scrolled view, a focus timer) is to take the
-    /// pill and it may move; while it goes, more of that ends it.
-    fn leaving(&mut self, media_now: Option<&P>, others: bool, animate: bool) -> Option<P> {
-        if let Some(p) = media_now {
-            if self.last_media.as_ref() != Some(p) {
-                self.last_media = Some(p.clone());
-            }
+impl<P: Clone> PillShift<P> {
+    /// Before the pill is built: what it goes back into the handle with, once
+    /// there is nothing to show. `shows` is what there is, as the pill goes back
+    /// with it, if it does ([`surfaces::island::said::Said::goes_back`]);
+    /// anything to show ends the going back.
+    fn leaving(&mut self, shows: Option<Option<P>>, animate: bool) -> Option<P> {
+        if let Some(now) = shows {
+            self.last = now;
             self.leaving = None;
-        } else if others || !animate {
+        } else if !animate {
+            self.last = None;
             self.leaving = None;
-            self.last_media = None;
-        } else if self.leaving.is_none() && self.was_media {
-            self.leaving = self.last_media.take();
+        } else if let Some(last) = self.last.take() {
+            self.leaving = Some(last);
         }
         self.leaving.clone()
     }
 
-    /// After it is built: `idle` the dormant handle, `media` what is playing
-    /// (or leaving), `playing` media there is now. Since when a pill new on a
+    /// After it is built, `idle` the dormant handle. Since when a pill new on a
     /// display grows out of the handle.
-    fn shown(&mut self, idle: bool, media: bool, playing: bool, now: Instant) -> Option<Instant> {
-        if !media {
-            self.leaving = None;
-        }
-        let shrinking = media && !playing && self.leaving.is_some();
-        if !idle && !shrinking && self.live == Some(false) {
+    fn shown(&mut self, idle: bool, now: Instant) -> Option<Instant> {
+        if !idle && self.leaving.is_none() && self.live == Some(false) {
             self.grew_at = Some(now);
         } else if idle || self.grew_at.is_some_and(|at| now.saturating_duration_since(at) >= surfaces::island::GROWS_FOR) {
             self.grew_at = None;
         }
         self.live = Some(!idle);
-        self.was_media = media && playing;
         self.grew_at
     }
 }
@@ -883,6 +875,12 @@ impl Topbar {
     /// It rested: still there, untouched since.
     fn rested(&self, token: u64, seg: Seg) -> bool {
         token == self.hover_switch_gen && self.hover == Some(seg) && self.drag.is_none()
+    }
+
+    /// With the wheel's tab over the island's pill on `view`.
+    #[cfg(test)]
+    pub(crate) fn scrolled_to(view: Option<&'static str>) -> Topbar {
+        Topbar { island_view: view, ..Topbar::new(Look::new(true, Color::WHITE, 0.85)) }
     }
 
     pub fn new(look: Look) -> Topbar {
@@ -1060,16 +1058,31 @@ impl Topbar {
     /// to 4 simultaneous draggable side orbs (`media`, `focus`, `shelf`, `buds`).
     /// Hides cleanly when disabled (`island_enabled = false`) or while the
     /// unified expanded island surface is open (`s.island_open`).
-    fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
+    pub(crate) fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         use lume_ui::text::{self as ui_text, Style as TextStyle};
 
         if !s.config.island_enabled {
+            surfaces::island::said::bar_has(None, 1.0);
+            surfaces::island::glass::bar_pill_is(None);
             return widget::Space::new().width(0).height(0).into();
         }
+        // Resolve scrolled preview override (cleared automatically if disabled)
+        let scrolled_view = self.island_view.filter(|&v| match v {
+            "live" => s.config.island_modules.media,
+            "shelf" => s.config.island_modules.shelf,
+            "focus" => s.config.island_modules.focus,
+            "mirror" => s.config.island_modules.mirror,
+            _ => false,
+        });
+        // All of it from here: nothing else is asked what is so now.
+        let held = Held::of(s.sv, s.media, s.island.clone(), scrolled_view).shown_in_the_bar();
+        let scrolled_view = held.chosen;
         if s.island_open {
+            surfaces::island::glass::pill_rests();
             // The island is the pill now; when it is gone, the pill is as it is.
             *self.pill_shift.borrow_mut() = PillShift::default();
             if s.config.island_max_orbs == 0 {
+                surfaces::island::glass::bar_pill_is(None);
                 return widget::Space::new().width(0).height(0).into();
             }
         }
@@ -1173,46 +1186,28 @@ impl Topbar {
         let eq_color = surfaces::island::media_ink(&pill_look, s.config.island_skin, glass);
         let dark = glass.map_or(dark, |g| g.dark());
 
-        let accent = pill_look.accent;
-        // The accent written with: on the glass, its variant for the glass's tone.
-        let ink = glass.map_or(accent, |g| g.accent_text(accent));
         let good = Color::from_rgb8(0x30, 0xD1, 0x58);
-        let amber = Color::from_rgb8(0xF5, 0x9E, 0x0B);
+        let amber = FOCUS_TODAY;
         // The green is written with: on the glass, as far as it reads there.
         let (good, amber) = if new_look {
             (glass.map_or(pill_look.success, |g| g.success()), pill_look.mark.focus)
         } else {
             (good, amber)
         };
-        // A dot and what is said beside it.
-        let (dot, dot_gap) = if new_look { (6.0, 8.0) } else { (7.0, 6.0) };
         let red = if new_look {
             pill_look.mark.recording
         } else if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
 
-        let now_unix = chrono::Utc::now().timestamp();
-        let rec_since = s.sv.sys.screenrec.or(s.sv.sys.voice);
-        let media_now = s.media.current();
-        let pomo_on = s.island.pomo_running;
-        let activity = s.island.activity.as_ref();
-
-        // Resolve scrolled preview override (cleared automatically if disabled)
-        let scrolled_view = self.island_view.filter(|&v| match v {
-            "live" => s.config.island_modules.media,
-            "shelf" => s.config.island_modules.shelf,
-            "focus" => s.config.island_modules.focus,
-            "mirror" => s.config.island_modules.mirror,
-            _ => false,
-        });
-        // Stopped: the pill goes back into the handle with what was playing,
-        // unless something else is to show in it.
-        let others = rec_since.is_some() || s.sv.sys.transcribing || activity.is_some() || scrolled_view.is_some() || pomo_on;
+        let pomo_on = held.pill.pomo_running;
+        // Nothing to show any more: the pill goes back into the handle with
+        // what it showed.
         let leaving = self.pill_shift.borrow_mut().leaving(
-            media_now,
-            others,
+            held.has().said().map(|says| says.goes_back().then(|| held.as_of_now())),
             self.animations && s.config.island_physics != IslandPhysics::Reduced,
         );
-        let media = media_now.or(leaving.as_ref());
+        let shrinking = leaving.is_some();
+        let has = leaving.as_ref().unwrap_or(&held).has();
+        let says = has.said();
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Primary {
@@ -1237,192 +1232,38 @@ impl Topbar {
                 .into()
         };
 
-        let (primary, inner, on_left, on_right): (Primary, Element<'a, Msg>, Msg, Msg) = if let Some(since) = rec_since {
-            let secs = (now_unix - since).max(0);
-            let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
-            let is_screen = s.sv.sys.screenrec.is_some();
-            let alpha = self.rec_dot_opacity();
-            let dot_color = Color { a: alpha, ..red };
-            let label_txt = if is_screen { "REC" } else { "Whisper" };
-            let el = row![
-                make_dot(dot, dot_color),
-                ui_text::emphasized(label_txt, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline(clock)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            let right_action = if is_screen { Msg::Press(Seg::ScreenRec) } else { Msg::Press(Seg::Voice) };
-            (Primary::Rec, el, Msg::OpenIslandTab("live"), right_action)
-        } else if s.sv.sys.transcribing {
-            let lead: Element<'a, Msg> = if new_look { right::sym("mic_fill", 11.0, fg) } else { make_dot(dot, ink) };
-            let el = row![
-                lead,
-                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Rec, el, Msg::OpenIslandTab("live"), Msg::VoiceCancel)
-        } else if let Some(act) = activity {
-            let lead = svg(glyphs::lume_logo(eq_color)).width(11).height(11);
-            let mut parts: Vec<Element<'a, Msg>> = vec![
-                lead.into(),
-                ui_text::emphasized(surfaces::island::truncate_chars(&act.title, 18), TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg))
-                    .into(),
-            ];
-            if !act.badge.is_empty() {
-                let (badge_bg, badge_ink) = match new_look {
-                    true => (pill_look.control.fill_2, fg),
-                    false => (Color { a: if dark { 0.18 } else { 0.12 }, ..accent }, if dark { Color::WHITE } else { ink }),
-                };
-                parts.push(
-                    container(
-                        ui_text::emphasized(surfaces::island::truncate_chars(&act.badge, 8), TextStyle::Footnote)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .class(cosmic::style::Text::Color(badge_ink)),
-                    )
-                    .padding([1, 6])
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(badge_bg.into()),
-                        border: Border { radius: 5.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })))
-                    .into(),
-                );
-            }
-            let el = row(parts).spacing(7).align_y(Alignment::Center).into();
-            (Primary::Activity, el, Msg::OpenIslandTab("live"), Msg::Noop)
-        } else if scrolled_view == Some("shelf") {
-            let n = s.island.shelf_count;
-            let cnt = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
-            let el = row![
-                right::sym("folder_open", 12.0, shelf_ink(new_look, fg)),
-                ui_text::emphasized("Shelf", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline(cnt)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Shelf, el, Msg::OpenIslandTab("shelf"), Msg::Noop)
-        } else if scrolled_view == Some("focus") {
-            let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
-            let el = row![
-                make_dot(dot, amber),
-                ui_text::emphasized("Focus", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::emphasized(clock, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::Noop)
-        } else if scrolled_view == Some("mirror") {
-            let el = row![
-                right::sym("picture_in_picture", 12.0, fg_muted),
-                ui_text::emphasized("Mirror", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline("Camera")
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Mirror, el, Msg::OpenIslandTab("mirror"), Msg::Noop)
-        } else if let Some(p) = media {
-            let raw = if p.title.trim().is_empty() { p.identity.trim() } else { p.title.trim() };
-            let title = surfaces::island::truncate_chars(raw, if is_compact { 12 } else { 17 });
-            let artist = if is_compact { String::new() } else { surfaces::island::truncate_chars(p.artist.trim(), 12) };
-            let eq = equalizer_bars(p.playing, self.animations, eq_color, 11.0);
-            let art_side = if is_compact { 16.0 } else { 19.0 };
-            let art_note = if is_compact { 9.0 } else { 10.0 };
-            let art_bg = pill_look.mark.music;
-            let art_radius = pill_t.art_radius;
-            let art = container(right::sym("music_note", art_note, Color::WHITE))
-                .width(art_side)
-                .height(art_side)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(art_bg.into()),
-                    border: Border { radius: art_radius.into(), ..Default::default() },
-                    ..Default::default()
-                })));
-            let mut label_parts: Vec<Element<'a, Msg>> = vec![
-                ui_text::emphasized(title, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg))
-                    .into(),
-            ];
-            if !artist.is_empty() {
-                label_parts.push(
-                    ui_text::subheadline(format!("· {artist}"))
-                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                        .class(cosmic::style::Text::Color(fg_muted))
-                        .into(),
-                );
-            }
-            let el = row![
-                art,
-                row(label_parts).spacing(5).align_y(Alignment::Center),
-                eq,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Media, el, Msg::OpenIslandTab("live"), Msg::MediaCmd(media::Command::PlayPause))
-        } else if scrolled_view == Some("live") {
-            let el = row![
-                right::sym("music_note", 11.5, fg_muted),
-                ui_text::emphasized("Now Playing", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Media, el, Msg::OpenIslandTab("live"), Msg::Noop)
-        } else if pomo_on {
-            let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
-            let el = row![
-                make_dot(dot, amber),
-                ui_text::emphasized("Focus", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::emphasized(clock, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::OpenIslandTab("focus"))
-        } else {
+        // What ended is as it was seen last: its light stays as bright.
+        let light = if shrinking { surfaces::island::said::of_the_bar().1 } else { self.rec_dot_opacity() };
+        surfaces::island::said::bar_has(scrolled_view, light);
+        let inks = Inks::of(&pill_look, eq_color, glass, dark, fg, fg_muted, red);
+        let (primary, on_left, on_right): (Primary, Msg, Msg) = match says {
+            Some(Said::Recording { screen, .. }) => (Primary::Rec, Msg::OpenIslandTab("live"), Msg::Press(if screen { Seg::ScreenRec } else { Seg::Voice })),
+            Some(Said::Transcribing) => (Primary::Rec, Msg::OpenIslandTab("live"), Msg::VoiceCancel),
+            Some(Said::Activity(_)) => (Primary::Activity, Msg::OpenIslandTab("live"), Msg::Noop),
+            Some(Said::Shelf(_)) => (Primary::Shelf, Msg::OpenIslandTab("shelf"), Msg::Noop),
+            Some(Said::Focus { chosen, .. }) => (Primary::Focus, Msg::OpenIslandTab("focus"), if chosen { Msg::Noop } else { Msg::OpenIslandTab("focus") }),
+            Some(Said::Mirror) => (Primary::Mirror, Msg::OpenIslandTab("mirror"), Msg::Noop),
+            Some(Said::Playing(_)) => (Primary::Media, Msg::OpenIslandTab("live"), Msg::MediaCmd(media::Command::PlayPause)),
+            Some(Said::Quiet) => (Primary::Media, Msg::OpenIslandTab("live"), Msg::Noop),
             // Ultra-minimalist iOS idle capsule: pure empty pill with no icon inside.
-            (Primary::Idle, widget::Space::new().width(0).height(0).into(), Msg::Press(Seg::Island), Msg::Noop)
+            None => (Primary::Idle, Msg::Press(Seg::Island), Msg::Noop),
+        };
+        // What a recording's press would stop has stopped: it would start another.
+        let on_right = if shrinking && primary != Primary::Media { Msg::Noop } else { on_right };
+        // Playing, or what the pill goes back with.
+        let media = held.media.as_ref().or(has.media.filter(|_| primary == Primary::Media));
+        let inner: Element<'a, Msg> = match says {
+            Some(says) => surfaces::island::said::drawn(says, inks, How { compact: is_compact, animated: self.animations }),
+            None => widget::Space::new().width(0).height(0).into(),
         };
 
         let is_idle = primary == Primary::Idle;
-        let shrinking = media_now.is_none() && leaving.is_some() && primary == Primary::Media;
-        let grow_at = self.pill_shift.borrow_mut().shown(is_idle, primary == Primary::Media, media_now.is_some(), Instant::now());
-        if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {
+        if is_idle {
+            surfaces::island::glass::pill_rests();
+        }
+        let grow_at = self.pill_shift.borrow_mut().shown(is_idle, Instant::now());
+        let hides_idle = s.config.island_auto_hide_idle || style == IslandStyle::Hidden;
+        if is_idle && hides_idle {
             return widget::Space::new().width(0).height(0).into();
         }
 
@@ -1438,22 +1279,10 @@ impl Topbar {
             })
             .unwrap_or(0.0);
 
-        let base_pill_h = if is_notch {
-            32.0
-        } else if is_compact {
-            26.0
-        } else {
-            ISLAND_H
-        };
-        let pill_h = (base_pill_h + 2.2 * absorb_swell).clamp(8.0, 34.0);
+        let pill_h = (surfaces::island::said::pill_h(style) + 2.2 * absorb_swell).clamp(8.0, 34.0);
         let extra_pad = (7.5 * absorb_swell).max(0.0);
-        let pad_x = if is_compact {
-            (8.0 + extra_pad, 9.0 + extra_pad)
-        } else if is_notch {
-            (13.0 + extra_pad, 14.0 + extra_pad)
-        } else {
-            (9.0 + extra_pad, 11.0 + extra_pad)
-        };
+        let pads = surfaces::island::said::pads(style);
+        let pad_x = (pads.0 + extra_pad, pads.1 + extra_pad);
 
         let pill_edge = if absorb_swell > 0.02 {
             let boost = 0.16 * absorb_swell;
@@ -1524,6 +1353,8 @@ impl Topbar {
                 notch: is_notch,
                 grow_at,
                 leaving: shrinking,
+                // With no handle after it, no closer to the pill for that.
+                gone_w: if hides_idle { crate::idle_pill::widths(is_notch).0 } else { crate::idle_pill::widths(is_notch).1 },
                 animated: self.animations && s.config.island_physics != IslandPhysics::Reduced,
                 physics: s.config.island_physics,
                 on_gone: Msg::PillGone,
@@ -1564,25 +1395,19 @@ impl Topbar {
             return main_pill;
         }
 
-        let buds_pct: Option<i32> = if s.sv.buds.connected {
-            let l = s.sv.buds.left;
-            let r = s.sv.buds.right;
-            match (l >= 0, r >= 0) {
-                (true, true) => Some((l + r) / 2),
-                (true, false) => Some(l),
-                (false, true) => Some(r),
-                (false, false) => None,
-            }
-        } else {
-            None
-        };
+        let buds_pct: Option<i32> = held.buds.and_then(|(l, r)| match (l >= 0, r >= 0) {
+            (true, true) => Some((l + r) / 2),
+            (true, false) => Some(l),
+            (false, true) => Some(r),
+            (false, false) => None,
+        });
 
         let is_orb_active = |k: OrbKind| -> bool {
             match k {
                 OrbKind::Media => media.is_some() && primary != Primary::Media,
                 OrbKind::Focus => pomo_on && primary != Primary::Focus,
-                OrbKind::Shelf => s.island.shelf_count > 0 && primary != Primary::Shelf,
-                OrbKind::Buds => s.sv.buds.connected,
+                OrbKind::Shelf => held.pill.shelf_count > 0 && primary != Primary::Shelf,
+                OrbKind::Buds => held.buds.is_some(),
             }
         };
 
@@ -1604,7 +1429,7 @@ impl Topbar {
             _ => None,
         };
 
-        let build_orb = |kind: OrbKind| -> Element<'a, Msg> {
+        let build_orb = |kind: OrbKind, right: bool| -> Element<'a, Msg> {
             let is_dragged = dragging_orb == Some(kind);
             let orb_edge = if is_dragged {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.42)
@@ -1617,11 +1442,10 @@ impl Topbar {
                     equalizer_bars(playing, self.animations, eq_color, 10.0)
                 }
                 OrbKind::Focus => {
-                    let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
+                    let clock = format!("{:02}:{:02}", held.pill.pomo_secs / 60, held.pill.pomo_secs % 60);
                     row![
                         make_dot(6.5, amber),
-                        ui_text::emphasized(clock, TextStyle::Footnote)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        surfaces::island::said::figures(clock, TextStyle::Footnote, true)
                             .class(cosmic::style::Text::Color(fg)),
                     ]
                     .spacing(5)
@@ -1631,7 +1455,7 @@ impl Topbar {
                 OrbKind::Shelf => {
                     row![
                         right::sym("folder_open", 11.0, shelf_ink(new_look, fg)),
-                        ui_text::emphasized(s.island.shelf_count.to_string(), TextStyle::Footnote)
+                        ui_text::emphasized(held.pill.shelf_count.to_string(), TextStyle::Footnote)
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
                             .class(cosmic::style::Text::Color(fg)),
                     ]
@@ -1643,8 +1467,7 @@ impl Topbar {
                     let pct_txt = buds_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "Buds".to_string());
                     row![
                         right::sym("headphones", 11.5, good),
-                        ui_text::emphasized(pct_txt, TextStyle::Footnote)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        surfaces::island::said::figures(pct_txt, TextStyle::Footnote, true)
                             .class(cosmic::style::Text::Color(good)),
                     ]
                     .spacing(4)
@@ -1706,11 +1529,7 @@ impl Topbar {
             if kind == OrbKind::Media {
                 area = area.on_right_press(Msg::MediaCmd(media::Command::PlayPause));
             }
-            let hit = bar_hit(area);
-            match s.island_morph {
-                Some(morph) => surfaces::island::beside(hit, morph),
-                None => hit,
-            }
+            surfaces::island::beside(bar_hit(area), s.island_morph, right)
         };
 
         // Left orbs: inside-out order means index 0 sits right next to the pill,
@@ -1718,13 +1537,13 @@ impl Topbar {
         let mut cluster: Vec<Element<'a, Msg>> = Vec::new();
         for kind in layout.left_items().into_iter().rev() {
             if allowed.contains(&kind) {
-                cluster.push(build_orb(kind));
+                cluster.push(build_orb(kind, false));
             }
         }
         cluster.push(main_pill);
         for kind in layout.right_items() {
             if allowed.contains(&kind) {
-                cluster.push(build_orb(kind));
+                cluster.push(build_orb(kind, true));
             }
         }
 
@@ -2784,9 +2603,12 @@ impl Measures {
     }
 }
 
+/// A focus session's dot, in today's look.
+pub(crate) const FOCUS_TODAY: Color = Color::from_rgb8(0xF5, 0x9E, 0x0B);
+
 /// The shelf's folder, on its orb and in the island's pill. In the new look it
 /// is of the words' own ink: today's light blue is 1.7:1 on a light pill.
-fn shelf_ink(new_look: bool, fg: Color) -> Color {
+pub(crate) fn shelf_ink(new_look: bool, fg: Color) -> Color {
     if new_look { fg } else { Color::from_rgb8(0x60, 0xA5, 0xFA) }
 }
 
@@ -3824,7 +3646,7 @@ mod tests {
     #[test]
     fn the_island_s_pill_takes_nothing_of_the_bar_s_look() {
         let code = include_str!("topbar.rs");
-        let pill = code.split("\n    fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
+        let pill = code.split("\n    pub(crate) fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
         assert!(pill.contains("let pill_look = s.base_look;"));
         for of_the_bar in ["s.look", "s.off", "s.mark", "s.least"] {
             assert!(!pill.contains(of_the_bar), "{of_the_bar}");
@@ -3840,21 +3662,21 @@ mod tests {
             assert_eq!((shelf_ink(true, fg), shelf_ink(false, fg)), (fg, blue));
         }
         // Both places ask for it: the blue is written once, in `shelf_ink`.
+        // The orb's is here, the pill's is in `said.rs`.
         let code = include_str!("topbar.rs").split("\nmod tests {").next().unwrap();
-        assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (1, 2));
+        for (code, blues) in [(code, 1), (include_str!("surfaces/island/said.rs"), 0)] {
+            assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (blues, 1));
+        }
     }
 
-    /// One build of the pill: what plays, whether anything else is to show,
-    /// and what the bar then shows (the order of `dynamic_island`: a
-    /// recording, an activity or a scrolled view before media, a focus timer
-    /// after it). What it shows, and whether it shrinks into the handle.
-    fn build(shift: &mut PillShift<String>, playing: Option<&str>, before: bool, focus: bool) -> (&'static str, bool) {
-        let playing = playing.map(str::to_string);
-        let leaving = shift.leaving(playing.as_ref(), before || focus, true);
-        let media = playing.is_some() || leaving.is_some();
-        let shows = if before { "other" } else if media { "media" } else if focus { "focus" } else { "idle" };
-        shift.shown(shows == "idle", shows == "media", playing.is_some(), Instant::now());
-        (shows, shows == "media" && playing.is_none())
+    /// One build of the pill: what there is to show, and whether the pill goes
+    /// back into the handle with it. What the bar then shows, and whether it
+    /// shrinks into the handle.
+    fn build(shift: &mut PillShift<&'static str>, shows: Option<(&'static str, bool)>) -> (&'static str, bool) {
+        let leaving = shift.leaving(shows.map(|(says, back)| back.then_some(says)), true);
+        let says = shows.map(|(says, _)| says).or(leaving);
+        shift.shown(says.is_none(), Instant::now());
+        (says.unwrap_or("idle"), leaving.is_some())
     }
 
     /// Today's bar keeps every distance and colour it had when they were
@@ -3891,55 +3713,58 @@ mod tests {
     }
 
     #[test]
-    fn media_stopping_alone_goes_back_into_the_handle_and_is_gone_after() {
-        let mut shift = PillShift::default();
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false));
-        assert_eq!(build(&mut shift, Some("song"), false, false), ("media", false));
-        assert_eq!(build(&mut shift, None, false, false), ("media", true), "shrinks with the song");
-        assert_eq!(build(&mut shift, None, false, false), ("media", true));
-        shift.leaving = None; // Msg::PillGone
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false));
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false), "and stays gone");
-    }
-
-    #[test]
-    fn media_stopping_under_a_focus_timer_hands_the_pill_over_at_once() {
-        let mut shift = PillShift::default();
-        assert_eq!(build(&mut shift, Some("song"), false, true), ("media", false));
-        // No shrinking into the empty handle to jump to the timer after.
-        assert_eq!(build(&mut shift, None, false, true), ("focus", false));
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false), "no song back when the timer ends");
-    }
-
-    #[test]
-    fn something_else_coming_while_it_shrinks_ends_the_shrink_for_good() {
-        for other_from_the_start in [false, true] {
+    fn what_ends_alone_goes_back_into_the_handle_and_is_gone_after() {
+        for says in ["song", "focus", "recording", "activity"] {
             let mut shift = PillShift::default();
-            build(&mut shift, Some("song"), false, false);
-            if other_from_the_start {
-                // A recording starts as the song stops.
-                assert_eq!(build(&mut shift, None, true, false), ("other", false));
-            } else {
-                assert_eq!(build(&mut shift, None, false, false), ("media", true));
-                // A recording, an activity or a scroll takes the pill halfway.
-                assert_eq!(build(&mut shift, None, true, false), ("other", false));
-            }
-            assert!(shift.leaving.is_none());
-            // Long after, it ends: the old song is not raised from the dead.
-            assert_eq!(build(&mut shift, None, false, false), ("idle", false));
-            assert_eq!(build(&mut shift, None, false, true), ("focus", false));
+            assert_eq!(build(&mut shift, None), ("idle", false));
+            assert_eq!(build(&mut shift, Some((says, true))), (says, false));
+            assert_eq!(build(&mut shift, None), (says, true), "shrinks with it");
+            assert_eq!(build(&mut shift, None), (says, true));
+            shift.leaving = None; // Msg::PillGone
+            assert_eq!(build(&mut shift, None), ("idle", false));
+            assert_eq!(build(&mut shift, None), ("idle", false), "and stays gone");
         }
+    }
+
+    /// No shrinking into the empty handle to jump to what is there after.
+    #[test]
+    fn what_ends_with_more_to_show_hands_the_pill_over_at_once() {
+        let mut shift = PillShift::default();
+        assert_eq!(build(&mut shift, Some(("song", true))), ("song", false));
+        assert_eq!(build(&mut shift, Some(("focus", true))), ("focus", false));
+        assert_eq!(build(&mut shift, None), ("focus", true), "the timer goes back, not the song");
+        // Something comes halfway, and ends: the old one is not raised from the dead.
+        assert_eq!(build(&mut shift, Some(("recording", true))), ("recording", false));
+        assert!(shift.leaving.is_none());
+        assert_eq!(build(&mut shift, None), ("recording", true));
+    }
+
+    /// A tab looked at by the wheel is no thing that ends.
+    #[test]
+    fn a_tab_chosen_by_the_wheel_is_gone_at_once() {
+        let mut shift = PillShift::default();
+        assert_eq!(build(&mut shift, Some(("song", true))), ("song", false));
+        assert_eq!(build(&mut shift, Some(("shelf", false))), ("shelf", false));
+        assert_eq!(build(&mut shift, None), ("idle", false));
+    }
+
+    #[test]
+    fn nothing_goes_back_with_the_animations_off() {
+        let mut shift = PillShift::default();
+        shift.leaving(Some(Some("song")), false);
+        assert_eq!(shift.leaving(None, false), None);
+        assert_eq!(shift.leaving(None, true), None, "nor once they are on");
     }
 
     #[test]
     fn a_new_pill_grows_for_a_moment_only() {
-        let mut shift: PillShift<String> = PillShift::default();
+        let mut shift: PillShift<()> = PillShift::default();
         let t0 = Instant::now();
-        assert_eq!(shift.shown(true, false, false, t0), None);
-        assert_eq!(shift.shown(false, true, true, t0), Some(t0));
+        assert_eq!(shift.shown(true, t0), None);
+        assert_eq!(shift.shown(false, t0), Some(t0));
         let later = t0 + surfaces::island::GROWS_FOR;
-        assert_eq!(shift.shown(false, true, true, later - Duration::from_millis(1)), Some(t0));
-        assert_eq!(shift.shown(false, true, true, later), None, "a display built after it is there at once");
+        assert_eq!(shift.shown(false, later - Duration::from_millis(1)), Some(t0));
+        assert_eq!(shift.shown(false, later), None, "a display built after it is there at once");
     }
 
     fn tray_item(service: &str, path: &str) -> tray::Item {

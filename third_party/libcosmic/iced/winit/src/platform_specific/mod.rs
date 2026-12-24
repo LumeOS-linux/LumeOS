@@ -176,12 +176,18 @@ impl PlatformSpecific {
     #[cfg(wayland_platform)]
     pub(crate) fn set_lens(
         &mut self,
-        id: window::Id,
-        lens: Option<iced_runtime::platform_specific::wayland::lens::Lens>,
+        drawn: iced_runtime::platform_specific::wayland::lens::Drawn,
     ) {
+        let (id, lens) = (drawn.id, drawn.lens);
         if !wayland::motion::is_lens_supported()
             || (lens.is_none() && !self.wayland.motions.contains_key(&id))
         {
+            return;
+        }
+        if self.wayland.trade.said(
+            self.wayland.motions.entry(id).or_default(),
+            &drawn,
+        ) {
             return;
         }
         let _ = self.wayland.motions.entry(id).or_default().set_lens(lens);
@@ -190,6 +196,7 @@ impl PlatformSpecific {
     /// lume: the program closes a window, a popup or a layer surface.
     #[cfg(wayland_platform)]
     pub(crate) fn window_closed(&mut self, id: window::Id) {
+        self.wayland.trade.forget(id);
         wayland::motion::window_closed(&mut self.wayland.motions, id);
     }
 
@@ -233,6 +240,17 @@ impl PlatformSpecific {
             && let Some(motions) = self.wayland.motions.get_mut(&id)
         {
             motions.before_frame(&surface, size);
+
+            // Both at once, and nothing else between the two.
+            if self.wayland.trade.before_frame(
+                &mut self.wayland.motions,
+                id,
+                &surface,
+                size,
+            ) && let Some(conn) = self.wayland.conn()
+            {
+                _ = conn.flush();
+            }
         }
     }
 

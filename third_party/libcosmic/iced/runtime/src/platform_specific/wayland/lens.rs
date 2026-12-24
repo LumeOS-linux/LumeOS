@@ -10,6 +10,10 @@
 //! The compositor captures and blurs what is behind the lens's `area` (which
 //! should stay put while the shape moves inside it: then nothing is captured
 //! again) and draws the lens in the shape of `rect`, with corners of `radius`.
+//!
+//! Of two windows of the program one over the other, one can take the lens of
+//! the other's place: each says so ([`trade`]) as it draws, and both changes go
+//! together. Two lenses, one over the other, are not the colour of one.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,17 +57,38 @@ pub fn set_supported(supported: bool) {
     SUPPORTED.store(supported, Ordering::Relaxed);
 }
 
+/// What a window said of its lens as it was drawn.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drawn {
+    pub id: Id,
+    pub lens: Option<Lens>,
+    /// Its change, if any, waits for another window's ([`trade`]).
+    pub trades: bool,
+}
+
 thread_local! {
     /// The window being drawn, and the lens it said it has so far.
-    static DRAWING: RefCell<Option<(Id, Option<Lens>)>> = const { RefCell::new(None) };
+    static DRAWING: RefCell<Option<Drawn>> = const { RefCell::new(None) };
 }
 
 /// The lens of the window being drawn: the last one said during a draw is
 /// the one it has. Outside of a draw it does nothing.
 pub fn set(lens: Lens) {
     DRAWING.with_borrow_mut(|drawing| {
-        if let Some((_, now)) = drawing.as_mut() {
-            *now = Some(lens);
+        if let Some(drawn) = drawing.as_mut() {
+            drawn.lens = Some(lens);
+        }
+    });
+}
+
+/// The window being drawn gives its lens up, or takes one, together with
+/// another that says so too: until that one is drawn it stays as it is. Said on
+/// every draw until then; one that is not said any more goes by itself.
+pub fn trade() {
+    DRAWING.with_borrow_mut(|drawing| {
+        if let Some(drawn) = drawing.as_mut() {
+            drawn.trades = true;
         }
     });
 }
@@ -71,12 +96,12 @@ pub fn set(lens: Lens) {
 /// The platform starts drawing `id`: it has no lens unless one is said.
 #[doc(hidden)]
 pub fn begin(id: Id) {
-    DRAWING.with_borrow_mut(|drawing| *drawing = Some((id, None)));
+    DRAWING.with_borrow_mut(|drawing| *drawing = Some(Drawn { id, lens: None, trades: false }));
 }
 
 /// The platform is done drawing: the window it drew and its lens.
 #[doc(hidden)]
-pub fn end() -> Option<(Id, Option<Lens>)> {
+pub fn end() -> Option<Drawn> {
     DRAWING.with_borrow_mut(Option::take)
 }
 
@@ -95,10 +120,13 @@ mod tests {
         assert_eq!(end(), None, "outside of a draw: nothing");
         let id = Id::unique();
         begin(id);
-        assert_eq!(end(), Some((id, None)));
+        assert_eq!(end(), Some(Drawn { id, lens: None, trades: false }));
         begin(id);
         set(lens(1.0));
         set(lens(2.0));
-        assert_eq!(end(), Some((id, Some(lens(2.0)))));
+        assert_eq!(end(), Some(Drawn { id, lens: Some(lens(2.0)), trades: false }));
+        begin(id);
+        trade();
+        assert_eq!(end(), Some(Drawn { id, lens: None, trades: true }));
     }
 }
