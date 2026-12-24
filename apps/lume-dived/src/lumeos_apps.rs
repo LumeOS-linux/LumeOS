@@ -242,6 +242,7 @@ enum Keyboard {
 impl Keyboard {
     fn after(self, op: &DiveInputOp, said: &str) -> Self {
         match op {
+            DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } if is_a_piece_of_text(said) => Self::Text,
             DiveInputOp::PointerClick { button: DiveMouseButton::Left, count, .. } => match (after_button(said), search_field(said)) {
                 // The menu may be open, and this the one in it.
                 (Some(Self::NewTab), _) if self == Self::Unsure => self,
@@ -253,7 +254,7 @@ impl Keyboard {
                 // The button that opens the search also closes it.
                 (None, Some(_)) if self.in_a_field() && has_word(said, &BUTTON) => Self::Unsure,
                 (None, Some(field)) => field,
-                (None, None) if is_in_the_text(said) || is_the_page(said) => Self::Text,
+                (None, None) if is_a_place_of_the_text(said) || is_in_the_text(said) || is_the_page(said) => Self::Text,
                 _ => Self::Unsure,
             },
             DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Self::Text,
@@ -342,6 +343,7 @@ fn is_no_file(said: &str) -> bool {
     left.is_empty() || left.iter().all(|word| word.chars().all(|c| c.is_ascii_digit())) || known(&name) || saves(said) || is_a_tab_beside(said) || search_field(said).is_some()
         || left.iter().all(|word| OF_THE_TEXT.contains(word))
         || has_word(said, &["pasta", "folder", "titulo", "title"])
+        || is_a_place_of_the_text(said)
 }
 
 /// The button that saves, and not one that asks for a name first.
@@ -409,6 +411,29 @@ const OF_THE_TEXT: [&str; 34] = [
     "texto", "text", "linha", "line", "area", "editor", "edicao", "editing", "corpo", "body", "conteudo", "content", "pagina", "page", "cursor", "documento", "document", "janela", "campo", "field",
     "palavra", "word", "paragrafo", "paragraph", "primeira", "segunda", "ultima", "fim", "inicio", "comeco", "meio", "principal", "main", "folha",
 ];
+
+/// Where a file is listed, in the words of whoever clicks on one.
+const LISTS: [&str; 11] = ["lateral", "sidebar", "lista", "list", "recente", "recentes", "recent", "recents", "aba", "tab", "guia"];
+
+/// Whether `said` begins as a piece of the text, whatever else it says: "a palavra erro", "o parágrafo sobre custos". Not with the
+/// ending of a file, nor in a list of them.
+fn is_a_piece_of_text(said: &str) -> bool {
+    const PIECES: [&str; 11] = ["palavra", "word", "linha", "line", "paragrafo", "paragraph", "trecho", "passage", "excerpt", "frase", "sentence"];
+    // Of its menu: "Word Wrap", "Line Numbers".
+    const OF_A_BUTTON: [&str; 6] = ["wrap", "numbers", "numeros", "highlight", "atual", "current"];
+    let begins = words_of_button(said).first().is_some_and(|word| PIECES.contains(&word.as_str()));
+    begins && !said.contains('\u{d7}') && files_in(said).next().is_none() && !has_word(said, &LISTS) && !has_word(said, &OF_A_BUTTON)
+}
+
+/// The same, for any place of the text: "o final do texto", "a área vazia do editor", "a terceira linha".
+fn is_a_place_of_the_text(said: &str) -> bool {
+    const PLACES: [&str; 18] = [
+        "final", "fim", "end", "comeco", "inicio", "beginning", "vazio", "vazia", "empty", "branco", "blank", "trecho", "passage", "excerpt", "frase", "sentence", "paragrafo", "paragraph",
+    ];
+    const OTHER: [&str; 13] = ["botao", "button", "icone", "icon", "menu", "titulo", "title", "barra", "bar", "fechar", "close", "pasta", "folder"];
+    let is = is_in_the_text(said) || is_the_page(said) || has_word(said, &PLACES) && !has_word(said, &OTHER);
+    is_a_piece_of_text(said) || is && !said.contains('\u{d7}') && files_in(said).next().is_none() && !has_word(said, &LISTS)
+}
 
 /// Whether the model calls what it clicks on the page of the editor, where the text is.
 fn is_the_page(said: &str) -> bool {
@@ -724,7 +749,7 @@ fn acts_without_the_keyboard(op: &DiveInputOp) -> bool {
 
 /// Whether `op` clicks somewhere else than in the text, where a second click selects a word.
 fn clicks_beside(op: &DiveInputOp, said: &str) -> bool {
-    clicks(op) && !said.trim().is_empty() && !is_in_the_text(said) && !is_the_page(said)
+    clicks(op) && !said.trim().is_empty() && !is_in_the_text(said) && !is_the_page(said) && !is_a_place_of_the_text(said)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2416,6 +2441,23 @@ mod tests {
         assert_eq!(opened_in_the_editor("lume-edit", &[]), Some(vec![]));
         for (bin, given) in [("gio", args(&["launch", "/usr/share/applications/org.gnome.Loupe.desktop", "/x/a.png"])), ("lume-files", args(&["/x"])), ("firefox", vec![])] {
             assert_eq!(opened_in_the_editor(bin, &given), None, "{bin}");
+        }
+    }
+
+    /// Whatever else the words say, a place of the text is no file, and nobody waits for one.
+    #[test]
+    fn a_place_of_the_text_is_no_file_whatever_else_is_said_of_it() {
+        for place in [
+            "a palavra erro", "a palavra ok", "a palavra busca", "a palavra salvar", "linha 3", "a terceira linha", "o final do texto", "o fim", "o começo", "área em branco", "área vazia do editor", "a área de texto",
+            "conteúdo do arquivo", "o texto do arquivo", "o parágrafo sobre custos", "o trecho sobre custos", "a frase da introdução", "texto 'olá mundo'", "end of the text", "the word error", "o corpo da nota",
+        ] {
+            assert!(is_a_place_of_the_text(place) && !names_a_file(place) && Keyboard::Unsure.after(&press(LEFT, 1), place) == Keyboard::Text, "{place}");
+        }
+        for file in ["dados.csv", "o texto de dados.csv", "o conteúdo na lateral", "a linha dos recentes", "a aba texto", "o texto da lista", "o arquivo texto"] {
+            assert!(!is_a_place_of_the_text(file) || says_a_file(file), "{file}");
+        }
+        for button in ["Word Wrap", "Wrap Text", "Show Line Numbers", "Highlight Current Line", "um botão no texto", "a barra do editor", "o título notas.txt", "a pasta final"] {
+            assert!(!is_a_place_of_the_text(button), "{button}");
         }
     }
 
