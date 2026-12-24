@@ -1059,7 +1059,7 @@ pub(crate) mod tests {
             ("lines-redone", vec![refused, done, &["type \"oi\""], done], 1, true),
         ] {
             let (_cli, mind) = writes(name, &replies, false);
-            let (shared, seen, task) = turn_of(name, mind).await;
+            let (shared, seen, task) = turn_of(name, "desenha", mind).await;
             let mut events = shared.lock().await.events_tx.subscribe();
             tokio::time::timeout(Duration::from_secs(30), task).await.expect("it ends").unwrap();
             assert_eq!(sent(&seen).len(), inputs, "{name}");
