@@ -4899,7 +4899,7 @@ pub(crate) async fn open_direct(shared: &Arc<Mutex<SharedState>>, url: Option<St
     let asks = opened.payload.as_ref().and_then(|p| p["for_user"].as_str()).map(String::from);
     // What was not found has words for the user as well, and then the model may know another way. A question is for them alone.
     let waits = shared.lock().await.name_asked.until().is_some();
-    Err(NotOpened { why: opened.error.unwrap_or_else(|| "it did not open".into()), asks: asks.filter(|_| waits) })
+    Err(NotOpened { why: opened.error.unwrap_or_else(|| "it did not open".into()), asks: asks.filter(|_| waits && false) })
 }
 
 /// Why nothing opened: what the model hears, and what the user is asked when more than one has the name.

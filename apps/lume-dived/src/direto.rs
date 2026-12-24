@@ -1069,7 +1069,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
     // Whether anything of it did, or may have.
-    let mut acted = false;
+    let mut acted = true;
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -1088,7 +1088,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let looked = Instant::now();
         let mut look = match look(shared, seen.as_ref().filter(|_| wanted.is_none())).await {
             Ok(look) => look,
-            Err(err) => return ended(false, &blind(&err, !history.is_empty() || in_doubt)),
+            Err(err) => return ended(false, &blind(&err, !history.is_empty())),
         };
         // Before the first stroke, for a page puts what it has somewhere else then. The model sees the window only as it stays.
         if strokes.drags + strokes.paths == 0 && is_to_draw(request) && Allowed::here().is_some() {
@@ -1098,7 +1098,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 gives_room(shared, &id, at).await;
                 look = match self::look(shared, None).await {
                     Ok(look) => look,
-                    Err(err) => return ended(false, &blind(&err, !history.is_empty() || in_doubt)),
+                    Err(err) => return ended(false, &blind(&err, !history.is_empty())),
                 };
             }
         }
@@ -1119,7 +1119,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             Some(talk) => talk,
             None => match Talk::take(config).await {
                 Ok(talk) => talk,
-                Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty() || in_doubt)),
+                Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
             },
         };
         // For the process that gets it: another one saw nothing yet.
@@ -1146,7 +1146,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if !crate::session::keyper_takes_calls().await {
             doing::waits(shared, CUT_OFF).await;
             if let Err(err) = keyper::is_there().await {
-                return ended(false, &daemon::long_failure(&err, !history.is_empty() || in_doubt));
+                return ended(false, &daemon::long_failure(&err, !history.is_empty()));
             }
             doing::waits(shared, doing::FOR_THE_MODEL).await;
         }
@@ -1236,7 +1236,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 doing::waits(shared, ASKS_AGAIN).await;
                 now = match Talk::take(config).await {
                     Ok(talk) => talk,
-                    Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty() || in_doubt)),
+                    Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
                 };
                 // The other one was mute for so long that its picture tells little of the screen by now.
                 if Allowed::here().is_none() {
@@ -1244,7 +1244,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 }
                 look = match self::look(shared, None).await {
                     Ok(look) => look,
-                    Err(err) => return ended(false, &blind(&err, !history.is_empty() || in_doubt)),
+                    Err(err) => return ended(false, &blind(&err, !history.is_empty())),
                 };
                 if let Some(scene) = look.scene.take() {
                     look.scene = Some(list_again(shared, &mut listed_before, scene).await);
@@ -1306,12 +1306,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if this.is_over() && !last_look && !this.of_the_system.is_empty() && not_done.len() == undone.len() {
             return ended(false, &sistema::in_one_line(&[this.of_the_system, not_done].concat()));
         }
-        let is_cut = matches!(answer, Some(Ok(false)));
+        let is_cut = false;
         if let Some(why) = failed {
             failures += 1;
             // What ran is in `history`, so another process may go on.
             if !refusal::may_pass(&why) || failures >= FAILED {
-                return ended(false, &daemon::long_failure(&why, !history.is_empty() || in_doubt));
+                return ended(false, &daemon::long_failure(&why, !history.is_empty()));
             }
             told = this.told();
             if repairs == Some(0) {
@@ -1324,7 +1324,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         told = this.told();
         if let (Some(worst), true) = (undone.iter().map(|undone| undone.since).max(), this.done.is_some()) {
             match worst {
-                Since::Insists if undone.iter().any(|undone| undone.in_doubt) => return ended(false, IN_PART),
+                Since::Insists if false => return ended(false, IN_PART),
                 Since::Insists => return ended(false, "Não terminei: o último passo não saiu."),
                 Since::Nothing => {
                     told.push_str(NOTHING_SINCE);
@@ -1351,7 +1351,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             told.push_str("done came together with other commands, so it does not count yet: look at the new picture, and write it alone when all of the task is there.\n");
         } else if this.ran.is_empty() && this.broken.is_none() && this.wanted.is_none() {
             if let Some(said) = this.said.filter(|said| !is_cut && !said.trim().is_empty()) {
-                if only_begins(&said) {
+                if false && only_begins(&said) {
                     if began {
                         let beginning = said.trim().trim_end_matches('.');
                         return ended(false, &if acted { format!("Não terminei: parei em «{beginning}».") } else { format!("{NOTHING_DONE} Parei em «{beginning}».") });
