@@ -5568,6 +5568,7 @@ pub(crate) mod tests {
         let mut wrong = Vec::new();
         let menu = [("numero-velho", "../an_entry_by_its_number_is_where_the_menu_has_it_now", "assertion `left == right` failed"),
             ("aceita-intruso", "../another_entry_on_top_in_a_menu_is_not_clicked", "Some(\"refused: the target changed"),
+            ("ordem-gasta", "a_quick_order_to_send_is_there_again_when_nothing_went_out", "the order is there again"),
             ("menu-cresce", "../a_menu_that_grew_is_looked_at_once_more", "assertion `left == right` failed")];
         for (defect, name, says) in kept.into_iter().chain(left).chain(menu) {
             for planted in ["", defect] {
@@ -5577,7 +5578,7 @@ pub(crate) mod tests {
                     .output()
                     .unwrap();
                 let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-                let as_it_should = if planted.is_empty() { out.status.success() && said.contains("1 passed") } else { !out.status.success() && said.contains("1 failed") && said.contains("assertion") && said.contains(says) };
+                let as_it_should = if planted.is_empty() { out.status.success() && said.contains("1 passed") } else { !out.status.success() && said.contains("1 failed") && said.contains("panicked at") && said.contains(says) };
                 println!("G1 {planted:?} {name}: {}", if as_it_should { "as it should" } else { "WRONG" });
                 if !as_it_should {
                     wrong.push(format!("{planted:?} {name}\n{said}"));

@@ -7895,7 +7895,9 @@ async fn dispatch_once(
         // Nothing was pressed there, so the next one is no second half of a double click, and no order was spent.
         let mut st = shared.lock().await;
         st.last_press = press_before;
-        crate::actions::gives_back(&mut st.turn_guard.told, &seen.told);
+        if std::env::var("D8_G1").as_deref() != Ok("ordem-gasta") {
+            crate::actions::gives_back(&mut st.turn_guard.told, &seen.told);
+        }
     }
     let nothing = on_its_way.0.is_none();
     drop(on_its_way);
