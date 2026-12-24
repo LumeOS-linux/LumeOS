@@ -7301,6 +7301,8 @@ pub(crate) mod tests {
 
     mod esc_anywhere;
 
+    mod stop_button;
+
     mod outside;
 
     mod another_comp;
