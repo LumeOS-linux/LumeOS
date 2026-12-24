@@ -1,0 +1,12 @@
+[package]
+name = "lume-dive-lines"
+description = "Reads the commands that a model writes as lines of text, while they come"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later AND MIT"
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+lume-dive-core = { path = "../lume-dive-core" }

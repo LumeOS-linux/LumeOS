@@ -12,6 +12,7 @@ members = [
     "crates/plume-core",
     "crates/lume-a11y",
     "crates/lume-dive-core",
+    "crates/lume-dive-lines",
     "apps/lume-bar",
     "apps/lume-calc",
     "apps/lume-desktop",

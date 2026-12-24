@@ -5673,6 +5673,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-dive-lines"
+version = "0.1.0"
+dependencies = [
+ "lume-dive-core",
+ "serde_json",
+]
+
+[[package]]
 name = "lume-dived"
 version = "0.1.0"
 dependencies = [
