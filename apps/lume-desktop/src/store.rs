@@ -38,7 +38,8 @@ pub struct Store {
     /// The file was there and could not be read: it is not written over.
     #[serde(skip)]
     pub unreadable: bool,
-    /// The same of the routines' own file.
+    /// The same of the routines' own file, or it was not read: in today's look
+    /// they are not shown.
     #[serde(skip)]
     pub routines_unreadable: bool,
 }
@@ -197,7 +198,8 @@ fn routines_of(path: &std::path::Path) -> PathBuf {
 impl Store {
     pub fn load() -> Store {
         let path = path();
-        Store::load_from(&path).with_routines(&routines_of(&path))
+        let store = Store::load_from(&path);
+        if crate::nevoa::on() { store.with_routines(&routines_of(&path)) } else { Store { routines_unreadable: true, ..store } }
     }
 
     /// No file: nothing kept yet. A file that cannot be read: nothing kept,
@@ -270,7 +272,13 @@ impl Store {
         let of = |m: &Monitor| m.widgets.iter().filter(|w| w.kind == Kind::Routines).copied().collect::<Vec<_>>();
         let monitors: BTreeMap<String, Vec<Placed>> =
             self.monitors.iter().map(|(key, m)| (key.clone(), of(m))).filter(|(_, w)| !w.is_empty()).collect();
-        if self.routines_unreadable || (monitors.is_empty() && !path.exists()) {
+        if self.routines_unreadable {
+            if !monitors.is_empty() {
+                log::warn!("{} could not be read: its widgets are not saved this session", path.display());
+            }
+            return;
+        }
+        if monitors.is_empty() && !path.exists() {
             return;
         }
         if let Err(e) = Self::write(&RoutineWidgets { v: 1, monitors }, path) {

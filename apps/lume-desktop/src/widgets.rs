@@ -154,7 +154,8 @@ impl Batteries {
 /// The phone's routines, and what was asked of them here.
 #[derive(Debug, Clone, Default)]
 pub struct Routines {
-    pub state: lume_routines::state::State,
+    /// None until it is first told of.
+    pub state: Option<lume_routines::state::State>,
     pub asks: lume_routines::pick::Asks,
 }
 
@@ -162,10 +163,11 @@ impl Routines {
     /// The four a widget has.
     pub fn shown(&self, pt: bool) -> Vec<glass::Routine> {
         use lume_routines::{pick, words};
-        let (keys, _) = pick::pick(&self.state, &[], &[]);
+        let Some(state) = &self.state else { return Vec::new() };
+        let (keys, _) = pick::pick(state, &[], &[]);
         keys.into_iter()
             .filter_map(|key| {
-                let (d, r) = pick::find(&self.state, &key)?;
+                let (d, r) = pick::find(state, &key)?;
                 let on = match d.id.as_str() {
                     "pc" => glass::On::Computer,
                     _ if d.name.to_lowercase().contains("tab") => glass::On::Tablet,
@@ -254,7 +256,10 @@ impl Data<'_> {
                     s.history_min = self.history_min;
                 }
             }
-            Kind::Routines => s.routines = self.routines.shown(self.lang.words_pt),
+            Kind::Routines => {
+                s.routines = self.routines.shown(self.lang.words_pt);
+                s.no_routines = self.routines.state.is_some() && s.routines.is_empty();
+            }
             Kind::Battery => (s.own, s.devices) = (self.batteries.own, self.batteries.devices.clone()),
         }
         s

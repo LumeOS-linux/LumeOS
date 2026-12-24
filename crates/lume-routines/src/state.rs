@@ -190,8 +190,10 @@ fn make(dir: &Path) -> io::Result<()> {
 
 /// Publishes them at each change, until the receiver is let go.
 pub fn spawn() -> watch::Receiver<State> {
-    let (tx, rx) = watch::channel(State::default());
-    let Some(dir) = dir() else { return rx };
+    let dir = dir();
+    // As they are from the start: none is never told of for a moment.
+    let (tx, rx) = watch::channel(dir.as_deref().map(read).unwrap_or_default());
+    let Some(dir) = dir else { return rx };
     tokio::spawn(async move {
         if let Err(e) = make(&dir) {
             log::warn!("routines: {}: {e}", dir.display());
