@@ -186,6 +186,7 @@ pub fn tool_definitions() -> Value {
                                 "target": { "type": "string", "description": "Short visual description when the element is not listed; a vision specialist locates it." },
                                 "x": { "type": "number", "description": "Last resort, with coord_space." },
                                 "y": { "type": "number" },
+                                "name": { "type": "string", "description": "With x,y in an open menu, always: the entry as written on the screen." },
                                 "text": { "type": "string", "description": "type_text: replaces the content of a single-line field." },
                                 "submit": { "type": "boolean", "description": "type_text: press Enter afterwards." },
                                 "keys": { "type": "array", "items": { "type": "string" } },

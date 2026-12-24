@@ -1258,8 +1258,10 @@ impl SceneClient {
             return Some(element.clone());
         }
         let conn = self.connection().await.ok()?;
-        let now = read_element(&conn, element.obj.clone(), element.page, scene.mapping?).await?;
-        Some(Element { id: element.id, ..now })
+        match read_element(&conn, element.obj.clone(), element.page, scene.mapping?, Some(element.menu)).await {
+            Read::There(now) => Some(Element { id: element.id, ..*now }),
+            Read::Asleep | Read::No => None,
+        }
     }
 
     /// Whether `element`, as [`read_again`](Self::read_again) gave it, is what a click at a global
@@ -1354,7 +1356,7 @@ impl SceneClient {
                     }
                     let page = scene.elements.iter().find_map(|e| e.page).filter(|_| role != ROLE_FRAME);
                     let states = read_states(&conn, &obj).await?;
-                    return Some(Element { id: 0, role: "item", name: name.chars().take(90).collect(), offscreen: false, rect: Rect { x: point.0, y: point.1, w: 1.0, h: 1.0 }, states, obj, page });
+                    return Some(Element { id: 0, role: "item", name: name.chars().take(90).collect(), offscreen: false, rect: Rect { x: point.0, y: point.1, w: 1.0, h: 1.0 }, states, obj, page, menu: false });
                 }
                 // Part of something that is pressed, and was not listed: that one says nothing of itself.
                 if role_label(role).is_some_and(|label| label != "text" && label != "item") {

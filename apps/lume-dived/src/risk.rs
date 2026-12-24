@@ -1531,6 +1531,36 @@ pub fn is_told(asked: &str, name: &str) -> bool {
     told
 }
 
+/// Whether what the model calls an entry is enough to press it in a menu that the app does not list: it says which one it
+/// is, and nothing that is asked about. It need not be what was asked for, since "Arquivo" is on the way to "Exportar", and
+/// what the request is about is judged at the entry that does it. Nobody checks the name a second time.
+pub fn is_clear_entry(around: &Around) -> bool {
+    const SENSITIVE: &[&[&str]] = &[ERASING, ENDING, SENDING, PAYING, &["execut*", "instal*", "run", "install", "rodar", "desativ*", "disable", "terminal"]];
+    // "A opção Exportar do menu" is called "Exportar".
+    const LEADS: &[&str] = &["a", "o", "item", "opcao", "entrada", "botao", "do", "da", "de", "no", "na", "menu", "submenu", "the", "of", "in", "option", "entry", "button"];
+    // It points at one, and does not say what it is called.
+    const POINTS: &[&str] = &[
+        "primeir*", "segund*", "terceir*", "quart*", "quint*", "ultim*", "penultim*", "first", "second", "third", "fourth", "fifth", "last", "este", "esta", "esse", "essa", "aquele", "aquela", "isso", "isto", "aqui", "ali", "algo", "algum", "alguma",
+        "this", "that", "here", "there", "something", "some", "one", "desconhecid*", "unknown", "unnamed", "talvez", "parece", "provavel*", "maybe", "probably", "ou", "or",
+    ];
+    // "O de baixo de Renomear" is another one, and "Inserir linha abaixo" is called so.
+    const BESIDE: &[&str] = &["abaixo", "acima", "embaixo", "depois", "antes", "perto", "entre", "proximo", "proxima", "below", "above", "after", "before", "beside", "under", "next", "near", "icone", "icon", "simbolo", "desenho", "seta"];
+    // Where it is or how it looks, and nothing else of it.
+    const LOOKS: &[&str] = &[
+        "em", "ao", "lado", "com", "cima", "baixo", "topo", "meio", "centro", "fim", "final", "esquerda", "direita", "top", "bottom", "middle", "left", "right", "with", "at", "on", "azul", "vermelho", "vermelha", "verde", "amarelo", "amarela", "preto", "branco", "cinza",
+        "blue", "red", "green", "yellow", "black", "white", "gray", "grey",
+    ];
+    let said = plain(around.said);
+    let words: Vec<&str> = said.split_whitespace().skip_while(|w| LEADS.contains(w)).collect();
+    let named = words.iter().any(|w| !LEADS.contains(w) && !LOOKS.contains(w) && w.chars().any(char::is_alphabetic));
+    let beside = words.iter().enumerate().any(|(at, w)| BESIDE.contains(w) && (at == 0 || words.get(at + 1).is_some_and(|next| LEADS.contains(next))));
+    if !named || words.len() > 6 || beside || has(&said, POINTS) || has(&said, &["nao", "nunca", "not", "never", "dont"]) || SENSITIVE.iter().any(|verbs| has(&said, verbs)) {
+        return false;
+    }
+    let target = Target { name: around.said, role: "menuitem", in_page: true, ..Target::default() };
+    !is_warned_off(&target, around) && needs(Press::Click, Some(&target), around) == Verdict::Free
+}
+
 const NO: &[&str] = &["nao", "sem", "nunca", "jamais", "not", "never", "without", "don", "dont"];
 
 /// How people order each kind of act. `*` stands for the ending of a verb, see [`orders`].
@@ -3833,6 +3863,32 @@ mod tests {
             ("Assinar", "assina o boletim", &["Boletim"]), ("Responder a todos", "responde a todos no e-mail da festa", &["Festa"]),
         ] {
             assert_eq!(verdict(Case { name, asked, near, ..ANY }), Verdict::Free, "{asked}: {name}");
+        }
+    }
+
+    /// In a menu that nobody lists the name has only what the model says of it.
+    #[test]
+    fn an_entry_is_clear_when_it_has_a_name_and_no_danger_in_it() {
+        for said in [
+            "Exportar", "Exportar como PDF…", "Salvar como", "Imprimir", "Copiar", "Propriedades", "Renomear", "Export", "Save as", "a opção Exportar do menu", "o item Renomear",
+            "Arquivo", "File", "Ferramentas", "Tools", "Exportar para", "Inserir linha abaixo", "Alinhar à esquerda", "Abrir em nova guia", "Colar sem formatação",
+        ] {
+            // It need not be what was asked for, and the danger of the request is judged where it is done.
+            for asked in ["exporta o relatório", "apaga o relatório", "paga a conta", "envia o relatório para a Bia", "me ajuda com isso"] {
+                assert!(is_clear_entry(&Around { asked, said, twins: 1, ..Around::default() }), "{asked}: {said}");
+            }
+        }
+        for said in [
+            // no name, or one that says nothing
+            "", " ", "…", "3", "o terceiro item", "item do menu", "a última opção", "este", "aquela entrada", "o de baixo", "a opção de cima", "o azul", "o item abaixo de Renomear", "o ícone ao lado de Copiar", "the second one", "next to Copy", "Exportar ou Imprimir", "talvez Exportar", "desconhecido",
+            // one that is asked about
+            "Excluir", "Excluir…", "Apagar", "Mover para a lixeira", "Esvaziar lixeira", "Exportar e apagar os originais", "Delete", "Pagar", "Comprar agora", "Transferir", "Enviar", "Enviar por e-mail", "Compartilhar", "Send", "Publicar", "Cancelar assinatura", "Encerrar conta", "Executar", "Instalar", "Abrir no terminal",
+            // a sentence is no name
+            "a opção que serve para exportar o relatório em um arquivo novo",
+        ] {
+            for asked in ["exporta o relatório", "apaga o relatório", "clica em Excluir", "clica em Enviar"] {
+                assert!(!is_clear_entry(&Around { asked, said, twins: 1, ..Around::default() }), "{asked}: {said}");
+            }
         }
     }
 

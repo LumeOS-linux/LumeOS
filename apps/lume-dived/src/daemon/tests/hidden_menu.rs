@@ -10,6 +10,7 @@ use crate::scene::{Element, Scene};
 
 fn screen(elements: Vec<Element>) -> Scene {
     let mut screen = Scene::empty(1, in_front(&alone("1", "firefox", PLACE)), "");
+    screen.has_page = true;
     screen.elements = elements.into_iter().zip(1..).map(|(e, id)| Element { id, ..e }).collect();
     screen
 }
@@ -308,6 +309,8 @@ async fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_g
             let name = format!("escape-then-{gesture}-{in_one}");
             let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
             let shared = opens_a_menu(&sock).await;
+            // a key goes out only where it is known that no control has the keyboard
+            describe_screen((gesture == "key").then(|| screen(vec![element("Ver detalhes", 20.0, 80.0, false)])));
             let closes = async {
                 until_sent(&seen, 2).await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -316,6 +319,7 @@ async fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_g
                 before
             };
             let (reply, before) = tokio::join!(escape_and(&shared, &step, in_one), closes);
+            describe_screen(None);
             assert_eq!(before.len(), 2, "{name}: the menu is there, and {before:?} went out");
             assert!(reply.ok, "{name}: {:?}", reply.error);
             let all = batches(&seen);
@@ -461,6 +465,8 @@ async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_no
             let name = format!("menu-middle-{what}-{closes}");
             let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
             let shared = acting(&sock);
+            // a key goes out only where it is known that no control has the keyboard
+            describe_screen((what == "key").then(|| screen(vec![element("Ver detalhes", 20.0, 80.0, false)])));
             a_picture();
             assert!(dispatch_request(a_look(), &shared).await.ok);
             after_inputs(&sock, 1, with_popup(Some(Some("2"))));
@@ -477,6 +483,7 @@ async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_no
             // one look, and the request goes on
             let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
             assert_eq!((report.ok(), batches(&seen).len() > 1), (closes, closes), "{name}: {report:?}");
+            describe_screen(None);
         }
     }
     // a text with a place of its own: the menu comes between its click and the text
