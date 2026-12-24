@@ -3681,8 +3681,11 @@ mod tests {
             assert_eq!((shelf_ink(true, fg), shelf_ink(false, fg)), (fg, blue));
         }
         // Both places ask for it: the blue is written once, in `shelf_ink`.
+        // The orb's is here, the pill's is in `said.rs`.
         let code = include_str!("topbar.rs").split("\nmod tests {").next().unwrap();
-        assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (1, 2));
+        for (code, blues) in [(code, 1), (include_str!("surfaces/island/said.rs"), 0)] {
+            assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (blues, 1));
+        }
     }
 
     /// One build of the pill: what plays, whether anything else is to show,

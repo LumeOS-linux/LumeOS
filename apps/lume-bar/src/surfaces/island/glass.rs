@@ -1115,8 +1115,9 @@ mod tests {
         }
         assert!((bar_share() + island_share() - 1.0).abs() < 1e-6);
         let more = (1..90).take_while(|n| bar_frame(at(430 + 90 * n)) & island_frame(at(430 + 90 * n))).count();
-        // Sixty steps in all, but for the last bit.
-        assert!((57..=58).contains(&more), "{more}");
+        // Sixty steps in all: the first one or two above were shorter, so soon
+        // after the lens went over, and the last is what is left.
+        assert_eq!(more, 59);
         assert!(handed_over() && bar_share() == 1.0);
         opened();
         assert!(handed_over() && bar_share() == 1.0);
