@@ -518,7 +518,8 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
     let place = place_of(tab);
     let shown = cols.shown(place);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (tab.visible.len(), place as u8, cols.visible_bits(), sort.by as u8).hash(&mut h);
+    (tab.visible.len(), place as u8, cols.visible_bits(), sort.by as u8, lume_ui::text::scale().to_bits()).hash(&mut h);
+    shown.iter().for_each(|c| c.index().hash(&mut h));
     for &i in &tab.visible {
         let Some(item) = tab.items.get(i) else { continue };
         item.metadata.file_size().hash(&mut h);

@@ -1838,7 +1838,9 @@ impl App {
                 }
             }
             Message::ColumnResizeStart(col) => {
-                self.col_resize = Some((col, self.columns_seen().width(col), None));
+                let seen = self.columns_seen();
+                self.prefs.columns.hold(&seen);
+                self.col_resize = Some((col, seen.width(col), None));
             }
             Message::ColumnResizeMove(x) => {
                 // The names keep what is theirs: none goes as one is dragged.
@@ -1860,6 +1862,7 @@ impl App {
             }
             Message::PointerUp => {
                 self.col_resize = None;
+                self.prefs.columns.let_go();
                 // On a row, the dialog was told already.
                 if self.columns_dialog.is_some() {
                     return self.update(Message::ColumnsDialogEvent(columns_dialog::Event::Cancel));

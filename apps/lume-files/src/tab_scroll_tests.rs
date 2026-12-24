@@ -1124,6 +1124,46 @@ fn names_are_read_in_a_narrow_window() {
     lume_ui::text::set_scale(was);
 }
 
+/// A column that is dragged stops where the names would have less than theirs,
+/// and none goes or comes back until it is let go.
+#[test]
+fn a_dragged_column_leaves_the_others_and_the_names() {
+    use viewprefs::{Column, Columns, Place};
+    let mut sim = sim(View::List);
+    // Those shown, and what the names have over the least.
+    let seen = |sim: &Sim| {
+        let (app, cols) = (&sim.app, sim.app.columns_seen());
+        let shown = cols.shown(Place::Folder);
+        let wide: f32 = shown.iter().map(|&c| cols.width(c)).sum();
+        (shown, view::columns_room(app.tab(), &app.effective_layout(), app.content_w()) - wide)
+    };
+    let (mut dragged, mut back) = (0, 0);
+    for w in (520..=1000).step_by(20).map(|w| w as f32) {
+        sim.app.window_w = w;
+        sim.app.prefs.columns = Columns::default();
+        let (before, _) = seen(&sim);
+        if !before.contains(&Column::Size) {
+            continue;
+        }
+        dragged += 1;
+        sim.send(Message::ColumnResizeStart(Column::Size));
+        // Its left edge: wider to the left.
+        for x in [500.0, 300.0, -3000.0] {
+            sim.send(Message::ColumnResizeMove(x));
+            let (shown, spare) = seen(&sim);
+            assert!(shown == before && spare >= -0.5, "{w}, at {x}: {shown:?}, the names have {spare}");
+        }
+        assert!(seen(&sim).1.abs() < 0.5, "{w}: it is not as wide as it can be");
+        sim.send(Message::ColumnResizeMove(3000.0));
+        assert_eq!(seen(&sim).0, before, "{w}: one came back under the pointer");
+        sim.send(Message::PointerUp);
+        let (after, spare) = seen(&sim);
+        assert!(after.len() >= before.len() && spare >= -0.5, "{w}: {after:?}, the names have {spare}");
+        back += usize::from(after.len() > before.len());
+    }
+    assert!(dragged > 0 && back > 0, "{dragged} dragged, and in {back} there was room for another");
+}
+
 /// The bar has room for all there is in it down to the smallest window, and
 /// gives way in order: the field, the title, the field for a button, the views.
 #[test]

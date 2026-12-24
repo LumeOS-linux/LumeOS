@@ -290,7 +290,8 @@ pub struct Columns {
     /// Columns dragged to a width of their own; the others take their
     /// content's (GtkColumnView's natural width).
     resized: u32,
-    /// Those there is no room for now ([`Columns::fitted`]); never kept.
+    /// Those there is no room for now ([`Columns::fitted`]), and while one is
+    /// dragged ([`Columns::hold`]); never kept.
     gone: u32,
 }
 
@@ -327,10 +328,21 @@ impl Columns {
         cols
     }
 
+    /// Those that have gone from `seen` do not come back until [`Self::let_go`]:
+    /// the one that is dragged stays under the pointer.
+    pub fn hold(&mut self, seen: &Columns) {
+        self.gone = seen.gone;
+    }
+
+    pub fn let_go(&mut self) {
+        self.gone = 0;
+    }
+
     /// Same visibility and order, keeping this one's widths.
     pub fn with_widths_of(mut self, other: &Columns) -> Self {
         self.widths = other.widths;
         self.resized = other.resized;
+        self.gone = other.gone;
         self
     }
 
