@@ -11,6 +11,7 @@ lume-ui.workspace = true
 # The same library the Files app stands on: listing, icons, thumbnails, default apps.
 cosmic-files.workspace = true
 lume-shell-core = { path = "../../crates/lume-shell-core" }
+lume-routines = { path = "../../crates/lume-routines" }
 lume-settings-core = { path = "../../crates/lume-settings-core" }
 tokio = { version = "1", features = ["time", "sync", "rt", "macros", "net"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
