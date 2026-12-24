@@ -803,7 +803,7 @@ async fn a_draft_that_nobody_asked_for_is_not_sent() {
         let (_, said) = finished(&mut events).await;
         FIELD.set(None);
         describe_screen(None);
-        let erased = batches(&typing.seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["ctrl","a"]"#));
+        let erased = batches(&typing.seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["Control_L","a"]"#));
         assert_eq!((typing.enters(), erased), (sent, false), "{name}: {said}");
         let spent = typing.shared.lock().await.turn_guard.told.iter().any(|told| told == crate::actions::SENT_AS_ORDERED);
         assert!(sent > 0 || !spent, "{name}: what was held back for the draft spends no order");
@@ -880,7 +880,7 @@ async fn a_text_that_was_added_is_not_told_as_the_only_one() {
         scene.elements = vec![field];
         describe_screen(Some(scene));
         let sent = Arc::clone(&typing.seen);
-        let selects = |seen: &std::sync::Mutex<Vec<Value>>| batches(seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["ctrl","a"]"#));
+        let selects = |seen: &std::sync::Mutex<Vec<Value>>| batches(seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["Control_L","a"]"#));
         FIELD.set(Some(Box::new(move || {
             let new = typed(&sent).concat();
             Some(if new.is_empty() { old.to_string() } else if selects(&sent) { new } else { format!("{old}{new}") })
