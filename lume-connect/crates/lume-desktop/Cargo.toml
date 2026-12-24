@@ -31,4 +31,5 @@ base64.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 lume-relay = { path = "../lume-relay" }

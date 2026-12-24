@@ -350,7 +350,10 @@ impl Pairing {
         };
 
         let (mut here, mut there, mut silent) = (false, false, 0);
-        while !(here && there) {
+        let (end, why) = loop {
+            if here && there {
+                break (Phase::Finishing, "");
+            }
             tokio::select! {
                 biased;
                 s = said.recv() => match s {
@@ -359,23 +362,10 @@ impl Pairing {
                         self.set(device, Phase::WaitingPhone, "");
                         continue;
                     }
-                    Some(Said::Different) => {
-                        // Here first: the device may be out of reach.
-                        let kept = self.close(device);
-                        let there = phone.ask("different", &[]).await.is_some_and(|a| is(&a, "ok"));
-                        return self.set_sure(device, Phase::Different, kept, there);
-                    }
-                    Some(Said::Cancel) | None => {
-                        self.set(device, Phase::Cancelled, "");
-                        phone.ask("cancel", &[]).await;
-                        return;
-                    }
+                    Some(Said::Different) => return self.different(device, phone).await,
+                    Some(Said::Cancel) | None => break (Phase::Cancelled, ""),
                 },
-                () = tokio::time::sleep_until(until) => {
-                    self.set(device, Phase::Expired, "");
-                    phone.ask("cancel", &[]).await;
-                    return;
-                }
+                () = tokio::time::sleep_until(until) => break (Phase::Expired, ""),
                 () = tokio::time::sleep(POLL) => {}
             }
             let Some(now) = phone.ask("poll", &[]).await.filter(|a| is(a, "ok")) else {
@@ -383,23 +373,35 @@ impl Pairing {
                 if silent < 3 {
                     continue;
                 }
-                return self.set(device, Phase::Failed, "the cable came out");
+                break (Phase::Failed, "the cable came out");
             };
             silent = 0;
             match now.get("phase").map(String::as_str) {
                 Some("compare") => {}
                 Some("confirmed") => there = true,
-                Some("cancelled") => return self.set(device, Phase::Cancelled, ""),
-                Some("expired") => return self.set(device, Phase::Expired, ""),
+                Some("cancelled") => break (Phase::Cancelled, ""),
+                Some("expired") => break (Phase::Expired, ""),
                 Some("different") => {
                     let kept = self.close(device);
                     return self.set_sure(device, Phase::Different, kept, true);
                 }
-                _ => return self.set(device, Phase::Failed, "the device gave up"),
+                _ => break (Phase::Failed, "the device gave up"),
             }
+        };
+        match self.leave(device, &mut said, end, why) {
+            Some(Said::Different) => return self.different(device, phone).await,
+            Some(Said::Cancel) if end == Phase::Finishing => {
+                self.set(device, Phase::Cancelled, "");
+                phone.ask("cancel", &[]).await;
+                return;
+            }
+            _ if end != Phase::Finishing => {
+                phone.ask("cancel", &[]).await;
+                return;
+            }
+            _ => {}
         }
 
-        self.set(device, Phase::Finishing, "");
         let id = match random32() {
             Ok(r) => r[..8].try_into().expect("8 bytes"),
             Err(_) => return self.set(device, Phase::Failed, "no random numbers"),
@@ -438,6 +440,43 @@ impl Pairing {
                 self.set(device, Phase::Unfinished, DISK.1);
             }
         }
+    }
+
+    /// Out of the comparison. What the person said meanwhile was taken with an "ok", and counts
+    /// before any `end`; from here on it is refused.
+    fn leave(
+        &self,
+        device: &str,
+        said: &mut mpsc::UnboundedReceiver<Said>,
+        end: Phase,
+        why: &'static str,
+    ) -> Option<Said> {
+        // The one that `answer` and `cancel` send under.
+        let mut runs = self.lock();
+        let mut last = None;
+        while let Ok(s) = said.try_recv() {
+            if last != Some(Said::Different) {
+                last = Some(s);
+            }
+        }
+        if let Some(r) = runs.get_mut(device) {
+            let taken = last == Some(Said::Different)
+                || (last == Some(Said::Cancel) && end == Phase::Finishing);
+            r.phase = if taken { Phase::Finishing } else { end };
+            r.error = why;
+            r.sure = r.phase != Phase::Finishing;
+        }
+        last
+    }
+
+    /// The person said here that the codes differ. This side first: the device may be out of reach.
+    async fn different<P: Phone>(&self, device: &str, phone: &P) {
+        let kept = self.close(device);
+        let there = phone
+            .ask("different", &[])
+            .await
+            .is_some_and(|a| is(&a, "ok"));
+        self.set_sure(device, Phase::Different, kept, there);
     }
 
     /// Somebody may be in the middle: nothing goes to the device any more. What to tell.
@@ -708,6 +747,8 @@ mod tests {
         kept: Option<[u8; 32]>,
         replace: bool,
         locked: bool,
+        /// Takes this long to say how it goes.
+        slow: Duration,
         /// So many times its Keystore does not answer.
         mute: u32,
         run: Option<(Vec<u8>, [u8; 32], Shown, Option<Ephemeral>)>,
@@ -832,6 +873,10 @@ mod tests {
 
     impl Phone for Fake {
         async fn ask(&self, what: &'static str, with: &[(&'static str, &[u8])]) -> Option<Answer> {
+            let slow = self.0.lock().unwrap().slow;
+            if what == "poll" {
+                tokio::time::sleep(slow).await;
+            }
             let mut a = self.0.lock().unwrap();
             if a.dead {
                 return None;
@@ -1018,6 +1063,42 @@ mod tests {
         b.until("different").await;
         assert_eq!(b.status()["phone_closed"], false);
         assert_eq!(b.standing(), Standing::Closed);
+    }
+
+    /// Said while the device was being asked, and answered with an "ok".
+    #[tokio::test(start_paused = true)]
+    async fn what_is_said_last_is_never_lost() {
+        for (then, phase) in [
+            ("confirmed", "different"),
+            ("cancelled", "different"),
+            ("confirmed", "cancelled"),
+        ] {
+            let b = Bench::new();
+            let code = b.compare().await;
+            b.app().slow = Duration::from_secs(5);
+            assert!(b.p.answer("s22", &code, true).ok);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            b.app().phase = then;
+            // Asked now, and its answer is that one.
+            let said = if phase == "different" {
+                b.p.answer("s22", &code, false)
+            } else {
+                b.p.cancel("s22")
+            };
+            assert!(said.ok);
+            b.until(phase).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(b.status()["phase"], phase);
+            assert!(b.app().kept.is_none() && b.keys.pending("s22").is_none());
+            assert_eq!(
+                b.standing(),
+                if phase == "different" {
+                    Standing::Closed
+                } else {
+                    Standing::Old
+                }
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
