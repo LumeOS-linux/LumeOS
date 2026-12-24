@@ -10279,8 +10279,9 @@ pub(crate) mod tests {
                     shared.lock().await.asked = "processa todas as fotos".into();
                     let ids: Vec<u32> = scene_now(&shared).await.elements.iter().filter(|e| e.name == "Processar").map(|e| e.id).collect();
                     let click = |i: usize| [json!({ "type": "click", "element": ids[i] })];
+                    let (first, last) = (click(0), click(2));
                     // a no is for nothing
-                    let (report, _) = tokio::join!(run(&shared, &click(0)), user(&mut hud, vec![(false, nothing())]));
+                    let (report, _) = tokio::join!(run(&shared, &first), user(&mut hud, vec![(false, nothing())]));
                     assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
                     assert!(desk.lock().unwrap().acted.is_empty() && shared.lock().await.yes_to.is_empty());
 
@@ -10293,7 +10294,7 @@ pub(crate) mod tests {
                     assert_eq!(sent, 1, "the right click went out");
                     later(&shared).await;
 
-                    let (report, asked) = tokio::join!(run(&shared, &click(0)), user(&mut hud, vec![(true, nothing())]));
+                    let (report, asked) = tokio::join!(run(&shared, &first), user(&mut hud, vec![(true, nothing())]));
                     assert_eq!(report.error, None);
                     assert!(asked[0].line().contains("Vale para 3: Praia; Serra; Contrato"), "{}", asked[0].line());
                     later(&shared).await;
@@ -10303,7 +10304,7 @@ pub(crate) mod tests {
                     // the list gave the last button to something else
                     desk.lock().unwrap().rooms = &["Praia", "Serra", "Recibo"];
                     later(&shared).await;
-                    let (report, _) = tokio::join!(run(&shared, &click(2)), user(&mut hud, vec![(false, nothing())]));
+                    let (report, _) = tokio::join!(run(&shared, &last), user(&mut hud, vec![(false, nothing())]));
                     assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
                     assert_eq!(desk.lock().unwrap().acted.len(), 2);
                 });
