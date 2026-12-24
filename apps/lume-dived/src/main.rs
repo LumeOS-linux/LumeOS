@@ -33,6 +33,7 @@ mod named;
 mod open;
 mod peer;
 mod proof;
+mod quadro;
 mod refusal;
 mod review;
 mod risk;

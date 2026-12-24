@@ -16,6 +16,7 @@ use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{SharedState, refresh_windows};
 use crate::direct::open_eyed;
 use crate::lapis::{Lapis, Missed};
+use crate::scene::Scene;
 use crate::trace;
 
 /// So many shapes in a row that do not go out: the hands do not work here.
@@ -36,17 +37,26 @@ pub(crate) enum Hand {
 }
 
 impl Hand {
-    pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>) -> Option<Self> {
+    /// Only looks: nothing goes out to the app.
+    async fn sees(shared: &Arc<Mutex<SharedState>>, scene: Option<Arc<Scene>>) -> Option<Self> {
         #[cfg(test)]
         if let Some(fake) = tests::FAKE.take() {
             return Some(Self::Fake(fake));
         }
-        Lapis::take(shared).await.map(Self::Lapis)
+        Lapis::sees(shared, scene?).await.map(Self::Lapis)
     }
 
-    pub(crate) fn area(&self) -> Area {
+    async fn ready(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         match self {
-            Self::Lapis(lapis) => lapis.area(),
+            Self::Lapis(lapis) => lapis.ready(shared).await,
+            #[cfg(test)]
+            Self::Fake(fake) => fake.ready(),
+        }
+    }
+
+    async fn area(&self, shared: &Arc<Mutex<SharedState>>) -> Area {
+        match self {
+            Self::Lapis(lapis) => lapis.area(shared).await,
             #[cfg(test)]
             Self::Fake(fake) => fake.area(),
         }
@@ -80,7 +90,7 @@ impl Hand {
         match self {
             Self::Lapis(lapis) => lapis.ends(shared).await,
             #[cfg(test)]
-            Self::Fake(_) => {}
+            Self::Fake(_) => tests::DREW.with_borrow_mut(|drew| drew.push("left".into())),
         }
     }
 }
@@ -124,6 +134,10 @@ pub(crate) struct Cena {
     plan: Vec<Planned>,
     /// Lines that are no thing that can be drawn.
     lost: Vec<Line>,
+    /// What the model was asked for, until it writes a scene with it.
+    owed: Vec<Line>,
+    /// Details that nobody would see at their size: the figure, and how many.
+    skipped: Vec<(String, usize)>,
     title: Option<String>,
     /// Only wide things so far.
     background: bool,
@@ -137,12 +151,15 @@ pub(crate) struct Cena {
 
 impl Cena {
     /// `None` where the hands do not know the app in front.
-    pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>, now: &CapturedFrame) -> Option<Self> {
-        let hand = Hand::take(shared).await?;
-        let area = hand.area();
+    pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>, now: &CapturedFrame, scene: Option<Arc<Scene>>) -> Option<Self> {
+        let hand = Hand::sees(shared, scene).await?;
+        let area = hand.area(shared).await;
+        if area.w <= 0.0 || area.h <= 0.0 {
+            return None;
+        }
         let before = Photo::of(now.clone()).await;
         Some(Self {
-            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
         })
     }
 
@@ -169,8 +186,13 @@ impl Cena {
     pub(crate) async fn part(&mut self, shared: &Arc<Mutex<SharedState>>, said: &str, part: Part) -> Result<(), String> {
         let kind = match part {
             Part::Scene(kind) => {
+                if self.kind.is_none() {
+                    // The model still writes meanwhile.
+                    self.hand.ready(shared).await.map_err(|missed| missed.why)?;
+                }
                 self.kind.get_or_insert(kind);
                 self.over = false;
+                self.owed.clear();
                 return Ok(());
             }
             Part::End => {
@@ -181,10 +203,12 @@ impl Cena {
         };
         let is_wide = matches!(&part, Part::Figure { .. } | Part::Free { .. }) && width_of(&part) >= WIDE * lume_dive_lines::scene::WIDTH;
         let name = name_of(&part);
+        let is_figure = matches!(part, Part::Figure { .. });
         if let Part::Title { text } = &part {
             self.title = Some(text.clone());
         }
-        let Some(shapes) = self.shapes(part, kind) else {
+        let shapes = self.shapes(part, kind).and_then(|shapes| self.fitting(shapes, &name, is_figure));
+        let Some(shapes) = shapes else {
             self.lost.push(Line { said: said.into(), name });
             return Ok(());
         };
@@ -254,6 +278,26 @@ impl Cena {
         Some(shapes.into_iter().map(seen).collect())
     }
 
+    /// Those that can be seen at their size. A figure may do without a detail, which is counted, and nothing may do without its largest
+    /// shape.
+    fn fitting(&mut self, shapes: Vec<Shape>, name: &str, is_figure: bool) -> Option<Vec<Shape>> {
+        let size = |shape: &Shape| {
+            let around = around(shape, &|_| 0.0);
+            around.w.max(1.0) * around.h.max(1.0)
+        };
+        let main = shapes.iter().map(size).enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?.0;
+        let all = shapes.len();
+        let fits: Vec<bool> = shapes.iter().map(|shape| Lapis::fits(shape, &self.area)).collect();
+        if !fits[main] || !is_figure && fits.contains(&false) {
+            return None;
+        }
+        let shapes: Vec<Shape> = shapes.into_iter().zip(fits).filter(|(_, fits)| *fits).map(|(shape, _)| shape).collect();
+        if shapes.len() < all {
+            self.skipped.push((name.into(), all - shapes.len()));
+        }
+        Some(shapes)
+    }
+
     /// Points of the screen in units of the scene.
     fn unit(&self, points: f64) -> f64 {
         points * lume_dive_lines::scene::WIDTH / self.area.w
@@ -316,10 +360,8 @@ impl Cena {
     /// After the last line: looks, repairs what can be repaired without a model, and looks again. What is still missing goes to the
     /// model once, as the text that comes back.
     pub(crate) async fn ends(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<Option<String>, String> {
-        self.hand.ends(shared).await;
         self.looks(shared).await;
         if self.draws_again(shared).await? {
-            self.hand.ends(shared).await;
             self.looks(shared).await;
         }
         let count = |sight| self.plan.iter().filter(|planned| planned.sight == sight).count();
@@ -328,10 +370,11 @@ impl Cena {
             json!({
                 "kind": format!("{:?}", self.kind), "lines": self.lines.len(), "lost": self.lost.len(), "shapes": self.plan.len(), "drawn": self.drawn,
                 "right": count(Sight::Right), "wrong": count(Sight::Wrong), "unknown": count(Sight::Unknown), "asked": self.asked,
+                "skipped": self.skipped,
             }),
         );
         let missing: Vec<&str> = self.missing().map(|line| line.said.as_str()).collect();
-        if missing.is_empty() || self.asked {
+        if missing.is_empty() || self.asked || !self.over {
             return Ok(None);
         }
         let told = format!(
@@ -340,11 +383,17 @@ impl Cena {
             missing.join("\n")
         );
         self.asked = true;
+        self.owed = self.missing().cloned().collect();
         self.lost.clear();
         // What it writes now stands for them.
         let gone: Vec<usize> = self.wrong_lines();
         self.plan.retain(|planned| !gone.contains(&planned.line));
         Ok(Some(told))
+    }
+
+    /// Leaves the app as it was, once nothing is drawn any more.
+    pub(crate) async fn leaves(&mut self, shared: &Arc<Mutex<SharedState>>) {
+        self.hand.ends(shared).await;
     }
 
     fn wrong_lines(&self) -> Vec<usize> {
@@ -354,7 +403,7 @@ impl Cena {
     }
 
     fn missing(&self) -> impl Iterator<Item = &Line> {
-        self.wrong_lines().into_iter().map(|line| &self.lines[line]).chain(&self.lost)
+        self.wrong_lines().into_iter().map(|line| &self.lines[line]).chain(&self.lost).chain(&self.owed)
     }
 
     /// How it ended, for the user, and whether all of it is there. `said` is what the model wrote of it.
@@ -712,6 +761,8 @@ pub(crate) mod tests {
         Lost,
         /// It says that nothing went out.
         Refused,
+        /// The app does not even get ready.
+        Unready,
     }
 
     impl Fake {
@@ -727,6 +778,10 @@ pub(crate) mod tests {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&self.paper).unwrap();
             let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() }));
+        }
+
+        pub(super) fn ready(&self) -> Result<(), Missed> {
+            if self.fate.front() == Some(&Fate::Unready) { Err(Missed { nothing: true, why: "the tools do not stay".into() }) } else { Ok(()) }
         }
 
         pub(super) fn area(&self) -> Area {
@@ -825,7 +880,7 @@ pub(crate) mod tests {
     #[test]
     fn the_name_of_an_arrow_is_beside_its_middle() {
         let cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
         };
         for (from, to) in [((200.0, 300.0), (600.0, 300.0)), ((600.0, 300.0), (200.0, 300.0)), ((400.0, 100.0), (400.0, 600.0)), ((400.0, 600.0), (400.0, 100.0)), ((200.0, 200.0), (600.0, 500.0)), ((200.0, 500.0), (600.0, 200.0))] {
             let shapes = cena.shapes(Part::Arrow { from, to, text: Some("sobe devagar".into()) }, Kind::Illustration).unwrap();
@@ -859,7 +914,7 @@ pub(crate) mod tests {
         // in pieces, as it comes
         let (ok, says, drew, asked) = drawn("scene-whole", &[&[PLACE, &THINGS[..30], &THINGS[30..], END]], &[]).await;
         assert_eq!((ok, says.as_str()), (true, "Desenhei o lugar."), "{drew:?}");
-        assert_eq!(drew, ["polygon", "polygon", "polygon", "line", "arrow", "text", "text"], "in the order of the lines, each once");
+        assert_eq!(drew, ["polygon", "polygon", "polygon", "line", "arrow", "text", "text", "left"], "in the order of the lines, each once");
         assert!(asked.len() == 1 && asked[0].contains("This app takes a scene. Its free area is 1000 wide and 750 high."), "{asked:?}");
     }
 
@@ -882,7 +937,7 @@ pub(crate) mod tests {
         // one of the things, which nothing else touches: no other is taken back for it
         let (ok, says, drew, asked) = drawn("scene-thing", &[&[PLACE, THINGS, END]], &[Fine, Fine, Lost]).await;
         assert!(ok && asked.len() == 1, "{says}");
-        assert!(drew.len() == 8 && drew[7] == "polygon" && !drew.contains(&"undo".into()), "{drew:?}");
+        assert!(drew.len() == 9 && drew[7..] == ["polygon", "left"] && !drew.contains(&"undo".into()), "{drew:?}");
         // one that did not go out is tried again in its turn
         let (ok, says, drew, asked) = drawn("scene-refused", &[&[PLACE, THINGS, END]], &[Fine, Fine, Refused]).await;
         assert!(ok && asked.len() == 1, "{says}");
@@ -894,7 +949,7 @@ pub(crate) mod tests {
         let odd = "fig xyzzy 700 100 100 100 red\nwobble 3 4\n";
         let (ok, says, drew, asked) = drawn("scene-asks", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfree red4 700 100 800 100 750 200\nend\ndone \"Agora sim.\"\n"]], &[]).await;
         assert_eq!((ok, says.as_str()), (true, "Agora sim."));
-        assert_eq!(drew.len(), 8, "{drew:?}");
+        assert!(drew.len() == 9 && drew.iter().position(|what| what == "left") == Some(8), "the app is left as it was after all of it: {drew:?}");
         assert!(asked.len() == 2 && asked[1].contains("fig xyzzy 700 100 100 100 red") && asked[1].contains("wobble 3 4") && !asked[1].contains("free green3"), "{asked:?}");
         // and what is still missing the user reads, also when the model says that all is well
         let (ok, says, _, asked) = drawn("scene-asks-once", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfig xyzzy 700 100 100 100 red\nend\ndone \"Pronto.\"\n"]], &[]).await;
@@ -908,7 +963,44 @@ pub(crate) mod tests {
         // hands that do nothing here stop at the fourth
         let (ok, says, drew, asked) = drawn("scene-no-hands", &[&[PLACE, THINGS, END]], &[Fate::Refused; 40]).await;
         assert!(!ok && says.contains("Parei no meio do desenho") && asked.len() == 1, "{says}");
-        assert_eq!(drew.len(), 2 * GIVES_UP, "{drew:?}");
+        assert!(drew.len() == 2 * GIVES_UP + 1 && drew.last().unwrap() == "left", "{drew:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_what_it_was_asked_for_is_no_success() {
+        let odd = "fig xyzzy 700 100 100 100 red\n";
+        for (name, then) in [("scene-owes", "done \"Pronto.\"\n"), ("scene-owes-says", "say \"Pronto.\"\n")] {
+            let (ok, says, drew, asked) = drawn(name, &[&[PLACE, odd, THINGS, END], &[then]], &[]).await;
+            assert!(!ok && says.contains("faltou xyzzy") && asked.len() == 2, "{name}: {says}");
+            assert_eq!(drew.iter().filter(|what| *what == "left").count(), 1, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn where_the_app_does_not_get_ready_the_model_hears_so_and_goes_on_by_hand() {
+        let (cli, mind) = crate::direct::tests::writes("scene-unready", &[&[PLACE, THINGS, END], &["press a"], &["done \"Feito à mão.\"\n"]], false);
+        let (shared, seen, task) = crate::direct::tests::turn_of("scene-unready", "desenha", mind).await;
+        DREW.take();
+        FAKE.set(Some(Fake::new(&[Fate::Unready])));
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+        let asked: Vec<&str> = asked.lines().collect();
+        assert!(ok && summary == "Feito à mão." && crate::daemon::tests::inputs(&seen) == 1, "{summary}");
+        assert!(asked[1].contains("takes no scene now") && !asked[1].contains("This app takes a scene"), "{}", asked[1]);
+        assert_eq!(DREW.take(), ["left"]);
+    }
+
+    #[tokio::test]
+    async fn a_detail_that_is_too_small_is_left_out_and_a_thing_that_is_goes_missing() {
+        let dot = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }, paint: Paint::plain(INK) };
+        let large = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 90.0, h: 90.0 }, paint: Paint::plain(INK) };
+        let mut cena = Cena {
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+        };
+        assert_eq!(cena.fitting(vec![large.clone(), dot.clone()], "sol", true), Some(vec![large.clone()]));
+        assert_eq!(cena.skipped, [("sol".to_string(), 1)]);
+        assert_eq!(cena.fitting(vec![dot.clone()], "sol", true), None);
+        assert_eq!(cena.fitting(vec![large, dot], "uma caixa", false), None);
     }
 
     #[tokio::test]

@@ -47,17 +47,54 @@ pub enum Broke {
 
 /// The button is down for no longer than this. A drag takes less than two seconds.
 pub const MOST: Duration = if cfg!(test) { Duration::from_millis(1200) } else { Duration::from_secs(6) };
-/// Between two moves, in pixels, unless that would take more of them than [`MOST_MOVES`].
-const STRIDE: f64 = 16.0;
+/// How a drag spends its time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pace {
+    /// The program gets this long to see the press before anything moves.
+    pub before: Duration,
+    /// And this long to see the last place before the release.
+    pub after: Duration,
+    /// From one batch of moves to the next.
+    pub every: Duration,
+    /// On a corner. A program that takes one place for each frame would cut it, by up to 15 pixels.
+    pub rests: Duration,
+    /// Between two moves, in pixels, unless that would take more of them than [`MOST_MOVES`]. Infinite: only the points themselves.
+    pub stride: f64,
+}
+
+impl Pace {
+    /// For any program: about a frame of 60 Hz from one batch to the next, and longer than one on a corner.
+    pub const SURE: Self = Self {
+        before: Duration::from_millis(if cfg!(test) { 1 } else { 40 }),
+        after: Duration::from_millis(if cfg!(test) { 1 } else { 40 }),
+        every: Duration::from_millis(if cfg!(test) { 1 } else { 12 }),
+        rests: Duration::from_millis(if cfg!(test) { 1 } else { 20 }),
+        stride: 16.0,
+    };
+
+    /// By words like `before=17 after=0 every=12 rests=20 stride=0`, for whoever measures it: what is not said is as in [`Self::SURE`], a
+    /// time is of at most 200 ms, and a stride of nothing is an infinite one.
+    pub fn read(words: &str) -> Self {
+        let mut pace = Self::SURE;
+        for (name, value) in words.split_whitespace().filter_map(|word| word.split_once('=')) {
+            let Ok(value) = value.parse::<u16>() else { continue };
+            let time = Duration::from_millis(u64::from(value.min(200)));
+            match name {
+                "before" => pace.before = time,
+                "after" => pace.after = time,
+                "every" => pace.every = time,
+                "rests" => pace.rests = time,
+                "stride" => pace.stride = if value == 0 { f64::INFINITY } else { f64::from(value) },
+                _ => {}
+            }
+        }
+        pace
+    }
+}
+
 const MOST_MOVES: f64 = 240.0;
-/// Moves in one batch, and the time from one to the next: about a frame.
+/// Moves in one batch.
 const TOGETHER: usize = 2;
-const EVERY: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(12) };
-/// The program gets this long to see the press before anything moves, and the last place before the release.
-const SETTLES: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(40) };
-/// It rests on a corner for longer than a frame of 60 Hz. A program that takes one place for each frame would cut the corner, by up to
-/// 15 pixels.
-const RESTS: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(20) };
 /// A turn sharper than this, in degrees, is a corner. The points of a curve turn less, as there are many of them. Without a rest a
 /// ring of twelve points, which turns 30 degrees at each, was cut by up to 8 pixels in Excalidraw.
 const CORNER: f64 = 20.0;
@@ -73,9 +110,10 @@ pub async fn drag(
     window: &str,
     points: &[(f64, f64)],
     hold: Option<Hold>,
+    pace: Pace,
     stop: impl Future<Output = ()>,
 ) -> Result<DiveLeaseClient, Broke> {
-    let parts = along(points, hold).ok_or(Broke::Nowhere)?;
+    let parts = along(points, hold, pace.stride).ok_or(Broke::Nowhere)?;
     // Before the press: without someone who watches it nothing goes down.
     let held = Held::watch(&lease).map_err(Broke::Failed)?;
     let last = parts.len() - 1;
@@ -83,7 +121,7 @@ pub async fn drag(
         let mut rests = false;
         for (at, (part, corner)) in parts.into_iter().enumerate() {
             if at > 0 {
-                tokio::time::sleep(if at == 1 || at == last { SETTLES } else if rests { RESTS } else { EVERY }).await;
+                tokio::time::sleep(if at == last { pace.after } else if at == 1 { pace.before } else if rests { pace.rests } else { pace.every }).await;
             }
             rests = corner;
             lease.send_input_to(part, window).await.map_err(|err| {
@@ -120,7 +158,7 @@ fn is_corner(points: &[(f64, f64)], at: usize) -> bool {
 type Part = (Vec<DiveInputOp>, bool);
 
 /// The batches of a drag: the press, the way and the release. `None` when it goes nowhere.
-fn along(points: &[(f64, f64)], hold: Option<Hold>) -> Option<Vec<Part>> {
+fn along(points: &[(f64, f64)], hold: Option<Hold>, stride: f64) -> Option<Vec<Part>> {
     let far = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
     let &start = points.first()?;
     // "NaN" and "inf" are no place either.
@@ -128,7 +166,7 @@ fn along(points: &[(f64, f64)], hold: Option<Hold>) -> Option<Vec<Part>> {
         return None;
     }
     let long: f64 = points.windows(2).map(|two| far(two[0], two[1])).sum();
-    let stride = STRIDE.max(long / MOST_MOVES);
+    let stride = stride.max(long / MOST_MOVES);
     let go = |(x, y): (f64, f64)| DiveInputOp::PointerMoveAbs { x, y };
     let button = |pressed| DiveInputOp::PointerButton { button: DiveMouseButton::Left, pressed };
     let key = |pressed| hold.map(|hold| DiveInputOp::KeySym { keysym: hold.key().into(), pressed });
@@ -381,13 +419,13 @@ mod tests {
         let (path, state) = comp("whole", Does::Answers);
         let mut lease = lease(&path).await;
         for (i, hold) in [None, Some(Hold::Alt), Some(Hold::Shift)].into_iter().enumerate() {
-            lease = drag(lease, "7", &WAY, hold, std::future::pending()).await.unwrap();
+            lease = drag(lease, "7", &WAY, hold, Pace::SURE, std::future::pending()).await.unwrap();
             let seen = state.lock().unwrap();
             assert_eq!((seen.held.len(), seen.at, seen.presses, seen.cut), (0, WAY[2], [1, 3, 5][i], 0));
         }
         // Past the time of the last one: nobody watches a drag that is over.
         tokio::time::sleep(MOST + Duration::from_millis(200)).await;
-        assert!(drag(lease, "7", &WAY, None, std::future::pending()).await.is_ok());
+        assert!(drag(lease, "7", &WAY, None, Pace::SURE, std::future::pending()).await.is_ok());
     }
 
     #[tokio::test]
@@ -425,7 +463,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_lets_go() {
         let (path, state) = comp("stop", Does::Answers);
-        let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), on_its_way(&state)).await;
+        let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), Pace::SURE, on_its_way(&state)).await;
         assert!(matches!(ended, Err(Broke::Stopped)));
         lets_go(&state, SOON);
     }
@@ -433,7 +471,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_from_before_presses_nothing() {
         let (path, state) = comp("before", Does::Answers);
-        assert!(matches!(drag(lease(&path).await, "7", &WAY, None, async {}).await, Err(Broke::Stopped)));
+        assert!(matches!(drag(lease(&path).await, "7", &WAY, None, Pace::SURE, async {}).await, Err(Broke::Stopped)));
         assert_eq!(state.lock().unwrap().presses, 0);
     }
 
@@ -441,7 +479,7 @@ mod tests {
     async fn it_has_not_begun_only_when_nothing_was_pressed() {
         for (name, done, not_begun) in [("first-0", 0, true), ("first-1", 1, true), ("first-2", 2, false)] {
             let (path, _) = comp(name, Does::RefusesFirst(done));
-            let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), std::future::pending()).await.err();
+            let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), Pace::SURE, std::future::pending()).await.err();
             assert_eq!(matches!(ended, Some(Broke::NotBegun(_))), not_begun, "{name}: {ended:?}");
             assert_eq!(matches!(ended, Some(Broke::Failed(_))), !not_begun, "{name}");
         }
@@ -450,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn an_error_lets_go() {
         let (path, state) = comp("error", Does::Refuses);
-        let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), std::future::pending()).await;
+        let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), Pace::SURE, std::future::pending()).await;
         assert!(matches!(ended, Err(Broke::Failed(_))));
         lets_go(&state, SOON);
     }
@@ -460,7 +498,7 @@ mod tests {
         for (name, does) in [("slow", Does::Slow(200)), ("mute", Does::Hangs)] {
             let (path, state) = comp(name, does);
             let (lease, began) = (lease(&path).await, Instant::now());
-            let ended = drag(lease, "7", &WAY, Some(Hold::Alt), std::future::pending()).await.map(|_| ());
+            let ended = drag(lease, "7", &WAY, Some(Hold::Alt), Pace::SURE, std::future::pending()).await.map(|_| ());
             assert!(matches!(ended, Err(Broke::TooLong)), "{name}: {ended:?}");
             assert!(began.elapsed() < MOST + SOON, "{name}");
             lets_go(&state, SOON);
@@ -472,7 +510,7 @@ mod tests {
         let (path, state) = comp("dropped", Does::Answers);
         let lease = lease(&path).await;
         tokio::select! {
-            ended = drag(lease, "7", &WAY, Some(Hold::Alt), std::future::pending()) => panic!("it was over before: {:?}", ended.map(|_| ())),
+            ended = drag(lease, "7", &WAY, Some(Hold::Alt), Pace::SURE, std::future::pending()) => panic!("it was over before: {:?}", ended.map(|_| ())),
             () = on_its_way(&state) => {}
         }
         lets_go(&state, SOON);
@@ -491,7 +529,7 @@ mod tests {
                     on_its_way(&there).await;
                     let _ = sleeps.recv();
                 };
-                let _ = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), stands_still).await;
+                let _ = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), Pace::SURE, stands_still).await;
             });
         });
         lets_go(&state, MOST * 3);
@@ -506,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn drags_until_it_is_killed() {
         let Some(path) = std::env::var_os(DIES) else { return };
-        let _ = drag(lease(Path::new(&path)).await, "7", &[(0.0, 0.0), (3000.0, 0.0)], Some(Hold::Alt), std::future::pending()).await;
+        let _ = drag(lease(Path::new(&path)).await, "7", &[(0.0, 0.0), (3000.0, 0.0)], Some(Hold::Alt), Pace::SURE, std::future::pending()).await;
     }
 
     #[tokio::test]
@@ -526,9 +564,20 @@ mod tests {
     }
 
     #[test]
+    fn a_pace_is_read_from_words_and_goes_only_through_the_points() {
+        assert_eq!(Pace::read(""), Pace::SURE);
+        let pace = Pace::read("before=17 after=0 every=x rests=9000 stride=0 other=3 nothing");
+        assert_eq!(pace, Pace { before: Duration::from_millis(17), after: Duration::ZERO, every: Pace::SURE.every, rests: Duration::from_millis(200), stride: f64::INFINITY });
+        let parts = along(&WAY, None, pace.stride).unwrap();
+        // the press, one batch up to the corner, one to the end, and the release
+        assert_eq!(parts.iter().map(|(ops, _)| ops.len()).collect::<Vec<_>>(), [2, 1, 1, 1]);
+        assert!(parts[1].1 && !parts[2].1);
+    }
+
+    #[test]
     fn it_rests_on_the_corners_and_not_along_a_curve() {
         let rests = |points: &[(f64, f64)]| -> Vec<(f64, f64)> {
-            let parts = along(points, None).unwrap();
+            let parts = along(points, None, Pace::SURE.stride).unwrap();
             parts.iter().filter(|(_, corner)| *corner).map(|(ops, _)| if let Some(DiveInputOp::PointerMoveAbs { x, y }) = ops.last() { (*x, *y) } else { panic!("{ops:?}") }).collect()
         };
         assert_eq!(rests(&WAY), [WAY[1]], "neither the start nor the end");
@@ -541,19 +590,19 @@ mod tests {
         assert_eq!(rests(&ring).len(), 11);
         // so many that it would never end
         let teeth: Vec<(f64, f64)> = (0..230).map(|i| (f64::from(i) * 5.0, if i % 2 == 0 { 0.0 } else { 14.0 })).collect();
-        let took = along(&teeth, None).unwrap().iter().map(|(_, corner)| if *corner { 20 } else { 12 }).sum::<u64>();
+        let took = along(&teeth, None, Pace::SURE.stride).unwrap().iter().map(|(_, corner)| if *corner { 20 } else { 12 }).sum::<u64>();
         assert!(rests(&teeth).len() == MOST_RESTS && took < 5000, "{took} ms");
     }
 
     #[test]
     fn the_way_has_no_leaps_and_what_goes_nowhere_is_none() {
-        let points: Vec<(f64, f64)> = along(&WAY, None).unwrap().iter().flat_map(|(ops, _)| ops).filter_map(|op| if let DiveInputOp::PointerMoveAbs { x, y } = op { Some((*x, *y)) } else { None }).collect();
-        assert!(points.windows(2).all(|two| (two[0].0 - two[1].0).hypot(two[0].1 - two[1].1) <= STRIDE + 0.01), "{points:?}");
+        let points: Vec<(f64, f64)> = along(&WAY, None, Pace::SURE.stride).unwrap().iter().flat_map(|(ops, _)| ops).filter_map(|op| if let DiveInputOp::PointerMoveAbs { x, y } = op { Some((*x, *y)) } else { None }).collect();
+        assert!(points.windows(2).all(|two| (two[0].0 - two[1].0).hypot(two[0].1 - two[1].1) <= Pace::SURE.stride + 0.01), "{points:?}");
         assert!(points.contains(&WAY[1]), "the corner is on the way");
-        assert!(along(&[(0.0, 0.0), (9000.0, 0.0)], None).unwrap().len() < 130, "a long way takes no more moves");
-        assert!(along(&[WAY[0], WAY[1], WAY[0]], None).is_some(), "round and back");
+        assert!(along(&[(0.0, 0.0), (9000.0, 0.0)], None, Pace::SURE.stride).unwrap().len() < 130, "a long way takes no more moves");
+        assert!(along(&[WAY[0], WAY[1], WAY[0]], None, Pace::SURE.stride).is_some(), "round and back");
         for nowhere in [&[][..], &[WAY[0]], &[WAY[0], (102.0, 101.0)], &[WAY[0], (f64::NAN, 1.0)], &[WAY[0], (f64::INFINITY, 1.0)]] {
-            assert!(along(nowhere, None).is_none(), "{nowhere:?}");
+            assert!(along(nowhere, None, Pace::SURE.stride).is_none(), "{nowhere:?}");
         }
     }
 }

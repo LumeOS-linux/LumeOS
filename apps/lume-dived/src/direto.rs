@@ -31,6 +31,7 @@ use crate::router::normalize_pt;
 use crate::scene::Scene;
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
+use crate::worker_pool::Thinks;
 use crate::{doing, keyper, refusal, sistema, trace};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
@@ -201,12 +202,15 @@ end
 
 // ---- the process of the model ----
 
+/// The program, the model, and how much it may think.
+type Who = (String, String, Thinks);
+
 /// One `claude` with the rules, and its conversation.
 struct Talk {
     child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
-    of: (String, String),
+    of: Who,
     started: Instant,
     pictures: u32,
     picture_bytes: usize,
@@ -248,17 +252,18 @@ type SharedQuiet = Arc<std::sync::Mutex<Quiet>>;
 /// One that was asked nothing yet.
 static SPARE: Mutex<Option<Talk>> = Mutex::const_new(None);
 
-fn who(config: &DiveConfig) -> (String, String) {
+fn who(config: &DiveConfig, thinks: Thinks) -> Who {
     let model = config.claude_model.as_deref().map(str::trim).filter(|model| !model.is_empty()).unwrap_or("sonnet");
-    (claude_bin(config), model.to_string())
+    (claude_bin(config), model.to_string(), thinks)
 }
 
 impl Talk {
-    fn new(config: &DiveConfig) -> Result<Self, String> {
-        let of = who(config);
+    fn new(config: &DiveConfig, thinks: Thinks) -> Result<Self, String> {
+        let of = who(config, thinks);
         let mut cmd = claude(&of.0, Reach::Nothing)?;
         cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"])
             .args(["--system-prompt", &rules(PIXELS), "--model", &of.1, "--effort", "low"])
+            .envs(thinks.environment().iter().copied())
             .stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|err| format!("failed to start the warm Claude worker ({}): {err}", of.0))?;
         let stdin = child.stdin.take().ok_or("warm worker missing stdin")?;
@@ -267,7 +272,7 @@ impl Talk {
     }
 
     fn serves(&mut self, config: &DiveConfig) -> bool {
-        self.of == who(config) && matches!(self.child.try_wait(), Ok(None))
+        self.of == who(config, direct::thinks()) && matches!(self.child.try_wait(), Ok(None))
     }
 
     /// The one that is ready, or a new one. Another gets ready at once: for the next request, or for when this conversation is long.
@@ -275,7 +280,7 @@ impl Talk {
         let wants = Instant::now();
         keyper::is_there().await?;
         let spare = SPARE.lock().await.take();
-        let mut talk = spare.and_then(|mut spare| spare.serves(config).then_some(spare)).map_or_else(|| Self::new(config), Ok)?;
+        let mut talk = spare.and_then(|mut spare| spare.serves(config).then_some(spare)).map_or_else(|| Self::new(config, direct::thinks()), Ok)?;
         warm(config);
         talk.waited = wants.elapsed();
         Ok(talk)
@@ -294,7 +299,7 @@ impl Talk {
             waited: std::mem::take(&mut self.waited),
             quiet,
             told: json!({
-                "path": "direct", "worker": if !fresh { "same" } else if self.started.elapsed() < COMES_UP_IN { "coming up" } else { "new" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
+                "path": "direct", "thinks": self.of.2.name(), "worker": if !fresh { "same" } else if self.started.elapsed() < COMES_UP_IN { "coming up" } else { "new" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
                 "picture_bytes": bytes, "pictures": self.pictures, "all_pictures_bytes": self.picture_bytes, "again": again, "end": "dropped",
             }),
         };
@@ -405,7 +410,7 @@ pub(crate) fn warm(config: &DiveConfig) {
         if spare.as_mut().is_some_and(|spare| spare.serves(&config)) {
             return;
         }
-        match Talk::new(&config) {
+        match Talk::new(&config, direct::thinks()) {
             Ok(talk) => *spare = Some(talk),
             Err(err) => log::warn!("lume-dived: the direct Dive has no process ready: {err}"),
         }
@@ -774,6 +779,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut in_doubt = false;
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
+    let mut takes_no_scene = false;
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -801,8 +807,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
-        if cena.as_ref().is_none_or(|cena| !cena.began()) {
-            cena = Cena::take(shared, &look.frame).await;
+        if !takes_no_scene && cena.as_ref().is_none_or(|cena| !cena.began()) {
+            cena = Cena::take(shared, &look.frame, look.scene.clone()).await;
         }
         let takes = cena.as_ref().map(Cena::told).unwrap_or_default();
 
@@ -970,24 +976,25 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             (None, false) => None,
             (None, true) => undone,
         };
-        if let Some(cena) = cena.as_mut().filter(|_| this.drew) {
+        if let Some(mut unready) = cena.take_if(|cena| this.drew && !cena.began()) {
+            // Nothing of it was drawn.
+            unready.leaves(shared).await;
+            takes_no_scene = true;
+        }
+        if let Some(cena) = cena.as_mut().filter(|cena| cena.began()) {
             let stops = |why: &str| format!("Parei no meio do desenho: {why}");
-            if let Some(why) = &this.broken {
-                return ended(false, &stops(why));
-            }
-            let missing = match cena.ends(shared).await {
-                Ok(missing) => missing,
-                Err(why) => return ended(false, &stops(&why)),
+            let ends = if let Some(why) = this.broken.take() { Err(why) } else { cena.ends(shared).await };
+            let end = match (ends, failed) {
+                (Err(why), _) => (false, stops(&why)),
+                (Ok(_), Some(why)) => (false, stops(&daemon::long_failure(&why, true))),
+                (Ok(None), None) => cena.says(this.done.as_deref()),
+                (Ok(Some(missing)), None) => {
+                    (told, seen, talk) = (missing, Some(look.frame), Some(now));
+                    continue;
+                }
             };
-            if let Some(why) = failed {
-                return ended(false, &stops(&daemon::long_failure(&why, true)));
-            }
-            let Some(missing) = missing else {
-                let (ok, say) = cena.says(this.done.as_deref());
-                return ended(ok, &say);
-            };
-            (told, seen, talk) = (missing, Some(look.frame), Some(now));
-            continue;
+            cena.leaves(shared).await;
+            return ended(end.0, &end.1);
         }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over()) {
             // What the model says of an act of the system it wrote before it was done.
@@ -1088,7 +1095,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         this.first_act.get_or_insert_with(|| asked.elapsed());
         this.in_doubt = true;
         if let Err(why) = cena.part(shared, &line.said, part).await {
-            this.broken = Some(why);
+            this.broken = Some(if cena.began() { why } else { format!("this app takes no scene now ({why}). Draw with the pointer and the keys instead") });
         }
         return;
     }
@@ -1340,6 +1347,31 @@ pub(crate) mod tests {
         }
         assert!(scene.contains("through 3 to 24 corners") && !scene.contains('{') && !scene.contains("Never send"));
         assert!(scene.contains("A task that says how to draw") && scene.contains("or that asks for boxes"));
+    }
+
+    #[tokio::test]
+    async fn how_much_it_thinks_is_told_to_the_process_of_the_lines_too() {
+        for (word, told) in [("", None), ("ligado", None), ("limitado\n", Some("MAX_THINKING_TOKENS=1024")), ("desligado", Some("MAX_THINKING_TOKENS=0"))] {
+            let env = std::env::temp_dir().join(format!("lume-dived-lines-think-{}-{}", std::process::id(), word.trim()));
+            let _ = std::fs::remove_file(&env);
+            let cli = crate::model_cli::tests::FakeCli::saying("lines-think", &format!("env > '{0}.new'; mv '{0}.new' '{0}'; exec sleep 60", env.display()));
+            let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+            let mut talk = Talk::new(&config, Thinks::read(word)).unwrap();
+            let mut read = None;
+            for _ in 0..500 {
+                read = std::fs::read_to_string(&env).ok();
+                if read.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let read = read.expect("it started");
+            assert_eq!(read.lines().find(|line| line.starts_with("MAX_THINKING_TOKENS")), told, "{word}");
+            assert_eq!(read.contains("_THINKING=1"), told.is_some(), "{word}");
+            // One that is ready and was started with another word is not taken.
+            assert_eq!(talk.serves(&config), told.is_none(), "{word}: this machine has no word");
+            let _ = std::fs::remove_file(&env);
+        }
     }
 
     #[test]

@@ -71,7 +71,7 @@ impl Thinks {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::AsItLikes => "ligado",
             Self::Little => "limitado",
@@ -79,7 +79,7 @@ impl Thinks {
         }
     }
 
-    const fn environment(self) -> &'static [(&'static str, &'static str)] {
+    pub(crate) const fn environment(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::AsItLikes => &[],
             Self::Little => &[("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"), ("MAX_THINKING_TOKENS", "1024")],

@@ -4821,6 +4821,7 @@ pub(crate) async fn drag_direct(
     points: &[(f64, f64)],
     hold: Option<lume_wm::drag::Hold>,
     id: &str,
+    pace: lume_wm::drag::Pace,
 ) -> (Result<(), String>, bool) {
     use lume_wm::drag::Broke;
     let epoch = task_gen(shared).await;
@@ -4831,7 +4832,7 @@ pub(crate) async fn drag_direct(
         Err(err) => return (Err(err.to_string()), false),
     };
     let sent_at = Instant::now();
-    let went = lume_wm::drag::drag(lease, id, points, hold, halted(shared, epoch)).await;
+    let went = lume_wm::drag::drag(lease, id, points, hold, pace, halted(shared, epoch)).await;
     if went.is_ok() {
         times::mine(shared).await.acted(sent_at);
     }
