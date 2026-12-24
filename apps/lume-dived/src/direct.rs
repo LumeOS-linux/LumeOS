@@ -1283,8 +1283,11 @@ pub(crate) mod tests {
             // it was asked before
             ("lines-says-other-later", vec![in_part, &["click 30 40"], says, refused, &["click 60 40"], says], 3, false, OTHER.to_string()),
             ("lines-says-waited", vec![refused, &["wait 10\nmove 30 40"], says], 1, false, FAILED.to_string()),
-            // nothing failed
-            ("lines-says-only", vec![says], 0, true, "Pronto.".to_string()),
+            // nothing failed, and nothing went out: to wait and to move is nothing either
+            ("lines-says-only", vec![says], 0, true, "Não mexi em nada.".to_string()),
+            ("lines-done-only", vec![&["done \"Desenhei tudo.\""]], 0, true, "Não mexi em nada. Desenhei tudo.".to_string()),
+            ("lines-done-waited", vec![&["wait 10\nmove 30 40"], &["done \"Pronto.\""]], 1, true, "Não mexi em nada.".to_string()),
+            ("lines-done-acted", vec![&["click 30 40"], &["done \"Pronto.\""]], 1, true, "Pronto.".to_string()),
         ] {
             let (_cli, mind) = writes(name, &replies, false);
             let (shared, seen, task) = turn_of(name, "desenha", mind).await;

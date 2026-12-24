@@ -930,12 +930,31 @@ const LAST_LOOK: &str = "If this was not a drawing, just write done again. If it
 const LOOK_AGAIN: &str = "This shows your repairs. Repair what is still wrong by the same list, for the last time, or write done.\n";
 const NO_MORE: &str = "The time for repairs is over: finish only what is half made, and write done.\n";
 
+/// Whether `said` tells nothing but that all is done.
+fn is_bare(said: &str) -> bool {
+    const BARE: &[&str] = &["", "pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished"];
+    BARE.contains(&normalize_pt(said).as_str())
+}
+
+const NOTHING_DONE: &str = "Não mexi em nada.";
+
+/// What the user reads when the model ends with `said`, and nothing of the request went out: the Dive knows that much. The answer to a
+/// question is told as it is, and so is a question of the model.
+fn untouched(said: &str, request: &str) -> String {
+    let said = said.trim();
+    let orders = crate::proof::asks_to_act(request) && (Orders::of(request).acts > 0 || is_to_draw(request));
+    match said {
+        _ if is_bare(said) => NOTHING_DONE.into(),
+        _ if orders && !said.ends_with('?') => format!("{NOTHING_DONE} {said}"),
+        _ => said.into(),
+    }
+}
+
 /// What the user reads when the model ends with `said` and a line that failed was not made good. A bare «Pronto.» would tell them
 /// that all is there; a reason or a question is for them to read, whole.
 fn not_ended(said: &str, undone: &[Undone]) -> String {
     let failed = if undone.iter().all(|undone| undone.since == Since::Other) { "Não terminei: um passo falhou e não foi refeito." } else { "Não terminei: o último passo falhou." };
-    const BARE: &[&str] = &["pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished"];
-    if BARE.contains(&normalize_pt(said).as_str()) { failed.into() } else { format!("{failed} {}", said.trim()) }
+    if is_bare(said) { failed.into() } else { format!("{failed} {}", said.trim()) }
 }
 
 /// After a question about the name of a file, whose answer opens that file and does nothing else.
@@ -1032,6 +1051,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut wanted: Option<String> = None;
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
+    // Whether anything of it did, or may have.
+    let mut acted = false;
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -1226,6 +1247,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             break answer;
         };
         in_doubt |= this.in_doubt;
+        acted |= this.in_doubt || this.went.iter().any(|(_, act)| does_something(act));
         // Whatever way it ended: nothing is held while the model thinks.
         this.let_go = hands.let_go(shared).await.or(this.let_go.take());
         shared.lock().await.times.model(epoch, spent);
@@ -1254,6 +1276,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             trace::emit("direct.undone", json!({ "round": round, "steps": undone.len(), "since": format!("{:?}", undone.iter().map(|undone| undone.since).max()), "in_doubt": undone.iter().any(|undone| undone.in_doubt) }));
         }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_empty() && this.is_over() && !last_look) {
+            if !acted {
+                return ended(true, &untouched(done, request));
+            }
             // What the model says of an act of the system it wrote before it was done.
             let of_the_system = sistema::in_one_line(&this.of_the_system);
             let say = [of_the_system.as_str(), done.trim(), "Pronto."].into_iter().find(|say| !say.is_empty());
@@ -1316,7 +1341,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     (seen, talk) = (Some(look.frame), Some(now));
                     continue;
                 }
-                return if undone.is_empty() { ended(true, &said) } else { ended(false, &not_ended(&said, &undone)) };
+                return match (undone.is_empty(), acted) {
+                    (true, true) => ended(true, &said),
+                    (true, false) => ended(true, &untouched(&said, request)),
+                    (false, _) => ended(false, &not_ended(&said, &undone)),
+                };
             }
             told.push_str("Your last reply had no command that can be read.\n");
         }
@@ -1778,6 +1807,28 @@ mod tests {
             let clicks = seen.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("click")).count();
             assert_eq!(clicks, 0, "{name}: the late line of the first one");
             let _ = std::fs::remove_dir_all(at);
+        }
+    }
+
+    /// Nothing went out: «Pronto.» is not true, and an answer is.
+    #[test]
+    fn when_nothing_went_out_the_user_reads_so_and_an_answer_is_told_as_it_is() {
+        for (request, said, reads) in [
+            ("abre o menu", "Pronto.", NOTHING_DONE),
+            ("abre o menu", "", NOTHING_DONE),
+            ("abre o menu", "O menu já está aberto.", "Não mexi em nada. O menu já está aberto."),
+            ("escreve oi no bloco de notas", "Escrevi o texto.", "Não mexi em nada. Escrevi o texto."),
+            ("desenha uma casa", "Desenhei a casa.", "Não mexi em nada. Desenhei a casa."),
+            ("abre o arquivo", "Qual deles?", "Qual deles?"),
+            ("que horas são?", "São 19h20.", "São 19h20."),
+            ("que horas são", "São 19h20.", "São 19h20."),
+            ("me diz as horas", "São 19h20.", "São 19h20."),
+            ("resume essa página", "É uma receita de pão.", "É uma receita de pão."),
+            ("quanto é 12 vezes 7?", "84.", "84."),
+            ("oi", "Oi! O que você precisa?", "Oi! O que você precisa?"),
+            ("obrigado", "De nada.", "De nada."),
+        ] {
+            assert_eq!(untouched(said, request), reads, "{request} / {said}");
         }
     }
 
