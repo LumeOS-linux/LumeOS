@@ -8613,7 +8613,7 @@ pub(crate) mod tests {
             }
 
             const MANDA: &str = "compara os dois projetos e manda oi no chat";
-            const SENT: &str = "Algo já foi enviado neste pedido.";
+            const SENT: &str = "Este pedido já pode ter enviado algo.";
 
             fn enter() -> Value {
                 json!({ "type": "key_combo", "keys": ["Return"] })
@@ -8677,7 +8677,7 @@ pub(crate) mod tests {
                 on("asked::a_long_request_that_erased_by_one_button_asks_before_another", desk, async |shared, desk| {
                     let by = |name: &str| json!([on_button(name)]);
                     let prompt = "compara os dois projetos e exclui o relatório";
-                    goes_once(&shared, &desk, prompt, (by("Excluir"), by("Apagar")), ["clicked Excluir", "clicked Apagar"], "Algo já foi apagado neste pedido.").await;
+                    goes_once(&shared, &desk, prompt, (by("Excluir"), by("Apagar")), ["clicked Excluir", "clicked Apagar"], "Este pedido já pode ter apagado algo.").await;
                 });
             }
 
