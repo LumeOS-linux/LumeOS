@@ -26,6 +26,7 @@ use crate::daemon::{self, SharedState, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
+use crate::proof::Orders;
 use crate::router::normalize_pt;
 use crate::scene::{Element, Scene};
 use crate::times::{self, Part, Spent};
@@ -937,6 +938,9 @@ fn not_ended(said: &str, undone: &[Undone]) -> String {
     if BARE.contains(&normalize_pt(said).as_str()) { failed.into() } else { format!("{failed} {}", said.trim()) }
 }
 
+/// After a question about the name of a file, whose answer opens that file and does nothing else.
+pub(crate) const REST_IS_LEFT: &str = ". Eu só abro: o resto do pedido, peça de novo depois.";
+
 const NOTHING_SINCE: &str = "done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n";
 const OTHER_SINCE: &str = "This does not end it yet: a command failed earlier, and none like it ran since. Look at the new picture for what that one was for. \
     If it is there, or the task does not need it, write done again. If it is missing, do it now. If it cannot be done, or you need the user, use only say \"...\" and stop.\n";
@@ -1227,7 +1231,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         );
         if let Some(asks) = this.asks.take() {
             // The answer is the next thing that the user says, and no word of the model takes the place of the question.
-            return ended(false, &asks);
+            let rest = if Orders::of(request).are_several() { REST_IS_LEFT } else { "" };
+            return ended(false, &format!("{asks}{rest}"));
         }
         history.append(&mut this.ran.clone());
         strokes.drags += this.strokes.drags;

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::direct::tests::{STANDS_IN, writes};
+use crate::direto::REST_IS_LEFT;
 
 #[tokio::test]
 async fn a_question_about_two_files_of_one_name_is_read_and_answered() {
@@ -36,7 +37,7 @@ async fn a_question_about_two_files_of_one_name_is_read_and_answered() {
                 break;
             }
         }
-        assert!(!said.0 && said.1.contains("Qual abro? 1) ") && said.1.contains("contas") && said.1.contains("notas"), "{said:?}");
+        assert!(!said.0 && !said.1.ends_with(REST_IS_LEFT) && said.1.contains("Qual abro? 1) ") && said.1.contains("contas") && said.1.contains("notas"), "{said:?}");
         assert!(shared.lock().await.ear.is_none(), "the next Esc is for the app");
         // The answer goes to no model. No program opens in a test, and why is no word of one either.
         let before = questions();
@@ -45,12 +46,16 @@ async fn a_question_about_two_files_of_one_name_is_read_and_answered() {
         assert!(reads.is_none_or(|reads| answered == reads) && !answered.contains("Pronto"), "{answer}: {answered}");
         assert!(shared.lock().await.name_asked.until().is_none() && shared.lock().await.ear.is_none(), "{answer}");
     }
-    // A new request right after the question is one for the model.
+    // The answer opens the file and does nothing else, so whoever asked for more reads that. A new request right after the
+    // question is one for the model.
+    let mut said = String::new();
     for _ in 0..20 {
-        if ends("abre o arquivo provadois").await.1.contains("Achei 2") {
+        said = ends("abre o arquivo provadois e escreve a data").await.1;
+        if said.contains("Achei 2") {
             break;
         }
     }
+    assert!(said.contains("Qual abro? 1) ") && said.ends_with(REST_IS_LEFT), "{said}");
     let before = questions();
     ends("clica em Salvar").await;
     assert!(questions() > before);
