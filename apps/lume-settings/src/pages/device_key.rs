@@ -246,7 +246,7 @@ impl Exchange {
                 .action(button("Continue", Kind::Primary, self.can_start().then_some(Msg::Start))),
             Stage::Compare { .. } => {
                 let answer = |same| (!self.answered).then_some(Msg::Answer(same));
-                if fits(&COMPARES) {
+                if fits(&COMPARES, ui_text::scale()) {
                     sheet
                         .leading(button(COMPARES[0], Kind::Neutral, Some(Msg::Leave)))
                         .action(button(COMPARES[1], Kind::Neutral, answer(false)))
@@ -299,12 +299,12 @@ impl Exchange {
     }
 }
 
-/// Whether these buttons are in one row whole.
-fn fits(labels: &[&str]) -> bool {
+/// Whether these buttons are in one row whole, with letters this large.
+fn fits(labels: &[&str], letters: f32) -> bool {
     let set = lume_ui::tokens::now();
     let m = lume_ui::shell::button::Size::Large.measures(set);
     let font = cosmic::iced::Font { weight: Style::Body.emphasized_weight(), ..Style::Body.font() };
-    let words: f32 = labels.iter().map(|label| ui_text::width(label, font, ui_text::px(m.text)) + 2.0 * m.pad_x).sum();
+    let words: f32 = labels.iter().map(|label| ui_text::width(label, font, m.text * letters) + 2.0 * m.pad_x).sum();
     words + labels.len() as f32 * set.dialog.button_gap <= WIDTH - 2.0 * set.dialog.pad
 }
 
@@ -382,12 +382,8 @@ mod tests {
         if !widgets::nevoa() {
             return;
         }
-        let was = ui_text::scale();
-        ui_text::set_scale(1.0);
-        assert!(fits(&COMPARES));
-        ui_text::set_scale(1.4);
-        assert!(!fits(&COMPARES));
-        ui_text::set_scale(was);
+        assert!(fits(&COMPARES, 1.0));
+        assert!(!fits(&COMPARES, 1.4));
     }
 
     #[test]
