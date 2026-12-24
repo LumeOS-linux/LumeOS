@@ -11,7 +11,7 @@ use cosmic::iced::core::{Layout, Rectangle, Widget, layout, mouse, renderer};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container, text};
-use lume_ui::palette::{CardColors, ControlColors, Place, READS, SheetColors, atop, contrast, mix, on_any_ground, toward};
+use lume_ui::palette::{CardColors, ControlColors, Place, READS, SheetColors, atop, contrast, on_any_ground};
 use lume_ui::shell::button::{self as control, Kind, Size};
 use lume_ui::shell::sheet;
 use lume_ui::tokens;
@@ -111,12 +111,16 @@ pub fn pointed_with_buttons(look: &Look) -> (Look, Look) {
         }
     }
     let [top, base, hover, pressed, row_on, row_on_hover, row_on_pressed] = plates;
-    // As drawn: on this glass the sheet's own red and green are nearly white.
-    let drawn = if look.dark { Look::new(true, look.accent, 1.0) } else { *look };
-    let (danger_soft, danger) = tinted(&hot, c.danger_soft, drawn.danger);
-    let (success_soft, success) = tinted(&hot, c.success_soft, drawn.success);
+    let mut keys = *look;
+    if look.dark {
+        // As drawn: on this glass the sheet's own red and green are nearly white.
+        let drawn = Look::new(true, look.accent, 1.0);
+        (keys.danger, keys.success) = (drawn.danger, drawn.success);
+    }
+    let danger_soft = backed(look, &hot, c.danger_soft, keys.danger);
+    let success_soft = backed(look, &hot, c.success_soft, keys.success);
     let control = ControlColors { top, base, hover, pressed, row_on, row_on_hover, row_on_pressed, danger_soft, success_soft, ..c };
-    (hot, Look { control, danger, success, ..*look })
+    (hot, Look { control, ..keys })
 }
 
 /// The buttons of a card that has not the pointer on it, given `keys`, those it
@@ -126,22 +130,18 @@ pub fn unpointed(look: &Look, keys: &Look) -> Look {
     Look { control, danger: keys.danger, success: keys.success, ..*look }
 }
 
-/// A red or a green button's `plate` and its `ink`, which read on the card
-/// `hot`, under the pointer too. On clear dark glass the ink alone would have to
-/// be white: it goes a little lighter, and the plate has as much shade under it
-/// as the ink still needs.
-fn tinted(hot: &Look, plate: Color, ink: Color) -> (Color, Color) {
-    if !hot.dark {
-        return (plate, ink);
+/// A red or a green button's `plate`, that its `ink` reads on over the card
+/// `hot`, under the pointer too: on clear dark glass the sheet's own colour is
+/// under it, as much as that takes.
+fn backed(look: &Look, hot: &Look, plate: Color, ink: Color) -> Color {
+    if !look.dark {
+        return plate;
     }
-    let lighter = mix(ink, Color::WHITE, 0.2);
-    let shaded = |light: f32| atop(plate, Color { a: 1.0 - light, ..Color::BLACK });
-    let on = |plate: Color| {
-        let rest = atop(plate, worst(hot));
-        [rest, atop(hot.control.fill, rest)]
-    };
-    let plate = shaded(most(|light| on(shaded(light)).into_iter().all(|under| contrast(lighter, under) >= READS)));
-    (plate, toward(ink, lighter, &on(plate), READS))
+    let with = |clear: f32| atop(plate, Color { a: 1.0 - clear, ..ground(look) });
+    with(most(|clear| {
+        let rest = atop(with(clear), worst(hot));
+        [rest, atop(look.control.fill, rest)].into_iter().all(|under| contrast(ink, under) >= READS)
+    }))
 }
 
 /// What is small on a card (the app, the hour, how many more), in one ink with
