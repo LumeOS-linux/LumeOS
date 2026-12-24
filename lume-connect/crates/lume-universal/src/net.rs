@@ -671,12 +671,12 @@ async fn talk(
                         }
                         continue;
                     }
-                    Some(FromDevice::Motion(port)) => {
+                    Some(FromDevice::Motion { port, sdk }) => {
                         // Once: the steps are counted from the start of the connection.
                         if motion.is_none() {
                             let sock = datagrams(&s, port).inspect_err(|e| warn!(peer, error = %e, "no datagrams to the device")).ok();
                             debug!(peer, port, "the device takes datagrams");
-                            let mut m = Motion::new(keys, heard);
+                            let mut m = Motion::new(keys, sdk, heard);
                             m.speed(speed);
                             for old in pending.drain(..) {
                                 if let Some(step) = m.take(old, heard) {
@@ -1045,7 +1045,7 @@ pub(crate) mod tests {
             let mut p = Self { taker, r: Reader::new(r, &keys.desktop), w, sealer: Sealer::new(&keys.device), udp, deaf: false };
             // So slow a setting that nothing is accelerated.
             p.say(FromDevice::Status(Status { width: 10, height: 20, speed: Some(-7), inject: Inject::Hid })).await;
-            p.say(FromDevice::Motion(p.udp.local_addr().unwrap().port())).await;
+            p.say(FromDevice::Motion { port: p.udp.local_addr().unwrap().port(), sdk: 34 }).await;
             p
         }
 

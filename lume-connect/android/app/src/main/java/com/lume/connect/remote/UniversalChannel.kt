@@ -227,7 +227,7 @@ object ToDesktop {
 
     fun hidGone(which: Which): ByteArray = byteArrayOf(0x83.toByte(), which.ordinal.toByte())
 
-    /** Datagrams are taken on this port. */
-    fun motion(port: Int): ByteArray =
-        ByteBuffer.allocate(3).order(ByteOrder.LITTLE_ENDIAN).put(0x84.toByte()).putShort(port.toShort()).array()
+    /** Datagrams are taken on this port, by this Android. */
+    fun motion(port: Int, sdk: Int): ByteArray =
+        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).put(0x84.toByte()).putShort(port.toShort()).put(sdk.toByte()).array()
 }

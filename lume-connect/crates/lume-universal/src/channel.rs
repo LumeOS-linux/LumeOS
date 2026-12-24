@@ -307,8 +307,8 @@ pub enum FromDevice {
     Pong(u32),
     /// A HID device it had made is gone.
     HidGone(Which),
-    /// It takes datagrams on this port ([`crate::motion`]).
-    Motion(u16),
+    /// It takes datagrams on this port ([`crate::motion`]), and is this Android.
+    Motion { port: u16, sdk: u8 },
 }
 
 impl ToDevice {
@@ -418,7 +418,7 @@ impl FromDevice {
                 o
             }
             Self::HidGone(w) => vec![0x83, *w as u8],
-            Self::Motion(port) => [&[0x84][..], &port.to_le_bytes()].concat(),
+            Self::Motion { port, sdk } => [&[0x84][..], &port.to_le_bytes(), &[*sdk]].concat(),
         }
     }
 
@@ -437,7 +437,7 @@ impl FromDevice {
             }),
             (0x82, 4) => Self::Pong(u32::from_le_bytes(p.try_into().ok()?)),
             (0x83, 1) => Self::HidGone(Which::from_u8(p[0])?),
-            (0x84, 2) => Self::Motion(u16::from_le_bytes([p[0], p[1]])),
+            (0x84, 3) => Self::Motion { port: u16::from_le_bytes([p[0], p[1]]), sdk: p[2] },
             _ => return None,
         })
     }

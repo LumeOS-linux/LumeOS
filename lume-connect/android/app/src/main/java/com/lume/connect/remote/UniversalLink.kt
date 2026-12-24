@@ -8,6 +8,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -229,7 +230,7 @@ class UniversalLink(
         private var visiting = false
         private var resting = false
         private var motion: UniversalMotion? = null
-        private val glide = Glide(System::nanoTime, Accel()) { write(Which.MOUSE, it) }
+        private val glide = Glide(System::nanoTime, Ballistics(Build.VERSION.SDK_INT)) { write(Which.MOUSE, it) }
         private var datagrams: DatagramChannel? = null
         /** When the desktop was last heard, and the last line its keyboard got. */
         @Volatile
@@ -305,7 +306,7 @@ class UniversalLink(
                 runCatching { read(c, moves) }
                 runCatching { c.close() }
             }, "lume-universal-motion").start()
-            say(ToDesktop.motion((c.localAddress as InetSocketAddress).port))
+            say(ToDesktop.motion((c.localAddress as InetSocketAddress).port, Build.VERSION.SDK_INT))
         }
 
         private fun read(c: DatagramChannel, moves: UniversalMotion) {

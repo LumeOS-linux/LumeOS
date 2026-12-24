@@ -8,7 +8,7 @@ package com.lume.connect.remote
  *
  * Any thread may add; one calls [play]. Times are in ns.
  */
-internal class Glide(private val clock: () -> Long, val accel: Accel, private val write: (ByteArray) -> Unit) {
+internal class Glide(private val clock: () -> Long, val accel: Ballistics, private val write: (ByteArray) -> Unit) {
     private class Way(var dx: Float, var dy: Float, var wheel: Int, var pan: Int, val buttons: Int, var ms: Float)
 
     private class Step(val hold: Int, val run: () -> Unit)
@@ -97,8 +97,9 @@ internal class Glide(private val clock: () -> Long, val accel: Accel, private va
         val (dx, dy) = accel.give(now, x, y)
         val lines = UniversalMotion.reports(w.buttons, dx, dy, w.wheel, w.pan)
         due = maxOf(due, now) + ((if (all) w.ms / rate else TICK_MS) * MS).toLong()
-        // Two at the same time would be of endless speed.
-        free = now + MS
+        // The closer two are, the less is known of the speed Android will see: `hid` takes its
+        // moment too. Of a lump they are as far apart as a frame.
+        free = now + (if (waits > TICK_MS) TICK_MS.toLong() else LEAST_MS) * MS
         w.dx -= x
         w.dy -= y
         w.wheel = 0
@@ -112,6 +113,7 @@ internal class Glide(private val clock: () -> Long, val accel: Accel, private va
         private const val MS = 1_000_000L
         private const val TICK_MS = 8f
         private const val EARLY_MS = 6L
+        private const val LEAST_MS = 3L
         /** Each so much that waits adds its own speed. */
         private const val CATCH_UP_MS = 25f
 

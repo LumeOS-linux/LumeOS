@@ -19,8 +19,9 @@ use std::time::Duration;
 use lume_secure::{Gcm, TAG_LEN};
 use tokio::time::Instant;
 
+use crate::ballistics::Ballistics;
 use crate::channel::{Keys, ToDevice};
-use crate::pointer::{AccelParams, Estimator, STOPPED_GAP};
+use crate::pointer::STOPPED_GAP;
 
 /// Positions no closer than this on a quick network, as over the cable ...
 const QUICK_GAP: Duration = Duration::from_millis(4);
@@ -123,8 +124,7 @@ pub struct Motion {
     moved: Option<Instant>,
     moving: Duration,
     /// Android's acceleration, as the hand's speed asks for it, and the way it makes, unrounded.
-    accel: Estimator,
-    began: Instant,
+    accel: Ballistics,
     way: (f64, f64),
     step: u32,
     /// Not heard of yet, oldest first; none where it is too long for here.
@@ -147,7 +147,7 @@ pub struct Answer {
 }
 
 impl Motion {
-    pub fn new(keys: &Keys, now: Instant) -> Self {
+    pub fn new(keys: &Keys, sdk: u8, now: Instant) -> Self {
         Self {
             seal: Gcm::new(&keys.motion_desktop),
             open: Gcm::new(&keys.motion_device),
@@ -156,8 +156,7 @@ impl Motion {
             place: Place::default(),
             moved: None,
             moving: Duration::ZERO,
-            accel: Estimator::new(AccelParams::default(), 1, 1),
-            began: now,
+            accel: Ballistics::new(sdk, now),
             way: (0.0, 0.0),
             step: 0,
             waiting: VecDeque::new(),
@@ -179,7 +178,7 @@ impl Motion {
 
     /// The device's pointer speed setting. The app reckons with the same one.
     pub fn speed(&mut self, setting: Option<i8>) {
-        self.accel.params.scale = (f32::from(setting.unwrap_or(0).clamp(-7, 7)) / 4.0).exp2();
+        self.accel.setting = setting.unwrap_or(0).clamp(-7, 7);
     }
 
     /// The mouse went this far. Android would have given it `gain` times the way, by the speed
@@ -189,9 +188,9 @@ impl Motion {
             let since = self.moved.map_or(STOPPED_GAP, |t| now.saturating_duration_since(t));
             self.moving += if since < STOPPED_GAP { since } else { START };
             self.moved = Some(now);
-            let gain = self.accel.apply(now.saturating_duration_since(self.began), dx, dy).gain / self.accel.params.scale;
-            self.way.0 += f64::from(dx) * f64::from(gain);
-            self.way.1 += f64::from(dy) * f64::from(gain);
+            let gain = self.accel.report(now, dx, dy);
+            self.way.0 += f64::from(dx) * gain;
+            self.way.1 += f64::from(dy) * gain;
         }
         let fine = |v: f64| (v * f64::from(FINE)).round() as i64 as i32;
         self.place.at = At::Way(fine(self.way.0), fine(self.way.1));
@@ -426,7 +425,7 @@ pub(crate) mod tests {
     #[test]
     fn a_lost_datagram_is_made_good_by_the_next_and_a_late_one_says_nothing() {
         let (k, now) = (keys(), Instant::now());
-        let (mut pc, mut app) = (Motion::new(&k, now), Taker::new(&k));
+        let (mut pc, mut app) = (Motion::new(&k, 34, now), Taker::new(&k));
         let mut all = Vec::new();
         for i in 0..5 {
             assert!(pc.take(mv(0, 10, -3), now + STOPPED_GAP * i).is_none(), "motion is no step");
@@ -447,7 +446,7 @@ pub(crate) mod tests {
     fn a_press_comes_where_it_was_whichever_way_is_first() {
         let (k, now) = (keys(), Instant::now());
         // The channel stuck: the datagrams bring the press, and it is not taken twice.
-        let (mut pc, mut app) = (Motion::new(&k, now), Taker::new(&k));
+        let (mut pc, mut app) = (Motion::new(&k, 34, now), Taker::new(&k));
         pc.take(mv(0, 100, 0), now);
         let _lost = pc.datagram(now, false).unwrap();
         let on_channel = pc.take(press(1), now).expect("a step");
@@ -461,7 +460,7 @@ pub(crate) mod tests {
         assert!(pc.answered(&mut answer.clone(), now).is_none(), "an old answer");
 
         // The datagrams lost: motion after the press waits for it.
-        let (mut pc, mut app) = (Motion::new(&k, now), Taker::new(&k));
+        let (mut pc, mut app) = (Motion::new(&k, 34, now), Taker::new(&k));
         pc.take(mv(0, 100, 0), now);
         let long = ToDevice::HidOpen { which: Which::Mouse, lines: "x".repeat(600) };
         let open = pc.take(long, now).unwrap();
@@ -477,7 +476,7 @@ pub(crate) mod tests {
     #[test]
     fn the_channel_has_the_positions_until_the_datagrams_are_answered() {
         let (k, t) = (keys(), Instant::now());
-        let (mut pc, mut app) = (Motion::new(&k, t), Taker::new(&k));
+        let (mut pc, mut app) = (Motion::new(&k, 34, t), Taker::new(&k));
         assert!(pc.due().is_none(), "nothing to say before a visit");
         pc.take(ToDevice::Enter, t).unwrap();
         pc.take(mv(0, 5, 0), t + STOPPED_GAP * 1);
@@ -503,14 +502,14 @@ pub(crate) mod tests {
     #[test]
     fn the_time_the_hand_took_goes_with_the_way() {
         let (k, t) = (keys(), Instant::now());
-        let mut pc = Motion::new(&k, t);
+        let mut pc = Motion::new(&k, 34, t);
         for at in [0, 4, 8, 20, 500, 504] {
             pc.take(mv(0, 1, 0), t + Duration::from_millis(at));
         }
         assert_eq!((pc.place.at, pc.place.ms), (At::Way(6 * 16, 0), 4 + 4 + 4 + 12 + 4 + 4));
         // 2000 px/s: 1 + 1500 / 2500 * 2. The slowest setting makes them 595.
         for (setting, gain) in [(0, 2.2), (-7, 1.0757)] {
-            let mut pc = Motion::new(&k, t);
+            let mut pc = Motion::new(&k, 34, t);
             pc.speed(Some(setting));
             for i in 0..100 {
                 pc.take(mv(0, 8, 0), t + Duration::from_millis(4 * i));
@@ -525,7 +524,7 @@ pub(crate) mod tests {
     #[test]
     fn a_datagram_is_as_the_app_reads_it() {
         let (k, now) = (keys(), Instant::now());
-        let mut pc = Motion::new(&k, now);
+        let mut pc = Motion::new(&k, 34, now);
         pc.take(ToDevice::Move { buttons: 0, dx: 300, dy: -2, wheel: -1, pan: 0 }, now);
         pc.take(press(1), now).unwrap();
         pc.take(ToDevice::Move { buttons: 1, dx: 1, dy: 1, wheel: 0, pan: 2 }, now + STOPPED_GAP);

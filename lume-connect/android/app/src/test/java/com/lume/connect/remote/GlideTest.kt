@@ -12,7 +12,7 @@ class GlideTest {
     private val ms = 1_000_000L
     private var now = 0L
     private val out = mutableListOf<Pair<Long, String>>()
-    private val glide = Glide({ now }, Accel()) { out += now / ms to String(it).trim().substringAfter("\"report\":").removeSuffix("}") }
+    private val glide = Glide({ now }, Ballistics(34)) { out += now / ms to String(it).trim().substringAfter("\"report\":").removeSuffix("}") }
 
     /** Plays until [until] ms, bringing what [air] has when its time comes. */
     private fun play(until: Long, air: Map<Long, () -> Unit> = emptyMap()) {
@@ -25,29 +25,17 @@ class GlideTest {
 
     private fun dx(line: String) = line.trim('[', ']').split(',').map { it.toInt() }.let { (it[1] or (it[2] shl 8)).toShort().toInt() }
 
-    /** Android, at its plain pointer speed: how far the pointer goes for reports at these times. */
-    private fun android(reports: List<Pair<Long, Int>>): Float {
-        val seen = ArrayDeque<Pair<Double, Double>>()
-        var raw = 0.0
-        var at = 0f
-        for ((t, d) in reports) {
-            if (seen.isNotEmpty() && t - seen.last().first * 1000 >= 39.999) seen.clear()
-            raw += d
-            seen += t / 1000.0 to raw
-            while (t / 1000.0 - seen.first().first > 0.1) seen.removeFirst()
-            val mt = seen.sumOf { it.first } / seen.size
-            val mx = seen.sumOf { it.second } / seen.size
-            val v = if (seen.size < 2) 0.0 else abs(seen.sumOf { (it.first - mt) * (it.second - mx) } / seen.sumOf { (it.first - mt) * (it.first - mt) })
-            at += d * (1 + ((v - 500) / 2500).coerceIn(0.0, 1.0) * 2).toFloat()
-        }
-        return at
+    /** How far this Android takes the pointer for reports at these times. */
+    private fun android(sdk: Int, reports: List<Pair<Long, Int>>): List<Float> {
+        val b = Ballistics(sdk)
+        return reports.map { (t, d) -> (d * b.report(t * ms, d, 0)).toFloat() }
     }
 
     @Test
     fun onAGoodNetworkNothingWaitsAndTheMouseIsItself() {
         val hand = (0L until 100L).map { it * 4 to if (it < 50) 3 else 11 }
         // How far Android takes it at the times of the hand, as the desktop says it.
-        val way = hand.indices.map { android(hand.take(it + 1)) - android(hand.take(it)) }
+        val way = android(34, hand)
         play(500, hand.indices.associate { hand[it].first to { glide.way(way[it], 0f, 0, 0, 4, 0) } })
         assertEquals(hand.map { it.first }, out.map { it.first })
         hand.zip(out).forEach { (h, o) -> assertTrue("$h $o", abs(h.second - dx(o.second)) <= 1) }
@@ -55,14 +43,14 @@ class GlideTest {
 
     @Test
     fun howeverItComesThePointerGoesAsFar() {
-        for (seed in 1..20) {
+        for (sdk in listOf(34, 36)) for (seed in 1..20) {
             val r = Random(seed)
-            val one = Glide({ now }, Accel()) { out += now / ms to String(it).trim().substringAfter("\"report\":").removeSuffix("}") }
+            val one = Glide({ now }, Ballistics(sdk)) { out += now / ms to String(it).trim().substringAfter("\"report\":").removeSuffix("}") }
             out.clear()
             now = 0
             val hand = (0L until 200L).map { it * 4 to 2 + (it / 20 % 5).toInt() * 3 }
-            val whole = android(hand)
-            val way = hand.indices.map { android(hand.take(it + 1)) - android(hand.take(it)) }
+            val way = android(sdk, hand)
+            val whole = way.sum()
             // In lumps of up to 100 ms.
             val air = mutableMapOf<Long, () -> Unit>()
             var i = 0
@@ -77,8 +65,8 @@ class GlideTest {
                 one.play()
                 now += ms / 4
             }
-            val got = android(out.map { it.first to dx(it.second) })
-            assertTrue("$seed: $got of $whole", abs(got - whole) <= whole * 0.03f)
+            val got = android(sdk, out.map { it.first to dx(it.second) }).sum()
+            assertTrue("$sdk $seed: $got of $whole", abs(got - whole) <= whole * 0.03f)
             assertTrue("$seed: over at ${out.last().first}", out.last().first <= 800 + 60)
         }
     }
