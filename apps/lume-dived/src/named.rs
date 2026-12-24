@@ -104,9 +104,12 @@ impl Search {
         // One that is spelled out is that one. Of the words alone nobody knows what is between them, so all of them count.
         let mut near = std::mem::take(&mut self.near);
         if let ([(part, _)], true) = (near.as_mut_slice(), self.exact.is_empty()) {
-            // The only one opens. By the words alone it does once the folders that every user has were seen: a large home is
-            // never seen whole, and would be asked about each time. The one that is spelled out may be in what was not seen.
-            *part = if self.spelled { REST } else { COMMON };
+            // The only one opens. By the words alone, and in a folder that every user has, it does once those were seen: a large
+            // home is never seen whole, and would be asked about each time. One of a project, or another than was spelled out,
+            // waits for all of it: there may be more like it in what was not seen.
+            if self.spelled {
+                *part = REST;
+            }
         }
         self.promoted |= self.exact.is_empty() && !near.is_empty();
         if self.exact.is_empty() || !self.spelled {
@@ -1284,11 +1287,11 @@ mod tests {
             assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
         }
         // One that is only near: spelled out it waits for all, for the very name may be in what nobody saw. By the words alone it
-        // opens with the common folders seen, wherever it is, and the user reads which one it was.
+        // opens with the common folders seen when it is in one of them, and the user reads which one it was.
         for (spelled, part, whole, opens) in [
             (true, COMMON, [true, false], false), (true, COMMON, [false, false], false), (true, COMMON, [true, true], true), (true, REST, [true, true], true),
-            (false, COMMON, [false, false], false), (false, REST, [false, true], false), (false, COMMON, [true, false], true), (false, REST, [true, false], true),
-            (false, COMMON, [true, true], true),
+            (false, COMMON, [false, false], false), (false, REST, [false, true], false), (false, COMMON, [true, false], true), (false, REST, [true, false], false),
+            (false, COMMON, [true, true], true), (false, REST, [true, true], true),
         ] {
             let mut seen = Search { near: vec![(part, file.clone())], spelled, whole, ..Search::default() };
             seen.sort("");
@@ -1358,6 +1361,12 @@ mod tests {
             assert_eq!(seen.whole, [true, false]);
             assert_eq!(matches!(next(said, &seen, &home.0), Next::Open(f) if f.path == wanted), opens, "{said}");
         }
+        // the only one that was seen is of a project: it is asked about, with its folder
+        home.put("Zebra/conta_de_luz.pdf", b"%PDF", 1);
+        let mut seen = look("conta de luz", 25);
+        seen.sort("");
+        assert_eq!(seen.whole, [true, false]);
+        assert!(matches!(next("conta de luz", &seen, &home.0), Next::Which(q, _) if q.contains("conta_de_luz.pdf em ~/Zebra")));
     }
 
     #[test]
