@@ -5694,6 +5694,7 @@ dependencies = [
  "lume-dive-lines",
  "lume-wm",
  "reqwest",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tokio",

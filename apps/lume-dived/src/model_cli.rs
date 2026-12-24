@@ -409,7 +409,7 @@ pub(crate) mod tests {
     }
 
     /// Every program Dive starts, by file; a new one must be looked at before it is added here.
-    const PROGRAMS: [(&str, &str); 12] = [
+    const PROGRAMS: [(&str, &str); 13] = [
         ("model_cli.rs", "bin"),
         ("a11y.rs", "\"gsettings\""), // reads two settings, and takes one back
         ("capture.rs", "\"grim\""),
@@ -418,6 +418,7 @@ pub(crate) mod tests {
         ("ears.rs", "\"pw-record\""),
         ("ears.rs", "\"pipewire\""),
         ("ears.rs", "\"pw-dump\""),
+        ("sistema.rs", "bin"), // the brightness, each by its name there
         ("speaker.rs", "\"pw-play\""),
         ("tray.rs", "\"systemctl\""),
         ("hud/main.rs", "\"systemctl\""), // the daemon: start and quit

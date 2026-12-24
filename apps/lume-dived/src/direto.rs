@@ -27,7 +27,7 @@ use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
 use crate::times::{self, Part, Spent};
-use crate::{doing, keyper, refusal, trace};
+use crate::{doing, keyper, refusal, sistema, trace};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -113,6 +113,7 @@ hold mouse [left|right|middle] | release mouse   (press or release a button at t
 wait MS                   (max 10000)
 open "https://example.com" | open "Name"         (an address, or an app by its name)
 say "short text"          (shown to the user)
+sys NAME VALUE...         (the system does it itself, sure and fast; see below)
 note "text"               (remember something for later turns)
 done "summary"            (the whole task is complete)
 
@@ -122,6 +123,10 @@ type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
 - Use coordinates only for things the list does not have. The numbers are only good for the turn that lists them.
+
+System commands (nothing to look for on the screen; use them wherever one serves, and several in one reply):
+{}
+- When these alone carry out the whole task, write done "summary" right after them, in the same reply.
 
 How to work:
 - Begin every reply with say "...": up to 8 words in the user's language on what the next commands are for, like say "Abrindo o menu de formas". Never what you type, and never that something is done.
@@ -136,8 +141,9 @@ How to work:
 - The dark floating pill with a line of text is your own status line: leave it alone.
 - The task may be in any language. Follow it as meant, but always write the command words above in English exactly as listed. say and done text is in the user's language.
 - Do not stop before the whole task is done: go through each part of it in your mind, and when something is to be done several times, count the items on the screen against what was asked.
-- Write done "summary" only in a reply of its own, when the last screenshot shows the whole task complete: one short sentence of the outcome. If the task cannot be done, or you need the user, use only say "..." and stop.
-"##
+- Except after system commands alone, write done "summary" only in a reply of its own, when the last screenshot shows the whole task complete: one short sentence of the outcome. If the task cannot be done, or you need the user, use only say "..." and stop.
+"##,
+        sistema::ATOS.iter().map(|(line, does)| format!("{line}  ({does})")).collect::<Vec<_>>().join("\n")
     )
 }
 
@@ -555,10 +561,18 @@ struct Round {
     let_go: Option<String>,
     said: Option<String>,
     done: Option<String>,
+    /// What the system said of its own acts.
+    of_the_system: Vec<String>,
     first_act: Option<Duration>,
 }
 
 impl Round {
+    /// Whether `done` counts. Alone it does, and after nothing but acts of the system too: it told how each of them came out, and
+    /// the screen has nothing to add.
+    fn is_over(&self) -> bool {
+        self.done.is_some() && self.broken.is_none() && self.ran.len() == self.of_the_system.len()
+    }
+
     /// For the next question.
     fn told(&self) -> String {
         let mut out = String::new();
@@ -566,6 +580,9 @@ impl Round {
             (None, 0) => {}
             (None, _) => out.push_str("RESULT: every command of your last reply ran.\n"),
             (Some(why), ran) => out.push_str(&format!("RESULT: {ran} command(s) of your last reply ran, then {why}. {} after it were skipped.\n", self.skipped)),
+        }
+        if !self.of_the_system.is_empty() {
+            out.push_str(&format!("The system says: {}.\n", self.of_the_system.join("; ")));
         }
         if let Some(held) = &self.let_go {
             out.push_str(&format!("You left {held} held down: it was let go.\n"));
@@ -660,10 +677,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 drop(model.take());
                 let _time = times::part(shared, Part::Hands).await;
                 for read in reads {
-                    carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), asked).await;
+                    carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), epoch, asked).await;
                 }
                 drop(_time);
-                if this.done.is_some() && this.broken.is_none() && this.ran.is_empty() {
+                if this.is_over() {
                     // Nothing that comes after it counts.
                     break;
                 }
@@ -675,7 +692,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             for read in reader.end(if whole { Ending::Whole } else { Ending::Cut }) {
                 // Cut at its length, the model hears that its last line did not run.
                 if matches!(answer, Some(Ok(_))) {
-                    carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), asked).await;
+                    carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), epoch, asked).await;
                 }
             }
             answer
@@ -693,8 +710,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }),
         );
         history.append(&mut this.ran.clone());
-        if let (Some(done), true, None) = (&this.done, this.ran.is_empty(), &this.broken) {
-            return ended(true, if done.trim().is_empty() { "Pronto." } else { done });
+        if let Some(done) = this.done.as_ref().filter(|_| this.is_over()) {
+            // What the model says of an act of the system it wrote before it was done.
+            let of_the_system = sistema::in_one_line(&this.of_the_system);
+            let say = [of_the_system.as_str(), done.trim(), "Pronto."].into_iter().find(|say| !say.is_empty());
+            return ended(true, say.unwrap_or_default());
         }
         if let Some(why) = failed {
             failures += 1;
@@ -729,7 +749,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
 
 /// One line. After the first that fails none of the reply runs: they counted on it.
 #[allow(clippy::too_many_arguments)]
-async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, asked: Instant) {
+async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, epoch: u64, asked: Instant) {
     let line = match read {
         Read::Bad(bad) => {
             if this.broken.is_some() {
@@ -766,7 +786,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     hands.since = Some(Instant::now());
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {
-        let mut goes = Box::pin(one(shared, &line.act, hands, scale, scene));
+        let mut goes = Box::pin(one(shared, &line.act, hands, scale, scene, this, epoch));
         loop {
             // A long line is no hang.
             let _ = tugs.as_ref().map(|tugs| tugs.send(()));
@@ -809,7 +829,8 @@ fn shown(act: &Act, scene: Option<&Scene>) -> Option<String> {
     })
 }
 
-async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, this: &mut Round, epoch: u64) -> Result<(), String> {
     let place = |x: i64, y: i64| scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"));
     let item = |item: i64| {
         let found = scene.into_iter().flat_map(listed).find(|e| i64::from(e.id) == item);
@@ -892,7 +913,12 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             let app = if url.is_some() { None } else { Some(what.trim().to_string()) };
             daemon::open_direct(shared, url, app).await
         }
-        Act::Sys { name, .. } => Err(format!("this version has no system command yet ({name})")),
+        Act::Sys { name, fields } => {
+            hands.let_go(shared).await;
+            let ato = sistema::Ato::of(name, fields)?;
+            this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
+            Ok(())
+        }
         Act::Say { .. } | Act::Note { .. } | Act::Done { .. } => Ok(()),
     }
 }
