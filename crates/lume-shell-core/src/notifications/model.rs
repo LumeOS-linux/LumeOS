@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::in_use::{self, InUse, Kind, Now, Own};
+use super::in_use::{self, Device, InUse, Kind, Now, Own};
 use super::{Command, Id, Notification, Popup, State, Urgency, activate};
 
 pub const HISTORY_CAP: usize = 50;
@@ -99,6 +99,12 @@ impl Model {
         let mut fx = Vec::new();
         let over: Vec<Id> = self.list.iter().copied().filter(|id| self.kind_of(*id).is_some_and(|k| !used.iter().any(|u| u.kind == k))).collect();
         for id in over {
+            self.take(id, &mut fx);
+        }
+        // On again, where it was paused: what said so has nothing to say.
+        let on = |d: &Device| used.iter().any(|u| u.kind == Kind::Universal && u.devices.iter().any(|x| x.id == d.id));
+        let said = |id: &Id| matches!(self.store.get(id).and_then(|n| n.own.as_ref()), Some(Own::Paused(d)) if on(d));
+        for id in self.list.iter().copied().filter(said).collect::<Vec<_>>() {
             self.take(id, &mut fx);
         }
         for u in used {
@@ -795,7 +801,7 @@ mod tests {
 
     #[test]
     fn what_is_in_use_stays_on_top_until_it_is_over() {
-        use crate::notifications::in_use::{Device, Way};
+        use crate::notifications::in_use::Way;
         let used = |kind: Kind, way: Way, quiet: bool| InUse { kind, devices: vec![Device { id: "s22".into(), name: "S22".into(), way }], quiet, now: Now::On };
         let set = |m: &mut Model, used: &[InUse], now: i64| m.set_in_use(used, now, &[], "DP-1");
         let kinds = |m: &Model| m.state().in_use().collect::<Vec<_>>();
@@ -862,7 +868,7 @@ mod tests {
 
     #[test]
     fn what_was_turned_off_is_turned_on_from_the_list() {
-        use crate::notifications::in_use::{Device, Ended};
+        use crate::notifications::in_use::Ended;
         let device = Device { id: "RXCT".into(), name: "S22".into(), ..Device::default() };
         let off = Ended(Kind::Universal, vec![device.clone()]).notification().unwrap();
         let mut m = Model::new();
@@ -878,6 +884,20 @@ mod tests {
         post(&mut m, off);
         m.command(Command::ClearAll, 0);
         assert_eq!(m.state().count(), 0);
+    }
+
+    #[test]
+    fn what_was_paused_on_a_device_goes_when_that_one_is_on_again() {
+        let device = |id: &str| Device { id: id.into(), name: id.into(), ..Device::default() };
+        let on = |ids: &[&str]| [InUse { kind: Kind::Universal, devices: ids.iter().map(|id| device(id)).collect(), quiet: false, now: Now::On }];
+        let mut m = Model::new();
+        m.set_in_use(&on(&["tab"]), 0, &[], "");
+        let own = Some(Own::Paused(device("s22")));
+        post(&mut m, Notification { summary: "paused".into(), own, app: AppInfo { key: "turned-off:universal".into(), ..AppInfo::default() }, ..Notification::default() });
+        m.set_in_use(&on(&["tab"]), 1, &[], "");
+        assert_eq!(m.state().count(), 1, "the other one says nothing of it");
+        m.set_in_use(&on(&["tab", "s22"]), 2, &[], "");
+        assert_eq!((m.state().count(), m.state().in_use().count()), (0, 1));
     }
 
     #[test]

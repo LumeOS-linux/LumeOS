@@ -330,16 +330,22 @@ async fn in_use_loop(
     }
     let (told, mut heard) = mpsc::unbounded_channel();
     let mut watch = in_use::Watch::default();
+    let (fails, mut failed) = mpsc::unbounded_channel();
+    let mut say = Vec::new();
     let mut last = Vec::new();
     loop {
-        let ended = watch.see(&in_use::read(&run), std::time::Instant::now());
+        let (seen, paused) = in_use::read(&run);
+        // Before `see`: what is so when the bar starts is no news.
+        say.extend(watch.see_paused(paused));
+        let ended = watch.see(&seen, std::time::Instant::now());
+        say.extend(ended.iter().filter_map(in_use::Ended::notification));
         let shown = watch.shown();
-        if shown != last || !ended.is_empty() {
+        if shown != last || !say.is_empty() {
             let (muted, screen, now) = (muted_apps(), focused_monitor().await, now_ms());
             let fx = {
                 let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
                 let mut fx = m.set_in_use(&shown, now, &muted, &screen);
-                for n in ended.iter().filter_map(in_use::Ended::notification) {
+                for n in say.drain(..) {
                     fx.extend(m.notify(n, 0, now, &muted, &screen).1);
                 }
                 fx
@@ -372,12 +378,14 @@ async fn in_use_loop(
                         tokio::task::spawn_blocking(move || told.send((kind, in_use::turn_off(&run, kind, &devices))));
                     }
                 }
-                Some(in_use::Own::TurnedOff(serials)) => {
-                    tokio::task::spawn_blocking(move || in_use::turn_on(&serials));
+                Some(own) => {
+                    let fails = fails.clone();
+                    tokio::task::spawn_blocking(move || in_use::turn_on(own).map(|n| fails.send(n)));
                 }
                 None => return,
             },
             Some((kind, well)) = heard.recv() => watch.done(kind, well, std::time::Instant::now()),
+            Some(n) = failed.recv() => say.push(n),
             () = later => {}
         }
     }
