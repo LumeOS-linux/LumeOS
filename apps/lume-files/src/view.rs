@@ -561,6 +561,8 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
 const NAME_LEAST_W: f32 = 126.0;
 /// The same inside the folders that are open: 80 px.
 const NAME_INSIDE_W: f32 = 84.0;
+/// What the open folder's name has under the list, in letters as those: 60 px.
+const FOLDER_LEAST_W: f32 = 62.4;
 
 /// What the names leave to the columns of a list `content_w` wide. It is of
 /// the rows of the folder shown, so none comes or goes as one in it opens.
@@ -2165,58 +2167,92 @@ fn crumbs_in(room: f32, widths: &[f32], more: f32, least: f32) -> (usize, f32) {
     (skip, last.min(left(skip)).max(0.0))
 }
 
-/// The breadcrumb: one flat button per folder from home (or /) down to the
-/// current one, the current one in bold. Recents and Trash: their name. In
-/// less `room` than it takes the first ones are one `…`, and the name is cut.
-pub fn breadcrumb<'a>(location: &Location, compact: bool, room: f32) -> Element<'a, Message> {
-    let ancestors = location.ancestors();
-    if ancestors.is_empty() {
-        let name = crate::tab::title_of(location);
-        return lume_ui::text::emphasized(name, lume_ui::text::Style::Body).into();
-    }
-    use lume_ui::text::Style::Body;
+/// The path of a place: its folders from home (or /) down to the open one,
+/// each with its width and what is between it and the next. Starred, Recents,
+/// Trash and what is no folder have none, just a name.
+struct Crumbs {
+    name: String,
+    folders: Vec<(Location, String)>,
+    widths: Vec<f32>,
+    /// The one `…` in the place of the first ones.
+    more: f32,
+}
+
+impl Crumbs {
     const SPACING: f32 = 2.0;
-    let n = ancestors.len();
-    let pad: [u16; 2] = if compact { [2, 6] } else { [5, 10] };
-    let around = 2.0 * f32::from(pad[1]);
-    let between = label_w("/", Body, false) + 2.0 * SPACING;
-    let widths: Vec<f32> = ancestors
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(k, (_, name))| label_w(name, Body, k + 1 == n) + around + if k + 1 < n { between } else { 0.0 })
-        .collect();
-    let more = label_w("…", Body, false) + around + between;
-    let (skip, last_w) = crumbs_in(room, &widths, more, lume_ui::text::px(NAME_LEAST_W));
-    let mut row = widget::row::with_capacity(n * 2).align_y(Alignment::Center).spacing(SPACING);
-    // The `…` is the nearest of those it stands for.
-    for (k, (loc, name)) in ancestors.into_iter().rev().enumerate().skip(skip.saturating_sub(1)) {
-        let last = k + 1 == n;
-        if k > 0 && k + 1 != skip {
-            row = row.push(dim_text("/"));
+    const PAD: [u16; 2] = [2, 6];
+    const AROUND: f32 = 2.0 * Self::PAD[1] as f32;
+
+    fn of(tab: &Tab) -> Self {
+        use lume_ui::text::Style::Body;
+        let named = tab.is_starred() || tab.is_other_locations();
+        let mut folders = if named { Vec::new() } else { tab.location.ancestors() };
+        folders.reverse();
+        let name = if named { tab.title.clone() } else { crate::tab::title_of(&tab.location) };
+        let n = folders.len();
+        let between = label_w("/", Body, false) + 2.0 * Self::SPACING;
+        let mut widths: Vec<f32> = folders
+            .iter()
+            .enumerate()
+            .map(|(k, (_, name))| label_w(name, Body, k + 1 == n) + Self::AROUND + if k + 1 < n { between } else { 0.0 })
+            .collect();
+        if n == 0 {
+            widths.push(label_w(&name, Body, true));
         }
-        let label = if last {
-            let name = lume_ui::text::emphasized(name, Body);
-            if last_w < widths[k] {
-                name.width((last_w - around).max(0.0))
-                    .wrapping(text::Wrapping::None)
-                    .ellipsize(text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)))
-            } else {
-                name
-            }
-        } else if k < skip {
-            lume_ui::text::body("…")
-        } else {
-            lume_ui::text::body(name)
-        };
-        row = row.push(
-            widget::button::custom(label)
-                .padding(pad)
-                .class(lume_ui::flat_class(if last && !compact { 0.06 } else { 0.0 }, lume_ui::tokens::RADIUS_CTL))
-                .on_press(Message::Go(loc)),
-        );
+        Self { name, folders, widths, more: label_w("…", Body, false) + Self::AROUND + between }
     }
-    lume_ui::scroll::strip(row).into()
+
+    fn cut(&self, room: f32) -> (usize, f32) {
+        crumbs_in(room, &self.widths, self.more, lume_ui::text::px(NAME_LEAST_W))
+    }
+
+    /// Whether where one is is read in `room`: all of its name, or
+    /// [`FOLDER_LEAST_W`].
+    fn reads(&self, room: f32) -> bool {
+        let all = self.widths.last().copied().unwrap_or(0.0);
+        self.cut(room).1 >= all.min(lume_ui::text::px(FOLDER_LEAST_W) + Self::AROUND)
+    }
+
+    /// One flat button per folder, the open one in bold. In less `room` than
+    /// it takes the first ones are one `…`, and the name is cut.
+    fn view<'a>(self, room: f32) -> Element<'a, Message> {
+        use lume_ui::text::Style::Body;
+        let ((skip, last_w), n) = (self.cut(room), self.folders.len());
+        let last_name = |name: String, w: f32, all: bool| {
+            let name = lume_ui::text::emphasized(name, Body);
+            if all {
+                return name;
+            }
+            name.width(w.max(0.0))
+                .wrapping(text::Wrapping::None)
+                .ellipsize(text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)))
+        };
+        let all = self.widths.last().is_none_or(|w| last_w >= *w);
+        if n == 0 {
+            return last_name(self.name, last_w, all).into();
+        }
+        let mut row = widget::row::with_capacity(n * 2).align_y(Alignment::Center).spacing(Self::SPACING);
+        // The `…` is the nearest of those it stands for.
+        for (k, (loc, name)) in self.folders.into_iter().enumerate().skip(skip.saturating_sub(1)) {
+            if k > 0 && k + 1 != skip {
+                row = row.push(dim_text("/"));
+            }
+            let label = if k + 1 == n {
+                last_name(name, last_w - Self::AROUND, all)
+            } else if k < skip {
+                lume_ui::text::body("…")
+            } else {
+                lume_ui::text::body(name)
+            };
+            row = row.push(
+                widget::button::custom(label)
+                    .padding(Self::PAD)
+                    .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
+                    .on_press(Message::Go(loc)),
+            );
+        }
+        lume_ui::scroll::strip(row).into()
+    }
 }
 
 /// Bytes free on the filesystem of `path`.
@@ -2244,21 +2280,21 @@ fn status_h() -> f32 {
 }
 
 /// Finder's bottom bar: the breadcrumb, then the item count and free space.
+/// They give way to the open folder's name: the free space first, then all.
 pub fn status_bar<'a>(tab: &'a Tab, content_w: f32) -> Element<'a, Message> {
     const GAP: f32 = 12.0;
     let pad = if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] };
+    let crumbs = Crumbs::of(tab);
+    let beside = |count: &str| content_w - pad[1] - pad[3] - GAP - label_w(count, lume_ui::text::Style::Subheadline, false);
     // Other Locations is not a folder: its disks and servers are not counted.
     let count = if tab.is_other_locations() && !tab.showing_search() {
         String::new()
     } else {
-        count_text(tab.visible.len(), tab.selected.len(), tab.free)
+        let of = |free| count_text(tab.visible.len(), tab.selected.len(), free);
+        [of(tab.free), of(None)].into_iter().find(|count| crumbs.reads(beside(count))).unwrap_or_default()
     };
-    let crumb: Element<'a, Message> = if tab.is_starred() || tab.is_other_locations() {
-        lume_ui::text::emphasized(tab.title.as_str(), lume_ui::text::Style::Body).into()
-    } else {
-        let count_w = label_w(&count, lume_ui::text::Style::Subheadline, false);
-        breadcrumb(&tab.location, true, content_w - pad[1] - pad[3] - GAP - count_w)
-    };
+    let room = beside(&count);
+    let crumb = crumbs.view(room);
     widget::container(
         widget::row::with_capacity(2)
             .push(widget::container(crumb).width(Length::Fill))

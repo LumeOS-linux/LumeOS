@@ -1071,6 +1071,28 @@ fn say_long(sim: &mut Sim) {
     }
 }
 
+/// The words of the page, and where they are.
+#[derive(Default)]
+struct Words(Vec<(String, Rectangle)>);
+impl Operation for Words {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        operate(self);
+    }
+
+    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.0.push((text.to_string(), bounds));
+    }
+}
+fn words(sim: &mut Sim, w: f32) -> Vec<(String, Rectangle)> {
+    sim.app.window_w = w;
+    let mut words = Words::default();
+    let size = Size::new(w, SIZE.height);
+    let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+    ui.operate(&sim.renderer, &mut words);
+    sim.cache = ui.into_cache();
+    words.0
+}
+
 /// However narrow the window and large the letters, there is what a file is
 /// called: the columns give way, their titles with them. And what the folder
 /// is called ends before what is told of it.
@@ -1078,27 +1100,6 @@ fn say_long(sim: &mut Sim) {
 fn names_are_read_in_a_narrow_window() {
     if !crate::test_home::alone("tab_scroll_tests::names_are_read_in_a_narrow_window") {
         return;
-    }
-    /// The words of the page, and where they are.
-    #[derive(Default)]
-    struct Words(Vec<(String, Rectangle)>);
-    impl Operation for Words {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
-            operate(self);
-        }
-
-        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
-            self.0.push((text.to_string(), bounds));
-        }
-    }
-    fn words(sim: &mut Sim, w: f32) -> Vec<(String, Rectangle)> {
-        sim.app.window_w = w;
-        let mut words = Words::default();
-        let size = Size::new(w, SIZE.height);
-        let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
-        ui.operate(&sim.renderer, &mut words);
-        sim.cache = ui.into_cache();
-        words.0
     }
     let mut sim = sim(View::List);
     say_long(&mut sim);
@@ -1152,6 +1153,51 @@ fn names_are_read_in_a_narrow_window() {
             }
         }
     }
+    lume_ui::text::set_scale(was);
+}
+
+/// The open folder's name is read under the list with any letters: what is told
+/// beside it gives way, the free space before how many there are.
+#[test]
+fn the_folder_is_read_under_the_list() {
+    if !crate::test_home::alone("tab_scroll_tests::the_folder_is_read_under_the_list") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    sim.app.tab_mut().free = Some(3_400_000_000);
+    let mut gave = Vec::new();
+    for name in ["Many", "A folder of a name so long that it does not fit under the files"] {
+        sim.app.tab_mut().location = Location::Path(PathBuf::from("/tmp/some").join(name));
+        for selected in [false, true] {
+            sim.app.tab_mut().selected = if selected { [2].into() } else { Default::default() };
+            for size in [12.5_f32, 18.0, 24.0] {
+                lume_ui::text::set_scale(size / 13.0);
+                let all = view::label_w(name, lume_ui::text::Style::Body, true);
+                let mut told = 0;
+                for w in (520..=1100).rev().step_by(20).map(|w| w as f32) {
+                    let what = format!("{name}, selected {selected}, letters of {size}, {w} wide");
+                    let words = words(&mut sim, w);
+                    let (_, folder) = words.iter().rev().find(|(text, _)| text == name).expect("the folder");
+                    assert!(folder.width >= all.min(4.8 * size) - 1.0, "{what}: {} of its {all}", folder.width);
+                    let count = words.iter().find(|(text, _)| {
+                        let text = text.strip_suffix(" available").and_then(|t| t.rsplit_once(", ")).map_or(text.as_str(), |(t, _)| t);
+                        !text.starts_with('“') && (text.ends_with(" selected") || text.ends_with(" items"))
+                    });
+                    if let Some((_, at)) = count {
+                        assert!(folder.x + folder.width <= at.x, "{what}: {folder:?}, {at:?}");
+                    }
+                    // Nothing comes back in a smaller window.
+                    let now = count.map_or(2, |(text, _)| usize::from(!text.ends_with(" available")));
+                    assert!(now >= told, "{what}: {count:?} comes back");
+                    told = now;
+                }
+                assert!(size > 13.0 || selected || told == 0, "{name}: at {size} there was room for all");
+                gave.push(told);
+            }
+        }
+    }
+    assert!(gave.contains(&1), "the free space never went alone: {gave:?}");
     lume_ui::text::set_scale(was);
 }
 
