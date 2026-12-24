@@ -736,6 +736,14 @@ impl DiveApp {
         self.status.voice_listening || self.has_work()
     }
 
+    /// What the Stop button asks for: everything there is ends, what runs or is on its way first. `Stop` leaves the
+    /// microphone open, and whoever presses the button does not expect to be heard any longer.
+    fn what_stops(&self) -> Vec<ClientRequest> {
+        let task = (self.has_work() || !self.status.voice_listening).then_some(ClientRequest::Stop);
+        let voice = self.status.voice_listening.then_some(ClientRequest::VoiceStop);
+        task.into_iter().chain(voice).collect()
+    }
+
     /// How to stop it. Esc twice reaches only what may act: lume-comp follows no turn that only looks.
     fn footer_text(&self) -> String {
         let voice = if self.status.elevenlabs_ready { "ElevenLabs Ready" } else { "Subscription-only" };
@@ -1397,25 +1405,20 @@ impl Application for DiveApp {
                 return self.sync_panel();
             }
             Msg::Stop => {
-                // What is on its way is stopped too, and the daemon ends the voice with it.
-                let works = self.has_work();
+                let stops = self.what_stops();
                 self.overlays.clear();
                 self.active_task = None;
                 self.sent = None;
                 self.voice_partial.clear();
-                if self.status.voice_listening && !works {
-                    self.status.voice_listening = false;
-                    return Task::batch([
-                        self.sync_panel(),
-                        cosmic::task::future(async move {
-                            Msg::RequestResult(send_request(ClientRequest::VoiceStop).await)
-                        }),
-                    ]);
-                }
+                self.status.voice_listening = false;
                 return Task::batch([
                     self.sync_panel(),
                     cosmic::task::future(async move {
-                        Msg::RequestResult(send_request(ClientRequest::Stop).await)
+                        let mut said = Ok(());
+                        for stop in stops {
+                            said = said.and(send_request(stop).await);
+                        }
+                        Msg::RequestResult(said)
                     }),
                 ]);
             }
@@ -2382,14 +2385,22 @@ mod tests {
             let _ = hud.update(event(status(phase, false)));
             assert_eq!(hud.offers_stop(), stop, "{phase:?}");
         }
-        // stopped while the microphone is open: that is for the prompt, so the voice is not taken for off yet
-        let mut hud = new();
-        let _ = hud.update(event(status(DivePhase::Idle, true)));
-        sends(&mut hud, "rola pra baixo");
-        let _ = hud.update(Msg::Stop);
-        assert!(hud.status.voice_listening, "the daemon says when it is over");
-        let _ = hud.update(Msg::Stop);
-        assert!(!hud.status.voice_listening, "alone, the voice is what is stopped");
+        // one press ends all of it: the prompt on its way, or the turn that runs, and the microphone
+        for (name, voice, prompt, phase, asks) in [
+            ("both", true, true, DivePhase::Idle, vec![ClientRequest::Stop, ClientRequest::VoiceStop]),
+            ("a turn and the voice", true, false, DivePhase::Acting, vec![ClientRequest::Stop, ClientRequest::VoiceStop]),
+            ("the voice alone", true, false, DivePhase::Idle, vec![ClientRequest::VoiceStop]),
+            ("the prompt alone", false, true, DivePhase::Idle, vec![ClientRequest::Stop]),
+        ] {
+            let mut hud = new();
+            let _ = hud.update(event(status(phase, voice)));
+            if prompt {
+                sends(&mut hud, "rola pra baixo");
+            }
+            assert_eq!(hud.what_stops(), asks, "{name}");
+            let _ = hud.update(Msg::Stop);
+            assert!(!hud.status.voice_listening && hud.sent.is_none(), "{name}");
+        }
     }
 
     #[test]
