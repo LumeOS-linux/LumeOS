@@ -34,7 +34,7 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::mouse::{self, Interaction};
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
-    Alignment, Border, ContentFit, Event, Length, Limits, Point, Rectangle, Size, Subscription, Transformation, Vector, event,
+    Alignment, Border, Color, ContentFit, Event, Length, Limits, Point, Rectangle, Size, Subscription, Transformation, Vector, event,
     window,
 };
 use cosmic::iced::runtime::image as image_cache;
@@ -59,6 +59,10 @@ const AFTER_CARD: Duration = Duration::from_millis(40);
 /// How long an activation goes first in the order on its own: the focus
 /// events have caught up by then (focus.rs settles in 250 ms).
 const CATCH_UP: Duration = Duration::from_secs(1);
+
+/// After a window goes by its button the next one is under the pointer, its
+/// button too: the second press of a double click is not for it.
+const NEXT_PRESS: Duration = Duration::from_millis(300);
 
 /// Between two captures on Hyprland (which repaints the monitor per frame);
 /// `lume-comp` captures toplevels offscreen so it steps immediately (0 ms).
@@ -394,6 +398,8 @@ pub struct Switcher {
     /// the card moves under it, lights nothing until it moves.
     hovered: Option<usize>,
     hover_action: Option<(usize, QuickAction)>,
+    /// Until when the pointer's presses are for the window that went ([`NEXT_PRESS`]).
+    deaf: Option<Instant>,
     /// Where the pointer was last seen, since the card last changed its place.
     pointer: Option<Point>,
     /// The workspace it lists (or whose minimized windows), and its monitor: frozen at open.
@@ -441,6 +447,7 @@ impl Default for Switcher {
             hovered: None,
             hover_action: None,
             pointer: None,
+            deaf: None,
             target_ws: 1,
             target_monitor: -1,
             target_monitor_name: String::new(),
@@ -795,6 +802,11 @@ impl Switcher {
         }
     }
 
+    /// The button the pointer lights: none while it would not answer.
+    fn hot(&self) -> Option<(usize, QuickAction)> {
+        self.hover_action.filter(|(i, _)| self.hovered == Some(*i) && !self.is_deaf())
+    }
+
     /// The list changes, and the card with it: what is under the pointer now
     /// is not what it was put on.
     fn unlight(&mut self) {
@@ -854,6 +866,7 @@ impl Switcher {
         });
         self.prune_icons(|class| shared.sv.hypr.clients.iter().any(|c| c.class == class));
         self.hover_armed = false;
+        self.deaf = None;
         self.hover_origin = None;
         self.unlight();
         let first = shared.sv.focus.mru.first();
@@ -1039,6 +1052,39 @@ impl Switcher {
             hypr::activate_window(&address, origin).await;
             Msg::Nop
         })
+    }
+
+    /// The pointer pressed a window's button. A press that is not for it asks
+    /// for nothing, and puts nothing off.
+    fn by_button(&mut self, i: usize, kind: QuickAction, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        if !self.active || self.is_deaf() {
+            return Task::none();
+        }
+        let list = self.list;
+        let task = match kind {
+            QuickAction::Close => self.close_entry(i, cx),
+            QuickAction::Minimize => self.minimize_entry(i, cx),
+        };
+        if !self.active {
+            // That was the last one: the next press is not for what is under
+            // the card either.
+            cx.close_holding(NEXT_PRESS);
+            return task;
+        }
+        if self.list == list {
+            return task;
+        }
+        self.deaf = Some(Instant::now() + NEXT_PRESS);
+        // Drawn again then: the button under the pointer may light.
+        let heard = cosmic::task::future(async move {
+            tokio::time::sleep(NEXT_PRESS).await;
+            Msg::Nop
+        });
+        Task::batch([task, heard])
+    }
+
+    fn is_deaf(&self) -> bool {
+        self.deaf.is_some_and(|until| Instant::now() < until)
     }
 
     fn close_entry(&mut self, i: usize, cx: &mut Cx<'_, '_>) -> Task<Msg> {
@@ -1316,7 +1362,7 @@ impl Switcher {
                 self.activate(self.selected, cx)
             }
             Msg::ActivateIndex(i) => {
-                if self.active && i < self.entries.len() {
+                if self.active && i < self.entries.len() && !self.is_deaf() {
                     self.activate(i, cx)
                 } else {
                     Task::none()
@@ -1359,8 +1405,8 @@ impl Switcher {
                 self.hover_action = a;
                 Task::none()
             }
-            Msg::CloseWindow(i) => self.close_entry(i, cx),
-            Msg::MinimizeWindow(i) => self.minimize_entry(i, cx),
+            Msg::CloseWindow(i) => self.by_button(i, QuickAction::Close, cx),
+            Msg::MinimizeWindow(i) => self.by_button(i, QuickAction::Minimize, cx),
             Msg::CloseSelected => {
                 let target = self.hovered.unwrap_or(self.selected);
                 self.close_entry(target, cx)
@@ -1452,7 +1498,7 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
         let (ix, iy) = (((w - iw) / 2.0).round(), ((h - ih) / 2.0).round());
         let boxed = (radius - ix.max(iy)).max(0.0);
         let r = if super::kit::nevoa() { window_corner(boxed, iw, e.width) } else { boxed };
-        stack([
+        let mut layers = vec![
             base.into(),
             pin(image(t.handle.clone())
                 .width(iw)
@@ -1463,8 +1509,14 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
             .x(ix)
             .y(iy)
             .into(),
-        ])
-        .into()
+        ];
+        if let Some(line) = hairline(&pic, landed) {
+            let edge = container(widget::Space::new().width(iw).height(ih)).class(cosmic::style::Container::Custom(Box::new(move |_| {
+                container::Style { border: Border { radius: r.into(), width: 1.0, color: line }, ..Default::default() }
+            })));
+            layers.push(pin(edge).x(ix).y(iy).into());
+        }
+        stack(layers).into()
     }
 
     fn stack(&self, layers: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
@@ -1550,7 +1602,7 @@ impl Switcher {
             selected: self.selected,
             active: self.active,
             hovered: self.hovered,
-            hover_action: self.hover_action.filter(|(i, _)| self.hovered == Some(*i)),
+            hover_action: self.hot(),
             quick_actions: self.profile.quick_actions,
             minimized,
             tag: if minimized { "Minimized" } else { self.slot.label() },
@@ -1737,6 +1789,13 @@ impl Surface for Switcher {
             _ => return None,
         })
     }
+}
+
+/// The line around a picture that has `landed` this much. Not fainter with a
+/// far or a minimized window: there it is all that tells a white one from the
+/// card.
+fn hairline(pic: &Picture, landed: f32) -> Option<Color> {
+    (pic.line.a > 0.0).then(|| Color { a: pic.line.a * landed, ..pic.line })
 }
 
 fn input_event(event: Event, _status: event::Status, _id: window::Id) -> Option<Msg> {
@@ -2043,6 +2102,56 @@ pub(super) mod tests {
         assert_eq!(after(SwitcherStyle::SpotlightList, 6, 1, 2), (Some(2), 4));
         assert_eq!(after(SwitcherStyle::TahoeCards, 13, 4, 6), (Some(6), 7));
         assert_eq!(after(SwitcherStyle::MacosIcons, 13, 4, 6), (Some(6), 7));
+    }
+
+    /// A double click on a window's button is for that window alone; a press
+    /// after it is for the next one. The keys are never held back.
+    #[test]
+    fn a_double_click_closes_one_window() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let open = || {
+            let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+            slot.surface = Switcher { entries: vec![an_entry(); 6], selected: 1, active: true, shown: true, ..Default::default() };
+            slot
+        };
+        for press in [Msg::CloseWindow(1), Msg::MinimizeWindow(1)] {
+            let mut slot = open();
+            slot.surface.profile.include_minimized = false;
+            let _ = slot.update(press.clone(), &shared);
+            assert_eq!(slot.surface.entries.len(), 5);
+            let until = slot.surface.deaf;
+            for again in [press.clone(), Msg::CloseWindow(1), Msg::MinimizeWindow(1), Msg::ActivateIndex(1)] {
+                let _ = slot.update(again, &shared);
+            }
+            assert!(slot.surface.active && slot.surface.entries.len() == 5, "{press:?} twice");
+            assert_eq!(slot.surface.deaf, until, "a press that is not heard puts nothing off");
+            // The next one's button does not look ready either.
+            slot.surface.hovered = Some(1);
+            slot.surface.hover_action = Some((1, QuickAction::Close));
+            assert_eq!(slot.surface.hot(), None);
+            slot.surface.deaf = Some(Instant::now());
+            assert_eq!(slot.surface.hot(), Some((1, QuickAction::Close)));
+            let _ = slot.update(press.clone(), &shared);
+            assert_eq!(slot.surface.entries.len(), 4, "{press:?} later");
+            let _ = slot.update(Msg::CloseSelected, &shared);
+            assert_eq!(slot.surface.entries.len(), 3, "the keys are heard");
+        }
+        // One that asks for nothing holds nothing back.
+        let mut slot = open();
+        slot.surface.entries[1].origin = Some(1);
+        let _ = slot.update(Msg::MinimizeWindow(1), &shared);
+        assert_eq!((slot.surface.entries.len(), slot.surface.deaf), (6, None));
+    }
+
+    #[test]
+    fn a_far_windows_line_is_as_strong_as_a_near_ones() {
+        let line = Color::from_rgba(0.0, 0.0, 0.0, 0.2);
+        let pic = |alpha, line| Picture { w: 90.0, h: 60.0, radius: 8.0, icon_px: 24.0, alpha, bg: Color::WHITE, line };
+        assert_eq!(hairline(&pic(1.0, line), 1.0), Some(line));
+        assert_eq!(hairline(&pic(0.2, line), 1.0), Some(line));
+        assert_eq!(hairline(&pic(1.0, line), 0.0).map(|l| l.a), Some(0.0), "it comes with the capture");
+        assert_eq!(hairline(&pic(1.0, Color::TRANSPARENT), 1.0), None, "today's has none");
     }
 
     /// Up and Down go by the grid of the monitor in use, whatever the columns

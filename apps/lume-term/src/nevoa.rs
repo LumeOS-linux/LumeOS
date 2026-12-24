@@ -23,9 +23,8 @@ use cosmic::widget::popover::{Position, popover};
 use cosmic::widget::{self, container, icon, pane_grid, segmented_button};
 use cosmic_term::config::{AppTheme, ColorScheme, ColorSchemeKind};
 use cosmic_term::shortcuts::{self, KeyBindAction};
-use lume_ui::palette::{Palette, atop};
-use lume_ui::relief::relief;
-use lume_ui::shell::button::{self, Kind, button};
+use lume_ui::palette::{Palette, SEEN, atop, contrast, toward};
+use lume_ui::shell::button::{Kind, button};
 use lume_ui::shell::group::{self, group};
 use lume_ui::shell::menu::{self, Line, Menu, menu};
 use lume_ui::shell::segmented::segmented;
@@ -54,9 +53,9 @@ type Tabs = segmented_button::Model<segmented_button::SingleSelect>;
 
 /// The sessions' side, and the status bar.
 const SIDE_W: f32 = 220.0;
+/// The word over the sessions, from the window's edge and from the page.
+const HEAD_IN: f32 = 17.0;
 const STATUS_H: f32 = 28.0;
-/// The bar's tabs, and what a tab dragged lights around them.
-const TABS_H: f32 = 32.0;
 const TAB_W: f32 = 200.0;
 const GHOST_H: f32 = 28.0;
 /// A dot before a name.
@@ -148,16 +147,23 @@ struct Is {
     marked: Option<bool>,
 }
 
+/// What is under a row or a button without a plate of its own: at rest, under
+/// the pointer and pressed, as it is `on` or not.
+fn plates(on: bool, p: &Palette) -> [Option<Color>; 3] {
+    let c = &p.control;
+    if on { [Some(c.row_on), Some(c.row_on_hover), Some(c.row_on_pressed)] } else { [None, Some(c.fill), Some(p.row_pressed())] }
+}
+
 /// A button with nothing under it until the pointer is there, or until it is
 /// on. Every one of the program that is only an icon is made here, with its
 /// `name`.
 fn flat<'a>(content: impl Into<Element<'a, Message>>, name: &'static str, (width, height): (f32, f32), is: Is, press: Message, p: &Palette) -> Element<'a, Message> {
     let (set, p) = (tokens::now(), *p);
-    let chosen = button::Look::new(Kind::Chosen, &p);
-    let over = if is.on { chosen.ink } else { p.fg };
-    let style = move |veil: Option<Color>| {
+    let over = if is.on { p.mark() } else { p.fg };
+    let [rest, hover, pressed] = plates(is.on, &p);
+    let style = move |plate: Option<Color>| {
         let mut s = widget::button::Style::new();
-        s.background = if is.on { Some(Background::Color(chosen.rest[0])) } else { veil.map(Background::Color) };
+        s.background = plate.map(Background::Color);
         s.border_radius = set.control.radius_small.into();
         s.text_color = Some(over);
         s.icon_color = Some(over);
@@ -168,10 +174,10 @@ fn flat<'a>(content: impl Into<Element<'a, Message>>, name: &'static str, (width
         .height(height)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(None)),
-            disabled: Box::new(move |_| style(None)),
-            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(pressed)),
         })
         .on_press(press);
     let radius = set.control.radius_small;
@@ -193,6 +199,16 @@ fn framed(event: window::Event) -> Message {
         window::Event::Drag => Message::Drag,
         window::Event::Zoom => Message::ToggleMaximize,
     }
+}
+
+/// `mark`, that of what has the keyboard, as near to itself as it is seen on
+/// `ground`: a terminal's is its palette's, not the page's.
+fn seen_on(mark: Color, ground: Color) -> Color {
+    let ground = Color { a: 1.0, ..ground };
+    // Toward the end that is farther from it: one of the two reads on any.
+    let ends = [true, false].map(|dark| Palette::new(dark, mark, 1.0).fg);
+    let end = if contrast(ends[0], ground) >= contrast(ends[1], ground) { ends[0] } else { ends[1] };
+    toward(mark, end, &[ground], SEEN)
 }
 
 /// The pane in the window's top left corner.
@@ -257,6 +273,28 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Outline<'_> {
     }
 }
 
+/// For what is over the sessions' side.
+fn over_sessions(p: &Palette, focused: bool) -> Palette {
+    sidebar::over_glass(p, sidebar::sheet(p, focused))
+}
+
+/// What the sessions begin with, on the window's bar.
+fn sessions_head<'a, M: 'a>(count: usize, p: &Palette) -> Element<'a, M> {
+    let faint = p.control.ink_3;
+    widget::row::with_children(vec![
+        text::emphasized("SESSIONS", Style::Footnote).class(ink(faint)).width(Length::Fill).into(),
+        text::mono(count.to_string(), Style::Footnote).class(ink(faint)).into(),
+    ])
+    .align_y(Alignment::Center)
+    .padding([0.0, HEAD_IN])
+    .into()
+}
+
+/// `bar` with `head` over the sessions, and the title where the page begins.
+fn beside_sessions<'a, M: Clone + 'static>(bar: window::Bar<'a, M>, head: Element<'a, M>, title: String) -> window::Bar<'a, M> {
+    bar.side(head).title(title)
+}
+
 impl App {
     /// The palette of the window: the shell's, or, with Light or Dark fixed in
     /// the preferences, the same in that one.
@@ -275,7 +313,7 @@ impl App {
 
     /// How round the page's corner beside the sessions is, inside its line.
     fn corner(&self) -> f32 {
-        if self.side() { tokens::now().window.page_radius - 1.0 } else { 0.0 }
+        if self.side() { (tokens::now().window.page_radius - 1.0).max(0.0) } else { 0.0 }
     }
 
     /// The corner of the terminal in `pane`, or of its header: only the one in
@@ -329,16 +367,14 @@ impl App {
         let title = if self.title.is_empty() { self.active_location().0 } else { self.title.clone() };
         let bar = window::bar(self.lights, *p, framed).maximized(self.core.window.is_maximized);
         let bar = if self.side() {
-            // Over the page, not over the sessions.
-            bar.start(widget::Space::new().width(SIDE_W - set.pad_x - set.button)).title(title)
+            beside_sessions(bar, sessions_head(tabs.iter().count(), &over_sessions(p, self.lights.active)), title)
         } else if self.lume.chrome_mode == ChromeMode::Tabs || tabs.iter().count() > 1 {
             bar.tabs(self.nevoa_tabs(tabs, p, now))
         } else {
-            // In the middle of the window: there are three buttons more at the
-            // right end than at the left one.
-            let over = sidebar::on_glass(p);
-            let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { over.fg } else { over.fg_subtle }));
-            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 3.0 * set.button + set.gap, ..Padding::ZERO }))
+            // In the middle of the window: the four buttons are at its right.
+            let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
+            let room = window::title_room();
+            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 4.0 * set.button + 2.0 * set.gap + room.right, ..room }))
         };
         let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), *p, Message::MenuToggle);
         bar.end(crate::pressed_at_once(more, Message::MenuToggle, self.menu_prewarms())).view()
@@ -348,19 +384,18 @@ impl App {
         let (items, edges) = self.tab_items(tabs, now);
         let names: Vec<_> = tabs.iter().map(|tab| (tab, tabs.text(tab).unwrap_or(NEW_TAB_TITLE).to_string())).collect();
         let (pane, look) = (self.pane_model.focused(), tab_dnd::Look::Nevoa(*p));
-        let strip = tabs::tabs(items, edges, *p).max_width(TAB_W).focused(self.lights.active).wrap(move |i, tab| match names.get(i) {
+        let lit = self.tab_drop.is_some().then(|| p.mark());
+        let ink = if self.lights.active { p.fg } else { p.fg_subtle };
+        let side = tokens::now().tab.track_h;
+        let add = small(icons::add(), "New Tab", (side, FIND_GLYPH), false, Message::TabNew, &Palette { fg: ink, ..*p });
+        // What `window::bar` has before the tabs, and after them with the ⋯.
+        let w = &tokens::now().window;
+        let aside = [w.pad_x, w.pad_x + 4.0 * w.button + 2.0 * w.gap];
+        let strip = tabs::tabs(items, edges, *p).track(add, aside, lit).focused(self.lights.active).wrap(move |i, tab| match names.get(i) {
             Some((entity, name)) => tab_dnd::drop_zone(tab_dnd::drag_source(tab, pane, *entity, i, name.clone(), look), 1000 + i as u64, i),
             None => tab,
         });
-        let lit = self.tab_drop.is_some().then(|| sidebar::on_glass(p).mark());
-        let (width, radius) = (tokens::now().side.drop_w, tokens::now().sheet.card_radius);
-        container(strip)
-            .center_y(TABS_H)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                border: Border { radius: radius.into(), width: if lit.is_some() { width } else { 0.0 }, color: lit.unwrap_or(Color::TRANSPARENT) },
-                ..Default::default()
-            })))
-            .into()
+        strip.into()
     }
 
     /// The sessions at the window's side, on the bar's own sheet.
@@ -368,12 +403,6 @@ impl App {
         let (set, active, focused) = (tokens::now(), tabs.active(), self.lights.active);
         let count = tabs.iter().count();
         let over = sidebar::on_glass(p);
-        let faint = over.control.ink_3;
-        let head = widget::row::with_children(vec![
-            text::emphasized("SESSIONS", Style::Footnote).class(ink(faint)).width(Length::Fill).into(),
-            text::mono(count.to_string(), Style::Footnote).class(ink(faint)).into(),
-        ])
-        .padding(Padding { top: 4.0, right: 9.0, bottom: 2.0, left: 9.0 });
         let pane = self.pane_model.focused();
         let items = tabs.iter().enumerate().map(|(i, tab)| {
             let name = tabs.text(tab).unwrap_or(NEW_TAB_TITLE);
@@ -396,12 +425,18 @@ impl App {
             .direction(lume_ui::thin_scrollbar())
             .class(cosmic::style::iced::Scrollable::Minimal)
             .height(Length::Fill);
+        let sheet = sidebar::sheet(p, focused);
         let new = button("New Session", over).strong().icon(icons::add()).width(Length::Fill).on_press(Message::TabNew);
-        container(widget::column::with_children(vec![head.into(), stop::stop(list, p), new.view()]).spacing(set.side.between))
+        container(widget::column::with_children(vec![stop::stop(list, p), new.view()]).spacing(set.side.between))
             .width(SIDE_W)
             .height(Length::Fill)
             .padding(Padding { top: 2.0, right: 8.0, bottom: 8.0, left: 8.0 })
-            .class(filled(sidebar::sheet(p, focused), 0.0))
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(sheet)),
+                // On whole pixels, as the bar over it ends.
+                snap: true,
+                ..Default::default()
+            })))
             .into()
     }
 
@@ -453,14 +488,15 @@ impl App {
     }
 
     /// The panes' `grid`, with a line round the one in use, its header in it.
-    pub(crate) fn nevoa_panes<'a>(&'a self, grid: Element<'a, Message>) -> Element<'a, Message> {
+    /// `ground` is the terminal's.
+    pub(crate) fn nevoa_panes<'a>(&'a self, grid: Element<'a, Message>, ground: Color) -> Element<'a, Message> {
         let (panes, focused) = (&self.pane_model.panes, self.pane_model.focused());
         let line = Outline {
             node: panes.layout(),
             pane: focused,
             whole: panes.maximized().is_some(),
             corner: self.pane_corner(focused),
-            color: self.window_look().control.chosen_line,
+            color: seen_on(self.window_look().mark(), ground),
         };
         iced::widget::Stack::with_children(vec![grid, Element::new(line)]).width(Length::Fill).height(Length::Fill).into()
     }
@@ -630,30 +666,64 @@ pub struct More {
     pub(crate) focused: Option<MenuItem>,
 }
 
+/// What a row of the menu says, and what its shortcut is of.
+fn said(kind: MenuItem, maximized: bool) -> (&'static str, Option<KeyBindAction>) {
+    match kind {
+        MenuItem::TabNew => ("New Tab", Some(KeyBindAction::TabNew)),
+        MenuItem::SplitVertical => ("Split Right", Some(KeyBindAction::PaneSplitVertical)),
+        MenuItem::SplitHorizontal => ("Split Down", Some(KeyBindAction::PaneSplitHorizontal)),
+        MenuItem::Find => ("Find in Pane…", Some(KeyBindAction::Find)),
+        MenuItem::PaneToggleMaximized if maximized => ("Restore Layout", Some(KeyBindAction::PaneToggleMaximized)),
+        MenuItem::PaneToggleMaximized => ("Expand Pane", Some(KeyBindAction::PaneToggleMaximized)),
+        MenuItem::TabClose => ("Close Tab", Some(KeyBindAction::TabClose)),
+        MenuItem::PaneClose => ("Close Pane", None),
+        MenuItem::Prefs => ("Settings…", Some(KeyBindAction::Settings)),
+        MenuItem::Shortcuts => ("Keyboard Shortcuts", None),
+        // Drawn here, and not rows with a name.
+        MenuItem::Theme(_) | MenuItem::Zoom(_) => ("", None),
+    }
+}
+
+fn key_of(config: &shortcuts::ShortcutsConfig, action: Option<KeyBindAction>) -> Option<String> {
+    action.and_then(|action| prefs::keys(config, action).into_iter().next())
+}
+
+/// How much wider than [`MENU_W`] the menu has to be for its longest row, of
+/// all there may be: it is not to change with the tabs and the panes. A
+/// multiple of 4, as its surface is.
+pub(crate) fn menu_wider(config: &shortcuts::ShortcutsConfig) -> u16 {
+    use MenuItem::{Find, PaneClose, PaneToggleMaximized, Prefs, Shortcuts, SplitHorizontal, SplitVertical, TabClose, TabNew};
+    let rows = [TabNew, SplitVertical, SplitHorizontal, Find, PaneToggleMaximized, TabClose, PaneClose, Prefs, Shortcuts];
+    let widest = rows.into_iter().flat_map(|kind| [said(kind, false), said(kind, true)]);
+    let widest = widest.map(|(label, action)| menu::width_for(label, key_of(config, action).as_deref())).fold(MENU_W, f32::max);
+    ((widest - MENU_W) / 4.0).ceil() as u16 * 4
+}
+
 /// The ⋯ menu. `p` is the look of its popup.
 pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: Palette) -> Menu<'a, Message> {
-    let item = |kind: MenuItem, glyph: icon::Handle, label: &'static str, action: Option<KeyBindAction>| -> Line<'a, Message> {
+    let item = |kind: MenuItem, glyph: icon::Handle| -> Line<'a, Message> {
+        let (label, action) = said(kind, more.maximized);
         let item = menu::item(label, kind.message()).icon(icon::icon(glyph).size(MENU_GLYPH as u16)).lit(more.focused == Some(kind));
-        match action.and_then(|action| prefs::keys(config, action).into_iter().next()) {
+        match key_of(config, action) {
             Some(keys) => item.key(keys).into(),
             None => item.into(),
         }
     };
     let mut lines = vec![
-        item(MenuItem::TabNew, icons::add(), "New Tab", Some(KeyBindAction::TabNew)),
-        item(MenuItem::SplitVertical, icons::split(), "Split Right", Some(KeyBindAction::PaneSplitVertical)),
-        item(MenuItem::SplitHorizontal, icons::split_h(), "Split Down", Some(KeyBindAction::PaneSplitHorizontal)),
-        item(MenuItem::Find, icons::find(), "Find in Pane…", Some(KeyBindAction::Find)),
+        item(MenuItem::TabNew, icons::add()),
+        item(MenuItem::SplitVertical, icons::split()),
+        item(MenuItem::SplitHorizontal, icons::split_h()),
+        item(MenuItem::Find, icons::find()),
     ];
     if more.shape.panes {
-        let (glyph, label) = if more.maximized { (icons::restore(), "Restore Layout") } else { (icons::maximize(), "Expand Pane") };
-        lines.push(item(MenuItem::PaneToggleMaximized, glyph, label, Some(KeyBindAction::PaneToggleMaximized)));
+        let glyph = if more.maximized { icons::restore() } else { icons::maximize() };
+        lines.push(item(MenuItem::PaneToggleMaximized, glyph));
     }
     if more.shape.tabs {
-        lines.push(item(MenuItem::TabClose, icons::close(), "Close Tab", Some(KeyBindAction::TabClose)));
+        lines.push(item(MenuItem::TabClose, icons::close()));
     }
     if more.shape.panes {
-        lines.push(item(MenuItem::PaneClose, icons::close(), "Close Pane", None));
+        lines.push(item(MenuItem::PaneClose, icons::close()));
     }
     let on_sheet = p.on_sheet();
     lines.extend([
@@ -661,10 +731,10 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
         menu::own(menu_theme(more, &on_sheet), theme_h()),
         menu::own(menu_zoom(more, &on_sheet), MENU_ZOOM_H),
         menu::separator(),
-        item(MenuItem::Prefs, icons::prefs(), "Settings…", Some(KeyBindAction::Settings)),
-        item(MenuItem::Shortcuts, crate::menu::icon_keyboard(), "Keyboard Shortcuts", None),
+        item(MenuItem::Prefs, icons::prefs()),
+        item(MenuItem::Shortcuts, crate::menu::icon_keyboard()),
     ]);
-    menu(lines, p).width(MENU_W)
+    menu(lines, p).width(MENU_W + f32::from(more.shape.wider))
 }
 
 fn menu_theme<'a>(more: More, p: &Palette) -> Element<'a, Message> {
@@ -694,7 +764,7 @@ fn menu_zoom<'a>(more: More, p: &Palette) -> Element<'a, Message> {
         part(zoom.into(), "Default Text Size", t.value_min_w + 2.0 * t.value_pad_x, 0),
         part(sign(lume_ui::icons::add()), "Larger Text", t.button, 1),
     ]);
-    let steps = relief(steps, button::raised(set, p, [p.control.top, p.control.base]), t.radius);
+    let steps = container(steps).class(filled(p.control.top, t.radius));
     let faint = p.fg_subtle;
     let glass = container(icon::icon(crate::menu::icon_zoom()).size(MENU_GLYPH as u16))
         .center_x(set.menu.icon_col)
@@ -731,26 +801,24 @@ fn slid<'a>(control: Element<'a, Message>, value: String, p: &Palette) -> Elemen
 /// A card of the palettes' grid.
 fn tile<'a>(content: Element<'a, Message>, selected: bool, press: Option<Message>, p: &Palette) -> Element<'a, Message> {
     let set = tokens::now();
-    let (radius, mark) = (set.sheet.card_radius, set.side.drop_w);
+    let radius = set.sheet.card_radius;
     let card = sheet::card(*p, |p| {
-        let style = move |veil: Option<Color>| {
+        let [rest, hover, pressed] = plates(selected, &p);
+        let style = move |plate: Option<Color>| {
             let mut s = widget::button::Style::new();
-            s.background = if selected { Some(Background::Color(p.control.chosen)) } else { veil.map(Background::Color) };
+            s.background = plate.map(Background::Color);
             s.border_radius = radius.into();
             (s.text_color, s.icon_color) = (Some(p.fg), Some(p.fg));
-            if selected {
-                (s.border_width, s.border_color) = (mark, p.accent);
-            }
             s
         };
         widget::button::custom(container(content).padding(CARD_PAD).width(Length::Fill))
             .padding(0)
             .width(Length::Fill)
             .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| style(None)),
-                disabled: Box::new(move |_| style(None)),
-                hovered: Box::new(move |_, _| style(Some(p.control.fill))),
-                pressed: Box::new(move |_, _| style(Some(p.control.fill_2))),
+                active: Box::new(move |_, _| style(rest)),
+                disabled: Box::new(move |_| style(rest)),
+                hovered: Box::new(move |_, _| style(hover)),
+                pressed: Box::new(move |_, _| style(pressed)),
             })
             .on_press_maybe(press)
     });
@@ -902,8 +970,12 @@ impl App {
         let name = one_line(name, Style::Callout, true).width(Length::Fill);
         let side = text::px(CARD_NAME_H);
         let edit = edit.map(|edit| flat(glyph(sym::PENCIL, PANE_GLYPH), "Edit", (side, side), Is::default(), edit, p));
-        let foot = widget::row::with_capacity(2).spacing(4).align_y(Alignment::Center).push(name).push_maybe(edit);
-        let content = widget::column::with_children(vec![screen.into(), container(foot).center_y(side).into()]).spacing(CARD_GAP);
+        // Its room is there in every card, so that no name moves.
+        let side = text::px(PANE_GLYPH);
+        let check = selected.then(|| glyph(sym::CHECKMARK, PANE_GLYPH).class(ink(p.on_card().mark())));
+        let check = container(widget::row::with_capacity(1).push_maybe(check)).width(side);
+        let foot = widget::row::with_capacity(3).spacing(4).align_y(Alignment::Center).push(name).push(check).push_maybe(edit);
+        let content = widget::column::with_children(vec![screen.into(), container(foot).center_y(text::px(CARD_NAME_H)).into()]).spacing(CARD_GAP);
         tile(content.into(), selected, press, p)
     }
 
@@ -964,7 +1036,7 @@ impl App {
         let preview: Element<'a, Message> = match &valid {
             Some(scheme) => {
                 let name = if draft.name.trim().is_empty() { "Custom Palette" } else { draft.name.as_str() };
-                container(self.nevoa_card(scheme, name, true, None, None, p)).width(PREVIEW_W).into()
+                container(self.nevoa_card(scheme, name, false, None, None, p)).width(PREVIEW_W).into()
             }
             None => text::body("Some colors are not valid (#RRGGBB).").class(ink(p.fg_subtle)).into(),
         };
@@ -1010,17 +1082,102 @@ impl App {
 mod tests {
     use super::*;
 
+    /// The page's side of the bar begins where the sessions end, and counts
+    /// them once: the title is 14 px in.
+    #[test]
+    fn the_title_is_where_the_page_begins_beside_the_sessions() {
+        if !on() {
+            return;
+        }
+        let p = Palette::new(true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+        sidebar::declare(cosmic::iced::window::Id::unique(), SIDE_W, true);
+        let bar = window::bar(lume_ui::lights::State::default(), p, |_| ());
+        let bar = beside_sessions(bar, sessions_head(3, &over_sessions(&p, true)), "A session".to_owned());
+        let words = lume_ui::shell::window::words(bar.view(), Size::new(900.0, 600.0));
+        let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1;
+        assert_eq!(at("SESSIONS").x, HEAD_IN);
+        assert_eq!(at("A session").x, SIDE_W + 14.0);
+        assert!((at("SESSIONS").center_y() - 20.0).abs() <= 1.0 && (at("A session").center_y() - 20.0).abs() <= 1.0, "{words:?}");
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
+    }
+
     /// The menu's surface is placed by [`menu_height`]: what is drawn is that
     /// tall, whichever set is in use.
     #[test]
     fn the_menu_is_as_tall_as_its_surface_was_made_for() {
         let config = shortcuts::ShortcutsConfig::new(Default::default());
         for (panes, tabs) in [(false, false), (true, false), (false, true), (true, true)] {
-            let shape = Shape { panes, tabs };
+            let shape = Shape { panes, tabs, wider: 0 };
             let more = More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused: None };
             let menu = more_menu(&config, more, Palette::current());
             assert!((menu.height() - menu_height(shape)).abs() < 0.01, "{shape:?}: {} and {}", menu.height(), menu_height(shape));
         }
+    }
+
+    /// The factory's and two the user may pick, in the dark and in the light.
+    fn accents() -> impl Iterator<Item = (bool, Color)> {
+        let picked = [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0x95, 0x00)];
+        [true, false].into_iter().flat_map(move |dark| [lume_ui::theme::accent(None, dark), picked[0], picked[1]].map(|accent| (dark, accent)))
+    }
+
+    /// What is on is seen on the header of a pane, in use or not, and tells
+    /// the pointer over it and the button held down.
+    #[test]
+    fn what_is_on_is_seen_and_answers_the_pointer() {
+        if !on() {
+            return;
+        }
+        for (dark, accent) in accents() {
+            let p = Palette::new(dark, accent, 1.0);
+            for header in [p.control.fill, p.control.fill_2] {
+                for plate in plates(true, &p) {
+                    let under = atop(plate.unwrap(), atop(header, p.window.page));
+                    let seen = contrast(p.mark(), under);
+                    assert!(seen >= SEEN, "dark {dark}, {accent:?}: {seen:.2}");
+                }
+            }
+            let [rest, hover, pressed] = plates(true, &p);
+            assert!(rest != hover && rest != pressed);
+            let [rest, hover, pressed] = plates(false, &p).map(|c| c.map_or(0.0, |c| c.a));
+            assert!(rest < hover && hover < pressed, "dark {dark}: {rest} {hover} {pressed}");
+        }
+    }
+
+    /// Whatever the terminal's palette, in the light and in the dark: those
+    /// there are, and every gray one of the user's may have.
+    #[test]
+    fn the_line_round_the_pane_in_use_is_seen_on_every_palette() {
+        let there_are = palettes::all(&cosmic_term::config::Config::default());
+        let there_are = there_are.iter().map(|palette| (palette.name.clone(), prefs::hex(palette.scheme.background)));
+        let grounds: Vec<_> = there_are.chain((0..=255).map(|v| (format!("gray {v}"), Color::from_rgb8(v, v, v)))).collect();
+        for (dark, accent) in accents() {
+            let mark = Palette::new(dark, accent, 1.0).mark();
+            for (name, ground) in &grounds {
+                let seen = contrast(seen_on(mark, *ground), *ground);
+                assert!(seen >= SEEN, "{name}, dark {dark}, {accent:?}: {seen:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_is_as_wide_as_it_was_drawn_in_its_own_letters() {
+        assert_eq!(menu_wider(&shortcuts::ShortcutsConfig::new(Default::default())), 0);
+    }
+
+    /// In a process of its own: how large the letters are is the program's.
+    #[test]
+    fn the_menu_is_as_wide_as_its_longest_row_in_large_letters() {
+        const HERE: &str = "LUME_TERM_TEST_LARGE_LETTERS";
+        if std::env::var_os(HERE).is_none() {
+            let name = "nevoa::tests::the_menu_is_as_wide_as_its_longest_row_in_large_letters";
+            let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(HERE, "1").status().unwrap();
+            assert!(run.success());
+            return;
+        }
+        lume_ui::text::set_scale(18.0 / 13.0);
+        let (wider, find) = (menu_wider(&shortcuts::ShortcutsConfig::new(Default::default())), menu::width_for("Find in Pane…", Some("Ctrl+Shift+F")));
+        assert!(wider > 0 && wider % 4 == 0, "{wider} more");
+        assert!(MENU_W + f32::from(wider) >= find, "{wider} more, and a row takes {find}");
     }
 
     #[test]

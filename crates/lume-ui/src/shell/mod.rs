@@ -19,6 +19,7 @@ pub mod key;
 pub mod label;
 pub mod level;
 mod lift;
+pub mod melt;
 pub mod menu;
 pub mod menu_plate;
 pub mod row;

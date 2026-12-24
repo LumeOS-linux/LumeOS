@@ -190,14 +190,18 @@ pub fn close_task() -> Task<Message> {
 }
 
 fn cell_view<'a>(look: &Look, entry: &'a Entry) -> Element<'a, Msg> {
-    let hover_bg = if kit::nevoa() { look.control.fill_2 } else { over(look.card.bg, look.fg, 0.08) };
     let icon = render_icon(&entry.icon, look);
     let inner = container(icon)
         .width(CELL - 2.0)
         .height(CELL - 2.0)
         .center_x(CELL - 2.0)
         .center_y(CELL - 2.0);
-    let cell = container(crate::hover::veil(inner, hover_bg, RADIUS_CTL))
+    let cell = if kit::nevoa() {
+        crate::hover::veil(inner, look.control.hover, RADIUS_CTL).pressed(look.control.pressed)
+    } else {
+        crate::hover::veil(inner, over(look.card.bg, look.fg, 0.08), RADIUS_CTL)
+    };
+    let cell = container(cell)
         .width(CELL)
         .height(CELL)
         .center_x(CELL)

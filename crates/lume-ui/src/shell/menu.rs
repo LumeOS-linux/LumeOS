@@ -180,6 +180,15 @@ pub fn menu<'a, M: Clone + 'static>(lines: Vec<Line<'a, M>>, palette: Palette) -
     Menu { lines, palette, width: tokens::now().menu.width.into(), tall: false, marks_left: false, most: None, above: None, lit: None, on_pointer: None, scroll_id: None }
 }
 
+/// How wide a menu has to be for a row of it, with an icon, to say all of its
+/// name and of its shortcut. It is measured letter by letter: to be kept.
+pub fn width_for(label: &str, key: Option<&str>) -> f32 {
+    let t = &tokens::now().menu;
+    let said = |words, style: Style| text::width(words, style.font(), style.size()).ceil();
+    let key = key.map_or(0.0, |key| t.key_gap + t.icon_gap + said(key, Style::Compact));
+    2.0 * t.card_pad + t.text_pad_l + t.icon_col + t.icon_gap + said(label, Style::Row) + key + t.text_pad_r
+}
+
 /// See [`menu`].
 #[allow(missing_debug_implementations)]
 pub struct Menu<'a, M> {

@@ -742,6 +742,9 @@ middle = 0.62
 shade = 0.24
 shade_y = 3.0
 shade_y_small = 1.0
+# How much of the shade a name of the desktop has of its own is laid under it:
+# no more than white letters take to read on white.
+name_shade = 0.78
 
 # A notification that came, and the bar's cards of the day.
 [toast]
@@ -789,8 +792,22 @@ disc = 26.0
 glyph = 15.0
 # The ring of the keyboard's focus is this far out of the disc.
 focus_gap = 1.0
-# The page's corner beside a sidebar.
+# From where the page begins to the first control of its side of the bar, and
+# from the last one there to the name after it.
+lead_x = 11.0
+lead_gap = 6.0
+# With no control there, the name is this far into the page.
+title_x = 14.0
+# A title too long is cut this far from what is after it.
+title_end = 12.0
+# How far under the bar what is scrolled goes into the page.
+melt_h = 12.0
+# The page's corner beside a sidebar. In `nevoa` it is straight, and
+# `shell::window` draws it so.
 page_radius = 16.0
+# The gray, 0 to 255, of a sidebar with glass behind, before its opacity: not
+# `[popup_glass]`'s, which is the menus'.
+side_gray = { dark = 34.0, light = 246.0 }
 
 # A tab (`shell::tabs`): as wide as its name, or an equal share of its strip.
 # In `hoje` the tabs are `header_tabs`'.
@@ -808,6 +825,14 @@ close = 12.0
 close_button = 20.0
 close_gap = 8.0
 close_edge = 10.0
+# In a track (`Tabs::track`): how tall it is, what is between it and a tab and
+# between two of them, how wide each tab is, the least it gets before the track
+# scrolls, and what is between the track and the button after it.
+track_h = 30.0
+track_inset = 2.0
+track_w = 180.0
+track_least = 72.0
+track_after = 4.0
 
 # The fade at a scrolled list's edges (`shell::edge_fade`).
 [edge_fade]
@@ -1013,6 +1038,8 @@ success_soft = { dark = "button", light = "button" }
 # the one that closes under the pointer and pressed, and its × then.
 [palette.window]
 page = { dark = "panel", light = "panel" }
+side = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
+side_ink = { dark = "fg", light = "fg" }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
@@ -1279,8 +1306,18 @@ text = 13.0
 edge_w = 1.0
 focus_w = 2.0
 
+# Black over any wallpaper: 4.5:1 for what is written on it, on a white one
+# and on the lightest that is taken for dark, and no lighter with nobody there.
+[nevoa.wall]
+veil_dark = [0.35, 0.35, 0.40]
+veil_dark_idle = [0.35, 0.35, 0.40]
+veil_light = [0.56, 0.56, 0.60]
+veil_light_idle = [0.56, 0.56, 0.60]
+
 [nevoa.window]
 bar_h = 40.0
+page_radius = 0.0
+side_gray = { dark = 42.0, light = 235.0 }
 
 [nevoa.tab]
 height = 26.0
@@ -1396,6 +1433,10 @@ on_own = { dark = "#1B1C20", light = "#FFFFFF" }
 
 [nevoa.palette.window]
 page = { dark = "#1B1C20", light = "#FFFFFF" }
+side = { dark = "#232428", light = "#F1F1F1" }
+# The whole ink on it with glass behind: as far as it goes in the dark, for the
+# row that is chosen to be seen and what is on it still read.
+side_ink = { dark = "white", light = "fg" }
 pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
 close_hover = { dark = "#B3261E", light = "#B3261E" }
 close_pressed = { dark = "#861D17", light = "#861D17" }

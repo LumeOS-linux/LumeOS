@@ -25,11 +25,14 @@ pub fn on() -> bool {
 }
 
 const GAP: f32 = 8.0;
+/// The modes in the bar, after its own room: 10 from the window's edge.
+const MODES_IN: f32 = 4.0;
 /// The line between the bar and the page.
 const RULE: f32 = 1.0;
-/// The window as it opens, as wide as ever; the shortest one.
-pub const HEIGHT: f32 = 529.0;
-pub const MIN_HEIGHT: f32 = 396.0;
+/// What is under the bar in the window as it opens, and in the shortest one:
+/// the keys are as large whatever the bar is.
+const BODY_H: f32 = 489.0;
+const LEAST_BODY_H: f32 = 356.0;
 const KEY_MIN: f32 = 25.0;
 const KEY_MAX: f32 = 90.0;
 /// A key is at most this much wider than it is tall.
@@ -50,6 +53,16 @@ const LEAST_ERROR: f32 = 0.8;
 const EXPONENT: f32 = 0.62;
 const EXPONENT_UP: f32 = 0.41;
 
+/// The window's height as it opens.
+pub fn window_height() -> f32 {
+    window::height() + BODY_H
+}
+
+/// The shortest window's.
+pub fn least_height() -> f32 {
+    window::height() + LEAST_BODY_H
+}
+
 /// The narrowest window whose bar has the modes whole beside its buttons: of
 /// use with large letters, where they take more than the keys do.
 pub fn least_width() -> f32 {
@@ -64,7 +77,7 @@ fn least_width_with(letters: f32) -> f32 {
         .iter()
         .map(|label| text::width(label, Style::Control.font_emphasized(), letters) + 2.0 * t.small_pad_x)
         .sum();
-    (2.0 * w.pad_x + 4.0 * w.button + 2.0 * w.gap + modes + t.gap + 2.0 * t.inset).ceil()
+    (2.0 * w.pad_x + MODES_IN + 3.0 * w.button + w.gap + modes + t.gap + 2.0 * t.inset).ceil()
 }
 
 /// The keys' size in a window of `size` with `aside` taken by the history.
@@ -74,6 +87,11 @@ fn keys(size: Size, aside: f32, cols: usize) -> Size {
     let w = fit(size.width - aside - 2.0 * PAD, cols).clamp(KEY_MIN, h * WIDEST);
     Size::new(w, h)
 }
+
+/// How large the figures get: past it a `g` would not fit in their line.
+pub const FIGURES_MAX: f32 = 53.0;
+/// Between the figures and the caret after them.
+pub const CARET_GAP: f32 = 2.0;
 
 /// How large a label is on a key of `size`, of its own.
 fn share(size: Size) -> f32 {
@@ -97,36 +115,36 @@ fn exponent(label: &str) -> (String, String) {
     (base, label.chars().filter_map(plain).collect())
 }
 
-/// The accent as it is drawn on the page and on a raised key: as it is where
-/// it reads there, else as near to it as does. The user picks any.
+/// The accent as it is drawn on the page and on a key: as it is where it reads
+/// there, else as near to it as does. The user picks any.
 fn mark(p: &Palette) -> Color {
     let c = &p.control;
     let page = p.window.page;
-    let under = [page, over(page, c.top, c.top.a), over(page, c.base, c.base.a), over(page, c.hover, c.hover.a), over(page, p.window.pressed, p.window.pressed.a)];
+    let under = [Color::TRANSPARENT, c.top, c.hover, c.pressed, c.row_on, c.row_on_hover, c.row_on_pressed].map(|plate| over(page, plate, plate.a));
     let ink = accent_text(p.accent, p.dark);
     (0..=10).map(|i| mix(ink, p.fg, i as f32 / 10.0)).find(|ink| under.iter().all(|u| contrast(*ink, *u) >= READS)).unwrap_or(p.fg)
 }
 
-/// A key's plate and what is written on it.
+/// A key's plate and what is written on it. Flat: at rest a digit's is the
+/// lightest and a function's is darker, an operator is its sign's colour, and
+/// pressed they are all as dark.
 fn face(role: Role, key: Key_, p: &Palette) -> (plate::Raised, Color) {
     let set = tokens::now();
-    let raised = button::raised(set, p, [p.control.top, p.control.base]);
+    let c = &p.control;
+    let flat = button::raised(set, p, [c.top, c.base]);
     let radius = set.sheet.card_radius;
-    let held = [p.window.pressed; 2];
     match role {
         Role::Operator if key == Key_::Equals => {
             let l = Look::new(Kind::Primary, p);
-            (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: raised, radius }, l.ink)
+            (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: flat, radius }, l.ink)
         }
         Role::Digit | Role::Operator => {
             let l = Look::new(Kind::Neutral, p);
             let ink = if role == Role::Operator { mark(p) } else { p.fg };
-            (plate::Raised { rest: l.rest, hover: l.hover, pressed: held, relief: raised, radius }, ink)
+            (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: flat, radius }, ink)
         }
         Role::Tool | Role::Function => {
-            let (rest, hover) = ([p.control.fill; 2], [p.control.fill_2; 2]);
-            let relief = lume_ui::relief::Relief { shadows: Default::default(), ..raised };
-            (plate::Raised { rest, hover, pressed: held, relief, radius }, p.fg)
+            (plate::Raised { rest: [c.hover; 2], hover: [c.row_on; 2], pressed: [c.pressed; 2], relief: flat, radius }, p.fg)
         }
     }
 }
@@ -196,7 +214,8 @@ impl App {
             vec![("Basic".into(), !self.advanced, Message::Advanced(false)), ("Scientific".into(), self.advanced, Message::Advanced(true))],
             p,
         );
-        let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized).tabs(modes.small());
+        let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized);
+        let bar = bar.tabs(container(modes.small()).padding(Padding { left: MODES_IN, ..Padding::ZERO }));
         if self.history_w() <= 0.0 {
             return bar.view();
         }
@@ -220,7 +239,9 @@ impl App {
             icon_color: Some(ink),
             ..Default::default()
         };
-        let rest = on.then_some(p.control.chosen);
+        let c = p.control;
+        let rest = on.then_some(c.row_on);
+        let (hover, pressed) = if on { (c.row_on_hover, c.row_on_pressed) } else { (c.fill, c.pressed) };
         let icon = symbol(icon, size, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(ink));
         widget::button::custom(container(icon).center(Length::Fill))
             .on_press(message)
@@ -230,8 +251,8 @@ impl App {
             .class(cosmic::theme::Button::Custom {
                 active: Box::new(move |_, _| style(rest)),
                 disabled: Box::new(move |_| style(rest)),
-                hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-                pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+                hovered: Box::new(move |_, _| style(Some(hover))),
+                pressed: Box::new(move |_, _| style(Some(pressed))),
             })
             .into()
     }
@@ -259,7 +280,7 @@ impl App {
             None => widget::Space::new().width(Length::Fill).into(),
         });
         let line = widget::row::with_children(line).spacing(6).height(LINE_H).align_y(Alignment::Center);
-        let field = container(self.field_view(room, mark(&p))).height(FIGURES_H);
+        let field = container(self.field_view(room, p.fg)).height(FIGURES_H);
         widget::column::with_children(vec![line.into(), field.into()])
             .padding(Padding { top: DISPLAY_TOP, right: TEXT_IN, bottom: 0.0, left: TEXT_IN })
             .height(DISPLAY_H)
@@ -318,14 +339,20 @@ impl App {
             let figures = text::tabular(Style::Title2.font());
             let rows = self.history.iter().enumerate().map(|(i, entry)| {
                 let lines = widget::column::with_children(vec![
-                    one_line(&entry.expression, Style::Body, p.fg_subtle).into(),
+                    // Whole, on as many lines as it takes.
+                    text::text(&entry.expression, Style::Body)
+                        .class(cosmic::theme::Text::Color(p.fg_subtle))
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .align_x(Alignment::End)
+                        .into(),
                     one_line(&entry.result, Style::Title2, p.fg).font(figures).into(),
                 ]);
                 widget::button::custom(lines)
                     .on_press(Message::Pick(i))
                     .padding([7.5, 10.0])
                     .width(Length::Fill)
-                    .class(crate::flat(p.control.fill, p.control.fill_2, tokens::now().control.radius))
+                    .class(crate::flat(p.control.fill, p.control.pressed, tokens::now().control.radius))
                     .into()
             });
             self.tape_of(rows.collect(), p.window.page)
@@ -346,24 +373,21 @@ mod tests {
 
     #[test]
     fn the_keys_fill_the_window() {
-        let bar = set().window.bar_h;
-        // The bar of the set built in, which may not be this one's.
-        let tall = |h: f32| h - bar + window::height();
         for n in [BASIC_COLS, SCIENTIFIC_COLS] {
             // Without what large letters may add to the bar.
             let across = keys_across(n, KEY) + 2.0 * PAD;
-            let k = keys(Size::new(across, tall(HEIGHT)), 0.0, n);
+            let k = keys(Size::new(across, window_height()), 0.0, n);
             assert!((k.height - 66.6).abs() < 0.01 && k.width > 65.0 && k.width < 67.0, "{k:?}");
-            assert_eq!(keys(Size::new(across + HISTORY_W, tall(HEIGHT)), HISTORY_W, n), k);
+            assert_eq!(keys(Size::new(across + HISTORY_W, window_height()), HISTORY_W, n), k);
         }
         // The shortest: whole keys still, their labels smaller.
-        let k = keys(Size::new(320.0, tall(MIN_HEIGHT)), 0.0, BASIC_COLS);
+        let k = keys(Size::new(320.0, least_height()), 0.0, BASIC_COLS);
         assert!(k.height >= 40.0 - 0.01 && share(k) < 1.0, "{k:?}");
         // Maximized: no larger than the largest.
-        let k = keys(Size::new(2560.0, tall(1400.0)), 0.0, SCIENTIFIC_COLS);
+        let k = keys(Size::new(2560.0, 1400.0), 0.0, SCIENTIFIC_COLS);
         assert_eq!(k, Size::new(KEY_MAX * WIDEST, KEY_MAX));
         // The scientific in a narrow one: all of them in it.
-        let k = keys(Size::new(440.0, tall(HEIGHT)), 0.0, SCIENTIFIC_COLS);
+        let k = keys(Size::new(440.0, window_height()), 0.0, SCIENTIFIC_COLS);
         assert!(8.0 * k.width + 7.0 * GAP <= 410.0 + 0.01);
     }
 
@@ -383,6 +407,37 @@ mod tests {
         for (dark, accent) in [(true, 0xABB1FF_u32), (false, 0x4149BE)] {
             let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
             assert_eq!(mark(&Palette::of(&set, dark, accent, 1.0, false)), accent);
+        }
+    }
+
+    /// From the top of a letter to the foot of a `g`, in the interface's fonts,
+    /// is less than 1.22 of its size; and the caret's room is the display's own.
+    #[test]
+    fn the_largest_figures_are_whole() {
+        assert!(FIGURES_MAX * 1.22 <= FIGURES_H);
+        assert!(CARET_GAP + 1.0 < TEXT_IN);
+    }
+
+    /// Of one colour and without a shadow; a digit and a function are told
+    /// apart at rest, and each state from the one before it.
+    #[test]
+    fn the_keys_are_flat_and_told_apart() {
+        let set = set();
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+            for pad in BASIC.iter().chain(&FUNCTIONS) {
+                let (plate, _) = face(pad.role, pad.key, &p);
+                for [top, base] in [plate.rest, plate.hover, plate.pressed] {
+                    assert_eq!(top, base, "{} dark {dark}", pad.label);
+                }
+                assert!(plate.relief.shadows.iter().all(|s| s.color.a == 0.0), "{} dark {dark}", pad.label);
+                if pad.key != Key_::Equals {
+                    assert!(plate.rest[0].a < plate.hover[0].a && plate.hover[0].a < plate.pressed[0].a, "{} dark {dark}", pad.label);
+                }
+            }
+            let rest = |role| face(role, Key_::Point, &p);
+            assert_ne!(rest(Role::Digit).0.rest, rest(Role::Function).0.rest);
+            assert_ne!(rest(Role::Digit).1, rest(Role::Operator).1);
         }
     }
 

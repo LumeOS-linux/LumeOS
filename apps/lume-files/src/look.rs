@@ -35,28 +35,45 @@ pub fn palette() -> Palette {
     })
 }
 
-/// The palette of what is written on the window's bar and beside its places,
-/// which show what is behind them. Never a menu's, a dialog's or the page's:
-/// they would show it too.
+/// The new look's palette in this thread, whatever theme the machine has.
+#[cfg(test)]
+pub fn set_dark(dark: bool) {
+    PALETTE.set(Some(Palette::new(dark, palette().accent, 1.0)));
+}
+
+/// The palette of what is written beside the places, and over them on the bar,
+/// which show what is behind them. Never a menu's, a dialog's or the page's,
+/// with the rest of the bar: they would show it too.
 pub fn on_glass() -> Palette {
     lume_ui::sidebar::on_glass(&palette())
 }
 
-/// `veil`, under the pointer, on the place shown, which is on a plate already:
-/// as strong as its name is still read on the two, down to none.
-pub fn veil_on_place(p: &Palette, veil: Color) -> Color {
-    use lume_ui::palette::{Place, READS, contrast, over};
-    if p.place != Place::Window {
-        return veil;
+/// What the name of a place and its symbol are drawn with, shown or not, on the
+/// sidebar `p` is for ([`on_glass`]).
+pub fn place_ink_in(p: &Palette) -> Color {
+    p.fg
+}
+
+/// What a plate of `from` takes over it to look as one of `to`: the same tone,
+/// stronger. None where it is no stronger.
+pub fn veil_to(from: Color, to: Color) -> Color {
+    Color { a: ((to.a - from.a) / (1.0 - from.a).max(f32::EPSILON)).max(0.0), ..to }
+}
+
+/// Over the plate of the place shown ([`place_plate`]) with the pointer on it,
+/// or pressed.
+pub fn veil_on_place(pressed: bool) -> Color {
+    veil_on_place_in(&on_glass(), FOCUSED.get(), pressed)
+}
+
+fn veil_on_place_in(p: &Palette, focused: bool, pressed: bool) -> Color {
+    let c = &p.control;
+    match (focused, pressed) {
+        (true, false) => veil_to(c.row_on, c.row_on_hover),
+        (true, true) => veil_to(c.row_on, c.row_on_pressed),
+        (false, false) => Color::TRANSPARENT,
+        (false, true) => veil_to(c.fill, p.row_pressed()),
     }
-    let behind = f32::from(u8::from(p.dark));
-    let glass = over(Color::from_rgb(behind, behind, behind), p.card.bg, p.card.bg.a);
-    let plate = over(glass, p.control.top, p.control.top.a);
-    /// The steps it is weakened by.
-    const STEPS: u8 = 8;
-    let share = |step: u8| Color { a: veil.a * f32::from(step) / f32::from(STEPS), ..veil };
-    let reads = |veil: &Color| contrast(p.fg, over(plate, *veil, veil.a)) >= READS;
-    (1..=STEPS).rev().map(share).find(reads).unwrap_or(Color::TRANSPARENT)
 }
 
 /// The accent of a line or of a mark there; the palette's own where nothing
@@ -303,7 +320,7 @@ pub fn bar_button<'a>(
     open: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    let p = on_glass();
+    let p = palette();
     glyph_button_in(p, bar_off(&p), glyph, side, open, message)
 }
 
@@ -340,10 +357,10 @@ fn glyph_button_in<'a>(
     widget::button::custom(widget::container(glyph).center_x(side).center_y(side))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(open.then_some(p.control.fill_2), focused)),
+            active: Box::new(move |focused, _| style(open.then_some(p.control.hover), focused)),
             disabled: Box::new(move |_| style(None, false)),
-            hovered: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
-            pressed: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
+            hovered: Box::new(move |focused, _| style(Some(p.control.hover), focused)),
+            pressed: Box::new(move |focused, _| style(Some(p.control.pressed), focused)),
         })
         .on_press_maybe(message)
         .into()
@@ -375,14 +392,12 @@ fn object_in(p: Palette, chosen: bool, drop: bool, hovered: bool) -> cosmic::ice
     let set = lume_ui::tokens::now();
     let fill = match (drop, chosen, hovered) {
         (true, ..) => Some(p.control.chosen),
-        (_, true, _) => Some(if FOCUSED.get() { p.control.chosen } else { p.control.fill_2 }),
+        (_, true, over) => Some(chosen_plate(&p, FOCUSED.get(), over)),
         (_, _, true) => Some(p.control.fill),
         _ => None,
     };
     let (width, color) = if drop {
         (DROP_RING_W, glass_accent(&p))
-    } else if chosen && p.dark && FOCUSED.get() {
-        (1.0, p.control.chosen_line)
     } else {
         (0.0, Color::TRANSPARENT)
     };
@@ -401,28 +416,32 @@ pub fn object_radius(today: f32) -> f32 {
 /// The plate and the edge drawn under an item, with its hover at `hover`
 /// (0 to 1) of the way.
 pub fn item(selected: bool, hover: f32) -> Option<(cosmic::iced::Color, cosmic::iced::Border)> {
-    let style = object(selected, false, hover > 0.0);
+    let style = object(selected, false, !selected && hover > 0.0);
     let Some(cosmic::iced::Background::Color(mut fill)) = style.background else { return None };
-    if !selected {
+    if selected {
+        fill = lume_ui::palette::mix(fill, chosen_plate(&palette(), FOCUSED.get(), true), hover);
+    } else {
         fill.a *= hover;
     }
     Some((fill, style.border))
 }
 
-/// The plate of the place shown, and what it casts, at `opacity`; flat in a
+/// The plate of the place shown, at `opacity`: any chosen row's; quieter in a
 /// window without the focus.
-pub fn raised(opacity: f32) -> (cosmic::iced::Background, [cosmic::iced::Shadow; 2]) {
-    use cosmic::iced::{Background, Color, Gradient, Radians, Shadow, gradient::Linear};
-    let (p, set) = (on_glass(), lume_ui::tokens::now());
-    let faded = |c: Color| Color { a: c.a * opacity, ..c };
-    if !FOCUSED.get() {
-        return (Background::Color(faded(p.control.fill)), [Shadow::default(); 2]);
+pub fn place_plate(opacity: f32) -> Color {
+    let plate = chosen_plate(&on_glass(), FOCUSED.get(), false);
+    Color { a: plate.a * opacity, ..plate }
+}
+
+/// Under what is chosen; as quiet as what is pointed at in a window without
+/// the focus.
+fn chosen_plate(p: &Palette, focused: bool, hovered: bool) -> Color {
+    let c = &p.control;
+    match (focused, hovered) {
+        (false, _) => c.fill,
+        (true, false) => c.row_on,
+        (true, true) => c.row_on_hover,
     }
-    let down = Linear::new(Radians(std::f32::consts::PI))
-        .add_stop(0.0, faded(p.control.top))
-        .add_stop(1.0, faded(p.control.base));
-    let shadows = lume_ui::shell::button::raised(set, &p, [p.control.top, p.control.base]).shadows;
-    (Background::Gradient(Gradient::Linear(down)), shadows.map(|s| Shadow { color: faded(s.color), ..s }))
 }
 
 /// Around what a drop would go into.
@@ -461,9 +480,9 @@ pub fn field(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
     field_of(input, false)
 }
 
-/// The same, on the window's bar or beside its places.
-pub fn field_on_glass(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
-    if nevoa() { lume_ui::shell::field::field(input, false, on_glass()) } else { input }
+/// The same, beside the places; `wrong` when what is in it is.
+pub fn field_on_glass(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
+    if nevoa() { lume_ui::shell::field::field(input, wrong, on_glass()) } else { input }
 }
 
 /// The same as [`field`]; `wrong` when what is in it is.
@@ -487,20 +506,23 @@ pub fn over_items() -> f32 {
     if nevoa() { 0.0 } else { lume_ui::unified::STRIP_H }
 }
 
-/// What is chosen among a few on the bar, raised in the track of its group.
+/// What is chosen among a few on the bar, on the thumb in the track of its
+/// group.
 pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message: Message) -> Element<'a, Message> {
-    use lume_ui::shell::button;
-    let (p, set) = (on_glass(), lume_ui::tokens::now());
-    let t = &set.segmented;
+    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
     let (radius, h) = (t.thumb_radius, t.height - 2.0 * t.gap);
-    let ink = if chosen { p.fg } else { p.fg_subtle };
+    let ink = if chosen { p.fg } else { p.subtle_on(p.control.track) };
     let style = move |over: bool| {
         let mut s = widget::button::Style::new();
         s.border_radius = radius.into();
         s.text_color = Some(if over { p.fg } else { ink });
+        if chosen {
+            s.background = Some(cosmic::iced::Background::Color(p.control.thumb));
+            (s.border_width, s.border_color) = (1.0, p.control.line);
+        }
         s
     };
-    let button = widget::button::custom(widget::container(glyph).center_x(32.0).center_y(h))
+    widget::button::custom(widget::container(glyph).center_x(32.0).center_y(h))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(false)),
@@ -508,17 +530,14 @@ pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message:
             hovered: Box::new(move |_, _| style(true)),
             pressed: Box::new(move |_, _| style(true)),
         })
-        .on_press(message);
-    if !chosen {
-        return button.into();
-    }
-    lume_ui::relief::relief(button, button::raised(set, &p, [p.control.top, p.control.base]), radius).into()
+        .on_press(message)
+        .into()
 }
 
 /// The track of a group of [`choice`]s.
 pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
-    let (fill, radius, gap) = (p.control.fill_2, t.radius, t.gap);
+    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
+    let (fill, radius, gap) = (p.control.track, t.radius, t.gap);
     widget::container(widget::row::with_children(items).spacing(gap))
         .padding(gap)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
@@ -531,7 +550,7 @@ pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
 
 /// The bar's field that is not typed in yet: pressing it opens it.
 pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, message: Message) -> Element<'a, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().field);
+    let (p, t) = (palette(), &lume_ui::tokens::now().field);
     let ink = p.subtle_on(p.control.fill);
     let style = move |_: bool| {
         let mut s = widget::button::Style::new();
@@ -558,7 +577,7 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
 /// The same field open, typed in: as tall, and what it says in its place.
 pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'a, Message> {
     use lume_ui::symbol::sym;
-    let p = on_glass();
+    let p = palette();
     let ink = p.subtle_on(p.control.fill);
     let magnifier = field_glyph(sym::MAGNIFYINGGLASS).class(cosmic::style::Text::Color(ink));
     let line = lume_ui::text::Style::Body.line_height();
@@ -569,7 +588,7 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'
         .on_submit(|_| Message::SearchSubmit)
         .leading_icon(magnifier.into());
     let input = if query.is_empty() { input } else { input.trailing_icon(clear) };
-    field_on_glass(input).width(width)
+    field(input).width(width)
 }
 
 /// A glyph in the bar's field, no taller than the line that is typed: the
@@ -586,38 +605,79 @@ pub const FIELD_GAP: f32 = 8.0;
 mod tests {
     use super::*;
 
-    /// As `lume_ui::sidebar::on_glass` leaves it: the plate as strong as the
-    /// name still reads on, over white behind a dark window.
+    /// A plate under a veil is the plate asked for, and what is on a chosen
+    /// row reads, the quieter words too.
     #[test]
-    fn the_place_shown_is_read_under_the_pointer_too() {
-        use lume_ui::palette::{Place, READS, contrast, over};
-        // The new look's own, whichever this was built with.
-        let mut solid = Palette::new(true, Color::from_rgb8(0xAB, 0xB1, 0xFF), 1.0);
-        solid.fg = Color::from_rgb8(0xF4, 0xF4, 0xF2);
-        let white = |a: f32| Color { a, ..Color::WHITE };
-        (solid.control.top, solid.control.fill, solid.control.fill_2) = (white(0.15), white(0.07), white(0.13));
-        assert_eq!(veil_on_place(&solid, solid.control.fill), solid.control.fill, "solid: as it was");
-        for percent in [86.0_f32, 70.0] {
-            let mut p = solid;
-            (p.place, p.card.bg) = (Place::Window, Color { a: percent / 100.0, ..Color::from_rgb8(31, 31, 31) });
-            let glass = over(Color::WHITE, p.card.bg, p.card.bg.a);
-            let reads = |plate: Color, veil: Color| contrast(p.fg, over(over(glass, plate, plate.a), veil, veil.a));
-            let mut top = p.control.top;
-            while reads(top, Color::TRANSPARENT) < READS {
-                top.a -= 0.001;
+    fn a_chosen_row_is_flat_and_what_is_on_it_reads() {
+        use lume_ui::palette::{READS, contrast, over};
+        if !nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let p = Palette::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+            let (c, page) = (p.control, p.sheet.solid);
+            let on = |ground: Color, plate: Color| over(ground, plate, plate.a);
+            for (from, to) in [(c.row_on, c.row_on_hover), (c.fill, p.row_pressed())] {
+                let (made, asked) = (on(on(page, from), veil_to(from, to)), on(page, to));
+                assert!((made.r - asked.r).abs() + (made.b - asked.b).abs() < 0.01, "dark {dark}: {made:?} {asked:?}");
             }
-            p.control.top = top;
-            for veil in [p.control.fill, p.control.fill_2] {
-                let shown = veil_on_place(&p, veil);
-                assert!(reads(top, shown) >= READS, "{percent} %: {:.2}", reads(top, shown));
+            for plate in [c.row_on, c.row_on_hover, c.row_on_pressed] {
+                for ink in [p.fg, p.fg_subtle] {
+                    let reads = contrast(ink, on(page, plate));
+                    assert!(reads >= READS, "dark {dark}: {reads:.2}");
+                }
             }
-            // At the drawing's opacity it still tells the pointer is there, and
-            // pressed; at 70 %, the two together would not read.
-            let [hover, pressed] = [p.control.fill, p.control.fill_2].map(|veil| veil_on_place(&p, veil).a);
-            if percent > 80.0 {
-                assert!(hover == p.control.fill.a && pressed > hover, "{hover} {pressed}");
-            } else {
-                assert!(hover < 0.01 && pressed < 0.02, "{hover} {pressed}");
+            // Grey, with no line round it; blue is for where a drop goes.
+            for hovered in [false, true] {
+                let row = object_in(p, true, false, hovered);
+                let want = if hovered { c.row_on_hover } else { c.row_on };
+                assert_eq!((row.background, row.border.width), (Some(cosmic::iced::Background::Color(want)), 0.0));
+            }
+            assert_eq!(object_in(p, true, true, false).background, Some(cosmic::iced::Background::Color(c.chosen)));
+            // Without the focus it is quieter, and comes back at once with it.
+            focus(false);
+            let quiet = object_in(p, true, false, false).background;
+            focus(true);
+            assert_eq!(quiet, Some(cosmic::iced::Background::Color(c.fill)));
+            assert_eq!(object_in(p, true, false, false).background, Some(cosmic::iced::Background::Color(c.row_on)));
+        }
+    }
+
+    /// The name of the place shown over the glass of the sidebar, whatever is
+    /// behind the window: it reads on its plate, also pointed at and pressed.
+    /// Where the plate would take that from it there is less of a plate.
+    #[test]
+    fn the_place_shown_is_read_over_the_glass() {
+        use lume_ui::palette::{READS, contrast, over};
+        if !nevoa() {
+            return;
+        }
+        let set = lume_ui::tokens::now();
+        for dark in [false, true] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xE8, 0xC0, 0x70)] {
+                let page = Palette::new(dark, accent, 1.0);
+                let gray = set.window.side_gray.get(dark) / 255.0;
+                for percent in [1.0, 0.86, 0.7_f32] {
+                    let tint = if percent < 1.0 { Color { r: gray, g: gray, b: gray, a: percent } } else { page.window.side };
+                    let p = lume_ui::sidebar::over_glass(&page, tint);
+                    for behind in [Color::WHITE, Color::BLACK] {
+                        let glass = over(behind, tint, tint.a);
+                        let on = |ground: Color, plate: Color| over(ground, plate, plate.a);
+                        let bare = contrast(place_ink_in(&p), glass);
+                        for focused in [true, false] {
+                            let plate = on(glass, chosen_plate(&p, focused, false));
+                            let [over_it, pressed] = [false, true].map(|pressed| on(plate, veil_on_place_in(&p, focused, pressed)));
+                            for (what, ground) in [("still", plate), ("pointed", over_it), ("pressed", pressed)] {
+                                let at = format!("dark {dark}, {percent}, over {behind:?}, focused {focused}, {what}");
+                                let name = contrast(place_ink_in(&p), ground);
+                                println!("PLACE {at}: {name:.2} of {bare:.2}");
+                                assert!(name >= READS.min(bare) - 0.05, "{at}: the name is {name:.2} of {bare:.2}");
+                                let number = contrast(p.subtle_on(p.control.row_on_pressed), ground);
+                                assert!(number >= READS.min(bare) - 0.05, "{at}: the number is {number:.2} of {bare:.2}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -90,7 +90,7 @@ impl Look {
     pub fn preview(palette: Palette) -> Look {
         let p = palette.on_card();
         let fill = if p.place == Place::Solid { p.sheet.card_solid } else { p.sheet.card };
-        Look::new(&p, &p, tokens::now().sheet.card_radius, fill, Color::TRANSPARENT)
+        Look::new(&p, &p, tokens::now().sheet.card_radius, fill, p.sheet.line)
     }
 
     /// What its content is drawn with, for one drawn again only when that

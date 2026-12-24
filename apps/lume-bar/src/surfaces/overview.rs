@@ -526,7 +526,6 @@ impl Surface for Overview {
                 let here = m.name == focused_monitor;
                 let (glyph, small) = ov::monitor_icon(m);
                 let name = ov::monitor_label(m);
-                let (w, h) = m.logical_size();
                 let mut col = column![].spacing(2).align_x(Alignment::Center);
                 if !glyph.is_empty() {
                     let size = if small { 16.0 } else { 18.0 };
@@ -535,7 +534,7 @@ impl Surface for Overview {
                 if !name.is_empty() {
                     col = col.push(skin.say(name, false, if here { look.fg } else { look.fg_subtle }));
                 }
-                col = col.push(skin.say(format!("{}×{}", w.round(), h.round()), true, faint));
+                col = col.push(skin.say(skin.size(m.logical_size(), label.rect.w), true, faint).align_x(Alignment::Center));
                 col.into()
             };
             let r = label.rect;

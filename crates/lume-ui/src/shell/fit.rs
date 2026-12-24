@@ -4,8 +4,8 @@
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget};
-use cosmic::iced::advanced::{mouse, renderer};
-use cosmic::iced::{Alignment, Length, Point, Rectangle, Size};
+use cosmic::iced::advanced::{Clipboard, Shell, mouse, renderer};
+use cosmic::iced::{Alignment, Event, Length, Point, Rectangle, Size};
 use cosmic::widget;
 
 /// `content` in the middle of `width` at least, as tall as it is but for an
@@ -30,11 +30,8 @@ pub(crate) fn tall<'a, M: 'a>(nevoa: bool, height: f32, content: impl Into<Eleme
     widget::row::with_capacity(2).align_y(Alignment::Center).push(strut).push(content).into()
 }
 
-/// A row that is only looked at. Where it does not fit, `word` is what gets
-/// narrower: it is measured last, in what the others leave.
-///
-/// It passes on no click and no pointer: a button in it is seen and does not
-/// answer. What is pressed goes beside it.
+/// A row. Where it does not fit, `word` is what gets narrower: it is measured
+/// last, in what the others leave.
 #[allow(missing_debug_implementations)]
 pub struct Line<'a, M> {
     parts: Vec<Element<'a, M>>,
@@ -99,6 +96,34 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Line<'_, M> {
         for ((part, tree), layout) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()) {
             part.as_widget_mut().operate(tree, layout, renderer, operation);
         }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        for ((part, tree), layout) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            part.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        parts.map(|((part, tree), layout)| part.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)).max().unwrap_or_default()
     }
 
     fn draw(
@@ -182,5 +207,22 @@ pub(crate) mod tests {
         assert!(parts[1].size().width <= 62.0 && parts[1].size().width > 0.0);
         assert_eq!(parts[1].size().height, word.height, "one line");
         assert!(parts[2].bounds().x + 30.0 <= 120.0);
+    }
+
+    #[test]
+    fn what_is_pressed_in_a_row_answers() {
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let mut line: Element<'_, ()> = Line::new(6.0).word(block(20.0)).push(widget::mouse_area(block(30.0)).on_press(())).into();
+        let mut tree = Tree::new(&line);
+        let node = line.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(100.0, 100.0)));
+        let (all, mut said) = (Rectangle::with_size(Size::new(100.0, 100.0)), Vec::new());
+        for x in [10.0, 40.0] {
+            let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            let cursor = mouse::Cursor::Available(Point::new(x, 5.0));
+            let mut shell = Shell::new(&mut said);
+            line.as_widget_mut().update(&mut tree, &press, Layout::new(&node), cursor, &renderer, &mut cosmic::iced::advanced::clipboard::Null, &mut shell, &all);
+        }
+        assert_eq!(said.len(), 1, "only what is under the pointer");
     }
 }

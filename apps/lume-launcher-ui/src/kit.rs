@@ -12,8 +12,8 @@ use lume_ui::tokens;
 
 use crate::Message;
 
-/// The plate of a raised control at rest: under the chosen row.
-pub fn raised(p: &Palette) -> Relief {
+/// The plate of a control at rest: under what a row does.
+fn raised(p: &Palette) -> Relief {
     button::raised(tokens::now(), p, [p.control.top, p.control.base])
 }
 

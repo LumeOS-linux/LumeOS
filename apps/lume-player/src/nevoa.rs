@@ -6,16 +6,15 @@
 //! asks which look it is. In `hoje` nothing of this is called.
 
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
-use cosmic::iced::gradient::Linear;
 use cosmic::iced::mouse;
 use cosmic::iced::widget::canvas;
 use cosmic::iced::widget::scrollable::{self, RelativeOffset};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Gradient, Length, Padding, Radians, Rectangle, Shadow, Vector};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Rectangle};
 use cosmic::app::Task;
 use cosmic::{Element, widget};
-use lume_ui::palette::{Palette, atop};
-use lume_ui::relief::{Relief, relief};
+use lume_ui::palette::Palette;
+use lume_ui::shell::melt::melting;
 use lume_ui::shell::slider::tahoe;
 use lume_ui::shell::{button, menu, sheet, window};
 use lume_ui::text::{self, Style};
@@ -118,10 +117,10 @@ fn framed(event: window::Event) -> Message {
     }
 }
 
-/// Before the title, as wide as the window's three buttons are more than its
-/// menu's: the title is in the middle of the window.
-fn balance(button: f32, gap: f32) -> f32 {
-    2.0 * button - gap
+/// Before the title, as wide as the window's three buttons after it: it is in
+/// the middle of the window.
+fn balance(button: f32) -> f32 {
+    3.0 * button
 }
 
 fn bar(app: &App) -> Element<'_, Message> {
@@ -130,7 +129,7 @@ fn bar(app: &App) -> Element<'_, Message> {
     let title = one_line(text::emphasized(app.meta.window_title(), Style::Body)).class(cosmic::theme::Text::Color(ink));
     window::bar(app.lights, p, framed)
         .maximized(app.core.window.is_maximized)
-        .start(widget::Space::new().width(balance(t.button, t.gap)))
+        .start(widget::Space::new().width(balance(t.button)))
         .tabs(widget::container(title).center_x(Length::Fill).center_y(Length::Fill))
         .view()
 }
@@ -151,18 +150,20 @@ fn icon<'a>(of: &'static [u8], size: u16) -> Element<'a, Message> {
 fn plain<'a>(content: Element<'a, Message>, width: Length, height: f32, on: bool, message: Option<Message>, p: Palette) -> Element<'a, Message> {
     let set = tokens::now();
     let radius = set.control.radius_small;
-    let chosen = button::Look::new(button::Kind::Chosen, &p);
-    let ink = match (&message, on) {
-        (None, _) => p.off(p.fg, set.control.disabled),
-        (_, true) => chosen.ink,
-        _ => p.fg,
+    let (c, look) = (p.control, button::Look::new(button::Kind::Chosen, &p));
+    // The accent is for a sign only: words have to be read.
+    let (ink, sign) = match (&message, on) {
+        (None, _) => (p.off(p.fg, set.control.disabled), p.off(p.fg, set.control.disabled)),
+        (_, true) => (look.ink, look.icon),
+        _ => (p.fg, p.fg),
     };
-    let rest = on.then_some(chosen.rest[0]);
+    let rest = on.then_some(look.rest[0]);
+    let (hover, pressed) = if on { (look.hover[0], look.pressed[0]) } else { (c.fill, c.pressed) };
     let style = move |fill: Option<Color>| widget::button::Style {
         background: fill.map(Background::Color),
         border_radius: radius.into(),
         text_color: Some(ink),
-        icon_color: Some(ink),
+        icon_color: Some(sign),
         ..Default::default()
     };
     let content = widget::container(content).width(width).height(height).align_x(Alignment::Center).align_y(Alignment::Center);
@@ -172,8 +173,8 @@ fn plain<'a>(content: Element<'a, Message>, width: Length, height: f32, on: bool
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| style(rest)),
             disabled: Box::new(move |_| style(rest)),
-            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+            hovered: Box::new(move |_, _| style(Some(hover))),
+            pressed: Box::new(move |_, _| style(Some(pressed))),
         })
         .into()
 }
@@ -557,7 +558,7 @@ fn player_pane(app: &App) -> Element<'_, Message> {
     widget::container(column).center(Length::Fill).into()
 }
 
-/// Raised as a card, with the card's corners.
+/// Flat, with a card's corners and the line of a card round it.
 fn cover(app: &App) -> Element<'_, Message> {
     let (set, p) = (tokens::now(), app.look);
     let radius = set.sheet.card_radius;
@@ -573,16 +574,15 @@ fn cover(app: &App) -> Element<'_, Message> {
             }))
             .into(),
     };
-    let (t, c) = (&set.sheet, &p.sheet);
-    let shadow = |y: f32, blur: f32, color: Color| Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur };
-    let plate = Relief {
-        shadows: [
-            shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
-            shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
-        ],
-        ..button::raised(set, &p, [atop(p.control.fill, p.window.page); 2])
-    };
-    relief(content, plate, radius).into()
+    let line = Border { color: p.sheet.line, width: RULE, radius: (radius + RULE).into() };
+    widget::container(content)
+        .padding(RULE)
+        .class(cosmic::theme::Container::custom(move |_| widget::container::Style {
+            background: Some(Background::Color(p.control.fill)),
+            border: line,
+            ..Default::default()
+        }))
+        .into()
 }
 
 fn names(app: &App) -> Element<'_, Message> {
@@ -621,19 +621,18 @@ fn transport(app: &App) -> Element<'_, Message> {
 
 /// The primary button, round and larger than the shell's.
 fn play(app: &App) -> Element<'_, Message> {
-    let (set, p) = (tokens::now(), app.look);
+    let p = app.look;
     let look = button::Look::new(button::Kind::Primary, &p);
     let radius = PLAY_ITEM / 2.0;
-    let style = move |[top, base]: [Color; 2]| widget::button::Style {
-        background: Some(Background::Gradient(Gradient::Linear(
-            Linear::new(Radians(std::f32::consts::PI)).add_stop(0.0, top).add_stop(1.0, base),
-        ))),
+    // Of one colour: its two stops are the same in this look.
+    let style = move |[_, fill]: [Color; 2]| widget::button::Style {
+        background: Some(Background::Color(fill)),
         border_radius: radius.into(),
         text_color: Some(look.ink),
         icon_color: Some(look.icon),
         ..Default::default()
     };
-    let button = widget::button::custom(widget::container(icon(play_glyph(app), 19)).center(PLAY_ITEM))
+    widget::button::custom(widget::container(icon(play_glyph(app), 19)).center(PLAY_ITEM))
         .on_press(Message::PlayPause)
         .padding(0)
         .class(cosmic::theme::Button::Custom {
@@ -641,8 +640,8 @@ fn play(app: &App) -> Element<'_, Message> {
             disabled: Box::new(move |_| style(look.rest)),
             hovered: Box::new(move |_, _| style(look.hover)),
             pressed: Box::new(move |_, _| style(look.pressed)),
-        });
-    relief(button, button::raised(set, &p, look.rest), radius).into()
+        })
+        .into()
 }
 
 fn queue(app: &App) -> Element<'_, Message> {
@@ -655,7 +654,7 @@ fn queue(app: &App) -> Element<'_, Message> {
     }
     let list = widget::container(list).padding(Padding { top: 4.0, right: 8.0, bottom: 12.0, left: 8.0 }).width(Length::Fill);
     let list = lume_ui::scroll::thin(list).class(cosmic::style::iced::Scrollable::Minimal).width(Length::Fill).height(Length::Fill);
-    widget::column::with_children(vec![head.into(), list.into()]).width(QUEUE_W).height(Length::Fill).into()
+    widget::column::with_children(vec![head.into(), melting(list, p.window.page)]).width(QUEUE_W).height(Length::Fill).into()
 }
 
 fn row(i: usize, name: &str, playing: bool, focused: bool, p: Palette) -> Element<'_, Message> {
@@ -666,24 +665,20 @@ fn row(i: usize, name: &str, playing: bool, focused: bool, p: Palette) -> Elemen
     let number = widget::container(number).width(26).align_x(Alignment::End);
     let name = one_line(text::styled(name, Style::Body, playing)).width(Length::Fill);
     let row = widget::row::with_children(vec![number.into(), name.into()]).spacing(10).align_y(Alignment::Center);
-    let chosen = button::Look::new(button::Kind::Chosen, &p);
-    let (rest, line) = match (playing, focused) {
-        (false, _) => (None, Color::TRANSPARENT),
-        (true, true) => (Some(chosen.rest[0]), if p.dark { chosen.line } else { Color::TRANSPARENT }),
-        (true, false) => (Some(p.control.fill_2), Color::TRANSPARENT),
+    let c = p.control;
+    let (rest, hover, pressed) = match (playing, focused) {
+        (false, _) => (None, c.fill, c.pressed),
+        (true, true) => (Some(c.row_on), c.row_on_hover, c.row_on_pressed),
+        // Of a window left behind: less than of the one in use.
+        (true, false) => (Some(c.fill), c.fill, c.pressed),
     };
-    let border = Border { color: line, width: if line.a > 0.0 { RULE } else { 0.0 }, radius: radius.into() };
     let style = move |fill: Option<Color>| widget::button::Style {
         background: fill.map(Background::Color),
-        border_radius: border.radius,
-        border_width: border.width,
-        border_color: border.color,
+        border_radius: radius.into(),
         text_color: Some(p.fg),
         icon_color: Some(p.fg),
         ..Default::default()
     };
-    let hover = rest.or(Some(p.control.fill));
-    let pressed = rest.or(Some(p.control.fill_2));
     widget::button::custom(row)
         .on_press(Message::Jump(i))
         .width(Length::Fill)
@@ -691,8 +686,8 @@ fn row(i: usize, name: &str, playing: bool, focused: bool, p: Palette) -> Elemen
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| style(rest)),
             disabled: Box::new(move |_| style(rest)),
-            hovered: Box::new(move |_, _| style(hover)),
-            pressed: Box::new(move |_, _| style(pressed)),
+            hovered: Box::new(move |_, _| style(Some(hover))),
+            pressed: Box::new(move |_, _| style(Some(pressed))),
         })
         .into()
 }
@@ -706,7 +701,7 @@ mod tests {
     #[test]
     fn the_title_sits_in_the_window_middle() {
         let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
-        let left = t.pad_x + t.button + t.gap + balance(t.button, t.gap) + t.gap;
+        let left = t.pad_x + balance(t.button) + t.gap;
         let right = t.gap + 3.0 * t.button + t.pad_x;
         assert_eq!(left, right);
         // At the window's least width the title keeps some room.

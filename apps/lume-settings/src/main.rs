@@ -57,6 +57,8 @@ const SIDEBAR_INSET: f32 = 0.0;
 const SIDEBAR_W: f32 = 248.0;
 /// Back and forward in the new look's bar, as in Files.
 const NAV_BTN: f32 = 30.0;
+/// Between the two of them.
+const NAV_GAP: f32 = 2.0;
 /// Around the page, in the new look.
 const PAGE_PAD: f32 = 26.0;
 const SEARCH_H: f32 = widgets::TOOLBAR_H;
@@ -740,11 +742,11 @@ impl App {
         if widgets::nevoa() {
             // On the sidebar itself, with a veil under the pointer.
             let row = widget::container(inner).width(Length::Fill).padding([8, 9]);
-            let row = widgets::hover_bg(row, look.palette.control.fill, lume_ui::tokens::now().side.radius);
+            let row = widgets::hover_bg(row, look.palette.control.row_lit, lume_ui::tokens::now().side.radius);
             return widget::container(
                 widget::mouse_area(row).interaction(iced::mouse::Interaction::Pointer).on_press(Message::Select(Section::About)),
             )
-            .padding([4.0, NAV_PAD_X])
+            .padding([0.0, NAV_PAD_X, 4.0, NAV_PAD_X])
             .into();
         }
         let bg = lume_ui::sidebar::plate(look.card_bg, self.lights.active);
@@ -777,6 +779,7 @@ impl App {
                 .on_input(Message::Query)
                 .on_submit(|_| Message::SearchSubmit);
             let clear = (!self.query.is_empty()).then(|| Message::Query(String::new()));
+            // In the bar, on the line of the title.
             return widget::container(widgets::search_box(input, clear, &look)).padding([0.0, NAV_PAD_X]).into();
         }
         let input_px = widgets::scaled_px(widgets::FONT_CTL);
@@ -833,13 +836,16 @@ impl App {
         )
         .on_press(Message::Drag);
 
-        let top: Element<'_, Message> = if widgets::nevoa() { widget::Space::new().height(2).into() } else { top.into() };
-        let mut col = widget::column::with_capacity(4).push(top).push(self.search_field());
+        let mut col = widget::column::with_capacity(4);
+        if !widgets::nevoa() {
+            col = col.push(top).push(self.search_field());
+        }
         let searching = !self.query.trim().is_empty();
         if !searching {
             col = col.push(self.account_row());
         } else {
-            col = col.push(widget::Space::new().height(SEARCH_GAP));
+            // The bar leaves some of it under the field.
+            col = col.push(widget::Space::new().height(if widgets::nevoa() { 0.0 } else { SEARCH_GAP }));
         }
 
         let groups = sections::filtered(&self.query);
@@ -888,6 +894,8 @@ impl App {
             .height(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
                 background: Some(Background::Color(bg)),
+                // On whole pixels, as the bar over it ends.
+                snap: widgets::nevoa(),
                 ..Default::default()
             })))
             .into()
@@ -933,16 +941,14 @@ impl App {
         use iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         use lume_ui::symbol::{sym, symbol};
         let p = self.ctx.look.palette;
-        // What is written on the bar; the bar and the page make their own.
-        let ink = self.ctx.look.on_glass().palette;
         let t = lume_ui::tokens::now();
         let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
-            let color = if on { ink.fg } else { ink.off(ink.fg, t.control.disabled) };
+            let color = if on { p.fg } else { p.off(p.fg, t.control.disabled) };
             let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(NAV_BTN);
             if !on {
                 return glyph.into();
             }
-            widget::mouse_area(widgets::hover_bg(glyph, ink.control.fill_2, t.control.radius_small))
+            widget::mouse_area(widgets::hover_bg(glyph, p.control.fill_2, t.control.radius_small))
                 .interaction(iced::mouse::Interaction::Pointer)
                 .on_press(message)
                 .into()
@@ -951,28 +957,27 @@ impl App {
             arrow(sym::CHEVRON_LEFT, !self.back.is_empty(), Message::Back),
             arrow(sym::CHEVRON_RIGHT, !self.forward.is_empty(), Message::Forward),
         ])
-        .spacing(2);
+        .spacing(NAV_GAP);
         let name = |section: Section, color: Color, strong: bool| {
             lume_ui::text::styled(section.info().label, lume_ui::text::Style::Title3, strong)
                 .wrapping(iced::widget::text::Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(color))
         };
-        let here = name(self.section, if self.frame_lights().active { ink.fg } else { ink.fg_subtle }, true);
-        let title: Element<'_, Message> = match self.section.parent() {
-            Some(parent) => widget::row::with_children(vec![
-                widget::mouse_area(name(parent, ink.fg_subtle, false))
+        let here = name(self.section, if self.frame_lights().active { p.fg } else { p.fg_subtle }, true);
+        let title: Vec<Element<'_, Message>> = match self.section.parent() {
+            Some(parent) => vec![
+                widget::mouse_area(name(parent, p.fg_subtle, false))
                     .interaction(iced::mouse::Interaction::Pointer)
                     .on_press(Message::Select(parent))
                     .into(),
-                symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(ink.fg_subtle)).into(),
+                symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(p.fg_subtle)).into(),
                 here.into(),
-            ])
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            None => here.into(),
+            ],
+            None => vec![here.into()],
         };
+        // Right after the arrows. The page this one is in is the first to be cut.
+        let title = widget::container(widgets::last_whole(title, 8.0)).padding([0.0, t.window.title_end - t.window.gap, 0.0, 0.0]);
         let bar = frame::bar(self.frame_lights(), p, |event| match event {
             Bar::Lights(e) => Message::Lights(e),
             Bar::Menu => Message::WindowMenu,
@@ -980,10 +985,12 @@ impl App {
             Bar::Zoom => Message::Lights(lights::Event::Press(Light::Zoom)),
         })
         .maximized(self.maximized)
-        .nav(nav, SIDEBAR_W + PAGE_PAD)
+        .side(self.search_field())
+        .nav(nav)
         .tabs(title);
         // What a page leaves over its first block is its own.
-        let page = frame::page(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), true, &p);
+        let page = lume_ui::shell::melt::melting(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), p.window.page);
+        let page = frame::page(page, true, &p);
         let under = widget::row::with_children(vec![self.sidebar(), page]).width(Length::Fill).height(Length::Fill);
         widget::column::with_children(vec![bar.into(), under.into()]).into()
     }
@@ -1285,7 +1292,7 @@ impl App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.win),
             Message::SelectOpen(req) => {
                 let Some(parent) = self.win else {
                     return Task::none();

@@ -144,7 +144,7 @@ pub fn chevron<M: Clone + 'static>(look: &Look, expanded: bool, msg: M) -> Eleme
 
 /// The "×" over a card's corner.
 pub fn close<M: Clone + 'static>(look: &Look, side: f32, msg: M) -> Element<'static, M> {
-    let plate = Plate::raised(look).over(ground(look));
+    let plate = Plate::button(look).over(ground(look));
     pressable(look, square(glyph("xmark", 9.0, plate.ink), side, side), plate, side / 2.0, msg)
 }
 
@@ -196,7 +196,7 @@ pub fn group_name<'a, M: 'a>(look: &Look, name: String) -> Element<'a, M> {
 pub fn step<M: Clone + 'static>(look: &Look, symbol: &'static str, msg: M) -> Element<'static, M> {
     let m = Size::Small.measures(tokens::now());
     let content = container(glyph(symbol, 10.0, look.fg)).height(m.height).padding([0.0, m.pad_x]).align_y(Alignment::Center);
-    pressable(look, content, Plate::raised(look), m.radius, msg)
+    pressable(look, content, Plate::button(look), m.radius, msg)
 }
 
 pub fn word<M: Clone + 'static>(look: &Look, label: &'static str, msg: M) -> Element<'static, M> {

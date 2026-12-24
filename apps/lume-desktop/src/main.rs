@@ -3884,9 +3884,9 @@ impl Desktop {
     fn icon_nevoa<'a>(&'a self, e: &'a Entry, picture: Element<'a, Message>, selected: bool) -> Element<'a, Message> {
         let (p, set) = (self.palette, lume_ui::tokens::now());
         let lines = nevoa::name_lines(lume_ui::text::Style::Callout.line_height());
-        let picture = nevoa::plate(picture, selected.then_some(p.control.chosen), set.control.radius, [ICON_PLATE; 2]);
+        let picture = nevoa::plate(picture, selected.then_some([p.picture.chosen, p.picture.chosen_line]), set.control.radius, [ICON_PLATE; 2]);
         let name = if selected {
-            nevoa::plate(nevoa::name(&e.label, lines, p.control.on_accent), Some(p.accent), set.bar.badge_radius, [1.0, 4.0])
+            nevoa::plate(nevoa::name(&e.label, lines, p.control.on_accent), Some([p.accent, Color::TRANSPARENT]), set.bar.badge_radius, [1.0, 4.0])
         } else {
             nevoa::over_wallpaper(&e.label, lines, &p)
         };

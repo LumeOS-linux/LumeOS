@@ -8,7 +8,7 @@
 
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::{Element, widget};
 use lume_ui::palette::Palette;
 use lume_ui::relief::{Relief, relief};
@@ -83,17 +83,24 @@ fn framed(event: window::Event) -> Message {
     }
 }
 
+/// What is under a button of the bar at rest, under the pointer and pressed,
+/// and its ink. `open`: what it opens is open.
+fn faces(open: bool, p: &Palette) -> ([Option<Color>; 3], Color) {
+    if open {
+        let l = button::Look::new(button::Kind::Chosen, p);
+        ([l.rest, l.hover, l.pressed].map(|plate| Some(plate[0])), l.icon)
+    } else {
+        ([None, Some(p.control.fill), Some(p.control.pressed)], p.fg)
+    }
+}
+
 /// Flat until the pointer is on it. `open`: what it opens is open. Without a
 /// message it is off.
 fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, message: Option<Message>, p: Palette) -> Element<'a, Message> {
     let set = tokens::now();
     let radius = set.control.radius_small;
-    let chosen = button::Look::new(button::Kind::Chosen, &p);
-    let ink = match (&message, open) {
-        (None, _) => p.off(p.fg, set.control.disabled),
-        (_, true) => chosen.ink,
-        _ => p.fg,
-    };
+    let ([rest, hover, pressed], ink) = faces(open, &p);
+    let ink = if message.is_none() { p.off(p.fg, set.control.disabled) } else { ink };
     let style = move |fill: Option<Color>| widget::button::Style {
         background: fill.map(Background::Color),
         border_radius: radius.into(),
@@ -101,7 +108,6 @@ fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, messag
         icon_color: Some(ink),
         ..Default::default()
     };
-    let rest = open.then_some(chosen.rest[0]);
     let content = widget::container(content).center(Length::Fill);
     if message.is_none() {
         // Its press is its own: it must not move the window.
@@ -118,8 +124,8 @@ fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, messag
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| style(rest)),
             disabled: Box::new(move |_| style(rest)),
-            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(pressed)),
         })
         .into()
 }
@@ -155,7 +161,8 @@ fn icon<'a>(of: Symbol, size: f32) -> Element<'a, Message> {
 }
 
 fn bar(app: &App) -> Element<'_, Message> {
-    let p = app.look;
+    // What is written on the bar, as clear as it is.
+    let p = sidebar::on_glass(&app.look);
     let button = |of: Symbol, open: bool, message: Option<Message>| plain(icon(of, ICON), (ITEM, ITEM), open, message, p);
     let (at, total) = (app.nav.index(), app.nav.images().len());
     let has_image = app.viewport.image().is_some();
@@ -169,10 +176,10 @@ fn bar(app: &App) -> Element<'_, Message> {
     let ink = if app.lights.active { p.fg } else { p.fg_subtle };
     let place = at.filter(|_| total > 1 && shows(app.window.width, COUNT_FROM)).map(|i| format!("{} / {total}", i + 1));
 
-    let mut bar = window::bar(app.lights, p, framed)
+    let mut bar = window::bar(app.lights, app.look, framed)
         .maximized(app.core.window.is_maximized)
-        .start(turn)
-        .tabs(title(app.title(), place, ink, p));
+        .nav(turn)
+        .tabs(widget::container(title(app.title(), place, ink, p)).padding(window::title_room()));
     if shows(app.window.width, ZOOM_FROM) {
         let percent = text::text(format!("{:.0}%", app.percent()), Style::Callout).font(text::tabular(Style::Callout.font()));
         bar = bar.end(widget::row::with_children(vec![
@@ -232,7 +239,8 @@ fn stage_view(app: &App) -> Element<'_, Message> {
         let at = widget::container(notice(says, undo, app.look)).width(Length::Fill).height(Length::Fill);
         layers.push(at.align_x(Alignment::Center).align_y(Alignment::End).padding(18).into());
     }
-    let ground = if app.fullscreen { ViewerLook::from_palette(&p, true).stage_bg } else { p.window.page };
+    // Whatever the window lets through, not under an image.
+    let ground = Color { a: 1.0, ..if app.fullscreen { ViewerLook::from_palette(&p, true).stage_bg } else { p.window.page } };
     widget::container(cosmic::iced::widget::Stack::with_children(layers).width(Length::Fill).height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -329,16 +337,8 @@ fn group<'a>(title: &'static str, rows: Vec<(&'static str, String)>, p: Palette)
         ]);
         column = column.push(widget::container(words.spacing(2)).padding([8, 14]).width(Length::Fill));
     }
-    let (t, c) = (&set.sheet, &p.sheet);
-    let shadow = |y: f32, blur: f32, color: Color| Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur };
-    let plate = Relief {
-        wire: p.control.line,
-        shadows: [
-            shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
-            shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
-        ],
-        ..button::raised(set, &p, [c.card_solid; 2])
-    };
+    // In the page: a line, and no shadow.
+    let plate = Relief { wire: p.control.line, shadows: Default::default(), ..button::raised(set, &p, [p.sheet.card_solid; 2]) };
     let title = text::emphasized(title, Style::Footnote).class(cosmic::theme::Text::Color(p.fg_subtle));
     widget::column::with_children(vec![
         widget::container(title).padding(set.group.title_pad).into(),
@@ -352,6 +352,28 @@ fn group<'a>(title: &'static str, rows: Vec<(&'static str, String)>, p: Palette)
 mod tests {
     use super::*;
 
+    /// A button of what is open is not one of what is closed: at rest, under
+    /// the pointer nor pressed; and it is seen on its plate.
+    #[test]
+    fn what_is_open_is_told_apart() {
+        use lume_ui::palette::{SEEN, contrast, over};
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            for accent in [0x006ECE_u32, 0xFF9500, if dark { 0xABB1FF } else { 0x4149BE }] {
+                let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+                let p = Palette::of(&set, dark, accent, 1.0, false);
+                let ((open, on), (closed, off)) = (faces(true, &p), faces(false, &p));
+                for (state, (a, b)) in open.into_iter().zip(closed).enumerate() {
+                    assert_ne!((a, on), (b, off), "dark {dark} state {state}");
+                    assert!(contrast(on, off) > 1.2, "dark {dark} {accent:?}");
+                    let plate = a.unwrap();
+                    let seen = contrast(on, over(p.window.page, plate, plate.a));
+                    assert!(seen >= SEEN, "dark {dark} {accent:?} state {state}: {seen:.2}");
+                }
+            }
+        }
+    }
+
     /// The bar at the window's least width: everything but the title fits,
     /// and the title keeps some room.
     #[test]
@@ -359,7 +381,7 @@ mod tests {
         let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
         let fixed = |w: f32| {
             let zoom = if shows(w, ZOOM_FROM) { 2.0 * ITEM + ZOOM_W + t.gap } else { 0.0 };
-            2.0 * t.pad_x + 4.0 * t.button + 2.0 * ITEM + 2.0 + 2.0 * ITEM + 4.0 * t.gap + zoom
+            t.lead_x + 2.0 * ITEM + 2.0 + t.lead_gap + zoom + 2.0 * ITEM + t.gap + t.title_end + 3.0 * t.button + t.pad_x
         };
         for w in [crate::view::MIN_WIDTH, COUNT_FROM - 1.0, COUNT_FROM, ZOOM_FROM - 1.0, ZOOM_FROM, 1100.0] {
             let left = w - fixed(w);

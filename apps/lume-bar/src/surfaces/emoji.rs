@@ -450,7 +450,8 @@ impl Emoji {
             let cells: Vec<Element<'a, Msg>> = (r * COLUMNS..((r + 1) * COLUMNS).min(len))
                 .filter_map(|i| {
                     let cell = self.cell_at_index(cache, i)?;
-                    let veil = (i != self.selected && self.hovered == Some(i)).then_some(skin.hover);
+                    // The chosen one's lies over the plate that slides.
+                    let veil = (self.hovered == Some(i)).then_some(if i == self.selected { skin.selection_hover } else { skin.hover });
                     let glyph: Element<'a, Msg> = match emoji_font {
                         Some(family) => text(cell.e).size(GLYPH).font(Font::with_name(family)).into(),
                         None => kit::icon("mood", 18.0, look.fg_subtle),
@@ -503,14 +504,15 @@ impl Emoji {
                 let current = !self.searching() && self.cat == c;
                 let (icon, size) = if c < 0 { ("clock", 15.0) } else { (CATEGORY_ICONS[c as usize], 17.0) };
                 let veil = if current {
-                    Some(skin.selection)
+                    let over = if self.hover_tab == Some(c) { skin.selection_hover } else { Color::TRANSPARENT };
+                    Some(lume_ui::palette::atop(over, skin.selection))
                 } else if self.hover_tab == Some(c) {
                     Some(skin.hover)
                 } else {
                     None
                 };
                 // 1 px up: where the icon fonts' baseline puts them.
-                let disc = container(kit::icon(icon, size, if current { kit::accent_ink(look, skin.selection) } else { look.fg_subtle }))
+                let disc = container(kit::icon(icon, size, if current { kit::accent_ink(look, lume_ui::palette::atop(skin.selection_hover, skin.selection)) } else { look.fg_subtle }))
                     .padding(Padding { bottom: 2.0, ..Padding::ZERO })
                     .center(28)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {

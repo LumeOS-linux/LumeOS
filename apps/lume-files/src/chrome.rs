@@ -48,7 +48,7 @@ pub fn veil(theme: &cosmic::Theme, alpha: f32) -> Color {
 fn veil_in(theme: &cosmic::Theme, alpha: f32, palette: fn() -> lume_ui::palette::Palette) -> Color {
     if look::nevoa() {
         let c = palette().control;
-        return if alpha > 0.12 { c.fill_2 } else { c.fill };
+        return if alpha > 0.12 { c.pressed } else { c.row_lit };
     }
     fg_a(theme, alpha)
 }
@@ -80,8 +80,7 @@ pub fn sidebar_bg(theme: &cosmic::Theme) -> Color {
 fn button_style(theme: &cosmic::Theme, shown: bool, bg: f32, icon: f32, radius: f32) -> widget::button::Style {
     let mut s = widget::button::Style::new();
     s.background = (bg > 0.0).then(|| {
-        let veil = veil_in(theme, bg, look::on_glass);
-        Background::Color(if shown && look::nevoa() { look::veil_on_place(&look::on_glass(), veil) } else { veil })
+        Background::Color(if shown && look::nevoa() { look::veil_on_place(bg > 0.12) } else { veil_in(theme, bg, look::on_glass) })
     });
     s.border_radius = radius.into();
     s.icon_color = Some(icon_a(theme, icon));
