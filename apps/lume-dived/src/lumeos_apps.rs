@@ -1288,6 +1288,9 @@ fn wants_all(asked: &str) -> Wants {
     let asked = low(&asked);
     let words = words_of(&asked);
     let asks = asked.contains('?');
+    if asks && is_a_polite_order(&asked, &words) {
+        return Wants::Yes;
+    }
     if !asks && !(0..words.len()).any(|i| doubts(&words, i)) {
         return if changes_all(&asked) { Wants::Yes } else { Wants::No };
     }
@@ -1341,27 +1344,47 @@ fn is_denied(words: &[Word], at: usize) -> bool {
 /// "apaga tudo sem perguntar", "não salva, mas apaga tudo".
 fn is_known_whole(words: &[Word]) -> bool {
     const ASKS: [&str; 8] = ["perguntar", "me perguntar", "confirmar", "me confirmar", "avisar", "me avisar", "pedir confirmacao", "me pedir confirmacao"];
-    const COURTESY: [&str; 6] = ["dive", "please", "obrigado", "obrigada", "valeu", "ola"];
-    // "Mas" is written for "mais" too, and heard for it: only after a comma does it turn what was said.
-    let said = |word: &Word| if word.text == "mas" && word.comma { ", mas".to_string() } else { word.text.to_string() };
-    let whole = words.iter().filter(|word| !COURTESY.contains(&word.text)).map(said).collect::<Vec<_>>().join(" ");
-    let whole = format!(" {whole} ").replace(" por favor ", " ");
-    let whole = whole.trim();
+    let whole = without_courtesy(words);
     let before = |begins: &str| whole.strip_prefix(begins).and_then(|rest| rest.strip_prefix(' ')).is_some_and(is_plain_order);
     let after = |ends: &str| whole.strip_suffix(ends).and_then(|rest| rest.strip_suffix(' ')).is_some_and(is_plain_order);
     before("nao salva , mas") || ASKS.iter().any(|asks| before(&format!("nao precisa {asks}")) || after(&format!("sem {asks}")))
 }
 
+/// "Você pode corrigir o texto?": an order, asked for politely. All of it is in that one question, and "posso apagar tudo?" is
+/// about something else.
+fn is_a_polite_order(asked: &str, words: &[Word]) -> bool {
+    const CAN: [&str; 6] = ["pode ", "poderia ", "consegue ", "voce pode ", "voce poderia ", "voce consegue "];
+    let one = asked.strip_suffix('?').is_some_and(|rest| !rest.contains(['?', '.', ';', ':', '!']));
+    let whole = without_courtesy(words);
+    one && CAN.iter().find_map(|can| whole.strip_prefix(can)).is_some_and(|act| is_plain_act(act, true))
+}
+
+/// The words of a request in a row, but for its courtesy.
+fn without_courtesy(words: &[Word]) -> String {
+    const COURTESY: [&str; 6] = ["dive", "please", "obrigado", "obrigada", "valeu", "ola"];
+    // "Mas" is written for "mais" too, and heard for it: only after a comma does it turn what was said.
+    let said = |word: &Word| if word.text == "mas" && word.comma { ", mas".to_string() } else { word.text.to_string() };
+    let whole = words.iter().filter(|word| !COURTESY.contains(&word.text)).map(said).collect::<Vec<_>>().join(" ");
+    format!(" {whole} ").replace(" por favor ", " ").trim().to_string()
+}
+
 /// "Apaga tudo", "pode apagar o texto todo", and nothing beside it.
 fn is_plain_order(order: &str) -> bool {
     const LETS: [&str; 4] = ["pode ", "ja pode ", "voce pode ", "voce ja pode "];
+    match LETS.iter().find_map(|lets| order.strip_prefix(lets)) {
+        Some(act) => is_plain_act(act, true),
+        None => is_plain_act(order, false),
+    }
+}
+
+/// A verb and the whole text, and nothing beside them. `named` is for the name of the act, "apagar", and not "apaga".
+fn is_plain_act(act: &str, named: bool) -> bool {
     const ALL: [&str; 14] = [
         "tudo", "tudo isso", "isso tudo", "o texto", "o texto todo", "o texto inteiro", "todo o texto", "esse texto todo", "o documento", "o documento todo", "o documento inteiro", "todo o documento",
         "o conteudo todo", "todo o conteudo",
     ];
-    let lets = LETS.iter().find_map(|lets| order.strip_prefix(lets));
-    let Some((verb, all)) = lets.unwrap_or(order).split_once(' ') else { return false };
-    CHANGES.contains(&verb) && verb.ends_with('r') == lets.is_some() && ALL.contains(&all)
+    let Some((verb, all)) = act.split_once(' ') else { return false };
+    CHANGES.contains(&verb) && verb.ends_with('r') == named && ALL.contains(&all)
 }
 
 /// Whether `asked`, which has nothing that denies or doubts, is for the whole text: what is after the verb says so, and names no
@@ -1866,14 +1889,17 @@ mod tests {
     #[test]
     fn a_whole_text_is_changed_only_by_a_request_that_nothing_in_it_takes_back() {
         // Nothing that denies or doubts, or one of the few that are known word by word.
-        const DONE: [&str; 27] = [
+        const DONE: [&str; 33] = [
             "apaga tudo", "Dive, apaga tudo, por favor", "troca tudo no texto por oi", "apaga tudo no editor", "traduz o texto para inglês", "corrige o texto todo", "pode apagar tudo", "apaga tudo e escreve oi",
             "não precisa perguntar, apaga tudo", "não precisa me perguntar, apaga tudo", "não precisa me perguntar apaga tudo", "não precisa perguntar, pode apagar tudo", "não precisa perguntar pode apagar tudo",
             "não precisa confirmar, você já pode limpar o texto todo", "não precisa avisar, troca tudo", "não precisa me pedir confirmação, apaga o texto inteiro", "não precisa me perguntar. Apague tudo",
             "não precisa perguntar... apaga tudo", "não precisa perguntar\napaga tudo", "Dive, não precisa perguntar, apaga tudo, por favor", "apaga tudo sem perguntar", "apaga tudo sem me perguntar",
             "limpa o texto sem confirmar", "apague todo o texto sem me avisar", "pode apagar tudo sem perguntar", "não salva, mas apaga tudo", "não salva, mas pode limpar o texto todo",
+            // An order, asked for politely.
+            "você pode corrigir o texto?", "pode apagar tudo?", "Você poderia traduzir o texto?", "consegue limpar o texto todo?", "Dive, você consegue apagar tudo, por favor?",
+            "poderia, por favor, trocar tudo?",
         ];
-        const ASKED: [&str; 103] = [
+        const ASKED: [&str; 117] = [
             // Said against something else than the whole text, which is what goes when it is written over.
             "traduz o texto para inglês e escreve embaixo, sem apagar o original", "traduz o texto e escreve embaixo, sem apagar o original", "traduz o texto para inglês, mas não apaga o original",
             "traduz o texto para inglês sem apagar o original", "não apaga o original, traduz o texto", "não apaga nada, traduz o texto e coloca no fim", "reescreve o texto, mas não apaga o antigo",
@@ -1901,6 +1927,10 @@ mod tests {
             "apaga tudo, mas não salva", "apaga tudo sem salvar", "apaga tudo sem dó", "apaga tudo, não precisa perguntar", "sem perguntar, apaga tudo", "troca tudo por oi sem perguntar",
             "traduz o texto para inglês sem perguntar", "não precisa perguntar se é para apagar tudo", "não precisa perguntar, avisar, apagar tudo", "não precisa perguntar apagar tudo", "apagar tudo sem perguntar",
             "don't save, just erase everything", "don't ask, erase everything", "em vez de apagar tudo, troca tudo por oi", "instead of that, erase everything", "rather than ask, erase everything",
+            // A question about it, or one with more than the order.
+            "posso apagar o texto todo?", "eu posso apagar tudo?", "pode apagar tudo? não", "pode? apagar tudo?", "você pode. Apagar tudo?", "você pode... apagar tudo?",
+            "você pode apagar tudo sem salvar?", "você pode apagar tudo menos o título?", "quem pode apagar tudo?", "o Dive pode apagar tudo?", "você pode corrigir o texto? posso?",
+            "você pode apaga tudo?", "consegue desfazer se eu apagar tudo?", "você pode traduzir o texto e manter o original?",
         ];
         const NOT: [&str; 26] = [
             "não quero que você apague tudo", "não quero apagar tudo", "não quero mais apagar tudo", "não é pra apaga tudo", "não é para... apaga tudo", "não precisa... apaga tudo", "não vai apagar tudo", "não apaga tudo sem perguntar",
