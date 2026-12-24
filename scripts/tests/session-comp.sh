@@ -1234,15 +1234,17 @@ exit 0
     pids = wait_for_pids(rec / "pids.log", 8)
     keeper = ppid_of(next(p for p, desc in pids if desc.startswith("lume-bar")))
     script_pid = ppid_of(keeper)
-    extra_pids.extend([proc.pid, script_pid, keeper])
-    assert ppid_of(script_pid) == proc.pid
+    comp = ppid_of(script_pid)
+    extra_pids.extend([proc.pid, comp, script_pid, keeper])
+    assert ppid_of(comp) == proc.pid, f"lume-comp ({comp}) is not the child of the session ({proc.pid})"
     def comp_pid_of(pid: int):
         env_of = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         return [v.split(b"=")[1].decode() for v in env_of if v.startswith(b"_LUME_COMP_PID=")]
-    assert comp_pid_of(script_pid) == [str(proc.pid)], comp_pid_of(script_pid)
-    for p, desc in [(proc.pid, "lume-comp"), (keeper, "keeper")] + list(pids):
+    assert comp_pid_of(script_pid) == [str(comp)], comp_pid_of(script_pid)
+    for p, desc in [(comp, "lume-comp"), (keeper, "keeper")] + list(pids):
         assert comp_pid_of(p) == [], f"_LUME_COMP_PID leaked to {desc}: {comp_pid_of(p)}"
-    proc.kill(); proc.wait()
+    os.kill(comp, signal.SIGKILL)
+    assert proc.wait(timeout=5) == 137, proc.returncode
     assert_all_dead(list(pids) + [(keeper, "keeper"), (script_pid, "session script")], "comp_killed")
 
     # lume-comp killed before setpriv is set to be told: the script starts under another parent,
@@ -1261,8 +1263,11 @@ wait
     deadline = time.monotonic() + 5.0
     while not early.exists() and time.monotonic() < deadline: time.sleep(0.02)
     assert early.exists(), "comp_early: the stub lume-comp never ran: " + (rec / "early.err").read_text()
-    script_pid = int(early.read_text()); extra_pids.append(script_pid)
-    proc.kill(); proc.wait()
+    script_pid = int(early.read_text()); comp = ppid_of(script_pid)
+    extra_pids.extend([script_pid, comp])
+    assert ppid_of(comp) == proc.pid, f"lume-comp ({comp}) is not the child of the session ({proc.pid})"
+    os.kill(comp, signal.SIGKILL)
+    assert proc.wait(timeout=5) == 137, proc.returncode
     try:
         assert_all_dead([(script_pid, "session script")], "comp_early")
     except AssertionError:
