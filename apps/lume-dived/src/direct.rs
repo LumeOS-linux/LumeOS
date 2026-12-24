@@ -756,15 +756,7 @@ pub(crate) fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
 }
 
 /// Sends `ops` to the window they land on, straight to lume-comp.
-async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
-    let began = Instant::now();
-    let told = trace::without_typing(&json!(ops));
-    let went = send_quietly(shared, ops, at).await;
-    trace::emit("input.sent", json!({ "backend": "direct", "ops": told, "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
-    went
-}
-
-async fn send_quietly(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
+pub(crate) async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
     refresh_windows(shared).await;
     let windows = aims(&shared.lock().await.wm_state, at);
     send_to(shared, ops, windows).await.map(drop)
@@ -773,6 +765,20 @@ async fn send_quietly(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, a
 /// The same for the first of `windows` that is there. Which one it was.
 pub(crate) async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>) -> Result<String, String> {
     let began = Instant::now();
+    let told = trace::without_typing(&json!(ops));
+    let went = first_of(shared, ops, windows).await;
+    trace::emit("input.sent", json!({ "backend": "direct", "ops": told, "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
+    went
+}
+
+/// [`send`] without a line in the trace, for a text that has one for all of its letters.
+async fn send_quietly(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
+    refresh_windows(shared).await;
+    let windows = aims(&shared.lock().await.wm_state, at);
+    first_of(shared, ops, windows).await.map(drop)
+}
+
+async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>) -> Result<String, String> {
     let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
         let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id).await;

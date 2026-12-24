@@ -436,6 +436,13 @@ impl Hands {
             drop(self.leash.take());
             return went;
         }
+        // It may have gone out over another connection than the one that was watched.
+        if self.leash.is_some() {
+            let leash = daemon::leash(shared, HANGS).await?;
+            if let Some(old) = self.leash.replace(leash) {
+                old.off();
+            }
+        }
         for keysym in held {
             self.keys.push(keysym.clone());
             send(shared, vec![DiveInputOp::KeySym { keysym, pressed: true }], None).await?;
