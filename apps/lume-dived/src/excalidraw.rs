@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::clipboard::{Borrowed, Program, Unkept, WhyNot, in_a_hurry};
 use crate::diagram::{FONT, Form, Placed, Shape};
+use crate::scene::page_focus::Place;
 
 /// How far an arrow stays from the shape it is tied to, as when it is drawn by hand.
 const APART: f64 = 5.0;
@@ -238,6 +239,16 @@ pub(crate) enum Focus {
     Nowhere,
     /// On a text being written, another field or another tab, or it is not known.
     Elsewhere,
+}
+
+impl From<Place> for Focus {
+    fn from(place: Place) -> Self {
+        match place {
+            Place::Canvas => Self::Canvas,
+            Place::Nowhere => Self::Nowhere,
+            Place::Elsewhere(_) => Self::Elsewhere,
+        }
+    }
 }
 
 /// All the Dive ever presses to draw. The model has none of them: it gives the diagram.
@@ -1266,6 +1277,33 @@ pub(crate) mod tests {
         // what was given back is there for as long as this runs
         println!("ACABOU");
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    /// What the accessibility tree says of the focus, beside what the page itself says. Nothing is pressed.
+    #[tokio::test]
+    #[ignore = "needs a session of its own"]
+    async fn on_a_real_canvas_the_tree_knows_where_the_focus_is() {
+        let ours = |address: &str| address.starts_with(&format!("http://{}/", var("DIVE_AREA_PAGE")));
+        let mut wrong = 0;
+        for round in 1..=var("DIVE_AREA_ROUNDS").parse::<usize>().unwrap() {
+            for what in ["clear", "field", "clear", "editing", "clear"] {
+                page(what).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let state = lume_wm::lume_comp::snapshot_at(var("DIVE_AREA_COMP").as_ref()).await.unwrap();
+                let id = state.windows.iter().find(|w| w.focused).expect("a window has the focus").id.clone();
+                let start = tokio::time::Instant::now();
+                let place = crate::scene::page_focus::at_bus(&var("DIVE_AREA_A11Y"), &id, &state, ours).await;
+                let ms = start.elapsed().as_millis();
+                let told = asks("/foco").await;
+                let canvas = told["quadro"] == json!(true) && told["editavel"] == json!(false);
+                // to say no too often is a flaw; to say yes in a field is a loss
+                let harm = !canvas && place == Place::Canvas || told["corpo"] != json!(true) && place == Place::Nowhere;
+                wrong += usize::from(harm);
+                println!("FOCO {}", json!({ "round": round, "what": what, "page": told, "tree": format!("{place:?}"), "ms": ms, "harm": harm }));
+            }
+        }
+        println!("ACABOU");
+        assert_eq!(wrong, 0);
     }
 
     /// Shift+2 goes out for our selection with the canvas in focus and for nothing else, and changes no drawing.

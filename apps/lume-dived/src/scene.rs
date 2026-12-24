@@ -24,6 +24,10 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::brake::Brake;
 
+// the drawing does not call it yet
+#[allow(dead_code)]
+pub(crate) mod page_focus;
+
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
