@@ -35,7 +35,7 @@ use crate::look::MARK_BASE;
 use lume_dive_core::keys;
 use crate::risk::{self, Around, Kind, Link, Press, Verdict};
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, Words, WordsShown, scene_event, About, ObjRef};
+use crate::scene::{Element, OUT_OF_VIEW, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, Words, WordsShown, scene_event, About, ObjRef};
 use crate::times::{self, Part};
 use crate::titles::same_title;
 use crate::trace;
@@ -1436,6 +1436,43 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
         menu_of: None,
         in_menu: false, entry: None,
     })
+}
+
+/// Where `element` of `scene` is right now, for the direct Dive to click on: read from the app again, brought into view when it is not
+/// there any more, and at a point that is its own. What the list said of its place counts for nothing. `Err` is for the model.
+// The loop that asks for it is changed by somebody else right now, and calls it from the next commit on.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn place_now(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: &Element) -> Result<(f64, f64), String> {
+    let began = Instant::now();
+    let wm = fresh_wm(shared).await;
+    if focused_window(&wm).is_some_and(|front| front.id != scene.window_id) {
+        return Err("another window is in front now: look again".into());
+    }
+    let client = { shared.lock().await.scene_client.clone() };
+    if client.read_again(scene, element).await.is_some_and(|now| now.name != element.name || now.role != element.role) {
+        return Err("it is something else by now: look again".into());
+    }
+    let there = match client.resolve_live(scene, element, &wm, None).await {
+        Err(why) if why == OUT_OF_VIEW => {
+            // Only what the app does by itself needs the leave of the brake. Where it is not given, the model may scroll.
+            let reveal = Action::Element { element, on: &scene.window_id, touch: Touch::Reveal };
+            let way = Brake::admit(shared, &reveal).await.map_err(|why| format!("it is out of view now, and was not brought back ({why}): scroll to it"))?;
+            client.resolve_live(scene, element, &wm, Some(&way)).await
+        }
+        there => there,
+    }?;
+    let (was, now) = (element.rect.center(), there.rect.center());
+    trace::emit(
+        "direct.place",
+        json!({
+            "ms": began.elapsed().as_millis() as u64, "moved": (was.0 - now.0).hypot(was.1 - now.1).round(),
+            "scrolled": there.scrolled, "hit": there.hit_test,
+        }),
+    );
+    if there.hit_test == "covered" {
+        return Err(format!("it is covered by {:?}", there.covered_by.unwrap_or_default()));
+    }
+    Ok(there.point)
 }
 
 /// Nobody found `target`. A page that told nothing of itself may have it all the same.
@@ -7109,6 +7146,43 @@ pub(crate) mod tests {
                 assert_eq!(aim_at_place(&shared, &scene, &field, "list").await.err().as_deref(), Some(NOT_HEARD));
                 let desk = desk.lock().unwrap();
                 assert!(desk.focus == Some(0) && !desk.rows.is_empty() && desk.checked.is_empty());
+            });
+        }
+
+        /// The direct Dive clicks where the element is, and not where the list had it.
+        #[test]
+        fn an_element_is_looked_for_again_right_before_the_click() {
+            on("an_element_is_looked_for_again_right_before_the_click", Desk::new(None, page()), async |shared, desk| {
+                let scene = scene_now(&shared).await;
+                let field = scene.elements.iter().find(|e| e.name == "Buscar nota").cloned().expect("it is listed");
+                let row = |(x, y): (f64, f64)| {
+                    assert!(x > 100.0, "{x}");
+                    ((y - 100.0) / 40.0).floor() as usize
+                };
+                let place = || place_now(&shared, &scene, &field);
+                assert_eq!(row(place().await.unwrap()), 1);
+                // the page went on under it
+                desk.lock().unwrap().rows = vec![0, 5, 2];
+                assert_eq!(row(place().await.unwrap()), 5);
+                // far below the window: the app brings it back
+                desk.lock().unwrap().rows = vec![0, 20, 2];
+                assert_eq!(row(place().await.unwrap()), 1);
+                assert!(desk.lock().unwrap().rows.is_empty());
+                // something else stands on it
+                desk.lock().unwrap().rows = vec![0, 1, 1];
+                assert!(place().await.unwrap_err().contains("covered by"));
+                // the same place holds another one
+                {
+                    let mut desk = desk.lock().unwrap();
+                    desk.rows.clear();
+                    desk.widgets[1].name = "Excluir nota";
+                }
+                assert!(place().await.unwrap_err().contains("something else"));
+                desk.lock().unwrap().widgets[1].name = "Buscar nota";
+                // another window came to the front
+                desk.lock().unwrap().front = "2";
+                assert!(place().await.unwrap_err().contains("another window"));
+                assert!(desk.lock().unwrap().sent.is_empty(), "it only looked");
             });
         }
 
