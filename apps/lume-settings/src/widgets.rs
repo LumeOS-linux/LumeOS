@@ -2785,9 +2785,10 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for EdgeFadeScroll<'a, M>
         }
 
         // On glass there is no plate to fade into: more of it would only show
-        // as a band. What scrolled away ends at a hairline.
+        // as a band. What scrolled away ends at a hairline, and in the new look
+        // at nothing: it is cut there.
         if self.plate.a < 1.0 {
-            if top > 0.0 {
+            if top > 0.0 && !nevoa() {
                 let ink = if theme.cosmic().is_dark { Color::WHITE } else { Color::BLACK };
                 renderer.with_layer(visible_bounds, |renderer| {
                     renderer.fill_quad(
@@ -2974,23 +2975,20 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopDivider<'a, M> {
     }
 }
 
-/// `parts` in a row, `spacing` apart, in the middle of a place wider than the
-/// room they are given: `aside` is what that place has before the room and
-/// after it. With no space for that they go to a side, and never out of the
-/// room; what they still lack is taken from the first of them.
-pub fn middle_of<'a, M: 'a>(parts: Vec<Element<'a, M>>, spacing: f32, aside: [f32; 2]) -> Element<'a, M> {
-    Element::new(MiddleOf { parts, spacing, aside })
+/// `parts` in a row, `spacing` apart, where the last has what it asks for: what
+/// the room lacks is taken from the first of them.
+pub fn last_whole<'a, M: 'a>(parts: Vec<Element<'a, M>>, spacing: f32) -> Element<'a, M> {
+    Element::new(LastWhole { parts, spacing })
 }
 
-struct MiddleOf<'a, M> {
+struct LastWhole<'a, M> {
     parts: Vec<Element<'a, M>>,
     spacing: f32,
-    aside: [f32; 2],
 }
 
-impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for MiddleOf<'_, M> {
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for LastWhole<'_, M> {
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Shrink)
+        Size::new(Length::Shrink, Length::Shrink)
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -3012,15 +3010,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for MiddleOf<'_, M> {
         }).collect();
         nodes.reverse();
         let height = nodes.iter().map(|n| n.size().height).fold(0.0, f32::max);
-        let width = nodes.iter().map(|n| n.size().width + self.spacing).sum::<f32>() - self.spacing;
-        let mut x = lume_ui::shell::window::centred(width, room.width, self.aside).floor();
+        let mut x = 0.0;
         let nodes = nodes.into_iter().map(|node| {
             let size = node.size();
             let at = cosmic::iced::Point::new(x, (height - size.height) / 2.0);
             x += size.width + self.spacing;
             node.move_to(at)
         });
-        layout::Node::with_children(Size::new(room.width, height), nodes.collect())
+        let nodes: Vec<_> = nodes.collect();
+        layout::Node::with_children(Size::new((x - self.spacing).max(0.0), height), nodes)
     }
 
     fn draw(

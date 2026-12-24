@@ -2256,7 +2256,8 @@ fn back_and_forward_are_where_the_page_begins() {
                     }
                 }
                 let title = word_in_the_bar(&mut b, first).expect("the title");
-                assert!(title.x >= SIDEBAR_W + PAGE_PAD, "{case}: {title:?}");
+                let after = lume_ui::shell::window::title_at(2.0 * NAV_BTN + NAV_GAP);
+                assert!((title.x - after).abs() <= 0.5, "{case}: {title:?}, and not from {after}");
             }
             let between = press_twice(&mut b, Point::new(200.0, y));
             assert!(matches!(between[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{section:?} {width}: {between:?}");
@@ -2264,48 +2265,137 @@ fn back_and_forward_are_where_the_page_begins() {
     }
 }
 
-/// In the new look the title is in the middle of the page's side of the bar,
-/// from the sidebar to the window's edge, on every page: with the page it is
-/// in, on one that is in another. Where that has no space for it, it goes to a
-/// side, and it is never by the sidebar nor under the window's buttons: the
-/// name of the page it is in is what is cut.
+/// In the new look the title begins right after the arrows on every page: with
+/// the page it is in, on one that is in another. It ends before the window's
+/// buttons, and the name of the page it is in is what is cut for that.
 #[test]
-fn the_title_is_in_the_middle_of_the_page() {
+fn the_title_is_right_after_the_arrows() {
     if !widgets::nevoa() {
         return;
     }
     let was = lume_ui::text::scale();
     let w = &lume_ui::tokens::now().window;
+    let begins = lume_ui::shell::window::title_at(2.0 * NAV_BTN + NAV_GAP);
     for letters in [1.0, 18.0 / 13.0] {
         lume_ui::text::set_scale(letters);
         for section in sections::ALL.iter().map(|i| i.section) {
-            // The last is of a window no one can make: no title is in its middle.
-            for (width, fits) in [(900.0, true), (1100.0, true), (2560.0, true), (SIDEBAR_W + 390.0, false)] {
+            // How wide each name is where there is room for all of it.
+            let mut whole = Vec::new();
+            // The last is of a window no one can make.
+            for width in [2560.0, 1100.0, 900.0, SIDEBAR_W + 390.0] {
                 let mut b = Bench::new(section);
                 b.size = Size::new(width, 700.0);
                 let _ = b.draw();
                 let here = word_in_the_bar(&mut b, section.info().label).expect("the title");
                 let first = section.parent().map_or(here, |on| word_in_the_bar(&mut b, on.info().label).expect("the page it is in"));
-                let (left, right) = (first.x, here.x + here.width);
+                let right = here.x + here.width;
                 let buttons = width - w.pad_x - 3.0 * w.button;
-                let case = format!("{section:?} {letters} {width}: {left} to {right}");
-                assert!(left >= SIDEBAR_W + PAGE_PAD - 0.5 && right <= buttons - TITLE_CLEAR + 0.5, "{case}");
+                let case = format!("{section:?} {letters} {width}: {first:?} to {here:?}");
+                assert!((first.x - begins).abs() <= 0.5 && right <= buttons - w.title_end + 0.5, "{case}");
+                if whole.is_empty() {
+                    whole = vec![first.width, here.width];
+                }
+                // The page's own name is cut only where the other has no room.
+                assert!(here.width >= whole[1] - 0.5 || section.parent().is_none() || first.width < 1.0, "{case}, of {whole:?}");
+                if width >= 900.0 {
+                    assert!(first.width >= whole[0] - 0.5 && here.width >= whole[1] - 0.5, "{case}, of {whole:?}");
+                }
                 // Pressed twice where it is written it moves the window, or
-                // goes to the page it is in.
-                for (word, up) in [(here, None), (first, section.parent())] {
-                    let said = press_twice(&mut b, word.center());
+                // goes to the page it is in; past it, it moves the window.
+                let past = Point::new((right + buttons) / 2.0, here.center_y());
+                for (at, up) in [(here.center(), None), (first.center(), section.parent()), (past, None)] {
+                    let said = press_twice(&mut b, at);
                     match up {
+                        Some(_) if first.width < 1.0 => {}
                         Some(on) => assert!(matches!(said[..], [Message::Select(a), Message::Select(c)] if a == on && c == on), "{case}: {said:?}"),
                         None => assert!(matches!(said[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{case}: {said:?}"),
                     }
-                }
-                if fits {
-                    assert!(((left + right) / 2.0 - (SIDEBAR_W + width) / 2.0).abs() <= 1.0, "{case}");
                 }
             }
         }
     }
     lume_ui::text::set_scale(was);
+}
+
+/// In the new look the search is over the sidebar, on the line of the title,
+/// and it takes the presses on it. What it finds keeps its place under the bar.
+#[test]
+fn the_search_is_on_the_line_of_the_title() {
+    use cosmic::iced::core::widget::{Id, Operation, operation::{Focusable, Outcome}};
+    if !widgets::nevoa() {
+        return;
+    }
+    struct Field(Option<Rectangle>);
+    impl Operation<Rectangle> for Field {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Rectangle>)) {
+            on(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+            if id.is_some_and(|id| *id == SEARCH_ID.clone().into()) {
+                self.0 = Some(bounds);
+            }
+        }
+        fn finish(&self) -> Outcome<Rectangle> {
+            self.0.map_or(Outcome::None, Outcome::Some)
+        }
+    }
+    let was = lume_ui::text::scale();
+    let bar = lume_ui::shell::window::height();
+    for letters in [1.0, 18.0 / 13.0] {
+        lume_ui::text::set_scale(letters);
+        for query in ["", "wi"] {
+            let mut b = Bench::new(Section::Displays);
+            let _ = b.app.update(Message::Query(query.into()));
+            let _ = b.draw();
+            let field = b.operate(Field(None)).expect("the search");
+            assert!((field.center_y() - bar / 2.0).abs() <= 1.0, "{letters} {query:?}: {field:?}");
+            assert!(field.y >= 0.0 && field.y + field.height <= bar && field.x + field.width <= SIDEBAR_W, "{letters} {query:?}: {field:?}");
+            assert!(press_twice(&mut b, field.center()).is_empty(), "{letters} {query:?}: a press on it moves the window");
+        }
+    }
+    lume_ui::text::set_scale(was);
+}
+
+/// In the new look nothing is drawn over a page at its top, and a scrolled one
+/// goes into its own colour under the bar.
+#[test]
+fn a_scrolled_page_melts_under_the_bar() {
+    use cosmic::iced::{Background, Gradient};
+    if !widgets::nevoa() {
+        return;
+    }
+    let (bar, high) = (lume_ui::shell::window::height(), lume_ui::tokens::now().window.melt_h);
+    let veils = |b: &mut Bench| -> Vec<(Rectangle, Color)> {
+        let cosmic::Renderer::Secondary(ts) = &mut b.renderer else { panic!("expected tiny-skia") };
+        let of = |quads: &[(cosmic::iced::advanced::renderer::Quad, Background)]| -> Vec<(Rectangle, Color)> {
+            quads.iter().filter_map(|(quad, bg)| match bg {
+                Background::Gradient(Gradient::Linear(g)) if quad.bounds.x >= SIDEBAR_W && (quad.bounds.y - (bar - 1.0)).abs() < 0.5 => {
+                    Some((quad.bounds, g.stops[0].expect("a stop").color))
+                }
+                _ => None,
+            }).collect()
+        };
+        ts.layers().iter().flat_map(|layer| of(&layer.quads)).collect()
+    };
+    for section in [Section::Displays, Section::DateTime, Section::General] {
+        let mut b = Bench::new(section);
+        b.size = Size::new(900.0, 400.0);
+        let _ = b.draw();
+        let _ = b.frame(16);
+        assert!(veils(&mut b).is_empty(), "{section:?}: at its top");
+        b.cursor = mouse::Cursor::Available(Point::new(600.0, 300.0));
+        for _ in 0..3 {
+            let _ = b.wheel(-1.0);
+        }
+        b.now = Instant::now() + Duration::from_secs(2);
+        for _ in 0..3 {
+            let _ = b.frame(16);
+        }
+        let (offset, _) = b.app.ctx.page_scroll.get();
+        let found = veils(&mut b);
+        assert!(offset >= high, "{section:?}: scrolled {offset}");
+        assert!(matches!(found[..], [(of, color)] if (of.height - high - 1.0).abs() < 0.01 && color == b.app.ctx.look.palette.window.page), "{section:?}: {found:?}");
+    }
 }
 
 /// The bar with its arrows, for who looks: raw RGBA in
