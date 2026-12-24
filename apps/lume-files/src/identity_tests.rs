@@ -1058,3 +1058,25 @@ fn a_press_on_the_list_s_header_is_not_on_the_row_under_it() {
         }
     }
 }
+
+/// A press on the header's empty part ends the name being written, as one on
+/// the folder's does.
+#[test]
+fn a_press_on_the_list_s_header_ends_a_name_being_written() {
+    let mut sim = Sim::new(View::List, false);
+    let from = sim.dir.join(sim.shown()[0].0.clone());
+    let rename = tab::Rename {
+        text: from.file_name().unwrap().to_string_lossy().into_owned(),
+        from,
+        id: cosmic::widget::Id::unique(),
+        opened: Instant::now(),
+    };
+    sim.app.tab_mut().rename = Some(rename);
+    sim.frame();
+    let at = Point::new(sim.app.content_x() + 200.0, look::bar_h() + 12.0);
+    sim.point(at);
+    sim.frame();
+    sim.event(button(true));
+    sim.event(button(false));
+    assert!(sim.app.tab().rename.is_none(), "the field is still open");
+}

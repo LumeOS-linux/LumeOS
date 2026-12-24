@@ -1345,27 +1345,6 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
 /// How far under the bar the icons that go up to it melt into the page.
 const MELT_H: f32 = 12.0;
 
-/// Over the icons, `top` down the pane, in the new look: nothing with the
-/// folder at its top, and more as it is `scrolled`, up to its own height.
-fn melt<'a>(top: f32, scrolled: f32) -> Element<'a, Message> {
-    let whole = (scrolled / MELT_H).clamp(0.0, 1.0);
-    let veil = widget::container(widget::Space::new()).width(Length::Fill).height(MELT_H).class(cosmic::style::Container::Custom(
-        Box::new(move |theme: &cosmic::Theme| {
-            let bg = content_bg(theme);
-            // Eased at both ends: no edge of its own.
-            let grad = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
-                cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)),
-                |grad, t| grad.add_stop(t, Color { a: bg.a * whole * (1.0 - t * t * (3.0 - 2.0 * t)), ..bg }),
-            );
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Gradient(cosmic::iced::Gradient::Linear(grad))),
-                ..Default::default()
-            }
-        }),
-    ));
-    widget::container(veil).padding([top, 0.0, 0.0, 0.0]).width(Length::Fill).into()
-}
-
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
 /// toolbar and, in the list, its header.
 pub fn rows_inset(view: View, top_inset: f32) -> f32 {
@@ -1862,6 +1841,7 @@ pub fn items<'a>(
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
+    .melt(if look::nevoa() && tab.view == View::Grid { MELT_H } else { 0.0 })
     .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
@@ -1896,8 +1876,9 @@ pub fn items<'a>(
         }
         View::Grid => {
             // 84 px for single-tab (top_inset = 52 + 32 = 84), matching lume-settings Tahoe Suave.
-            let over = if look::nevoa() {
-                melt(top_inset, tab.scroll_y)
+            let over: Element<'a, Message> = if look::nevoa() {
+                // What there is, `marquee` draws: it knows how far it is.
+                widget::Space::new().into()
             } else {
                 let fade_h = top_inset + 32.0;
                 tahoe_top_fade(fade_h, ((top_inset - 16.0).max(0.0) / fade_h).max(0.42))

@@ -278,6 +278,7 @@ pub struct Marquee<'a, M> {
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
     parked: Option<&'a Cell<Option<Parked>>>,
+    melt: f32,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
     on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
@@ -328,6 +329,13 @@ impl<'a, M> Marquee<'a, M> {
     /// Where the tab keeps what it scrolled and `App` was not told yet.
     pub fn parked(mut self, parked: &'a Cell<Option<Parked>>) -> Self {
         self.parked = Some(parked);
+        self
+    }
+
+    /// How far down what is scrolled melts into the page, from where it is
+    /// first seen: nothing at the top, and more as it goes, up to all of it.
+    pub fn melt(mut self, height: f32) -> Self {
+        self.melt = height;
         self
     }
 
@@ -392,6 +400,7 @@ pub fn marquee<'a, M: 'a>(
         on_zoom: None,
         on_pinch: None,
         parked: None,
+        melt: 0.0,
     }
 }
 
@@ -411,6 +420,12 @@ impl<M> Marquee<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        // A press on what is over the rows is not on the one that went under
+        // it, which is not seen there. It is still one on the pane.
+        let cursor = match (event, cursor.position_in(child_layout.bounds())) {
+            (Event::Mouse(mouse::Event::ButtonPressed(_)), Some(at)) if at.y < self.sticky_top && crate::look::nevoa() => cursor.levitate(),
+            _ => cursor,
+        };
         let mut child_msgs = Vec::new();
         let mut child_shell = Shell::new(&mut child_msgs);
         self.content.as_widget_mut().update(
@@ -752,12 +767,6 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
         self.park(state);
-        // A press on what is over the rows is not on the one that went under
-        // it, which is not seen there.
-        let cursor = match (event, cursor.position_in(bounds)) {
-            (Event::Mouse(mouse::Event::ButtonPressed(_)), Some(at)) if at.y < self.sticky_top && crate::look::nevoa() => cursor.levitate(),
-            _ => cursor,
-        };
 
         if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && let Some(on_zoom) = &self.on_zoom
@@ -1220,6 +1229,26 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             child_cursor,
             viewport,
         );
+
+        let whole = if self.melt > 0.0 { (state.scroll.effective_y(self.scope, self.scroll_y) / self.melt).clamp(0.0, 1.0) } else { 0.0 };
+        if whole > 0.0 {
+            let bounds = layout.bounds();
+            let veil = Rectangle { y: bounds.y + self.sticky_top, height: self.melt, ..bounds };
+            if let Some(clip) = veil.intersection(viewport) {
+                let bg = crate::view::content_bg(theme);
+                // Eased at both ends: no edge of its own.
+                let grad = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
+                    cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)),
+                    |grad, t| grad.add_stop(t, Color { a: bg.a * whole * (1.0 - t * t * (3.0 - 2.0 * t)), ..bg }),
+                );
+                renderer.with_layer(clip, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad { bounds: veil, ..renderer::Quad::default() },
+                        Background::Gradient(cosmic::iced::Gradient::Linear(grad)),
+                    );
+                });
+            }
+        }
 
         // A drop into the folder shown (not one of ours from it): a ring
         // inside the pane.
