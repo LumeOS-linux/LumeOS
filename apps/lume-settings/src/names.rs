@@ -309,6 +309,7 @@ mod tests {
 
     /// The state and the height of `of` where there are `room` pixels.
     fn laid<S: Copy + 'static>(mut of: impl Widget<(), cosmic::Theme, cosmic::Renderer>, room: f32, read: fn(&S) -> usize) -> (usize, f32) {
+        let _letters = crate::harness::letters();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("a software renderer");
         let mut tree = Tree::empty();
