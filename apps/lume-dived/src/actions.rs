@@ -5439,6 +5439,10 @@ pub(crate) mod tests {
             gone: bool,
             /// A menu of the first window has the keyboard.
             menu: bool,
+            /// It closes after this many looks at the windows.
+            menu_for: Option<usize>,
+            /// Clicks that came without that menu.
+            under: usize,
             /// How far down the pointer is.
             pointer: f64,
             /// The other window takes the front after this many looks at them.
@@ -5481,6 +5485,8 @@ pub(crate) mod tests {
                     inside: "",
                     gone: false,
                     menu: false,
+                    menu_for: None,
+                    under: 0,
                     pointer: 0.0,
                     steals: None,
                     width: 200,
@@ -5496,6 +5502,11 @@ pub(crate) mod tests {
                 let mut shown = windows(self.front, self.app);
                 shown.windows[0].title = self.title.into();
                 shown.windows.retain(|w| !self.gone || w.id != "1");
+                match self.menu_for {
+                    Some(0) => (self.menu, self.menu_for) = (false, None),
+                    Some(looks) => self.menu_for = Some(looks - 1),
+                    None => {}
+                }
                 if self.menu {
                     (shown.focused_window, shown.popup_window) = (None, Some(Some("1".into())));
                     shown.windows.iter_mut().for_each(|w| w.focused = false);
@@ -5524,6 +5535,7 @@ pub(crate) mod tests {
                 }
                 match op["type"].as_str().unwrap_or_default() {
                     "pointer_click" => {
+                        self.under += usize::from(!self.menu);
                         // One under the other, 40 px each, see `extents`.
                         let row = (op["y"].as_f64().unwrap_or(self.pointer) - 100.0) / 40.0;
                         self.focus = (row >= 0.0).then(|| self.in_row(row as usize)).flatten();
@@ -7293,7 +7305,11 @@ pub(crate) mod tests {
 
                 // An entry of its menu: the yes is for the menu that was open, and what is under it gets no click.
                 let mut editor = open("lume-edit", "notas.txt", "sai do editor").await;
-                for (said, stays) in [("Quit Now", true), ("Quit Now", false), ("Discard", true), ("Discard", false)] {
+                // Closed after so many looks at the windows since the yes: wherever that falls, no click comes without the menu.
+                let mut cases: Vec<(&str, Option<usize>)> = vec![("Quit Now", None), ("Quit Now", Some(0)), ("Discard", None), ("Discard", Some(0))];
+                cases.extend((1..40).map(|looks| ("Quit Now", Some(looks))));
+                let mut stopped = 0;
+                for (said, closes) in cases {
                     {
                         let mut st = shared.lock().await;
                         st.halt.fetch_add(1, Ordering::AcqRel);
@@ -7302,12 +7318,12 @@ pub(crate) mod tests {
                     desk.lock().unwrap().menu = true;
                     let wm = fresh_wm(&shared).await;
                     let only = Pinned { in_front: false, ..Pinned::at(&wm.windows[0]) };
-                    let before = sent();
+                    let (before, under) = (sent(), desk.lock().unwrap().under);
                     let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
                     let user = async {
                         let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect(said).unwrap();
                         assert!(question.line().contains(said) && sent() == before, "{}", question.line());
-                        desk.lock().unwrap().menu = stays;
+                        desk.lock().unwrap().menu_for = closes;
                         tokio::time::sleep(Duration::from_millis(260)).await;
                         answer.send(true).unwrap();
                     };
@@ -7315,11 +7331,22 @@ pub(crate) mod tests {
                     let meant = Meant { said: said.into(), ..Meant::default() };
                     let (done, ()) = tokio::join!(meaning(meant, crate::daemon::dispatch_to(&shared, &click, &only)), user);
                     let clicks = desk.lock().unwrap().sent[before..].iter().filter(|op| op["type"] == "pointer_click").count();
-                    assert_eq!((done.err().as_deref(), clicks), ((!stays).then_some(crate::confirm::MENU_CLOSED), usize::from(stays)), "{said}, stays: {stays}");
+                    assert_eq!(desk.lock().unwrap().under, under, "{said}, {closes:?}: a click on what was under the menu");
+                    // Long enough open, it is clicked in as if it had stayed.
+                    let goes = closes.is_none() || closes > Some(0) && clicks > 0;
+                    assert_eq!((done.err().as_deref(), clicks), ((!goes).then_some(crate::confirm::MENU_CLOSED), usize::from(goes)), "{said}, {closes:?}");
                     assert!(hud.none_came(), "{said}: asked once");
-                    desk.lock().unwrap().menu = false;
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.menu, desk.menu_for) = (false, None);
+                    }
                     fresh_wm(&shared).await;
+                    stopped += usize::from(!goes);
+                    if closes > Some(0) && goes {
+                        break;
+                    }
                 }
+                assert!((5..40).contains(&stopped), "it closed at every point of the way: {stopped}");
                 let _ = (editor.kill(), editor.wait());
 
                 // the shortcuts of the others, as steps of a model

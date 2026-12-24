@@ -1504,7 +1504,7 @@ struct Front {
     uncovered: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Opening {
     at: Instant,
     bin: String,
@@ -3053,19 +3053,24 @@ pub(crate) async fn launch(
     }
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
-    let last_act = shared.lock().await.last_act();
+    // The brake begins to wait for a window already.
+    let (last_act, opening) = {
+        let st = shared.lock().await;
+        (st.last_act(), st.front.opening.clone())
+    };
     let brake = in_task(epoch, Brake::admit(shared, &Action::Open(asks, yes))).await?.brake;
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     if let Err(why) = ready() {
         // No window is on its way: the next one that comes is the user's.
-        shared.lock().await.did_not_act(last_act);
+        let mut st = shared.lock().await;
+        st.front.opening = opening;
+        st.did_not_act(last_act);
         return Err(why);
     }
     // It either started or did not, with nothing to wait for in between.
     let started = {
         // Counted under the same lock: a stop between the two would take it for a request that did nothing.
         let mut st = shared.lock().await;
-        let opening = st.front.opening.take();
         st.opens(bin, url);
         let started = brake.start(&mut cmd);
         match &started {
@@ -7502,16 +7507,16 @@ async fn dispatch_once(
     // The user's click took the pointer to the HUD. A page can change when it comes back, so it comes back
     // first, and the look that counts is after that, as for any click.
     if let Some(yes) = &yes && let Some(back) = crate::actions::pointer_first(ops) {
-        // Another window may have come since: not even the pointer goes there.
-        refresh_windows(shared).await;
-        let there = {
-            let wm = &shared.lock().await.wm_state;
-            // While a menu has the keyboard no window does, and the question was about an entry of it.
-            in_front(wm).is_some_and(|w| w.id == yes.window()) || yes.in_menu() && crate::brake::has_its_menu_open(wm, yes.window())
+        // Another window may have come since, or the menu went away: not even the pointer goes there.
+        let (there, why) = if yes.in_menu() {
+            (crate::actions::has_a_menu_open(shared, yes.window()).await, confirm::MENU_CLOSED)
+        } else {
+            refresh_windows(shared).await;
+            (in_front(&shared.lock().await.wm_state).is_some_and(|w| w.id == yes.window()), confirm::CHANGED)
         };
         if !there {
             return_lease(shared, Some(lease)).await;
-            return Err(confirm::CHANGED.into());
+            return Err(why.into());
         }
         let moved = match Brake::admit(shared, &Action::Input { ops: &back, only }).await {
             Ok(admitted) => lease.send(admitted.ops, only).await,
@@ -7524,7 +7529,10 @@ async fn dispatch_once(
         tokio::time::sleep(crate::actions::PAGE_REACTS).await;
     }
     // The controls are taken before the last look, so that nothing has to be waited for after it.
+    let of_a_menu = yes.as_ref().filter(|yes| yes.in_menu()).map(Yes::window);
     let admitted = match crate::actions::gate(shared, ops, only, yes.is_some()).await {
+        // Without the menu this is about something else, and maybe nobody would ask about that.
+        Ok(seen) if of_a_menu.is_some() && !seen.asks.as_ref().is_some_and(|now| now.in_menu) => Err(confirm::MENU_CLOSED.into()),
         Ok(seen) => match &seen.asks {
             // Of a window that took its place nothing is asked.
             Some(subject) if only.moved(&shared.lock().await.wm_state).is_ok() && !yes.as_ref().is_some_and(|yes| yes.covers(subject)) => {
@@ -7532,7 +7540,18 @@ async fn dispatch_once(
                 return_lease(shared, Some(lease)).await;
                 return Ok(Try::Asks(subject));
             }
-            _ => Brake::admit(shared, &Action::Seen { ops, only, seen: &seen, yes: yes.as_ref() }).await.map(|admitted| (admitted.ops, admitted.closes_menu, seen)),
+            _ => {
+                let open = async || match of_a_menu {
+                    Some(id) => crate::brake::has_its_menu_open(&shared.lock().await.wm_state, id),
+                    None => false,
+                };
+                let was_open = open().await;
+                match Brake::admit(shared, &Action::Seen { ops, only, seen: &seen, yes: yes.as_ref() }).await {
+                    // That asks for the windows once more, and nothing waits after it.
+                    Ok(_) if was_open && !open().await => Err(confirm::MENU_CLOSED.into()),
+                    admitted => admitted.map(|admitted| (admitted.ops, admitted.closes_menu, seen)),
+                }
+            }
         },
         Err(why) => Err(why),
     };
