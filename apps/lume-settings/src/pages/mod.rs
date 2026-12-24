@@ -87,6 +87,9 @@ impl Ctx {
     }
 }
 
+/// The sheet of Connected Devices in which a phone gets its own key.
+pub mod device_key;
+
 /// The Window Switcher page's live preview (the bar's switcher, in miniature).
 pub mod switcher_preview;
 

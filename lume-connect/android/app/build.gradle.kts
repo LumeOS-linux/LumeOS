@@ -15,6 +15,15 @@ val signingFile = (findProperty("lume.signing") as String?)?.let { file(it) }
 // signed later outside the build, where the release key lives.
 val unsignedRelease = (findProperty("lume.unsigned") as String?) == "true"
 
+// An app of before the pair's key takes commands from the relay again: a release must never get a
+// number that an older one can go over.
+gradle.taskGraph.whenReady {
+    val packs = listOf("packageRelease", "packageReleaseBundle")
+    if (findProperty("lume.versionCode") == null && allTasks.any { it.project == project && it.name in packs }) {
+        throw GradleException("a release needs -Plume.versionCode")
+    }
+}
+
 android {
     namespace = "com.lume.connect"
     compileSdk = 36

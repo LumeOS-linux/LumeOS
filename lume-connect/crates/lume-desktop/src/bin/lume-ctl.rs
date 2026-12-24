@@ -63,6 +63,9 @@ enum Command {
         device: String,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
+        /// Only sealed with the device's own key; else nothing is sent.
+        #[arg(long)]
+        require_key: bool,
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -144,6 +147,11 @@ enum Command {
     },
 }
 
+async fn seals(sock: &std::path::Path) -> bool {
+    let status = send_local_request(sock, &LocalRequest::Status).await;
+    status.is_ok_and(|s| s.data.is_some_and(|d| d["exec_seal"] == 1))
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -157,12 +165,21 @@ async fn main() {
         Command::Exec {
             device,
             timeout_ms,
+            require_key,
             command,
-        } => LocalRequest::Exec {
-            device,
-            command: command.join(" "),
-            timeout_ms,
-        },
+        } => {
+            // One from before the keys takes no notice of it, and sends the command in the open.
+            if require_key && !seals(&sock).await {
+                eprintln!("this lumed does not seal commands: nothing was sent");
+                std::process::exit(1);
+            }
+            LocalRequest::Exec {
+                device,
+                command: command.join(" "),
+                timeout_ms,
+                require_key,
+            }
+        }
         Command::PhoneStatus { device, set, state } => match (set, state) {
             (Some(radio), Some(val)) => {
                 let enabled = matches!(val.to_ascii_lowercase().as_str(), "on" | "1" | "true");
@@ -253,9 +270,20 @@ async fn main() {
         },
     };
 
+    let sealed_only = matches!(
+        req,
+        LocalRequest::Exec {
+            require_key: true,
+            ..
+        }
+    );
     match send_local_request(&sock, &req).await {
         Ok(resp) => {
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            if sealed_only && resp.ok && resp.data.as_ref().is_none_or(|d| d["sealed"] != true) {
+                eprintln!("the command did not go sealed");
+                std::process::exit(1);
+            }
             if !resp.ok {
                 std::process::exit(1);
             }

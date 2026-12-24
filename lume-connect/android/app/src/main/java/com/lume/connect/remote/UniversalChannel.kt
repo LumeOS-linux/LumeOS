@@ -24,12 +24,12 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * The sealed channel of Universal Control without the cable: this app dials the desktop, both
- * prove the pairing, and every pointer move and key comes sealed (AES-256-GCM, counted in
+ * prove the key of the pair, and every pointer move and key comes sealed (AES-256-GCM, counted in
  * order) with keys of this connection only. The protocol is in `lume-universal` (`channel.rs`),
  * checked against the same vectors.
  */
 object UniversalChannel {
-    val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'U'.code.toByte(), 'C'.code.toByte(), 1)
+    val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'U'.code.toByte(), 'C'.code.toByte(), 2)
     const val POINT_LEN = 65
     private const val TAG_LEN = 16
     const val MAX_MESSAGE = 4096
@@ -42,18 +42,18 @@ object UniversalChannel {
 
     fun transcript(challenge: ByteArray, hello: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").run {
-            update("LMUC1".toByteArray(Charsets.US_ASCII))
+            update("LMUC2".toByteArray(Charsets.US_ASCII))
             update(challenge)
             digest(hello)
         }
 
-    fun proof(role: String, token: String, t: ByteArray): ByteArray =
-        SidecarAuth.hmacSha256(token.toByteArray(Charsets.UTF_8), "LMUC1 $role ".toByteArray(Charsets.US_ASCII) + t)
+    fun proof(role: String, key: ByteArray, t: ByteArray): ByteArray =
+        SidecarAuth.hmacSha256(key, "LMUC2 $role ".toByteArray(Charsets.US_ASCII) + t)
 
-    fun derive(token: String, t: ByteArray, shared: ByteArray): Keys {
-        val ikm = shared + token.toByteArray(Charsets.UTF_8)
-        fun key(role: String) = SidecarCipher.hkdfSha256(t, ikm, "LMUC1 $role".toByteArray(Charsets.US_ASCII), 32)
-        return Keys(device = key("device"), desktop = key("desktop"))
+    fun derive(key: ByteArray, t: ByteArray, shared: ByteArray): Keys {
+        val ikm = shared + key
+        fun make(role: String) = SidecarCipher.hkdfSha256(t, ikm, "LMUC2 $role".toByteArray(Charsets.US_ASCII), 32)
+        return Keys(device = make("device"), desktop = make("desktop"))
     }
 
     private fun writePart(out: OutputStream, bytes: ByteArray) {
@@ -75,8 +75,8 @@ object UniversalChannel {
     }
 
     /** The device's side of the handshake, up to the keys. The socket's timeout bounds it. */
-    fun dial(input: DataInputStream, output: OutputStream, token: String, deviceId: String, name: String): Keys {
-        if (token.isEmpty()) throw Refused("not paired")
+    fun dial(input: DataInputStream, output: OutputStream, key: ByteArray, deviceId: String, name: String): Keys {
+        require(key.size == 32)
         output.write(MAGIC)
         output.flush()
         if (!ByteArray(5).also(input::readFully).contentEquals(MAGIC)) throw IOException("another protocol")
@@ -90,13 +90,13 @@ object UniversalChannel {
         val hello = ByteArray(32).also { SecureRandom().nextBytes(it) } +
             byteArrayOf(4) + fixed(mine.w.affineX) + fixed(mine.w.affineY) + who
         val t = transcript(challenge, hello)
-        writePart(output, hello + proof("device", token, t))
+        writePart(output, hello + proof("device", key, t))
         val answer = try {
             readPart(input, 32)
         } catch (e: java.io.EOFException) {
             throw Refused("the desktop refused the pairing")
         }
-        if (!MessageDigest.isEqual(answer, proof("desktop", token, t))) {
+        if (!MessageDigest.isEqual(answer, proof("desktop", key, t))) {
             throw Refused("the desktop did not prove the pairing")
         }
         if (challenge[32] != 4.toByte()) throw IOException("point not understood")
@@ -111,7 +111,7 @@ object UniversalChannel {
             doPhase(theirs, true)
             generateSecret()
         }
-        return derive(token, t, shared)
+        return derive(key, t, shared)
     }
 
     private fun nonce(counter: Long): ByteArray = ByteBuffer.allocate(12).putInt(0).putLong(counter).array()

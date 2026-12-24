@@ -7,6 +7,7 @@ import android.content.Context
 import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
+import com.lume.connect.pair.PairRecord
 import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.sidecar.SidecarAsk
@@ -50,6 +51,8 @@ class LumeApp : Application(), RoutinesHost {
         createNotificationChannels()
 
         settings = LumeSettings(this)
+        // The first start after an update decides; whoever needs it sooner decides it sooner.
+        appScope.launch { PairRecord.of(this@LumeApp).standing() }
         val isSidecarStandalone = !runsRoutines
         shizukuManager = ShizukuManager(this).apply {
             // Never bind a second Shizuku UserService from a side-by-side dev build,

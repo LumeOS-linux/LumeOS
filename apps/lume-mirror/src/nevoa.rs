@@ -324,7 +324,7 @@ mod tests {
         let name = view::short("Marina and Teo's Holiday Phone in the Kitchen", NAME_MOST);
         let who = Who { name: &name, is_kept: false, others: &[] };
         let wide = |s: &str| ui_text::width(s, Style::Body.font(), Style::Body.size());
-        for notice in [Why::Away, Why::Shizuku, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
+        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
             // As they are laid out: a line takes the words that fit.
             let text = last_two_together(notice.words(who).1);
             let mut lines = vec![String::new()];

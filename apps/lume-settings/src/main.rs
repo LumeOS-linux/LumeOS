@@ -18,6 +18,7 @@
 mod by_pointer;
 mod color_picker;
 mod demo;
+mod even_row;
 #[cfg(test)]
 mod harness;
 mod icons;

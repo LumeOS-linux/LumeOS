@@ -952,6 +952,11 @@ pub fn sheet_button<'a, M: Clone + 'static>(label: &'a str, kind: Kind, on_press
     button(label, look.palette).size(ButtonSize::Large).kind(kind).on_press_maybe(on_press).into()
 }
 
+/// One across all of the sheet, where there is no room for them beside each other.
+pub fn wide_sheet_button<'a, M: Clone + 'static>(label: &'a str, kind: Kind, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    button(label, look.palette).size(ButtonSize::Large).kind(kind).width(Length::Fill).on_press_maybe(on_press).into()
+}
+
 /// What a sheet says under its title, on as many lines as it takes.
 pub fn sheet_says<'a, M: 'a>(words: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
     styled::<M>(words, Style::Callout, false, look.fg_subtle).width(Length::Fill).into()
