@@ -28,6 +28,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::brake::{Action, Brake, Escaped, MENU_GONE_WITHIN, Touch, held_by_a_menu, menu_owner};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
 use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, hands_off, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, input_target, shifted, remap_point, refresh_windows, task_gen, GO_FIRST, known_front, REPEATED, REPEATED_LATER, asks_for_a_deed};
+use crate::alike::{self, Told, TWO_TARGETS};
 use crate::confirm::{self, Setting, Subject};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
@@ -1438,6 +1439,11 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
     })
 }
 
+/// Whether [`aim_at_place`] failed for something on top of the target. The point is on that one then.
+fn is_covered(error: &str) -> bool {
+    error.starts_with('"') && error.contains("\" is covered by \"")
+}
+
 /// Nobody found `target`. A page that told nothing of itself may have it all the same.
 fn not_found(scene: &Scene, target: &str) -> String {
     if scene.silent { PAGE_SILENT.into() } else { format!("\"{target}\" is not visible on this window") }
@@ -1458,10 +1464,15 @@ async fn aim_visually(
     if in_menu && entry.is_none() {
         return Err(TARGET_CHANGED.into());
     }
-    let (config, aimer, comp, arrivals) = {
+    let (config, aimer, comp, arrivals, client, asked) = {
         let st = shared.lock().await;
-        (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
+        (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone(), st.scene_client.clone(), st.asked.clone())
     };
+    // The eyes would pick one of them, and be sure of it.
+    let alike = if in_menu { None } else { alike::of(&client, &asked, scene, description).await };
+    if alike.as_ref().is_some_and(|alike| alike.told == Told::Unsaid) {
+        return Err(in_doubt(shared, description).await);
+    }
     let started = Instant::now();
     // Reading the tree took a while.
     let wm = &fresh_wm(shared).await;
@@ -1477,7 +1488,12 @@ async fn aim_visually(
     // The page behind may have the same words.
     let only_there = "an entry of the menu that is open over the window. The same words anywhere else do not count, \
         and neither does an entry that only looks like it: if it is not in that menu, or there is more than one, it was not found";
-    let question = if in_menu { format!("\"{description}\", {only_there}") } else { description.to_string() };
+    let question = match &alike {
+        _ if in_menu => format!("\"{description}\", {only_there}"),
+        Some(_) => format!("\"{description}\". More than one thing there has that name. Only the one that the user means counts, and these are \
+            their words: \"{asked}\". If they do not tell which one it is, it was not found"),
+        None => description.to_string(),
+    };
     let aim = {
         let _time = times::part(shared, Part::Aim).await;
         aimer.locate(&config, &frame, &question).await
@@ -1505,13 +1521,44 @@ async fn aim_visually(
     still_good(shared, &sight).await?;
     // When the guess lands on a known widget, use the widget's exact geometry instead. Not with a menu open, which
     // most apps show by no window having the keyboard: it is over the widget.
-    let client = { shared.lock().await.scene_client.clone() };
-    if focused_window(wm).is_some()
-        && let Some(element) = client.element_under(scene, wm, (x, y)).await
-        && let Ok(aimed) =
-            aim_at_place(shared, scene, &element, &format!("vision:{}+snap", aim.model)).await
-    {
-        return Ok(aimed.by_picture(&sight));
+    let method = format!("vision:{}+snap", aim.model);
+    let listed = focused_window(wm).is_some() && !scene.menu_open();
+    let mut under = if listed { client.element_under(scene, wm, (x, y)).await } else { None };
+    if listed && !under.as_ref().is_some_and(|under| alike::names(description, &under.name)) {
+        // What was looked for is listed there, and the app answers for something else: that is on top of it.
+        let meant = scene.elements_at(x, y).into_iter().find(|e| alike::names(description, &e.name)).cloned();
+        if let Some(meant) = meant {
+            match aim_at_place(shared, scene, &meant, &method).await {
+                Err(err) if is_covered(&err) => return Err(err),
+                // Another part of it is free.
+                _ => under = under.or(Some(meant)),
+            }
+        }
+    }
+    let mut alike = alike;
+    if !in_menu && alike.is_none() {
+        // The model may have described one of them instead of giving the name.
+        let mut names: Vec<String> = under.iter().map(|under| under.name.clone()).collect();
+        if !names.iter().any(|name| alike::names(description, name)) {
+            names.extend(scene.elements.iter().filter(|e| !e.menu && alike::names(description, &e.name)).map(|e| e.name.clone()));
+        }
+        names.dedup();
+        for name in names {
+            alike = alike::of(&client, &asked, scene, &name).await;
+            if alike.is_some() {
+                break;
+            }
+        }
+    }
+    if let Some(alike) = alike.as_ref().filter(|alike| !alike.allows((x, y), under.as_ref(), true)) {
+        return Err(in_doubt(shared, &alike.all[0].name).await);
+    }
+    if let Some(element) = under {
+        match aim_at_place(shared, scene, &element, &method).await {
+            Ok(aimed) => return Ok(aimed.by_picture(&sight)),
+            Err(err) if is_covered(&err) || alike.is_some() => return Err(err),
+            Err(_) => {}
+        }
     }
     let window = match focused_window(wm) {
         Some(front) => Pinned::at(front),
@@ -1532,6 +1579,46 @@ async fn aim_visually(
         in_menu: false, entry,
     };
     Ok(aimed.by_picture(&sight))
+}
+
+/// The refusal of what has a name that is not its own alone. For the rest of the request that name is in doubt.
+async fn in_doubt(shared: &Arc<Mutex<SharedState>>, name: &str) -> String {
+    let mut st = shared.lock().await;
+    // A program outside says nothing of the user, and has no request that ends.
+    if !st.asked.is_empty() && !st.in_doubt.iter().any(|known| risk::plain(known) == risk::plain(name)) {
+        st.in_doubt.push(name.into());
+    }
+    TWO_TARGETS.into()
+}
+
+/// Whether the model comes by another way to one of those whose name is in doubt: by its number, a mark or a point.
+async fn goes_around_the_doubt(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> bool {
+    let (client, asked, doubts, wm) = {
+        let st = shared.lock().await;
+        (st.scene_client.clone(), st.asked.clone(), st.in_doubt.clone(), st.wm_state.clone())
+    };
+    if doubts.is_empty() || aimed.in_menu || aimed.entry.is_some() {
+        return false;
+    }
+    let scene = scene_for_lookup(shared, &wm).await;
+    if scene.menu_open() || scene.window_id != aimed.window.id {
+        return false;
+    }
+    let (x, y) = aimed.point;
+    let under = match &aimed.element {
+        Some(element) => Some(element.clone()),
+        None => client.element_under(&scene, &wm, (x, y)).await,
+    };
+    for name in doubts {
+        let there = match &under {
+            Some(under) => risk::plain(&under.name) == risk::plain(&name),
+            None => scene.elements_at(x, y).iter().any(|e| risk::plain(&e.name) == risk::plain(&name)),
+        };
+        if there && alike::of(&client, &asked, &scene, &name).await.is_some_and(|alike| !alike.allows((x, y), under.as_ref(), aimed.method.starts_with("vision"))) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Before anything is done by a picture that some time was spent on. What goes out by it is checked again. Gives
@@ -1585,6 +1672,10 @@ async fn resolve(
     let outcome = match resolve_inner(shared, target, space, &wm).await {
         Ok(aimed) => look_at_menu(shared, aimed).await,
         failed => failed,
+    };
+    let outcome = match outcome {
+        Ok(aimed) if goes_around_the_doubt(shared, &aimed).await => Err(TWO_TARGETS.into()),
+        outcome => outcome,
     };
     let ms = started.elapsed().as_millis() as u64;
     match &outcome {
@@ -1642,9 +1733,12 @@ async fn resolve_inner(
             if focused_window(&sight.windows).is_some()
                 && let Some(element) = client.element_under(&scene, wm, (point.0 + dx, point.1 + dy)).await
                 && element.rect.w * element.rect.h < 60_000.0
-                && let Ok(aimed) = aim_at_element(shared, &scene, &element, wm, "look+snap").await
             {
-                return Ok(aimed.by_picture(&sight));
+                match aim_at_element(shared, &scene, &element, wm, "look+snap").await {
+                    Ok(aimed) => return Ok(aimed.by_picture(&sight)),
+                    Err(err) if is_covered(&err) => return Err(err),
+                    Err(_) => {}
+                }
             }
         }
         let method = if target.cell.is_some() { "look:cell" } else { "look:mark" };

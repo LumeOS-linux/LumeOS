@@ -160,6 +160,8 @@ pub(crate) struct SharedState {
     pub(crate) asked_in: Option<String>,
     /// Every window that was there then: what "sem salvar" was said of.
     pub(crate) asked_among: Vec<crate::risk::Was>,
+    /// Names that more than one thing had, and the request did not say which. No other way leads to one of them.
+    pub(crate) in_doubt: Vec<String>,
     /// What the Dive waits for: the name of a file, or which one of those it found.
     pub(crate) name_asked: crate::named::NameAsked,
     /// The title of that window then: the picture that "essa foto" is.
@@ -383,6 +385,7 @@ impl SharedState {
             asked_with: String::new(),
             asked_in: None,
             asked_among: Vec::new(),
+            in_doubt: Vec::new(),
             name_asked: crate::named::NameAsked::default(),
             typed: crate::lumeos_apps::Typed::default(),
             active_cancel: None,
@@ -4013,6 +4016,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     st.let_go_of_turn();
     st.only_looks = None;
     st.asked.clear();
+    st.in_doubt.clear();
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
     st.status.last_message = Some(summary.to_string());
@@ -4183,6 +4187,7 @@ pub(crate) async fn start_prompt_turn(
         st.texts.clear();
         st.unsure_text = false;
         st.asked = prompt.clone();
+        st.in_doubt.clear();
         st.asked_in = None;
         st.asked_among.clear();
         st.asked_with.clear();
@@ -4660,6 +4665,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (crate::actions::MENU_OPEN, "um menu ou uma lista está aberta na tela; o Esc fecha"),
     (crate::actions::MENU_OPENED, "um menu abriu e ficou aberto, e o que vinha depois foi escolhido antes de ele aparecer; o Esc o fecha"),
     (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
+    (crate::alike::TWO_TARGETS, "há mais de um alvo com esse nome na janela; diga qual deles"),
     (crate::actions::MENU_ELSEWHERE, "não dá para escolher neste menu; escolha você, e o Dive continua"),
     (RESIZED, "a janela mudou de tamanho toda vez que o Dive ia agir"),
     ("refused: another window came to the front during this step", "outra janela apareceu na frente no meio do passo; parte do texto pode ter ido para ela"),

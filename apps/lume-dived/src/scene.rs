@@ -1343,6 +1343,32 @@ impl SceneClient {
         tokio::time::timeout(AROUND_TIMEOUT, text_around(&conn, &element.obj)).await.ok().flatten()
     }
 
+    /// What each of these is in, from the inside out, up to the window. `None` when that of one of them is not told.
+    pub(crate) async fn boxes_of(&self, scene: &Scene, all: &[Element]) -> Option<Vec<Vec<ObjRef>>> {
+        let conn = self.connection().await.ok()?;
+        let frame = scene.frame.as_ref()?;
+        let looks = join_all(all.iter().map(|element| boxes_above(&conn, &element.obj, frame)));
+        tokio::time::timeout(AROUND_TIMEOUT, looks).await.ok()?.into_iter().collect()
+    }
+
+    /// What is written in the part of the window that each of `all` has for itself, by their [`boxes_of`](Self::boxes_of):
+    /// the largest one with none of the others in it. `None` for one that has no such part, or that did not tell.
+    pub(crate) async fn words_of_their_own(&self, all: &[Element], boxes: &[Vec<ObjRef>]) -> Vec<Option<Vec<String>>> {
+        let Ok(conn) = self.connection().await else { return vec![None; all.len()] };
+        let own = |i: usize| {
+            let others = |obj: &ObjRef| boxes.iter().enumerate().any(|(other, above)| other != i && above.contains(obj));
+            boxes[i].iter().take_while(|obj| !others(obj)).last().cloned()
+        };
+        let mut words = Vec::new();
+        for (i, element) in all.iter().enumerate() {
+            words.push(match own(i) {
+                Some(own) => tokio::time::timeout(AROUND_TIMEOUT, texts_below(&conn, vec![own], &element.obj)).await.ok().map(|(words, _)| words),
+                None => None,
+            });
+        }
+        words
+    }
+
     /// Whether an element is part of a page. The list of a scene may have missed the page it is in, some
     /// frames down, so what is not known to be in one has to prove that it is not.
     pub async fn in_page(&self, element: &Element) -> bool {
@@ -2046,6 +2072,21 @@ async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
 
 async fn attributes(conn: &zbus::Connection, obj: &ObjRef) -> Option<HashMap<String, String>> {
     call(conn, obj, ACCESSIBLE, "GetAttributes", &()).await?.body().deserialize().ok()
+}
+
+/// What an object is in, from the inside out, without the `frame` itself. `None` when that is not told all the way up.
+async fn boxes_above(conn: &zbus::Connection, element: &ObjRef, frame: &ObjRef) -> Option<Vec<ObjRef>> {
+    let mut above = Vec::new();
+    let mut below = element.clone();
+    while above.len() < 60 {
+        let up = parent(conn, &below).await?;
+        if up == *frame {
+            return Some(above);
+        }
+        above.push(up.clone());
+        below = up;
+    }
+    None
 }
 
 async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surroundings> {
