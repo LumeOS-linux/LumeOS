@@ -3962,7 +3962,7 @@ pub(crate) async fn start_prompt_turn(
 ) -> DaemonReply {
     let entered = Instant::now();
     let asked = crate::accept::request();
-    let (turn, stops, was_asked, since) = {
+    let (turn, stops, was_asked, since, prompt, is_other) = {
         let mut st = shared.lock().await;
         let since = match &asked {
             Some(asked) => asked.at,
@@ -3979,6 +3979,9 @@ pub(crate) async fn start_prompt_turn(
             return DaemonReply::ok_status(st.status.clone());
         }
         let was_asked = st.confirm.is_open();
+        // "O menu", when the Dive had asked whether that or a file: it is the request of before, and no file.
+        let other = st.name_asked.other(&prompt, Instant::now());
+        let (prompt, is_other) = (other.clone().unwrap_or(prompt), other.is_some());
         // The one before, when it did not end.
         tell_times(&mut st, End::Replaced);
         let engine = st.config.engine.answering().0;
@@ -4021,7 +4024,7 @@ pub(crate) async fn start_prompt_turn(
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, st.stops, was_asked, since)
+        (st.turns, st.stops, was_asked, since, prompt, is_other)
     };
     open_comp_turn(shared, turn, since).await;
     {
@@ -4039,6 +4042,9 @@ pub(crate) async fn start_prompt_turn(
         Some(waiting) => waiting.request(shared, &prompt).await,
         None => None,
     };
+    // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else. A search for what only
+    // may be a name is over before the windows are read, and a stop in the middle of it is seen below.
+    let named = if is_other { None } else { crate::named::asked(shared, &prompt).await };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let mut focus_read = refresh_windows(shared).await;
@@ -4083,10 +4089,9 @@ pub(crate) async fn start_prompt_turn(
             st.looked_under = st.looked.clone().or_else(|| crate::brake::menu_owner(&st.wm_state).map(|w| w.id.clone()));
         }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
-        // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else.
         let reflex = matches!(route, RouteDecision::Reflex(_));
         if st.acts_on_windows()
-            && let Some(request) = crate::named::request(&prompt).or_else(|| answer.filter(|_| !reflex))
+            && let Some(request) = named.or_else(|| answer.filter(|_| !reflex))
         {
             st.status.phase = DivePhase::Acting;
             st.broadcast_status();
@@ -19278,8 +19283,8 @@ sys.stdin.read()
                     all
                 }).unwrap()
             };
-            // Any keys held together: the lines above stand for what they did, and Files is not in front here.
-            let n = r#"{"type":"key","keys":["shift","Tab"]}"#;
+            // Any one key: the lines above stand for what the steps did, and Files, which takes Ctrl+Shift+N, is not in front here.
+            let n = r#"{"type":"key","key":"Tab"}"#;
             let name = r#"{"type":"type_text","text":"Viagem"}"#;
             let enter = r#"{"type":"key","keys":["Return"]}"#;
             let plan = |steps: &[&str]| format!(r#"{{"ops":[{}]}}"#, steps.join(","));
