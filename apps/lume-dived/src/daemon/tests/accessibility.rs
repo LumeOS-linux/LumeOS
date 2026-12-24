@@ -388,8 +388,8 @@ async fn a_browser_that_opened_before_the_dive_is_told_once_and_only_when_openin
         assert_eq!(looks_and_ends(&shared).await, "Pronto.", "{name}: once");
         assert_eq!(DESCRIBES_ASKED.get(), 1, "{name}");
     }
-    // one that opened later, an app of Electron, and one that is no browser: another reason, and nothing is asked
-    for (name, app, old) in [("new", "google-chrome", false), ("code", "code", true), ("vesktop", "vesktop", true), ("calc", "lume-calc", true)] {
+    // an app of Electron, and one that is no browser: another reason, and nothing is asked
+    for (name, app, old) in [("code", "code", true), ("vesktop", "vesktop", true), ("calc", "lume-calc", true)] {
         let shared = browser(&format!("blind-{name}"), app, old, no_tree).await;
         assert_eq!((looks_and_ends(&shared).await.as_str(), DESCRIBES_ASKED.get()), ("Pronto.", 0), "{name}");
     }
@@ -411,4 +411,126 @@ async fn a_browser_that_opened_before_the_dive_is_told_once_and_only_when_openin
     assert_eq!(a11y::tell_blind(&mut shared.lock().await.a11y_blind, Some("1")), None);
     assert_eq!(looks_and_ends(&shared).await, SAID);
     (DESCRIBES.set(None), crate::actions::tests::describe_screen(None));
+}
+
+/// How a browser was opened, with `with` after its name.
+fn opened(exe: &str, with: &str) {
+    let command = format!("{exe}\0{with}\0https://secret.example/?token=1\0");
+    a11y::tests::OPENED.set(Some((Some(command.into_bytes()), Some(exe.into()))));
+}
+
+const CHROME: &str = "/opt/google/chrome/chrome";
+
+/// The two ways in which a browser says nothing: without a tree, and with an empty one.
+fn without_a_tree(w: &WmWindow) -> Scene {
+    let mut scene = Scene::empty(1, Some(w), "'x' exposes no accessibility tree");
+    scene.no_tree = true;
+    scene
+}
+
+fn with_an_empty_one(w: &WmWindow) -> Scene {
+    Scene::empty(1, Some(w), "tree has no interactive elements")
+}
+
+/// It opened after the Dive, and only its own command tells what is missing.
+#[tokio::test]
+async fn a_browser_without_the_option_is_told_the_line_and_the_file() {
+    const SAID: &str = "Pronto.\nNão consigo ler as páginas do Chrome, porque ele abriu sem a opção que me mostra os botões. Acrescente a linha --force-renderer-accessibility=basic ao arquivo ~/.config/chrome-flags.conf. Depois encerre o Chrome por completo (menu do Chrome > Sair) e abra de novo.";
+    DESCRIBES.set(Some(Some(false)));
+    for (name, says) in [("none", without_a_tree as fn(&WmWindow) -> Scene), ("empty", with_an_empty_one)] {
+        opened(CHROME, "--ozone-platform=wayland");
+        let shared = browser(&format!("option-{name}"), "google-chrome", false, says).await;
+        assert_eq!(looks_and_ends(&shared).await, SAID, "{name}");
+        assert_eq!(looks_and_ends(&shared).await, "Pronto.", "{name}: once");
+        // the other way of saying nothing is no news either
+        for then in [with_an_empty_one, without_a_tree] {
+            let window = shared.lock().await.wm_state.windows[0].clone();
+            crate::actions::tests::describe_screen(Some(then(&window)));
+            assert_eq!(looks_and_ends(&shared).await, "Pronto.", "{name}: from one to the other");
+        }
+        // but a click was refused for it
+        a11y::refused(&shared, "1").await;
+        assert_eq!(looks_and_ends(&shared).await, SAID, "{name}: refused");
+        // with the option it is something else, and nothing is said of a cause
+        for option in ["--force-renderer-accessibility", "--force-renderer-accessibility=basic", "--force-renderer-accessibility=complete"] {
+            for old in [false, true] {
+                opened(CHROME, option);
+                let shared = browser(&format!("has-{name}"), "google-chrome", old, says).await;
+                assert_eq!(looks_and_ends(&shared).await, "Pronto.", "{name} {option}");
+                a11y::refused(&shared, "1").await;
+                assert_eq!(looks_and_ends(&shared).await, "Pronto.", "{name} {option}: refused");
+            }
+        }
+        // nobody can read how it was opened
+        a11y::tests::OPENED.set(Some((None, Some(CHROME.into()))));
+        let shared = browser(&format!("untold-{name}"), "google-chrome", false, says).await;
+        assert_eq!(looks_and_ends(&shared).await, "Pronto.\nNão consigo ler a página do Chrome.", "{name}");
+        // no file is made up
+        opened("/usr/lib/opera/opera", "--x");
+        let shared = browser(&format!("opera-{name}"), "opera", false, says).await;
+        let said = looks_and_ends(&shared).await;
+        assert!(said.ends_with("e não sei em que arquivo isso fica neste Opera.") && !said.contains(".conf") && !said.contains("secret"), "{said}");
+    }
+    (DESCRIBES.set(None), a11y::tests::OPENED.set(None), crate::actions::tests::describe_screen(None));
+}
+
+/// It has a page, or it is only slow: whoever reads that something is missing would look for it in vain.
+#[tokio::test]
+async fn a_browser_that_says_anything_is_not_told_to_be_without_the_option() {
+    DESCRIBES.set(Some(Some(false)));
+    opened(CHROME, "--x");
+    let drawing = |w: &WmWindow| {
+        let mut scene = with_an_empty_one(w);
+        scene.has_page = true;
+        scene
+    };
+    let arrives = |w: &WmWindow| {
+        let mut scene = with_an_empty_one(w);
+        scene.loading = true;
+        scene
+    };
+    let slow = |w: &WmWindow| Scene::empty(1, Some(w), "accessibility query timed out");
+    for (name, says) in [("drawing", &drawing as &dyn Fn(&WmWindow) -> Scene), ("arrives", &arrives), ("slow", &slow)] {
+        let shared = browser(&format!("says-{name}"), "google-chrome", false, says).await;
+        assert_eq!(looks_and_ends(&shared).await, "Pronto.", "{name}");
+        assert!(shared.lock().await.a11y_blind.is_empty(), "{name}");
+    }
+    // the page came while it was waited for
+    let shared = browser("comes-late", "google-chrome", false, with_an_empty_one).await;
+    crate::actions::refresh_scene(&shared, "test").await;
+    let window = shared.lock().await.wm_state.windows[0].clone();
+    crate::actions::tests::describe_screen(Some(drawing(&window)));
+    a11y::refused(&shared, "1").await;
+    assert!(shared.lock().await.a11y_blind.is_empty());
+    (DESCRIBES.set(None), a11y::tests::OPENED.set(None), crate::actions::tests::describe_screen(None));
+}
+
+/// No click goes by a guess, whichever way it says nothing, nor from one to the other, and the user reads what is missing.
+#[tokio::test]
+async fn a_click_by_a_guess_stays_in_where_the_browser_says_nothing() {
+    DESCRIBES.set(Some(Some(false)));
+    opened(CHROME, "--x");
+    for (name, first, then) in [
+        ("none", without_a_tree as fn(&WmWindow) -> Scene, without_a_tree as fn(&WmWindow) -> Scene), ("empty", with_an_empty_one, with_an_empty_one), ("turns", with_an_empty_one, without_a_tree),
+    ] {
+        let now = alone("1", "google-chrome", PLACE);
+        let (sock, seen) = fake_comp_showing(&format!("guess-{name}"), "ok", vec![Some(now.clone())]);
+        let shared = acting(&sock);
+        {
+            let mut st = shared.lock().await;
+            st.a11y_since = crate::peer::began(now.windows[0].pid);
+            st.wm_state = now.clone();
+        }
+        crate::actions::tests::describe_screen(Some(first(&now.windows[0])));
+        crate::actions::refresh_scene(&shared, "test").await;
+        crate::actions::tests::describe_screen(Some(then(&now.windows[0])));
+        let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 5, "y": 5, "name": "Esportes" })], reason: None, coord_space: Some("global".into()) };
+        let reply = dispatch_request(click, &shared).await;
+        let pressed = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().unwrap().clone()).filter(|op| op["type"] != "pointer_move_abs").count();
+        assert_eq!(pressed, 0, "{name}");
+        assert!(format!("{reply:?}").contains("cannot see the buttons there"), "{name}: {reply:?}");
+        let said = a11y::tell_blind(&mut shared.lock().await.a11y_blind, Some("1")).expect(name);
+        assert!(said.contains("~/.config/chrome-flags.conf"), "{name}: {said}");
+    }
+    (DESCRIBES.set(None), a11y::tests::OPENED.set(None), crate::actions::tests::describe_screen(None));
 }

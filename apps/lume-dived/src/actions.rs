@@ -854,7 +854,7 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
         .or_else(|| wm.windows.iter().find(|w| w.focused))
 }
 
-async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
+pub(crate) async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
     refresh_windows(shared).await;
     shared.lock().await.wm_state.clone()
 }
@@ -909,7 +909,7 @@ pub async fn refresh_scene(shared: &Arc<Mutex<SharedState>>, trigger: &str) -> A
 
 async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
     let scene = scene_of(shared, wm).await;
-    crate::a11y::came_too_early(shared, wm, &scene).await;
+    crate::a11y::finds_blind(shared, wm, &scene).await;
     scene
 }
 
@@ -924,7 +924,7 @@ pub(crate) async fn has_a_menu_open(shared: &Arc<Mutex<SharedState>>, id: &str) 
     focused_window(&wm).is_some_and(|w| w.id == id) && read_scene(shared, &wm).await.menu_open()
 }
 
-async fn scene_of(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+pub(crate) async fn scene_of(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
     #[cfg(test)]
     if let Some(screen) = tests::screen() {
         return screen;
@@ -3468,11 +3468,16 @@ fn shows_pages(w: &WmWindow, scene: &Scene) -> bool {
     is_browser(&w.app_id) || scene.is_web() || is_chromium(w) || !scene.describes_itself() && std::fs::read_link(format!("/proc/{}/exe", w.pid)).is_err()
 }
 
+/// Whether the app has no tree, or one without a page and with nothing in it that can be operated.
+pub(crate) fn tells_nothing(scene: &Scene) -> bool {
+    !scene.has_page && matches!(Keyboard::of(scene), Keyboard::Untold)
+}
+
 /// Whether a window says nothing of what is in it: it has no tree, or an empty one, or, where it shows pages, only the
 /// bars around the page. Not one of a program with a rule of its own.
 pub(crate) fn hides_its_page(front: &WmWindow, scene: &Scene) -> bool {
     let bars_only = || !scene.elements.is_empty() && !scene.elements.iter().any(|e| e.page.is_some()) && shows_pages(front, scene);
-    scene.window_id == front.id && !scene.has_page && (matches!(Keyboard::of(scene), Keyboard::Untold) || bars_only()) && !has_rule(front)
+    scene.window_id == front.id && (tells_nothing(scene) || !scene.has_page && bars_only()) && !has_rule(front)
 }
 
 /// How long a page gets that may only be slow, once in a request. The tree of a browser that has just opened was
@@ -3522,7 +3527,8 @@ fn was_open_before(pid: u32) -> bool {
 }
 
 /// The refusal of a click, an Enter or a Space in `front`.
-fn no_page(front: &WmWindow) -> String {
+async fn no_page(shared: &Arc<Mutex<SharedState>>, front: &WmWindow) -> String {
+    crate::a11y::refused(shared, &front.id).await;
     format!("{NO_PAGE}. {}", why_hidden(front))
 }
 
@@ -3692,7 +3698,11 @@ async fn hidden_now(shared: &Arc<Mutex<SharedState>>, window: &str) -> Option<&'
     let front = focused_window(&wm).filter(|front| front.id == window)?;
     let scene = read_scene(shared, &wm).await;
     let scene = wait_for_page(shared, &wm, front, scene).await;
-    keys_are_blind(front, &scene).then(|| why_hidden(front))
+    if !keys_are_blind(front, &scene) {
+        return None;
+    }
+    crate::a11y::refused(shared, window).await;
+    Some(why_hidden(front))
 }
 
 /// What the tree says has the keyboard is known, such as the address bar.
@@ -3938,7 +3948,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let hides = hides_its_page(front, &scene);
     let presses_by_key = ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if has_enter(keys) || key_names(keys).is_some_and(|names| names.iter().any(|name| name == "space"))));
     if presses_by_key && keys_are_blind(front, &scene) {
-        return Err(no_page(front));
+        return Err(no_page(shared, front).await);
     }
     let around = Around {
         app_id: &front.app_id,
@@ -4063,7 +4073,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let right = matches!(op, DiveInputOp::PointerClick { button: DiveMouseButton::Right, .. });
                 let Some(element) = element else {
                     if hides {
-                        return Err(no_page(front));
+                        return Err(no_page(shared, front).await);
                     }
                     // Only the request and what the model calls it tell which entry it is.
                     if in_menu && risk::is_clear_entry(&around) {

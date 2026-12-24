@@ -236,58 +236,158 @@ fn chromium(app_id: &str) -> Option<&'static str> {
     own.or_else(|| NAMES.iter().find(|(id, _)| app == *id || app.starts_with(&format!("{id}-")) || app.ends_with(&format!(".{id}"))).map(|(_, name)| *name))
 }
 
-/// What the user is told of a browser that opened before accessibility was on. Once for each window.
+/// The option with which a browser describes its pages whatever it finds in the session.
+const OPTION: &str = "--force-renderer-accessibility";
+
+/// Why a browser says nothing of its pages, as far as it is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// It opened before accessibility was on.
+    Before,
+    /// It opened without [`OPTION`], which goes in this file, where one is known that it reads.
+    Without(Option<&'static str>),
+    Untold,
+}
+
+/// What the user is told of a browser without a tree, or with an empty one. Once for each window, and again when a click was
+/// refused for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Blind {
     /// Its tree may still come, or the title was changing.
     Waits,
-    Sure(&'static str),
-    Told,
+    Sure(&'static str, Why),
+    Told(&'static str, Why),
+    /// It has the option, so what is wrong is something else.
+    HasIt,
 }
 
-/// Browsers without a tree, by window.
+/// Browsers that say nothing, by window.
 pub(crate) type Blinds = HashMap<String, Blind>;
 
 /// A page may only be arriving: what has no tree is asked once more after this.
 const TREE_WITHIN: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_millis(2500) };
 
-/// Whether the window in front is of a browser that opened before accessibility was on, and says nothing for that. A
-/// window with a tree costs no question, and nobody waits for the answer.
-pub(crate) async fn came_too_early(shared: &Arc<Mutex<SharedState>>, wm: &WmState, scene: &Scene) {
-    if !scene.is_blind() {
+/// Whether the command that a browser was opened with, as `/proc` has it, holds [`OPTION`]. `None`: it does not say, or is of
+/// one of the processes that a browser starts. There may be addresses in it, so nothing of it goes anywhere else.
+fn has_option(command: &[u8]) -> Option<bool> {
+    let mut words = command.split(|byte| *byte == 0).filter(|word| !word.is_empty()).peekable();
+    words.peek()?;
+    let mut has = false;
+    for word in words {
+        // Some rewrite it into one line, where nothing tells an option from an address.
+        if word.starts_with(b"--type=") || word.windows(3).any(|part| part == b" --") {
+            return None;
+        }
+        has |= word.strip_prefix(OPTION.as_bytes()).is_some_and(|rest| rest.is_empty() || rest[0] == b'=');
+    }
+    Some(has)
+}
+
+/// The file with the options of the user that the program at `exe` is opened with, in `~/.config`. Read in the packages of Arch
+/// and of the AUR. The one of Opera reads none, and what comes as a Flatpak is elsewhere.
+fn options_of(exe: &Path) -> Option<&'static str> {
+    match exe.parent()?.to_str()? {
+        "/opt/google/chrome" => Some("chrome-flags.conf"),
+        "/usr/lib/chromium" => Some("chromium-flags.conf"),
+        "/opt/brave-bin" => Some("brave-flags.conf"),
+        "/opt/microsoft/msedge" => Some("microsoft-edge-stable-flags.conf"),
+        // without "flags"
+        "/opt/vivaldi" => Some("vivaldi-stable.conf"),
+        _ => None,
+    }
+}
+
+/// Why the browser of this process says nothing, by how it was opened. `None`: it has the option.
+fn why(pid: u32) -> Option<Why> {
+    let (command, exe) = (fs::read(format!("/proc/{pid}/cmdline")).ok(), peer::exe_of(pid));
+    #[cfg(test)]
+    let (command, exe) = tests::OPENED.with_borrow(Clone::clone).unwrap_or((command, exe));
+    match command.as_deref().and_then(has_option) {
+        Some(true) => None,
+        Some(false) => Some(Why::Without(exe.as_deref().and_then(options_of))),
+        None => Some(Why::Untold),
+    }
+}
+
+/// Whether the window in front is of a browser that has no tree, or an empty one, and why. One that says anything costs no
+/// question, and nobody waits for the answer.
+pub(crate) async fn finds_blind(shared: &Arc<Mutex<SharedState>>, wm: &WmState, scene: &Scene) {
+    if !says_nothing(scene) {
         return;
     }
     let Some(browser) = chromium(&scene.app_id) else { return };
     let Some(pid) = wm.windows.iter().find(|w| w.id == scene.window_id).map(|w| w.pid).filter(|pid| *pid != 0) else { return };
-    let client = {
+    let (client, before) = {
         let mut st = shared.lock().await;
-        if st.a11y_blind.contains_key(&scene.window_id) || !st.a11y_since.is_some_and(|since| peer::began(pid).is_some_and(|began| began < since)) {
-            return;
-        }
+        let Some(since) = st.a11y_since.filter(|_| !st.a11y_blind.contains_key(&scene.window_id)) else { return };
         st.a11y_blind.insert(scene.window_id.clone(), Blind::Waits);
-        st.scene_client.clone()
+        (st.scene_client.clone(), peer::began(pid).is_some_and(|began| began < since))
     };
-    let (shared, id) = (Arc::clone(shared), scene.window_id.clone());
+    let (shared, id, had_tree) = (Arc::clone(shared), scene.window_id.clone(), !scene.is_blind());
     tokio::spawn(async move {
         tokio::time::sleep(TREE_WITHIN).await;
-        let blind = client.describes_itself(pid).await == Some(false);
+        // An empty tree is no news of the process: the window is read again.
+        let blind = if had_tree { is_still_empty(&shared, &id).await } else { client.describes_itself(pid).await == Some(false) };
+        let found = blind.then(|| why(pid).map(|why| if before { Why::Before } else { why }));
         let mut st = shared.lock().await;
-        if blind {
-            trace::emit("a11y.blind", json!({ "browser": browser }));
-            st.a11y_blind.insert(id, Blind::Sure(browser));
-        } else {
-            // The next look without a tree asks again.
-            st.a11y_blind.remove(&id);
+        match found {
+            Some(why) => {
+                trace::emit("a11y.blind", json!({ "browser": browser, "why": why.map(|why| format!("{why:?}")) }));
+                st.a11y_blind.insert(id, why.map_or(Blind::HasIt, |why| Blind::Sure(browser, why)));
+            }
+            // The next look that finds nothing asks again.
+            None => _ = st.a11y_blind.remove(&id),
         }
     });
+}
+
+fn says_nothing(scene: &Scene) -> bool {
+    !scene.loading && crate::actions::tells_nothing(scene)
+}
+
+async fn is_still_empty(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
+    let wm = crate::actions::fresh_wm(shared).await;
+    if crate::daemon::in_front(&wm).is_none_or(|front| front.id != id) {
+        return false;
+    }
+    let scene = crate::actions::scene_of(shared, &wm).await;
+    says_nothing(&scene)
+}
+
+/// A click or a key was refused because `window` says nothing: what brings its buttons back is told at the end of this request,
+/// also when it was told before. What is being found out is waited for.
+pub(crate) async fn refused(shared: &Arc<Mutex<SharedState>>, window: &str) {
+    let by = tokio::time::Instant::now() + TREE_WITHIN * 2;
+    loop {
+        {
+            let mut st = shared.lock().await;
+            match st.a11y_blind.get_mut(window) {
+                Some(Blind::Waits) if tokio::time::Instant::now() < by => {}
+                Some(blind) => {
+                    if let Blind::Told(browser, why @ Why::Without(_)) = *blind {
+                        *blind = Blind::Sure(browser, why);
+                    }
+                    return;
+                }
+                None => return,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The line about it for the end of a request, the first time.
 pub(crate) fn tell_blind(blind: &mut Blinds, front: Option<&str>) -> Option<String> {
     let state = blind.get_mut(front?)?;
-    let Blind::Sure(browser) = *state else { return None };
-    *state = Blind::Told;
-    Some(format!("O {browser} abriu antes de mim, e não consigo ler a página. Encerre-o por completo (menu do {browser} > Sair) e abra de novo."))
+    let Blind::Sure(browser, why) = *state else { return None };
+    *state = Blind::Told(browser, why);
+    let without = format!("Não consigo ler as páginas do {browser}, porque ele abriu sem a opção que me mostra os botões.");
+    Some(match why {
+        Why::Before => format!("O {browser} abriu antes de mim, e não consigo ler a página. Encerre-o por completo (menu do {browser} > Sair) e abra de novo."),
+        Why::Without(Some(file)) => format!("{without} Acrescente a linha {OPTION}=basic ao arquivo ~/.config/{file}. Depois encerre o {browser} por completo (menu do {browser} > Sair) e abra de novo."),
+        Why::Without(None) => format!("{without} Ele precisa abrir com {OPTION}=basic, e não sei em que arquivo isso fica neste {browser}."),
+        Why::Untold => format!("Não consigo ler a página do {browser}."),
+    })
 }
 
 /// Whether it stands on the disk.
@@ -399,7 +499,9 @@ async fn take_back(shared: &Arc<Mutex<SharedState>>) -> Option<Accessibility> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{State, chromium};
+    use std::path::{Path, PathBuf};
+
+    use super::{State, chromium, has_option, options_of};
 
     #[test]
     fn only_a_browser_that_opens_again_with_a_tree_is_one() {
@@ -415,7 +517,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn the_command_of_a_browser_only_tells_whether_it_has_the_option() {
+        for (command, has) in [
+            (&b"/opt/google/chrome/chrome\0"[..], Some(false)),
+            (b"/opt/google/chrome/chrome\0--force-renderer-accessibility\0", Some(true)),
+            (b"chromium\0--force-renderer-accessibility=basic\0https://a.com\0", Some(true)),
+            // another option, and an address
+            (b"chromium\0--force-renderer-accessibility-x\0", Some(false)),
+            (b"chromium\0https://a.com/?q=--force-renderer-accessibility\0", Some(false)),
+            // a process of a page, and one that says nothing
+            (b"chromium\0--type=renderer\0--force-renderer-accessibility\0", None),
+            (b"chromium --type=renderer --x\0", None),
+            (b"", None),
+            (b"\0", None),
+        ] {
+            assert_eq!(has_option(command), has, "{}", String::from_utf8_lossy(command));
+        }
+    }
+
+    #[test]
+    fn a_file_is_told_only_for_the_program_that_reads_it() {
+        for (exe, file) in [
+            ("/opt/google/chrome/chrome", Some("chrome-flags.conf")), ("/usr/lib/chromium/chromium", Some("chromium-flags.conf")), ("/opt/brave-bin/brave", Some("brave-flags.conf")),
+            ("/opt/microsoft/msedge/msedge", Some("microsoft-edge-stable-flags.conf")), ("/opt/vivaldi/vivaldi-bin", Some("vivaldi-stable.conf")),
+            ("/usr/lib/opera/opera", None), ("/app/chromium/chromium", None), ("/opt/google/chrome-beta/chrome", None), ("/home/a/chromium", None),
+        ] {
+            assert_eq!(options_of(Path::new(exe)), file, "{exe}");
+        }
+    }
+
+    /// The command and the program of a browser. `None` for what cannot be read.
+    type Opened = (Option<Vec<u8>>, Option<PathBuf>);
+
     thread_local! {
+        /// How the browser of a test was opened. `None`: as its process says.
+        pub(crate) static OPENED: std::cell::RefCell<Option<Opened>> = const { std::cell::RefCell::new(None) };
         /// The accessibility of the session of a test. `None`: nobody answers.
         pub(crate) static NOW: std::cell::Cell<Option<State>> = const { std::cell::Cell::new(None) };
         /// `None`: the settings do not say.
