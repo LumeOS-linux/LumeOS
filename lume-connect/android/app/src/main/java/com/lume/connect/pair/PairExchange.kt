@@ -19,6 +19,7 @@ class PairExchange internal constructor(
     private val clock: () -> Long,
     /** The person can see the screen and touch it. */
     private val unlocked: () -> Boolean,
+    private val tell: (String) -> Unit = {},
 ) {
     enum class Phase {
         NOTHING,
@@ -170,14 +171,20 @@ class PairExchange internal constructor(
         val prove = r?.agreed?.key?.forUse(PairFormat.Use.PROVE) ?: record.forUse(PairFormat.Use.PROVE) ?: return no("no_key")
         val ends = PairFormat.Ends(pc, device)
         if (!PairFormat.verifyProof(prove, PairFormat.Side.PC, ends, mine, theirs, proof)) {
-            // Of what is being agreed: it went wrong, and is nobody else's key.
-            if (r != null) return no("bad_proof")
+            if (r != null) {
+                // Both said the same code, and the keys differ: as with codes that do.
+                record.close()
+                end(Phase.DIFFERENT)
+                return no("bad_proof")
+            }
             foreign = true
             show()
             return no("other_key")
         }
         if (r != null) {
-            if (runCatching { record.keep(r.device, r.agreed!!.key) }.isFailure) {
+            val kept = runCatching { record.keep(r.device, r.agreed!!.key) }
+            if (kept.isFailure) {
+                tell("the key was not kept: ${kept.exceptionOrNull()}")
                 end(Phase.FAILED)
                 return no("not_kept")
             }

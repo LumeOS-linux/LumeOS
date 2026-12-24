@@ -246,6 +246,29 @@ class PairRecordTest {
     }
 
     @Test
+    fun aMarkLeftByTheAppOfBeforeStillLetsAKeyIn() {
+        store.create()
+        val left = store.key!!
+        val r = start()
+        assertStands(Standing.CLOSED, r)
+        assertFalse(decided.exists())
+        r.keep("s22", PairFormat.PairKey(ByteArray(32) { 7 }))
+        assertStands(Standing.KEYED, r)
+        assertTrue(decided.exists())
+        assertFalse("sealed by one of its own", left.contentEquals(store.key!!))
+        r.close()
+        assertStands(Standing.CLOSED, r)
+    }
+
+    @Test
+    fun aKeyIsKeptWhateverHappensToWhoIsTold() {
+        val r = start()
+        r.onChange = { throw IllegalStateException("busy") }
+        r.keep("s22", PairFormat.PairKey(ByteArray(32) { 7 }))
+        assertStands(Standing.KEYED, r)
+    }
+
+    @Test
     fun aKeyThatWasNotKeptChangesNothing() {
         val r = start()
         assertThrows(IOException::class.java) { r.keep("other", key) }

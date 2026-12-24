@@ -113,6 +113,8 @@ enum Proof {
     NoKey,
     Another,
     NotKept,
+    /// Both said the same code, and the keys differ. It closed.
+    Wrong,
     /// No answer, or one that proves nothing.
     Nothing,
 }
@@ -243,6 +245,11 @@ impl Pairing {
                         return Err(no(DISK));
                     }
                     self.set(device, Phase::Starting, "");
+                }
+                Proof::Wrong => {
+                    let kept = self.close(device);
+                    self.set_sure(device, Phase::Different, kept, true);
+                    return Ok(None);
                 }
                 Proof::Nothing => return Err(no(GONE)),
             }
@@ -417,6 +424,11 @@ impl Pairing {
             Proof::Proven => self.promote(device, &k),
             // It may have it, or not: asked again at the next start.
             Proof::Nothing => self.set(device, Phase::Unfinished, "the cable came out"),
+            // Somebody may be in the middle, whatever the two screens showed.
+            Proof::Wrong => {
+                let kept = self.close(device);
+                self.set_sure(device, Phase::Different, kept, true);
+            }
             p @ (Proof::NoKey | Proof::Another | Proof::NotKept) => {
                 match self.keys.drop_pending(device) {
                     // Without one it had not begun to write; else what it had may be gone.
@@ -496,7 +508,8 @@ impl Pairing {
         let why = |a: &Answer| match a.get("r").map(String::as_str) {
             Some("no_key") => Proof::NoKey,
             Some("other_key") => Proof::Another,
-            Some("not_kept" | "bad_proof") => Proof::NotKept,
+            Some("not_kept") => Proof::NotKept,
+            Some("bad_proof") => Proof::Wrong,
             _ => Proof::Nothing,
         };
         let mut tries = 0;
@@ -676,7 +689,17 @@ impl Phone for Cable {
         for (name, value) in with {
             args.extend(["--extra".into(), format!("{name}:s:{}", hex::encode(value))]);
         }
-        parse_bundle(&self.shell(&args).await?)
+        let said = parse_bundle(&self.shell(&args).await?);
+        // The question and the refusal: neither says anything of the key.
+        match said.as_ref().and_then(|a| a.get("r")) {
+            Some(r) if r == "ok" => {}
+            r => info!(
+                what,
+                refused = r.map_or("no answer", String::as_str),
+                "pairing over the cable"
+            ),
+        }
+        said
     }
 
     async fn show(&self) {
@@ -757,6 +780,8 @@ mod tests {
         /// Does this one and answers no more.
         dies_at: &'static str,
         dead: bool,
+        /// What it says to the proof, instead of looking at it.
+        proves: &'static str,
         shown: u32,
         asked: Vec<&'static str>,
     }
@@ -845,6 +870,7 @@ mod tests {
                     self.challenge = random32().unwrap();
                     say(&[("challenge", hex::encode(self.challenge))])
                 }
+                "prove" if !self.proves.is_empty() => no(self.proves),
                 "prove" => {
                     let new = (self.phase == "confirmed")
                         .then(|| self.made.as_ref().unwrap().0.to_bytes());
@@ -1037,6 +1063,48 @@ mod tests {
         }
         assert_eq!(b.status()["phase"], "compare");
         assert_eq!(b.standing(), Standing::Old);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proof_that_is_wrong_after_both_yeses_closes_and_one_not_kept_does_not() {
+        for (says, phase, standing) in [
+            ("bad_proof", "different", Standing::Closed),
+            ("not_kept", "failed", Standing::Old),
+        ] {
+            // At once, and at the next start after the cable came out.
+            for later in [false, true] {
+                let mut b = Bench::new();
+                let code = b.compare().await;
+                b.app().phase = "confirmed";
+                if later {
+                    b.app().dies_at = "prove";
+                } else {
+                    b.app().proves = says;
+                }
+                assert!(b.p.answer("s22", &code, true).ok);
+                if later {
+                    b.until("unfinished").await;
+                    b.restart();
+                    let mut app = b.app();
+                    (app.dead, app.dies_at, app.proves) = (false, "", says);
+                    (app.phase, app.kept) = ("confirmed", None);
+                    drop(app);
+                    assert!(b.start().await.ok);
+                    if says == "not_kept" {
+                        // It never kept it, and another begins.
+                        b.until("compare").await;
+                        assert_eq!(b.standing(), standing);
+                        continue;
+                    }
+                }
+                b.until(phase).await;
+                assert_eq!(b.standing(), standing, "{says}");
+                assert!(b.keys.pending("s22").is_none());
+                if says == "bad_proof" {
+                    assert_eq!(b.status()["phone_closed"], true);
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

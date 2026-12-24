@@ -129,13 +129,32 @@ class PairExchangeTest {
     fun aProofIsForOneChallengeAndItsOwnSide() {
         val pc = compared()
         x.confirm(pc.code)
-        assertEquals("the device's own does not come back as the computer's", "bad_proof", pc.prove(side = PairFormat.Side.DEVICE)["r"])
+        assertEquals("ok", x.challenge()["r"])
+        assertEquals("bad", x.prove("gr08", "s22", ByteArray(3), ByteArray(32))["r"])
         assertEquals("none", x.prove("gr08", "s22", ByteArray(32), ByteArray(32))["r"])
         assertEquals("ok", x.challenge()["r"])
         now += PairExchange.CHALLENGE_LASTS
         assertEquals("none", x.prove("gr08", "s22", ByteArray(32), ByteArray(32))["r"])
         assertEquals(Standing.OLD, record.standing())
         assertEquals("ok", pc.prove()["r"])
+    }
+
+    @Test
+    fun aWrongProofAfterBothYesesClosesAsDifferentCodesDo() {
+        for (wrong in listOf<(Pc) -> Map<String, String>>(
+            { it.prove(k = PairFormat.PairKey(ByteArray(32))) },
+            // The device's own does not come back as the computer's.
+            { it.prove(side = PairFormat.Side.DEVICE) },
+        )) {
+            start()
+            val pc = compared()
+            x.confirm(pc.code)
+            assertEquals("bad_proof", wrong(pc)["r"])
+            assertEquals(Phase.DIFFERENT, x.view.value.phase)
+            assertEquals(Standing.CLOSED, record.standing())
+            assertFalse(x.running())
+            assertEquals("no_key", pc.prove()["r"])
+        }
     }
 
     @Test

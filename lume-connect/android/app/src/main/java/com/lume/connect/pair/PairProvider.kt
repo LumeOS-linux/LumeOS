@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import com.lume.connect.BuildConfig
 import com.lume.connect.connection.LumeSettings
 
@@ -32,6 +33,8 @@ class PairProvider : ContentProvider() {
         val token = Binder.clearCallingIdentity()
         try {
             val said = if (!onCable(c)) mapOf("r" to "no_cable") else answer(of(c), LumeSettings(c).load().deviceId, method, extras)
+            // What was asked and the refusal: neither says anything of the key.
+            if (said["r"] != "ok") Log.w(TAG, "$method: ${said["r"]}")
             return Bundle().apply { said.forEach { (k, v) -> putString(k, v) } }
         } finally {
             Binder.restoreCallingIdentity(token)
@@ -69,13 +72,14 @@ class PairProvider : ContentProvider() {
     override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
 
     companion object {
+        private const val TAG = "LumePair"
         private var one: PairExchange? = null
 
         @Synchronized
         fun of(context: Context): PairExchange = one ?: run {
             val c = context.applicationContext ?: context
             val guard = c.getSystemService(KeyguardManager::class.java)
-            PairExchange(PairRecord.of(c), SystemClock::elapsedRealtime) { !guard.isKeyguardLocked }.also { one = it }
+            PairExchange(PairRecord.of(c), SystemClock::elapsedRealtime, { !guard.isKeyguardLocked }, { Log.e(TAG, it) }).also { one = it }
         }
     }
 }

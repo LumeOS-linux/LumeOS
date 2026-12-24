@@ -92,13 +92,21 @@ class PairRecord internal constructor(
         current()
         val now = facts()
         if (now.id != device) throw IOException("agreed as another device")
-        if (!decided.exists()) throw IOException("not decided yet")
-        // The one of before is gone: what it sealed does not open any more, and is written over.
-        if (!mark.exists()) mark.create()
+        if (!decided.exists()) {
+            if (!runCatching { mark.exists() }.getOrDefault(false)) throw IOException("not decided yet")
+            // Android may leave a mark behind when the app is uninstalled. With it this one is
+            // closed for good already, so that is what is written, and the mark is made anew.
+            sayDecided()
+            mark.create()
+        } else if (!mark.exists()) {
+            // The one of before is gone: what it sealed does not open any more, and is written over.
+            mark.create()
+        }
         val next = Kept(now.id, digest(now.token), key)
         write(next)
         kept = next
-        onChange()
+        // Kept already: who is told must not make it look as if it were not.
+        runCatching { onChange() }.onFailure { tell("the key is kept, and somebody was not told: $it") }
     }
 
     /** Closes at once, its key with it. A missing record is a closed one. */
@@ -128,11 +136,15 @@ class PairRecord internal constructor(
     }
 
     private fun decide(now: Facts): Kept? {
-        FileOutputStream(decided).use { it.fd.sync() }
-        syncFolder()
+        sayDecided()
         mark.create()
         if (now.token.isBlank() || !now.updated) return null
         return Kept(now.id, digest(now.token), null).also(::write)
+    }
+
+    private fun sayDecided() {
+        FileOutputStream(decided).use { it.fd.sync() }
+        syncFolder()
     }
 
     private fun read(): Kept? {
