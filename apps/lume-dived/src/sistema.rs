@@ -1165,7 +1165,7 @@ mod tests {
         }
         // A Dive that is off does nothing here either.
         shared.lock().await.config.enabled = false;
-        assert!(!now(&shared, &["fechar", "firefox"]).await.is_err());
+        assert!(now(&shared, &["fechar", "firefox"]).await.is_err());
         assert!(!seen.lock().unwrap().iter().any(|op| op["op"] == "action"));
     }
 }
