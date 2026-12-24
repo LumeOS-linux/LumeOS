@@ -427,6 +427,10 @@ impl App {
         if alt {
             return if named(Named::Enter) { self.update(Message::Props(props::Message::Toggle)) } else { Task::none() };
         }
+        // Under the menu these are its own, or nothing: the image stays.
+        if self.menu_open && under_menu(&key) {
+            return Task::none();
+        }
         if named(Named::ArrowLeft) || named(Named::PageUp) {
             self.update(Message::Prev)
         } else if named(Named::ArrowRight) || named(Named::PageDown) {
@@ -462,6 +466,12 @@ impl App {
             Task::none()
         }
     }
+}
+
+/// The keys that go about a menu: not the image's while one is open.
+fn under_menu(key: &Key) -> bool {
+    use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Enter, Home, PageDown, PageUp};
+    matches!(key, Key::Named(ArrowDown | ArrowLeft | ArrowRight | ArrowUp | End | Enter | Home | PageDown | PageUp))
 }
 
 /// The texture for a decoded image, at most `MAX_TEX` on its long edge.

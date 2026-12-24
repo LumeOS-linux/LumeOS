@@ -37,10 +37,12 @@ enum Role {
 struct Held<'a, M> {
     content: Element<'a, M>,
     role: Role,
+    /// Of a stop: an arrow comes in to it, too, not just Tab.
+    open: bool,
 }
 
 fn held<'a, M: 'a>(content: impl Into<Element<'a, M>>, role: Role) -> Element<'a, M> {
-    Element::new(Held { content: content.into(), role })
+    Element::new(Held { content: content.into(), role, open: false })
 }
 
 /// Everything in `places` as one stop of Tab: it comes in on the one chosen
@@ -57,6 +59,13 @@ fn held<'a, M: 'a>(content: impl Into<Element<'a, M>>, role: Role) -> Element<'a
 /// one chosen, or is outside.
 pub fn stop<'a, M: 'a>(places: impl Into<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
     along(places, Along::Rows, p)
+}
+
+/// The same, of what is open over the rest: with the keyboard on none of its
+/// places an arrow, Home or End brings it to one, the chosen or an end.
+pub(crate) fn open<'a, M: 'a>(places: impl Into<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
+    let role = if p.nevoa { Role::Stop(Along::Rows) } else { Role::Nothing };
+    Element::new(Held { content: places.into(), role, open: true })
 }
 
 pub(crate) fn along<'a, M: 'a>(content: impl Into<Element<'a, M>>, along: Along, p: &Palette) -> Element<'a, M> {
@@ -304,6 +313,18 @@ fn aimed(key: &Key, along: Along, at: usize, count: usize) -> Option<usize> {
     }
 }
 
+/// Where `key` comes in to `count` places, one of them maybe `chosen`; None: it
+/// is not one of these.
+fn entered(key: &Key, along: Along, chosen: Option<usize>, count: usize) -> Option<usize> {
+    let to = aimed(key, along, 0, count)?;
+    let last = count - 1;
+    Some(match key {
+        Key::Named(Named::Home | Named::End) => to,
+        Key::Named(Named::ArrowUp | Named::ArrowLeft) => chosen.unwrap_or(last),
+        _ => chosen.unwrap_or(0),
+    })
+}
+
 /// Which of how many had the keyboard, as last seen.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Had {
@@ -440,6 +461,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Held<'_, M> {
                     self.go(tree, layout, renderer, at);
                     shell.request_redraw();
                 }
+                shell.capture_event();
+                return;
+            }
+            if self.open
+                && survey.focused.is_none()
+                && let Some(at) = entered(key, along, survey.chosen, survey.count)
+            {
+                self.go(tree, layout, renderer, at);
+                shell.request_redraw();
                 shell.capture_event();
                 return;
             }
@@ -943,6 +973,35 @@ mod tests {
         bench.tab(false);
         assert!(bench.key(Named::ArrowDown).1);
         assert_eq!(bench.key(Named::Enter).0, vec![2], "not the one that is off");
+    }
+
+    /// A menu just opened takes the arrows, if it is told to, and then Enter.
+    #[test]
+    fn an_arrow_comes_in_to_a_menu_that_is_open() {
+        use crate::shell::menu;
+        let lines = |chosen: Option<u8>| (0..4).map(|i| menu::item("Line", i).enabled(i != 0).lit(Some(i) == chosen).into()).collect::<Vec<_>>();
+        for (key, chosen, want) in [
+            (Named::ArrowDown, None, 1),
+            (Named::ArrowUp, None, 3),
+            (Named::Home, None, 1),
+            (Named::End, None, 3),
+            (Named::ArrowDown, Some(2), 2),
+            (Named::ArrowUp, Some(2), 2),
+            (Named::End, Some(2), 3),
+        ] {
+            let mut bench = Bench::new(menu::menu(lines(chosen), look()).keys().into(), 600.0);
+            assert_eq!(bench.key(Named::Enter), (vec![], false), "nothing is lit yet");
+            assert!(bench.key(key).1, "{key:?}, {chosen:?}: it stops there");
+            assert_eq!(bench.key(Named::Enter).0, vec![want], "{key:?}, {chosen:?}");
+        }
+        let mut bench = Bench::new(menu::menu(lines(None), look()).keys().into(), 600.0);
+        bench.key(Named::ArrowDown);
+        bench.key(Named::ArrowDown);
+        assert_eq!(bench.key(Named::Enter).0, vec![2], "and goes on from there");
+        assert!(!bench.key(Named::ArrowLeft).1, "not one of these");
+        // One that is not told to leaves them to who is under it.
+        let mut bench = Bench::new(menu::menu(lines(None), look()).into(), 600.0);
+        assert!(!bench.key(Named::ArrowDown).1);
     }
 
     #[test]

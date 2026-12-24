@@ -308,7 +308,7 @@ fn menu_view(app: &App) -> Element<'_, Message> {
     let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, MENU_AT.1) };
     let (wide, right) = menu_in(app.window.width, wide.get(), right);
     // A press on the card stays there; anywhere else closes the menu.
-    let card = widget::mouse_area(menu::menu(lines, app.look).width(wide)).on_press(Message::Nop);
+    let card = widget::mouse_area(menu::menu(lines, app.look).width(wide).keys()).on_press(Message::Nop);
     let at = widget::container(card).padding(Padding { top, right, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
     widget::mouse_area(at.align_x(Alignment::End)).on_press(Message::MenuClose).into()
 }
