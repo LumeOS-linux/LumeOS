@@ -1373,3 +1373,12 @@ async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives(
     }
     assert_eq!(inputs(&seen), 2);
 }
+#[test] fn neg_128() { crate::actions::NEG.set(128); an_entry_is_not_what_is_behind_its_menu() }
+#[test] fn neg_129() { crate::actions::NEG.set(129); an_entry_is_not_what_is_behind_its_menu() }
+#[test] fn neg_133() { crate::actions::NEG.set(133); an_entry_is_known_by_its_name_and_its_place() }
+#[test] fn neg_134() { crate::actions::NEG.set(134); an_entry_is_known_by_its_name_and_its_place() }
+#[test] fn neg_135() { crate::actions::NEG.set(135); a_window_without_the_keyboard_is_no_menu() }
+#[test] fn neg_146() { crate::actions::NEG.set(146); the_button_of_a_box_is_not_the_entry_that_opened_it() }
+#[test] fn neg_146b() { crate::actions::NEG.set(146); an_entry_is_known_by_its_name_and_its_place() }
+#[test] fn neg_147() { crate::actions::NEG.set(147); an_entry_is_known_by_its_name_and_its_place() }
+#[test] fn neg_148() { crate::actions::NEG.set(148); an_entry_is_known_by_its_name_and_its_place() }

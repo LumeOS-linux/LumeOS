@@ -366,7 +366,7 @@ pub fn travel(
 /// only came is a notice, and what only went was one.
 pub(crate) fn is_next_page(before: &[String], now: &[String]) -> bool {
     let without = |a: &[String], b: &[String]| a.iter().any(|part| !b.contains(part));
-    without(before, now) && without(now, before)
+    !crate::actions::neg(160) && (crate::actions::neg(161) || without(before, now)) && without(now, before)
 }
 
 impl Scene {
@@ -546,8 +546,8 @@ impl Scene {
     /// What there is to press and to fill in, which tells a page from the next one under the same title. No link, for
     /// advertisements are, and no digit: a clock and a count go on by themselves.
     pub(crate) fn parts(&self) -> Vec<String> {
-        let named = self.elements.iter().filter(|e| !e.menu && e.role != "link").map(|e| {
-            let name: String = e.name.chars().filter(|c| !c.is_ascii_digit()).collect();
+        let named = self.elements.iter().filter(|e| !e.menu && (e.role != "link" || crate::actions::neg(163))).map(|e| {
+            let name: String = e.name.chars().filter(|c| !c.is_ascii_digit() || crate::actions::neg(162)).collect();
             (e.role, name.trim().to_lowercase())
         });
         let mut parts: Vec<String> = named.filter(|(_, name)| name.chars().any(char::is_alphabetic)).map(|(role, name)| format!("{role} {name}")).collect();

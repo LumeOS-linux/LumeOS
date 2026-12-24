@@ -157,7 +157,7 @@ impl Presses {
         const THINGS: &[&str] = &["pedido", "pedidos", "agenda", "assinatura", "pagamento", "pagamentos", "transferencia", "payment", "order"];
         let name = bare(name);
         let does_something = || {
-            let things = name.split(' ').any(|word| DOES.contains(&word)) && asks_for_a_deed(&name);
+            let things = !neg(109) && name.split(' ').any(|word| DOES.contains(&word)) && asks_for_a_deed(&name);
             things || asks_for_a_deed(&name.split(' ').filter(|word| !THINGS.contains(word)).collect::<Vec<_>>().join(" "))
         };
         let is = |names: &[&str]| names.contains(&name.as_str());
@@ -168,7 +168,7 @@ impl Presses {
         } else if ADDS.iter().any(|begins| format!("{name} ").starts_with(begins)) {
             // "Adicionar e pagar".
             const MONEY: &[&str] = &["saldo", "credito", "creditos", "funds", "credit", "credits"];
-            if asks_for_a_deed(&name) || name.split(' ').any(|word| MONEY.contains(&word)) { Self::Once } else { Self::Adds }
+            if !neg(111) && asks_for_a_deed(&name) || !neg(136) && name.split(' ').any(|word| MONEY.contains(&word)) { Self::Once } else { Self::Adds }
         } else if role == "link" && !name.is_empty() && !is(UNSURE) && !does_something() {
             Self::Leaves
         } else {
@@ -265,12 +265,12 @@ impl TurnGuard {
             && last.intent == intent
             && last.screen == screen
             // The screen it left behind is another page, whose "Next" was not pressed yet.
-            && !last.moved_on
+            && !(last.moved_on && !neg(93))
         {
             // Telling a failure apart matters: "already done" made the assistant announce a
             // search that never happened.
             return Err(match last.error.as_deref() {
-                Some(error) if error.starts_with(GONE) => format!("already done: {error}"),
+                Some(error) if !neg(110) && error.starts_with(GONE) => format!("already done: {error}"),
                 None => "already done: this exact action ran a moment ago and the screen is the same. \
                          Do not repeat it; tell the user what was done"
                     .into(),
@@ -705,7 +705,7 @@ impl Hand {
 
     fn aims(&mut self, at: &Target, right: bool, aimed: &Aimed, wm: &WmState, scene: Option<&Scene>) {
         // No window has the keyboard for other reasons too, and lume-comp knows of the menus of GTK and Qt.
-        let open = aimed.in_menu && (wm.popup_window != Some(None) || scene.is_some_and(Scene::menu_open));
+        let open = !neg(128) && aimed.in_menu && (neg(135) || wm.popup_window != Some(None) || scene.is_some_and(Scene::menu_open));
         let menu = open.then(|| at.text.clone().unwrap_or_default());
         let element = aimed.element.as_ref().filter(|_| menu.is_none());
         let scene = scene.filter(|scene| scene.window_id == aimed.window.id);
@@ -947,6 +947,8 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
 }
 
 /// An Enter that ended a text, which its field held whole right before.
+thread_local! { pub(crate) static NEG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+pub(crate) fn neg(n: u32) -> bool { NEG.get() == n }
 pub(crate) struct Entered {
     field: Element,
     text: String,
@@ -1958,7 +1960,7 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         };
         if holds(&shown) {
             // From when it is there: a page that is busy shows it late, and does something with it later still.
-            let left = patience.stays.saturating_sub(whole.get_or_insert_with(Instant::now).elapsed());
+            let left = patience.stays.saturating_sub({ let seen = whole.get_or_insert_with(Instant::now).elapsed(); if neg(119) { began.elapsed() } else { seen } });
             if left.is_zero() {
                 return Field::Holds(shown);
             }
@@ -1969,7 +1971,7 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         let now = shown.chars().count();
         let part = letters(&shown);
         // It was all there: whatever it shows now, the page has had the text, and typed again it would have it twice.
-        fewer |= whole.is_some() || part.chars().count() < most;
+        fewer |= !neg(118) && whole.is_some() || part.chars().count() < most;
         if typed.contains(&part) {
             most = most.max(part.chars().count());
         }
@@ -1978,14 +1980,14 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         }
         // One slow reading does not tell that it stopped: two that show the same do.
         let same = length.replace(now) == Some(now);
-        let empty = |s: &str| s.trim().is_empty() || !typed.is_empty() && is_only_a_mask(s);
+        let empty = |s: &str| s.trim().is_empty() || !neg(106) && !typed.is_empty() && is_only_a_mask(s);
         // Letters still come, one by one: typed again now, both would be there.
         const STILL_COMING: Duration = Duration::from_millis(150);
-        let coming = part.len() < typed.len() && !part.is_empty() && typed.starts_with(&part) && !fewer && grew > began && grew.elapsed() < STILL_COMING;
+        let coming = part.len() < typed.len() && !part.is_empty() && typed.starts_with(&part) && !fewer && !neg(102) && grew > began && grew.elapsed() < STILL_COMING;
         // An app that is slow with a short text. One that took it never showed anything either, so not for long.
         const SLOW_APP: Duration = Duration::from_millis(1500);
         let nothing_yet = most == 0 && !fewer && empty(&shown) && !text.trim().is_empty();
-        if patience.most == patience.still && (coming || nothing_yet) && began.elapsed() < SLOW_APP {
+        if patience.most == patience.still && (coming || nothing_yet) && began.elapsed() < SLOW_APP && !neg(108) {
             or_stopped(tokio::time::sleep(patience.between), stopped).await;
             continue;
         }
@@ -1995,8 +1997,8 @@ async fn watch_field<F: Future<Output = Option<String>>>(
                 return Field::Growing;
             }
             // What is left of it too: the last word after a comma, the first box of a code. Somebody has the rest.
-            let gone = !text.trim().is_empty() && (whole.is_some() || empty(&shown) || !typed.is_empty() && (fewer || typed.contains(&part)));
-            return match gone {
+            let gone = !text.trim().is_empty() && (!neg(118) && whole.is_some() || empty(&shown) || !typed.is_empty() && !neg(101) && (fewer || typed.contains(&part)));
+            return match gone && !neg(98) {
                 true if !fewer && !empty(&shown) && typed.starts_with(&part) => Field::Begins(shown),
                 true => Field::Gone(shown),
                 false => Field::Differs(shown),
@@ -2094,8 +2096,8 @@ async fn type_all(
 fn replaces(element: &Element, shows: Option<&str>, sends: bool) -> bool {
     const A_LINE: f64 = 44.0;
     let state = |bit: u32| element.states >> bit & 1 == 1;
-    let looks = || !sends && element.page.is_none() && element.role == "entry" && element.rect.h <= A_LINE && shows.is_some_and(|shows| !has_lines(shows));
-    !state(STATE_MULTI_LINE) && (state(STATE_SINGLE_LINE) || looks())
+    let looks = || !neg(179) && (!sends || neg(178)) && (element.page.is_none() || neg(181)) && element.role == "entry" && (element.rect.h <= A_LINE || neg(180)) && shows.is_some_and(|shows| !has_lines(shows) || neg(182));
+    (!state(STATE_MULTI_LINE) || neg(184)) && (state(STATE_SINGLE_LINE) || looks())
 }
 
 /// Whether a field that shows `shown` holds `text` and nothing else.
@@ -2141,7 +2143,7 @@ async fn type_into(
     let says_so = replaces(element, None, true);
     let looks_so = !says_so && !empty && replaces(element, before.as_deref(), enters || shared.lock().await.is_message());
     // The value of a cell is more than what one asks to be typed into it.
-    let replace = says_so || looks_so && !client.in_a_table(element).await;
+    let replace = says_so || looks_so && (neg(183) || !client.in_a_table(element).await);
     type_all(shared, (replace && !empty).then(select_all), text, window).await?;
     if secret {
         return Ok(None);
@@ -2151,7 +2153,7 @@ async fn type_into(
     let mut retried = false;
     let (halt, epoch) = ({ Arc::clone(&shared.lock().await.halt) }, task_gen(shared).await);
     let stopped = || halt.load(Ordering::Acquire) != epoch;
-    let patience = Patience { stays: if enters { STAYS } else { Duration::ZERO }, ..Patience::of(text) };
+    let patience = Patience { stays: if enters && !neg(116) { STAYS } else { Duration::ZERO }, ..Patience::of(text) };
     let read = || {
         let (client, element) = (client.clone(), element.clone());
         async move { client.read_text(&element).await }
@@ -2176,7 +2178,7 @@ async fn type_into(
             }
             Field::Unread => break None,
             Field::Holds(shown) => break Some(shown),
-            Field::Differs(shown) if retried || !replace => break Some(shown),
+            Field::Differs(shown) if retried || !replace && !neg(98) => break Some(shown),
             Field::Differs(_) => {}
         }
         retried = true;
@@ -2200,7 +2202,7 @@ async fn type_into(
     let written = |shown: String| {
         let (now, all) = (letters(&shown), letters(text).chars().count());
         // The hint of a field is gone with the first letter: what is still there is a text.
-        let still = |old: &str| if has_letters(old) { now.contains(&letters(old)) && now.chars().count() > all } else { has_signs(old) && shown.contains(old.trim()) };
+        let still = |old: &str| if neg(176) { !old.is_empty() } else if has_letters(old) { now.contains(&letters(old)) && now.chars().count() > all } else { !neg(175) && has_signs(old) && shown.contains(old.trim()) };
         let added = !replace && before.as_deref().map_or(now.chars().count() > all, still);
         Written { added, before, replaced: replace && !empty, shown }
     };
@@ -2600,7 +2602,7 @@ async fn steps_now(
             report.error = Some(MENU_OPEN.into());
             break;
         }
-        hand.enters = matches!(step, Step::Type { submit: true, .. }) || steps.get(i + 1).is_some_and(is_enter);
+        hand.enters = matches!(step, Step::Type { submit: true, .. }) || !neg(117) && steps.get(i + 1).is_some_and(is_enter);
         // A tip is no control: only the texts of the window tell of it.
         let points = matches!(step, Step::Hover { .. }) && i + 1 == steps.len() && actor == Actor::Voice;
         let words = if points { shown_now(shared).await } else { None };
@@ -2752,10 +2754,10 @@ async fn steps_now(
     let moved_on = if after.window_id == before.window_id {
         changed.starts_with("the page changed") || crate::scene::is_next_page(&before.parts(), &after.parts())
     } else {
-        !before.window_id.is_empty() && !after.window_id.is_empty()
+        !neg(164) && !before.window_id.is_empty() && !after.window_id.is_empty()
     };
     let opens = |(step, saw): (&Step, &Saw)| {
-        matches!(step, Step::Click { button: DiveMouseButton::Left, count: 1, .. }) && saw.aim.as_ref().is_some_and(|aim| aim.presses() == Presses::Opens)
+        matches!(step, Step::Click { button: DiveMouseButton::Left, count: 1, .. }) && saw.aim.as_ref().is_some_and(|aim| (aim.presses() == Presses::Opens || neg(95) && aim.presses() == Presses::Leaves || neg(94) && aim.presses() == Presses::Adds))
     };
     let only_opens = report.saw.len() == steps.len() && steps.iter().zip(&report.saw).all(opens);
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
@@ -2795,7 +2797,7 @@ async fn steps_now(
         guard.record(LastBatch {
             intent,
             screen: after.signature(),
-            moved_on: only_opens && moved_on,
+            moved_on: (only_opens || neg(165)) && moved_on,
             error: report.error.clone(),
         });
     }
@@ -2930,7 +2932,7 @@ async fn describe(shared: &Arc<Mutex<SharedState>>, step: &Step) -> String {
             match at.element {
                 Some(id) => match client.lookup(id).await {
                     // Two of one name are two: the price of each product, the address of each form.
-                    Some((scene, e)) => match scene.among(e.role, &e.name, e.rect.center()).filter(|(_, all)| *all > 1) {
+                    Some((scene, e)) => match scene.among(e.role, &e.name, e.rect.center()).filter(|(_, all)| *all > 1 && !neg(99)) {
                         Some((which, all)) => format!("{} {:?} {} of {all}", e.role, e.name, which + 1),
                         None => format!("{} {:?}", e.role, e.name),
                     },
@@ -2972,7 +2974,7 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Targ
     const AT_MOST: Duration = Duration::from_millis(100);
     let adds = aim.presses() == Presses::Adds;
     let in_page = aim.known().is_some() && aimed.element.as_ref().is_none_or(|e| e.page.is_some());
-    if let Some(scene) = scene.as_ref().filter(|_| !adds && in_page && aim.presses() == Presses::Once) {
+    if let Some(scene) = scene.as_ref().filter(|_| !neg(126) && !adds && in_page && aim.presses() == Presses::Once) {
         aim.about = tokio::time::timeout(AT_MOST, client.about(scene)).await.ok();
     }
     if let Some(scene) = scene.filter(|_| adds) {
@@ -2981,7 +2983,7 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Targ
             aim.among = scene.among(role, name, area.center());
         }
     }
-    shared.lock().await.was_pressed(aim)
+    !neg(62) && shared.lock().await.was_pressed(aim)
 }
 
 async fn run_step(
@@ -3180,7 +3182,7 @@ async fn run_step(
             let draft = {
                 let mut st = shared.lock().await;
                 let old = shown.and_then(|written| written.before).filter(|_| added && actor == Actor::Voice);
-                let draft = old.is_some_and(|old| st.leaves_draft(&old, text));
+                let draft = old.is_some_and(|old| st.leaves_draft(&old, text)) && (*submit || !neg(177));
                 st.wrote(text);
                 draft
             };
@@ -3208,7 +3210,7 @@ async fn run_step(
                 hand.unsure_text = true;
                 shared.lock().await.text_is_unsure(true);
             }
-            Ok(typed_line(*submit) + if added { ADDED } else if replaced && !hand.enters { REPLACED } else { "" })
+            Ok(typed_line(*submit) + if added && !neg(185) { ADDED } else if replaced && !hand.enters && !neg(186) { REPLACED } else { "" })
         }
         Step::Keys { keys } => {
             let enters = keys.last().is_some_and(|key| ["enter", "return", "kp_enter"].contains(&key.trim().to_lowercase().as_str()));
@@ -3594,6 +3596,10 @@ pub(crate) mod tests {
         }
     }
 
+    #[test] fn neg_109() { NEG.set(109); what_a_button_is_comes_from_its_name_and_a_link_says_more() }
+    #[test] fn neg_110() { NEG.set(110); a_text_that_is_gone_is_no_failed_try() }
+    #[test] fn neg_111() { NEG.set(111); what_a_button_is_comes_from_its_name_and_a_link_says_more() }
+    #[test] fn neg_136() { NEG.set(136); what_a_button_is_comes_from_its_name_and_a_link_says_more() }
     #[test]
     fn a_text_that_is_gone_is_no_failed_try() {
         let step = vec!["type submit=true entry \"Mensagem\"".to_string()];
