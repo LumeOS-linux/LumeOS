@@ -388,7 +388,7 @@ async fn a_window_that_the_user_drags_is_waited_for() {
         let (sock, seen) = fake_comp_showing(&format!("drags-{id}"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
         let shared = acting(&sock);
         let (before, began) = (shared.lock().await.sent(), Instant::now());
-        let reply = dispatch_request(ask(), &shared).await;
+        let reply = tokio::time::timeout(Duration::from_secs(10), dispatch_request(ask(), &shared)).await.expect("the wait has an end");
         let all = sent(&seen);
         assert!(all.len() > 1 && all.iter().all(|ops| *ops == all[0]), "{id}: the same one each time, {all:?}");
         if let Some(tries) = tries {
@@ -412,10 +412,15 @@ async fn a_stop_ends_the_wait_for_a_window_in_the_hand() {
     let stop = async {
         until_sent(&seen, 2).await;
         shared.lock().await.halt_motion();
-        inputs(&seen)
+        (inputs(&seen), Instant::now())
     };
     let request = ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None };
-    let (reply, by_then) = tokio::join!(dispatch_request(request, &shared), stop);
+    let asks = async {
+        let reply = dispatch_request(request, &shared).await;
+        (reply, Instant::now())
+    };
+    let ((reply, over), (by_then, stopped)) = tokio::join!(asks, stop);
+    assert!(over.duration_since(stopped) < Duration::from_secs(2), "it does not wait on: {:?}", over.duration_since(stopped));
     assert_eq!(reply.error.as_deref(), Some(STOPPED));
     assert!(inputs(&seen) <= by_then + 1, "{} after {by_then}", inputs(&seen));
 }
