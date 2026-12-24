@@ -74,7 +74,9 @@ pub(crate) struct Search {
     /// With exactly that name, and in which part.
     exact: Vec<(usize, Found)>,
     /// The same words with something else between them, see [`is_same`].
-    near: Vec<Found>,
+    near: Vec<(usize, Found)>,
+    /// `exact` has only what was `near`: the user is told the name and the folder of what opens.
+    promoted: bool,
     /// The name was written with a "_", a "-" or its ending, so whoever wrote it knows which one it is.
     spelled: bool,
     /// With a name like it. Never opens without a question.
@@ -99,11 +101,16 @@ impl Search {
     /// Once a search is over. The ones in a folder called `shown`, which Files shows and tells only by its name, then part by
     /// part, the last changed first.
     fn sort(&mut self, shown: &str) {
-        // One that is spelled out is that one. Of the words alone nobody knows what is between them, so all of them count. And
-        // what is only near is as good as the very name once everything was seen: until then it is asked about, wherever it is.
-        let near = std::mem::take(&mut self.near);
+        // One that is spelled out is that one. Of the words alone nobody knows what is between them, so all of them count.
+        let mut near = std::mem::take(&mut self.near);
+        if let ([(part, _)], true) = (near.as_mut_slice(), self.exact.is_empty()) {
+            // The only one opens. By the words alone it does once the folders that every user has were seen: a large home is
+            // never seen whole, and would be asked about each time. The one that is spelled out may be in what was not seen.
+            *part = if self.spelled { REST } else { COMMON };
+        }
+        self.promoted |= self.exact.is_empty() && !near.is_empty();
         if self.exact.is_empty() || !self.spelled {
-            self.exact.extend(near.into_iter().map(|found| (REST, found)));
+            self.exact.extend(near);
         }
         let shown = low(shown);
         let first = |f: &Found| shown.is_empty() || f.folder().file_name().is_none_or(|n| low(&n.to_string_lossy()) != shown);
@@ -762,6 +769,10 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
 
 /// What is said of `found`, which opened: also that another one may be where nobody looked yet.
 fn opened(done: String, seen: &Search, found: &Found, home: &Path) -> Told {
+    if seen.promoted {
+        let rest = if seen.is_whole() { "." } else { "; não terminei de procurar no resto." };
+        return Told { user: format!("Abri {}, de {}{rest}", called(found), shown(&place(found, home))), model: done };
+    }
     if seen.is_whole() {
         return done.into();
     }
@@ -949,13 +960,13 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
         add(&|seen| {
             if exact {
                 // The very name of something that a link had shown by another one.
-                seen.near.retain(|f| f.path != found.path);
+                seen.near.retain(|(_, f)| f.path != found.path);
             }
-            let known = seen.exact.iter().map(|(_, f)| f).chain(&seen.near).chain(&seen.alike).any(|f| f.path == found.path);
+            let known = seen.exact.iter().chain(&seen.near).map(|(_, f)| f).chain(&seen.alike).any(|f| f.path == found.path);
             if fits && !known && exact && seen.exact.len() < MOST {
                 seen.exact.push((part, found.clone()));
             } else if fits && !known && near && seen.near.len() < MOST {
-                seen.near.push(found.clone());
+                seen.near.push((part, found.clone()));
             } else if fits && !known && !exact && !near && seen.alike.len() < MOST {
                 seen.alike.push(found.clone());
             }
@@ -1272,13 +1283,29 @@ mod tests {
         for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
             assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
         }
-        // One that is only near waits for all of it, for the very name may be in what nobody saw: it is asked about, however it was said.
-        for (spelled, whole, opens) in [(true, [true, false], false), (false, [true, false], false), (true, [false, false], false), (true, [true, true], true), (false, [true, true], true)] {
-            let mut seen = Search { near: vec![file.clone()], spelled, whole, ..Search::default() };
+        // One that is only near: spelled out it waits for all, for the very name may be in what nobody saw. By the words alone it
+        // opens with the common folders seen, wherever it is, and the user reads which one it was.
+        for (spelled, part, whole, opens) in [
+            (true, COMMON, [true, false], false), (true, COMMON, [false, false], false), (true, COMMON, [true, true], true), (true, REST, [true, true], true),
+            (false, COMMON, [false, false], false), (false, REST, [false, true], false), (false, COMMON, [true, false], true), (false, REST, [true, false], true),
+            (false, COMMON, [true, true], true),
+        ] {
+            let mut seen = Search { near: vec![(part, file.clone())], spelled, whole, ..Search::default() };
             seen.sort("");
-            let next = next("no-ta.txt", &seen, &home.0);
-            assert_eq!(matches!(next, Next::Open(_)), opens, "{spelled} {whole:?}: {next:?}");
+            let next = next("no ta.txt", &seen, &home.0);
+            assert_eq!(matches!(next, Next::Open(_)), opens, "{spelled} {part} {whole:?}: {next:?}");
             assert!(opens || matches!(&next, Next::Which(q, _) if q.contains("até agora") && q.contains("nota.txt em ~/Documents/a")), "{next:?}");
+            let told = opened("Abri nota.txt com Leitor.".into(), &seen, &file, &home.0);
+            let rest = if whole == [true, true] { "" } else { "; não terminei de procurar no resto" };
+            assert_eq!(told.user, format!("Abri nota.txt, de ~/Documents/a{rest}."));
+            assert!(!told.model.contains("Documents"), "{told:?}");
+        }
+        // two of them are asked about, however they were said and whatever was seen
+        let other = look(&home.put("Documents/b/no_ta.txt", b"x", 1)).unwrap();
+        for (spelled, whole) in [(false, [true, false]), (false, [true, true]), (true, [true, true])] {
+            let mut seen = Search { near: vec![(COMMON, file.clone()), (COMMON, other.clone())], spelled, whole, ..Search::default() };
+            seen.sort("");
+            assert!(matches!(next("no ta.txt", &seen, &home.0), Next::Which(q, _) if q.contains("Achei 2")), "{spelled} {whole:?}");
         }
     }
 
@@ -1323,6 +1350,14 @@ mod tests {
         let seen = look("alvo.txt", 25);
         assert_eq!((seen.exact.len(), seen.whole), (1, [true, false]), "found before the code was read");
         assert_eq!(look("so-aqui.txt", 1000).exact.len(), 1, "and the code is still looked into");
+        // the folders that every user has come before all of it, and are seen whole though the rest is cut short
+        let wanted = home.put("Documents/a/gastos_2025.xlsx", b"PK", 1);
+        for (said, opens) in [("gastos 2025", true), ("gastos-2025", false)] {
+            let mut seen = look(said, 25);
+            seen.sort("");
+            assert_eq!(seen.whole, [true, false]);
+            assert_eq!(matches!(next(said, &seen, &home.0), Next::Open(f) if f.path == wanted), opens, "{said}");
+        }
     }
 
     #[test]
