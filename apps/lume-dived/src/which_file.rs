@@ -493,6 +493,8 @@ fn strays_of(words: &[Token], cited: &[Range<usize>]) -> Vec<Stray> {
         if !(denied || skips || is_a_file) {
             // "Apaga tudo depois de ir para a lista de compras": there first.
             let first = (from.saturating_sub(3)..from).any(|n| words[n].is(&["depois", "after"]) && !words[n].cut && words.get(n + 1).is_some_and(|next| next.is(&FROM) || next.is(&["que"])));
+            // "Apaga tudo, na lista de compras" says where only then. "Em seguida" says when.
+            let first = first || verb.is_none() && leads(words, from..to).is_some_and(|word| word.is(&["na", "no", "nas", "nos"])) && matches!((0..from).rev().find_map(|n| verb_at(words, n)), Some(Verb::Erase | Verb::Change));
             strays.extend(stray_in(words, from..to, verb, in_text).map(|stray| Stray { at: if first { 0 } else { stray.at }, ..stray }));
         }
         in_text = match verb {

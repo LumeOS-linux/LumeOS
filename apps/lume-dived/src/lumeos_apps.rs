@@ -3000,6 +3000,9 @@ mod tests {
             ("abre aí a lista de compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
             ("procura compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
             ("vai para a lista de compras e apaga tudo", &[("notas.txt", "x"), ("compras.txt", "pão")], &[("compras.txt", Brings("compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("compras.txt", "")]),
+            ("apaga tudo, escreve oi", ONE, &[("", Key("ctrl+a")), ("", Types("oi"))], &[("notas.txt", "oi")]),
+            ("apaga tudo, em seguida escreve oi", ONE, &[("", Key("ctrl+a")), ("", Types("oi"))], &[("notas.txt", "oi")]),
+            ("apaga tudo, no texto", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
             ("apaga tudo pra mim no texto", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
             ("salva o trabalho de português", ONE, &[("", Key("ctrl+s"))], ONE),
             ("volta para as minhas notas e apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
@@ -3276,6 +3279,8 @@ mod tests {
             ("apaga tudo pra mim na lista de compras", &[("", Key("ctrl+a"))], ASKS),
             ("apaga tudo agora da lista de compras", &[("", Key("ctrl+a"))], ASKS),
             ("troca tudo pra mim na lista de compras por oi", &[("", Key("ctrl+a"))], ASKS),
+            ("apaga tudo, na lista de compras", &[("", Key("ctrl+a"))], ASKS),
+            ("troca tudo por oi, na lista de compras", &[("", Key("ctrl+a"))], ASKS),
             // The wrong one came: another title proves nothing.
             ("vai para as contas de maio e apaga tudo", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a"))], ASKS),
             ("vai para a lista de compras e apaga tudo", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a"))], ASKS),
