@@ -14,12 +14,14 @@ use cosmic::iced::advanced::widget::operation::Focusable;
 use cosmic::iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, mouse, overlay, renderer};
 use cosmic::iced::border::Radius;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Border, Color, Event, Length, Pixels, Rectangle, Shadow, Size, Vector};
 use cosmic::widget::{self, container};
 
 use crate::palette::{Palette, Place};
 use crate::shell::sheet;
-use crate::shell::tip::Tip;
+use crate::shell::tip::{Banded, Tip};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -338,15 +340,36 @@ pub(crate) fn called<'a, M: Clone + 'static>(button: widget::button::Button<'a, 
 /// `content` with `name` by it once the pointer or the keyboard has been on
 /// it for a while. In `hoje` there is none.
 pub fn tip<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, p: Palette) -> Element<'a, M> {
-    tip_of(content, name.into(), None, p)
+    tip_of(content, name.into(), None, false, p)
+}
+
+/// [`tip`], no wider than the [`band`] it is in and inside it: a name with no
+/// room there on one line goes on two, then ends in `…`.
+pub fn tip_within<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, p: Palette) -> Element<'a, M> {
+    tip_of(content, name.into(), None, true, p)
+}
+
+/// `content`, a card, as what the [`tip_within`]s in it keep to, from its left
+/// edge to its right one. Nothing else of it is other.
+pub fn band<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    Element::new(Banded(content.into()))
 }
 
 /// [`tip`], with `more` to be known of it under its name.
 pub fn tip_more<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, more: &'static str, p: Palette) -> Element<'a, M> {
-    tip_of(content, name.into(), Some(more), p)
+    tip_of(content, name.into(), Some(more), false, p)
 }
 
-fn tip_of<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: Cow<'a, str>, more: Option<&'static str>, mut p: Palette) -> Element<'a, M> {
+/// The most lines of a tip in a [`band`].
+const TIP_LINES: usize = 2;
+
+fn tip_of<'a, M: Clone + 'static>(
+    content: impl Into<Element<'a, M>>,
+    name: Cow<'a, str>,
+    more: Option<&'static str>,
+    within: bool,
+    mut p: Palette,
+) -> Element<'a, M> {
     if !p.nevoa {
         return content.into();
     }
@@ -354,6 +377,15 @@ fn tip_of<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: Cow<
     // Inside a program's own surface there is no glass to have behind it.
     (p.place, p.glass) = (Place::Solid, None);
     let line = |words: Cow<'a, str>, ink: Color| text::styled(words, Style::Readout, false).size(Pixels(text::px(t.text))).class(cosmic::style::Text::Color(ink));
+    let tall = within.then(|| {
+        let name = name.clone();
+        let tall = sheet::sheet(p, |p| {
+            let lines = line(name, p.fg).wrapping(Wrapping::WordOrGlyph).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(TIP_LINES)));
+            // As far from the edges as the one line is.
+            container(lines).padding([((t.height - Style::Readout.line_height()) / 2.0).max(0.0), t.pad_x])
+        });
+        tall.corners(t.radius).into()
+    });
     let sheet = sheet::sheet(p, |p| {
         let name = container(line(name, p.fg)).center_y(t.height);
         let words: Element<'a, M> = match more {
@@ -363,7 +395,7 @@ fn tip_of<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: Cow<
         };
         container(words).padding([0.0, t.pad_x])
     });
-    Element::new(Tip { content: content.into(), tip: sheet.corners(t.radius).into(), gap: t.gap, delay: Duration::from_millis(u64::from(t.delay_ms)) })
+    Element::new(Tip { content: content.into(), tip: sheet.corners(t.radius).into(), tall, gap: t.gap, delay: Duration::from_millis(u64::from(t.delay_ms)) })
 }
 
 #[cfg(test)]
