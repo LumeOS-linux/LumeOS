@@ -920,16 +920,16 @@ async fn an_escape_that_lume_comp_turns_down_closed_no_menu() {
     let shared = acting(&sock);
     let before = shared.lock().await.sent();
     let refused = dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("menu-elsewhere")).await;
-    assert!(refused.as_ref().is_err_and(|why| why.contains("no keyboard focus")), "{refused:?}");
+    let said = "lume-comp input batch rejected: refused: the target window has no keyboard focus";
+    assert_eq!(refused, Err(said.to_string()));
     assert_eq!(inputs(&seen), 1, "lume-comp was asked, and it is the one that said no");
     assert_eq!(shared.lock().await.sent(), before);
     assert!(shared.lock().await.escaped == crate::brake::Escaped::No, "nobody waits for a menu to close after it");
     // and what the model is told
-    shared.lock().await.looked_under = Some("menu-elsewhere".into());
+    shared.lock().await.looks_at(Some("menu-elsewhere".into()));
     let report = run_steps(&shared, &[key("Escape")], None, None, Actor::Agent, None).await;
     assert!(!report.ok() && report.done.is_empty(), "{report:?}");
-    assert!(report.fates.iter().all(|fate| matches!(fate, Fate::Nothing | Fate::Refused)), "{report:?}");
-    assert!(report.error.as_deref().is_some_and(|why| why.contains("no keyboard focus")), "{report:?}");
+    assert_eq!((report.error.as_deref(), &report.fates[..], inputs(&seen)), (Some(said), &[Fate::Refused][..], 2), "{report:?}");
     assert_eq!(shared.lock().await.sent(), before);
 }
 
