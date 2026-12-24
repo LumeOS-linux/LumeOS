@@ -218,6 +218,8 @@ pub(crate) struct Typed {
     came: bool,
     /// The title of the editor when the user asked. None if it was not open.
     start: Option<String>,
+    /// When the Dive let go of what was selected under this name, for the batch that comes next.
+    let_go: Option<(std::time::Instant, String)>,
     /// The name in front when the Dive last clicked on what may be a file there, and what the model called it.
     clicked: Option<(String, String)>,
     /// What the model calls the target of the batch that is looked at now.
@@ -734,6 +736,28 @@ pub(crate) fn keeps_the_text(to: &WmWindow, focused: bool, ops: Vec<DiveInputOp>
     keeps(&to.title, focused, ops, asked, &before.of(to))
 }
 
+/// Whether two Escapes go out before `ops`, the second one after a moment, as `actions::lets_go_first` says: before the first thing
+/// that the Dive does in the text for a request, and before a click that lets go of something, since the text may move then.
+pub(crate) fn lets_go_first(front: &WmWindow, ops: &[DiveInputOp], asked: &str, before: &Typed) -> bool {
+    is_editor(front) && needs_two(&front.title, ops, asked, &before.of(front))
+}
+
+fn needs_two(title: &str, ops: &[DiveInputOp], asked: &str, before: &Typed) -> bool {
+    let Some(first) = ops.iter().find(|op| !does_nothing(op)) else { return false };
+    // An Escape answers its question about what is not saved.
+    if before.has_let_go(title) || before.leaves.as_deref() == Some(title.trim()) {
+        return false;
+    }
+    let combo = Combo::of(first);
+    if combo.as_ref().is_some_and(|c| c.plain() && c.key == "Escape") {
+        return false;
+    }
+    let in_text = selects_all(first) || writes_over(first) || combo.is_some_and(|c| c.goes_in_text() || c.moves());
+    let kept = keeps(title, true, ops.to_vec(), asked, before);
+    let puts_one = kept.iter().find(|op| !does_nothing(op)) != Some(first);
+    before.keyboard.is_none() && in_text || puts_one && clicks(first)
+}
+
 fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before: &Typed) -> Vec<DiveInputOp> {
     let wants = before.wants(title, asked);
     if wants == Wants::Yes {
@@ -1052,12 +1076,26 @@ impl Typed {
         typed
     }
 
+    /// Nothing is selected in the text of `title` now: see [`lets_go_first`].
+    pub(crate) fn let_go(self, title: &str) -> Self {
+        Self { let_go: Some((std::time::Instant::now(), name_of(title).into())), ..self }
+    }
+
+    /// The user has a keyboard too, and that holds for no longer than a moment.
+    fn has_let_go(&self, title: &str) -> bool {
+        const MOMENT: std::time::Duration = std::time::Duration::from_secs(1);
+        self.let_go.as_ref().is_some_and(|(at, of)| of == name_of(title) && at.elapsed() < MOMENT)
+    }
+
     /// Whether the last thing that the Dive did here was to select all of this text.
     fn has_all(&self, title: &str) -> bool {
         self.whole.as_ref().is_some_and(|(_, of)| of == title.trim())
     }
 
     fn selected(&self, title: &str) -> Selected {
+        if self.has_let_go(title) {
+            return Selected::Nothing;
+        }
         self.piece.as_ref().filter(|piece| piece.of == name_of(title)).map_or(Selected::Unknown, |piece| Selected::Piece(piece.steps))
     }
 
@@ -1151,6 +1189,7 @@ impl Typed {
             back => back.map(|back| Back { saves: back.saves && !ops.iter().any(writes_over), ..back }),
         };
         self.whole = matches!(ops, [op] if selects_all(op)).then(|| (task, front.title.trim().into()));
+        self.let_go = None;
         self
     }
 
@@ -2488,6 +2527,8 @@ mod tests {
         unsaved: bool,
         /// The keyboard is in a field, or nowhere.
         away: bool,
+        /// The user left the search open: it takes the first Escape, and what it found stays selected.
+        search: bool,
     }
 
     /// What a step does there, besides what it says.
@@ -2520,7 +2561,7 @@ mod tests {
         /// The first of them in front, and all of it selected: the user may have done that, and nobody knows.
         fn of(files: &[(&str, &str)]) -> Self {
             let files: Vec<(String, String)> = files.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect();
-            Self { picked: (0, files[0].1.len()), files, front: 0, unsaved: false, away: false }
+            Self { picked: (0, files[0].1.len()), files, front: 0, unsaved: false, away: false, search: false }
         }
 
         fn title(&self) -> String {
@@ -2540,6 +2581,7 @@ mod tests {
             let end = text[to..].find('\n').map_or(text.len(), |n| to + n);
             let begin = text[..from].rfind('\n').map_or(0, |n| n + 1);
             match keys {
+                "Escape" if self.search => (self.search, self.away) = (false, false),
                 "Escape" if self.away => self.away = false,
                 "Escape" => self.picked = at(to),
                 "Return" if self.away => self.away = false,
@@ -2641,6 +2683,13 @@ mod tests {
             // Those are for the rules of every program.
             Say::Other => assert!(clicks(&op), "{asked}: nobody says what {op:?} does"),
             Say::Go => {}
+        }
+        if needs_two(&title, &ops, asked, before) {
+            for _ in 0..2 {
+                pages.key("Escape");
+                *before = Typed { window: "1".into(), ..before.clone().in_the_editor(&front, &[keys("Escape")], 7) };
+            }
+            *before = before.clone().let_go(&title);
         }
         let kept = keeps(&title, true, ops.to_vec(), asked, before);
         *before = Typed { window: "1".into(), ..before.clone().in_the_editor(&front, &kept, 7) };
@@ -2747,6 +2796,42 @@ mod tests {
         let mut before = begins("abre dados.csv e escreve oi", None);
         pages.does(Brings("dados.csv"));
         assert_eq!(goes("abre dados.csv e escreve oi", &mut before, &mut pages, ("", Types("oi"))), Ok(()));
+    }
+
+    /// The user looked for "erro", and it is selected with the keyboard still in the search. One Escape would leave it selected, and
+    /// what is typed next would take its place.
+    #[test]
+    fn what_the_user_found_in_the_editor_is_not_written_over() {
+        use Move::*;
+        let searched = || Pages { picked: (3, 7), away: true, search: true, ..Pages::of(&[("notas.txt", "um erro aqui")]) };
+        let cases: &[(&str, &[Step<'_>], &str)] = &[
+            ("escreve oi", &[("", Types("oi"))], "um errooi aqui"),
+            ("escreve oi no fim", &[("", Key("ctrl+End")), ("", Types("oi"))], "um erro aquioi"),
+            ("apaga tudo e escreve oi", &[("", Key("ctrl+a")), ("", Types("oi"))], "oi"),
+            ("troca a palavra erro por acerto", &[("a palavra erro", Twice("erro")), ("", Types("acerto"))], "um acerto aqui"),
+        ];
+        for (asked, steps, then) in cases {
+            let mut pages = searched();
+            assert_eq!(run_on(&mut pages, asked, steps), Ok(()), "{asked}");
+            assert_eq!(pages.texts(), [("notas.txt", *then)], "{asked}");
+        }
+        let mut one = searched();
+        one.key("Escape");
+        one.does(Types("oi"));
+        assert_eq!(one.texts(), [("notas.txt", "um oi aqui")], "the word is lost with only one");
+        // Once in a request, before a click that lets go of something, and never under the question about what is not saved.
+        let two = |title: &str, asked: &str, op: DiveInputOp, before: &Typed| needs_two(title, &[op], asked, before);
+        let touched = Typed { keyboard: Some((7, Keyboard::Text)), ..Typed::default() };
+        for op in [text("oi"), keys("Delete"), keys("ctrl+a"), keys("ctrl+End"), keys("Down")] {
+            assert!(two(NOTES, "apaga tudo", op.clone(), &Typed::default()) && !two(NOTES, "apaga tudo", op.clone(), &touched), "{op:?}");
+            let asking = Typed { leaves: Some("\u{2022} notas.txt".into()), ..Typed::default() };
+            assert!(!two("\u{2022} notas.txt", "fecha a aba", op.clone(), &asking), "{op:?}");
+            assert!(!two(NOTES, "escreve oi", op.clone(), &Typed::default().let_go(NOTES)), "{op:?}");
+        }
+        for before in [&Typed::default(), &touched] {
+            assert!(two(NOTES, "troca a palavra", press(LEFT, 2), before) && !two(NOTES, "escreve oi", press(LEFT, 1), before));
+            assert!(!two(NOTES, "escreve oi", keys("Escape"), before) && !two(NOTES, "salva", keys("ctrl+s"), before));
+        }
     }
 
     /// And these are not, each for its reason. No file changes by any of them.

@@ -7853,6 +7853,8 @@ pub(crate) async fn dispatch(
     ops: &[DiveInputOp],
     only: &Pinned,
 ) -> Result<&'static str, NotSent> {
+    // On the heap, as every look: it stands at the bottom of every caller.
+    Box::pin(crate::actions::lets_go_first(shared, ops, only)).await?;
     // The user is waited for between two tries, with the controls given back. Each one starts over.
     let attempt = |yes: Option<Yes>| async move {
         let answered = yes.is_some();
@@ -7862,7 +7864,7 @@ pub(crate) async fn dispatch(
     confirm::until_done(shared, attempt).await
 }
 
-async fn dispatch_once(
+pub(crate) async fn dispatch_once(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
     only: &Pinned,

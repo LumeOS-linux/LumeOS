@@ -2948,6 +2948,56 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], 
     outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, said: meant.said, looked: Instant::now() })
 }
 
+/// How long the editor may take to close its search, and to give the keyboard to the text. Nobody measured it.
+const SEARCH_CLOSES: Duration = Duration::from_millis(120);
+const LETS_GO: Duration = Duration::from_millis(40);
+/// The text goes up as the search closes, and a click is for what is there after that.
+const TEXT_MOVES: Duration = Duration::from_millis(250);
+
+/// The user may have left the search of the editor open. There the first Escape only closes it, and what it found stays selected in
+/// the text: a second one, after a moment, lets go of that. Only where the batch would go out as it is, and no question comes first.
+pub(crate) async fn lets_go_first(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned) -> Result<(), NotSent> {
+    let task = task_gen(shared).await;
+    let said = MEANT.try_with(|meant| meant.said.clone()).unwrap_or_default();
+    let needed = {
+        let st = shared.lock().await;
+        let front = focused_window(&st.wm_state).filter(|front| front.id == only.id);
+        front.is_some_and(|front| crate::lumeos_apps::lets_go_first(front, ops, &st.asked, &st.typed_now(task).pointing_at(&said)))
+    };
+    // What is refused, or asked about, is so again where it goes out, and there its reason is told.
+    if !needed || !gate(shared, ops, only, false).await.is_ok_and(|seen| seen.asks.is_none()) {
+        return Ok(());
+    }
+    let clicks = first_click(ops);
+    let patch = async || {
+        let (wm, config) = { let st = shared.lock().await; (st.wm_state.clone(), st.config.clone()) };
+        match clicks {
+            Some(point) => crate::capture::patch_at(&wm, &config, point).await,
+            None => Some(Vec::new()),
+        }
+    };
+    let before = patch().await;
+    let escape = [DiveInputOp::KeyCombo { keys: vec!["Escape".into()] }];
+    for wait in [SEARCH_CLOSES, if clicks.is_some() { TEXT_MOVES } else { LETS_GO }] {
+        meaning(Meant::default(), crate::daemon::dispatch_once(shared, &escape, only, None)).await?;
+        wait_unless_stopped(shared, task, wait).await?;
+    }
+    if before.is_none() || patch().await != before {
+        return Err(PICTURE_OLD.into());
+    }
+    let mut st = shared.lock().await;
+    if let Some(title) = focused_window(&st.wm_state).filter(|front| front.id == only.id).map(|front| front.title.clone()) {
+        st.typed = st.typed.clone().let_go(&title);
+    }
+    Ok(())
+}
+
+/// Where the first press of a batch is, when that is before any key.
+fn first_click(ops: &[DiveInputOp]) -> Option<(f64, f64)> {
+    let first = ops.iter().find(|op| !matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))?;
+    matches!(first, DiveInputOp::PointerClick { .. }).then(|| press_point(ops)).flatten()
+}
+
 /// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
 /// read once more: when that does not come, or shows anything else at the point, the answer is no.
 async fn still_there(shared: &Arc<Mutex<SharedState>>, wm: &WmState, client: &SceneClient, scene: &Scene, element: &Element, point: (f64, f64)) -> bool {
@@ -7981,7 +8031,7 @@ pub(crate) mod tests {
                 let mut editor = open("lume-edit", "notas.txt", "escreve oi e salva").await;
                 assert_eq!(run(&shared, &[types("oi")]).await.error, None);
                 assert_eq!(dispatch_ops(&shared, &[combo("ctrl+s")]).await.err(), None);
-                assert_eq!(sent(), 3, "Escape first: the user may have selected the whole text");
+                assert_eq!(sent(), 4, "two Escapes first: the user may have left the search open, or selected the whole text");
                 shared.lock().await.asked = "copia o texto todo e escreve oi".into();
                 assert_eq!(dispatch_ops(&shared, &[combo("ctrl+a")]).await.err(), None);
                 assert_eq!(dispatch_ops(&shared, &[combo("Delete")]).await.err(), None);
@@ -8093,8 +8143,23 @@ pub(crate) mod tests {
                 };
                 let goes = [text("oi")];
                 let (done, ()) = tokio::join!(dispatch_ops(&shared, &goes), comes);
-                assert_eq!((done.err(), sent()), (None, 1));
+                assert_eq!((done.err(), sent()), (None, 3));
                 shared.lock().await.typed = crate::lumeos_apps::Typed::default();
+                let _ = (editor.kill(), editor.wait());
+
+                // The search that the user left open takes the first Escape, and the text goes up under the pointer: where it moved
+                // nothing is clicked, and with a new look it is.
+                let mut editor = open("lume-edit", "notas.txt", "troca a palavra erro por acerto").await;
+                let twice = [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Left, count: 2 }];
+                for (patches, goes) in [(vec![Some(vec![1]), Some(vec![2])], false), (vec![None], false), (vec![], true)] {
+                    crate::capture::PATCHES.set(patches);
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    let before = sent();
+                    let only = Pinned::at(&fresh_wm(&shared).await.windows[0]);
+                    let meant = Meant { said: "a palavra erro".into(), ..Meant::default() };
+                    let done = meaning(meant, crate::daemon::dispatch_to(&shared, &twice, &only)).await;
+                    assert_eq!((done.err().as_deref(), sent() - before), ((!goes).then_some(PICTURE_OLD), if goes { 3 } else { 2 }));
+                }
                 let _ = (editor.kill(), editor.wait());
 
                 // The question of the editor about what is not saved, whose buttons nobody sees.
