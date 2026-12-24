@@ -299,6 +299,13 @@ enum After<'a> {
 pub(crate) struct GoesOn(Option<(Option<Pid>, String)>);
 
 impl GoesOn {
+    /// Has `st` tell of this from now on, unless another request took over since `turn`: what is left of the one before is not its own.
+    fn is_left(self, st: &mut SharedState, turn: u64) {
+        if st.turns == turn {
+            st.goes_on = self;
+        }
+    }
+
     /// What the user reads when the request is stopped meanwhile: nothing of the Dive goes on, and this does.
     pub(crate) fn told(&self) -> Option<String> {
         match self.0.as_ref()? {
@@ -354,6 +361,7 @@ impl Hands<'_> {
             .stderr(Stdio::piped())
             // Its end is for `Family`, which has all of them.
             .process_group(0);
+        let turn = self.shared.lock().await.turns;
         let admitted = Brake::admit(self.shared, &Action::Program).await?;
         let mut child = admitted.clear().await?.start(&mut cmd)?;
         let mut family = Family(child.id().and_then(|pid| Pid::from_raw(pid as i32)));
@@ -366,10 +374,11 @@ impl Hands<'_> {
             let mut st = self.shared.lock().await;
             st.went_out();
             // Not before: a program that never started left nothing.
-            st.goes_on = GoesOn(after.and_then(|after| match after {
+            let left = after.and_then(|after| match after {
                 After::Whole(what) => Some((Some(family.0?), what.to_string())),
                 After::MayEnd(what) => Some((None, what.to_string())),
-            }));
+            });
+            GoesOn(left).is_left(&mut st, turn);
         }
         let ended = {
             let ends = async {
@@ -397,11 +406,11 @@ impl Hands<'_> {
             }
             // First of all, whoever has the state. And what the user stops from here on is something else.
             drop(family);
-            self.shared.lock().await.goes_on = GoesOn::default();
+            GoesOn::default().is_left(&mut *self.shared.lock().await, turn);
             return Err(format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()));
         };
         family.0 = None;
-        self.shared.lock().await.goes_on = GoesOn::default();
+        GoesOn::default().is_left(&mut *self.shared.lock().await, turn);
         let status = status.map_err(|err| err.to_string())?;
         let text = |bytes: Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
         Ok(Ran { ok: status.success(), said: text(said), complained: text(complained) })
@@ -2133,6 +2142,41 @@ mod tests {
         shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
         assert_eq!(in_task(epoch, Hands { shared: &shared, epoch }.run_as("slow", &[], Duration::from_secs(5), Some(After::MayEnd("isso pode terminar sozinho")))).await.unwrap_err(), STOPPED);
         assert_eq!(shared.lock().await.goes_on.told(), None);
+    }
+
+    /// Another request took over while flatpak ran: Esc in that one tells nothing of the one before.
+    #[tokio::test]
+    async fn what_is_left_of_a_request_is_not_told_of_the_next() {
+        let dir = system("left-over", &[("pacman", "exit 1"), ("flatpak", "case $1 in search) printf 'org.a.Foto\\tFoto\\n';; install) echo > began; sleep 60;; esac")]);
+        let (sock, _) = fake_comp("sistema-left-over", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.asked = "instala o Foto".into();
+        let next = async {
+            while !dir.join("began").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let before = shared.lock().await.turns;
+            assert!(shared.lock().await.goes_on.told().is_some_and(|told| told.contains("a instalação de Foto")));
+            daemon::start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await;
+            assert_eq!(shared.lock().await.turns, before + 1);
+        };
+        let (ended, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(now(&shared, &["instalar", "Foto"]), next) }).await.expect("it began and ended");
+        assert!(ended.unwrap_err().contains(STOPPED));
+        let mut st = shared.lock().await;
+        assert_eq!(st.goes_on.told(), None);
+        st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
+        assert_eq!(st.status.last_message.as_deref(), Some("Parei."));
+        // And whatever the one before is late with, to tell or to take back, is not of this one.
+        let of = |what: &str| GoesOn(Some((None, what.to_string())));
+        let turn = st.turns;
+        of("a de antes").is_left(&mut st, turn - 1);
+        assert_eq!(st.goes_on.told(), None);
+        of("a de agora").is_left(&mut st, turn);
+        GoesOn::default().is_left(&mut st, turn - 1);
+        assert_eq!(st.goes_on.told().as_deref(), Some("Parei o pedido, mas a de agora."));
+        GoesOn::default().is_left(&mut st, turn);
+        assert_eq!(st.goes_on.told(), None);
     }
 
     /// A name of signs alone is that name or none: never the window in front, and never all of them.
