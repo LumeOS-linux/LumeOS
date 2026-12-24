@@ -1838,16 +1838,22 @@ impl App {
                 }
             }
             Message::ColumnResizeStart(col) => {
-                let w = view::sized_columns(self.tab(), self.columns_for(self.tab()), self.tab().sort).width(col);
-                self.col_resize = Some((col, w, None));
+                let seen = self.columns_seen();
+                self.prefs.columns.hold(&seen);
+                self.col_resize = Some((col, seen.width(col), None));
             }
             Message::ColumnResizeMove(x) => {
+                // The names keep what is theirs: none goes as one is dragged.
+                let widest = self.col_resize.as_ref().map_or(f32::INFINITY, |(col, ..)| {
+                    let room = view::columns_room(self.tab(), &self.effective_layout(), self.content_w());
+                    self.columns_seen().widest(*col, view::place_of(self.tab()), room)
+                });
                 if let Some((col, start_w, origin)) = &mut self.col_resize {
                     match origin {
                         None => *origin = Some(x),
                         Some(origin) => {
                             // The grip is the column's left edge: left widens.
-                            let w = *start_w - (x - *origin);
+                            let w = (*start_w - (x - *origin)).min(widest);
                             let col = *col;
                             self.prefs.columns.set_width(col, w);
                         }
@@ -1856,6 +1862,7 @@ impl App {
             }
             Message::PointerUp => {
                 self.col_resize = None;
+                self.prefs.columns.let_go();
                 // On a row, the dialog was told already.
                 if self.columns_dialog.is_some() {
                     return self.update(Message::ColumnsDialogEvent(columns_dialog::Event::Cancel));
@@ -4220,6 +4227,11 @@ impl App {
         self.tab_mut().refilter();
     }
 
+    /// The columns of the tab shown, as they are drawn.
+    fn columns_seen(&self) -> viewprefs::Columns {
+        view::fitted_columns(self.tab(), self.columns_for(self.tab()), &self.effective_layout(), self.content_w())
+    }
+
     fn content_w(&self) -> f32 {
         (self.window_w - self.content_x()).max(1.0)
     }
@@ -4959,7 +4971,7 @@ impl App {
         );
         let search_w = self.search_w();
         let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
-            look::open_field(query, self.search_id.clone(), search_w).into()
+            look::open_field(query, self.search_id.clone(), search_w, !fit.more).into()
         } else if fit.search.is_none() {
             look::bar_button(look::field_glyph(sym::MAGNIFYINGGLASS), BAR_GLYPH, false, Some(Message::SearchToggle))
         } else {
@@ -5469,7 +5481,7 @@ impl Application for App {
             main = main.push(panel);
         }
         // The Finder's path bar: the toolbar has no path any more.
-        main = main.push(view::status_bar(tab));
+        main = main.push(view::status_bar(tab, self.content_w()));
         if let Some(ch) = &self.chooser {
             let current_dir = tab.location.path_opt().map(PathBuf::as_path);
             main = main.push(ch.footer_view(current_dir, tab.selected.len(), self.chooser_can_confirm()));
