@@ -19822,6 +19822,8 @@ sys.stdin.read()
                 crate::actions::tests::describe_screen(screen(true));
                 let turn = run(&format!("refused{i}"), &[types, types, GIVES_UP], vec![]).await;
                 assert_eq!((turn.inputs, turn.ok), (0, false), "{types}: {}", turn.answer);
+                // and for this reason, not for any other that holds a click back
+                assert!(turn.answer.contains(in_plain_words(crate::actions::NOT_TO_TYPE)), "{types}: {}", turn.answer);
                 // it had been clicked for itself
                 let clicks = r#"{"ops":[{"type":"click","target":"Seguir"}],"continue_loop":true}"#;
                 let turn = run(&format!("clicks{i}"), &[clicks, types, GIVES_UP], vec![]).await;
