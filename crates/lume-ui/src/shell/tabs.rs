@@ -628,7 +628,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Crossed<'_, M> {
 
     #[cfg(feature = "a11y")]
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
-        let of = self.parts.iter().zip(layout.children()).zip(&tree.children);
+        let shown = if tree.state.downcast_ref::<Held>().crossed(true) { 2 } else { 1 };
+        let of = self.parts.iter().zip(layout.children()).zip(&tree.children).take(shown);
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
 }
