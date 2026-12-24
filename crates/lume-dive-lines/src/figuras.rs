@@ -21,7 +21,8 @@ struct Figure {
     ratio: f64,
     stretches: bool,
     other: Color,
-    shapes: Vec<Drawn>,
+    /// A line of the file for each shape. How many points a curve needs depends on the box.
+    shapes: Vec<&'static str>,
 }
 
 /// One shape, in hundredths of the box.
@@ -67,7 +68,7 @@ pub fn figure(name: &str, at: Rect, color: Color, other: Option<Color>) -> Optio
         Tone::Of { second: false, darker } => shaded(color, darker),
         Tone::Of { second: true, darker } => shaded(other.unwrap_or(figure.other), darker),
     };
-    let shapes = figure.shapes.iter().map(|drawn| {
+    let shapes = figure.shapes.iter().filter_map(|line| shape(line, figure.ratio, at.w / at.h)).map(|drawn| {
         let fill = tone(drawn.fill);
         let line = drawn.line.map_or(if is_pale(fill) { Color::new(Hue::Gray, 5) } else { fill }, tone);
         let paint = Paint { fill, line };
@@ -157,14 +158,15 @@ fn read(text: &'static str) -> Result<Vec<Figure>, String> {
             });
         } else {
             let figure = figures.last_mut().ok_or_else(bad)?;
-            let drawn = shape(line, figure.ratio).ok_or_else(bad)?;
-            figure.shapes.push(drawn);
+            shape(line, figure.ratio, figure.ratio).ok_or_else(bad)?;
+            figure.shapes.push(line);
         }
     }
     Ok(figures)
 }
 
-fn shape(line: &str, ratio: f64) -> Option<Drawn> {
+/// `ratio` is the one that the figure is written for, and `shown` that of the box it comes into.
+fn shape(line: &str, ratio: f64, shown: f64) -> Option<Drawn> {
     let mut words = line.split_whitespace();
     let (kind, colors) = (words.next()?, words.next()?);
     let words: Vec<&str> = words.collect();
@@ -184,7 +186,7 @@ fn shape(line: &str, ratio: f64) -> Option<Drawn> {
                 .flat_map(|n| part.iter().map(move |&(far, around, corner)| (far, (n as f64 + around) * step, corner)))
                 .map(|(far, turn, corner)| ((cx + far * turn.sin(), cy - far * ratio * turn.cos()), corner))
                 .collect();
-            Kind::Closed(smoothed(&points, true, ratio))
+            Kind::Closed(smoothed(&points, true, shown))
         }
         _ => {
             let point = |word: &&str| {
@@ -195,10 +197,10 @@ fn shape(line: &str, ratio: f64) -> Option<Drawn> {
             let straight = || points.iter().map(|point| point.0).collect();
             match kind {
                 "shape" => Kind::Closed(straight()),
-                "round" => Kind::Closed(smoothed(&points, true, ratio)),
-                "puff" => Kind::Closed(puffed(&points, ratio)),
+                "round" => Kind::Closed(smoothed(&points, true, shown)),
+                "puff" => Kind::Closed(puffed(&points, ratio, shown)),
                 "line" => Kind::Open { points: straight(), smooth: false },
-                "wave" => Kind::Open { points: smoothed(&points, false, ratio), smooth: true },
+                "wave" => Kind::Open { points: smoothed(&points, false, shown), smooth: true },
                 _ => return None,
             }
         }
@@ -217,8 +219,8 @@ fn tone(word: &str) -> Option<Tone> {
     }
 }
 
-/// A curve through the points, that turns sharply only at those with `true`. `ratio` tells the angles in a box that is no square.
-fn smoothed(points: &[(Point, bool)], closed: bool, ratio: f64) -> Vec<Point> {
+/// A curve through the points, that turns sharply only at those with `true`. `shown` tells the angles in a box that is no square.
+fn smoothed(points: &[(Point, bool)], closed: bool, shown: f64) -> Vec<Point> {
     let count = points.len();
     let sides = if closed { count } else { count - 1 };
     let at = |n: usize| points[n % count].0;
@@ -247,7 +249,7 @@ fn smoothed(points: &[(Point, bool)], closed: bool, ratio: f64) -> Vec<Point> {
             let mix = |p: f64, a: f64, q: f64, b: f64| (2.0 * t3 - 3.0 * t2 + 1.0) * p + (t3 - 2.0 * t2 + t) * a + (3.0 * t2 - 2.0 * t3) * q + (t3 - t2) * b;
             (mix(from.0, a.0, to.0, b.0), mix(from.1, a.1, to.1, b.1))
         };
-        curve.extend(few(place, ratio));
+        curve.extend(few(place, shown));
     }
     if !closed {
         curve.push(at(count - 1));
@@ -256,10 +258,10 @@ fn smoothed(points: &[(Point, bool)], closed: bool, ratio: f64) -> Vec<Point> {
 }
 
 /// The start of a curve, that goes from 0 to 1, and as few points of it as turn no more than [`TURN`] each.
-fn few(place: impl Fn(f64) -> Point, ratio: f64) -> Vec<Point> {
+fn few(place: impl Fn(f64) -> Point, shown: f64) -> Vec<Point> {
     const FINE: usize = 64;
     let fine: Vec<Point> = (0..=FINE).map(|n| place(n as f64 / FINE as f64)).collect();
-    let heads: Vec<f64> = fine.windows(2).map(|two| (two[1].1 - two[0].1).atan2((two[1].0 - two[0].0) * ratio)).collect();
+    let heads: Vec<f64> = fine.windows(2).map(|two| (two[1].1 - two[0].1).atan2((two[1].0 - two[0].0) * shown)).collect();
     let turns: Vec<f64> = heads.windows(2).map(|two| (two[1] - two[0]).sin().atan2((two[1] - two[0]).cos()).abs().to_degrees()).collect();
     let parts = (turns.iter().sum::<f64>() / TURN).ceil().max(1.0);
     let each = turns.iter().sum::<f64>() / parts;
@@ -275,7 +277,7 @@ fn few(place: impl Fn(f64) -> Point, ratio: f64) -> Vec<Point> {
 }
 
 /// Every side is an arc that goes out, but the one after a point with `true`.
-fn puffed(points: &[(Point, bool)], ratio: f64) -> Vec<Point> {
+fn puffed(points: &[(Point, bool)], ratio: f64, shown: f64) -> Vec<Point> {
     let mut edge = Vec::new();
     for (n, &(from, straight)) in points.iter().enumerate() {
         let to = points[(n + 1) % points.len()].0;
@@ -292,7 +294,7 @@ fn puffed(points: &[(Point, bool)], ratio: f64) -> Vec<Point> {
             let at = (half.0 * along + half.1 * out, half.1 * along - half.0 * out);
             ((from.0 + to.0) / 2.0 + at.0 / ratio, (from.1 + to.1) / 2.0 + at.1)
         };
-        edge.extend(few(place, ratio));
+        edge.extend(few(place, shown));
     }
     edge
 }
@@ -317,14 +319,14 @@ mod tests {
 
     #[test]
     fn every_figure_is_a_few_shapes_inside_its_box() {
-        for name in names() {
-            let shapes = drawn(name, 300.0, 300.0);
+        for (name, (w, h)) in names().iter().flat_map(|name| [(300.0, 300.0), (800.0, 150.0), (150.0, 400.0)].map(|size| (name, size))) {
+            let shapes = drawn(name, w, h);
             assert!((1..=6).contains(&shapes.len()), "{name}: {}", shapes.len());
             let points: Vec<Point> = shapes.iter().flat_map(places).collect();
             // A curve may go a little over the edge.
-            let inside = |(x, y): &Point| (85.0..=415.0).contains(x) && (185.0..=515.0).contains(y);
+            let inside = |(x, y): &Point| (100.0 - w * 0.05..=100.0 + w * 1.05).contains(x) && (200.0 - h * 0.05..=200.0 + h * 1.05).contains(y);
             assert!(points.iter().all(inside), "{name}: {points:?}");
-            assert!(points.iter().any(|point| point.1 > 480.0), "{name} floats");
+            assert!(points.iter().any(|point| point.1 > 200.0 + h * 0.93), "{name} floats");
             for shape in &shapes {
                 let least = if matches!(shape, Shape::Polygon { .. }) { 3 } else { 2 };
                 assert!((least..=MOST).contains(&places(shape).len()), "{name}: {shape:?}");
@@ -393,7 +395,9 @@ mod tests {
             assert!(corners <= 50, "{name}: {corners}");
         }
         // A line around each of its puffs, and the flat side.
-        assert!(cost(&drawn("nuvem", 200.0, 200.0)).0 <= 7);
+        for (w, h) in [(200.0, 200.0), (800.0, 150.0), (150.0, 400.0)] {
+            assert!(cost(&drawn("nuvem", w, h)).0 <= 7, "{w} by {h}");
+        }
     }
 
     /// Corners that the hands rest on, points, and how long the strokes are.
