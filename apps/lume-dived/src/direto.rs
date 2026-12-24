@@ -591,21 +591,26 @@ struct Look {
     windows: String,
 }
 
+/// The screen in front, and the windows as they were then.
+async fn picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedFrame, WmState), String> {
+    refresh_windows(shared).await;
+    let (wm, config) = {
+        let st = shared.lock().await;
+        (st.wm_state.clone(), open_eyed(&st.config))
+    };
+    let edge = wm.focused_output_ref().map_or(LONGEST_EDGE, |output| {
+        let (width, height) = output.logical_size();
+        longest_edge(width, height)
+    });
+    Ok((capture_screen(&wm, &config, None, Some(edge)).await?, wm))
+}
+
 /// The picture, once it shows something else than `before` or after a few tries.
 async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) -> Result<Look, String> {
     let _time = times::part(shared, Part::Picture).await;
     let mut tries = 0;
     loop {
-        refresh_windows(shared).await;
-        let (wm, config) = {
-            let st = shared.lock().await;
-            (st.wm_state.clone(), open_eyed(&st.config))
-        };
-        let edge = wm.focused_output_ref().map_or(LONGEST_EDGE, |output| {
-            let (width, height) = output.logical_size();
-            longest_edge(width, height)
-        });
-        let frame = capture_screen(&wm, &config, None, Some(edge)).await?;
+        let (frame, wm) = picture(shared).await?;
         tries += 1;
         if tries < LOOKS && before.is_some_and(|before| before.base64 == frame.base64) {
             tokio::time::sleep(SHOWS).await;
@@ -711,11 +716,12 @@ const ROOM: f64 = 0.75;
 const AT_A_SIDE: f64 = 1.0 / 12.0;
 /// And its height is half of the free one or all of it. No such place has a height in between, in parts of the screen. A window that
 /// lume-comp opens next to others can come to an edge too, but keeps its own height.
-const NOT_SNAPPED: std::ops::Range<f64> = 0.55..0.80;
+const NOT_SNAPPED: std::ops::Range<f64> = 0.55..0.74;
 /// The bar of a window as lume-comp draws it, in both looks and with some room for error.
 const BAR: std::ops::RangeInclusive<f64> = 28.0..=48.0;
-/// A window gets its new size within this time.
+/// A window gets its new size within this time, and then it and what is in it come to rest within this one.
 const GROWS_IN: Duration = Duration::from_millis(800);
+const RESTS_IN: Duration = Duration::from_millis(1000);
 
 /// The browser in front that is small for a drawing, and a point in the empty part of its bar, where a double click maximizes it. `None`
 /// too for a window that is snapped or tiled, and where the point is not sure. One that the user made small by hand is taken for small:
@@ -745,25 +751,40 @@ fn small_for_a_drawing(wm: &WmState, scene: Option<&Scene>) -> Option<(String, (
     }
     let map = scene.filter(|scene| scene.window_id == window.id)?.mapping?;
     let is_of_now = (map.content.x, map.content.y - map.titlebar, map.content.w) == (f64::from(window.x), f64::from(window.y), width);
-    // The buttons are at the two ends of the bar, whatever the look, and the title is in its middle and can be pressed too.
+    // The buttons are at the two ends of the bar, whatever the look. The title between them is only text: a double click counts there too.
     (is_of_now && BAR.contains(&map.titlebar) && width >= 480.0).then(|| (window.id.clone(), (f64::from(window.x) + width * 0.3, f64::from(window.y) + map.titlebar / 2.0)))
 }
 
-/// Maximizes the window `id`. Once: the same double click takes a maximized one back. Whether it grew.
-async fn gives_room(shared: &Arc<Mutex<SharedState>>, id: &str, at: (f64, f64)) -> bool {
+/// Maximizes the window `id`. Once: the same double click takes a maximized one back. When it grew, it waits until the window and the
+/// screen are at rest, for the model takes its places from the picture that comes next.
+async fn gives_room(shared: &Arc<Mutex<SharedState>>, id: &str, at: (f64, f64)) {
+    const NEXT: Duration = Duration::from_millis(50);
     let began = Instant::now();
-    let size = |wm: &WmState| wm.windows.iter().find(|w| w.id == id).map(|w| i64::from(w.width) * i64::from(w.height));
-    let before = size(&shared.lock().await.wm_state);
+    let place = async || {
+        refresh_windows(shared).await;
+        shared.lock().await.wm_state.windows.iter().find(|w| w.id == id).map(|w| (w.x, w.y, w.width, w.height))
+    };
+    let size = |place: Option<(i32, i32, i32, i32)>| place.map_or(0, |(_, _, width, height)| i64::from(width) * i64::from(height));
+    let before = place().await;
     let click = DiveInputOp::PointerClick { x: Some(at.0), y: Some(at.1), button: DiveMouseButton::Left, count: 2 };
     let sent = send_to(shared, vec![click], vec![id.into()]).await;
-    let mut grew = false;
-    while sent.is_ok() && !grew && began.elapsed() < GROWS_IN {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        refresh_windows(shared).await;
-        grew = size(&shared.lock().await.wm_state) > before;
+    let mut now = before;
+    while sent.is_ok() && size(now) <= size(before) && began.elapsed() < GROWS_IN {
+        tokio::time::sleep(NEXT).await;
+        now = place().await;
     }
-    trace::emit("direct.room", json!({ "sent": sent.is_ok(), "grew": grew, "ms": began.elapsed().as_millis() as u64 }));
-    grew
+    let (grew, grown) = (size(now) > size(before), Instant::now());
+    let (mut rests, mut shot) = (!grew, None);
+    while !rests && grown.elapsed() < RESTS_IN {
+        tokio::time::sleep(NEXT).await;
+        let (was, before) = (std::mem::replace(&mut now, place().await), shot.take());
+        // Only a window that stays is looked at.
+        if was == now {
+            shot = picture(shared).await.ok().map(|(frame, _)| frame.base64);
+            rests = shot.is_some() && shot == before;
+        }
+    }
+    trace::emit("direct.room", json!({ "sent": sent.is_ok(), "grew": grew, "rests": rests, "ms": began.elapsed().as_millis() as u64 }));
 }
 
 /// The first `done` of a drawing comes back with this and a new picture.
@@ -863,7 +884,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             if let Some((id, at)) = small.filter(|(id, _)| !enlarged.contains(id)) {
                 enlarged.push(id.clone());
                 gives_room(shared, &id, at).await;
-                look = match self::look(shared, Some(&look.frame)).await {
+                look = match self::look(shared, None).await {
                     Ok(look) => look,
                     Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
                 };
@@ -1509,6 +1530,54 @@ mod tests {
         assert_eq!(turns(&|wm, _| wm.outputs.clear()), None);
         assert_eq!(turns(&|wm, _| wm.windows.push(WmWindow { id: "2".into(), focused: false, ..wm.windows[0].clone() })), None, "the tabs of a stack");
         assert!(small_for_a_drawing(&browser_at(SMALL, 32).0, None).is_none());
+    }
+
+    /// A window in every place that lume-comp snaps to, on small and large screens, as its `TiledCorners` have it: below a bar of 38,
+    /// with a gap of 8, and with a dock that keeps room for itself or none.
+    #[test]
+    fn a_snapped_window_is_left_alone_on_any_screen() {
+        for (wide, high) in [(1280, 800), (1366, 768), (1280, 720), (1920, 1080), (1920, 1200), (2560, 1440)] {
+            for dock in [0, 64, 96] {
+                let (top, gap) = (38, 8);
+                let free = high - top - dock;
+                let (whole, half) = ((wide - 2 * gap, free - 2 * gap), (wide / 2 - gap * 3 / 2, free / 2 - gap * 3 / 2));
+                let (right, low) = (wide / 2 + gap / 2, top + free / 2 + gap / 2);
+                for (x, y, width, height) in [
+                    (gap, top + gap, half.0, whole.1), (right, top + gap, half.0, whole.1), (gap, top + gap, whole.0, half.1), (gap, low, whole.0, half.1),
+                    (gap, top + gap, half.0, half.1), (right, top + gap, half.0, half.1), (gap, low, half.0, half.1), (right, low, half.0, half.1),
+                ] {
+                    let (mut wm, scene) = browser_at((x, y, width, height), 32);
+                    (wm.outputs[0].width, wm.outputs[0].height) = (wide, high);
+                    assert_eq!(small_for_a_drawing(&wm, Some(&scene)), None, "{wide}x{high}, dock {dock}: {width}x{height} at {x} {y}");
+                }
+            }
+        }
+    }
+
+    /// It grows in steps, and the page puts its things in place after that: only what stays goes to the model.
+    #[tokio::test]
+    async fn a_window_that_grows_is_waited_for_until_it_rests() {
+        let (wm, _) = browser_at((503, 200, 913, 774), 32);
+        let step = |i: i32| {
+            let mut wm = wm.clone();
+            (wm.windows[0].x, wm.windows[0].width) = (503 - 50 * i, 913 + 100 * i);
+            Some(wm)
+        };
+        let steps: Vec<Option<WmState>> = std::iter::repeat_n(step(0), 2).chain((1..=10).map(step)).collect();
+        let (sock, seen) = daemon::tests::fake_comp_showing("room-steps", "ok", steps);
+        let shared = daemon::tests::acting(&sock);
+        shared.lock().await.wm_state = wm.clone();
+        let drawn = |what: &str| Some(CapturedFrame { width: 400, height: 300, base64: what.into(), ..CapturedFrame::default() });
+        crate::capture::PICTURE.set(drawn("half"));
+        crate::capture::AFTER_SHOT.set(Some(Box::new(move || {
+            crate::capture::PICTURE.set(drawn("more"));
+            crate::capture::AFTER_SHOT.set(Some(Box::new(move || crate::capture::PICTURE.set(drawn("all")))));
+        })));
+        daemon::as_task(&shared, gives_room(&shared, "1", (776.0, 216.0))).await;
+        assert_eq!(shared.lock().await.wm_state.windows[0].width, 1913, "its last size");
+        assert!(crate::capture::PICTURE.with_borrow(|now| now.as_ref().is_some_and(|now| now.base64 == "all")), "and what is drawn in it");
+        assert_eq!(daemon::tests::inputs(&seen), 1);
+        crate::capture::PICTURE.set(None);
     }
 
     /// The window grows before the model is asked anything. Whether it does or not, there is no second try: that would take it back.
