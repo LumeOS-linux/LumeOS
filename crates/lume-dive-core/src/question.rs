@@ -41,6 +41,8 @@ pub enum Does {
 pub enum InApp {
     PressInFiles,
     PressInEditor,
+    /// A button of the editor that throws away what is not saved, maybe of a tab that is not in front.
+    LosesInEditor,
     PressInViewer,
     PressUnseen,
     /// `text` goes to `what`.
@@ -225,6 +227,7 @@ pub mod pt {
             InApp::PressInFiles if what.is_empty() => "Clico num botão do Files? Não consigo ver o que ele faz.".into(),
             InApp::PressInFiles => format!("Clico {looks}no Files? Não consigo conferir o que é."),
             InApp::PressInEditor => format!("Clico no editor com {} aberto? O clique pode salvar o arquivo.", named("um arquivo sem nome")),
+            InApp::LosesInEditor => format!("Clico {looks}no editor? O que não foi salvo pode se perder, também em outras abas."),
             InApp::PressInViewer if what.is_empty() => "Clico neste ponto do Viewer? Não vejo o que há ali.".into(),
             InApp::PressInViewer => format!("Clico {looks}no Viewer? Não vejo o que há ali."),
             InApp::PressUnseen => format!("Clico em {}? Não consigo conferir o que é.", if what.is_empty() { "algo".into() } else { format!("algo que parece ser «{what}»") }),
@@ -360,6 +363,8 @@ mod tests {
             (InApp::PressInFiles, "", "Clico num botão do Files? Não consigo ver o que ele faz."),
             (InApp::PressInFiles, "Opções", "Clico no que parece ser «Opções» no Files? Não consigo conferir o que é."),
             (InApp::PressInEditor, ".zshrc", "Clico no editor com «.zshrc» aberto? O clique pode salvar o arquivo."),
+            (InApp::LosesInEditor, "", "Clico no editor? O que não foi salvo pode se perder, também em outras abas."),
+            (InApp::LosesInEditor, "Quit Now", "Clico no que parece ser «Quit Now» no editor? O que não foi salvo pode se perder, também em outras abas."),
             (InApp::PressInViewer, "", "Clico neste ponto do Viewer? Não vejo o que há ali."),
             (InApp::PressInViewer, "Mais", "Clico no que parece ser «Mais» no Viewer? Não vejo o que há ali."),
             (InApp::PressUnseen, "Opções", "Clico em algo que parece ser «Opções»? Não consigo conferir o que é."),

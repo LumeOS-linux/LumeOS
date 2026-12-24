@@ -864,6 +864,13 @@ pub(crate) fn throws_away(front: &WmWindow, ops: &[DiveInputOp], said: &str) -> 
     clicks && is_editor(front) && is_unsaved(&front.title) && crate::risk::lets_go(said)
 }
 
+/// Whether the model says that it clicks on what quits the editor. "Quit Now" loses what no draft could keep, in any tab.
+fn quits(said: &str) -> bool {
+    let words = low(said);
+    let has = |list: &[&str]| words.split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word));
+    has(&["quit", "sair", "saia", "encerrar", "exit"])
+}
+
 /// Whether the model says that it clicks in the text itself, and not on a button.
 fn is_in_the_text(said: &str) -> bool {
     let words = low(said);
@@ -887,6 +894,10 @@ fn editor(op: &DiveInputOp, title: &str, asked: &str, said: &str, before: &Typed
         }
     };
     match op {
+        // The title is of the tab in front, and what is lost may be in another: no word of the user is for all of them.
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if quits(said) || !unsaved && crate::risk::lets_go(said) => {
+            ask(Does::InApp(InApp::LosesInEditor), if said.chars().count() > MOST_SHOWN { "" } else { said.trim() })
+        }
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if unsaved && crate::risk::lets_go(said) => {
             if before.may_lose { Say::Go } else { Say::Never(LOSES) }
         }
@@ -1326,6 +1337,20 @@ mod tests {
             assert_eq!(on(TITLE, "escreve oi", said, &fresh), Say::Other, "{said}");
         }
         assert_eq!(on("notas.txt", "escreve oi", "o botão da esquerda", &fresh), Say::Other, "it is saved");
+
+        // What would be lost may be in a tab that is not in front, whose title nobody sees.
+        for title in ["notas.txt", "Untitled", TITLE, ".zshrc"] {
+            for asked in ["fecha o editor", "fecha o editor sem salvar"] {
+                for before in [fresh.clone(), fresh.clone().may_lose(true)] {
+                    for said in ["Quit Now", "o botão Quit Now", "Sair agora", "Sair sem salvar"] {
+                        assert!(asks(&on(title, asked, said, &before)).contains("em outras abas"), "{title}, {asked}: {said}");
+                    }
+                }
+            }
+        }
+        for said in ["Discard", "Não salvar"] {
+            assert!(asks(&on("notas.txt", "fecha a aba sem salvar", said, &fresh.clone().may_lose(true))).contains(&format!("«{said}»")), "{said}");
+        }
 
         // Tab goes to the buttons there, and Enter and space press them.
         let front = |title: &str| WmWindow { id: "1".into(), title: title.into(), ..WmWindow::default() };
