@@ -716,7 +716,8 @@ pub(crate) mod tests {
             let mut b = bench().await;
             let mut open = b.connect().await;
             channel::dial(&mut open, &[7; 32], &hello("phone")).await.unwrap();
-            assert!(matches!(b.event().await, Event::Up { .. }));
+            // Its end is held: without it the session is over by itself.
+            let Event::Up { tx: _tx, .. } = b.event().await else { panic!() };
             let mut half = b.connect().await;
             half.write_all(channel::MAGIC).await.unwrap();
             half.read_exact(&mut [0; 5]).await.unwrap();
