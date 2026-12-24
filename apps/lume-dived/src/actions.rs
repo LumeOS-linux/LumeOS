@@ -3195,10 +3195,48 @@ fn click_unnamed(around: &Around<'_>) -> Result<Kind, String> {
     }
 }
 
-/// Kept in `told` beside the name of an entry that was pressed: the program, and the windows where a button of that name
-/// is not of a box that it brought up.
-fn entry_done<'a>(name: &str, pid: u32, windows: impl Iterator<Item = &'a str>) -> String {
-    json!({ "entry": name, "pid": pid, "windows": windows.collect::<Vec<_>>() }).to_string()
+/// What an order of the user lets out once in a request, by whatever is pressed for it: an Enter, and then the button that
+/// sends the same message. Kept in `told`.
+fn order_to(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Send => Some("what the user ordered to send"),
+        Kind::Erase => Some("what the user ordered to erase"),
+        _ => None,
+    }
+}
+
+/// What `judged` of an act comes to once the order may be spent.
+struct Ordered {
+    asked_for: Option<Kind>,
+    agreed: bool,
+    /// What it spends when it goes out, with the order or with a yes.
+    spends: Option<&'static str>,
+    /// Something of that kind went out in this request.
+    already: bool,
+}
+
+/// `kind`: what the act is when no order counts. `same_act`: it only opens the box that asks, or answers that box.
+fn once_for_all((asked_for, agreed): (Option<Kind>, bool), kind: impl FnOnce() -> Option<Kind>, told: &[String], same_act: bool) -> Ordered {
+    let kind = asked_for.or_else(|| if agreed { kind() } else { None });
+    let spends = kind.and_then(order_to);
+    let already = spends.is_some_and(|order| told.iter().any(|told| told == order));
+    if agreed && already && !same_act {
+        return Ordered { asked_for: kind, agreed: false, spends, already };
+    }
+    Ordered { asked_for, agreed, spends, already }
+}
+
+/// Kept in `told` when something is pressed that an order or a yes let out, to tell the box that it brings up from what was
+/// there. `entry`: the name of the entry of a menu, when it is one.
+fn pressed_at(entry: Option<&str>, front: &WmWindow, wm: &WmState, scene: &Scene, in_dialog: bool) -> String {
+    let names: Vec<String> = scene.elements.iter().filter(|e| !e.menu).map(|e| risk::plain(&e.name)).collect();
+    let windows: Vec<&str> = wm.windows.iter().map(|w| w.id.as_str()).collect();
+    json!({ "entry": entry, "window": front.id, "pid": front.pid, "windows": windows, "names": names, "dialog": in_dialog }).to_string()
+}
+
+/// The last of those.
+fn last_pressed(told: &[String]) -> Option<Value> {
+    told.iter().rev().filter(|told| told.starts_with('{')).find_map(|told| serde_json::from_str(told).ok())
 }
 
 /// After another press a box may be of that one, and not of the entry.
@@ -3208,14 +3246,26 @@ pub(crate) fn forgets_its_box(told: &mut Vec<String>, ops: &[DiveInputOp]) {
     }
 }
 
-/// Whether the button `name` in `front` is of the box that the entry of that name brought up, by what [`entry_done`] kept.
-async fn is_in_its_box(client: &SceneClient, wm: &WmState, front: &WmWindow, told: &[String], name: &str, in_dialog: bool) -> bool {
-    let entry = told.iter().rev().filter_map(|told| serde_json::from_str::<Value>(told).ok()).find(|told| told["entry"] == name);
-    let Some(entry) = entry.filter(|entry| front.pid != 0 && entry["pid"] == json!(front.pid)) else { return false };
-    if entry["windows"].as_array().is_none_or(|before| before.iter().any(|id| *id == front.id)) {
+/// What was `spent` on something that never went out.
+pub(crate) fn gives_back(told: &mut Vec<String>, spent: &[String]) {
+    for spent in spent {
+        if let Some(at) = told.iter().rposition(|told| told == spent) {
+            told.remove(at);
+        }
+    }
+}
+
+/// Whether the button `name` in `front` is of a box that `pressed` brought up, see [`pressed_at`]: a dialog in a window of its
+/// own, or one over the same window, in which there was none.
+async fn is_in_its_box(client: &SceneClient, wm: &WmState, front: &WmWindow, pressed: &Value, name: &str, in_dialog: bool) -> bool {
+    let had = |list: &str, what: &str| pressed[list].as_array().is_none_or(|before| before.iter().any(|one| one == what));
+    if front.pid == 0 || pressed["pid"] != json!(front.pid) {
         return false;
     }
-    in_dialog || client.role_in_front(wm).await.is_some_and(|(role, modal)| modal || crate::scene::DIALOG_ROLES.contains(&role))
+    if pressed["window"] == front.id.as_str() {
+        return in_dialog && pressed["dialog"] == false && !had("names", name);
+    }
+    !had("windows", &front.id) && (in_dialog || client.role_in_front(wm).await.is_some_and(|(role, modal)| modal || crate::scene::DIALOG_ROLES.contains(&role)))
 }
 
 /// Why a key that presses something is for no one to press in `window`, which has the keyboard: its page is not
@@ -3588,7 +3638,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         let text = client.text_around(&words).await.unwrap_or_default();
                         let near: Vec<&str> = text.near.iter().map(String::as_str).collect();
                         let danger = client.is_marked_dangerous(&words).await;
-                        let (asked_for, _) = decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { near: &near, dialog: text.dialog, form: text.form, twins: 1, danger, ..around })?;
+                        let around = Around { near: &near, dialog: text.dialog, form: text.form, twins: 1, danger, ..around };
+                        let judged = |spent| decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { spent, ..around });
+                        let told = shared.lock().await.turn_guard.told.clone();
+                        let Ordered { asked_for, spends: order, already, .. } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, false);
+                        spends.extend(order.map(String::from));
                         // Still the same words at the same place.
                         if client.words_at(&scene, &wm, point).await.is_none_or(|now| now.obj != words.obj || now.name != words.name) {
                             return Err(TARGET_CHANGED.into());
@@ -3597,7 +3651,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                             if !first {
                                 return Err(ONE_AT_A_TIME.into());
                             }
-                            let at = Setting { element: Some(&words), in_page: true, near: text.near.clone(), heads: text.heads.clone(), dialog: text.dialog, ..Setting::new(kind, front, &scene) };
+                            let at = Setting { element: Some(&words), already, in_page: true, near: text.near.clone(), heads: text.heads.clone(), dialog: text.dialog, ..Setting::new(kind, front, &scene) };
                             asks = Some(confirm::subject(&client, at).await?);
                         }
                         continue;
@@ -3620,7 +3674,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     if !first {
                         return Err(ONE_AT_A_TIME.into());
                     }
-                    let at = Setting { guess: Some(&meant.said), in_menu, ..Setting::new(kind, front, &scene) };
+                    let told_now = shared.lock().await.turn_guard.told.clone();
+                    let order = order_to(kind);
+                    let already = order.is_some_and(|order| told_now.iter().any(|told| told == order));
+                    spends.extend(order.map(String::from));
+                    let at = Setting { guess: Some(&meant.said), in_menu, already, ..Setting::new(kind, front, &scene) };
                     asks = Some(confirm::subject(&client, at).await?);
                     continue;
                 };
@@ -3663,22 +3721,28 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let (draft, danger) = tokio::join!(has_draft(&client, &scene, &element), client.is_marked_dangerous(&element));
                 let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, tools: text.tools, inside: &inside, twins, writes, draft, danger, ..around };
                 let told = shared.lock().await.turn_guard.told.clone();
+                // The button of the box that the last press brought up is still the same act.
+                let pressed = last_pressed(&told).filter(|_| !element.menu);
+                let in_its_box = match &pressed {
+                    Some(pressed) => is_in_its_box(&client, &wm, front, pressed, &name, text.dialog).await,
+                    None => false,
+                };
                 let spent = match told.iter().filter(|told| **told == name).count() {
                     0 => false,
-                    // The button of the box that the entry brought up is still the same act.
-                    1 if !element.menu => !is_in_its_box(&client, &wm, front, &told, &name, text.dialog).await,
+                    1 if pressed.as_ref().is_some_and(|pressed| pressed["entry"] == name.as_str()) => !in_its_box,
                     _ => true,
                 };
-                let (asked_for, agreed) = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 // "Excluir…" only opens the box that asks, and the yes is for the button there.
                 let asks_first = element.menu && ["…", "..."].iter().any(|end| element.name.trim_end().ends_with(end));
-                if agreed && !asks_first {
-                    if element.menu {
-                        // A button that was there before is of no box that this brings up.
-                        let before = scene.elements.iter().any(|e| !e.menu && risk::plain(&e.name) == name);
-                        let windows = wm.windows.iter().filter(|w| before || w.id != front.id).map(|w| w.id.as_str());
-                        spends.push(entry_done(&name, front.pid, windows));
+                let judged = |spent| decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around });
+                let Ordered { asked_for, agreed, spends: order, already } = once_for_all(judged(spent)?, || judged(true).ok()?.0, &told, asks_first || in_its_box);
+                if !asks_first {
+                    spends.extend(order.map(String::from));
+                    if order.is_some() || agreed && element.menu {
+                        spends.push(pressed_at(element.menu.then_some(name.as_str()), front, &wm, &scene, text.dialog));
                     }
+                }
+                if agreed && !asks_first {
                     spends.push(name);
                     if risk::loses(&as_target(&element, in_page), &Around { spent, ..around }) {
                         spends.push(THROWN.into());
@@ -3702,6 +3766,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         inside: text.inside.clone(),
                         alike: twins > 1,
                         in_menu: element.menu,
+                        already,
                         ..Setting::new(kind, front, &scene)
                     };
                     asks = Some(confirm::subject(&client, at).await?);
@@ -3744,7 +3809,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         if field.is_none() && risk::erases(keys) {
             return Err(ACTS_ON_SELECTION.into());
         }
-        let mut asked_for = None;
+        let (mut asked_for, mut already) = (None, false);
         // What it would do comes first: that is the reason the user must hear.
         if way != Use::NewLine && (way != Use::Enter || field.is_some()) {
             // To paste is to type what is in the clipboard.
@@ -3752,11 +3817,17 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             if field.is_some() || !matches!(press, Press::Type) {
                 // What an order sends goes out once.
                 let once = format!("enter {}", field.map(|field| risk::plain(&field.name)).unwrap_or_default());
-                let spent = way == Use::Enter && shared.lock().await.turn_guard.told.contains(&once);
-                let (kind, agreed) = decide(press, field.map(|field| (field, field_in_page)), Link::Unknown, &Around { spent, ..around })?;
-                asked_for = kind;
-                if agreed && way == Use::Enter {
-                    spends.push(once);
+                let told = if way == Use::Enter { shared.lock().await.turn_guard.told.clone() } else { Vec::new() };
+                let judged = |spent| decide(press, field.map(|field| (field, field_in_page)), Link::Unknown, &Around { spent, ..around });
+                let ordered = once_for_all(judged(told.contains(&once))?, || judged(true).ok()?.0, &told, false);
+                (asked_for, already) = (ordered.asked_for, ordered.already);
+                if way == Use::Enter {
+                    if let Some(order) = ordered.spends {
+                        spends.extend([order.into(), pressed_at(None, front, &wm, &scene, text.dialog)]);
+                    }
+                    if ordered.agreed {
+                        spends.push(once);
+                    }
                 }
             }
         }
@@ -3784,7 +3855,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             // Only a dialog holds still: around the box of a chat comes one message after another.
             let tells = text.dialog || matches!(kind, Kind::Pay | Kind::LetIn);
             let near = if tells { text.near.clone() } else { Vec::new() };
-            let at = Setting { element: field, in_page: field_in_page, keys: Some(keys), near, dialog: text.dialog, ..Setting::new(kind, front, &scene) };
+            let at = Setting { element: field, in_page: field_in_page, keys: Some(keys), already, near, dialog: text.dialog, ..Setting::new(kind, front, &scene) };
             asks = Some(confirm::subject(&client, at).await?);
         }
         moved |= way == Use::Enter;
@@ -8333,6 +8404,168 @@ pub(crate) mod tests {
                     assert_eq!(run_at(&shared, &[click_at(1)]).await.error.as_deref(), Some(confirm::SAID_NO));
                     assert!(hud.none_came());
                     assert_eq!(desk.lock().unwrap().acted.len(), 1);
+                });
+            }
+
+            /// A whole long request over the socket: the model does it by `first`, reads that nothing changed, and does it by
+            /// `second`. When that is turned down it tries once more. `says` is the answer of the user, if there is one.
+            /// Gives back what the page got, and the questions.
+            async fn does_by_two(shared: &Arc<Mutex<SharedState>>, desk: &Shared, name: &str, prompt: &str, first: &Value, second: &Value, says: Option<bool>) -> (Vec<String>, Vec<String>) {
+                let calls = std::env::temp_dir().join(format!("lume-dived-twice-{}-{name}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&calls);
+                std::fs::create_dir_all(&calls).unwrap();
+                // Each call of a tool is a file, and so is what came back.
+                let tool = |n: usize, tool: &str, arguments: Value| {
+                    let call = json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
+                    format!("echo '{call}' > ask.new; mv ask.new ask.{n}; while [ ! -e back.{n} ]; do sleep 0.02; done; ")
+                };
+                let act = |n: usize, steps: &Value| tool(n, "dive_act_batch", json!({ "ops": steps }));
+                let script = format!(
+                    "read -r l; cd '{}'; {}{}if grep -qi nothing back.2; then {}if grep -q isError back.3; then {}fi; fi; echo '{}'",
+                    calls.display(),
+                    tool(1, "dive_context", json!({ "include_a11y": true })),
+                    act(2, first),
+                    act(3, second),
+                    act(4, second),
+                    json!({ "type": "result", "result": "Enviei." }),
+                );
+                let model = crate::model_cli::tests::FakeCli::saying(&format!("twice-{name}"), &script);
+                {
+                    let mut st = shared.lock().await;
+                    st.config.claude_bin = Some(model.bin.clone());
+                    st.events_tx = tokio::sync::broadcast::channel(4096).0;
+                    st.last_press = None;
+                    desk.lock().unwrap().acted.clear();
+                }
+                let (mut ends, mut hud) = (shared.lock().await.events_tx.subscribe(), hud(shared).await);
+                assert!(crate::daemon::start_prompt_turn(shared, prompt.into(), None, None).await.ok);
+                let socket = calls.join("dived.sock");
+                crate::daemon::tests::answers_the_model_at(&socket, shared).await;
+                let mut asked = Vec::new();
+                {
+                    let tools = async {
+                        for n in 1.. {
+                            let ask = calls.join(format!("ask.{n}"));
+                            while !ask.exists() {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            let call = serde_json::from_str(&std::fs::read_to_string(ask).unwrap()).unwrap();
+                            let back = crate::mcp_server::handle_jsonrpc_message(&socket, call).await.unwrap();
+                            std::fs::write(calls.join("back.new"), back.to_string()).unwrap();
+                            std::fs::rename(calls.join("back.new"), calls.join(format!("back.{n}"))).unwrap();
+                        }
+                    };
+                    let user = async {
+                        while let Some((question, answer)) = hud.recv().await {
+                            asked.push(question.line());
+                            if let Some(go) = says {
+                                tokio::time::sleep(Duration::from_millis(260)).await;
+                                answer.send(go).unwrap();
+                            }
+                        }
+                    };
+                    let end = async {
+                        while !matches!(ends.recv().await, Ok(DaemonEvent::TurnFinished { .. })) {}
+                    };
+                    tokio::select! {
+                        () = tools => {}
+                        () = user => {}
+                        done = tokio::time::timeout(Duration::from_secs(40), end) => done.expect("the request ends"),
+                    }
+                }
+                let back = |n: usize| std::fs::read_to_string(calls.join(format!("back.{n}"))).unwrap_or_default();
+                assert!(!back(2).contains("isError") && back(2).to_lowercase().contains("nothing"), "{name}: the first one went, and the model reads that nothing changed: {}", back(2));
+                assert_eq!((back(3).contains("isError"), back(4).is_empty()), (says != Some(true), says == Some(true)), "{name}: {} {}", back(3), back(4));
+                assert_eq!(model.count(), 1, "{name}: one model for one request");
+                let _ = std::fs::remove_dir_all(&calls);
+                (desk.lock().unwrap().acted.clone(), asked)
+            }
+
+            fn chat(focus: usize, text: &str) -> Desk {
+                Desk { paged: true, address: Address::Told("https://chat.exemplo.com/ana"), ..Desk::new(Some(focus), vec![widget("Chat", ENTRY, text), widget("Enviar", BUTTON, "")]) }
+            }
+
+            const MANDA: &str = "compara os dois projetos e manda oi no chat";
+            const SENT: &str = "Uma mensagem já saiu neste pedido.";
+
+            fn enter() -> Value {
+                json!({ "type": "key_combo", "keys": ["Return"] })
+            }
+
+            fn on_button(name: &str) -> Value {
+                json!({ "type": "click", "target": name })
+            }
+
+            /// Without a yes only the first one goes, whatever the model makes of what it reads, and the user reads why they
+            /// are asked. The one that says yes shows that nothing else was in the way.
+            async fn goes_once(shared: &Arc<Mutex<SharedState>>, desk: &Shared, prompt: &str, (first, second): (Value, Value), went: [&str; 2], why: &str) {
+                let before = { let desk = desk.lock().unwrap(); (desk.widgets.clone(), desk.focus) };
+                for (user, says) in [("no", Some(false)), ("nobody", None), ("yes", Some(true))] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.widgets, desk.focus, desk.selected) = (before.0.clone(), before.1, false);
+                    }
+                    let (acted, asked) = does_by_two(shared, desk, user, prompt, &first, &second, says).await;
+                    let goes = if says == Some(true) { 2 } else { 1 };
+                    assert_eq!((&acted[..], asked.len()), (&went.map(String::from)[..goes], 1), "{user}: {asked:?}");
+                    assert!(asked[0].contains(why), "{user}: {asked:?}");
+                }
+            }
+
+            #[test]
+            fn a_long_request_that_clicks_on_send_again_asks_first() {
+                on("asked::a_long_request_that_clicks_on_send_again_asks_first", chat(1, "oi"), async |shared, desk| {
+                    let click = || json!([on_button("Enviar")]);
+                    goes_once(&shared, &desk, MANDA, (click(), click()), ["clicked Enviar"; 2], SENT).await;
+                });
+            }
+
+            #[test]
+            fn a_long_request_that_presses_enter_again_asks_first() {
+                on("asked::a_long_request_that_presses_enter_again_asks_first", chat(0, ""), async |shared, desk| {
+                    goes_once(&shared, &desk, MANDA, (json!([sends("oi")]), json!([enter()])), ["sent oi"; 2], SENT).await;
+                });
+            }
+
+            #[test]
+            fn a_long_request_that_sent_with_enter_asks_before_the_button() {
+                on("asked::a_long_request_that_sent_with_enter_asks_before_the_button", chat(0, ""), async |shared, desk| {
+                    goes_once(&shared, &desk, MANDA, (json!([sends("oi")]), json!([on_button("Enviar")])), ["sent oi", "clicked Enviar"], SENT).await;
+                });
+            }
+
+            #[test]
+            fn a_long_request_that_sent_with_the_button_asks_before_enter() {
+                on("asked::a_long_request_that_sent_with_the_button_asks_before_enter", chat(1, "oi"), async |shared, desk| {
+                    let in_the_field = json!([on_button("Chat"), enter()]);
+                    goes_once(&shared, &desk, MANDA, (json!([on_button("Enviar")]), in_the_field), ["clicked Enviar", "sent oi"], SENT).await;
+                });
+            }
+
+            /// Delete goes nowhere outside a field, see [`ACTS_ON_SELECTION`]. Two buttons do the same under two names.
+            #[test]
+            fn a_long_request_that_erased_by_one_button_asks_before_another() {
+                let page = vec![widget("Relatório", PARAGRAPH, "Relatório"), widget("Excluir", BUTTON, ""), widget("Apagar", BUTTON, "")];
+                let desk = Desk { paged: true, address: Address::Told("https://notas.exemplo.com/1"), ..Desk::new(Some(1), page) };
+                on("asked::a_long_request_that_erased_by_one_button_asks_before_another", desk, async |shared, desk| {
+                    let by = |name: &str| json!([on_button(name)]);
+                    let prompt = "compara os dois projetos e exclui o relatório";
+                    goes_once(&shared, &desk, prompt, (by("Excluir"), by("Apagar")), ["clicked Excluir", "clicked Apagar"], "Algo já foi apagado neste pedido.").await;
+                });
+            }
+
+            /// What lume-comp says that never went out spends nothing, and nobody reads that something was sent.
+            #[test]
+            fn what_never_went_out_spends_no_order() {
+                on("asked::what_never_went_out_spends_no_order", chat(1, "oi"), async |shared, desk| {
+                    shared.lock().await.asked = "manda oi no chat".into();
+                    desk.lock().unwrap().refuses = Some("refused: target window mismatch");
+                    assert!(clicks(&shared, "Enviar").await.error.is_some());
+                    assert!(desk.lock().unwrap().acted.is_empty() && shared.lock().await.turn_guard.told.is_empty());
+                    desk.lock().unwrap().refuses = None;
+                    later(&shared).await;
+                    assert_eq!(clicks(&shared, "Enviar").await.error, None);
+                    assert_eq!(desk.lock().unwrap().acted, ["clicked Enviar"]);
                 });
             }
 

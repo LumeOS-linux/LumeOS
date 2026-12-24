@@ -7682,7 +7682,7 @@ async fn dispatch_once(
         },
         Err(why) => Err(why),
     };
-    let (ops, closes_menu, mut seen) = match admitted {
+    let (ops, closes_menu, seen) = match admitted {
         Ok(admitted) => admitted,
         Err(why) => {
             // Of a window that took its place not even the refusal tells anything.
@@ -7697,7 +7697,7 @@ async fn dispatch_once(
         let mut st = shared.lock().await;
         let before = st.last_press;
         crate::actions::forgets_its_box(&mut st.turn_guard.told, &ops);
-        st.turn_guard.told.append(&mut seen.told);
+        st.turn_guard.told.extend(seen.told.iter().cloned());
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(&ops)));
         }
@@ -7721,8 +7721,10 @@ async fn dispatch_once(
     let counts = |r: &InputRefused| r.counted && !matches!(r.reason, Some(DiveReason::NotConfirmed | DiveReason::Unknown));
     if refused.is_some_and(|r| counts(r) && r.ops_done + r.typed == 0 || nothing_arrived(&ops, &r.error)) {
         on_its_way.never_left();
-        // Nothing was pressed there, so the next one is no second half of a double click.
-        shared.lock().await.last_press = press_before;
+        // Nothing was pressed there, so the next one is no second half of a double click, and no order was spent.
+        let mut st = shared.lock().await;
+        st.last_press = press_before;
+        crate::actions::gives_back(&mut st.turn_guard.told, &seen.told);
     }
     let nothing = on_its_way.0.is_none();
     drop(on_its_way);
@@ -8723,6 +8725,18 @@ pub(crate) mod tests {
     /// The yes of the user to keys for windows that say nothing of themselves. A new request begins without it.
     fn agreed() -> Vec<String> {
         crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped", "hangs-up", "half", "uncounted", "lets-go", "no-menu", "astray", "slips-next", "unsure", "unsure-zero", "unsure-hand", "unsure-new"])
+    }
+
+    /// The socket of the daemon at `path`, for the tools of a model of the turn under way. Who really asks is told by
+    /// its process, and here that is the test.
+    pub(crate) async fn answers_the_model_at(path: &Path, shared: &Arc<Mutex<SharedState>>) {
+        let listener = UnixListener::bind(path).unwrap();
+        let (shared, turn) = (Arc::clone(shared), shared.lock().await.turn_gen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve(stream, Arc::clone(&shared), Peer::Model, Some(turn)));
+            }
+        });
     }
 
     pub(crate) fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {

@@ -35,6 +35,14 @@ pub enum Does {
     InApp(InApp),
 }
 
+/// Something of the same kind that went out in this request: an order counts once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Already {
+    Sent,
+    Erased,
+}
+
 /// What Dive asks about in the apps of LumeOS, where `what` is the name in the title or a guess of the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +111,9 @@ pub struct Question {
     /// It is an entry of an open menu.
     #[serde(default)]
     pub in_menu: bool,
+    /// What went out before in the same request, and why this is asked although it was ordered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already: Option<Already>,
     /// Whether this is in a web page, and its hosts, whole: a frame of another site first, the page last.
     #[serde(default)]
     pub in_page: bool,
@@ -121,7 +132,7 @@ impl std::fmt::Debug for Question {
 impl Question {
     /// The question for a listener that is not the HUD: that there is one, and none of its words.
     pub fn for_others(&self) -> Self {
-        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), loses: false, ..self.clone() }
+        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), loses: false, already: None, ..self.clone() }
     }
 
     /// The one line the user reads.
@@ -132,7 +143,7 @@ impl Question {
 
 /// All that the user reads of a question, in Portuguese. Another language is another module like this one.
 pub mod pt {
-    use super::{Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, Question, TEXT_MAX, TITLE_MAX, quoted};
+    use super::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, Question, TEXT_MAX, TITLE_MAX, quoted};
 
     pub const YES: &str = "Sim";
     pub const NO: &str = "Não";
@@ -217,7 +228,12 @@ pub mod pt {
             (false, _) => "",
         };
         let loses = if question.loses { format!(" {LOSES}") } else { String::new() };
-        format!("{act}{near}?{loses}{unseen}{site}")
+        let already = match question.already {
+            Some(Already::Sent) => " Uma mensagem já saiu neste pedido.",
+            Some(Already::Erased) => " Algo já foi apagado neste pedido.",
+            None => "",
+        };
+        format!("{act}{near}?{already}{loses}{unseen}{site}")
     }
 
     /// What is left when all but the payment is done, on a screen that asks for `secret`.
@@ -340,6 +356,7 @@ mod tests {
             gains: Vec::new(),
             guess: false,
             in_menu: false,
+            already: None,
             loses: false,
             in_page: true,
             site: vec!["loja.exemplo.com".into()],
@@ -362,6 +379,9 @@ mod tests {
         let close = Question { does: Does::Close, in_page: false, site: Vec::new(), ..press("Conta") };
         assert_eq!(close.line(), "Fecho a janela «Conta»?");
         assert_eq!(Question { loses: true, ..close.clone() }.line(), "Fecho a janela «Conta»? O que não foi salvo se perde.");
+        let before = |already| Question { already: Some(already), ..press("Enviar") }.line();
+        assert_eq!(before(Already::Sent), "Clico em «Enviar»? Uma mensagem já saiu neste pedido. · loja.exemplo.com");
+        assert_eq!(before(Already::Erased), "Clico em «Enviar»? Algo já foi apagado neste pedido. · loja.exemplo.com");
         let keys = Question { keys: Some("ctrl+w".into()), ..close };
         assert_eq!(keys.line(), "Aperto ctrl+w e fecho «Conta»?");
         assert_eq!(Question { what: String::new(), ..keys }.line(), "Aperto ctrl+w e fecho o que está na frente?");
