@@ -22,6 +22,16 @@ use crate::times::Spent;
 /// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
 /// A batch on the screen counts as silence, and one scroll alone may take two minutes.
 const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
+/// Proof only: the same, or what `PROVA_SILENCE` says; and the longest time between two lines of each model.
+#[cfg(test)]
+pub(crate) static QUIETS: std::sync::Mutex<Vec<(Duration, String)>> = std::sync::Mutex::new(Vec::new());
+fn silence() -> Duration {
+    #[cfg(test)]
+    if let Some(secs) = std::env::var("PROVA_SILENCE").ok().and_then(|secs| secs.parse().ok()) {
+        return Duration::from_secs(secs);
+    }
+    SILENCE
+}
 const LONGEST: Duration = Duration::from_secs(600);
 const LEAVE: Duration = Duration::from_secs(5);
 pub const NO_ANSWER: &str = "Parei: o modelo demorou demais para responder.";
@@ -435,10 +445,14 @@ pub async fn run_subscription_turn(
     let mut spent = Spent::default();
     spent.sent();
 
+    #[cfg(test)]
+    let (mut heard, mut after) = (Instant::now(), "the start".to_string());
     loop {
-        let quiet_until = tokio::time::Instant::now() + SILENCE;
+        let quiet_until = tokio::time::Instant::now() + silence();
         tokio::select! {
             () = tokio::time::sleep_until(quiet_until.min(ends_at)) => {
+                #[cfg(test)]
+                QUIETS.lock().unwrap().push((heard.elapsed(), format!("GAVE UP after {after}")));
                 stream_error = Some(NO_ANSWER.into());
                 let _ = child.kill().await;
                 break;
@@ -456,6 +470,11 @@ pub async fn run_subscription_turn(
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
+                        }
+                        #[cfg(test)]
+                        {
+                            QUIETS.lock().unwrap().push((heard.elapsed(), format!("after {after}")));
+                            (heard, after) = (Instant::now(), format!("line {}", QUIETS.lock().unwrap().len()));
                         }
                         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                             spent.read(&val);

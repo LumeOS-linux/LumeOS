@@ -9974,12 +9974,14 @@ pub(crate) mod tests {
                     st.last_press = None;
                     desk.lock().unwrap().acted.clear();
                 }
+                crate::engine::QUIETS.lock().unwrap().clear();
                 let mut ends = shared.lock().await.events_tx.subscribe();
                 let mut hud = hud(shared).await;
                 assert!(crate::daemon::start_prompt_turn(shared, prompt.into(), None, None).await.ok);
                 let socket = calls.join("dived.sock");
                 crate::daemon::tests::answers_the_model_at(&socket, shared).await;
                 let mut asked = Vec::new();
+                let (ended, times, began) = (std::cell::RefCell::new(String::new()), std::cell::RefCell::new(Vec::new()), Instant::now());
                 {
                     let tools = async {
                         for n in 1.. {
@@ -9988,7 +9990,9 @@ pub(crate) mod tests {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
                             let call = serde_json::from_str(&std::fs::read_to_string(ask).unwrap()).unwrap();
+                            times.borrow_mut().push(format!("call {n} at {} ms", began.elapsed().as_millis()));
                             let back = crate::mcp_server::handle_jsonrpc_message(&socket, call).await.unwrap();
+                            times.borrow_mut().push(format!("back {n} at {} ms", began.elapsed().as_millis()));
                             std::fs::write(calls.join("back.new"), back.to_string()).unwrap();
                             std::fs::rename(calls.join("back.new"), calls.join(format!("back.{n}"))).unwrap();
                         }
@@ -10003,7 +10007,12 @@ pub(crate) mod tests {
                         }
                     };
                     let end = async {
-                        while !matches!(ends.recv().await, Ok(DaemonEvent::TurnFinished { .. })) {}
+                        loop {
+                            if let Ok(DaemonEvent::TurnFinished { ok, summary }) = ends.recv().await {
+                                *ended.borrow_mut() = format!("ok={ok} {summary:?}");
+                                break;
+                            }
+                        }
                     };
                     tokio::select! {
                         () = tools => {}
@@ -10012,11 +10021,69 @@ pub(crate) mod tests {
                     }
                 }
                 let back = |n: usize| std::fs::read_to_string(calls.join(format!("back.{n}"))).unwrap_or_default();
+                let quiets: Vec<String> = crate::engine::QUIETS.lock().unwrap().iter().map(|(long, what)| format!("{} ms {what}", long.as_millis())).collect();
+                let longest = crate::engine::QUIETS.lock().unwrap().iter().map(|(long, _)| long.as_millis()).max();
+                println!("PROVA {name} longest quiet {longest:?} ms, ended {} at {} ms; {:?}; quiets {quiets:?}", ended.borrow(), began.elapsed().as_millis(), times.borrow());
                 assert!(!back(2).contains("isError") && back(2).to_lowercase().contains("nothing"), "{name}: the first one went, and the model reads that nothing changed: {}", back(2));
                 assert_eq!((back(3).contains("isError"), back(4).is_empty()), (says != Some(true), says == Some(true)), "{name}: {} {}", back(3), back(4));
                 assert_eq!(model.count(), 1, "{name}: one model for one request");
                 let _ = std::fs::remove_dir_all(&calls);
                 (desk.lock().unwrap().acted.clone(), asked)
+            }
+
+            /// Proof only: the two tests over and over with the machine busy, half with the silence of the tests and half with a longer one.
+            #[test]
+            fn prova_two_tests_with_the_machine_busy() {
+                let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(or);
+                let cores = std::thread::available_parallelism().map_or(4, usize::from) as u64;
+                let until = Instant::now() + Duration::from_secs(number("PROVA_SECS", 240));
+                let counts = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+                std::thread::scope(|scope| {
+                    for _ in 0..number("PROVA_LOAD", cores) {
+                        scope.spawn(|| {
+                            while Instant::now() < until {
+                                std::hint::black_box((0..100_000u64).fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b)));
+                            }
+                        });
+                    }
+                    for thread in 0..number("PROVA_AT_ONCE", cores * 2) {
+                        let counts = &counts;
+                        scope.spawn(move || {
+                            let mut round = 0;
+                            while Instant::now() < until {
+                                round += 1;
+                                let silence = if (thread + round) % 2 == 0 { "3" } else { "30" };
+                                let test = ["a_long_request_that_presses_enter_again_asks_first", "a_long_request_that_sent_with_enter_asks_before_the_button"][(round / 2 % 2) as usize];
+                                // As `on` starts it, with what it says also when it passes.
+                                let dir = std::env::temp_dir().join(format!("lume-prova-{}-{thread}", std::process::id()));
+                                let _ = std::fs::remove_dir_all(&dir);
+                                std::fs::create_dir_all(&dir).unwrap();
+                                let module = module_path!().split_once("::").unwrap().1;
+                                let out = std::process::Command::new("timeout")
+                                    .arg("300")
+                                    .arg(std::env::current_exe().unwrap())
+                                    .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+                                    .env(FAKE_BUS, &dir)
+                                    .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+                                    .env("XDG_RUNTIME_DIR", &dir)
+                                    .env("XDG_STATE_HOME", &dir)
+                                    .env("HOME", &dir)
+                                    .env("PROVA_SILENCE", silence)
+                                    .output()
+                                    .unwrap();
+                                let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                                let why = said.lines().skip_while(|line| !line.contains("panicked")).take(3).collect::<Vec<_>>().join(" | ");
+                                let which = if out.status.success() { "passed".into() } else { format!("fell, answer 2 empty={}", why.contains("nothing changed: ") && why.trim_end().ends_with("backtrace")) };
+                                *counts.lock().unwrap().entry(format!("silence={silence} {which}")).or_default() += 1;
+                                let lines: Vec<&str> = said.lines().filter(|line| line.contains("PROVA")).collect();
+                                println!("PROVA silence={silence} {which} {why} || {}", lines.join(" || "));
+                            }
+                        });
+                    }
+                });
+                for (what, count) in counts.lock().unwrap().iter() {
+                    println!("PROVA total {what}: {count}");
+                }
             }
 
             fn chat(focus: usize, text: &str) -> Desk {
