@@ -49,7 +49,7 @@ const OPACITY_LOCKED: bool = true;
 const SANDBOX_H: f32 = 184.0;
 const WINDOW_MODES: [&str; 2] = ["Floating (Desktop style)", "Tiled (Auto-split)"];
 
-/// A control lume-comp does nothing with: it is stored, and nobody reads it there.
+/// A control the compositor does nothing with: it is stored, and nobody reads it there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unread {
     /// Everything of the tab Focus & Hover (`hypr_focus`).
@@ -58,6 +58,23 @@ pub(crate) enum Unread {
     WorkspaceMotion,
     PopupMotion,
     GenieMesh,
+    /// Asked of the compositor, and not in [`UNREAD`]: [`night_light`].
+    NightLight,
+}
+
+/// Whether the compositor changes the screens' colours, once it said so.
+static NIGHT_LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Asks the compositor whether Night Light does anything there. Until it
+/// answers the new look leaves it out.
+pub(crate) async fn ask_night_light() {
+    if let Ok(can) = tokio::task::spawn_blocking(lume_shell_core::bluelight::supported).await {
+        let _ = NIGHT_LIGHT.set(can);
+    }
+}
+
+fn night_light(new: bool, can: Option<bool>) -> bool {
+    !new || can == Some(true)
 }
 
 /// The ones the new look leaves out on lume-comp. The day it reads one, that
@@ -73,6 +90,9 @@ pub(crate) const UNREAD: &[Unread] =
 
 /// Whether a page shows `control`.
 pub(crate) fn shown(control: Unread) -> bool {
+    if control == Unread::NightLight {
+        return night_light(widgets::nevoa(), NIGHT_LIGHT.get().copied());
+    }
     shows(control, widgets::nevoa(), hypr::is_lume_comp())
 }
 
@@ -1599,6 +1619,12 @@ mod tests {
             assert!(!shows(control, true, true), "{control:?}");
             assert!(shows(control, false, true) && shows(control, true, false) && shows(control, false, false), "{control:?}");
         }
+    }
+
+    #[test]
+    fn night_light_is_shown_where_the_compositor_said_it_can() {
+        assert_eq!([None, Some(false), Some(true)].map(|can| night_light(true, can)), [false, false, true]);
+        assert!([None, Some(false), Some(true)].into_iter().all(|can| night_light(false, can)), "today's look stays as it is");
     }
 
     /// What is left out, with values no control could give, after the pages

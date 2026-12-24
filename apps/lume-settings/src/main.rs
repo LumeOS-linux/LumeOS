@@ -1457,7 +1457,12 @@ impl Application for App {
             app.show(Some(section))
         };
         let demo = if profile::demo() { later(1500, Message::Demo(Demo::Page(0))) } else { Task::none() };
-        (app, Task::batch([start, demo]))
+        // The pages are drawn again with its answer.
+        let night_light = Task::future(async {
+            pages::decorations::ask_night_light().await;
+            cosmic::Action::App(Message::Nop)
+        });
+        (app, Task::batch([start, demo, night_light]))
     }
 
     /// Light/dark (COSMIC's mode file, written by toggle-theme, or the
