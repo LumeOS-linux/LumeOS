@@ -167,6 +167,8 @@ pub(crate) struct SharedState {
     /// What is around each of several with one name that was clicked for this request, as the app has it. The user reads it,
     /// whatever the model answers.
     pub(crate) chosen: Vec<String>,
+    /// What the user said yes to for this request, all of a kind at once, each with what was around it then.
+    pub(crate) yes_to: Vec<(crate::scene::ObjRef, String)>,
     /// What the Dive waits for: the name of a file, or which one of those it found.
     pub(crate) name_asked: crate::named::NameAsked,
     /// The title of that window then: the picture that "essa foto" is.
@@ -342,6 +344,7 @@ impl SharedState {
         self.asked = text.into();
         self.answers = std::mem::take(&mut self.in_doubt);
         self.chosen.clear();
+        self.yes_to.clear();
         self.asked_here();
     }
 
@@ -411,6 +414,7 @@ impl SharedState {
             in_doubt: Vec::new(),
             answers: Vec::new(),
             chosen: Vec::new(),
+            yes_to: Vec::new(),
             name_asked: crate::named::NameAsked::default(),
             typed: crate::lumeos_apps::Typed::default(),
             active_cancel: None,
@@ -4214,6 +4218,7 @@ pub(crate) async fn start_prompt_turn(
         // Each request answers only what was asked right before it. What is heard does not come by here.
         st.answers = std::mem::take(&mut st.in_doubt);
         st.chosen.clear();
+        st.yes_to.clear();
         st.asked = prompt.clone();
         st.asked_in = None;
         st.asked_among.clear();
@@ -9263,18 +9268,24 @@ pub(crate) mod tests {
     async fn a_request_answers_only_what_was_asked_right_before_it() {
         let (sock, _) = fake_comp("answers-once", "ok");
         let shared = acting(&sock);
-        let asks = || async { shared.lock().await.in_doubt = vec!["Próximo".into()] };
+        let asks = || async {
+            let mut st = shared.lock().await;
+            // a yes for all of a kind is for the request that it was said in, too
+            (st.in_doubt, st.yes_to) = (vec!["Próximo".into()], vec![(crate::scene::tests::element("Excluir", 0.0, 0.0, false).obj, "Praia".into())]);
+        };
         let left = || async { (shared.lock().await.request().answers, shared.lock().await.in_doubt.len()) };
         // typed, and the same once more
         asks().await;
         assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
         assert_eq!(left().await, (vec!["Próximo".to_string()], 0));
+        assert!(shared.lock().await.yes_to.is_empty());
         assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
         assert_eq!(left().await, (vec![], 0));
         // spoken: once it counts, and not again
         asks().await;
         shared.lock().await.heard("o de baixo");
         assert_eq!(left().await, (vec!["Próximo".to_string()], 0));
+        assert!(shared.lock().await.yes_to.is_empty());
         shared.lock().await.heard("o de baixo");
         assert_eq!(left().await, (vec![], 0));
     }

@@ -30,6 +30,8 @@ pub(crate) enum Told {
     These(Vec<usize>),
     /// The user described it in a way that no list shows, "a mais barata": one of these, by the choice of the model.
     Described(Vec<usize>),
+    /// "Todas as fotos", for what cannot be taken back, and not every one of that name says that it is a photo: these, after a yes.
+    Kind(Vec<usize>),
     /// By a colour or a size, which only a picture shows.
     BySight,
     Unsaid,
@@ -52,7 +54,7 @@ fn next(told: &Told, at: &[usize], looked: bool, undone: bool) -> Next {
     let within = |meant: &[usize]| !at.is_empty() && at.iter().all(|i| meant.contains(i));
     match told {
         Told::These(meant) if within(meant) => Next::Press,
-        Told::Described(meant) if within(meant) && at.len() == 1 => if undone { Next::Press } else { Next::AskYes },
+        Told::Described(meant) | Told::Kind(meant) if within(meant) && at.len() == 1 => if undone { Next::Press } else { Next::AskYes },
         Told::BySight if !looked => Next::Look,
         Told::BySight if !at.is_empty() => if undone { Next::Press } else { Next::AskYes },
         _ => Next::AskWhich,
@@ -80,14 +82,37 @@ impl Alike {
     /// The only one that is meant, when no picture shows it.
     pub fn out_of_view(&self) -> Option<&Element> {
         match &self.told {
-            Told::These(meant) if meant.len() == 1 => self.all.get(meant[0]).filter(|e| e.offscreen),
+            Told::These(meant) | Told::Kind(meant) if meant.len() == 1 => self.all.get(meant[0]).filter(|e| e.offscreen),
             _ => None,
         }
     }
 
     /// What the user is told of the one that was clicked, by the words around it. As the app has them, and not the model.
     pub fn called(&self, under: &Element) -> Option<String> {
-        self.parts.get(self.index(under)?)?.as_ref()?.called()
+        self.called_at(self.index(under)?)
+    }
+
+    fn called_at(&self, i: usize) -> Option<String> {
+        self.parts.get(i)?.as_ref()?.called()
+    }
+
+    /// What one yes is for, when it is for all of a kind: each of them with what is around it, for a list may give its buttons
+    /// to other rows. One with nothing around it is not among them, and is asked about again.
+    pub fn all_of_the_kind(&self) -> Vec<(ObjRef, String)> {
+        let Told::Kind(meant) = &self.told else { return Vec::new() };
+        meant.iter().filter_map(|&i| Some((self.all[i].obj.clone(), self.called_at(i)?))).collect()
+    }
+
+    /// Whether the user said yes to a kind with this one in it.
+    pub fn is_among(&self, yes_to: &[(ObjRef, String)], under: &Element) -> bool {
+        let Some(i) = self.index(under) else { return false };
+        matches!(self.told, Told::Kind(_)) && self.called_at(i).is_some_and(|called| yes_to.iter().any(|(obj, was)| *obj == self.all[i].obj && *was == called))
+    }
+
+    /// What the question tells of this one: what is around it, or how many a yes is for, and the first of them.
+    pub fn asks_about(&self, under: &Element) -> String {
+        let Told::Kind(meant) = &self.told else { return self.called(under).unwrap_or_default() };
+        for_all(meant.len(), meant.iter().filter_map(|&i| self.called_at(i)))
     }
 
     fn index(&self, under: &Element) -> Option<usize> {
@@ -105,6 +130,23 @@ impl Alike {
         };
         next(&self.told, &at, looked, self.undone)
     }
+}
+
+/// "Vale para 12: Praia; Serra; Contrato". It fits in what a question shows of the words around a button.
+fn for_all(count: usize, names: impl Iterator<Item = String>) -> String {
+    const MOST: usize = lume_dive_core::question::TITLE_MAX - 2;
+    const LONG: usize = 18;
+    let mut said = format!("Vale para {count}");
+    for (nth, name) in names.take(3).enumerate() {
+        let short: String = name.chars().take(LONG).collect();
+        let cut = if short.len() < name.len() { "…" } else { "" };
+        let more = format!("{said}{} {}{cut}", if nth == 0 { ":" } else { ";" }, short.trim_end());
+        if more.chars().count() > MOST {
+            break;
+        }
+        said = more;
+    }
+    said
 }
 
 /// Whether `said` has `name` in it as what it is about. "Ao lado de Início" is about something else.
@@ -211,7 +253,8 @@ fn told(said: &[Said], spoken: &[String], all: &[(Rect, bool)], parts: &[Option<
         Said::Unclear => Told::Unsaid,
         Said::Place(place) => place.of(all).map_or(Told::Unsaid, |i| Told::These(vec![i])),
         Said::Sight(word) => match with_words(&Thing { words: vec![word.clone()], ..Thing::default() }, parts, true) {
-            These(one) => These(one),
+            // A card that has the word may be another one than the green button: enough only for what can be taken back.
+            These(one) if undone => These(one),
             _ => Told::BySight,
         },
         Said::Thing(thing) => with_words(thing, parts, undone),
@@ -219,7 +262,7 @@ fn told(said: &[Said], spoken: &[String], all: &[(Rect, bool)], parts: &[Option<
         Said::Both => Told::Unsaid,
         Said::All(words) if words.is_empty() => Told::These(every()),
         Said::All(words) => match find(words, parts) {
-            Some(found) if found.absent.is_empty() && !found.with.is_empty() => Told::These(found.with),
+            Some(found) if found.absent.is_empty() && !found.with.is_empty() => if undone || found.everywhere { These(found.with) } else { Told::Kind(found.with) },
             _ => Told::Unsaid,
         },
     };
@@ -227,10 +270,12 @@ fn told(said: &[Said], spoken: &[String], all: &[(Rect, bool)], parts: &[Option<
         [said] => one(said),
         // "O café e o leite": what is not there is in none of them.
         several => {
-            let mut meant: Vec<usize> = several.iter().filter_map(|said| if let These(meant) = one(said) { Some(meant) } else { None }).flatten().collect();
+            let each: Vec<Told> = several.iter().map(one).collect();
+            let mut meant: Vec<usize> = each.iter().filter_map(|told| if let These(meant) | Told::Kind(meant) = told { Some(meant) } else { None }).flatten().copied().collect();
             meant.sort_unstable();
             meant.dedup();
-            if meant.is_empty() { Told::Unsaid } else { These(meant) }
+            let of_a_kind = each.iter().any(|told| matches!(told, Told::Kind(_)));
+            if meant.is_empty() { Told::Unsaid } else if of_a_kind { Told::Kind(meant) } else { These(meant) }
         }
     }
 }
@@ -699,6 +744,8 @@ struct Found {
     absent: Vec<String>,
     /// The page marks what is a title.
     titled: bool,
+    /// All of the words are around every one.
+    everywhere: bool,
 }
 
 /// `None` when one of the parts was not read: it may have them too. A loaf of bread that "goes with coffee" is no coffee:
@@ -715,12 +762,13 @@ fn find(words: &[String], parts: &[Option<Part>]) -> Option<Found> {
         any: !there.is_empty(),
         absent: absent.into_iter().filter(|word| !has(GENERIC, word)).cloned().collect(),
         titled,
+        everywhere: read.iter().all(|part| words.iter().all(|word| contains(&text(&part.words), word))),
     })
 }
 
 /// Which one `thing` is, by what is around each. What cannot be `undone` is certain only by a title.
 fn with_words(thing: &Thing, parts: &[Option<Part>], undone: bool) -> Told {
-    let Some(Found { with, any, absent, titled }) = find(&thing.words, parts) else { return Told::Unsaid };
+    let Some(Found { with, any, absent, titled, .. }) = find(&thing.words, parts) else { return Told::Unsaid };
     match with[..] {
         [] => Told::Unsaid,
         // "O chá" is by its name, and it is not there. "O mais barato" and "o do banco" are described.
@@ -996,7 +1044,10 @@ mod tests {
                 // the screen shows which one
                 assert_eq!((next(these(&[0, 1]), &[1]), next(these(&[0]), &[0])), (Next::Press, Next::Press));
                 // 2. and 3. it was described
-                assert_eq!(next(Told::Described(vec![0, 1]), &[1]), if undone { Next::Press } else { Next::AskYes });
+                for told in [Told::Described(vec![0, 1]), Told::Kind(vec![0, 1])] {
+                    assert_eq!(next(told.clone(), &[1]), if undone { Next::Press } else { Next::AskYes });
+                    assert_eq!(next(told, &[2]), Next::AskWhich);
+                }
                 // 4. the choice is against what the user said
                 assert_eq!((next(these(&[0]), &[1]), next(Told::Described(vec![0, 1]), &[2])), (Next::AskWhich, Next::AskWhich));
                 assert_eq!((next(these(&[0]), &[0, 1]), next(these(&[0]), &[])), (Next::AskWhich, Next::AskWhich), "nobody tells which of them is there");
@@ -1019,8 +1070,13 @@ mod tests {
     /// "Todas as fotos" are the photos, and "todos os cafés" is no bread that goes with it.
     #[test]
     fn all_of_a_kind_are_only_those_of_that_kind() {
-        assert_eq!(meant("exclui todas as fotos", "Excluir", &["Foto da praia", "Vídeo da praia", "Foto da serra"]), these(&[0, 2]));
-        assert_eq!(meant("exclui todas as fotos", "Excluir", &["Praia", "Serra"]), these(&[0, 1]), "nothing tells one kind from another");
+        assert_eq!(meant("exclui todas as fotos", "Excluir", &["Foto da praia", "Vídeo da praia", "Foto da serra"]), Told::Kind(vec![0, 2]), "one of them is no photo");
+        assert_eq!(meant("exclui todas as fotos", "Excluir", &["Praia", "Serra", "Contrato"]), Told::Kind(vec![0, 1, 2]), "nothing tells one kind from another");
+        assert_eq!(meant("exclui todas as fotos e o contrato", "Excluir", &["Praia", "Contrato"]), Told::Kind(vec![0, 1]));
+        assert_eq!(meant("exclui todas as fotos", "Excluir", &["Foto da praia", "Foto da serra"]), these(&[0, 1]), "it is on every one");
+        assert_eq!(meant("exclui todos", "Excluir", &["Praia", "Contrato"]), these(&[0, 1]), "no kind was said");
+        assert_eq!(meant("abre todas as fotos", "Abrir", &["Praia", "Contrato"]), these(&[0, 1]), "it can be taken back");
+        assert_eq!(meant("exclui as duas fotos", "Excluir", &["Praia", "Contrato"]), Told::Unsaid);
         assert_eq!(meant("exclui a foto", "Excluir", &["Foto da praia", "Vídeo da praia"]), Told::Unsaid);
         assert_eq!(meant("abre a foto", "Abrir", &["Foto da praia", "Vídeo da praia"]), these(&[0]));
         let card = |title: &str, more: &str| Some(Part { words: vec![title.into(), more.into()], heads: vec![title.into()] });
@@ -1029,6 +1085,28 @@ mod tests {
         assert_eq!(told_as("adiciona todos os cafés", "Adicionar", &shop, false), these(&[0, 1]));
         assert_eq!(told_as("adiciona o mais barato", "Adicionar", &shop, false), Told::Described(vec![0, 1, 2]));
         assert_eq!(told_as("adiciona o chá mais barato", "Adicionar", &shop, false), Told::Unsaid);
+    }
+
+    #[test]
+    fn a_yes_for_many_tells_how_many_and_the_first_of_them() {
+        let said = |count, names: &[&str]| for_all(count, names.iter().map(|name| name.to_string()));
+        assert_eq!(said(3, &["Praia", "Serra", "Contrato"]), "Vale para 3: Praia; Serra; Contrato");
+        assert_eq!(said(12, &["Praia", "Serra", "Contrato", "Recibo"]), "Vale para 12: Praia; Serra; Contrato");
+        assert_eq!(said(2, &[]), "Vale para 2");
+        let long = said(120, &[&"praia ".repeat(9), &"serra ".repeat(9), &"mar ".repeat(9)]);
+        assert!(long.starts_with("Vale para 120: praia") && long.contains("; serra") && long.chars().count() < lume_dive_core::question::TITLE_MAX, "{long}");
+    }
+
+    /// "Sinal verde" on the card of Rui, and the green button is the one of Ana.
+    #[test]
+    fn a_colour_that_is_written_is_not_the_colour_of_a_button() {
+        let card = |title: &str, more: &str, titled: bool| Some(Part { words: vec![title.into(), more.into()], heads: if titled { vec![title.into()] } else { vec![] } });
+        for titled in [false, true] {
+            for cards in [[card("Ana", "pago", titled), card("Rui", "sinal verde", titled)], [card("Ana", "pago", titled), card("Sinal verde", "Rui", titled)]] {
+                assert_eq!(told_as("clica no Processar verde", "Processar", &cards, false), Told::BySight, "{titled}");
+            }
+            assert_eq!(told_as("clica no Adicionar verde", "Adicionar", &[card("Chá preto", "", titled), card("Chá verde", "", titled)], false), these(&[1]), "{titled}");
+        }
     }
 
     /// The bread that goes with coffee, where there is no coffee.

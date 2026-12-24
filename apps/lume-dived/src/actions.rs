@@ -680,6 +680,8 @@ pub struct Saw {
     pub typed_in: Option<(String, Option<(usize, usize)>)>,
     /// What is around the one that was pressed, as the app has it, when the user told by that which of many it is.
     pub card: Option<String>,
+    /// All that a yes to this one is for, see [`Alike::all_of_the_kind`].
+    pub of_the_kind: Vec<(ObjRef, String)>,
 }
 
 /// The spot a step ended up at, and what is there.
@@ -1614,7 +1616,9 @@ async fn resolve_to_press(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at:
         match next {
             Next::Press | Next::AskYes => {
                 hand.saw.card = alike.called(&under);
-                aimed.needs_yes = (next == Next::AskYes).then(|| hand.saw.card.clone().unwrap_or_default());
+                hand.saw.of_the_kind = alike.all_of_the_kind();
+                let asks = next == Next::AskYes && !alike.is_among(&shared.lock().await.yes_to, &under);
+                aimed.needs_yes = asks.then(|| alike.asks_about(&under));
                 return Ok(aimed);
             }
             // A colour is in no list.
@@ -4997,7 +5001,14 @@ async fn run_step(
                 pressed = meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await;
             }
             pressed.map_err(|err| if err == ENTRY_MOVED { TARGET_CHANGED.into() } else { err })?;
-            shared.lock().await.chosen.extend(hand.saw.card.clone());
+            {
+                let mut st = shared.lock().await;
+                st.chosen.extend(hand.saw.card.clone());
+                // It went out, so the user said yes, and to all of these.
+                if aimed.needs_yes.is_some() {
+                    st.yes_to.append(&mut hand.saw.of_the_kind);
+                }
+            }
             hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
             Ok(match &hand.saw.card {
@@ -9403,6 +9414,7 @@ pub(crate) mod tests {
                 st.halt.fetch_add(1, Ordering::AcqRel);
                 st.turn_guard = TurnGuard::default();
                 st.agent_guard = TurnGuard::for_agent();
+                st.yes_to.clear();
             }
 
             async fn hud(shared: &Arc<Mutex<SharedState>>) -> Cards {
@@ -9444,6 +9456,71 @@ pub(crate) mod tests {
                         assert!(asked[0].line().contains("Processar") && asked[0].line().contains("Nota do Rui"), "the user has to know which one: {}", asked[0].line());
                         assert_eq!((report.error.is_none(), desk.lock().unwrap().acted.len()), (says, usize::from(says)), "{:?}", report.error);
                         assert!(!says || desk.lock().unwrap().focus == Some(1));
+                    }
+                });
+            }
+
+            /// "Todas as fotos", and nothing there says what is one: a yes that tells how many, which is for those and for no other.
+            #[test]
+            fn all_of_a_kind_that_is_not_written_there_go_with_one_yes() {
+                let mut desk = Desk::new(None, vec![widget("Processar", BUTTON, ""), widget("Processar", BUTTON, ""), widget("Processar", BUTTON, "")]);
+                desk.rooms = &["Praia", "Serra", "Contrato"];
+                on("asked::all_of_a_kind_that_is_not_written_there_go_with_one_yes", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    new_request(&shared).await;
+                    shared.lock().await.asked = "processa todas as fotos".into();
+                    let ids: Vec<u32> = scene_now(&shared).await.elements.iter().filter(|e| e.name == "Processar").map(|e| e.id).collect();
+                    let click = |i: usize| [json!({ "type": "click", "element": ids[i] })];
+                    // a no is for nothing
+                    let (report, _) = tokio::join!(run(&shared, &click(0)), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
+                    assert!(desk.lock().unwrap().acted.is_empty() && shared.lock().await.yes_to.is_empty());
+
+                    new_request(&shared).await;
+                    let (report, asked) = tokio::join!(run(&shared, &click(0)), user(&mut hud, vec![(true, nothing())]));
+                    assert_eq!(report.error, None);
+                    assert!(asked[0].line().contains("Vale para 3: Praia; Serra; Contrato"), "{}", asked[0].line());
+                    later(&shared).await;
+                    assert_eq!(run(&shared, &click(1)).await.error, None);
+                    assert!(hud.none_came(), "one yes is for all of them");
+                    assert_eq!(desk.lock().unwrap().acted.len(), 2);
+                    // the list gave the last button to something else
+                    desk.lock().unwrap().rooms = &["Praia", "Serra", "Recibo"];
+                    later(&shared).await;
+                    let (report, _) = tokio::join!(run(&shared, &click(2)), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
+                    assert_eq!(desk.lock().unwrap().acted.len(), 2);
+                });
+            }
+
+            /// The rules of what erases let this go for the order alone, and only some of them say that they are photos.
+            #[test]
+            fn an_order_for_all_of_a_kind_is_no_yes_to_what_erases() {
+                const NAME: &str = "Excluir item selecionado";
+                const ASKED: &str = "exclui todas as fotos";
+                let target = risk::Target { name: NAME, role: "button", ..Default::default() };
+                for near in ["Praia", "Foto da praia"] {
+                    assert!(risk::is_agreed(Press::Click, Some(&target), &Around { asked: ASKED, near: &[near], twins: 3, ..Default::default() }), "{near}: the test needs one that is let go");
+                }
+                let mut desk = Desk::new(None, vec![widget(NAME, BUTTON, ""), widget(NAME, BUTTON, ""), widget(NAME, BUTTON, "")]);
+                desk.rooms = &["Foto da praia", "Contrato", "Foto da serra"];
+                on("asked::an_order_for_all_of_a_kind_is_no_yes_to_what_erases", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    for (rooms, tells) in [(&["Foto da praia", "Contrato", "Foto da serra"], "Vale para 2: Foto da praia; Foto da serra"), (&["Praia", "Contrato", "Serra"], "Vale para 3: Praia; Contrato; Serra")] {
+                        desk.lock().unwrap().rooms = rooms;
+                        new_request(&shared).await;
+                        shared.lock().await.asked = ASKED.into();
+                        let ids: Vec<u32> = scene_now(&shared).await.elements.iter().filter(|e| e.name == NAME).map(|e| e.id).collect();
+                        if tells.contains("para 2") {
+                            let error = run(&shared, &[json!({ "type": "click", "element": ids[1] })]).await.error.unwrap();
+                            assert!(error.contains("more than one thing on this window has that name"), "this one is no photo: {error}");
+                            assert!(hud.none_came());
+                        }
+                        let steps = [json!({ "type": "click", "element": ids[0] })];
+                        let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(false, nothing())]));
+                        assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
+                        assert!(asked[0].line().contains(tells), "{}", asked[0].line());
+                        assert!(desk.lock().unwrap().acted.is_empty());
                     }
                 });
             }
