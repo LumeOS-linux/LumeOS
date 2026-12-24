@@ -4797,7 +4797,15 @@ fn is_elsewhere(err: &io::Error, id: &str) -> bool {
 }
 
 fn why_not(err: &io::Error, id: &str, elsewhere: bool) -> String {
-    if elsewhere && id == crate::direct::SCREEN { crate::direct::NOBODY_THERE.into() } else { err.to_string() }
+    if !elsewhere || id != crate::direct::SCREEN {
+        return err.to_string();
+    }
+    match InputRefused::reason_of(err) {
+        Some(DiveReason::FocusElsewhere) => crate::direct::NO_KEYBOARD.into(),
+        Some(DiveReason::PointerElsewhere) => crate::direct::NOT_FOR_DIVE.into(),
+        // Such a lume-comp has windows and nothing else.
+        _ => crate::direct::NOBODY_THERE.into(),
+    }
 }
 
 /// The same for a drag, which has the lease for itself while it lasts. One that breaks off ends its lease, and the next act takes
@@ -9483,6 +9491,11 @@ pub(crate) mod tests {
                                 && log.lock().unwrap().iter().filter(|r| r["target_window_id"] == crate::direct::SCREEN).count() > 3 =>
                             {
                                 json!({ "ok": false, "error": "refused: nothing there has the keyboard", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // it knows the shell, and turns this down
+                            Some("dive_input") if req["target_window_id"] == crate::direct::SCREEN && socket.to_string_lossy().contains("screen-refuses") => {
+                                let reason = if req["ops"].to_string().contains("pointer") { "pointer_elsewhere" } else { "focus_elsewhere" };
+                                json!({ "ok": false, "error": "refused: not there", "reason": reason, "ops_done": 0, "typed": 0 })
                             }
                             // it has windows only, or nothing but a window is there
                             Some("dive_input") if req["target_window_id"] == crate::direct::SCREEN && !socket.to_string_lossy().contains("has-screen") => {

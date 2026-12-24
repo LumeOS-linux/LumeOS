@@ -38,6 +38,16 @@ const STUCK: usize = 5;
 pub(crate) const SCREEN: &str = "lume:screen";
 pub(crate) const NOBODY_THERE: &str = "only windows can be reached now, not the bar, the launcher, a notice or the empty desktop: open, close and \
      switch programs with the acts of the system instead";
+/// Of a lume-comp that lets the direct Dive use the shell, for this very act.
+pub(crate) const NO_KEYBOARD: &str = "nothing that takes text of yours has the keyboard, or something has it for itself, as a question for a password, \
+     which only the user answers: look at what is open";
+pub(crate) const NOT_FOR_DIVE: &str = "what is at that point takes no pointer of yours, as your own status line or a question for a password, which only \
+     the user answers: look at what is there";
+
+/// Whether nothing was reached at all, so that nothing went out.
+pub(crate) fn reached_nobody(why: &str) -> bool {
+    [NOBODY_THERE, NO_KEYBOARD, NOT_FOR_DIVE].contains(&why)
+}
 /// Whether a word that a race keeps in its field is taken back and typed again. Off, the model gets to see it at once.
 const TAKES_BACK: bool = true;
 /// Letters that are taken back together: a stop counts between two of these.
@@ -490,7 +500,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
         let touched = answer.acts[..ran.done].iter().any(|act| !matches!(act, Act::Wait { .. }));
         stuck = if touched { 0 } else { stuck + 1 };
         if let Some(why) = ran.failed.as_deref().filter(|_| stuck >= STUCK) {
-            let why = if why == NOBODY_THERE { "só alcanço janelas, e não a barra nem a área vazia".into() } else { daemon::not_done(why, None) };
+            let why = match why {
+                NOBODY_THERE => "só alcanço janelas, e não a barra nem a área vazia".into(),
+                NO_KEYBOARD | NOT_FOR_DIVE => "algo na tela não aceita o Dive; se for um pedido de senha, só você responde".into(),
+                _ => daemon::not_done(why, None),
+            };
             return Ended { ok: false, say: format!("Parei: não consegui fazer nada na tela em {STUCK} tentativas. {why}") };
         }
         tokio::time::sleep(SHOWS).await;
@@ -626,7 +640,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             }
             Err(why) => {
                 // Something of the shell took the letters so far, so there it is reached.
-                let why = if window.as_deref() == Some(SCREEN) && why == NOBODY_THERE { "what they went to, as the launcher, closed or lost the keyboard".into() } else { why };
+                let why = if window.as_deref() == Some(SCREEN) && reached_nobody(&why) { "what they went to, as the launcher, closed or lost the keyboard".into() } else { why };
                 (record.end, record.error) = ("refused", Some(why.clone()));
                 return Err(if at == 0 { why } else { format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()) });
             }
@@ -1468,6 +1482,11 @@ pub(crate) mod tests {
             // a lume-comp of windows only: the model reads what to do instead
             let (went, _) = sends_to(&format!("windows-only-{i}"), window, act.clone()).await;
             assert_eq!(went, Err(NOBODY_THERE.into()), "{act:?}");
+            // one that knows the shell and turns this down: that only windows can be reached would be false
+            let (went, to) = sends_to(&format!("has-screen-refuses-{i}"), window, act.clone()).await;
+            let why = if matches!(act, Act::Keys { .. }) { NO_KEYBOARD } else { NOT_FOR_DIVE };
+            assert_eq!(went, Err(why.into()), "{act:?}");
+            assert_eq!(to, [window.to_string(), SCREEN.into()], "{act:?}");
         }
         // what a window takes goes nowhere else, and neither does what went out in part or was turned down for another reason
         for (window, act) in [("1", click()), ("half-typed", keys()), ("grabbed", click())] {
