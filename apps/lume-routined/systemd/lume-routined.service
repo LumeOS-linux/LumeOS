@@ -1,0 +1,16 @@
+[Unit]
+Description=Lume Routines: when something happens, do something, and put back what was there
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lume-routined
+# A crash would leave the screen gray (lume-comp keeps the filter in its config):
+# whatever is owed is given back as soon as the service is down, crash or not.
+ExecStopPost=-%h/.local/bin/lume-routined pay
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

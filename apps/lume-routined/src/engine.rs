@@ -1,0 +1,1061 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The engine: which routine runs, what it owes, and putting back (CONTRATO, 7).
+//!
+//! Plain logic over two doors, so the tests run it with a fake compositor:
+//! [`Hands`] reads and sets what a routine changes, [`Store`] keeps it on disk.
+//! What the outside must do (a question, a window to minimize) comes out of [`Engine::take_out`].
+//!
+//! The rules that matter most:
+//! - Before changing a thing, read it and write the debt to disk; only then change it.
+//!   Already as the routine wants: no change, no debt.
+//! - At the end, give back only if it is still what we set. A change from outside wipes
+//!   the debt, and the routine does not insist until it starts again.
+//! - On start, pay every debt before looking at a trigger (lume-comp keeps the filter
+//!   in its config, so a gray left behind would outlive a restart).
+//! - Two routines on one resource: the one higher in the list wins; the value from before
+//!   the first one comes back at the end.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use lume_routines::catalog::Catalog;
+use lume_routines::routine::{AppRef, Routine, Routines, Step};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// More starts than this in [`LOOP_SPAN`]: the routine stops, gives back, and stays with `loop`.
+pub const LOOP_STARTS: usize = 6;
+pub const LOOP_SPAN: Duration = Duration::from_secs(60);
+/// How long `try` runs.
+pub const TRY_FOR: Duration = Duration::from_secs(5);
+/// A read or a give-back that failed is tried again after this.
+pub const RETRY: Duration = Duration::from_secs(5);
+/// On start the triggers wait for the debts this long at most.
+pub const PAY_FIRST_FOR: Duration = Duration::from_secs(10);
+
+/// What is changed: a resource of the catalog, split by `resource_by` (one brightness per display).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Key {
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+impl Key {
+    pub fn of(resource: &str) -> Self {
+        Self { resource: resource.into(), by: None }
+    }
+    pub fn by(resource: &str, by: &str) -> Self {
+        Self { resource: resource.into(), by: Some(by.into()) }
+    }
+}
+
+pub const FILTER: &str = "screen.filter";
+pub const VOLUME: &str = "sound.volume";
+pub const BRIGHTNESS: &str = "screen.brightness";
+/// The filter's values: what `cosmic_a11y_manager_v1` says, by name.
+pub const NO_FILTER: &str = "none";
+pub const GRAY: &str = "greyscale";
+
+/// Reads and sets what routines change.
+pub trait Hands {
+    fn read(&mut self, key: &Key) -> Result<Value, String>;
+    /// Sets it and comes back once it is so.
+    fn write(&mut self, key: &Key, value: &Value) -> Result<(), String>;
+    /// The displays `all` means, by the id a brightness takes.
+    fn displays(&mut self) -> Vec<String>;
+}
+
+/// Keeps the engine's files.
+pub trait Store {
+    /// `owed.json`, written whole and synced before it returns.
+    fn save_owed(&mut self, owed: &Owed) -> std::io::Result<()>;
+    fn save_routines(&mut self, routines: &Routines) -> std::io::Result<()>;
+    fn record(&mut self, r: &Record);
+}
+
+/// `owed.json`: what we must give back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Owed {
+    pub v: u32,
+    pub owed: Vec<Debt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Debt {
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    pub action: String,
+    pub before: Value,
+    pub set: Value,
+    pub routine: String,
+    pub at_ms: u64,
+}
+
+impl Debt {
+    fn key(&self) -> Key {
+        Key { resource: self.resource.clone(), by: self.by.clone() }
+    }
+}
+
+/// One line of `history.jsonl`. No name, question, answer or window title.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub at_ms: u64,
+    pub routine: String,
+    /// `start`, `end`, `set`, `back`, `kept` (his change stays), `fail`, `stop_all`, `resume`.
+    pub what: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// The time of an input: a monotonic instant for the waits, and the wall clock for the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    pub at: Instant,
+    pub ms: u64,
+}
+
+impl Now {
+    pub fn later(self, d: Duration) -> Self {
+        Self { at: self.at + d, ms: self.ms + d.as_millis() as u64 }
+    }
+}
+
+/// The window in front, as the triggers see it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Front {
+    pub window: String,
+    pub app_id: String,
+    pub title: String,
+}
+
+/// A question on screen: the routine's, the n-th it asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AskKey {
+    pub n: u64,
+}
+
+/// What the outside must do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Ask { key: AskKey, routine: String, text: String, answers: Vec<String>, timeout_ms: u64 },
+    CloseAsk { key: AskKey },
+    Minimize { window: String },
+    /// `pc.json` changed.
+    State,
+    /// `routines.json` changed.
+    Routines,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub why: String,
+    pub at: Option<String>,
+}
+
+impl Refusal {
+    fn new(code: &'static str, why: impl Into<String>) -> Self {
+        Self { code, why: why.into(), at: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Active,
+    /// The trigger is gone; it ends at `until` unless it comes back.
+    Leaving { until: Instant },
+    /// Given back by `stop`: it waits for the trigger to end before it can start again.
+    Held,
+}
+
+#[derive(Debug)]
+struct Run {
+    phase: Phase,
+    since_ms: Option<u64>,
+    starts: VecDeque<Instant>,
+    error: Option<&'static str>,
+    /// When the trigger last went away, for `again_after_ms`.
+    left_at: Option<Instant>,
+    window: Option<String>,
+    ask: Option<AskKey>,
+    /// The rest of an answer's list, held by its `wait`.
+    waits: Vec<(Instant, Vec<Step>)>,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self { phase: Phase::Idle, since_ms: None, starts: VecDeque::new(), error: None, left_at: None, window: None, ask: None, waits: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Claim {
+    routine: String,
+    /// Lower wins: the place in the list; a `try` is above all.
+    rank: i64,
+    action: String,
+    value: Value,
+}
+
+/// A `try`: a routine run for [`TRY_FOR`] without being saved.
+struct Trial {
+    routine: Routine,
+    until: Instant,
+}
+
+pub struct Engine<H: Hands, S: Store> {
+    hands: H,
+    store: S,
+    catalog: &'static Catalog,
+    routines: Routines,
+    /// None: `routines.json` could not be read; nothing runs and nothing is written over it.
+    readable: bool,
+    runs: HashMap<String, Run>,
+    trials: BTreeMap<String, Trial>,
+    owed: Owed,
+    claims: BTreeMap<Key, Vec<Claim>>,
+    /// Debts whose give-back failed, tried again at this time.
+    retry_at: Option<Instant>,
+    /// Until the old debts are paid (or this time passes), no trigger is looked at.
+    paying_until: Option<Instant>,
+    front: Option<Front>,
+    locked: bool,
+    asks: u64,
+    trial_seq: u64,
+    out: Vec<Out>,
+}
+
+impl<H: Hands, S: Store> Engine<H, S> {
+    /// `routines` None: the file could not be read. `owed`: what the last run left.
+    pub fn new(hands: H, store: S, routines: Option<Routines>, owed: Owed, now: Now) -> Self {
+        let readable = routines.is_some();
+        let mut e = Self {
+            hands,
+            store,
+            catalog: Catalog::get(),
+            routines: routines.unwrap_or_default(),
+            readable,
+            runs: HashMap::new(),
+            trials: BTreeMap::new(),
+            owed: Owed { v: 1, ..owed },
+            claims: BTreeMap::new(),
+            retry_at: None,
+            paying_until: Some(now.at + PAY_FIRST_FOR),
+            front: None,
+            locked: false,
+            asks: 0,
+            trial_seq: 0,
+            out: Vec::new(),
+        };
+        e.pay_all(now);
+        e
+    }
+
+    pub fn hands(&mut self) -> &mut H {
+        &mut self.hands
+    }
+
+    pub fn store(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    pub fn owed(&self) -> &Owed {
+        &self.owed
+    }
+
+    pub fn routines(&self) -> &Routines {
+        &self.routines
+    }
+
+    pub fn readable(&self) -> bool {
+        self.readable
+    }
+
+    /// The name of a routine or of a trial, for the question's card.
+    pub fn name_of(&self, id: &str) -> String {
+        self.routine(id).map(|r| r.name.clone()).unwrap_or_default()
+    }
+
+    pub fn take_out(&mut self) -> Vec<Out> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// The next time [`Engine::tick`] has something to do.
+    pub fn next_due(&self) -> Option<Instant> {
+        let runs = self.runs.values().flat_map(|r| {
+            let leaving = match r.phase {
+                Phase::Leaving { until } => Some(until),
+                _ => None,
+            };
+            leaving.into_iter().chain(r.waits.iter().map(|(at, _)| *at))
+        });
+        runs.chain(self.trials.values().map(|t| t.until)).chain(self.retry_at).chain(self.paying_until).min()
+    }
+
+    // ---- inputs ----
+
+    /// The window in front changed (None: none, and none was left to count), or the lock.
+    pub fn front(&mut self, now: Now, front: Option<Front>, locked: bool) {
+        self.front = front;
+        self.locked = locked;
+        self.look(now);
+    }
+
+    pub fn tick(&mut self, now: Now) {
+        if self.retry_at.is_some_and(|t| t <= now.at) {
+            self.retry_at = None;
+            self.pay_all(now);
+        }
+        if self.paying_until.is_some_and(|t| t <= now.at) {
+            self.paying_until = None;
+        }
+        let due: Vec<String> =
+            self.trials.iter().filter(|(_, t)| t.until <= now.at).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            self.untry(now, &id);
+        }
+        let ids: Vec<String> = self.runs.keys().cloned().collect();
+        for id in ids {
+            let Some(run) = self.runs.get_mut(&id) else { continue };
+            if let Phase::Leaving { until } = run.phase
+                && until <= now.at
+            {
+                self.finish(now, &id, "end");
+                continue;
+            }
+            let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut run.waits).into_iter().partition(|(at, _)| *at <= now.at);
+            run.waits = kept;
+            for (_, rest) in due {
+                self.steps(now, &id, rest);
+            }
+        }
+        self.look(now);
+    }
+
+    /// He pressed answer `i` of a question.
+    pub fn answered(&mut self, now: Now, key: AskKey, i: usize) {
+        let Some(id) = self.runs.iter().find(|(_, r)| r.ask == Some(key)).map(|(id, _)| id.clone()) else { return };
+        if !self.running(&id) {
+            return;
+        }
+        self.runs.get_mut(&id).unwrap().ask = None;
+        let Some(ask) = self.routine(&id).and_then(|r| r.steps.iter().find(|s| s.id == "ask").cloned()) else { return };
+        let Some(answer) = ask.answers().into_iter().nth(i) else { return };
+        self.steps(now, &id, answer.steps);
+    }
+
+    /// The question was closed, or nobody answered: it goes on as it was.
+    pub fn ask_closed(&mut self, key: AskKey) {
+        for r in self.runs.values_mut() {
+            if r.ask == Some(key) {
+                r.ask = None;
+            }
+        }
+    }
+
+    /// Asked to leave in order: give everything back.
+    pub fn quit(&mut self, now: Now) {
+        let ids: Vec<String> = self.runs.keys().cloned().collect();
+        for id in ids {
+            if self.running(&id) {
+                self.finish(now, &id, "end");
+            }
+        }
+        for id in self.trials.keys().cloned().collect::<Vec<_>>() {
+            self.untry(now, &id);
+        }
+        self.pay_all(now);
+    }
+
+    // ---- commands of the socket (CONTRATO, 8) ----
+
+    pub fn set(&mut self, now: Now, id: &str, on: bool) -> Result<(), Refusal> {
+        self.writable()?;
+        let r = self.routines.routines.iter_mut().find(|r| r.id == id).ok_or_else(|| Refusal::new("unknown_routine", id))?;
+        if r.enabled != on {
+            r.enabled = on;
+            r.rev += 1;
+        }
+        if let Some(run) = self.runs.get_mut(id) {
+            run.error = None;
+            run.starts.clear();
+        }
+        if !on && self.running(id) {
+            self.finish(now, id, "end");
+        }
+        self.save_routines()?;
+        self.look(now);
+        Ok(())
+    }
+
+    /// Gives back now; it stays on and comes back when its trigger starts again.
+    pub fn stop(&mut self, now: Now, id: &str) -> Result<(), Refusal> {
+        if self.routine(id).is_none() {
+            return Err(Refusal::new("unknown_routine", id));
+        }
+        if self.running(id) {
+            self.finish(now, id, "end");
+            self.runs.get_mut(id).unwrap().phase = Phase::Held;
+            self.out.push(Out::State);
+        }
+        Ok(())
+    }
+
+    pub fn stop_all(&mut self, now: Now) -> Result<(), Refusal> {
+        self.writable()?;
+        self.routines.paused = true;
+        self.quit(now);
+        self.store.record(&Record::bare(now, "", "stop_all"));
+        self.save_routines()?;
+        self.out.push(Out::State);
+        Ok(())
+    }
+
+    pub fn resume(&mut self, now: Now) -> Result<(), Refusal> {
+        self.writable()?;
+        self.routines.paused = false;
+        for r in self.runs.values_mut() {
+            r.error = None;
+            r.starts.clear();
+            if r.phase == Phase::Held {
+                r.phase = Phase::Idle;
+            }
+        }
+        self.store.record(&Record::bare(now, "", "resume"));
+        self.save_routines()?;
+        self.look(now);
+        Ok(())
+    }
+
+    /// Saves a routine (new: no `id`, `base_rev` 0). Gives back the saved one.
+    pub fn save(&mut self, now: Now, mut r: Routine, base_rev: u64) -> Result<Routine, Refusal> {
+        self.writable()?;
+        if let Err(f) = self.catalog.check(&Routine { id: if r.id.is_empty() { "new".into() } else { r.id.clone() }, ..r.clone() })
+            && f.code == "invalid"
+        {
+            return Err(Refusal { code: "invalid", why: f.why, at: Some(f.at) });
+        }
+        if r.id.is_empty() {
+            if base_rev != 0 {
+                return Err(Refusal::new("invalid", "a new routine has base_rev 0"));
+            }
+            r.id = self.new_id(now);
+            r.rev = 1;
+            self.routines.routines.push(r.clone());
+        } else {
+            let Some(at) = self.routines.routines.iter().position(|x| x.id == r.id) else {
+                return Err(Refusal::new("unknown_routine", r.id));
+            };
+            let had = &self.routines.routines[at];
+            if had.rev != base_rev {
+                return Err(Refusal::new("stale", "changed somewhere else"));
+            }
+            r.rev = had.rev + 1;
+            // What it does now may be other: what the old one holds goes back first.
+            if self.running(&r.id) {
+                self.finish(now, &r.id, "end");
+            }
+            if let Some(run) = self.runs.get_mut(&r.id) {
+                run.error = None;
+                run.starts.clear();
+                run.phase = Phase::Idle;
+            }
+            self.routines.routines[at] = r.clone();
+        }
+        self.save_routines()?;
+        self.look(now);
+        Ok(r)
+    }
+
+    pub fn move_to(&mut self, now: Now, id: &str, to: usize) -> Result<(), Refusal> {
+        self.writable()?;
+        let at = self.routines.routines.iter().position(|r| r.id == id).ok_or_else(|| Refusal::new("unknown_routine", id))?;
+        let r = self.routines.routines.remove(at);
+        let to = to.min(self.routines.routines.len());
+        self.routines.routines.insert(to, r);
+        for c in self.claims.values_mut() {
+            for claim in c.iter_mut() {
+                if let Some(i) = self.routines.routines.iter().position(|r| r.id == claim.routine) {
+                    claim.rank = i as i64;
+                }
+            }
+        }
+        let keys: Vec<Key> = self.claims.keys().cloned().collect();
+        for k in keys {
+            self.settle(now, &k);
+        }
+        self.save_routines()?;
+        Ok(())
+    }
+
+    pub fn delete(&mut self, now: Now, id: &str, base_rev: u64) -> Result<(), Refusal> {
+        self.writable()?;
+        let at = self.routines.routines.iter().position(|r| r.id == id).ok_or_else(|| Refusal::new("unknown_routine", id))?;
+        if self.routines.routines[at].rev != base_rev {
+            return Err(Refusal::new("stale", "changed somewhere else"));
+        }
+        if self.running(id) {
+            self.finish(now, id, "end");
+        }
+        self.runs.remove(id);
+        self.routines.routines.remove(at);
+        self.save_routines()?;
+        self.out.push(Out::State);
+        Ok(())
+    }
+
+    /// Runs a routine for [`TRY_FOR`] and gives back; nothing is saved. Gives the trial's id,
+    /// for [`Engine::untry`] when its connection closes.
+    pub fn try_it(&mut self, now: Now, mut r: Routine) -> Result<String, Refusal> {
+        if !self.readable {
+            return Err(Refusal::new("not_ready", "routines.json could not be read"));
+        }
+        self.trial_seq += 1;
+        r.id = format!("try-{}", self.trial_seq);
+        r.enabled = true;
+        r.on = vec!["pc".into()];
+        if let Err(f) = self.catalog.check(&r) {
+            return Err(Refusal { code: f.code, why: f.why, at: Some(f.at) });
+        }
+        let id = r.id.clone();
+        self.trials.insert(id.clone(), Trial { routine: r, until: now.at + TRY_FOR });
+        self.start(now, &id);
+        Ok(id)
+    }
+
+    pub fn untry(&mut self, now: Now, id: &str) {
+        if self.trials.contains_key(id) {
+            if self.running(id) {
+                self.finish(now, id, "end");
+            }
+            self.trials.remove(id);
+            self.runs.remove(id);
+        }
+    }
+
+    /// Reads `routines.json` again (changed by hand, or readable at last).
+    pub fn reload(&mut self, now: Now, routines: Option<Routines>) {
+        let Some(new) = routines else {
+            // Broken by hand: what runs gives back, and nothing runs until it reads again.
+            self.quit(now);
+            self.readable = false;
+            self.out.push(Out::State);
+            return;
+        };
+        self.readable = true;
+        let old = std::mem::replace(&mut self.routines, new);
+        let ids: Vec<String> = self.runs.keys().filter(|id| !self.trials.contains_key(*id)).cloned().collect();
+        for id in ids {
+            let same = old.routines.iter().find(|r| r.id == id) == self.routines.routines.iter().find(|r| r.id == id);
+            if !same {
+                if self.running(&id) {
+                    self.finish(now, &id, "end");
+                }
+                self.runs.remove(&id);
+            }
+        }
+        if self.routines.paused {
+            self.quit(now);
+        }
+        self.out.push(Out::State);
+        self.look(now);
+    }
+
+    // ---- state (pc.json) ----
+
+    pub fn state(&self, now: Now, epoch: u64, seq: u64) -> Value {
+        let routines: Vec<Value> = self
+            .routines
+            .routines
+            .iter()
+            .map(|r| {
+                let run = self.runs.get(&r.id);
+                let active = self.running(&r.id);
+                let error = run.and_then(|x| x.error).or_else(|| {
+                    if r.runs_here() { self.catalog.check(r).err().map(|f| f.code) } else { None }
+                });
+                json!({
+                    "id": r.id, "rev": r.rev, "name": r.name, "icon": icon(r), "enabled": r.enabled,
+                    "active": active, "waiting": [], "since_ms": if active { run.and_then(|x| x.since_ms) } else { None },
+                    "error": error,
+                })
+            })
+            .collect();
+        json!({
+            "v": 1, "device": "pc", "name": "This PC", "reachable": true, "seen_ms": now.ms,
+            "epoch": epoch, "seq": seq, "available": self.readable,
+            "why": if self.readable { Value::Null } else { json!("unreadable") },
+            "paused": self.routines.paused, "routines": routines,
+        })
+    }
+
+    // ---- inside ----
+
+    fn writable(&self) -> Result<(), Refusal> {
+        if self.readable { Ok(()) } else { Err(Refusal::new("not_ready", "routines.json could not be read")) }
+    }
+
+    fn save_routines(&mut self) -> Result<(), Refusal> {
+        self.out.push(Out::Routines);
+        self.out.push(Out::State);
+        self.store.save_routines(&self.routines).map_err(|e| Refusal::new("failed", e.to_string()))
+    }
+
+    fn new_id(&self, now: Now) -> String {
+        let mut x = now.ms ^ (std::process::id() as u64).rotate_left(32) ^ now.at.elapsed().as_nanos() as u64;
+        loop {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let id = format!("r-{:08x}", (x >> 32) as u32);
+            if !self.routines.routines.iter().any(|r| r.id == id) {
+                return id;
+            }
+        }
+    }
+
+    fn routine(&self, id: &str) -> Option<&Routine> {
+        self.trials.get(id).map(|t| &t.routine).or_else(|| self.routines.routines.iter().find(|r| r.id == id))
+    }
+
+    fn rank(&self, id: &str) -> i64 {
+        if self.trials.contains_key(id) {
+            return -1;
+        }
+        self.routines.routines.iter().position(|r| r.id == id).map_or(i64::MAX, |i| i as i64)
+    }
+
+    fn running(&self, id: &str) -> bool {
+        self.runs.get(id).is_some_and(|r| matches!(r.phase, Phase::Active | Phase::Leaving { .. }))
+    }
+
+    /// Looks at every routine's trigger.
+    fn look(&mut self, now: Now) {
+        if self.paying_until.is_some() || !self.readable {
+            return;
+        }
+        let ids: Vec<String> = self.routines.routines.iter().map(|r| r.id.clone()).collect();
+        for id in ids {
+            let r = self.routine(&id).unwrap();
+            let can = !self.routines.paused && r.enabled && r.runs_here() && self.catalog.check(r).is_ok();
+            let on = can && self.triggered(r);
+            let window = self.front.as_ref().map(|f| f.window.clone());
+            let after = r.end.after_ms.or_else(|| self.catalog.trigger(&r.when.id)?.end_after_ms).unwrap_or(0);
+            let run = self.runs.entry(id.clone()).or_default();
+            // Only `loop` holds it until he turns it on again; another error is tried at the next start.
+            if run.error == Some("loop") && !matches!(run.phase, Phase::Active | Phase::Leaving { .. }) {
+                continue;
+            }
+            match (run.phase, on) {
+                (Phase::Idle, true) => self.start(now, &id),
+                (Phase::Active, true) | (Phase::Leaving { .. }, true) => {
+                    run.phase = Phase::Active;
+                    run.window = window;
+                }
+                (Phase::Active, false) if !can => self.finish(now, &id, "end"),
+                (Phase::Active, false) => {
+                    run.phase = Phase::Leaving { until: now.at + Duration::from_millis(after) };
+                    if after == 0 {
+                        self.finish(now, &id, "end");
+                    }
+                }
+                (Phase::Leaving { .. }, false) if !can => self.finish(now, &id, "end"),
+                (Phase::Held, false) => run.phase = Phase::Idle,
+                _ => {}
+            }
+        }
+    }
+
+    fn triggered(&self, r: &Routine) -> bool {
+        if self.locked {
+            return false;
+        }
+        match r.when.id.as_str() {
+            "app.front" => {
+                let Some(app) = r.when.params.get("app").and_then(|a| serde_json::from_value::<AppRef>(a.clone()).ok()) else {
+                    return false;
+                };
+                self.front.as_ref().is_some_and(|f| app.matches(&f.app_id, &f.title))
+            }
+            _ => false,
+        }
+    }
+
+    fn start(&mut self, now: Now, id: &str) {
+        let run = self.runs.entry(id.to_string()).or_default();
+        while run.starts.front().is_some_and(|t| now.at.duration_since(*t) >= LOOP_SPAN) {
+            run.starts.pop_front();
+        }
+        run.starts.push_back(now.at);
+        if run.starts.len() > LOOP_STARTS {
+            run.error = Some("loop");
+            run.phase = Phase::Idle;
+            self.store.record(&Record { code: Some("loop".into()), ..Record::bare(now, id, "fail") });
+            self.out.push(Out::State);
+            return;
+        }
+        run.error = None;
+        run.phase = Phase::Active;
+        run.since_ms = Some(now.ms);
+        run.window = self.front.as_ref().map(|f| f.window.clone());
+        self.store.record(&Record::bare(now, id, "start"));
+        self.out.push(Out::State);
+        let steps = self.routine(id).map(|r| r.steps.clone()).unwrap_or_default();
+        self.steps(now, id, steps);
+    }
+
+    /// Ends a run: closes its question, drops its waits, gives back what it holds.
+    fn finish(&mut self, now: Now, id: &str, what: &str) {
+        let Some(run) = self.runs.get_mut(id) else { return };
+        run.phase = Phase::Idle;
+        run.left_at = Some(now.at);
+        run.since_ms = None;
+        run.waits.clear();
+        if let Some(key) = run.ask.take() {
+            self.out.push(Out::CloseAsk { key });
+        }
+        let restore = self.routine(id).is_none_or(|r| r.end.restore);
+        let keys: Vec<Key> =
+            self.claims.iter().filter(|(_, c)| c.iter().any(|c| c.routine == id)).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            let claims = self.claims.get_mut(&k).unwrap();
+            claims.retain(|c| c.routine != id);
+            if !restore && claims.is_empty() {
+                // It keeps what it set: nothing is owed any more.
+                self.owed.owed.retain(|d| d.key() != k);
+                self.save_owed(now);
+            }
+            self.settle(now, &k);
+        }
+        self.store.record(&Record::bare(now, id, what));
+        self.out.push(Out::State);
+    }
+
+    /// Runs a list of steps in order; a `wait` holds the rest of its own list.
+    fn steps(&mut self, now: Now, id: &str, list: Vec<Step>) {
+        let mut list = list.into_iter();
+        while let Some(s) = list.next() {
+            if !self.running(id) {
+                return;
+            }
+            match s.id.as_str() {
+                "ask" => self.ask(now, id, &s, false),
+                "ask.again" => {
+                    if let Some(ask) = self.routine(id).and_then(|r| r.steps.iter().find(|s| s.id == "ask").cloned()) {
+                        self.ask(now, id, &ask, true);
+                    }
+                }
+                "wait" => {
+                    let ms = s.int("for_ms").unwrap_or(0);
+                    let run = self.runs.get_mut(id).unwrap();
+                    run.waits.push((now.at + Duration::from_millis(ms), list.by_ref().collect()));
+                    return;
+                }
+                "app.leave" => {
+                    if let Some(window) = self.runs.get(id).and_then(|r| r.window.clone()) {
+                        self.out.push(Out::Minimize { window });
+                    }
+                }
+                "screen.gray" | "sound.volume" | "screen.brightness" => self.act(now, id, &s),
+                other => log::warn!("{id}: step {other} is not run here"),
+            }
+        }
+    }
+
+    fn ask(&mut self, now: Now, id: &str, s: &Step, again: bool) {
+        let ask = self.catalog.action("ask").unwrap();
+        let again_after = self.catalog.value(ask, s, "again_after_ms").and_then(Value::as_u64).unwrap_or(0);
+        let timeout_ms = self.catalog.value(ask, s, "no_answer_after_ms").and_then(Value::as_u64).unwrap_or(60_000);
+        let run = self.runs.get_mut(id).unwrap();
+        // Out for less than again_after: the gray comes, the question does not.
+        if !again && run.left_at.is_some_and(|t| now.at.duration_since(t) < Duration::from_millis(again_after)) {
+            return;
+        }
+        if let Some(old) = run.ask.take() {
+            self.out.push(Out::CloseAsk { key: old });
+        }
+        self.asks += 1;
+        let key = AskKey { n: self.asks };
+        self.runs.get_mut(id).unwrap().ask = Some(key);
+        let answers = s.answers().into_iter().map(|a| a.text).collect();
+        self.out.push(Out::Ask { key, routine: id.into(), text: s.str("text").unwrap_or_default().into(), answers, timeout_ms });
+    }
+
+    /// An action that changes something: what it wants, on which keys.
+    fn act(&mut self, now: Now, id: &str, s: &Step) {
+        let entry = self.catalog.action(&s.id).unwrap();
+        let wanted: Vec<(Key, Value)> = match s.id.as_str() {
+            "screen.gray" => {
+                let on = self.catalog.value(entry, s, "on").and_then(Value::as_bool).unwrap_or(true);
+                vec![(Key::of(FILTER), json!(if on { GRAY } else { NO_FILTER }))]
+            }
+            "sound.volume" => {
+                let level = self.catalog.value(entry, s, "level").and_then(Value::as_u64).unwrap_or(40);
+                vec![(Key::of(VOLUME), json!(level))]
+            }
+            "screen.brightness" => {
+                let level = self.catalog.value(entry, s, "level").and_then(Value::as_u64).unwrap_or(30);
+                let display = self.catalog.value(entry, s, "display").and_then(Value::as_str).unwrap_or("all").to_string();
+                let displays = if display == "all" { self.hands.displays() } else { vec![display] };
+                displays.into_iter().map(|d| (Key::by(BRIGHTNESS, &d), json!(level))).collect()
+            }
+            _ => return,
+        };
+        for (key, value) in wanted {
+            self.claim(now, id, &s.id, key, value);
+        }
+    }
+
+    fn claim(&mut self, now: Now, id: &str, action: &str, key: Key, value: Value) {
+        // Already owed: still what we set? If not, it was changed from outside: his change wins
+        // over the old routines, and this one, starting again, begins from what is there now.
+        if let Some(d) = self.owed.owed.iter().find(|d| d.key() == key).cloned() {
+            match self.read(now, id, action, &key) {
+                Some(cur) if same(&cur, &d.set) => {}
+                Some(_) => self.drop_debt(now, &key, "kept"),
+                None => return,
+            }
+        }
+        let rank = self.rank(id);
+        let claims = self.claims.entry(key.clone()).or_default();
+        claims.retain(|c| c.routine != id);
+        claims.push(Claim { routine: id.into(), rank, action: action.into(), value });
+        claims.sort_by_key(|c| c.rank);
+        self.settle(now, &key);
+    }
+
+    /// Puts `key` where its claims say: the top one's value, or what was there before all of them.
+    fn settle(&mut self, now: Now, key: &Key) {
+        let top = self.claims.get(key).and_then(|c| c.first()).cloned();
+        let debt = self.owed.owed.iter().find(|d| &d.key() == key).cloned();
+        match (top, debt) {
+            (None, None) => {
+                self.claims.remove(key);
+            }
+            (None, Some(d)) => {
+                self.claims.remove(key);
+                self.give_back(now, d);
+            }
+            (Some(top), None) => {
+                let Some(cur) = self.read(now, &top.routine, &top.action, key) else {
+                    self.unclaim(key, &top.routine);
+                    return;
+                };
+                if same(&cur, &top.value) {
+                    return; // Already so: nothing changes, nothing is owed.
+                }
+                if key.resource == FILTER && !(same(&cur, &json!(NO_FILTER)) || same(&cur, &json!(GRAY))) {
+                    // Another filter (for colour blindness) is his: never swapped.
+                    self.refuse(now, &top.routine, &top.action, key, "in_use", "another filter is on");
+                    self.unclaim(key, &top.routine);
+                    return;
+                }
+                self.owed.owed.push(Debt {
+                    resource: key.resource.clone(),
+                    by: key.by.clone(),
+                    action: top.action.clone(),
+                    before: cur.clone(),
+                    set: top.value.clone(),
+                    routine: top.routine.clone(),
+                    at_ms: now.ms,
+                });
+                if !self.save_owed(now) {
+                    self.owed.owed.retain(|d| &d.key() != key);
+                    self.refuse(now, &top.routine, &top.action, key, "failed", "the debt could not be written");
+                    self.unclaim(key, &top.routine);
+                    return;
+                }
+                self.change(now, &top, key, cur);
+            }
+            (Some(top), Some(d)) => {
+                if same(&d.set, &top.value) {
+                    return;
+                }
+                let Some(cur) = self.read(now, &top.routine, &top.action, key) else { return };
+                if !same(&cur, &d.set) {
+                    // Changed from outside while owed: his change stays; the claims start from it.
+                    self.drop_debt(now, key, "kept");
+                    self.settle(now, key);
+                    return;
+                }
+                let at = self.owed.owed.iter().position(|x| &x.key() == key).unwrap();
+                self.owed.owed[at].set = top.value.clone();
+                self.owed.owed[at].routine = top.routine.clone();
+                self.owed.owed[at].action = top.action.clone();
+                if !self.save_owed(now) {
+                    self.owed.owed[at].set = d.set.clone();
+                    return;
+                }
+                self.change(now, &top, key, cur);
+            }
+        }
+    }
+
+    fn change(&mut self, now: Now, top: &Claim, key: &Key, from: Value) {
+        match self.hands.write(key, &top.value) {
+            Ok(()) => self.store.record(&Record {
+                action: Some(top.action.clone()),
+                by: key.by.clone(),
+                from: Some(from),
+                to: Some(top.value.clone()),
+                ..Record::bare(now, &top.routine, "set")
+            }),
+            Err(why) => {
+                // Not changed: nothing is owed for it. A debt for the value before stays only
+                // if another routine's value is still there.
+                if let Some(at) = self.owed.owed.iter().position(|d| &d.key() == key) {
+                    if same(&self.owed.owed[at].before, &from) {
+                        self.owed.owed.remove(at);
+                    } else {
+                        self.owed.owed[at].set = from.clone();
+                    }
+                    self.save_owed(now);
+                }
+                self.refuse(now, &top.routine, &top.action, key, "failed", why);
+                self.unclaim(key, &top.routine);
+            }
+        }
+    }
+
+    /// Gives a debt back, if what is there is still what we set.
+    fn give_back(&mut self, now: Now, d: Debt) {
+        let key = d.key();
+        match self.hands.read(&key) {
+            Err(why) => {
+                log::warn!("{}: could not read it to give back: {why}", key.resource);
+                self.retry_at = Some(self.retry_at.map_or(now.at + RETRY, |t| t.min(now.at + RETRY)));
+            }
+            Ok(cur) if !same(&cur, &d.set) => self.drop_debt(now, &key, "kept"),
+            Ok(cur) => match self.hands.write(&key, &d.before) {
+                Ok(()) => {
+                    self.owed.owed.retain(|x| x.key() != key);
+                    self.save_owed(now);
+                    self.store.record(&Record {
+                        action: Some(d.action.clone()),
+                        by: d.by.clone(),
+                        from: Some(cur),
+                        to: Some(d.before.clone()),
+                        ..Record::bare(now, &d.routine, "back")
+                    });
+                }
+                Err(why) => {
+                    log::warn!("{}: could not give back: {why}", key.resource);
+                    self.retry_at = Some(self.retry_at.map_or(now.at + RETRY, |t| t.min(now.at + RETRY)));
+                }
+            },
+        }
+    }
+
+    /// Pays every debt no claim holds (on start, on retry, on leaving).
+    fn pay_all(&mut self, now: Now) {
+        let free: Vec<Debt> = self
+            .owed
+            .owed
+            .iter()
+            .filter(|d| self.claims.get(&d.key()).is_none_or(|c| c.is_empty()))
+            .cloned()
+            .collect();
+        for d in free {
+            self.give_back(now, d);
+        }
+        if self.owed.owed.iter().all(|d| self.claims.get(&d.key()).is_some_and(|c| !c.is_empty())) && self.paying_until.is_some() {
+            self.paying_until = None;
+            self.look(now);
+        }
+    }
+
+    fn drop_debt(&mut self, now: Now, key: &Key, what: &str) {
+        let Some(d) = self.owed.owed.iter().find(|d| &d.key() == key).cloned() else { return };
+        self.owed.owed.retain(|x| &x.key() != key);
+        self.save_owed(now);
+        // The routines on it stop holding it, until they start again.
+        self.claims.remove(key);
+        self.store.record(&Record { action: Some(d.action), by: d.by, ..Record::bare(now, &d.routine, what) });
+    }
+
+    fn unclaim(&mut self, key: &Key, id: &str) {
+        if let Some(c) = self.claims.get_mut(key) {
+            c.retain(|c| c.routine != id);
+            if c.is_empty() {
+                self.claims.remove(key);
+            }
+        }
+    }
+
+    fn read(&mut self, now: Now, id: &str, action: &str, key: &Key) -> Option<Value> {
+        // A read that failed is not «off»: once more, then it is said.
+        match self.hands.read(key).or_else(|_| self.hands.read(key)) {
+            Ok(v) => Some(v),
+            Err(why) => {
+                self.refuse(now, id, action, key, "failed", why);
+                None
+            }
+        }
+    }
+
+    fn refuse(&mut self, now: Now, id: &str, action: &str, key: &Key, code: &'static str, why: impl Into<String>) {
+        let why = why.into();
+        log::warn!("{id}: {action}: {code}: {why}");
+        if let Some(run) = self.runs.get_mut(id)
+            && run.error.is_none()
+        {
+            run.error = Some(code);
+        }
+        self.store.record(&Record {
+            action: Some(action.into()),
+            by: key.by.clone(),
+            code: Some(code.into()),
+            why: Some(why),
+            ..Record::bare(now, id, "fail")
+        });
+        self.out.push(Out::State);
+    }
+
+    fn save_owed(&mut self, now: Now) -> bool {
+        match self.store.save_owed(&self.owed) {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("owed.json: {e}");
+                self.store.record(&Record { code: Some("failed".into()), why: Some(format!("owed.json: {e}")), ..Record::bare(now, "", "fail") });
+                false
+            }
+        }
+    }
+}
+
+impl Record {
+    fn bare(now: Now, routine: &str, what: &str) -> Self {
+        Self { at_ms: now.ms, routine: routine.into(), what: what.into(), action: None, by: None, from: None, to: None, code: None, why: None }
+    }
+}
+
+/// Values the same: numbers by value (a volume read as 40.0 is 40).
+fn same(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x - y).abs() < 0.5,
+        _ => a == b,
+    }
+}
+
+fn icon(r: &Routine) -> Value {
+    match r.when.params.get("app").and_then(|a| serde_json::from_value::<AppRef>(a.clone()).ok()) {
+        Some(AppRef::Site { name, .. }) | Some(AppRef::App { name, .. }) => json!({ "app": name }),
+        None => json!({ "catalog": Catalog::get().trigger(&r.when.id).map(|t| t.icon.clone()) }),
+    }
+}
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod tests;
