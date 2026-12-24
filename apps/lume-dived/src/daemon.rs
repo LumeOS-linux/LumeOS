@@ -4699,6 +4699,7 @@ impl Once {
         *on = Page {
             window: aim.window.clone(),
             title: aim.page.clone(),
+            parts: aim.parts.clone(),
             presses: known.map(|_| aim.presses()).or(on.presses),
             blank: aim.blank && known.is_none(),
             about: Some(aim.about.clone().unwrap_or_default()),

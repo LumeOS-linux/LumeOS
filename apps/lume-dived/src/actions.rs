@@ -606,6 +606,8 @@ pub struct Aim {
     pub blank: bool,
     /// What is there takes a text.
     pub editable: bool,
+    /// What there was to press and to fill in there. Empty where nobody knows.
+    pub parts: Vec<String>,
     /// What the page is about, and which one it is of how many of the same name. Read only for what [`Presses::Adds`].
     pub about: Option<About>,
     pub among: Option<(usize, usize)>,
@@ -720,6 +722,7 @@ impl Hand {
             under: under.map(|e| (e.role, e.name.clone(), e.rect)),
             blank: element.is_none() && menu.is_none() && scene.is_none_or(|scene| scene.elements.is_empty()),
             editable: element.or(under).is_some_and(Element::is_editable),
+            parts: scene.map(Scene::parts).unwrap_or_default(),
             about: None,
             among: None,
             menu,

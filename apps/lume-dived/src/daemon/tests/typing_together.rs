@@ -757,6 +757,8 @@ async fn a_draft_that_nobody_asked_for_is_not_sent() {
         // one line of a program that says nothing of its lines: what is there is neither erased nor sent
         ("draft-qt", sends("manda até já", "oi, tudo bem?", Old::Draft, 0), 0, KEPT),
         ("draft-key", ("manda até já", "oi, tudo bem?", Old::Draft, LINES, vec![write("até já", false), enter]), 0, KEPT),
+        // what is to be written speaks of a text that is there, and the request does not
+        ("draft-words", ("manda: está escrito", "oi, tudo bem?", Old::Draft, LINES, vec![write("está escrito", true)]), 0, KEPT),
         ("draft-asked", sends("completa a mensagem com até já e manda", "oi, tudo bem?", Old::Draft, LINES), 1, "junto com o que já estava escrito"),
         ("draft-own", ("manda oi e até já", "", Old::Draft, LINES, vec![write("oi", false), write("até já", true)]), 1, "nviei o texto"),
         ("draft-hint", sends("manda até já", "Digite uma mensagem", Old::Hint, LINES), 1, "nviei o texto"),
