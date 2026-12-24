@@ -328,6 +328,38 @@ fn an_arrow_takes_the_keyboard_from_the_button_to_its_menu() {
     assert_eq!(window.typed(), "a");
 }
 
+/// A row chosen by Enter had the keyboard; and the button closes its menu, too.
+#[test]
+fn what_is_typed_after_the_menu_was_gone_about_by_keys_is_in_the_text() {
+    use cosmic::iced::advanced::widget::operation::focusable::unfocus;
+
+    let mut window = Window::new("menu-back");
+    window.app.menu_set(true);
+    window.rests();
+    window.done(task::widget(unfocus()));
+    window.send(Message::FromMenu(Box::new(Message::Nop)));
+    window.rests();
+    assert!(!window.app.menu);
+    window.types("b");
+    assert_eq!(window.typed(), "ab", "drawn in the window");
+
+    let open = |window: &mut Window| {
+        window.app.popup = Some(popup::Popup { id: window::Id::unique(), kind: popup::Kind::Main });
+        window.done(task::widget(unfocus()));
+    };
+    open(&mut window);
+    window.send(Message::FromMenu(Box::new(Message::Nop)));
+    window.types("c");
+    assert_eq!(window.typed(), "abc", "a popup");
+
+    window.app.material = Some(popup::Material { opacity: 0.8, tone: 0.0 }.glass());
+    open(&mut window);
+    window.send(Message::MenuToggle);
+    assert!(window.app.popup.is_none());
+    window.types("d");
+    assert_eq!(window.typed(), "abcd", "closed by its button");
+}
+
 /// A click on what is no button, and one that only moves the window.
 #[test]
 fn what_is_typed_after_a_press_on_the_title_or_the_foot_is_in_the_text() {
