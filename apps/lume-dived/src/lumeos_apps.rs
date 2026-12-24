@@ -50,7 +50,8 @@ impl App {
 /// It comes after what holds for every window (the Dive is on, no stop, no terminal, not a blocked one)
 /// and before accessibility is asked for anything.
 pub(crate) fn verdict(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Verdict> {
-    match judge(App::of(front)?, &front.title, asked, said, &before.of(front), ops) {
+    let before = before.of(front);
+    match judge(App::of(front)?, &front.title, asked, &pointed(front, ops, asked, said, &before), &before, ops) {
         Say::Go => Some(Verdict::Free),
         Say::Ask(asks) if asks.does == Does::InApp(InApp::Trash) => Some(Verdict::Ask(Kind::Erase)),
         Say::Ask(asks) if asks.does == Does::Close => Some(Verdict::Ask(Kind::Close)),
@@ -132,7 +133,8 @@ const DOCUMENTS: [&str; 24] = [
 
 /// What the user is asked when [`verdict`] says so.
 pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Asks> {
-    match judge(App::of(front)?, &front.title, asked, said, &before.of(front), ops) {
+    let before = before.of(front);
+    match judge(App::of(front)?, &front.title, asked, &pointed(front, ops, asked, said, &before), &before, ops) {
         Say::Ask(asks) => Some(asks),
         _ => None,
     }
@@ -733,13 +735,50 @@ pub(crate) fn keeps_the_text(to: &WmWindow, focused: bool, ops: Vec<DiveInputOp>
     if !is_editor(to) {
         return ops;
     }
-    keeps(&to.title, focused, ops, asked, &before.of(to))
+    let before = before.of(to);
+    let said = pointed(to, &ops, asked, &before.said, &before).into_owned();
+    keeps(&to.title, focused, ops, asked, &before.pointing_at(&said))
+}
+
+/// Where the text of the editor is, whatever is open around it, in points of its window: beside the sidebar, under its bar, its tabs
+/// and the two rows that search and replace, and over the line at the foot. It is enough for both of its looks, since nobody here
+/// knows which one runs.
+const BESIDE_THE_SIDEBAR: f64 = 224.0;
+const UNDER_THE_SEARCH: f64 = 164.0;
+const OVER_THE_FOOT: f64 = 28.0;
+
+fn is_on_the_text(front: &WmWindow, ops: &[DiveInputOp]) -> bool {
+    crate::actions::press_point(ops).is_some_and(|(x, y)| {
+        let (x, y) = (x - f64::from(front.x), y - f64::from(front.y));
+        (BESIDE_THE_SIDEBAR..f64::from(front.width)).contains(&x) && (UNDER_THE_SEARCH..f64::from(front.height) - OVER_THE_FOOT).contains(&y)
+    })
+}
+
+/// What the model calls the target, and "a palavra erro" for the bare "erro" of who asks to change that word: two clicks where only
+/// the text can be, on one word of the request that is no button, no file and no part of the editor. Anything else is as it was said.
+fn pointed<'a>(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &'a str, before: &Typed) -> std::borrow::Cow<'a, str> {
+    if is_editor(front) { as_a_word(front, ops, asked, said, before) } else { said.into() }
+}
+
+fn as_a_word<'a>(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &'a str, before: &Typed) -> std::borrow::Cow<'a, str> {
+    let word = said.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\u{ab}' | '\u{bb}' | '\u{201c}' | '\u{201d}'));
+    let mut presses = ops.iter().filter(|op| !does_nothing(op));
+    let twice = matches!((presses.next(), presses.next()), (Some(DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 2, x: Some(_), y: Some(_) }), None));
+    let is_one = !word.is_empty() && word.chars().all(char::is_alphanumeric) && crate::named::is_named(asked, word);
+    let is_else = || is_known(word) || is_a_button(word) || ops.iter().any(|op| act_of(op, word, Keyboard::Text).is_some()) || Request::read(asked).has_file_said_in(word);
+    let is_there = twice && is_one && is_on_the_text(front, ops) && before.keyboard(&front.title) == Keyboard::Text;
+    if is_there && orders(asked, &CHANGES) && !speaks_of_all(asked) && !is_else() { format!("a palavra {word}").into() } else { said.into() }
 }
 
 /// Whether two Escapes go out before `ops`, the second one after a moment, as `actions::lets_go_first` says: before the first thing
 /// that the Dive does in the text for a request, and before a click that lets go of something, since the text may move then.
 pub(crate) fn lets_go_first(front: &WmWindow, ops: &[DiveInputOp], asked: &str, before: &Typed) -> bool {
-    is_editor(front) && needs_two(&front.title, ops, asked, &before.of(front))
+    if !is_editor(front) {
+        return false;
+    }
+    let before = before.of(front);
+    let said = pointed(front, ops, asked, &before.said, &before).into_owned();
+    needs_two(&front.title, ops, asked, &before.pointing_at(&said))
 }
 
 fn needs_two(title: &str, ops: &[DiveInputOp], asked: &str, before: &Typed) -> bool {
@@ -1141,6 +1180,10 @@ impl Typed {
     /// What only the editor needs to be told of `ops`.
     fn in_the_editor(mut self, front: &WmWindow, ops: &[DiveInputOp], task: u64) -> Self {
         self = self.during(task);
+        // Only right after what was selected was let go of, and the text did not move: see `actions::lets_go_first`.
+        if self.has_let_go(&front.title) {
+            self.said = as_a_word(front, ops, &self.asked, &self.said, &self).into_owned();
+        }
         // The editor may be asking already. The button that saves is then the one of its question, which closes the tab, and the
         // next one may have the same name.
         let asked = self.leaves.as_deref() == Some(front.title.trim());
@@ -2538,6 +2581,8 @@ mod tests {
         After(&'a str),
         /// Two of them, on this word.
         Twice(&'a str),
+        /// The same, where the search and the notices are.
+        High(&'a str),
         /// Three, on the line with this word.
         Line(&'a str),
         /// In a field.
@@ -2612,7 +2657,7 @@ mod tests {
                     let at = find(&*self, word) + word.len();
                     (self.picked, self.away) = ((at, at), false);
                 }
-                Move::Twice(word) => {
+                Move::Twice(word) | Move::High(word) => {
                     let at = find(&*self, word);
                     (self.picked, self.away) = ((at, at + word.len()), false);
                 }
@@ -2666,6 +2711,7 @@ mod tests {
             Move::Picks(_) => keys("Return"),
             Move::Types(words) => text(words),
             Move::Twice(_) => click(2),
+            Move::High(_) => DiveInputOp::PointerClick { x: Some(600.0), y: Some(100.0), button: LEFT, count: 2 },
             Move::Line(_) => click(3),
             _ => click(1),
         };
@@ -2677,6 +2723,7 @@ mod tests {
         before.sees(&[&title]);
         *before = before.of(&front).during(7).asked(asked).pointing_at(said);
         let ops = [op.clone()];
+        let said = &as_a_word(&front, &ops, asked, said, before).into_owned();
         match super::judge(App::Editor, &title, asked, said, before, &ops) {
             Say::Never(why) => return Err(why),
             Say::Ask(_) => return Err(ASKS),
@@ -2684,7 +2731,7 @@ mod tests {
             Say::Other => assert!(clicks(&op), "{asked}: nobody says what {op:?} does"),
             Say::Go => {}
         }
-        if needs_two(&title, &ops, asked, before) {
+        if needs_two(&title, &ops, asked, &before.clone().pointing_at(said)) {
             for _ in 0..2 {
                 pages.key("Escape");
                 *before = Typed { window: "1".into(), ..before.clone().in_the_editor(&front, &[keys("Escape")], 7) };
@@ -2718,6 +2765,7 @@ mod tests {
             // A word, a line, a place of the text.
             ("troca a palavra erro por acerto", ONE, &[("a palavra erro", Twice("erro")), ("", Types("acerto"))], &[("notas.txt", "um acerto aqui")]),
             ("troca a palavra erro por acerto", ONE, &[("palavra 'erro' no texto", Twice("erro")), ("", Types("acerto"))], &[("notas.txt", "um acerto aqui")]),
+            ("troca a palavra erro por acerto", ONE, &[("erro", Twice("erro")), ("", Types("acerto"))], &[("notas.txt", "um acerto aqui")]),
             ("change the word erro", ONE, &[("the word erro", Twice("erro")), ("", Types("acerto"))], &[("notas.txt", "um acerto aqui")]),
             ("troca a palavra salvar por gravar", &[("notas.txt", "salvar")], &[("a palavra salvar", Twice("salvar")), ("", Types("gravar"))], &[("notas.txt", "gravar")]),
             ("troca o email joao@vfr.com.br por maria@vfr.com.br", &[("notas.txt", "joao@vfr.com.br")], &[("a palavra joao", Twice("joao")), ("", Types("maria"))], &[("notas.txt", "maria@vfr.com.br")]),
@@ -2798,6 +2846,77 @@ mod tests {
         assert_eq!(goes("abre dados.csv e escreve oi", &mut before, &mut pages, ("", Types("oi"))), Ok(()));
     }
 
+    /// "Erro", in two clicks where only the text can be, is the word that they want changed. Everything has to hold.
+    #[test]
+    fn a_word_of_the_request_is_one_of_the_text_only_where_nothing_else_can_be() {
+        const ASKED: &str = "troca a palavra erro por acerto";
+        let front = WmWindow { id: "1".into(), app_id: "org.lumeos.Edit".into(), title: NOTES.into(), x: 100, y: 50, width: 1000, height: 800, ..WmWindow::default() };
+        let click = |x: f64, y: f64, count: u8| DiveInputOp::PointerClick { x: Some(100.0 + x), y: Some(50.0 + y), button: LEFT, count };
+        let is = |front: &WmWindow, asked: &str, said: &str, before: &Typed, op: DiveInputOp| as_a_word(front, &[op], asked, said, before) == format!("a palavra {}", said.trim_matches('"'));
+        let fresh = Typed::default();
+        for said in ["erro", "\"erro\"", "ERRO", "acerto"] {
+            assert!(is(&front, ASKED, said, &fresh, click(500.0, 400.0, 2)), "{said}");
+        }
+        // The edges of the text, wherever the window is and however large its points are.
+        for (x, y, fits) in [
+            (224.0, 164.0, true), (999.0, 771.0, true), (223.0, 400.0, false), (500.0, 163.0, false), (500.0, 772.0, false), (1000.0, 400.0, false), (-1.0, 400.0, false), (500.0, -1.0, false),
+        ] {
+            assert_eq!(is(&front, ASKED, "erro", &fresh, click(x, y, 2)), fits, "{x}, {y}");
+        }
+        // lume-comp gives the window and the click in the same points: at 125% and 150% the same screen has fewer of them.
+        for scale in [1.25, 1.5] {
+            let smaller = WmWindow { width: (1000.0 / scale) as i32, height: (800.0 / scale) as i32, ..front.clone() };
+            for (x, y, fits) in [(224.0, 164.0, true), (223.0, 300.0, false), (500.0, 163.0, false), (500.0, 800.0 / scale - 29.0, true), (500.0, 800.0 / scale - 27.0, false), (1000.0 / scale + 1.0, 300.0, false)] {
+                assert_eq!(is(&smaller, ASKED, "erro", &fresh, click(x, y, 2)), fits, "{scale}: {x}, {y}");
+            }
+        }
+        let here = || click(500.0, 400.0, 2);
+        for count in [1, 3] {
+            assert!(!is(&front, ASKED, "erro", &fresh, click(500.0, 400.0, count)), "{count}");
+        }
+        assert!(!is(&front, ASKED, "erro", &fresh, DiveInputOp::PointerClick { x: None, y: None, button: LEFT, count: 2 }), "nobody knows where");
+        assert!(!is(&front, ASKED, "erro", &fresh, DiveInputOp::PointerClick { x: Some(600.0), y: Some(450.0), button: DiveMouseButton::Right, count: 2 }));
+        for (asked, said) in [
+            ("escreve oi", "oi"), ("procura erro", "erro"), (ASKED, "erros"), (ASKED, "palavra"), ("troca a palavra salvar por gravar", "salvar"), ("troca ok por certo", "OK"), ("troca fechar por abrir", "fechar"),
+            ("troca joao@vfr.com.br por maria", "joao@vfr.com.br"), ("troca bem-vindo por oi", "bem-vindo"), ("troca 1.2 por 1.3", "1.2"), ("troca um erro por acerto", "um erro"), ("troca tudo por oi", "oi"), ("troca erro por acerto no README", "README"),
+        ] {
+            assert!(!is(&front, asked, said, &fresh, here()), "{asked}: {said}");
+        }
+        let away = Typed { keyboard: Some((7, Keyboard::Unsure)), ..Typed::default() };
+        assert!(!is(&front, ASKED, "erro", &away, here()), "a menu may be open");
+        assert_eq!(pointed(&front, &[here()], ASKED, "erro", &fresh), "erro", "no editor runs behind this window");
+        // What is typed next takes the place of the word, and only after what was selected was let go of.
+        let types = |before: Typed| super::judge(App::Editor, NOTES, ASKED, "", &before.pointing_at("").during(7), &[text("acerto")]);
+        let after = |before: Typed| before.asked(ASKED).pointing_at("erro").in_the_editor(&front, &[here()], 7);
+        assert_eq!((types(after(fresh.clone().let_go(NOTES))), types(after(fresh.clone()))), (Say::Go, Say::Never(WHICH_FIELD)));
+        assert_eq!(keeps(NOTES, true, vec![text("acerto")], ASKED, &after(fresh.let_go(NOTES))).len(), 1, "the word stays selected");
+    }
+
+    /// What `pointed` measures by is written in the editor, and in the values that it is drawn with.
+    #[test]
+    fn the_text_of_the_editor_is_still_where_the_dive_takes_it_to_be() {
+        let editor = crate::sources::code_in("../lume-edit/src");
+        let tokens = std::fs::read_to_string(std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../crates/lume-tokens/tokens.toml")).unwrap();
+        let of = |file: &str, begins: &str| -> f64 {
+            let code = &editor.iter().find(|(name, _)| name == file).unwrap().1;
+            let line = code.lines().find_map(|line| line.trim().trim_start_matches("pub ").strip_prefix(begins)).unwrap_or_else(|| panic!("{file} has no {begins}"));
+            line.split([';', ',']).next().unwrap().trim().parse().unwrap()
+        };
+        let token = |table: &str, name: &str| -> f64 {
+            let inside = tokens.split(&format!("\n[{table}]\n")).nth(1).unwrap_or_else(|| panic!("no {table}"));
+            let line = inside.lines().take_while(|line| !line.starts_with('[')).find_map(|line| line.strip_prefix(&format!("{name} = "))).unwrap_or_else(|| panic!("no {name}"));
+            line.split('#').next().unwrap().trim().parse().unwrap()
+        };
+        assert_eq!(of("sidebar.rs", "const WIDTH: f32 ="), BESIDE_THE_SIDEBAR);
+        assert_eq!((of("chrome.rs", "const FOOTER_H: f32 ="), of("nevoa.rs", "const FOOTER_H: f32 =")), (OVER_THE_FOOT, OVER_THE_FOOT));
+        let tab: f64 = tokens.lines().find_map(|line| line.strip_prefix("tab_h = ")).unwrap().trim().parse().unwrap();
+        // Its tabs have 1 over them and 7 under.
+        let today = token("unified", "strip_h") + tab + 8.0 + 2.0 * of("find.rs", "const ROW_H: f32 =") + of("find.rs", "const UNDER: f32 =");
+        let rows = of("nevoa.rs", "const FIND_ABOVE: f32 =") + 2.0 * token("nevoa.field", "height") + of("nevoa.rs", "const FIND_GAP: f32 =") + of("nevoa.rs", "const FIND_UNDER: f32 =");
+        let mist = token("unified", "strip_h").max(40.0) + of("nevoa.rs", "const TABS_H: f32 =") + rows;
+        assert!(today <= UNDER_THE_SEARCH && mist <= UNDER_THE_SEARCH, "{today}, {mist}");
+    }
+
     /// The user looked for "erro", and it is selected with the keyboard still in the search. One Escape would leave it selected, and
     /// what is typed next would take its place.
     #[test]
@@ -2809,6 +2928,7 @@ mod tests {
             ("escreve oi no fim", &[("", Key("ctrl+End")), ("", Types("oi"))], "um erro aquioi"),
             ("apaga tudo e escreve oi", &[("", Key("ctrl+a")), ("", Types("oi"))], "oi"),
             ("troca a palavra erro por acerto", &[("a palavra erro", Twice("erro")), ("", Types("acerto"))], "um acerto aqui"),
+            ("troca a palavra erro por acerto", &[("erro", Twice("erro")), ("", Types("acerto"))], "um acerto aqui"),
         ];
         for (asked, steps, then) in cases {
             let mut pages = searched();
@@ -2862,8 +2982,8 @@ mod tests {
             ("apaga tudo e salva", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], ANOTHER_FILE),
             ("abre o menu e escreve oi", &[("dados.csv", Brings("dados.csv")), ("", Types("oi"))], ANOTHER_FILE),
             ("escreve oi", &[("três pontos", Nothing), ("", Types("oi"))], WHICH_FIELD),
-            // As it always was: the name alone does not say that it is in the text.
-            ("troca a palavra erro por acerto", &[("erro", Twice("erro")), ("", Types("acerto"))], WHICH_FIELD),
+            // In the search, or in a notice: the name alone does not say that it is in the text.
+            ("troca a palavra erro por acerto", &[("erro", High("erro")), ("", Types("acerto"))], WHICH_FIELD),
             ("escreve oi", &[("", Key("ctrl+a"))], KEEPS_THE_TEXT),
             ("procura oi", &[("o campo Replace", Field), ("", Types("oi")), ("", Key("Return"))], REPLACES),
             // What `editor` knows as before: the yes of the user comes first.
