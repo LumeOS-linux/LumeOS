@@ -1,10 +1,9 @@
 package com.lume.connect.remote
 
 /**
- * What a real mouse here gets of the way the pointer is to go ([UniversalMotion]), at about the
- * pace of the hand: what the air brought in a lump is a short glide, and no jump. It is never far
- * behind: the more there is, the faster it plays, and [accel] sees to it that the way is the same
- * at any speed. A step (a button, a key) goes in its place among the motion.
+ * What a real mouse here gets of the way the pointer is to go ([UniversalMotion]): at once, and
+ * what the air brought in a lump as a short glide, not a jump. The more there is, the faster it
+ * plays, and [accel] sees to it that the way is the same at any speed. A step (a button, a key) goes in its place among the motion.
  *
  * Any thread may add; one calls [play]. Times are in ns.
  */
@@ -15,9 +14,8 @@ internal class Glide(private val clock: () -> Long, val accel: Ballistics, priva
 
     private val queue = ArrayDeque<Any>()
     private val lock = Object()
-    /** Nothing before it; and when the motion so far is over, at its pace. */
+    /** Nothing before it. */
     private var free = Long.MIN_VALUE
-    private var due = Long.MIN_VALUE / 2
     private var over = false
 
     /** So far, and the hand took [ms]. */
@@ -68,9 +66,7 @@ internal class Glide(private val clock: () -> Long, val accel: Ballistics, priva
             val now = clock()
             val out: () -> Unit = synchronized(lock) {
                 val next = queue.firstOrNull() ?: return null
-                // A little early is no matter: the pace is kept, and nothing piles up.
-                val from = if (next is Way) maxOf(free, due - EARLY_MS * MS) else free
-                if (now < from) return from - now
+                if (now < free) return free - now
                 when (next) {
                     is Step -> {
                         queue.removeFirst()
@@ -91,15 +87,14 @@ internal class Glide(private val clock: () -> Long, val accel: Ballistics, priva
         // Something waits for it to be over.
         if (queue.size > 1) rate *= 2
         val share = TICK_MS * rate
-        val all = w.ms <= share
+        val all = w.ms <= maxOf(share, AT_ONCE_MS)
         val f = if (all) 1f else share / w.ms
         val (x, y) = w.dx * f to w.dy * f
         val (dx, dy) = accel.give(now, x, y)
         val lines = UniversalMotion.reports(w.buttons, dx, dy, w.wheel, w.pan)
-        due = maxOf(due, now) + ((if (all) w.ms / rate else TICK_MS) * MS).toLong()
         // The closer two are, the less is known of the speed Android will see: `hid` takes its
         // moment too. Of a lump they are as far apart as a frame.
-        free = now + (if (waits > TICK_MS) TICK_MS.toLong() else LEAST_MS) * MS
+        free = now + (if (waits > AT_ONCE_MS) TICK_MS.toLong() else LEAST_MS) * MS
         w.dx -= x
         w.dy -= y
         w.wheel = 0
@@ -112,7 +107,8 @@ internal class Glide(private val clock: () -> Long, val accel: Ballistics, priva
     companion object {
         private const val MS = 1_000_000L
         private const val TICK_MS = 8f
-        private const val EARLY_MS = 6L
+        /** So little is no lump. */
+        private const val AT_ONCE_MS = 16f
         private const val LEAST_MS = 3L
         /** Each so much that waits adds its own speed. */
         private const val CATCH_UP_MS = 25f

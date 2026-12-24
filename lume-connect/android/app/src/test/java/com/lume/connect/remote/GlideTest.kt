@@ -71,6 +71,17 @@ class GlideTest {
         }
     }
 
+    /** One hiccup of the network must not hold back all that follows. */
+    @Test
+    fun afterAStallNothingIsHeldBack() {
+        val air = (0L until 100L).filter { it !in 20L..30L }.associate { i ->
+            i * 4 to { glide.way(3f, 0f, 0, 0, if (i == 31L) 48 else 4, 0) }
+        }
+        play(600, air)
+        val late = out.filter { it.first in 220L..390L }.map { it.first % 4 }
+        assertTrue("$out", late.isNotEmpty() && late.all { it == 0L })
+    }
+
     @Test
     fun aLumpIsAShortGlideAndTheWheelGoesOnce() {
         play(200, mapOf(5L to { glide.way(90f, -45f, 1, 0, 40, 0) }))
