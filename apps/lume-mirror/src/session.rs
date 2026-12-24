@@ -19,7 +19,7 @@ use cosmic::iced::futures::channel::mpsc::UnboundedSender;
 
 use crate::decoder::{self, Decoder};
 use crate::input::Message;
-use crate::link::{self, Codec, Control, Hangup, Quality, Seen, Video};
+use crate::link::{self, Codec, Control, Hangup, Panel, Quality, Seen, Video};
 use crate::phone::{self, Pick, Trouble, Wanted};
 use crate::screen::Screen;
 
@@ -37,6 +37,8 @@ pub enum Event {
     Size(u32, u32),
     /// The first picture since it was not shown is on the screen.
     Showing,
+    /// Of the phone itself.
+    Panel(Panel),
     Ended(Trouble),
 }
 
@@ -283,6 +285,9 @@ fn watch(
             }
             Seen::Size(width, height) => {
                 let _ = events.unbounded_send(Event::Size(width, height));
+            }
+            Seen::Panel(panel) => {
+                let _ = events.unbounded_send(Event::Panel(panel));
             }
             Seen::Codec(written) => codec = written,
             Seen::Config(config) => {

@@ -29,6 +29,10 @@ pub enum Message {
         /// In H.264, whatever was asked for first.
         plain: bool,
     },
+    /// The longest side of the picture, in pixels, from here on.
+    Fine(u32),
+    /// The phone's own panel, lit or dark. Dark, it is awake as ever.
+    Panel(bool),
     /// The last one: what was said before it is sent, and nothing after.
     Bye,
 }
@@ -54,10 +58,12 @@ impl Message {
                 [&[3][..], &point(*at), &x.to_be_bytes(), &y.to_be_bytes()].concat()
             }
             Message::Stream(on) => vec![11, u8::from(*on)],
+            Message::Panel(on) => vec![16, u8::from(*on)],
             Message::Rotate => vec![12],
             // It says nothing new to the phone.
             Message::Ping | Message::Bye => vec![13],
             Message::Again { plain } => vec![14, u8::from(*plain)],
+            Message::Fine(longest) => [&[15][..], &(*longest).min(u32::from(u16::MAX)).to_be_bytes()[2..]].concat(),
         }
     }
 }
@@ -190,6 +196,7 @@ mod tests {
         assert_eq!(Message::Key { down: false, code: 187, meta: 0 }.bytes(), [0, 1, 0, 0, 0, 187, 0, 0, 0, 0]);
         assert_eq!(Message::Scroll { at: Point::new(-3.0, 2.0), x: 0.0, y: 1.0 }.bytes().len(), 13);
         assert_eq!(Message::Text("é".into()).bytes(), [1, 0xc3, 0xa9]);
+        assert_eq!(Message::Fine(2080).bytes(), [15, 0x08, 0x20]);
         assert_eq!(fraction(Point::new(182.0, 780.0), Size::new(364.0, 780.0)), Point::new(0.5, 1.0));
     }
 }
