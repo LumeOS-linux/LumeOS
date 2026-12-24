@@ -990,6 +990,12 @@ pub fn lets_this_go(around: &Around) -> bool {
         let stem: String = word.chars().take(word.chars().count().saturating_sub(1).max(3)).collect();
         plain(text).contains(&format!(" {stem}"))
     };
+    // "Fecha tudo sem salvar, menos a ata": what the user holds back is not let go, by whatever else they said.
+    if spared(around.asked).iter().filter(|w| w.chars().count() > 2 && ![SAYS_IT, ACTS, EMPTY].iter().any(|list| list.contains(&w.as_str()))).any(|w| {
+        shown.iter().any(|file| says(file, w)) || says(head, w) || !ANY_PROGRAM.contains(&w.as_str()) && (says(program, w) || says(&around.app_id.replace('.', " "), w))
+    }) {
+        return false;
+    }
     let in_sight = |title: &str| shown.iter().all(|file| plain(title).contains(file.as_str()));
     // the file by its name, alone or with the rest of it in the title: "ata de maio.md"
     let is_named = |file: &String| named.iter().any(|word| says(file, word) || plain(head).contains(file.as_str()) && !ANY_FILE.contains(word) && !ANY_PROGRAM.contains(word) && says(head, word));
@@ -1005,6 +1011,30 @@ pub fn lets_this_go(around: &Around) -> bool {
     let of_the_program = |word: &&str| says(&around.app_id.replace('.', " "), word) || says(program, word);
     let another_file = which.iter().filter(|word| !of_the_program(word)).any(|word| around.then.iter().any(|was| says(split_title(&was.title).0, word)));
     which.iter().any(of_the_program) && !another_file && mine.any(|was| all || in_sight(&was.title))
+}
+
+/// The words of what a request leaves out or says no to: "menos a ata", "mas não a ata", "não fecha a ata". The "não" of
+/// "não salva" is part of the order, and what comes after it is not held back.
+fn spared(asked: &str) -> Vec<String> {
+    const NOT: &[&str] = &["nao", "nunca", "jamais", "nem", "not", "never", "don", "dont", "menos", "exceto", "except"];
+    let mut held = false;
+    let mut out = Vec::new();
+    for clause in clauses(asked) {
+        let words: Vec<&str> = clause.split_whitespace().collect();
+        // "Menos a ata e a nota": the second one orders nothing of its own.
+        held &= !words.iter().any(|w| ACTS.contains(w)) && !has(&format!(" {clause} "), LETS_GO);
+        for (at, word) in words.iter().enumerate() {
+            let rest = format!(" {} ", words[at..].join(" "));
+            let orders = LETS_GO.iter().any(|order| !order.ends_with('*') && rest.starts_with(&format!(" {order} ")));
+            match *word {
+                "mas" | "but" => held = false,
+                word if NOT.contains(&word) && !orders => held = true,
+                word if held => out.push(word.to_string()),
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// "Fecha tudo sem salvar".
@@ -3092,6 +3122,18 @@ mod tests {
             ("fecha tudo sem salvar", &one, PAD, contas, true),
             ("fecha todas as janelas do mousepad sem salvar", &beside, PAD, contas, true),
             ("fecha tudo sem salvar", &one, "org.kde.kate", ata, false),
+            // what they hold back. The rest has a name in its order, which is not its own, and is asked about
+            ("fecha tudo sem salvar, menos a ata", &one, PAD, ata, false),
+            ("fecha tudo sem salvar, mas não a ata", &one, PAD, ata, false),
+            ("fecha tudo sem salvar, menos a ata", &one, PAD, contas, false),
+            ("fecha tudo sem salvar menos a nota e a ata", &one, PAD, ata, false),
+            ("não fecha a ata, fecha o mousepad sem salvar", &one, PAD, ata, false),
+            ("fecha o firefox sem salvar, mas não o mousepad", &one, PAD, ata, false),
+            ("close everything without saving except the ata", &one, PAD, ata, false),
+            // a "não" that is part of the order holds nothing back
+            ("fecha a ata, não precisa salvar", &one, PAD, ata, true),
+            ("não, fecha a ata sem salvar", &one, PAD, ata, true),
+            ("não salva a ata, só fecha", &one, PAD, ata, true),
         ] {
             let around = Around { app_id, title, asked, near: &[text], dialog: true, then, twins: 1, ..Around::default() };
             assert_eq!(lets_this_go(&around), goes, "{asked} | {app_id} | {title} | {text}");
