@@ -38,13 +38,37 @@ enum Held {
     Told(Finger),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct State {
+    held: Held,
+    /// The last to point here was a finger, and it is up or was told of: where
+    /// it was is still given as the pointer's, and nothing is there.
+    gone: bool,
+}
+
+impl State {
+    fn hears(&mut self, event: &Event) {
+        match event {
+            Event::Touch(touch::Event::FingerPressed { .. })
+            | Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::ButtonPressed(_)) => self.gone = false,
+            Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => self.gone = true,
+            _ => {}
+        }
+    }
+
+    /// What `content` is to be seen under.
+    fn seen(&self, cursor: mouse::Cursor) -> mouse::Cursor {
+        if self.gone { mouse::Cursor::Unavailable } else { cursor }
+    }
+}
+
 impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Hold<'_, M> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Held>()
+        tree::Tag::of::<State>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Held::default())
+        tree::State::new(State::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -81,7 +105,15 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Hold<'_, M> {
         viewport: &Rectangle,
     ) {
         let Some(at) = layout.children().next() else { return };
-        let state = tree.state.downcast_mut::<Held>();
+        let State { held: state, gone } = {
+            let state = tree.state.downcast_mut::<State>();
+            let was = state.gone;
+            state.hears(event);
+            if state.gone != was {
+                shell.request_redraw();
+            }
+            state
+        };
         let mut event = event.clone();
         match (*state, &event) {
             // One told of may never be heard to end: another begins again.
@@ -101,6 +133,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Hold<'_, M> {
             (Held::Waits(on, when), Event::Window(window::Event::RedrawRequested(now))) => {
                 if *now >= when {
                     *state = Held::Told(on);
+                    *gone = true;
                     shell.publish(self.held.clone());
                 } else {
                     shell.request_redraw_at(when);
@@ -131,6 +164,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Hold<'_, M> {
         viewport: &Rectangle,
     ) {
         let Some(at) = layout.children().next() else { return };
+        let cursor = tree.state.downcast_ref::<State>().seen(cursor);
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, at, cursor, viewport);
     }
 
@@ -156,5 +190,30 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Hold<'_, M> {
         let parts = [&self.content];
         let of = parts.iter().zip(layout.children()).zip(&tree.children);
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Point;
+
+    #[test]
+    fn a_finger_that_is_gone_points_at_nothing() {
+        let (id, position) = (Finger(1), Point::new(5.0, 5.0));
+        let at = mouse::Cursor::Available(position);
+        let mut state = State::default();
+        let mut after = |event: Event| {
+            state.hears(&event);
+            state.seen(at)
+        };
+        assert_eq!(after(Event::Touch(touch::Event::FingerPressed { id, position })), at);
+        assert_eq!(after(Event::Touch(touch::Event::FingerMoved { id, position })), at);
+        assert_eq!(after(Event::Touch(touch::Event::FingerLifted { id, position })), mouse::Cursor::Unavailable);
+        // Whatever is drawn before something points again.
+        assert_eq!(after(Event::Window(window::Event::Focused)), mouse::Cursor::Unavailable);
+        assert_eq!(after(Event::Mouse(mouse::Event::CursorMoved { position })), at);
+        assert_eq!(after(Event::Touch(touch::Event::FingerLost { id, position })), mouse::Cursor::Unavailable);
+        assert_eq!(after(Event::Touch(touch::Event::FingerPressed { id, position })), at);
     }
 }
