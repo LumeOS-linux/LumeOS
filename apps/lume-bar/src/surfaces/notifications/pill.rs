@@ -278,13 +278,14 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .class(cosmic::style::Text::Color(if shot_failed(n) && !kit::nevoa() { look.danger } else { look.fg }))
     };
 
+    let small_ink = if kit::nevoa() { nevoa::faint(look) } else { look.fg_subtle };
     let mut left_head: Vec<Element<'a, M>> = vec![title_el.into()];
     if show_app_sub {
         left_head.push(
             ui_text::subheadline(format!("· {app_label}"))
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .class(cosmic::style::Text::Color(small_ink))
                 .into(),
         );
     }
@@ -299,7 +300,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     head_items.push(
         ui_text::subheadline(time_text(n.received_at))
             .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg_subtle))
+            .class(cosmic::style::Text::Color(small_ink))
             .into(),
     );
     let head_row = widget::row::with_children(head_items)
@@ -325,7 +326,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .join(" · ")
     };
 
-    let body_ink = Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, if kit::nevoa() { 0.84 } else { 0.82 });
+    let body_ink = if kit::nevoa() { nevoa::body(look) } else { Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, 0.82) };
 
     let mut text_col: Vec<Element<'a, M>> = vec![head_row.into()];
 
@@ -352,7 +353,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         } else {
             format!("+{extra} notifications")
         };
-        let hint_col = Color { a: look.fg_subtle.a * hint_factor * hint_factor, ..look.fg_subtle };
+        let hint_col = Color { a: small_ink.a * hint_factor * hint_factor, ..small_ink };
         let hint_text = ui_text::emphasized(hint, TextStyle::Footnote)
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(hint_col));
@@ -393,6 +394,16 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .into()
     };
 
+    // The new look's card under the pointer, where it has buttons on it.
+    let buttons = color.is_some() || is_shot || !btn_actions.is_empty();
+    let hot = o.hovered && o.hover_veil;
+    let (hot_card, keys) = if kit::nevoa() && hot && buttons {
+        let (card, keys) = nevoa::pointed_with_buttons(look);
+        (Some(card), keys)
+    } else {
+        (None, *look)
+    };
+
     // ===== ZONE 4: Optional compact bottom action strip =====
     let footer_el: Option<Element<'a, M>> = if let Some((hex, (r, g, b))) = color {
         let rgb = color_rgb(r, g, b);
@@ -400,19 +411,19 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let btns = vec![
             footer_pill_button(
                 if o.color_copied == Some("HEX") { "Copied ✓" } else { "HEX" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("HEX") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HEX", hex)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("RGB") { "Copied ✓" } else { "RGB" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("RGB") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("RGB", rgb)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("HSL") { "Copied ✓" } else { "HSL" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("HSL") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HSL", hsl)),
             ),
@@ -421,20 +432,20 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     } else if is_shot {
         let mut btns: Vec<Element<'a, M>> = vec![footer_pill_button(
             "Open".to_string(),
-            look,
+            &keys,
             ActionTone::Primary,
             m.shot.as_deref().map(|f| f("open")),
         )];
         if n.shot_saved() {
             btns.push(footer_pill_button(
                 "Folder".to_string(),
-                look,
+                &keys,
                 ActionTone::Neutral,
                 m.shot.as_deref().map(|f| f("folder")),
             ));
             btns.push(footer_pill_button(
                 "Trash".to_string(),
-                look,
+                &keys,
                 ActionTone::Danger,
                 m.shot.as_deref().map(|f| f("trash")),
             ));
@@ -457,7 +468,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
                 let label = if kit::nevoa() { nevoa::short(label, o.card_w, shown) } else { (*label).to_string() };
                 footer_pill_button(
                     label,
-                    look,
+                    &keys,
                     tone,
                     m.invoke.as_deref().map(|f| f((*key).to_string())),
                 )
@@ -475,11 +486,12 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     if kit::nevoa() {
         let press = if slot_count { m.slot.unwrap_or(m.activate) } else { m.activate };
-        let hot = o.hovered && o.hover_veil;
+        // One that is `hot` already is drawn as it is.
+        let (sheet, hot) = hot_card.as_ref().map_or((look, hot), |card| (card, false));
         let card = if o.loose {
-            nevoa::loose(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+            nevoa::loose(sheet, card_body, nevoa::card_radius(), Length::Fill, hot)
         } else {
-            nevoa::card(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+            nevoa::card(sheet, card_body, nevoa::card_radius(), Length::Fill, hot)
         };
         return with_close(card, look, o.hovered, press, m.dismiss, m.enter, m.exit);
     }

@@ -51,9 +51,10 @@ fn lit(id: TileId, look: &Look) -> (Color, Color) {
     }
 }
 
-/// Secondary words on a raised plate: over the dark glass only the ink reads.
+/// Secondary words on a tile, in one ink at rest, under the pointer and
+/// pressed: over the dark glass only the whole one reads.
 fn sub_on_plate(look: &Look) -> Color {
-    if look.dark && look.place != Place::Solid { look.fg } else { look.fg_subtle }
+    if look.dark && look.place != Place::Solid { look.fg } else { look.subtle_on(Plate::button(look).pressed) }
 }
 
 /// A plate's colours: at rest, under the pointer, pressed, and its ink.
@@ -90,6 +91,12 @@ impl Plate {
     /// Over `ground`, for what hangs out of its card: nothing under it shows.
     pub(in crate::surfaces) fn over(self, ground: Color) -> Plate {
         Plate { rest: atop(self.rest, ground), hover: atop(self.hover, ground), pressed: atop(self.pressed, ground), ..self }
+    }
+
+    /// What makes the plate under the pointer, and pressed, of the one at rest:
+    /// for what is laid on it and has only a part of it to press.
+    fn veils(self) -> [Color; 2] {
+        [self.hover, self.pressed].map(|to| kit::more(to, self.rest))
     }
 
     /// All in one colour: a small tile that is on.
@@ -151,10 +158,23 @@ pub(in crate::surfaces) fn veiled<'a, M: Clone + 'static>(
     corners: [f32; 4],
     msg: M,
 ) -> widget::Button<'a, M> {
-    let (hover, pressed) = match rest {
-        Some(fill) => (atop(look.control.fill, fill), fill),
-        None => (look.control.hover, look.control.pressed),
+    let veils = match rest {
+        Some(fill) => [atop(look.control.fill, fill), fill],
+        None => [look.control.hover, look.control.pressed],
     };
+    veiled_by(look, content, rest, veils, ink, corners, msg)
+}
+
+/// The same, with what is on it under the pointer and pressed.
+fn veiled_by<'a, M: Clone + 'static>(
+    look: &Look,
+    content: impl Into<Element<'a, M>>,
+    rest: Option<Color>,
+    [hover, pressed]: [Color; 2],
+    ink: Color,
+    corners: [f32; 4],
+    msg: M,
+) -> widget::Button<'a, M> {
     let ring = look.focus_ink();
     let style = move |bg: Option<Color>, focused: bool| {
         let mut s = widget::button::Style::new();
@@ -264,10 +284,11 @@ pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> 
         .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: 9.0 });
-    let rest = veiled(look, rest, None, look.fg, [0.0, radius, radius, 0.0], Msg::OpenWifi).width(Length::Fill);
+    let plate = Plate::button(look);
+    let rest = veiled_by(look, rest, None, plate.veils(), look.fg, [0.0, radius, radius, 0.0], Msg::OpenWifi).width(Length::Fill);
     let row = widget::row::with_children(vec![widget::Space::new().width(DISC_INSET).into(), disc.into(), rest.into()])
         .align_y(Alignment::Center);
-    container(row).width(slot_width(slot.span)).height(tile_h()).class(Plate::button(look).style(radius)).into()
+    container(row).width(slot_width(slot.span)).height(tile_h()).class(plate.style(radius)).into()
 }
 
 /// A tile while the controls are edited: its grip at the right, its badge
@@ -463,6 +484,52 @@ mod tests {
             assert!(id.title().split(' ').all(|word| width(word) <= room), "{:?} in {room}", id.title());
             // At the size as built, on one.
             assert!(width(id.title()) <= if large { 1.9 * room } else { room }, "{:?} in {room}", id.title());
+        }
+    }
+
+    /// Both lines of a tile, at rest, under the pointer and pressed, over black
+    /// and over white: at 4.5, or in the whole ink where not even that reads.
+    /// How opaque the shell is has no part in it. On what is solid the second
+    /// line is the page's.
+    #[test]
+    fn what_a_tile_says_reads_over_any_wallpaper() {
+        use lume_ui::palette::{READS, contrast};
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let of = |shell: f32| Look::new_with_blur(dark, lume_ui::theme::accent(None, dark), shell, true);
+            let solid = of(1.0);
+            assert_eq!(sub_on_plate(&solid), solid.fg_subtle, "dark {dark}");
+            for opacity in [0.30, 0.50, 0.55, 0.65, 0.72, 0.86, 0.92, 1.0] {
+                let [look, clearer] = [1.0, 0.92].map(|shell| of(shell).with_popup_material(Some(opacity)).popup_look(if dark { 1.0 } else { 0.0 }).on_sheet());
+                let plate = Plate::button(&look);
+                let other = Plate::button(&clearer);
+                assert_eq!(
+                    (look.card.bg, look.fg, sub_on_plate(&look), plate.rest, plate.hover, plate.pressed),
+                    (clearer.card.bg, clearer.fg, sub_on_plate(&clearer), other.rest, other.hover, other.pressed),
+                    "dark {dark} at {opacity}: the shell's opacity"
+                );
+                // The Wi-Fi's, a veil on the plate at rest, are the others'.
+                let [hover, pressed] = plate.veils().map(|veil| atop(veil, plate.rest));
+                for (wifi, others) in [(hover, plate.hover), (pressed, plate.pressed)] {
+                    let far = [wifi.r - others.r, wifi.g - others.g, wifi.b - others.b, wifi.a - others.a];
+                    assert!(far.iter().all(|d| d.abs() < 1e-3), "dark {dark} at {opacity}: {wifi:?}, {others:?}");
+                }
+                for behind in [Color::BLACK, Color::WHITE] {
+                    let sheet = atop(look.card.bg, behind);
+                    for (state, fill) in [("rest", plate.rest), ("hover", plate.hover), ("pressed", plate.pressed), ("Wi-Fi hover", hover), ("Wi-Fi pressed", pressed)] {
+                        for (line, ink) in [("title", look.fg), ("sub", sub_on_plate(&look))] {
+                            let c = contrast(ink, atop(fill, sheet));
+                            let at = format!("dark {dark} at {opacity} over {}, {state}, {line}: {c:.2}", if behind == Color::BLACK { "black" } else { "white" });
+                            println!("TILE {at}");
+                            assert!(c >= READS - 0.02 || ink == look.fg, "{at}");
+                            // From here up, every one of them reads.
+                            assert!(c >= READS - 0.02 || opacity < 0.72, "{at}");
+                        }
+                    }
+                }
+            }
         }
     }
 

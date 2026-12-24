@@ -11,7 +11,7 @@ use cosmic::iced::core::{Layout, Rectangle, Widget, layout, mouse, renderer};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container, text};
-use lume_ui::palette::{CardColors, Place, SheetColors, atop};
+use lume_ui::palette::{CardColors, ControlColors, Place, READS, SheetColors, atop, contrast, on_any_ground};
 use lume_ui::shell::button::{self as control, Kind, Size};
 use lume_ui::shell::sheet;
 use lume_ui::tokens;
@@ -61,6 +61,101 @@ fn grounded(look: &Look, bg: Color) -> Look {
     Look { card: CardColors { bg, ..look.card }, sheet: SheetColors { solid: bg, ..look.sheet }, ..*look }
 }
 
+/// `look` with its sheets as they are under the pointer: the veil is the one
+/// that is only as strong as the whole ink still reads on.
+fn pointed(look: &Look) -> Look {
+    grounded(look, atop(look.control.fill, ground(look)))
+}
+
+/// The most of a strength, 0 to 1, that `fits`: all of it, or as near to where
+/// it stops as is not seen.
+fn most(fits: impl Fn(f32) -> bool) -> f32 {
+    if fits(1.0) {
+        return 1.0;
+    }
+    let (mut near, mut far) = (0.0, 1.0);
+    for _ in 0..12 {
+        let mid = (near + far) / 2.0;
+        if fits(mid) { near = mid } else { far = mid }
+    }
+    near
+}
+
+/// A card with buttons under the pointer, and the look they are drawn with
+/// there. The card's veil and a button's plate add up: where the whole ink does
+/// not read on the two, both are weaker, by as much. Where a button is not told
+/// from its card then, the card gives way to it, and at last the letter does.
+pub fn pointed_with_buttons(look: &Look) -> (Look, Look) {
+    /// How far a plain button at rest is from its card.
+    const TOLD: f32 = 6.0 / 255.0;
+    let c = look.control;
+    let thin = |veil: Color, share: f32| Color { a: veil.a * share, ..veil };
+    let card = |share: f32| grounded(look, atop(thin(c.fill, share), ground(look)));
+    let reads = |on: Color| contrast(look.fg, on) >= READS;
+    if !on_still_glass(look) {
+        return (pointed(look), *look);
+    }
+    // A plain one's, and the first one's, a chosen row's.
+    let plates = [c.top, c.base, c.hover, c.pressed, c.row_on, c.row_on_hover, c.row_on_pressed];
+    let on = |share: f32| plates.map(|plate| atop(thin(plate, share), worst(&card(share))));
+    let share = most(|share| on(share).into_iter().all(reads));
+    let (mut hot, seen) = (card(share), on(share));
+    let told = |hot: &Look| (seen[0].r - worst(hot).r).abs() >= TOLD;
+    let mut plates = plates.map(|plate| thin(plate, share));
+    if !told(&hot) {
+        hot = card(share * most(|less| told(&card(share * less))));
+        // The buttons stay as they were seen, or as far as they have to be.
+        let ground = worst(&hot).r;
+        for (plate, seen) in plates.iter_mut().zip(seen) {
+            plate.a = (seen.r - ground).abs().max(TOLD) / (plate.r - ground).abs();
+        }
+    }
+    let [top, base, hover, pressed, row_on, row_on_hover, row_on_pressed] = plates;
+    (hot, Look { control: ControlColors { top, base, hover, pressed, row_on, row_on_hover, row_on_pressed, ..c }, ..*look })
+}
+
+/// What is small on a card (the app, the hour, how many more), in one ink with
+/// the pointer on it or not.
+pub fn faint(look: &Look) -> Color {
+    pointed(look).subtle_on(Color::TRANSPARENT)
+}
+
+/// Whether an ink has a glass to be read on, and one that is not turning from a
+/// tone to the other: that is read when it gets there, as the palette's are.
+fn on_still_glass(look: &Look) -> bool {
+    look.place != Place::Solid && look.glass.is_none_or(|g| g.tone <= 0.0 || g.tone >= 1.0)
+}
+
+/// The sheet of `look` over what it reads worst on: the end of light its ink is
+/// on, as the palette has it.
+fn worst(look: &Look) -> Color {
+    let far = f32::from(u8::from(look.dark));
+    atop(look.card.bg, Color { r: far, g: far, b: far, a: 1.0 })
+}
+
+/// What a card says: a little under the whole ink, and no more under it than
+/// reads on the worst there may be behind the glass.
+pub fn body(look: &Look) -> Color {
+    let ink = |share: f32| Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, share);
+    let drawn = 0.84;
+    if !on_still_glass(look) {
+        return ink(drawn);
+    }
+    let worst = worst(&pointed(look));
+    let reads = |ink: &Color| contrast(atop(*ink, worst), worst) >= READS;
+    (0..16).map(|step| ink(drawn + 0.01 * step as f32)).find(reads).unwrap_or(look.fg)
+}
+
+/// A symbol on a card that is pressed by itself: seen with its own veil too.
+fn small_symbol(look: &Look) -> Color {
+    // A little over the least a mark is seen at.
+    const SEEN: f64 = 3.2;
+    if !on_still_glass(look) {
+        return look.fg_subtle;
+    }
+    on_any_ground(look.fg_subtle, look.fg, atop(look.control.pressed, pointed(look).card.bg), SEEN)
+}
+
 /// `content` on a sheet with corners of `radius`; `hot`, under the pointer.
 /// It casts a card's short shadows: the centre's stand one under another, and
 /// a sheet's wide ones would add up between them.
@@ -74,7 +169,7 @@ pub fn loose<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius:
 }
 
 fn placed<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> sheet::Sheet<'a, M> {
-    let look = if hot { grounded(look, atop(look.row_veil, ground(look))) } else { *look };
+    let look = if hot { pointed(look) } else { *look };
     sheet::sheet(look, |_| content).corners(radius).width(width)
 }
 
@@ -138,8 +233,9 @@ pub fn action<M: Clone + 'static>(look: &Look, label: String, kind: Kind, msg: O
 /// The chevron of a long body.
 pub fn chevron<M: Clone + 'static>(look: &Look, expanded: bool, msg: M) -> Element<'static, M> {
     let name = if expanded { "chevron_up" } else { "chevron_down" };
-    let symbol = square(glyph(name, 10.0, look.fg_subtle), 16.0, 16.0);
-    veiled(look, symbol, None, look.fg_subtle, [tokens::now().control.radius_tiny; 4], msg).into()
+    let ink = small_symbol(look);
+    let symbol = square(glyph(name, 10.0, ink), 16.0, 16.0);
+    veiled(look, symbol, None, ink, [tokens::now().control.radius_tiny; 4], msg).into()
 }
 
 /// The "×" over a card's corner.
@@ -320,6 +416,106 @@ mod tests {
             let up = r - foot_under(inset);
             let corner = r - (r * r - up * up).sqrt();
             assert!(corner <= inset + 0.01, "{inset}: the corner leaves {corner} open");
+        }
+    }
+
+    /// All that is written on a card, with the pointer on it and not, over black
+    /// and over white: at 4.5, or in the whole ink where not even that reads;
+    /// the chevron at 3.2, pressed too. On what is solid, as it was.
+    #[test]
+    fn what_a_card_says_reads_over_any_wallpaper() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            // From here up the whole ink reads on the faintest veil there is.
+            let reached = if dark { 0.72 } else { 0.65 };
+            let base = Look::new_with_blur(dark, lume_ui::theme::accent(None, dark), 1.0, true);
+            assert_eq!((faint(&base), small_symbol(&base), body(&base)), (base.fg_subtle, base.fg_subtle, Color { a: 0.84, ..base.fg }), "dark {dark}");
+            for opacity in [0.30, 0.50, 0.55, 0.65, 0.72, 0.86, 0.92, 1.0] {
+                let look = base.with_popup_material(Some(opacity)).popup_look(if dark { 1.0 } else { 0.0 }).on_sheet();
+                let hot = pointed(&look);
+                assert_eq!(hot.card.bg.a, look.card.bg.a, "lume-comp reads how opaque it is");
+                assert_ne!(hot.card.bg, look.card.bg, "dark {dark} at {opacity}: it answers to the pointer");
+                if opacity >= 0.86 {
+                    let was = atop(look.row_veil, look.card.bg);
+                    assert_eq!(hot.card.bg, Color { a: look.card.bg.a, ..was }, "dark {dark} at {opacity}: as it was");
+                    assert_eq!(body(&look).a, 0.84, "dark {dark} at {opacity}: as it was");
+                }
+                for behind in [Color::BLACK, Color::WHITE] {
+                    for (state, card) in [("rest", &look), ("hover", &hot)] {
+                        let sheet = atop(card.card.bg, behind);
+                        for (what, ink) in [("title", look.fg), ("small", faint(&look)), ("body", body(&look))] {
+                            let c = contrast(atop(ink, sheet), sheet);
+                            let at = format!("dark {dark} at {opacity} over {}, {state}, {what}: {c:.2}", if behind == Color::BLACK { "black" } else { "white" });
+                            println!("CARD {at}");
+                            assert!(c >= READS - 0.02 || ink == look.fg, "{at}");
+                            assert!(c >= READS - 0.02 || opacity < reached, "{at}");
+                        }
+                        for (press, veil) in [("rest", Color::TRANSPARENT), ("hover", look.control.hover), ("pressed", look.control.pressed)] {
+                            let (ink, under) = (small_symbol(&look), atop(veil, sheet));
+                            let c = contrast(ink, under);
+                            let at = format!("dark {dark} at {opacity} over {}, {state}, chevron {press}: {c:.2}", if behind == Color::BLACK { "black" } else { "white" });
+                            println!("CARD {at}");
+                            assert!(c >= 3.2 - 0.02 || ink == look.fg, "{at}");
+                            assert!(c >= 3.2 - 0.02 || opacity < 0.65, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A button on a card under the pointer, step by step of the glass: a plain one
+    /// is told from the card on any, and its name is at 4.5 in its three states
+    /// from where there is room for both; under that it is in the whole ink.
+    /// The first one, on a chosen row's plate, reads as well and is never fainter.
+    /// Nothing jumps from a step to the next, and with room for all of the
+    /// card's veil and of the plate, they are as strong as anywhere.
+    #[test]
+    fn a_button_reads_and_is_told_from_its_card_under_the_pointer() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            // From here up: there is room for both; for the two whole.
+            let (room, whole) = if dark { (67, 88) } else { (55, 65) };
+            let base = Look::new_with_blur(dark, lume_ui::theme::accent(None, dark), 1.0, true);
+            assert_eq!(pointed_with_buttons(&base), (pointed(&base), base), "dark {dark}: on what is solid");
+            let mut before: Option<[f32; 7]> = None;
+            for step in 30..=100 {
+                let opacity = step as f32 / 100.0;
+                let look = base.with_popup_material(Some(opacity)).popup_look(if dark { 1.0 } else { 0.0 }).on_sheet();
+                let (hot, keys) = pointed_with_buttons(&look);
+                assert_eq!(hot.card.bg.a, look.card.bg.a, "lume-comp reads how opaque it is");
+                assert_eq!(keys.fg, look.fg, "the whole ink is what it is written in");
+                let far = if dark { Color::WHITE } else { Color::BLACK };
+                let [sheet, card] = [&look, &hot].map(|l| atop(l.card.bg, far));
+                let c = keys.control;
+                let on = [c.top, c.hover, c.pressed, c.row_on, c.row_on_hover, c.row_on_pressed].map(|plate| atop(plate, card));
+                let [rest, hover, pressed, first, first_hover, first_pressed] = on;
+                let away = |a: Color, b: Color| (if dark { a.r - b.r } else { b.r - a.r }) * 255.0;
+                let steps = [away(card, sheet), away(rest, card), away(hover, rest), away(pressed, hover)];
+                let reads = on.map(|under| contrast(look.fg, under));
+                let at = format!("dark {dark} at {opacity}: card {:.0}, steps {steps:.1?}, name {reads:.2?}", card.r * 255.0);
+                println!("BUTTON {at}");
+                assert!(steps[1] >= 5.9, "{at}: told from the card");
+                let over = [away(first, rest), away(first_hover, first), away(first_pressed, first_hover)];
+                println!("FIRST {at}: {over:.1?}");
+                assert!(over.iter().all(|s| *s > -0.1), "{at}: the first one, {over:.1?}");
+                assert!(steps.iter().all(|s| *s > -0.1), "{at}");
+                assert!(step < room || reads.iter().all(|c| *c >= READS - 0.02), "{at}");
+                assert!(!dark || step < 72 || steps[2] >= 2.0, "{at}: it answers to the pointer");
+                if step >= whole {
+                    assert_eq!((hot, keys), (pointed(&look), look), "{at}: there is room for all");
+                }
+                // How far each is from the bare sheet.
+                let now = [card, rest, hover, pressed, first, first_hover, first_pressed].map(|c| away(c, sheet));
+                if let Some(before) = before {
+                    assert!(now.iter().zip(before).all(|(a, b)| (a - b).abs() < 3.5), "{at}: from {before:.1?} to {now:.1?}");
+                }
+                before = Some(now);
+            }
         }
     }
 
