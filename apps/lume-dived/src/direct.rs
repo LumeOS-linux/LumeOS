@@ -1132,6 +1132,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// It ends with words of its own instead of `done`. The user reads that a step failed, but not when it found another way.
+    #[tokio::test]
+    async fn by_lines_words_after_a_line_that_was_refused_do_not_hide_it() {
+        use lume_dive_core::protocol::DaemonEvent::TurnFinished;
+        const FAILED: &str = "Não terminei: o último passo falhou.";
+        let long = format!("type \"{}\"", "a".repeat(2001));
+        let refused: &[&str] = &[&long];
+        let in_part: &[&str] = &["click 100 50\n", &long];
+        let says: &[&str] = &["say \"Pronto.\""];
+        for (name, replies, inputs, fine, reads) in [
+            ("lines-says-ready", vec![refused, says], 0, false, FAILED.to_string()),
+            ("lines-says-ready-in-part", vec![in_part, says], 1, false, FAILED.to_string()),
+            ("lines-says-why", vec![refused, &["say \"O campo está bloqueado.\""]], 0, false, format!("{FAILED} O campo está bloqueado.")),
+            ("lines-says-ask", vec![refused, &["say \"Pronto para enviar?\""]], 0, false, format!("{FAILED} Pronto para enviar?")),
+            // it left that step alone, and the task came out in another way
+            ("lines-says-redone", vec![refused, &["type \"oi\""], says], 1, true, "Pronto.".to_string()),
+            ("lines-says-redone-in-part", vec![in_part, &["click 30 40"], says], 2, true, "Pronto.".to_string()),
+            // nothing failed
+            ("lines-says-only", vec![says], 0, true, "Pronto.".to_string()),
+        ] {
+            let (_cli, mind) = writes(name, &replies, false);
+            let (shared, seen, task) = turn_of(name, "desenha", mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(30), task).await.expect("it ends").unwrap();
+            assert_eq!(sent(&seen).len(), inputs, "{name}");
+            let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, summary } = event { Some((ok, summary)) } else { None }).collect();
+            assert_eq!(ends, vec![(fine, reads)], "{name}");
+        }
+    }
+
     /// The model is still writing: what it wrote so far is on the screen already, what is held does not stay down, and after a stop
     /// nothing goes out.
     #[tokio::test]
