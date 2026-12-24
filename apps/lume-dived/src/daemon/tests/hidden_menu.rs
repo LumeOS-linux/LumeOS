@@ -852,31 +852,61 @@ async fn an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone() {
     }
 }
 
-/// Another window is in front, and lume-comp still tells of the menu: that window would get the Escape.
+/// Another window is in front of the one that had the menu, which would get the Escape: lume-comp tells of no menu then, and
+/// it is the same if it still did.
 #[tokio::test]
 async fn no_escape_goes_out_once_another_window_is_in_front_of_the_menu() {
     let menu = || with_popup(Some(Some("1")));
-    let taken = || {
-        let mut now = menu();
-        now.focused_window = Some("2".into());
-        now.windows[1].focused = true;
+    let (escape, only) = (press(&["Escape"]), Pinned::anywhere("1"));
+    for (told, of) in [("no-menu", None), ("menu", Some("1"))] {
+        let taken = || {
+            let mut now = with_popup(Some(of));
+            now.focused_window = Some("2".into());
+            now.windows[0].focused = false;
+            now.windows[1].focused = true;
+            now
+        };
+        for (name, screens, looks) in [("before", vec![Some(taken())], false), ("in-between", vec![Some(menu()), Some(taken())], true)] {
+            let (sock, seen) = fake_comp_showing(&format!("menu-taken-{told}-{name}"), "ok", screens);
+            let shared = acting(&sock);
+            if looks {
+                // it was all right when it was asked for
+                assert!(Brake::admit(&shared, &Action::Aim { ops: &escape, only: &only }).await.is_ok(), "{told}, {name}");
+            }
+            assert_eq!(crate::actions::gate(&shared, &escape, &only, false).await.err().as_deref(), Some(FRONT_CHANGED), "{told}, {name}, the look");
+            assert_eq!(Brake::admit(&shared, &Action::Aim { ops: &escape, only: &only }).await.err().as_deref(), Some(FRONT_CHANGED), "{told}, {name}, the brake");
+            assert_eq!((dispatch_to(&shared, &escape, &only).await, inputs(&seen)), (Err(FRONT_CHANGED.into()), 0), "{told}, {name}");
+        }
+        // and it comes while the Escape is on its way to the last look
+        let (sock, seen) = fake_comp_showing(&format!("menu-taken-{told}-on-the-way"), "ok", vec![Some(menu()), Some(taken())]);
+        assert_eq!((dispatch_to(&acting(&sock), &escape, &only).await, inputs(&seen)), (Err(FRONT_CHANGED.into()), 0), "{told}");
+    }
+}
+
+/// The Dive still sees the menu, and lume-comp, which looks at the keyboard before the key, turns the Escape down: nothing
+/// went out, and nobody is told that the menu closed.
+#[tokio::test]
+async fn an_escape_that_lume_comp_turns_down_closed_no_menu() {
+    let late = || {
+        let mut now = with_popup(Some(Some("menu-elsewhere")));
+        now.windows[0].id = "menu-elsewhere".into();
         now
     };
-    let (escape, only) = (press(&["Escape"]), Pinned::anywhere("1"));
-    for (name, screens, looks) in [("before", vec![Some(taken())], false), ("in-between", vec![Some(menu()), Some(taken())], true)] {
-        let (sock, seen) = fake_comp_showing(&format!("menu-taken-{name}"), "ok", screens);
-        let shared = acting(&sock);
-        if looks {
-            // it was all right when it was asked for
-            assert!(Brake::admit(&shared, &Action::Aim { ops: &escape, only: &only }).await.is_ok(), "{name}");
-        }
-        assert_eq!(crate::actions::gate(&shared, &escape, &only, false).await.err().as_deref(), Some(FRONT_CHANGED), "{name}, the look");
-        assert_eq!(Brake::admit(&shared, &Action::Aim { ops: &escape, only: &only }).await.err().as_deref(), Some(FRONT_CHANGED), "{name}, the brake");
-        assert_eq!((dispatch_to(&shared, &escape, &only).await, inputs(&seen)), (Err(FRONT_CHANGED.into()), 0), "{name}");
-    }
-    // and it comes while the Escape is on its way to the last look
-    let (sock, seen) = fake_comp_showing("menu-taken-on-the-way", "ok", vec![Some(menu()), Some(taken())]);
-    assert_eq!((dispatch_to(&acting(&sock), &escape, &only).await, inputs(&seen)), (Err(FRONT_CHANGED.into()), 0));
+    let (sock, seen) = fake_comp_showing("menu-elsewhere", "ok", vec![Some(late())]);
+    let shared = acting(&sock);
+    let before = shared.lock().await.sent();
+    let refused = dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("menu-elsewhere")).await;
+    assert!(refused.as_ref().is_err_and(|why| why.contains("no keyboard focus")), "{refused:?}");
+    assert_eq!(inputs(&seen), 1, "lume-comp was asked, and it is the one that said no");
+    assert_eq!(shared.lock().await.sent(), before);
+    assert!(shared.lock().await.escaped == crate::brake::Escaped::No, "nobody waits for a menu to close after it");
+    // and what the model is told
+    shared.lock().await.looked_under = Some("menu-elsewhere".into());
+    let report = run_steps(&shared, &[key("Escape")], None, None, Actor::Agent, None).await;
+    assert!(!report.ok() && report.done.is_empty(), "{report:?}");
+    assert!(report.fates.iter().all(|fate| matches!(fate, Fate::Nothing | Fate::Refused)), "{report:?}");
+    assert!(report.error.as_deref().is_some_and(|why| why.contains("no keyboard focus")), "{report:?}");
+    assert_eq!(shared.lock().await.sent(), before);
 }
 
 /// While the Escape is on its way that window became one that is left alone: this is what is said, and not that another came.

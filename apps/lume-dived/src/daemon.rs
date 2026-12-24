@@ -8836,7 +8836,7 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id == "in-hand" || id.starts_with("dropped-") && inputs(&log) < 4) => {
                                 json!({ "ok": false, "error": "refused: the user is dragging the target window", "reason": "window_dragged", "ops_done": 0, "typed": 0 })
                             }
-                            Some("dive_input") if req["target_window_id"] == "dropped-behind" => {
+                            Some("dive_input") if req["target_window_id"] == "dropped-behind" || req["target_window_id"] == "menu-elsewhere" => {
                                 json!({ "ok": false, "error": "refused: the target window has no keyboard focus", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
