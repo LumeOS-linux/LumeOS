@@ -2,7 +2,7 @@
 #
 # = names, the one told to the model first ; width to height, with `*` when it may be stretched ; the second colour when none is given
 # oval FILL x y w h       shape FILL points          round FILL points: smooth but at the points with `!`
-# puff FILL points: each side bulges out, but the one after a point with `!`
+# puff FILL points: each side bulges out as an arc, but the one after a point with `!`
 # burst, petals or teeth FILL cx cy outer inner n: around a centre, the radii in hundredths of the width
 # line COLOUR points      wave COLOUR points: smooth
 #
@@ -10,32 +10,33 @@
 # `1` and `2` are the colours of the figure, with a `+` for each shade darker and a `-` for each one lighter.
 
 = nuvem, cloud, clouds, nuvens ; *1.7 ; gray4
-puff 1 12,98 5,70 18,42 38,20 66,22 86,48 95,74 86,98!
+puff 1 12,99 11,52 34,24 72,29 91,56 88,99!
 
 = sol, sun ; 1 ; orange4
 burst 1 50 50 50 33 12
 oval 2 24 24 52 52
 
-= lua, moon, crescent ; 0.8 ; gray4
+= lua, moon, crescent, moons ; 0.8 ; gray4
 round 1 74,2! 28,12 4,50 28,88 74,98! 46,78 38,50 46,22
 
 = estrela, star, stars, estrelas ; 1 ; yellow3
 burst 1 50 54 53 22 5
 
-= montanha, mountain, mountains, monte, montanhas, serra ; *1.6 ; white
+= montanha, mountain, mountains, monte, montanhas ; *1.6 ; white
 shape 1+ 38,100 70,24 100,100
 shape 1 0,100 36,4 74,100
 shape 2 36,4 49,37 42,31 36,42 29,32 23,39
 
-= colina, hill, hills, morro, campo ; *3 ; green5
-round 1 0,100! 24,34 52,6 80,36 100,100!
+= colina, hill, hills, morro ; *3 ; green5
+round 1+ 34,100! 52,60 76,26 92,52 100,100!
+round 1 0,100! 18,44 42,8 70,48 88,100!
 
 = agua, water, sea, ocean, lake, waves, mar, oceano, lago, ondas ; *2.6 ; white
 round 1 0,100! 0,18! 12,4 25,18 38,32 50,18 62,4 75,18 88,32 100,18! 100,100!
 wave 1-- 10,56 20,46 30,56 40,66 50,56
 wave 1-- 50,80 60,70 70,80 80,90 90,80
 
-= rio, river, stream, riacho ; *0.9 ; white
+= rio, river, stream, riacho, rios ; *0.9 ; white
 round 1 46,0! 56,0! 66,20 46,40 64,66 98,100! 14,100! 20,66 26,38 52,18
 wave 1-- 46,52 40,64 48,78
 
@@ -44,17 +45,17 @@ round 1 50,0! 76,38 92,68 78,92 50,100 22,92 8,68 24,38
 wave 1-- 26,64 31,78 44,86
 
 = chuva, rain, rain cloud, nuvem de chuva ; *1.2 ; blue4
-puff 1 12,62 5,45 18,27 38,13 66,14 86,30 95,47 86,62!
+puff 1 12,63 11,34 34,16 72,19 91,36 88,63!
 line 2 30,70 20,98
 line 2 54,70 44,98
 line 2 78,70 68,98
 
-= raio, lightning, bolt, relampago ; 0.6 ; orange4
+= relampago, lightning ; 0.6 ; orange4
 shape 1 58,0 8,56 42,56 26,100 94,38 56,38 80,0
 
 = arvore, tree, trees, arvores ; 0.8 ; brown5
 shape 2 41,100 45,56 55,56 59,100
-puff 1 30,70 14,62 8,38 22,16 50,8 78,16 92,38 86,62 70,70
+puff 1 34,74 9,56 18,20 54,8 87,27 88,60 66,74
 
 = pinheiro, pine, fir, christmas tree ; 0.7 ; brown5
 shape 2 43,100 43,84 57,84 57,100
@@ -79,7 +80,7 @@ oval 2 37 19 26 16
 shape 1 0,100 4,30 10,66 18,4 24,64 34,22 38,68 48,0 54,64 64,24 68,66 78,6 84,66 94,26 100,100
 
 = arbusto, bush, shrub, moita ; *1.6 ; red5
-puff 1 10,98 8,66 26,34 54,20 82,40 93,68 90,98!
+puff 1 12,99 11,58 36,24 73,30 91,60 88,99!
 oval 2 26 50 7 11
 oval 2 50 34 7 11
 oval 2 68 62 7 11
@@ -91,15 +92,15 @@ shape 2 0,48 50,4 100,48
 shape brown5 20,100 20,62 40,62 40,100
 shape blue2/gray5 56,62 78,62 78,82 56,82
 
-= predio, building, skyscraper, office, edificio, escritorio ; 0.6 ; blue2
+= predio, building, skyscraper, edificio ; 0.6 ; blue2
 shape 1 6,100 6,0 94,0 94,100
 shape 2 20,10 80,10 80,22 20,22
 shape 2 20,32 80,32 80,44 20,44
 shape 2 20,54 80,54 80,66 20,66
 shape gray5 38,100 38,78 62,78 62,100
 
-= fabrica, factory, plant, industry, industria, usina ; 1.4 ; gray4
-puff 2 80,24 72,18 76,8 88,4 98,10 96,20 90,24
+= fabrica, factory, industry, industria ; 1.4 ; gray4
+puff 2 80,24 74,14 84,4 96,10 94,22
 shape 1 0,100 0,48 22,34 22,48 44,34 44,48 66,34 66,48 74,48 77,26 91,26 94,48 94,100
 shape blue2 10,60 58,60 58,72 10,72
 shape gray5 70,100 70,72 84,72 84,100
@@ -112,8 +113,7 @@ round gray5 30,11! 34,1 50,-2 66,1 70,11! 50,5
 
 = mulher, woman, girl, menina ; 0.45 ; brown5
 round 2 26,22! 26,4 50,-2 74,4 74,22!
-line gray5 40,72 40,98
-line gray5 60,72 60,98
+shape orange2 34,72 66,72 62,100 54,100 51,80 49,80 46,100 38,100
 round 1 34,24! 66,24! 86,34 96,54! 84,56! 70,38! 84,76! 16,76! 30,38! 16,56! 4,54! 14,34
 oval orange2 34 4 32 18
 
@@ -129,7 +129,7 @@ round 1 100,50! 82,22 54,12 24,42! 0,8! 8,50 0,92! 24,58! 54,88 82,78
 oval white/gray5 76 32 10 17
 oval gray5 80 38 4 7
 
-= gato, cat ; 1 ; pink3
+= gato, cat, cats ; 1 ; pink3
 round 1 8,0! 32,18! 50,14 68,18! 92,0! 98,56 82,90 50,100 18,90 2,56
 oval gray5 26 44 12 18
 oval gray5 62 44 12 18
@@ -137,7 +137,7 @@ shape 2 42,68 58,68 50,77
 line gray5 32,74 4,70
 line gray5 68,74 96,70
 
-= cachorro, dog, cao ; 1 ; brown5
+= cachorro, dog, cao, dogs ; 1 ; brown5
 round 1 22,10! 50,2 78,10! 86,50 72,92 50,100 28,92 14,50
 round 2 26,8! 6,8 -2,40 8,66! 22,44
 round 2 74,8! 94,8 102,40 92,66! 78,44
@@ -157,13 +157,13 @@ round 1 50,56! 62,18 92,0 100,24 84,58! 50,60! 16,58! 0,24 8,0 38,18
 oval gray5 46 26 8 62
 line gray5 32,4 50,28 68,4
 
-= barco, boat, sailboat, ship, veleiro, navio ; 1 ; brown5
+= barco, boat, sailboat, veleiro ; 1 ; brown5
 line gray5 50,72 50,2
 shape 1 54,6 92,64 54,64
 shape 1- 46,18 46,64 18,64
 round 2 2,72! 98,72! 86,92 74,98! 26,98! 14,92
 
-= carro, car, automovel ; 2 ; blue2
+= carro, car, automovel, cars ; 2 ; blue2
 round 1 2,78! 2,48! 22,40! 34,6! 68,6! 82,40! 98,50! 98,78!
 shape 2 30,40 38,14 50,14 50,40
 shape 2 54,40 54,14 65,14 74,40
@@ -201,9 +201,9 @@ round 1 48,0! 64,26 78,40! 82,28! 100,64 78,96 50,100 22,96 0,64 14,38! 24,46! 2
 round 2 52,46! 68,68 66,90 50,96 34,90 32,70
 
 = fumaca, smoke, steam, vapor ; 0.7 ; gray4
-puff 1 40,98 26,78 32,58 14,34 34,10 66,10 86,34 72,58 74,78 60,98!
+puff 1 32,99 24,76 14,46 36,12 82,10 88,44 63,68 48,99!
 
-= neve, snowflake, snow, floco de neve ; 1 ; blue4
+= floco, snowflake, floco de neve ; 1 ; blue4
 line 1 50,0 50,16 38,6 50,16 62,6 50,16 50,84 38,94 50,84 62,94 50,84 50,100
 line 1 7,25 21,33 7,40 21,33 19,17 21,33 79,67 81,83 79,67 93,60 79,67 93,75
 line 1 93,25 79,33 81,17 79,33 93,40 79,33 21,67 7,60 21,67 19,83 21,67 7,75
@@ -211,13 +211,13 @@ line 1 93,25 79,33 81,17 79,33 93,40 79,33 21,67 7,60 21,67 19,83 21,67 7,75
 = coracao, heart ; 1.1 ; red5
 round 1 50,100! 14,62 0,28 24,0 50,24! 76,0 100,28 86,62
 
-= planeta, earth, planet, globe, world, terra, globo, mundo ; 1 ; green5
+= planeta, planet, globe, world, globo, mundo ; 1 ; green5
 oval 1 0 0 100 100
 round 2 14,24! 34,8 54,14 44,32 50,44 34,56! 22,44
 round 2 40,60! 58,62 54,80 44,94! 36,78
 round 2 70,26! 90,34! 94,56 80,70 66,54
 
-= lampada, light bulb, bulb, idea, ideia ; 0.7 ; gray4
+= lampada, light bulb, idea, ideia ; 0.7 ; gray4
 round 1/gray5 34,72! 30,58 8,40 14,10 50,0 86,10 92,40 70,58 66,72!
 line gray5 42,70 38,40 50,50 62,40 58,70
 shape 2 34,75 66,75 62,94 54,100 46,100 38,94
@@ -242,9 +242,9 @@ round 1 50,28! 74,16 98,34 92,74 68,100 50,94 32,100 8,74 2,34 26,16
 wave brown5 50,30 50,16 56,4
 round 2 54,18! 66,2 88,2! 78,18
 
-= xicara, cup, mug, coffee, caneca, cafe ; 1 ; gray5
-wave 1+ 76,44 96,48 96,68 70,78
-shape 1 8,32 78,32 72,92 64,100 22,100 14,92
+= xicara, cup, mug, caneca, cups ; 1 ; gray5
+round 1+ 74,40! 98,42 98,74 66,80! 68,70! 86,66 86,52 72,52!
+shape 1 8,32 78,32 71,88 60,100 26,100 15,88
 wave gray4 30,24 24,14 34,8 28,0
 wave gray4 54,24 48,14 58,8 52,0
 
@@ -253,22 +253,22 @@ shape gray5 36,0 64,0 64,10 36,10
 round 1 36,10! 64,10! 66,28 92,42! 92,96! 80,100! 20,100! 8,96! 8,42! 34,28
 shape 2 8,56 92,56 92,80 8,80
 
-= estrada, road, street, path, rua, caminho ; *1.2 ; white
+= estrada, road, street, rua ; *1.2 ; white
 shape 1 42,0 58,0 100,100 0,100
 line 2 50,6 50,20
 line 2 50,34 50,54
 line 2 50,70 50,96
 
 = ponte, bridge ; *2.4 ; gray5
-round 1 0,34! 50,18 100,34! 100,100! 90,100! 86,62 72,56 58,62 55,100! 45,100! 42,62 28,56 14,62 10,100! 0,100!
-wave 2 0,14 50,0 100,14
+round 1 0,38! 50,24 100,38! 100,100! 90,100! 88,76 74,60 60,76 58,100! 42,100! 40,76 26,60 12,76 10,100! 0,100!
+line 2 2,38 2,16 26,10 26,30 26,10 50,6 50,26 50,6 74,10 74,30 74,10 98,16 98,38
 
-= turbina, wind turbine, windmill, turbina eolica, moinho ; 0.7 ; gray4
+= turbina, wind turbine, turbina eolica ; 0.7 ; gray4
 shape 2 47,36 53,36 57,100 43,100
-round 1/gray5 50,34! 42,14 52,0! 58,16
-round 1/gray5 50,34! 78,40 90,60! 62,52
-round 1/gray5 50,34! 30,54 8,54! 26,38
-oval gray5 45 30 10 7
+round 1 48,34! 45,18 51,0! 55,18 52,34!
+round 1 51,33! 74,43 92,60! 68,50 50,38!
+round 1 49,38! 28,50 8,58! 26,43 48,33!
+oval gray5 44 29 12 9
 
 = bandeira, flag ; 0.8 ; gray5
 round 1 14,6! 36,0 58,10 98,4! 98,50! 58,58 36,46 14,54!
@@ -278,3 +278,4 @@ line 2 12,0 12,100
 shape 1- 0,24 50,0 100,24 50,48
 shape 1 0,24 50,48 50,100 0,76
 shape 1+ 100,24 50,48 50,100 100,76
+shape 1 20,14.4 30,9.6 80,33.6 70,38.4
