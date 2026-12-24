@@ -709,6 +709,15 @@ fn asks_for_a_drawing(request: &str) -> bool {
     normalize_pt(request).split(' ').any(|word| OF_A_DRAWING.iter().any(|begins| word.starts_with(begins)))
 }
 
+/// Whether `request` is to make a drawing, and not only about one: «apaga o desenho» needs no room.
+fn is_to_draw(request: &str) -> bool {
+    const DRAWS: &[&str] = &["desenha", "desenhe", "desenhar", "desenhando", "ilustra", "ilustre", "ilustrar", "rabisca", "rabisque", "rabiscar", "draw", "sketch"];
+    const MAKES: &[&str] = &["faz", "faca", "fazer", "cria", "crie", "criar", "monta", "monte", "montar", "make", "create"];
+    let plain = normalize_pt(request);
+    let has = |list: &[&str]| plain.split(' ').any(|word| list.contains(&word));
+    has(DRAWS) || has(MAKES) && asks_for_a_drawing(request)
+}
+
 /// A window has this much of the width or the height of its screen, or it is small for a drawing: the site hides its colours then.
 const ROOM: f64 = 0.75;
 /// Every place that windows are snapped to has the left or the right edge, less the gap and a panel that may stand there: together no
@@ -879,7 +888,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
         // Before the first stroke, for a page puts what it has somewhere else then. The model sees the window only as it stays.
-        if strokes.drags + strokes.paths == 0 && asks_for_a_drawing(request) && Allowed::here().is_some() {
+        if strokes.drags + strokes.paths == 0 && is_to_draw(request) && Allowed::here().is_some() {
             let small = { small_for_a_drawing(&shared.lock().await.wm_state, look.scene.as_deref()) };
             if let Some((id, at)) = small.filter(|(id, _)| !enlarged.contains(id)) {
                 enlarged.push(id.clone());
@@ -1530,6 +1539,16 @@ mod tests {
         assert_eq!(turns(&|wm, _| wm.outputs.clear()), None);
         assert_eq!(turns(&|wm, _| wm.windows.push(WmWindow { id: "2".into(), focused: false, ..wm.windows[0].clone() })), None, "the tabs of a stack");
         assert!(small_for_a_drawing(&browser_at(SMALL, 32).0, None).is_none());
+    }
+
+    #[test]
+    fn only_a_request_to_make_a_drawing_is_one_to_draw() {
+        for request in ["Desenha o átomo de carbono", "desenhe um gato no Excalidraw", "abre o excalidraw e faz um fluxograma", "Faça um esquema do ciclo da água", "cria um diagrama", "quero que você monte um organograma", "draw a cat"] {
+            assert!(is_to_draw(request), "{request}");
+        }
+        for request in ["apaga o desenho", "abre a pasta de desenhos", "o que mostra este diagrama?", "fecha o esquema", "faz um resumo da página", "cria uma pasta"] {
+            assert!(!is_to_draw(request), "{request}");
+        }
     }
 
     /// A window in every place that lume-comp snaps to, on small and large screens, as its `TiledCorners` have it: below a bar of 38,
