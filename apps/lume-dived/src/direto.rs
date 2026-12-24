@@ -968,6 +968,8 @@ struct Round {
     untouched: bool,
     /// The page was scrolled for one of its lines: the points of its picture count no more.
     scrolled: bool,
+    /// What the Dive asks the user since the line that failed: more than one file has that name.
+    asks: Option<String>,
 }
 
 impl Round {
@@ -1163,7 +1165,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 drop(_time);
                 quiet.lock().unwrap().begins();
                 heard = Instant::now();
-                if undone.is_empty() && this.is_over() && !last_look {
+                if undone.is_empty() && this.is_over() && !last_look || this.asks.is_some() {
                     // Nothing that comes after it counts.
                     break;
                 }
@@ -1223,6 +1225,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 "failed": this.broken.is_some(), "let_go": this.let_go.is_some(), "done": this.done.is_some(), "end": failed.as_deref().map(refusal::class),
             }),
         );
+        if let Some(asks) = this.asks.take() {
+            // The answer is the next thing that the user says, and no word of the model takes the place of the question.
+            return ended(false, &asks);
+        }
         history.append(&mut this.ran.clone());
         strokes.drags += this.strokes.drags;
         strokes.paths += this.strokes.paths;
@@ -1572,7 +1578,10 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             hands.let_go(shared).await;
             let url = address(what);
             let app = if url.is_some() { None } else { Some(what.trim().to_string()) };
-            daemon::open_direct(shared, url, app).await
+            daemon::open_direct(shared, url, app).await.map_err(|not| {
+                this.asks = not.asks;
+                not.why
+            })
         }
         Act::Sys { name, fields } => {
             hands.let_go(shared).await;
