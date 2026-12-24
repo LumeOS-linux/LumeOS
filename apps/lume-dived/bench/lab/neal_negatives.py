@@ -32,7 +32,7 @@ for name, file, old, new, run in DEFECTS:
         sys.exit(f"{name}: the place of the defect is there {text.count(old)} times")
     (PLACE / "lab" / file).write_text(text.replace(old, new))
     log = PLACE / "lines.jsonl"
-    p = subprocess.run([sys.executable, str(PLACE / "lab/neal.py"), *run, *(programs + ["--json", str(log)] if run[0] != "prove" else [])], capture_output=True, text=True, timeout=400, env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1"})
+    p = subprocess.run([sys.executable, str(PLACE / "lab/neal.py"), *run, *(programs + ["--json", str(log)] if run[0] != "prove" else [])], capture_output=True, text=True, timeout=400, env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1", "BENCH_FILM": "0"})
     said = [l for l in (p.stdout + p.stderr).splitlines() if "OPEN" in l or l.startswith(("FAIL", "ok ")) or "proves nothing" in l or "Error" in l]
     broken = "LAB:" in p.stdout or "Traceback" in p.stderr  # it fell for another reason: that catches nothing
     caught = p.returncode != 0 and not broken

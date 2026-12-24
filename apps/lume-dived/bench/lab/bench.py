@@ -503,6 +503,9 @@ def outside(level, name, a, config):
         shutil.copytree(box, kept, ignore=lambda d, names: [n for n in names if n in ("door", "site")])
         result["kept"] = kept.name
         (kept / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+        if result.get("film"):  # here and not later: no case is running, and the folder may be gone with the VM
+            done = subprocess.run([sys.executable, str(HERE / "film.py"), str(kept)], capture_output=True, text=True, timeout=900)
+            result["film"]["joined"] = done.returncode == 0 or (done.stderr or "it failed")[-200:]
     shutil.rmtree(box, ignore_errors=True)
     return result
 

@@ -130,7 +130,7 @@ def main():
     captions(box, began, end)
     # The strip with the words is above the screen and covers none of it.
     subprocess.run(["nice", "-n19", "ffmpeg", "-y", "-v", "error", *source, "-vf", "scale=1600:1000:force_original_aspect_ratio=decrease,pad=1600:1130:(ow-iw)/2:130:color=0x202020,ass=captions.ass,fps=15",
-                    "-c:v", "libx264", "-crf", "24", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)], cwd=folder, check=True)
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)], cwd=folder, check=True)
     print(out, f"{end - began:.0f} s")
 
 
