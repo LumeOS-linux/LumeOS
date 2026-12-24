@@ -183,3 +183,36 @@ async fn the_controls_are_asked_for_with_what_was_open_while_it_waited() {
     assert!(!leases.is_empty() && leases.iter().all(|turn| *turn == numbers("dive_turn")[0]), "{leases:?}");
     assert!(shared.lock().await.comp_turn.is_none(), "it is let go of with the turn");
 }
+
+/// lume-comp did not listen while the request waited, or stopped listening before its end: the screen was locked, or it
+/// was too busy to answer. By the time the turn begins it would listen again, and the turn does not begin: the user may
+/// have pressed Esc in vain.
+#[tokio::test]
+async fn a_request_that_waited_with_nobody_listening_does_not_begin() {
+    for name in ["turn-first-locked", "turn-first-busy", "turn-cut-asleep"] {
+        let (sock, seen) = fake_comp(name, "ok");
+        let shared = acting(&sock);
+        shared.lock().await.awake.send_replace(false);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+        send_line(&mut write, &a_prompt("rola pra baixo")).await;
+        let asked = |op: &str| seen.lock().unwrap().iter().filter(|r| r["op"] == op).count();
+        until("lume-comp is asked to listen", || asked("dive_turn") == 1).await;
+        if name == "turn-cut-asleep" {
+            until("it lets go", || asked("turn_over") == 1).await;
+        }
+        // The answer reaches the daemon.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!shared.lock().await.turn_open, "{name}: it waits");
+        shared.lock().await.awake.send_replace(true);
+        let _ = answer(&mut lines).await;
+        let (ok, summary) = finished(&mut events).await;
+        assert!(!ok && inputs(&seen) == 0, "{name}: {summary}");
+        assert_eq!((asked("dive_turn"), asked("dive_acquire")), (1, 0), "{name}: nor is another turn opened for it");
+        if name != "turn-cut-asleep" {
+            // It is awake now, and lume-comp listens again.
+            assert!(asks_as(&shared, Peer::Hud, &a_prompt("rola pra baixo")).await.ok);
+            assert!(finished(&mut events).await.0 && inputs(&seen) > 0, "{name}: asked again, it is done");
+        }
+    }
+}
