@@ -209,9 +209,10 @@ impl Sidebar {
         Task::none()
     }
 
-    /// How wide it is to be: all of it, or none.
-    pub fn wanted(&self) -> f32 {
-        if self.open { WIDTH } else { 0.0 }
+    /// The room to leave for it: coming in, all it is to have, and going out,
+    /// what it still takes.
+    pub fn wanted(&self, now: Instant) -> f32 {
+        if self.open { WIDTH } else { self.width(now) }
     }
 
     /// `most`: as much as there is for it, in the set `nevoa`.
@@ -463,6 +464,23 @@ fn items(folder: &Path) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What it stands on is not given to another before it is gone.
+    #[test]
+    fn its_room_is_kept_until_it_is_out() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = Sidebar::new(None);
+        assert_eq!(s.wanted(t0), 0.0);
+        (s.open, s.slide) = (true, Slide::going(0.0, WIDTH, t0));
+        assert_eq!([0, 20, 1000].map(|ms| s.wanted(at(ms))), [WIDTH; 3], "coming in");
+        (s.open, s.slide) = (false, Slide::going(WIDTH, 0.0, t0));
+        assert_eq!(s.wanted(t0), WIDTH, "told to close");
+        for ms in [20, 60, 120, 180] {
+            assert!(s.wanted(at(ms)) > 0.0 && s.wanted(at(ms)) == s.width(at(ms)), "{ms} ms out");
+        }
+        assert_eq!(s.wanted(at(1000)), 0.0, "out");
+    }
 
     #[test]
     fn a_project_is_shown_from_its_top_and_folders_come_first() {

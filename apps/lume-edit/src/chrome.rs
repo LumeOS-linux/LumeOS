@@ -544,6 +544,12 @@ impl Slide {
         Slide { from: value, to: value, start: None }
     }
 
+    /// On its way since `now`, whatever the animations are set to.
+    #[cfg(test)]
+    pub fn going(from: f32, to: f32, now: Instant) -> Slide {
+        Slide { from, to, start: Some(now) }
+    }
+
     pub fn go(&mut self, to: f32, now: Instant) {
         if to == self.to {
             return;

@@ -193,7 +193,7 @@ impl App {
     /// The window: its bar from side to side, under it the sidebar and the
     /// page, with `page`'s parts one under the other.
     pub(crate) fn nevoa_window<'a>(&'a self, page: Vec<Element<'a, Message>>, look: &Look, p: &Palette, now: Instant) -> Element<'a, Message> {
-        let fit = self.fit();
+        let fit = self.fit(now);
         let (beside, focused) = (self.sidebar.width(now).min(fit.beside), self.active_window());
         // With the frame that draws them, and before they are made.
         if let Some(id) = self.core.main_window_id() {
@@ -220,13 +220,11 @@ impl App {
     }
 
     /// What of the bar the window has room for.
-    fn fit(&self) -> Fit {
+    fn fit(&self, now: Instant) -> Fit {
         let doc = self.doc();
         let edited = if doc.dirty { text::width(EDITED, Style::Body.font(), Style::Body.size()) } else { 0.0 };
         let name = text::width(&doc.title, Style::Body.font_emphasized(), Style::Body.size());
-        // Going out it still has its room, and coming in it is to have it.
-        let beside = self.sidebar.wanted().max(self.sidebar.width(Instant::now()));
-        Fit::new(if self.window_width > 0.0 { self.window_width } else { f32::INFINITY }, beside, name, edited)
+        Fit::new(if self.window_width > 0.0 { self.window_width } else { f32::INFINITY }, self.sidebar.wanted(now), name, edited)
     }
 
     fn nevoa_bar(&self, p: &Palette, fit: Fit) -> Element<'_, Message> {
@@ -312,7 +310,7 @@ impl App {
         let height = tokens::now().stepper.height;
         let zoom = container(self.nevoa_zoom(&p)).padding([4.0, 5.0, 0.0, 5.0]);
         // What the bar has no room for is here.
-        let fit = self.fit();
+        let fit = self.fit(Instant::now());
         let mut lines = vec![menu::separator(), item("New Tab", "Ctrl+T", Message::NewTab), item("Open…", "Ctrl+O", Message::OpenDialog)];
         if !fit.files {
             lines.push(menu::item("Open Recent…", Message::FromMenu(Box::new(Message::Recent(recent::Message::Toggle)))).into());
