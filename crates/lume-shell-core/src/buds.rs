@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -353,6 +354,60 @@ async fn answered<F: Future<Output = Option<BluezInfo>>>(ask: impl Fn() -> F, wi
     tokio::time::timeout(within, asks).await.unwrap_or(silent)
 }
 
+/// Tells what `ask` answers, at the beginning and after each signal. After a silence it is asked once more, for as long as
+/// that takes, which is for a service that is only slow. Then nothing is asked until a signal comes: a question starts the
+/// service, also for who stopped it. Whether anybody still listens, once there are no more signals.
+async fn follow<F: Future<Output = Option<BluezInfo>>>(
+    ask: impl Fn() -> F,
+    mut signals: impl Stream<Item = ()> + Unpin,
+    mut tell: impl FnMut(BluezInfo) -> bool,
+    (within, again): (Duration, Duration),
+) -> bool {
+    let mut info = answered(&ask, within, again).await;
+    loop {
+        let silent = info.bluetooth == Bluetooth::Silent;
+        if !tell(info) {
+            return false;
+        }
+        let late = if silent { ask().await } else { None };
+        info = match late {
+            Some(info) => info,
+            None => {
+                if signals.next().await.is_none() {
+                    return true;
+                }
+                match ask().await {
+                    Some(info) => info,
+                    None => {
+                        // What it said before holds no more.
+                        if !silent && !tell(BluezInfo::default()) {
+                            return false;
+                        }
+                        answered(&ask, within, again).await
+                    }
+                }
+            }
+        };
+    }
+}
+
+/// When BlueZ says that something changed, and when it is there again: one that has nothing to tell yet says only that.
+async fn bluez_signals(conn: &zbus::Connection) -> Option<impl Stream<Item = ()> + Unpin + use<>> {
+    let changes = Changes::new(conn, "org.bluez", Duration::from_millis(200)).await?;
+    let bus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let owners = bus.receive_name_owner_changed_with_args(&[(0, "org.bluez")]).await.ok()?;
+    let signals = futures_util::stream::unfold((changes, owners), |(mut changes, mut owners)| async move {
+        loop {
+            tokio::select! {
+                change = changes.next() => { change?; break }
+                owner = owners.next() => if owner?.args().is_ok_and(|owner| owner.new_owner().is_some()) { break },
+            }
+        }
+        Some(((), (changes, owners)))
+    });
+    Some(Box::pin(signals))
+}
+
 async fn bluez_watcher(tx: mpsc::UnboundedSender<BluezInfo>) {
     let mut last: Option<BluezInfo> = None;
     // Whether anybody still listens.
@@ -361,44 +416,21 @@ async fn bluez_watcher(tx: mpsc::UnboundedSender<BluezInfo>) {
         last = Some(info.clone());
         !news || tx.send(info).is_ok()
     };
-    let again = Duration::from_millis(500);
     loop {
         let Ok(Ok(conn)) = tokio::time::timeout(ANSWERS_WITHIN, zbus::Connection::system()).await else {
+            // Without the bus there is nothing to start by asking.
             if !tell(BluezInfo { bluetooth: Bluetooth::Silent, ..BluezInfo::default() }) {
                 return;
             }
             tokio::time::sleep(ANSWERS_WITHIN).await;
             continue;
         };
-        let info = answered(|| read_bluez_buds(&conn), ANSWERS_WITHIN, again).await;
-        let mut silent = info.bluetooth == Bluetooth::Silent;
-        if !tell(info) {
-            return;
-        }
-        let Some(mut changes) = Changes::new(&conn, "org.bluez", Duration::from_millis(200)).await else {
+        let Some(signals) = bluez_signals(&conn).await else {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
-        loop {
-            // One that did not answer may not say when it is back.
-            let limit = if silent { ANSWERS_WITHIN } else { Duration::MAX };
-            if let Ok(None) = tokio::time::timeout(limit, changes.next()).await {
-                break;
-            }
-            let info = match read_bluez_buds(&conn).await {
-                Some(info) => info,
-                None => {
-                    // What it said before holds no more.
-                    if !silent && !tell(BluezInfo::default()) {
-                        return;
-                    }
-                    answered(|| read_bluez_buds(&conn), ANSWERS_WITHIN, again).await
-                }
-            };
-            silent = info.bluetooth == Bluetooth::Silent;
-            if !tell(info) {
-                return;
-            }
+        if !follow(|| read_bluez_buds(&conn), signals, &mut tell, (ANSWERS_WITHIN, Duration::from_millis(500))).await {
+            return;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -1106,6 +1138,74 @@ mod tests {
         // failures alone, and one that never ends
         assert_eq!(answered(|| std::future::ready(None), within, again).await.bluetooth, Bluetooth::Silent);
         assert_eq!(answered(std::future::pending, within, again).await.bluetooth, Bluetooth::Silent);
+    }
+
+    /// A question starts the service, so nobody keeps asking one that does not answer.
+    #[tokio::test]
+    async fn after_a_silence_nothing_is_asked_until_the_service_is_back() {
+        let (asked, there) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let on = BluezInfo { bluetooth: Bluetooth::On, ..BluezInfo::default() };
+        let ask = || {
+            asked.set(asked.get() + 1);
+            std::future::ready(there.get().then(|| on.clone()))
+        };
+        let (signal, heard) = mpsc::unbounded_channel();
+        let signals = Box::pin(futures_util::stream::unfold(heard, |mut heard| async move { heard.recv().await.map(|()| ((), heard)) }));
+        let told = std::cell::RefCell::new(Vec::new());
+        let tell = |info: BluezInfo| {
+            told.borrow_mut().push(info.bluetooth);
+            true
+        };
+        let user = async {
+            let until = async |many: usize| {
+                let there = async {
+                    while told.borrow().len() < many {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(3), there).await.expect("it is told");
+            };
+            until(1).await;
+            assert_eq!(told.borrow()[..], [Bluetooth::Silent]);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let quiet = asked.get();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(asked.get(), quiet, "nothing is asked while it is silent");
+            there.set(true);
+            signal.send(()).unwrap();
+            until(2).await;
+            assert_eq!((told.borrow()[..].to_vec(), asked.get()), (vec![Bluetooth::Silent, Bluetooth::On], quiet + 1));
+            // it goes away: what it said holds no more, and it is quiet again
+            there.set(false);
+            signal.send(()).unwrap();
+            until(4).await;
+            assert_eq!(told.borrow()[2..], [Bluetooth::Unread, Bluetooth::Silent]);
+            drop(signal);
+        };
+        let follows = follow(ask, signals, tell, (Duration::from_millis(60), Duration::from_millis(5)));
+        let (listens, ()) = tokio::join!(follows, user);
+        assert!(listens, "only the signals ended");
+    }
+
+    /// One that was only slow is heard without any signal.
+    #[tokio::test]
+    async fn an_answer_that_comes_after_the_time_is_told() {
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Some(BluezInfo { bluetooth: Bluetooth::Off, ..BluezInfo::default() })
+            }
+        };
+        let mut told = Vec::new();
+        let tell = |info: BluezInfo| {
+            told.push(info.bluetooth);
+            told.len() < 2
+        };
+        let listens = follow(ask, futures_util::stream::pending(), tell, (Duration::from_millis(40), Duration::from_millis(5))).await;
+        assert!(!listens);
+        assert_eq!((told, asked.get()), (vec![Bluetooth::Silent, Bluetooth::Off], 2));
     }
 
     #[tokio::test]
