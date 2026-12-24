@@ -190,6 +190,14 @@ impl Window {
         self.rests();
     }
 
+    /// The other button, which opens a menu over what it is on.
+    fn right_click(&mut self, at: Point) {
+        self.event(Event::Mouse(mouse::Event::CursorMoved { position: at }), at);
+        self.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)), at);
+        self.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)), at);
+        self.rests();
+    }
+
     /// Where what has the keyboard is.
     fn keyboard(&mut self) -> Option<Rectangle> {
         let mut words = Words::default();
@@ -254,6 +262,7 @@ impl Window {
 fn what_is_typed_after_the_button_that_saves_is_in_the_text() {
     let mut window = Window::new("save");
     window.press_sign(sym::SQUARE_AND_ARROW_DOWN);
+    assert_eq!(std::fs::read_to_string(window.dir.join("proj/note.txt")).unwrap(), format!("{WRITTEN}a\n"), "that is the button");
     window.types("b");
     assert_eq!(window.typed(), "ab");
 }
@@ -360,6 +369,69 @@ fn a_search_keeps_the_keyboard_through_the_buttons_of_the_bar() {
     window.press_sign(sym::SQUARE_AND_ARROW_DOWN);
     window.types("1");
     assert_eq!(window.typed(), "ab");
+}
+
+/// The right button puts the keyboard in a field, and what is pasted there is not for the document.
+#[test]
+fn a_field_keeps_the_keyboard_that_the_right_button_gave_it() {
+    for replace in [false, true] {
+        let mut window = Window::new(if replace { "right-replace" } else { "right-search" });
+        window.send(Message::Find(find::Message::OpenReplace));
+        window.rests();
+        if replace {
+            window.key(Key::Named(Named::Tab), None);
+        }
+        let field = window.keyboard().expect("the field");
+        window.click(TEXT);
+        assert_ne!(window.keyboard(), Some(field));
+        window.right_click(field.center());
+        assert_eq!(window.keyboard(), Some(field), "replace: {replace}");
+        window.types("x");
+        assert_eq!(window.typed(), "a", "replace: {replace}");
+    }
+}
+
+/// Tab goes to a field without a word of it, and a button of the bar gives the keyboard back there.
+#[test]
+fn a_field_that_tab_went_to_gets_the_keyboard_back() {
+    let mut window = Window::new("tab-field");
+    window.send(Message::Find(find::Message::OpenFind));
+    window.rests();
+    let field = window.keyboard().expect("the field");
+    window.click(TEXT);
+    let to = (0..40).find(|_| {
+        window.tab();
+        window.event(
+            Event::Keyboard(Keys::KeyReleased {
+                key: Key::Named(Named::Tab),
+                modified_key: Key::Named(Named::Tab),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+            }),
+            TEXT,
+        );
+        window.keyboard() == Some(field)
+    });
+    assert!(to.is_some(), "Tab never got there");
+    window.press_sign(sym::SQUARE_AND_ARROW_DOWN);
+    assert_eq!(window.keyboard(), Some(field));
+    window.types("x");
+    assert_eq!((window.app.find.query(), window.typed().as_str()), ("x", "a"));
+}
+
+/// The window that saves under another name is cancelled, with the keyboard in the search.
+#[test]
+fn a_search_keeps_the_keyboard_when_no_name_was_given() {
+    let mut window = Window::new("no-name");
+    window.press_sign(sym::MAGNIFYINGGLASS);
+    let field = window.keyboard().expect("the field");
+    window.app.dialog_open = true;
+    let id = window.app.doc().draft_id.clone();
+    window.send(Message::SaveAsResult(id, None));
+    assert_eq!(window.keyboard(), Some(field));
+    window.types("x");
+    assert_eq!((window.app.find.query(), window.typed().as_str()), ("x", "a"));
 }
 
 /// A selection made in a field, let go outside of it, is of that field.

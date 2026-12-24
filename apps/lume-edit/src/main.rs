@@ -154,6 +154,10 @@ pub enum Message {
     TextFocused,
     /// A button of the mouse came up in the window, whoever had the press.
     Released,
+    /// Tab came up: it may have taken the keyboard somewhere else.
+    Tabbed,
+    /// What has the keyboard, once that was looked at.
+    Holds(widget::Id),
     /// The text box changed the buffer (typing, undo, paste…).
     Changed,
     /// The text changed, with no draft of it on its way.
@@ -403,7 +407,8 @@ impl App {
     }
 
     /// The keyboard to where it was before a press outside the text took it: the
-    /// find bar's field, or the text. Not while something open wants it.
+    /// find bar's field, or the text. Not while something open wants it, nor when
+    /// anything in the window has it.
     fn keyboard_back(&self) -> Task<Message> {
         let wanted = self.close.is_open()
             || self.dialog_open
@@ -414,7 +419,7 @@ impl App {
         if wanted {
             return Task::none();
         }
-        widget::text_input::focus(self.find.keyboard().unwrap_or(&self.text_box_id).clone())
+        who_types(Some(self.find.keyboard().unwrap_or(&self.text_box_id).clone()))
     }
 
     fn after_switch(&mut self) -> Task<Message> {
@@ -888,6 +893,40 @@ fn undrafted_notice(kind: std::io::ErrorKind) -> String {
     format!("What you type isn’t kept if the app stops, until you save: {}.", why_not(&kind.into()))
 }
 
+/// Tells which part of the window has the keyboard ([`Message::Holds`]). When none has, `to` gets it. A field takes it
+/// at a press of the right button, and from Tab, without a word.
+fn who_types(to: Option<widget::Id>) -> Task<Message> {
+    use iced::core::widget::operation::{Focusable, Operation, Outcome, focusable};
+
+    struct Who {
+        to: Option<widget::Id>,
+        /// What has it, by its name when it has one.
+        by: Option<Option<widget::Id>>,
+    }
+
+    impl Operation<widget::Id> for Who {
+        fn focusable(&mut self, id: Option<&widget::Id>, _: iced::Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused() {
+                self.by = Some(id.cloned());
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<widget::Id>)) {
+            operate(self);
+        }
+
+        fn finish(&self) -> Outcome<widget::Id> {
+            match (&self.by, &self.to) {
+                (Some(Some(id)), _) => Outcome::Some(id.clone()),
+                (None, Some(to)) => Outcome::Chain(Box::new(focusable::focus(to.clone()))),
+                _ => Outcome::None,
+            }
+        }
+    }
+
+    iced::runtime::task::widget(Who { to, by: None }).map(|id| cosmic::Action::App(Message::Holds(id)))
+}
+
 /// What the app is told of `event` in the window `window_id`, past what the widgets do with it.
 fn heard(event: Event, status: event::Status, window_id: window::Id) -> Option<Message> {
     match event {
@@ -899,6 +938,7 @@ fn heard(event: Event, status: event::Status, window_id: window::Id) -> Option<M
             Some(Message::FieldKey(modifiers, key))
         }
         Event::Mouse(iced::mouse::Event::ButtonReleased(_)) => Some(Message::Released),
+        Event::Keyboard(KeyEvent::KeyReleased { key: Key::Named(Named::Tab), .. }) => Some(Message::Tabbed),
         Event::Window(window::Event::CloseRequested) => {
             Some(Message::Close(close::Msg::WindowClose(window_id)))
         }
@@ -1335,6 +1375,9 @@ impl App {
             }
             Message::TextFocused => self.find.text_focused(),
             Message::Released => return self.keyboard_back(),
+            Message::Tabbed => return who_types(None),
+            Message::Holds(id) if id == self.text_box_id => self.find.text_focused(),
+            Message::Holds(id) => self.find.focused(&id),
             Message::Changed => return self.changed(),
             Message::Typed => {
                 self.doc_mut().refresh();
@@ -1370,7 +1413,7 @@ impl App {
                 // The tab may have moved, or be gone.
                 let index = self.docs.iter().position(|doc| doc.draft_id == id);
                 let (Some(path), Some(index)) = (path, index) else {
-                    return self.focus_text();
+                    return self.keyboard_back();
                 };
                 // Two tabs of one file would write over each other.
                 let others = self.files_of_others(index);
@@ -1552,7 +1595,11 @@ impl App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => return lume_ui::shell::window::menu(self.core.main_window_id()),
+            // As with the drag, the button may come up in the compositor's menu.
+            Message::WindowMenu => {
+                let menu = lume_ui::shell::window::menu(self.core.main_window_id());
+                return Task::batch([menu, self.keyboard_back()]);
+            }
             Message::ToggleMaximize => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::toggle_maximize(id);

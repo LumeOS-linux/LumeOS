@@ -172,6 +172,15 @@ impl Find {
         self.keyboard.filter(|_| self.is_open()).map(|field| self.id_of(field))
     }
 
+    /// `id` has the keyboard: it is of a field, if it is one of them.
+    pub fn focused(&mut self, id: &widget::Id) {
+        let fields = [Field::Search, Field::Replace, Field::Line];
+        if let Some(field) = fields.into_iter().find(|field| self.id_of(*field) == id) {
+            self.keyboard = Some(field);
+            self.in_replace = matches!(field, Field::Replace);
+        }
+    }
+
     /// The text has the keyboard.
     pub fn text_focused(&mut self) {
         self.keyboard = None;
