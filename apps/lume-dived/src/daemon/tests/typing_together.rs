@@ -837,7 +837,11 @@ async fn a_draft_that_nobody_asked_for_is_not_sent() {
         assert_eq!((typing.enters(), erased), (sent, false), "{name}: {said}");
         let read = read.lock().unwrap().clone();
         assert!(read.len() <= sent, "{name}: nobody is asked about a draft that stays: {read:?}");
-        assert!(read.iter().all(|line| line.starts_with("Envio «") && line.ends_with("» em «Mensagem»? · loja.test")), "{name}: {read:?}");
+        // the yes is to all that goes, so the line shows what was there before too, and not only what was written now
+        let new = typed(&typing.seen).concat();
+        let goes = if kind == Old::Hint { new } else { format!("{old}{new}") };
+        let shows = format!("Envio «{}» em «Mensagem»? · loja.test", goes.split_whitespace().collect::<Vec<_>>().join(" "));
+        assert!(read.iter().all(|line| *line == shows), "{name}: {shows}: {read:?}");
         let spent = typing.shared.lock().await.turn_guard.told.iter().any(|told| told == crate::actions::SENT_AS_ORDERED);
         assert!(sent > 0 || !spent, "{name}: what was held back for the draft spends no order");
         assert!(said.contains(told), "{name}: {said}");
