@@ -276,10 +276,11 @@ impl Island {
             self.pill
         } else {
             // It was empty when the island came out of it: how wide it is now,
-            // and where, the bar tells on the way (`MorphClip`).
+            // and where, the bar tells on the way (`MorphClip`). With none
+            // there, it is where the handle was.
             let live = Pill::live(notch);
             let h = said::pill_h(shared.config.island_style);
-            Pill { h, r: if notch { live.r } else { h / 2.0 }, y: if notch { 0.0 } else { (crate::BAR_H - h) / 2.0 }, ..live }
+            Pill { h, r: if notch { live.r } else { h / 2.0 }, y: if notch { 0.0 } else { (crate::BAR_H - h) / 2.0 }, dx: self.pill.dx, ..live }
         }
     }
 

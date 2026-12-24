@@ -503,9 +503,12 @@ thread_local! {
 }
 
 /// The bar laid out its pill `w` wide, as it does under the open island too, or
-/// none at all.
+/// none at all, that is nowhere either.
 pub(crate) fn bar_pill_is(w: Option<f32>) {
     BAR_PILL_W.with(|b| b.set(w));
+    if w.is_none() {
+        BAR_PILL_DX.with(|b| b.set(None));
+    }
 }
 
 /// How wide the bar's pill is now, whatever it shows: what the island goes back
