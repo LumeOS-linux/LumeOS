@@ -1126,7 +1126,8 @@ mod tests {
     }
 
     /// Drawn whenever it can be, the pill is on the same curve: a frame that is
-    /// late finds it further along, by two refreshes at most, and nowhere else.
+    /// late finds it further along, by two refreshes of 60 Hz (33 ms) at most
+    /// however late it is, so that it does not jump, and nowhere else.
     #[test]
     fn frames_that_come_unevenly_leave_the_pill_on_its_curve() {
         let handle = Pill { w: 54.0, h: 8.0, r: 7.0, y: 0.0, dx: 0.0 };

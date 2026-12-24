@@ -1262,7 +1262,8 @@ impl Topbar {
             surfaces::island::glass::pill_rests();
         }
         let grow_at = self.pill_shift.borrow_mut().shown(is_idle, Instant::now());
-        if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {
+        let hides_idle = s.config.island_auto_hide_idle || style == IslandStyle::Hidden;
+        if is_idle && hides_idle {
             return widget::Space::new().width(0).height(0).into();
         }
 
@@ -1352,6 +1353,8 @@ impl Topbar {
                 notch: is_notch,
                 grow_at,
                 leaving: shrinking,
+                // With no handle after it, no closer to the pill for that.
+                gone_w: if hides_idle { crate::idle_pill::widths(is_notch).0 } else { crate::idle_pill::widths(is_notch).1 },
                 animated: self.animations && s.config.island_physics != IslandPhysics::Reduced,
                 physics: s.config.island_physics,
                 on_gone: Msg::PillGone,
