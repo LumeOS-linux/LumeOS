@@ -632,7 +632,8 @@ fn line_of(plan: Value) -> String {
 
 #[tokio::test]
 async fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too() {
-    let typing = Typing::into_an(SLOW, "reflex-lost");
+    // where nobody has to be asked about an Enter
+    let typing = Typing::into_an(App { field: "Buscar", ..SLOW }, "reflex-lost");
     SILENT_ENTER.lock().unwrap().push(typing.sock.clone());
     let mut events = typing.shared.lock().await.events_tx.subscribe();
     typing.shared.lock().await.wm_state = in_front_is("1");
