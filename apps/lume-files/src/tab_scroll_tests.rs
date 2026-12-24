@@ -441,6 +441,10 @@ fn the_keys_and_the_rubber_band_ask_for_the_thumbnails_they_get_to() {
             sim.send(Message::MarqueeStart(rect));
             sim.send(Message::MarqueeAutoScroll(1.0e6, rect));
             assert!(asked(&sim, 599), "{view:?}: a rubber band");
+            let at = sim.at();
+            sim.done(view::scroll_task(1.0e6));
+            let end = sim.at();
+            assert!((end - at).abs() < 1.0, "{view:?}: a rubber band ends at {at} of {end}");
         }
     }
 }
@@ -758,6 +762,16 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
             .map(|y| (x0..x1).flat_map(|x| (0..3).map(move |c| (4 * (y * w as usize + x) + c, c))).map(|(k, c)| shot[k].abs_diff(page[c])).max().unwrap())
             .collect()
     }
+    // As it goes, before the app is told how far.
+    let mut sim = Sim::new();
+    sim.read(View::Grid, 600);
+    std::thread::sleep(Duration::from_millis(400));
+    sim.frames();
+    sim.app.tab_mut().select_all();
+    let at = sim.swipe(40.0);
+    assert!(at > 16.0 && sim.app.tab().scroll_y == 0.0, "it is at {at}, and the app has it at {}", sim.app.tab().scroll_y);
+    let drawn = below(&mut sim, 1.0, [120.0, 300.0]);
+    assert!(drawn[0] <= 3 && drawn[14..].iter().any(|&d| d > 8), "going, at {at}: {drawn:?}");
     for view in [View::List, View::Grid] {
         let mut sim = Sim::new();
         sim.read(view, 600);
