@@ -944,6 +944,12 @@ pub(crate) const REST_IS_LEFT: &str = ". Eu só abro: o resto do pedido, peça d
 /// To ask for it again might do it twice.
 const IN_PART: &str = "Não terminei: o último passo pode ter saído em parte. Confira na tela antes de pedir de novo.";
 
+/// Why there is no picture, in the words of the user, and that part of the request is done already when something was `sent`.
+fn blind(err: &str, sent: bool) -> String {
+    let why = daemon::in_plain_words(err);
+    if sent { format!("Não consegui ver a tela: {why}. {}", daemon::MAYBE_DONE) } else { format!("Não consegui ver a tela: {why}.") }
+}
+
 const NOTHING_SINCE: &str = "done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n";
 const OTHER_SINCE: &str = "This does not end it yet: a command failed earlier, and none like it ran since. Look at the new picture for what that one was for. \
     If it is there, or the task does not need it, write done again. If it is missing, do it now. If it cannot be done, or you need the user, use only say \"...\" and stop.\n";
@@ -1044,7 +1050,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let looked = Instant::now();
         let mut look = match look(shared, seen.as_ref().filter(|_| wanted.is_none())).await {
             Ok(look) => look,
-            Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+            Err(err) => return ended(false, &blind(&err, !history.is_empty() || in_doubt)),
         };
         // Before the first stroke, for a page puts what it has somewhere else then. The model sees the window only as it stays.
         if strokes.drags + strokes.paths == 0 && is_to_draw(request) && Allowed::here().is_some() {
@@ -1054,7 +1060,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 gives_room(shared, &id, at).await;
                 look = match self::look(shared, None).await {
                     Ok(look) => look,
-                    Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                    Err(err) => return ended(false, &blind(&err, !history.is_empty() || in_doubt)),
                 };
             }
         }
@@ -1200,7 +1206,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 }
                 look = match self::look(shared, None).await {
                     Ok(look) => look,
-                    Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                    Err(err) => return ended(false, &blind(&err, !history.is_empty() || in_doubt)),
                 };
                 if let Some(scene) = look.scene.take() {
                     look.scene = Some(list_again(shared, &mut listed_before, scene).await);

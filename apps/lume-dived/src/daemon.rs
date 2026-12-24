@@ -5522,7 +5522,7 @@ fn model_failure(error: &str) -> String {
     if error == crate::engine::NO_ANSWER { error.into() } else { format!("Não consegui: {}.", why_no_answer(error)) }
 }
 
-const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+pub(crate) const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
 
 /// The same for a long request. What its tools did stays done, so asking again may do it twice.
 pub(crate) fn long_failure(error: &str, sent: bool) -> String {
