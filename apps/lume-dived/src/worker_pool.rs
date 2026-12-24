@@ -163,6 +163,9 @@ impl LiveWorker {
 struct Hands {
     live: Option<LiveWorker>,
     spare: Option<LiveWorker>,
+    /// A second one, for as long as a request of the direct Dive goes on: each of its rounds takes a process that nobody asked
+    /// anything, and the next round may come before another is up.
+    second: Option<LiveWorker>,
 }
 
 impl Hands {
@@ -183,7 +186,7 @@ impl Hands {
     }
 
     fn all(&mut self) -> impl Iterator<Item = LiveWorker> {
-        [self.live.take(), self.spare.take()].into_iter().flatten()
+        [self.live.take(), self.spare.take(), self.second.take()].into_iter().flatten()
     }
 }
 
@@ -349,6 +352,36 @@ impl WarmWorkerPool {
         });
     }
 
+    /// Two that nobody asked anything, until [`Self::one_is_enough`].
+    pub(crate) fn keep_two(&self, config: &DiveConfig) {
+        let (spec, pool) = (WorkerSpec::for_fast(config), self.clone());
+        tokio::spawn(async move {
+            // Under the lock, so that two calls do not start one each. To start a process takes a few milliseconds.
+            let mut hands = pool.inner.lock().await;
+            let hands = &mut *hands;
+            for slot in [&mut hands.spare, &mut hands.second] {
+                if !pool.switch.is_on() || slot.as_mut().is_some_and(|worker| worker.serves(&spec)) {
+                    continue;
+                }
+                match spawn_live_worker(&spec) {
+                    Ok(worker) => {
+                        if let Some(old) = slot.replace(worker) {
+                            tokio::spawn(old.kill());
+                        }
+                    }
+                    Err(err) => log::warn!("lume-dived: a spare worker did not start: {err}"),
+                }
+            }
+        });
+    }
+
+    /// The request is over: one spare stays for the next.
+    pub(crate) async fn one_is_enough(&self) {
+        if let Some(second) = self.inner.lock().await.second.take() {
+            second.kill().await;
+        }
+    }
+
     /// Invalidates the current worker (e.g. after model/engine change) and pre-warms the new one.
     pub fn recycle_and_prewarm(&self, config: DiveConfig) {
         let pool = self.clone();
@@ -456,13 +489,18 @@ impl WarmWorkerPool {
         let began = Instant::now();
         let spare = {
             let mut hands = self.inner.lock().await;
-            for old in [hands.live.take(), hands.spare.take_if(|spare| !spare.serves(&spec))].into_iter().flatten() {
+            let hands = &mut *hands;
+            let old = [hands.live.take(), hands.spare.take_if(|spare| !spare.serves(&spec)), hands.second.take_if(|spare| !spare.serves(&spec))];
+            for old in old.into_iter().flatten() {
                 tokio::spawn(old.kill());
             }
-            hands.spare.take()
+            // The one that is up the longest, and the other one moves up.
+            let first = hands.spare.take();
+            hands.spare = hands.second.take();
+            first.or_else(|| hands.spare.take())
         };
         let mut worker = spare.map_or_else(|| spawn_live_worker(&spec), Ok)?;
-        self.prewarm_in_background(config.clone());
+        self.keep_two(config);
         let bytes = picture.map_or(0, |(_, base64)| base64.len());
         let mut trip = Trip {
             began,
@@ -1016,6 +1054,41 @@ mod tests {
         pool.rest().await;
         assert!(cli.all_gone().await);
         let _ = std::fs::remove_file(&asked);
+    }
+
+    #[tokio::test]
+    async fn each_round_of_the_direct_dive_has_a_process_of_its_own_and_two_wait() {
+        let cli = FakeCli::saying("rounds", r#"read -r line; echo '{"type":"result","result":"{}"}'; sleep 60"#);
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let pool = WarmWorkerPool { comes_up_in: Duration::from_millis(50), ..WarmWorkerPool::new(Switch::new(true)) };
+        let two = async |many: usize| {
+            for _ in 0..300 {
+                let hands = pool.inner.lock().await;
+                if usize::from(hands.spare.is_some()) + usize::from(hands.second.is_some()) == many {
+                    return;
+                }
+                drop(hands);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never {many}");
+        };
+        pool.keep_two(&config);
+        pool.keep_two(&config);
+        two(2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..2 {
+            let mut spent = Spent::default();
+            assert_eq!(pool.ask_once(&config, ["rules", "now"], None, &mut spent).await.as_deref(), Ok("{}"));
+        }
+        two(2).await;
+        // the second question came right after the first, and still found one that was up
+        let told = pool.told.lock().unwrap().clone();
+        assert!(told.iter().all(|trip| trip["worker"] == "new" && trip["worker_wait_ms"].is_u64()), "{told:?}");
+        assert_eq!(cli.count(), 4, "two for the questions, and two that wait");
+        pool.one_is_enough().await;
+        two(1).await;
+        pool.rest().await;
+        assert!(cli.all_gone().await);
     }
 
     #[tokio::test]

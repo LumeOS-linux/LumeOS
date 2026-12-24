@@ -206,7 +206,16 @@ impl Mind {
     /// Gets it ready for the next question. It does not wait.
     pub(crate) fn warm(&self) {
         match self {
-            Self::Claude { pool, config } => pool.prewarm_in_background(config.clone()),
+            Self::Claude { pool, config } => pool.keep_two(config),
+            #[cfg(test)]
+            Self::Script(_) => {}
+        }
+    }
+
+    /// The request is over, however it ended.
+    pub(crate) async fn over(&self) {
+        match self {
+            Self::Claude { pool, .. } => pool.one_is_enough().await,
             #[cfg(test)]
             Self::Script(_) => {}
         }

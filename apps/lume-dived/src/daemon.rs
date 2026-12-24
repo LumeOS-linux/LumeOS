@@ -4734,6 +4734,8 @@ pub(crate) fn direct_turn(
         if end_turn(&mut st, turn, ended.ok, &ended.say) == Some(true) {
             speak(&mut st, &ended.say);
         }
+        drop(st);
+        mind.over().await;
     })
 }
 
