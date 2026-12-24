@@ -159,6 +159,12 @@ impl Admitted {
         self.comp.send_action_of_turn(action, self.turn).await
     }
 
+    /// The same for a window that goes to another monitor. Where it is then.
+    pub(crate) async fn window_to_output(&self, id: &str, output: &str) -> std::io::Result<String> {
+        self.brake.check().and_then(|()| self.is_heard()).map_err(std::io::Error::other)?;
+        self.comp.move_window_to_output(id, output, self.turn).await
+    }
+
     /// The controls are let through before they have a turn, and what only asked for those does nothing else.
     fn is_heard(&self) -> Result<(), String> {
         if self.needs_a_turn && self.turn.is_none() { Err(NOT_HEARD.into()) } else { Ok(()) }
@@ -457,7 +463,7 @@ impl Brake {
         if let Some((id, true)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }, _))) {
             st.puts_away(id);
         }
-        if let Action::Direct(WmAction::CloseWindow { id } | WmAction::MinimizeWindow { id } | WmAction::MoveWindowToWorkspace { id, .. }) = action {
+        if let Action::Direct(WmAction::CloseWindow { id } | WmAction::MinimizeWindow { id } | WmAction::MoveWindowToWorkspace { id, .. } | WmAction::MoveWindowToOutput { id, .. }) = action {
             st.puts_away(id);
         }
         match action {
@@ -633,9 +639,10 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
             }
             Ok((ops, programs))
         }
-        Action::Window(action, _) | Action::Shortcut(action, _) | Action::Direct(action) if !is_allowed_window_action(action) => {
+        Action::Window(action, _) | Action::Shortcut(action, _) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
+        Action::Direct(action) if !is_allowed_window_action(action) && !matches!(action, WmAction::MoveWindowToOutput { .. }) => Err("the direct Dive takes no such action to lume-comp".into()),
         Action::Window(action, _) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
         Action::Element { on, touch, .. } => {
             let wm = &st.wm_state;

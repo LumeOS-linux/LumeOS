@@ -171,7 +171,7 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "restaurar" => by.window(&ato.alvo, "de volta na tela", |id| WmAction::RestoreWindow { id }, |w| !w.minimized).await,
         "telacheia" => by.window(&ato.alvo, "em tela cheia", |id| WmAction::ToggleFullscreen { id }, |w| w.fullscreen).await,
         "mover" => by.move_to(ato).await,
-        "monitor" => Err(NO_MONITOR_YET.into()),
+        "monitor" => by.to_monitor(ato).await,
         "brilho" => by.brightness(ato).await,
         _ => Err(format!("não conheço o ato «{}»", ato.nome)),
     }
@@ -432,6 +432,27 @@ impl Hands<'_> {
         self.window(&ato.alvo, &format!("no espaço {workspace}"), |id| WmAction::MoveWindowToWorkspace { id, workspace }, |w| w.workspace_id == workspace).await
     }
 
+    async fn to_monitor(self, ato: &Ato) -> Result<String, String> {
+        let (wm, found) = self.meant(&ato.alvo).await?;
+        let window = found.iter().find(|w| w.focused).unwrap_or(&found[0]);
+        let output = output_of(&wm, window, &ato.monitor)?;
+        let title = title_of(window);
+        if window.output == output {
+            return Ok(format!("«{title}» já estava em {output}"));
+        }
+        let action = WmAction::MoveWindowToOutput { id: window.id.clone(), output: output.clone() };
+        let admitted = Brake::admit(self.shared, &Action::Direct(&action)).await?;
+        match admitted.window_to_output(&window.id, &output).await {
+            Ok(there) => {
+                daemon::delivered();
+                self.shared.lock().await.went_out();
+                if there == output { Ok(format!("«{title}» agora está em {there}")) } else { Err(format!("pedi {output}, mas «{title}» está em {there}")) }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Err(NO_MONITOR_YET.into()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     async fn open(self, ato: &Ato) -> Result<String, String> {
         let (said, mut with) = (ato.alvo.as_str(), ato.valor.as_str());
         let (bin, args, name, also) = if let Some(address) = [said, with].into_iter().find(|text| is_address(text)).filter(|_| said.is_empty() || is_address(said)) {
@@ -513,6 +534,29 @@ impl Hands<'_> {
         let ran = self.run("ddcutil", &["setvcp", "10", &aim.to_string(), "--bus", bus], Duration::from_secs(3)).await?;
         told(before, aim, read().await?, &ran, &format!(" em {name}"))
     }
+}
+
+/// The monitor that is meant for `window`, by its name or by what is written on it.
+fn output_of(wm: &WmState, window: &WmWindow, said: &str) -> Result<String, String> {
+    let plain = normalize_pt(said);
+    let words: Vec<&str> = plain.split(' ').filter(|word| !matches!(*word, "o" | "a" | "monitor" | "tela" | "do" | "da" | "de")).collect();
+    let wanted = words.join(" ");
+    let others: Vec<_> = wm.outputs.iter().filter(|out| out.name != window.output).collect();
+    let all = || wm.outputs.iter().map(|out| format!("{} ({} {})", out.name, out.make, out.model).replace("( )", "").replace(" )", ")").trim().to_string()).collect::<Vec<_>>().join("; ");
+    let is_own = |name: &str| ["edp", "lvds", "dsi"].iter().any(|own| name.to_lowercase().starts_with(own));
+    let found = match wanted.as_str() {
+        "" | "outro" | "outra" | "outro lado" => match others[..] {
+            [one] => Some(one),
+            _ => None,
+        },
+        "interno" | "notebook" | "laptop" | "principal" => wm.outputs.iter().find(|out| is_own(&out.name)),
+        "externo" => match wm.outputs.iter().filter(|out| !is_own(&out.name)).collect::<Vec<_>>()[..] {
+            [one] => Some(one),
+            _ => None,
+        },
+        _ => wm.outputs.iter().find(|out| normalize_pt(&out.name) == wanted).or_else(|| wm.outputs.iter().find(|out| has_words(&normalize_pt(&format!("{} {} {}", out.name, out.make, out.model)), &wanted))),
+    };
+    found.map(|out| out.name.clone()).ok_or_else(|| format!("não sei qual é o monitor «{said}». Há: {}", all()))
 }
 
 /// What the user reads of a brightness, `now` as it was read after the act.
@@ -1297,7 +1341,7 @@ mod tests {
         let (sock, seen) = fake_comp("sistema-not-yet", "ok");
         let shared = acting(&sock);
         for (of, why) in [
-            (&["monitor", "firefox", "DP-2"][..], "esta versão ainda não move entre monitores"),
+            (&["monitor", "firefox", "DP-2"][..], "não sei qual é o monitor «DP-2»"),
             (&["mover", "firefox"], "para qual espaço"),
             (&["abrir", "photoshop"], "não achei o app"),
             (&["abrir", "/not/there.pdf"], "não achei o arquivo"),
@@ -1310,5 +1354,18 @@ mod tests {
         shared.lock().await.config.enabled = false;
         assert!(now(&shared, &["fechar", "firefox"]).await.is_err());
         assert!(!seen.lock().unwrap().iter().any(|op| op["op"] == "action"));
+    }
+
+    #[test]
+    fn a_monitor_is_found_by_what_people_call_it() {
+        let out = |name: &str, make: &str| lume_wm::WmOutput { name: name.into(), make: make.into(), ..Default::default() };
+        let wm = |outs: &[(&str, &str)]| WmState { outputs: outs.iter().map(|(name, make)| out(name, make)).collect(), ..WmState::default() };
+        let window = WmWindow { output: "eDP-1".into(), ..WmWindow::default() };
+        let two = wm(&[("eDP-1", "BOE"), ("HDMI-A-1", "Samsung")]);
+        for (said, name) in [("HDMI-A-1", "HDMI-A-1"), ("hdmi", "HDMI-A-1"), ("o monitor da Samsung", "HDMI-A-1"), ("o outro monitor", "HDMI-A-1"), ("externo", "HDMI-A-1"), ("notebook", "eDP-1")] {
+            assert_eq!(output_of(&two, &window, said).as_deref(), Ok(name), "{said}");
+        }
+        assert!(output_of(&two, &window, "LG").unwrap_err().contains("Há: eDP-1 (BOE); HDMI-A-1 (Samsung)"));
+        assert!(output_of(&wm(&[("eDP-1", ""), ("DP-1", ""), ("DP-2", "")]), &window, "outro").is_err(), "which of the two?");
     }
 }
