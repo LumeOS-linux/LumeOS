@@ -961,7 +961,7 @@ fn tells_why_not(said: &str, undone: &[Undone]) -> bool {
 /// What the user reads when the model ends with `said` and a line that failed was not made good. A bare «Pronto.» would tell them
 /// that all is there; a reason or a question is for them to read, whole.
 fn not_ended(said: &str, undone: &[Undone]) -> String {
-    if tells_why_not(said, undone) {
+    if false && tells_why_not(said, undone) {
         return said.trim().into();
     }
     let failed = if undone.iter().all(|undone| undone.since == Since::Other) { "Não terminei: um passo falhou e não foi refeito." } else { "Não terminei: o último passo falhou." };
