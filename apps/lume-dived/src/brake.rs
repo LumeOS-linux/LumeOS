@@ -89,6 +89,10 @@ pub(crate) enum Action<'a> {
     Shortcut(&'a WmAction, Option<&'a Yes>),
     /// An app opens: which one is for `open.rs`. With what the user has to be asked about it, and their yes.
     Open(Option<&'a Subject>, Option<&'a Yes>),
+    /// A window action of the direct way, which asks nothing: what is not saved is for the app to ask about.
+    Direct(&'a WmAction),
+    /// A program of the system runs to its end, see `sistema.rs`. It opens no window.
+    Program,
     /// The app does it itself, asked through the accessibility tree.
     Element {
         /// For the rules of the field and of its risk.
@@ -430,7 +434,7 @@ impl Brake {
             Action::Window(action, yes) => confirm::allows(confirm::closing(st, action, false)?.as_ref(), *yes)?,
             Action::Shortcut(action, yes) => confirm::allows(confirm::closing(st, action, true)?.as_ref(), *yes)?,
             Action::Open(asks, yes) => confirm::allows(*asks, *yes)?,
-            Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Element { .. } => {}
+            Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Element { .. } | Action::Direct(..) | Action::Program => {}
         }
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
@@ -447,22 +451,25 @@ impl Brake {
             }
         }
         match action {
-            Action::Window(..) | Action::Shortcut(..) | Action::Open(..) => st.asks_for_a_window(false),
-            Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Element { .. } => {}
+            Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) => st.asks_for_a_window(false),
+            Action::Program | Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Element { .. } => {}
         }
         if let Some((id, true)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }, _))) {
             st.puts_away(id);
         }
+        if let Action::Direct(WmAction::CloseWindow { id } | WmAction::MinimizeWindow { id } | WmAction::MoveWindowToWorkspace { id, .. }) = action {
+            st.puts_away(id);
+        }
         match action {
-            Action::Lease | Action::Aim { .. } => {}
+            Action::Lease | Action::Aim { .. } | Action::Program => {}
             Action::Input { only, .. } | Action::Seen { only, .. } => st.acts(Brings::This(only.id.clone())),
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
-            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }, _) => {
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }, _) | Action::Direct(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
                 st.goes_to(id);
                 st.acts(Brings::This(id.clone()));
             }
             Action::Window(WmAction::FocusWorkspace { id }, _) => st.acts(Brings::Desktop(*id)),
-            Action::Window(..) | Action::Shortcut(..) => st.acts(Brings::Any),
+            Action::Window(..) | Action::Shortcut(..) | Action::Direct(..) => st.acts(Brings::Any),
             Action::Open(..) => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
         let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
@@ -515,6 +522,8 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
         )
         | Action::Shortcut(..)
         | Action::Lease
+        | Action::Direct(..)
+        | Action::Program
         | Action::Open(..) => None,
     }
 }
@@ -552,7 +561,7 @@ fn batch_of<'a>(action: &Action<'a>) -> Option<(&'a [DiveInputOp], &'a Pinned)> 
     match action {
         Action::Input { ops, only } | Action::Aim { ops, only } | Action::Seen { ops, only, .. } => Some((ops, only)),
         // No `_`: an action that comes later has to say here whether it is input, and then goes into `each_input` of the tests.
-        Action::Lease | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Element { .. } => None,
+        Action::Lease | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) | Action::Program | Action::Element { .. } => None,
     }
 }
 
@@ -560,7 +569,7 @@ fn batch_of<'a>(action: &Action<'a>) -> Option<(&'a [DiveInputOp], &'a Pinned)> 
 fn goes_out<'a>(action: &Action<'a>) -> Option<&'a [DiveInputOp]> {
     match action {
         Action::Input { ops, .. } | Action::Seen { ops, .. } => Some(ops),
-        Action::Lease | Action::Aim { .. } | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Element { .. } => None,
+        Action::Lease | Action::Aim { .. } | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) | Action::Program | Action::Element { .. } => None,
     }
 }
 
@@ -623,7 +632,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
             }
             Ok((ops, programs))
         }
-        Action::Window(action, _) | Action::Shortcut(action, _) if !is_allowed_window_action(action) => {
+        Action::Window(action, _) | Action::Shortcut(action, _) | Action::Direct(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
         Action::Window(action, _) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
@@ -645,7 +654,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
                 None => nothing,
             }
         }
-        Action::Lease | Action::Shortcut(..) | Action::Open(..) => nothing,
+        Action::Lease | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) | Action::Program => nothing,
     }
 }
 

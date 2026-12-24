@@ -3328,7 +3328,7 @@ async fn window_once(
 }
 
 /// Sends a window action that was let through, for the turn that it was let through in.
-async fn send_admitted(
+pub(crate) async fn send_admitted(
     shared: &Arc<Mutex<SharedState>>,
     epoch: u64,
     admitted: &Admitted,
@@ -9245,7 +9245,7 @@ pub(crate) mod tests {
 
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
     /// answer to a `None`.
-    fn fake_comp_showing(
+    pub(crate) fn fake_comp_showing(
         name: &str,
         acquire: &'static str,
         states: Vec<Option<WmState>>,
@@ -9488,7 +9488,7 @@ pub(crate) mod tests {
     }
 
     /// What reached lume-comp but questions: not its state, nor that a turn began.
-    fn asked_to_act(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+    pub(crate) fn asked_to_act(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
         let only_says = |op: &Value| ["snapshot", "dive_turn", "dive_turn_check", "turn_over", "let_go", "can_act", "can_act_over"].iter().any(|quiet| op == quiet);
         seen.lock().unwrap().iter().filter(|r| !only_says(&r["op"])).cloned().collect()
     }
@@ -16441,7 +16441,7 @@ pub(crate) mod tests {
         panic!("still busy after two seconds: {cmd:?}");
     }
 
-    fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {
+    pub(crate) fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {
         WmWindow {
             id: id.into(),
             app_id: app.into(),
