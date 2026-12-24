@@ -987,16 +987,58 @@ async fn a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text()
         let button = element("Comentar", 80.0, 200.0, false);
         let aim = Aim { point: button.rect.center(), role: button.role, name: button.name.clone(), area: Some(button.rect), window: "1".into(), page: "Conversa".into(), ..Aim::default() };
         spend(&shared, turn, vec![Once::clicked(&aim)], false).await;
-        assert!(shared.lock().await.was_pressed(&aim), "{name}: there is nothing to send yet");
+        assert!(shared.lock().await.was_pressed_for_good(&aim), "{name}: there is nothing to send yet");
         if let Some(window) = writes {
             let on = Page { window: window.into(), ..Page::default() };
             spend(&shared, turn, vec![Once::Text { text: "oi".into(), field: Some("chat".into()), sent: false, on }], false).await;
         }
-        assert_eq!(!shared.lock().await.was_pressed(&aim), goes, "{name}");
+        assert_eq!(!shared.lock().await.was_pressed_for_good(&aim), goes, "{name}");
+        assert!(shared.lock().await.was_pressed(&aim), "{name}: not to give anything the keyboard");
         // now it sent
         shared.lock().await.turn_guard.told.push(sent.clone());
         spend(&shared, turn, vec![Once::clicked(&aim)], false).await;
-        assert!(shared.lock().await.was_pressed(&aim), "{name}: not a third time");
+        assert!(shared.lock().await.was_pressed_for_good(&aim), "{name}: not a third time");
+    }
+}
+
+/// The text is meant for a field, and its place turns out to be that button: pressed for the keyboard, it would send what is
+/// written already.
+#[test] fn neg_325() { crate::actions::NEG.set(325); a_button_that_only_opened_the_field_is_not_pressed_to_type() }
+#[tokio::test]
+async fn a_button_that_only_opened_the_field_is_not_pressed_to_type() {
+    let typing = Typing::into_an(SLOW, "opened-types-in");
+    FIELD.set(None);
+    let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+    scene.elements = vec![Element { id: 8, ..element("Comentar", 80.0, 200.0, false) }];
+    describe_screen(Some(scene.clone()));
+    let button = &scene.elements[0];
+    let mut old = Once::clicked(&Aim {
+        point: button.rect.center(), role: button.role, name: button.name.clone(), area: Some(button.rect), window: "1".into(), page: "Conversa".into(), ..Aim::default()
+    });
+    let Once::Click { on, .. } = &mut old else { panic!() };
+    (on.opened, on.written) = (true, true);
+    typing.shared.lock().await.ran_once.push(old);
+    let reply = typing.does(vec![json!({ "type": "type_text", "text": "outra coisa", "target": "Comentar" })]).await;
+    assert!(typing.sent().is_empty() && reply.error.as_deref().is_some_and(|error| error.contains(REPEATED)), "{:?}", reply.error);
+}
+
+/// A press that comes after a text may have sent it, also where the tree lists no field that holds it.
+#[test] fn neg_326() { crate::actions::NEG.set(326); a_button_that_is_pressed_after_a_text_did_not_only_open_the_field() }
+#[tokio::test]
+async fn a_button_that_is_pressed_after_a_text_did_not_only_open_the_field() {
+    for (sent, opened) in [(false, false), (true, true)] {
+        let (sock, _) = fake_comp(&format!("opened-after-{sent}"), "ok");
+        let shared = acting(&sock);
+        let turn = {
+            let mut st = shared.lock().await;
+            st.turn_guard.told = vec![crate::actions::opened_by(&crate::risk::plain("Comentar"))];
+            st.turns
+        };
+        let button = element("Comentar", 80.0, 200.0, false);
+        let aim = Aim { point: button.rect.center(), role: button.role, name: button.name.clone(), area: Some(button.rect), window: "1".into(), page: "Conversa".into(), ..Aim::default() };
+        let text = |text: &str, sent| Once::Text { text: text.into(), field: None, sent, on: Page { window: "1".into(), ..Page::default() } };
+        spend(&shared, turn, vec![text("ana", sent), Once::clicked(&aim), text("oi", false)], false).await;
+        assert_eq!(!shared.lock().await.was_pressed_for_good(&aim), opened, "a search that went with its Enter waits for nothing: {sent}");
     }
 }
 

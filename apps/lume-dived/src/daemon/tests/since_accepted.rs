@@ -2,7 +2,7 @@
 //! Nothing goes out unless lume-comp heard Esc since the request was taken (`accept.rs`), whoever asked and however it goes out.
 
 use super::*;
-use crate::accept::{NOT_HEARD, REQUEST};
+use crate::accept::{NOT_HEARD, REQUEST, TOO_LATE};
 
 /// One that wants a turn for everything, as outside tests, and what its lume-comp was sent.
 async fn strict(name: &str) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<Value>>>, PathBuf) {
@@ -331,6 +331,8 @@ async fn no_request_is_too_far_behind_to_be_stopped() {
         assert_eq!(said.error.as_deref(), Some(if which <= AHEAD { STOPPED } else { TOO_MANY }), "{which}");
     }
     assert!(carried_out(&seen).is_empty());
+    // what is asked for in the same moment as the stop would be stopped too
+    tokio::time::sleep(Duration::from_millis(5)).await;
     assert!(asks_as(&shared, Peer::Hud, &focus_on("1")).await.ok);
 }
 
@@ -387,10 +389,31 @@ async fn an_old_answer_of_lume_comp_lets_nothing_out() {
     tokio::time::sleep(crate::brake::CLEAR_FOR + Duration::from_millis(20)).await;
     let touched = AtomicBool::new(false);
     let said = late.touch(async { touched.store(true, Ordering::Release) }).await;
-    assert_eq!((said, touched.load(Ordering::Acquire)), (Err(NOT_HEARD.to_string()), false));
+    assert_eq!((said, touched.load(Ordering::Acquire)), (Err(TOO_LATE.to_string()), false));
     // it is not there, and to start it would say so
     let mut nothing = tokio::process::Command::new("/nonexistent/lume-dive");
-    assert_eq!(later.start(&mut nothing).err().as_deref(), Some(NOT_HEARD));
+    assert!(later.is_late());
+    assert_eq!(later.start(&mut nothing).err().as_deref(), Some(TOO_LATE));
+}
+
+/// It is asked once more, for whoever waits for an app has nothing to do with who had the state.
+#[test] fn neg_328() { crate::actions::NEG.set(328); an_app_opens_by_a_second_answer_when_the_first_one_is_old() }
+#[tokio::test]
+async fn an_app_opens_by_a_second_answer_when_the_first_one_is_old() {
+    let (shared, seen, _) = strict("turn-since-again").await;
+    begins(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    let asked = || numbers(&seen, "dive_turn_check").len();
+    let holds = async {
+        // it is logged before the answer goes out
+        while asked() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let _state = shared.lock().await;
+        tokio::time::sleep(crate::brake::CLEAR_FOR + Duration::from_millis(50)).await;
+    };
+    let (opened, ()) = tokio::join!(Box::pin(launch(&shared, epoch, ("/usr/bin/true", None), &[], (None, None), || Ok(()))), holds);
+    assert_eq!((opened, asked()), (Ok(()), 2));
 }
 
 /// The first of two requests was stopped while both waited for the Dive to wake up, and it comes second.
@@ -420,6 +443,7 @@ async fn a_stopped_request_takes_the_place_of_nobody() {
 
 /// The window repeats a stop for the turn that it was meant for, and another one may have begun since.
 #[test] fn neg_311() { crate::actions::NEG.set(311); a_stop_for_one_turn_leaves_the_next_one_alone() }
+#[test] fn neg_327() { crate::actions::NEG.set(327); a_stop_for_one_turn_leaves_the_next_one_alone() }
 #[tokio::test]
 async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
     let (shared, _, _) = strict("turn-since-of").await;
@@ -432,6 +456,13 @@ async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
         assert!(said.ok);
         assert_eq!(shared.lock().await.active_cancel.is_some(), goes_on, "{of_turn}");
     }
+    // told once more when that one is over already, it is of nothing: what comes next goes on
+    let before = shared.lock().await.stops;
+    let line = Beside { asked_ms: None, of_turn: Some(turn) }.line(&ClientRequest::Stop).unwrap() + "\n";
+    let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+    write.write_all(line.as_bytes()).await.unwrap();
+    assert!(serde_json::from_str::<DaemonReply>(&answer(&mut lines).await).unwrap().ok);
+    assert_eq!(shared.lock().await.stops, before);
 }
 
 /// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.

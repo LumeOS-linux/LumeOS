@@ -650,7 +650,16 @@ impl SharedState {
     /// Whether this request clicked there already, on the same page.
     pub(crate) fn was_pressed(&self, aim: &Aim) -> bool {
         let click = Once::clicked(aim);
-        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()) && !old.only_opened_for(&click, |texts| self.texts.len() > texts))
+        if crate::actions::neg(325) { return self.was_pressed_for_good(aim); }
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()))
+    }
+
+    /// The same for a click that is meant for what is there. A button that only opened the field may send the text now, and is
+    /// not pressed to give anything the keyboard.
+    pub(crate) fn was_pressed_for_good(&self, aim: &Aim) -> bool {
+        let click = Once::clicked(aim);
+        let kept = |old: &Once| old.keeps(&click, &aim.window, &aim.page, self.may_send()) && !old.only_opened_for(&click, |texts| self.texts.len() > texts);
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && kept(old))
     }
 
     /// The lease a task has out of the state. One that was stopped since only has what is left of it.
@@ -2234,7 +2243,8 @@ type ClientLines = tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>;
 fn takes_controls(req: &ClientRequest) -> bool {
     use ClientRequest as R;
     match req {
-        // Whatever passes `Brake::admit` takes them, a window and an app as well.
+        // Whatever passes `Brake::admit` takes them, a window and an app as well. A look takes them only for its turn, and ends
+        // with its client all the same.
         R::McpCapture { .. } | R::McpSteps { .. } | R::McpWindowAction { .. } | R::McpOpen { .. } => true,
         // The turn has them, and not the client: it goes on when the client is gone.
         R::Prompt { .. } | R::VoiceStart | R::VoiceToggle => false,
@@ -2807,8 +2817,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let mut st = shared.lock().await;
             let asked = crate::accept::request();
             match asked.as_ref().and_then(|asked| asked.beside.of_turn) {
-                // Of a turn that another one took the place of.
-                Some(turn) if turn != st.turns && !crate::actions::neg(311) => return DaemonReply::ok_status(st.status.clone()),
+                // Of a turn that is over, or that another one took the place of.
+                Some(turn) if turn != st.turns && !crate::actions::neg(311) || !st.turn_open && !crate::actions::neg(327) => return DaemonReply::ok_status(st.status.clone()),
                 // That one again, and nothing that was asked for since.
                 Some(_) => {}
                 None => st.stop_pressed = st.stop_pressed.max(Some(asked.map_or_else(Accepted::now, |asked| asked.at))),
@@ -3203,7 +3213,7 @@ pub(crate) async fn launch(
     (bin, url): (&str, Option<&str>),
     args: &[String],
     (asks, yes): (Option<&Subject>, Option<&Yes>),
-    ready: impl FnOnce() -> Result<(), String>,
+    ready: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let present = if bin.contains('/') { std::path::Path::new(bin).is_file() } else { command_exists(bin) };
     if !present {
@@ -3218,21 +3228,29 @@ pub(crate) async fn launch(
     };
     let admitted = in_task(epoch, Brake::admit(shared, &Action::Open(asks, yes))).await?;
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let clear = admitted.clear().await;
-    let clear = match ready().and(clear) {
-        Ok(clear) => clear,
-        Err(why) => {
-            // No window is on its way: the next one that comes is the user's.
-            let mut st = shared.lock().await;
-            st.front.opening = opening;
-            st.did_not_act(last_act);
-            return Err(why);
+    let mut asks_again = true;
+    let (mut st, clear) = loop {
+        let clear = admitted.clear().await;
+        let clear = match ready().and(clear) {
+            Ok(clear) => clear,
+            Err(why) => {
+                // No window is on its way: the next one that comes is the user's.
+                let mut st = shared.lock().await;
+                st.front.opening = opening;
+                st.did_not_act(last_act);
+                return Err(why);
+            }
+        };
+        let st = shared.lock().await;
+        // Somebody else had the state for too long.
+        if clear.is_late() && !crate::actions::neg(328) && std::mem::take(&mut asks_again) {
+            continue;
         }
+        break (st, clear);
     };
     // It either started or did not, with nothing to wait for in between.
     let started = {
         // Counted under the same lock: a stop between the two would take it for a request that did nothing.
-        let mut st = shared.lock().await;
         st.opens(bin, url);
         let started = clear.start(&mut cmd);
         match &started {
@@ -3250,7 +3268,7 @@ pub(crate) async fn launch(
     };
     match started {
         Ok(_child) => Ok(()),
-        Err(err) if err == STOPPED || err == crate::accept::NOT_HEARD => Err(err),
+        Err(err) if err == STOPPED || err == crate::accept::TOO_LATE => Err(err),
         Err(err) => Err(format!("failed to launch '{bin}': {err}")),
     }
 }
@@ -4458,6 +4476,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (confirm::PAGE_SILENT, "a página não disse de que site é"),
     (confirm::TAKEN_BACK, INTERRUPTED),
     (crate::accept::NOT_HEARD, crate::accept::NOT_HEARD_PT),
+    (crate::accept::TOO_LATE, crate::accept::TOO_LATE_PT),
     (confirm::ASKING, "ainda espero a sua resposta de outra pergunta"),
     (confirm::CHANGED, "a tela mudou depois do seu sim"),
     (confirm::MENU_CLOSED, "o menu fechou enquanto o Dive perguntava"),
@@ -6280,7 +6299,9 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
             *unsure = doubtful;
             // One of them is of each press that only opened. Whatever is left over may have sent.
             let kept = st.ran_once.iter().filter(|old| matches!(old, Once::Click { names: here, on, .. } if on.opened && here.iter().any(|name| names.contains(name)))).count();
-            on.opened = crate::actions::times_it_only_opened(&st.turn_guard.told, names) > kept;
+            // With a text of before in the window it may have sent that, from a field that nobody lists.
+            let waits = st.ran_once.iter().any(|old| matches!(old, Once::Text { sent: false, on: there, .. } if !there.is_not_in(&on.window)));
+            on.opened = (!waits || crate::actions::neg(326)) && crate::actions::times_it_only_opened(&st.turn_guard.told, names) > kept;
             on.texts = st.texts.len();
         }
         if let Once::Text { text, on: here, .. } = &once
@@ -16303,7 +16324,7 @@ sys.stdin.read()
         let broken = broken.to_str().unwrap();
         for (bin, ready) in [("/usr/bin/true", Err("the file changed".to_string())), (broken, Ok(()))] {
             let before = shared.lock().await.sent();
-            assert!(launch(&shared, epoch, (bin, None), &[], (None, None), || ready).await.is_err(), "{bin}");
+            assert!(launch(&shared, epoch, (bin, None), &[], (None, None), || ready.clone()).await.is_err(), "{bin}");
             let st = shared.lock().await;
             assert!(st.front.acted.is_none() && st.front.opening.is_none() && st.sent() == before, "{bin}: {:?}", st.front.opening);
         }
