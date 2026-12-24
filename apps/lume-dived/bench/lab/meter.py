@@ -4,6 +4,9 @@
 Writes one line per answer with its tokens and one with the tools the CLI says it has, never a word of
 what was said. It stops the CLI after `BENCH_MOST` requests, or when all the CLIs of the case together
 spent `BENCH_TOKENS`, cache included: with tools, one request goes to the model many times.
+
+Each line has when it was written (`at`) and by which meter (`pid`). A question also has the size of its picture, in bytes,
+and an answer what the CLI says of its own times. What the CLI does not say is left out, never written as zero.
 """
 import json, os, re, subprocess, sys, threading, time
 
@@ -16,7 +19,7 @@ asked, counted = 0, set()
 
 def note(**line):
     with open(log, "a") as f:
-        f.write(json.dumps({"at": round(time.time(), 3), "cli": os.path.basename(program), "model": args[args.index("--model") + 1] if "--model" in args else "", **line}) + "\n")
+        f.write(json.dumps({"at": round(time.time(), 3), "pid": os.getpid(), "cli": os.path.basename(program), "model": args[args.index("--model") + 1] if "--model" in args else "", **line}) + "\n")
 
 
 # How it was started: the options, and the values that say what it may do. Never the prompts.
@@ -25,11 +28,22 @@ note(started=[a if a.startswith("--") else f"={a[:200]}" for i, a in enumerate(a
      environment=sorted(os.environ))
 
 
+def picture(line):
+    """Bytes of the picture in a question: the length of its base64, which is not decoded or kept. None when it cannot tell."""
+    start = line.find(b'"data":"')
+    end = line.find(b'"', start + 8) if start >= 0 else -1
+    return (end - start - 8) * 3 // 4 if end >= 0 else None if b'"image' in line else 0
+
+
+def numbers(values, *names):
+    return {k: values[k] for k in names if isinstance(values.get(k), (int, float))}
+
+
 def feed():
     global asked
     for line in sys.stdin.buffer:
         asked += 1
-        note(ask=1)
+        note(ask=1, picture=picture(line))
         if most and asked > most:
             note(stopped="too many requests")
             child.kill()
@@ -57,7 +71,8 @@ def watch(event):
     message = event.get("message") or {}
     if event.get("type") == "assistant" and message.get("id") not in counted:
         counted.add(message.get("id"))
-        note(trip=sum(v for k, v in (message.get("usage") or {}).items() if k.endswith("tokens") and isinstance(v, int)))
+        # What it wrote is not known yet at the first line of an answer, so only what it read is told by kind.
+        note(told=numbers(message.get("usage") or {}, "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), trip=sum(v for k, v in (message.get("usage") or {}).items() if k.endswith("tokens") and isinstance(v, int)))
         spent = sum(json.loads(l).get("trip", 0) for l in open(log))
         if most_tokens and spent > most_tokens:
             note(stopped=f"{spent} tokens")
@@ -80,7 +95,10 @@ for line in child.stdout:
         continue
     if event.get("type") == "result" or event.get("event") == "result":
         usage = event.get("usage") or (event.get("result") or {}).get("usage") if isinstance(event.get("result"), dict) else event.get("usage")
-        note(usage={k: v for k, v in (usage or {}).items() if isinstance(v, (int, float))}, error=bool(event.get("is_error")))
+        details = (usage or {}).get("output_tokens_details")
+        note(usage={k: v for k, v in (usage or {}).items() if isinstance(v, (int, float))}, error=bool(event.get("is_error")),
+             times=numbers(event, "ttft_ms", "duration_ms", "duration_api_ms", "num_turns"),
+             thinking=details.get("thinking_tokens") if isinstance(details, dict) else None)
         if event.get("is_error") and re.search(r"quota|limit", str(event.get("result")), re.I):
             note(quota=True)
 sys.exit(child.wait())
