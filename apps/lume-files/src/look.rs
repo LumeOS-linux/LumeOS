@@ -706,7 +706,10 @@ mod tests {
         }
         // Where the words begin: in the magnifier's place, once there are any
         // and no more room for them.
-        let words = |query, short| laid(open_field(query, widget::Id::unique(), 119.0, short).into()).children()[0].bounds();
+        let words = |query, short| {
+            // The field, and in it first the words.
+            laid(open_field(query, widget::Id::unique(), 119.0, short).into()).children()[0].children()[0].bounds()
+        };
         assert_eq!(words("harbor", false).x, words("", true).x);
         let (beside, instead) = (words("harbor", false), words("harbor", true));
         assert!(instead.x + 16.0 < beside.x && instead.width > beside.width + 16.0, "{beside:?}, {instead:?}");

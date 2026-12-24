@@ -76,3 +76,18 @@ fn the_tests_see_nothing_of_the_session() {
     assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
     assert!(gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).is_err());
 }
+
+/// Whether this is `test` in a process of its own; if not, it is run in one, and
+/// is as it was there. For those that change the size of the letters, which is
+/// of the process: the others are measuring theirs.
+pub fn alone(test: &str) -> bool {
+    const KEY: &str = "LUME_FILES_TEST_ALONE";
+    if std::env::var_os(KEY).is_some() {
+        return true;
+    }
+    let exe = std::env::current_exe().expect("this one");
+    let ran = std::process::Command::new(exe).args(["--exact", test, "--nocapture"]).env(KEY, "1").output().expect("it runs");
+    let said = [ran.stdout, ran.stderr].map(|s| String::from_utf8_lossy(&s).into_owned()).concat();
+    assert!(ran.status.success() && said.contains("1 passed"), "{test}, alone:\n{said}");
+    false
+}

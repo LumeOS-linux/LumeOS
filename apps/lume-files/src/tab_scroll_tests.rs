@@ -1076,6 +1076,9 @@ fn say_long(sim: &mut Sim) {
 /// is called ends before what is told of it.
 #[test]
 fn names_are_read_in_a_narrow_window() {
+    if !crate::test_home::alone("tab_scroll_tests::names_are_read_in_a_narrow_window") {
+        return;
+    }
     /// The words of the page, and where they are.
     #[derive(Default)]
     struct Words(Vec<(String, Rectangle)>);
