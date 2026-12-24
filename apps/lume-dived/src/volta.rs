@@ -88,6 +88,8 @@ impl Click {
 pub(crate) struct Volta {
     place: Place,
     scene: Option<Arc<Scene>>,
+    /// The name of what the next click is for, when the page was scrolled to show it: the list has something else at that point.
+    shown: Option<String>,
     /// How many acts since the last picture but one may lead somewhere, and the last of them when it is a click.
     leads: usize,
     last: Option<Click>,
@@ -140,7 +142,7 @@ impl Volta {
             }
         }
         if did == Did::Scroll {
-            self.rolled();
+            self.scene = None;
         }
         if matches!(did, Did::Scroll | Did::Work | Did::Leads) {
             // Another thing may be there now.
@@ -148,10 +150,11 @@ impl Volta {
         }
     }
 
-    /// The page was scrolled, which may be by the Dive itself, to show a button. What it listed is somewhere else now, so it gives no
-    /// point its name. Only a scroll that the model asks for tells that it means to stay there, or that it looks for something else.
-    pub(crate) fn rolled(&mut self) {
+    /// The Dive itself scrolled the page, to show the element `name` for the click that comes next. What the page listed is somewhere
+    /// else now. Unlike a scroll that the model asks for, it does not tell that the model means to stay or looks for something else.
+    pub(crate) fn rolled(&mut self, name: &str) {
         self.scene = None;
+        self.shown = Some(crate::router::normalize_pt(name)).filter(|name| !name.trim().is_empty());
     }
 
     fn led(&mut self, click: Option<Click>) {
@@ -164,12 +167,13 @@ impl Volta {
 
     /// Before a click at `at`, a point of the screen, with the windows as they are. `Err`: it is not to go out, and why.
     pub(crate) fn click(&mut self, wm: &WmState, at: (f64, f64), button: DiveMouseButton) -> Result<(), String> {
+        let shown = self.shown.take();
         if button != DiveMouseButton::Left {
             return Ok(());
         }
         let now = Place::of(wm);
         self.comes_back(&now);
-        let name = self.name(at);
+        let name = shown.or_else(|| self.name(at));
         if goes_back(wm, at, name.as_deref()) {
             self.does(Did::Back);
             return Ok(());
@@ -352,20 +356,23 @@ mod tests {
         assert!(volta.click(&page, AD, LEFT).is_err(), "it was a click like any other");
     }
 
-    /// The button is covered each time, so the Dive scrolls before the click each time, also on its way back.
+    /// The button is covered each time, so the Dive scrolls before each click, and brings it to about the same point as any other.
     #[test]
     fn a_wrong_click_is_known_again_after_the_dive_scrolled_for_it() {
         let (mut volta, page, offer) = (Volta::default(), wm("1", "Corrida"), wm("1", "Oferta"));
+        let goes = |volta: &mut Volta, name: &str| {
+            volta.rolled(name);
+            volta.click(&page, AD, LEFT)
+        };
         volta.sees(&page, None);
-        volta.rolled();
-        volta.click(&page, AD, LEFT).unwrap();
+        goes(&mut volta, "Patrocinado").unwrap();
         volta.sees(&offer, None);
-        volta.does(Did::Back);
-        volta.rolled();
+        // back by a button that was out of view as well
+        volta.rolled("Voltar");
+        volta.click(&offer, (400.0, 500.0), LEFT).unwrap();
         volta.sees(&page, None);
-        volta.rolled();
-        assert!(volta.click(&page, AD, LEFT).is_err());
-        volta.rolled();
-        volta.click(&page, AD, LEFT).unwrap();
+        goes(&mut volta, "Praticar").unwrap();
+        assert!(goes(&mut volta, "Patrocinado").is_err());
+        goes(&mut volta, "Patrocinado").unwrap();
     }
 }

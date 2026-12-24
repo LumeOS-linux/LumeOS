@@ -1216,7 +1216,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             Ok::<_, String>(())
         };
         let first = look().await?;
-        let Some(what) = first.under else { return Ok((first.at, first.scrolled)) };
+        let Some(what) = first.under else { return Ok((first.at, first.scrolled, &element.name)) };
         // A bar or an advertisement that stays at the edge of the window is not in the middle of it.
         let turn = { crate::actions::to_the_middle(&shared.lock().await.wm_state, first.at) }.filter(|_| element.page.is_some());
         let Some((middle, by)) = turn else { return Err(format!("it is covered by {what:?}")) };
@@ -1236,7 +1236,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             }
         }
         match now.under {
-            None => Ok((now.at, first.scrolled || now.scrolled || !stayed(now.at))),
+            None => Ok((now.at, first.scrolled || now.scrolled || !stayed(now.at), &element.name)),
             Some(what) => Err(format!("it is covered by {what:?}, also after the page was scrolled: close that first, or press the key that the page shows for it")),
         }
     };
@@ -1255,10 +1255,10 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
         Act::PressItem { item: n } | Act::FocusItem { item: n } => {
             // Whatever it says, nothing was pressed yet.
-            let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            let (at, scrolled, name) = item(*n).await.inspect_err(|_| this.untouched = true)?;
             if scrolled {
                 this.scrolled = true;
-                hands.volta.rolled();
+                hands.volta.rolled(name);
             }
             hands.click(shared, at, DiveMouseButton::Left, 1).await
         }
@@ -1274,10 +1274,10 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
         Act::TypeItem { item: n, text, wpm } => {
             // Whatever it says, nothing was pressed yet.
-            let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            let (at, scrolled, name) = item(*n).await.inspect_err(|_| this.untouched = true)?;
             if scrolled {
                 this.scrolled = true;
-                hands.volta.rolled();
+                hands.volta.rolled(name);
             }
             hands.click(shared, at, DiveMouseButton::Left, 1).await.inspect_err(|why| this.untouched = surely_nothing(why))?;
             tokio::time::sleep(Duration::from_millis(80)).await;
