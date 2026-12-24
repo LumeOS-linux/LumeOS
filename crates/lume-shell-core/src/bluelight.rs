@@ -503,6 +503,7 @@ mod tests {
                 schedule_enabled: true,
                 on_time: "20:30".into(),
                 off_time: "06:15".into(),
+                ..State::default()
             }
         );
 
@@ -528,6 +529,7 @@ mod tests {
                 schedule_enabled: true,
                 on_time: "20:30".into(),
                 off_time: "06:15".into(),
+                ..State::default()
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -587,6 +589,7 @@ mod tests {
             schedule_enabled: true,
             on_time: "21:00".into(),
             off_time: "07:00".into(),
+            ..State::default()
         };
         assert_eq!(effective_temperature(&scheduled, 22 * 60), Some(4150));
         assert_eq!(effective_temperature(&scheduled, 3 * 60), Some(4150));
