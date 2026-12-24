@@ -4,7 +4,8 @@
 use super::*;
 use crate::accept::{NOT_HEARD, REQUEST, TOO_LATE};
 
-/// One that wants a turn for everything, as outside tests, and what its lume-comp was sent.
+/// One that wants a turn for everything, as outside tests, and what its lume-comp was sent. That one listens for Esc only when
+/// `name` begins with "turn-": see `fake_comp_showing`.
 async fn strict(name: &str) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<Value>>>, PathBuf) {
     let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
     let shared = acting(&sock);
@@ -495,7 +496,7 @@ async fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
         fs::write(home.join("Documents").join(folder).join("ata.pdf"), "%PDF").unwrap();
     }
     HOME.set(Some(home.clone()));
-    let (shared, _, _) = strict("esc-and-name").await;
+    let (shared, _, _) = strict("turn-esc-and-name").await;
     let mut events = shared.lock().await.events_tx.subscribe();
     let mut ends = async |prompt: &str| {
         let taken = asked(Accepted::now(), shared.lock().await.stops, Beside::default());
@@ -526,7 +527,7 @@ async fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
 /// lume-comp may tell of Esc for the turn that ended with a question when the next request has begun. That one goes on.
 #[tokio::test]
 async fn esc_twice_on_a_question_does_not_stop_the_request_after_it() {
-    let (shared, _, _) = strict("esc-late-name").await;
+    let (shared, _, _) = strict("turn-esc-late-name").await;
     let old = begins(&shared).await;
     {
         let mut st = shared.lock().await;

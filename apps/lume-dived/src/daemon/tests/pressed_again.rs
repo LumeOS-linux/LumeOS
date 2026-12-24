@@ -49,6 +49,9 @@ fn presses(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<(f64, f64)> {
     ops.filter(|op| op["type"] == "pointer_click").map(|op| (op["x"].as_f64().unwrap(), op["y"].as_f64().unwrap())).collect()
 }
 
+/// How long the app of a scene called "slow" takes to tell what has the keyboard.
+const SLOW_APP: Duration = Duration::from_millis(150);
+
 /// Each step is an answer of the model of its own. The page after n clicks is the n-th, and then the last one.
 async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> (Vec<(f64, f64)>, String) {
     let (seen, said, _) = follows(name, prompt, pages, steps).await;
@@ -74,16 +77,22 @@ async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) ->
     shows(&pages[0]);
     WORDS.set(Some(Box::new(|| vec![says("Loja", false)])));
     let log = Arc::clone(&seen);
-    let (gone, back) = (name.starts_with("gone"), name.starts_with("back"));
+    let (gone, back, slow) = (name.starts_with("gone"), name.starts_with("back"), name.contains("slow"));
+    // The page after a Tab is the one where the next field has the keyboard.
+    let tabs = name == "back-tab" || name == "back-keys";
     FIELD.set(Some(Box::new(move || Some(texts(&log).pop().filter(|_| !gone).unwrap_or_default()))));
     let log = Arc::clone(&seen);
     let turns = tokio::spawn(async move {
         let mut at = 0;
         loop {
-            let enters = log.lock().unwrap().iter().filter(|r| back && r["ops"].to_string().contains("Return")).count();
+            let turns = |r: &&Value| { let ops = r["ops"].to_string(); back && ops.contains("Return") || tabs && ops.contains("Tab") };
+            let enters = log.lock().unwrap().iter().filter(turns).count();
             let now = (presses(&log).len() + enters).min(pages.len() - 1);
             if now != at {
                 at = now;
+                if slow {
+                    tokio::time::sleep(SLOW_APP).await;
+                }
                 shows(&pages[at]);
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -310,6 +319,29 @@ async fn a_text_belongs_to_the_field_it_was_typed_in() {
     }
 }
 
+/// The app is busy: right after the click it still says that the search has the keyboard, and the text was taken for one of the
+/// search. The next one, for the message, was then another one, and the message went out twice.
+#[tokio::test]
+async fn a_text_after_a_click_is_for_that_field_also_in_a_slow_app() {
+    let page = |search, message, more: &[(&'static str, &'static str, f64, f64)]| ("Conversa", [&[(search, "Buscar", 200.0, 100.0), (message, "Mensagem", 200.0, 200.0)][..], more].concat());
+    let sent = [("button", "Apagar mensagem", 300.0, 300.0)];
+    let place = |x: f64| json!({ "type": "type_text", "x": x, "y": 210.0, "text": "bom dia", "submit": true });
+    let write = json!({ "type": "type_text", "text": "bom dia", "submit": true });
+    // it tells late, or it never tells: the search keeps the keyboard as far as anybody can see, and only by its name does the
+    // message get a text
+    for (name, first, again, stuck) in [
+        ("own-place", place(220.0), place(230.0), 0),
+        ("click", json!([point(220.0, 210.0), write]), json!([point(230.0, 210.0), write]), 0),
+        ("named", json!([point(220.0, 210.0), write]), json!([target("Mensagem"), write]), 1),
+    ] {
+        for (tells, clicked, times) in [("slow", page("text", "entry", &[]), 1), ("stuck", page("entry", "text", &[]), stuck)] {
+            let pages = vec![page("entry", "text", &[]), clicked, page("entry", "text", &sent)];
+            let (seen, said, _) = follows(&format!("back-{tells}-{name}"), "manda bom dia", pages, &[first.clone(), again.clone()]).await;
+            assert_eq!(texts(&seen).len(), times, "{tells}, {name}: {said}");
+        }
+    }
+}
+
 /// C1: the page gives the keyboard back to its search once the message is sent. The same batch again is for the field that
 /// it clicks, and not for the one that has the keyboard when it is planned.
 #[tokio::test]
@@ -332,7 +364,7 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
     let tab = json!({ "type": "key", "key": "Tab" });
     // asked for otherwise the second time, or the screen that is the same holds it back already
     let batches = [json!([target("Buscar"), tab, write(true)]), json!([point(220.0, 110.0), tab, write(true)])];
-    let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
+    let pages = vec![page("entry", "text", &[]), page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
     let (seen, said, _) = follows("back-tab", "manda bom dia", pages, &batches).await;
     assert_eq!(texts(&seen).len(), 1, "{said}");
     // the text says itself where it goes, by its place
@@ -343,7 +375,7 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
     // a key after a key counts by the click: the focus that the plan was made with is no answer
     let form = |search, code, more: &[(&'static str, &'static str, f64, f64)]| ("Pagamento", [&[(search, "Buscar", 200.0, 100.0), (code, "CVV", 200.0, 200.0)][..], more].concat());
     let batches = [json!([target("CVV"), tab, enter]), json!([point(220.0, 210.0), tab, enter])];
-    let pages = vec![form("text", "entry", &[]), form("text", "entry", &[]), form("entry", "text", &sent)];
+    let pages = vec![form("text", "entry", &[]), form("text", "entry", &[]), form("entry", "text", &[]), form("entry", "text", &sent)];
     let (seen, said, _) = follows("back-keys", "paga com este cartão", pages, &batches).await;
     assert_eq!(seen.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("Return")).count(), 1, "{said}");
     // another field is still another one

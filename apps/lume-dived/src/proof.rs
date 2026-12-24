@@ -430,7 +430,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 54] = [
+    const ABOUT_THE_WAY: [&str; 55] = [
         crate::actions::PAGE_SILENT,
         crate::actions::NOT_TO_TYPE,
         // the step as the model wrote it
@@ -463,6 +463,7 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "no text field has the keyboard, so ",
         "refused: a click or a key before it in the same batch may move the keyboard",
         "the window did not say in time which field has the keyboard",
+        crate::actions::TAB_UNSEEN,
         "what is typed here cannot be read back",
         "a line break here is an Enter",
         "refused: what erases the picture goes alone",
