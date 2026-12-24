@@ -6460,7 +6460,9 @@ pub(crate) mod tests {
         /// Runs `test` in a process of its own, on a desktop with `desk` on it.
         fn on<F: Future<Output = ()>>(name: &str, desk: Desk, test: impl FnOnce(Arc<Mutex<SharedState>>, Shared) -> F) {
             let Some(dir) = std::env::var_os(FAKE_BUS).map(PathBuf::from) else {
-                let dir = std::env::temp_dir().join(format!("lume-desk-{}-{name}", std::process::id()));
+                // By a number, and not by the name of the test: a socket in it may have 107 letters, all of its path counted.
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let dir = std::env::temp_dir().join(format!("lume-desk-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
                 std::fs::create_dir_all(&dir).unwrap();
                 let module = module_path!().split_once("::").unwrap().1;
                 // One that hangs would keep the machine from everyone else.
