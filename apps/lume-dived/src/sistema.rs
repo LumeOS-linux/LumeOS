@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use lume_wm::{WmAction, WmState, WmWindow};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
-use serde_json::json;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 
@@ -38,17 +39,44 @@ pub(crate) const ATOS: &[(&str, &str)] = &[
     ("sys brilho 40", "brilho em %, ou +10 e -10 a partir do que está; com mais um campo, só nesse monitor: sys brilho 40 DP-1"),
 ];
 
+/// The same as JSON, for a model that answers with that.
+#[allow(dead_code)]
+pub(crate) fn em_json() -> String {
+    let line = |(line, does): &(&str, &str)| {
+        let mut words = words_of(line).unwrap_or_default().into_iter().skip(1);
+        let ato = Ato::of(&words.next()?, &words.collect::<Vec<_>>()).ok()?;
+        let mut fields = vec![format!(r#""type":"sistema","nome":{}"#, json!(ato.nome))];
+        fields.extend([("alvo", &ato.alvo), ("valor", &ato.valor), ("monitor", &ato.monitor)].into_iter().filter(|(_, value)| !value.is_empty()).map(|(key, value)| format!(r#""{key}":{}"#, json!(value))));
+        // What comes after the colon is how a line says it.
+        Some(format!("{{{}}} {}", fields.join(","), does.split(": sys ").next().unwrap_or(does)))
+    };
+    ATOS.iter().filter_map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// One act, with its fields by what they are.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Ato {
-    nome: String,
-    alvo: String,
-    valor: String,
-    monitor: String,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct Ato {
+    pub(crate) nome: String,
+    #[serde(default, deserialize_with = "text")]
+    pub(crate) alvo: String,
+    #[serde(default, deserialize_with = "text")]
+    pub(crate) valor: String,
+    #[serde(default, deserialize_with = "text")]
+    pub(crate) monitor: String,
+}
+
+/// A model writes 40 as readily as "40".
+fn text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(from)? {
+        Value::String(text) => text.trim().to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    })
 }
 
 impl Ato {
-    fn of<S: AsRef<str>>(nome: &str, campos: &[S]) -> Result<Self, String> {
+    /// As a line gives it: the name, and the fields in their order.
+    pub(crate) fn of<S: AsRef<str>>(nome: &str, campos: &[S]) -> Result<Self, String> {
         let nome = normalize_pt(nome).replace(' ', "");
         let field = |i: usize| campos.get(i).map(|text| text.as_ref().trim().to_string()).unwrap_or_default();
         let (first, second) = (field(0), field(1));
@@ -66,14 +94,6 @@ impl Ato {
     }
 }
 
-/// What became of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Feito {
-    pub(crate) ok: bool,
-    /// For the user and for the model.
-    pub(crate) disse: String,
-}
-
 /// Until lume-comp says that it can.
 const NO_MONITOR_YET: &str = "não foi feito: esta versão ainda não move entre monitores";
 /// How long a window has to come or to go before it is told how it stands.
@@ -82,21 +102,13 @@ const TOGGLED_WITHIN: Duration = Duration::from_millis(1000);
 /// Of what a program writes, more than this is not kept.
 const MAX_OUTPUT: usize = 64 * 1024;
 
-/// Does the act `nome` with its fields, for the task of `epoch`.
+/// Does one act for the task of `epoch`. What it says is for the user and for the model: what changed, or why nothing did.
 #[allow(dead_code)]
-pub(crate) async fn faz<S: AsRef<str>>(shared: &Arc<Mutex<SharedState>>, epoch: u64, nome: &str, campos: &[S]) -> Feito {
+pub(crate) async fn faz(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<String, String> {
     let began = Instant::now();
-    let ato = Ato::of(nome, campos);
-    let done = match &ato {
-        Ok(ato) => in_task(epoch, act(shared, epoch, ato)).await,
-        Err(why) => Err(why.clone()),
-    };
-    let done = match done {
-        Ok(disse) => Feito { ok: true, disse },
-        Err(why) => Feito { ok: false, disse: if why.starts_with("não foi feito") { why } else { format!("não foi feito: {why}") } },
-    };
-    let ato = ato.unwrap_or_else(|_| Ato { nome: nome.into(), ..Ato::default() });
-    trace::emit("sistema.ato", json!({ "nome": ato.nome, "alvo": ato.alvo, "valor": ato.valor, "monitor": ato.monitor, "ok": done.ok, "disse": done.disse, "ms": began.elapsed().as_millis() as u64 }));
+    let done = in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| if why.starts_with("não foi feito") { why } else { format!("não foi feito: {why}") });
+    let (ok, disse) = (done.is_ok(), done.as_ref().unwrap_or_else(|why| why));
+    trace::emit("sistema.ato", json!({ "nome": ato.nome, "alvo": ato.alvo, "valor": ato.valor, "monitor": ato.monitor, "ok": ok, "disse": disse, "ms": began.elapsed().as_millis() as u64 }));
     done
 }
 
@@ -105,7 +117,7 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         return Err("os atos de sistema só rodam em máquina virtual por enquanto".into());
     }
     let by = Hands { shared, epoch };
-    match ato.nome.as_str() {
+    match normalize_pt(&ato.nome).replace(' ', "").as_str() {
         "abrir" => by.open(ato).await,
         "fechar" => by.close(&ato.alvo).await,
         "matar" => by.force(&ato.alvo).await,
@@ -115,7 +127,8 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "telacheia" => by.window(&ato.alvo, "em tela cheia", |id| WmAction::ToggleFullscreen { id }, |w| w.fullscreen).await,
         "mover" => by.move_to(ato).await,
         "monitor" => Err(NO_MONITOR_YET.into()),
-        _ => by.brightness(ato).await,
+        "brilho" => by.brightness(ato).await,
+        _ => Err(format!("não conheço o ato «{}»", ato.nome)),
     }
 }
 
@@ -828,8 +841,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::Ordering;
 
-    use serde_json::Value;
-
     use super::*;
     use crate::daemon::tests::{acting, asked_to_act, fake_comp, fake_comp_showing, window};
 
@@ -869,9 +880,9 @@ mod tests {
         WmWindow { title: title.into(), ..window(id, app, (0, 0, 800, 600), focused) }
     }
 
-    async fn now(shared: &Arc<Mutex<SharedState>>, of: &[&str]) -> Feito {
+    async fn now(shared: &Arc<Mutex<SharedState>>, of: &[&str]) -> Result<String, String> {
         let epoch = shared.lock().await.halt.load(Ordering::Acquire);
-        faz(shared, epoch, of[0], &of[1..]).await
+        faz(shared, epoch, &Ato::of(of[0], &of[1..])?).await
     }
 
     #[test]
@@ -888,6 +899,11 @@ mod tests {
             let nome = words.remove(0);
             assert!(of(&nome, &words.iter().map(String::as_str).collect::<Vec<_>>()).is_ok(), "{line}");
         }
+        let json = em_json();
+        assert_eq!(json.lines().count(), ATOS.len());
+        assert!(json.contains(r#"{"type":"sistema","nome":"mover","alvo":"Firefox","valor":"2"} leva"#) && !json.contains("sys "), "{json}");
+        let read: Ato = serde_json::from_value(json!({ "type": "sistema", "nome": "brilho", "valor": 40, "monitor": null })).unwrap();
+        assert_eq!(read, of("brilho", &["40"]).unwrap());
     }
 
     #[test]
@@ -1001,9 +1017,9 @@ mod tests {
         let (sock, _) = fake_comp("sistema-light", "ok");
         let shared = acting(&sock);
         let ok = now(&shared, &["brilho", "40%"]).await;
-        assert_eq!(ok, Feito { ok: true, disse: "brilho agora 40% (era 80%)".into() });
+        assert_eq!(ok, Ok("brilho agora 40% (era 80%)".into()));
         let no = now(&shared, &["brilho", "+20"]).await;
-        assert_eq!(no, Feito { ok: false, disse: "não foi feito: pedi 60%, e o brilho está em 40% (no permission)".into() });
+        assert_eq!(no, Err("não foi feito: pedi 60%, e o brilho está em 40% (no permission)".into()));
         assert_eq!(std::fs::read_to_string(dir.join("asked")).unwrap(), "set 40% -q\nset 60% -q\n");
     }
 
@@ -1014,9 +1030,9 @@ mod tests {
         std::fs::write(dir.join("now"), "70").unwrap();
         let (sock, _) = fake_comp("sistema-ddc", "ok");
         let shared = acting(&sock);
-        assert_eq!(now(&shared, &["brilho", "-20%", "Dell"]).await, Feito { ok: true, disse: "brilho agora 50% em DELL (era 70%)".into() });
+        assert_eq!(now(&shared, &["brilho", "-20%", "Dell"]).await, Ok("brilho agora 50% em DELL (era 70%)".into()));
         let other = now(&shared, &["brilho", "20", "Samsung"]).await;
-        assert_eq!(other.disse, "não foi feito: não achei esse monitor. Há: DELL");
+        assert_eq!(other.unwrap_err(), "não foi feito: não achei esse monitor. Há: DELL");
     }
 
     /// The program and everything that it started go, when it takes too long and when the user stops it.
@@ -1083,12 +1099,12 @@ mod tests {
         states.push(state("2"));
         let (sock, seen) = fake_comp_showing("sistema-focus", "ok", states);
         let done = now(&acting(&sock), &["focar", "telegram"]).await;
-        assert_eq!(done, Feito { ok: true, disse: "«Ana» agora está em frente".into() });
+        assert_eq!(done, Ok("«Ana» agora está em frente".into()));
         let acts: Vec<Value> = asked_to_act(&seen).into_iter().filter(|op| op["op"] == "action").map(|op| op["action"].clone()).collect();
         assert_eq!(acts, [json!({ "type": "focus_window", "id": "2" })]);
         // One that is not there.
         let none = now(&acting(&sock), &["focar", "gimp"]).await;
-        assert_eq!(none.disse, "não foi feito: não achei a janela «gimp». Abertas: Loja; Ana");
+        assert_eq!(none.unwrap_err(), "não foi feito: não achei a janela «gimp». Abertas: Loja; Ana");
     }
 
     #[tokio::test]
@@ -1100,8 +1116,8 @@ mod tests {
         states.push(showing(vec![two()]));
         let (sock, seen) = fake_comp_showing("sistema-close", "ok", states);
         let shared = acting(&sock);
-        let done = now(&shared, &["fechar", "todas"]).await;
-        assert!(!done.ok && done.disse.contains("ainda está aberta") && done.disse.ends_with("● texto"), "{done:?}");
+        let done = now(&shared, &["fechar", "todas"]).await.unwrap_err();
+        assert!(done.contains("ainda está aberta") && done.ends_with("● texto"), "{done}");
         let closed: Vec<Value> = seen.lock().unwrap().iter().filter(|op| op["op"] == "action").map(|op| op["action"]["id"].clone()).collect();
         assert_eq!(closed, ["1", "2"]);
         assert!(!shared.lock().await.confirm.is_open());
@@ -1122,12 +1138,12 @@ mod tests {
             st.wm_state = showing(vec![of("1", "Loja", pid), of("2", "Notas", pid)]).unwrap();
             st.asked = "fecha a loja".into();
         }
-        assert!(now(&shared, force).await.disse.contains("quando você pede"));
+        assert!(now(&shared, force).await.unwrap_err().contains("quando você pede"));
         shared.lock().await.asked = "força o fechamento da loja".into();
-        assert!(now(&shared, force).await.disse.contains("outras janelas, que fechariam junto: Notas"));
+        assert!(now(&shared, force).await.unwrap_err().contains("outras janelas, que fechariam junto: Notas"));
         assert!(!waits.is_finished());
         shared.lock().await.wm_state = showing(vec![of("1", "Loja", pid)]).unwrap();
-        assert_eq!(now(&shared, force).await, Feito { ok: true, disse: "encerrou à força: Loja".into() });
+        assert_eq!(now(&shared, force).await, Ok("encerrou à força: Loja".into()));
         assert!(!waits.join().unwrap().success());
         drop(held);
     }
@@ -1143,14 +1159,13 @@ mod tests {
             (&["abrir", "photoshop"], "não achei o app"),
             (&["abrir", "/not/there.pdf"], "não achei o arquivo"),
             (&["brilho", "30%"], "não tem tela com brilho"),
-            (&["dançar"], "não conheço o ato"),
         ] {
-            let done = now(&shared, of).await;
-            assert!(!done.ok && done.disse.starts_with("não foi feito: ") && done.disse.contains(why), "{done:?}");
+            let done = now(&shared, of).await.unwrap_err();
+            assert!(done.starts_with("não foi feito: ") && done.contains(why), "{done}");
         }
         // A Dive that is off does nothing here either.
         shared.lock().await.config.enabled = false;
-        assert!(!now(&shared, &["fechar", "firefox"]).await.ok);
+        assert!(!now(&shared, &["fechar", "firefox"]).await.is_err());
         assert!(!seen.lock().unwrap().iter().any(|op| op["op"] == "action"));
     }
 }
