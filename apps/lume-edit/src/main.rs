@@ -1148,7 +1148,7 @@ impl Application for App {
         } else {
             page.insert(0, self.toolbar(&look, beside));
             let column = widget::container(widget::column::with_children(page)).width(Length::Fill).height(Length::Fill);
-            let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
+            let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now, f32::INFINITY), column.into()]);
             let window =
                 widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
             (window.into(), self.lights(&look))

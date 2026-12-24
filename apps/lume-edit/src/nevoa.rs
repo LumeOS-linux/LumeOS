@@ -50,6 +50,64 @@ const RECENT_W: f32 = 320.0;
 const RECENT_LIST_H: f32 = 320.0;
 const CLOSE_W: f32 = 440.0;
 
+const EDITED: &str = " — Edited";
+/// Between two of the bar's controls, and what parts two groups of them.
+const BETWEEN: f32 = 2.0;
+const APART: f32 = 8.0;
+/// The name is not shorter than this while there is something to leave out,
+/// and the sidebar not narrower while the name is there.
+const NAME_LEAST: f32 = 60.0;
+const SIDE_LEAST: f32 = 160.0;
+/// Over the name and under its folder, at least.
+const HEADING_AIR: f32 = 3.0;
+
+/// What of the bar there is room for: what goes from it, in this order, is
+/// «Edited», the name down to its least, the files' three, the magnifier, the
+/// sidebar down to its least, the name. The window's buttons, the sidebar's and
+/// the ⋯ stay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fit {
+    edited: bool,
+    files: bool,
+    find: bool,
+    name: bool,
+    /// The most the sidebar takes.
+    beside: f32,
+}
+
+impl Fit {
+    /// In a window `width` wide with a sidebar that wants `beside`, for a
+    /// document whose `name` and «Edited» are as wide as they are written.
+    fn new(width: f32, beside: f32, name: f32, edited: f32) -> Fit {
+        let (t, tool) = (&tokens::now().window, tokens::now().control.height);
+        let end = window::title_room().right;
+        // The page's side of the bar with no name in it.
+        let bare = |tools: f32| t.lead_x + tool + t.lead_gap + end + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x;
+        let more = tool;
+        let find = more + APART + tool + BETWEEN;
+        // The magnifier is by itself there, and parted from them here.
+        let files = find + APART + 3.0 * (tool + BETWEEN);
+        let page = width - beside;
+        let least = NAME_LEAST.min(name);
+        let fits = |tools: f32| page - bare(tools) >= least;
+        let (with_files, with_find) = (fits(files), fits(find));
+        let tools = if with_files { files } else if with_find { find } else { more };
+        let edited = page - bare(tools) >= name + edited;
+        if beside <= 0.0 || fits(more) {
+            return Fit { edited, files: with_files, find: with_find, name: fits(more), beside };
+        }
+        let left = width - bare(more);
+        let name = left - least >= SIDE_LEAST;
+        Fit { edited: false, files: false, find: false, name, beside: if name { left - least } else { left.min(SIDE_LEAST).max(0.0) } }
+    }
+}
+
+/// Whether the name and its folder are whole on the bar, one over the other: in
+/// large letters they are not.
+fn two_lines() -> bool {
+    Style::Body.line_height() + Style::Subheadline.line_height() + 2.0 * HEADING_AIR <= window::height()
+}
+
 /// How tall the find bar is with `rows` rows.
 pub fn find_height(rows: u8) -> f32 {
     let rows = f32::from(rows);
@@ -137,7 +195,8 @@ impl App {
     /// The window: its bar from side to side, under it the sidebar and the
     /// page, with `page`'s parts one under the other.
     pub(crate) fn nevoa_window<'a>(&'a self, page: Vec<Element<'a, Message>>, look: &Look, p: &Palette, now: Instant) -> Element<'a, Message> {
-        let (beside, focused) = (self.sidebar.width(now), self.active_window());
+        let fit = self.fit();
+        let (beside, focused) = (self.sidebar.width(now).min(fit.beside), self.active_window());
         // With the frame that draws them, and before they are made.
         if let Some(id) = self.core.main_window_id() {
             if beside > 0.0 {
@@ -147,8 +206,8 @@ impl App {
             }
         }
         let page = window::page(widget::column::with_children(page), beside > 0.0, p);
-        let under = widget::row::with_children(vec![self.sidebar.view(self.doc().path(), look, now), page]);
-        let bar = self.nevoa_bar(p);
+        let under = widget::row::with_children(vec![self.sidebar.view(self.doc().path(), look, now, fit.beside), page]);
+        let bar = self.nevoa_bar(p, fit);
         // Nothing under them all: it would cover the glass.
         let ink = p.fg;
         container(widget::column::with_children(vec![bar, under.height(Length::Fill).into()]))
@@ -162,32 +221,43 @@ impl App {
             .into()
     }
 
-    fn nevoa_bar(&self, p: &Palette) -> Element<'_, Message> {
+    /// What of the bar the window has room for.
+    fn fit(&self) -> Fit {
+        let doc = self.doc();
+        let edited = if doc.dirty { text::width(EDITED, Style::Body.font(), Style::Body.size()) } else { 0.0 };
+        let name = text::width(&doc.title, Style::Body.font_emphasized(), Style::Body.size());
+        Fit::new(if self.window_width > 0.0 { self.window_width } else { f32::INFINITY }, self.sidebar.wanted(), name, edited)
+    }
+
+    fn nevoa_bar(&self, p: &Palette, fit: Fit) -> Element<'_, Message> {
         let doc = self.doc();
         // All of it is over the page, with the sidebar open or not.
         let solid = *p;
         let of_name = if self.active_window() { p.fg } else { p.fg_subtle };
         let mut name = widget::row::with_capacity(2).push(one_line(&doc.title, Style::Body, true).class(ink(of_name)));
-        if doc.dirty {
-            name = name.push(one_line(" — Edited", Style::Body, false).class(ink(p.fg_subtle)));
+        if doc.dirty && fit.edited {
+            name = name.push(one_line(EDITED, Style::Body, false).class(ink(p.fg_subtle)));
         }
         let mut heading = widget::column::with_capacity(2).push(name);
-        if !doc.folder.is_empty() {
+        if !doc.folder.is_empty() && two_lines() {
             heading = heading.push(one_line(&doc.folder, Style::Subheadline, false).class(ink(p.fg_subtle)));
         }
         let toggle = tool(sym::SIDEBAR_LEFT, "Sidebar", 16.0, false, Message::Sidebar(sidebar::Message::Toggle), p);
-        let room = || widget::Space::new().width(8);
+        let apart = |tool: Element<'static, Message>| container(tool).padding(Padding { left: APART, ..Padding::ZERO }).into();
         let menu = self.menu || self.popup_is(|k| *k == Kind::Main);
-        let tools = widget::row::with_children(vec![
-            tool(sym::PLUS, "New Tab", 14.0, false, Message::NewTab, p),
-            tool(sym::FOLDER, "Open", 16.0, self.recent.is_open(), Message::Recent(recent::Message::Toggle), p),
-            tool(sym::SQUARE_AND_ARROW_DOWN, "Save", 16.0, false, Message::Save, p),
-            room().into(),
-            tool(sym::MAGNIFYINGGLASS, "Find", 14.5, self.find.is_find_open(), Message::FindToggle, p),
-            room().into(),
-            tool(sym::ELLIPSIS, "More", 16.0, menu, Message::MenuToggle, p),
-        ])
-        .spacing(2);
+        let mut tools: Vec<Element<'_, Message>> = Vec::with_capacity(5);
+        if fit.files {
+            tools.push(tool(sym::PLUS, "New Tab", 14.0, false, Message::NewTab, p));
+            tools.push(tool(sym::FOLDER, "Open", 16.0, self.recent.is_open(), Message::Recent(recent::Message::Toggle), p));
+            tools.push(tool(sym::SQUARE_AND_ARROW_DOWN, "Save", 16.0, false, Message::Save, p));
+        }
+        if fit.find {
+            let find = tool(sym::MAGNIFYINGGLASS, "Find", 14.5, self.find.is_find_open(), Message::FindToggle, p);
+            tools.push(if tools.is_empty() { find } else { apart(find) });
+        }
+        let more = tool(sym::ELLIPSIS, "More", 16.0, menu, Message::MenuToggle, p);
+        tools.push(if tools.is_empty() { more } else { apart(more) });
+        let tools = widget::row::with_children(tools).spacing(BETWEEN);
         let bar = window::bar(lume_ui::lights::State { active: self.active_window(), ..self.lights }, solid, |event| match event {
             window::Event::Lights(event) => Message::Lights(event),
             window::Event::Menu => Message::WindowMenu,
@@ -195,7 +265,8 @@ impl App {
             window::Event::Zoom => Message::ToggleMaximize,
         })
         .maximized(self.core.window.is_maximized);
-        named(bar, self.sidebar.head(self.active_window(), p), toggle, heading.into()).end(tools).view()
+        let heading: Element<'_, Message> = if fit.name { heading.into() } else { widget::Space::new().into() };
+        named(bar, self.sidebar.head(self.active_window(), p, fit.beside), toggle, heading).end(tools).view()
     }
 
     pub(crate) fn nevoa_tabs(&self, p: &Palette, now: Instant) -> Element<'_, Message> {
@@ -240,19 +311,24 @@ impl App {
         };
         let height = tokens::now().stepper.height;
         let zoom = container(self.nevoa_zoom(&p)).padding([4.0, 5.0, 0.0, 5.0]);
-        menu(
-            vec![
-                menu::separator(),
-                item("New Tab", "Ctrl+T", Message::NewTab),
-                item("Open…", "Ctrl+O", Message::OpenDialog),
-                item("Save As…", "Ctrl+Shift+S", Message::SaveAsDialog),
-                menu::separator(),
-                check("Wrap Text", self.config.word_wrap, Toggle::WordWrap),
-                check("Show Line Numbers", numbers, Toggle::LineNumbers),
-                check("Highlight Current Line", line, Toggle::HighlightLine),
-            ],
-            p,
-        )
+        // What the bar has no room for is here.
+        let fit = self.fit();
+        let mut lines = vec![menu::separator(), item("New Tab", "Ctrl+T", Message::NewTab), item("Open…", "Ctrl+O", Message::OpenDialog)];
+        if !fit.files {
+            lines.push(menu::item("Open Recent…", Message::FromMenu(Box::new(Message::Recent(recent::Message::Toggle)))).into());
+            lines.push(item("Save", "Ctrl+S", Message::Save));
+        }
+        lines.push(item("Save As…", "Ctrl+Shift+S", Message::SaveAsDialog));
+        if !fit.find {
+            lines.extend([menu::separator(), item("Find", "Ctrl+F", Message::FindToggle)]);
+        }
+        lines.extend([
+            menu::separator(),
+            check("Wrap Text", self.config.word_wrap, Toggle::WordWrap),
+            check("Show Line Numbers", numbers, Toggle::LineNumbers),
+            check("Highlight Current Line", line, Toggle::HighlightLine),
+        ]);
+        menu(lines, p)
         .above(zoom, height + 8.0)
         .width(MENU_W)
     }
@@ -495,6 +571,36 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From wide to narrow each thing goes in its turn, and what the bar has is
+    /// never wider than the page.
+    #[test]
+    fn what_has_no_room_leaves_the_bar_in_its_turn() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        let t = &tokens::now().window;
+        for beside in [0.0, sidebar::WIDTH] {
+            let mut was: Option<Fit> = None;
+            for width in (360..1200).rev() {
+                let fit = Fit::new(width as f32, beside, 300.0, 60.0);
+                let page = width as f32 - fit.beside;
+                let tools = [(fit.files, 104.0), (fit.find, 40.0)].into_iter().map(|(on, w)| if on { w } else { 0.0 }).sum::<f32>() + 30.0;
+                let taken = t.lead_x + 30.0 + t.lead_gap + 4.0 + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x + if fit.name { NAME_LEAST } else { 0.0 };
+                assert!(taken <= page + 0.01, "{width}, beside {beside}: {taken} in {page}: {fit:?}");
+                assert!(!fit.edited || fit.files, "{width}: {fit:?}");
+                assert!(!fit.files || fit.find, "{width}: {fit:?}");
+                assert!(!fit.find || fit.name && fit.beside == beside, "{width}: {fit:?}");
+                assert!(!fit.name || fit.beside >= beside.min(SIDE_LEAST), "{width}: {fit:?}");
+                if let Some(was) = was {
+                    assert!(fit.beside <= was.beside || was.name && !fit.name, "{width}: {fit:?} after {was:?}");
+                    assert!(was.edited >= fit.edited && was.files >= fit.files && was.find >= fit.find && was.name >= fit.name, "{width}");
+                }
+                was = Some(fit);
+            }
+        }
+        assert_eq!(Fit::new(f32::INFINITY, sidebar::WIDTH, 300.0, 60.0), Fit { edited: true, files: true, find: true, name: true, beside: sidebar::WIDTH });
+    }
 
     /// One too long is cut, 12 px from what is after it: its room ends there.
     /// The word itself may end sooner, by what of a letter does not fit.
