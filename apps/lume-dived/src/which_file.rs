@@ -190,6 +190,8 @@ enum Role {
     /// "Do dados.csv": what is copied comes from there.
     From,
     At,
+    /// "No dados.csv, move o parágrafo para o fim": all of it is there.
+    Both,
 }
 
 struct Part {
@@ -247,9 +249,9 @@ const OTHERS: [&str; 24] = [
 const NEWS: [&str; 3] = ["novo", "nova", "new"];
 const HERE: [&str; 16] = ["neste", "nesse", "nesta", "nessa", "deste", "desse", "desta", "dessa", "aqui", "here", "this", "atual", "current", "aberto", "aberta", "frente"];
 /// The words that no name begins or goes on with.
-const NO_NAME: [&str; 42] = [
+const NO_NAME: [&str; 44] = [
     "todo", "toda", "tudo", "inteiro", "inteira", "completo", "whole", "entire", "all", "este", "esse", "esta", "essa", "que", "isso", "isto", "ele", "ela", "it", "that", "agora", "now", "please", "favor", "obrigado", "mim",
-    "logo", "ja", "la", "ali", "com", "lateral", "sidebar", "recentes", "recente", "recent", "outro", "outra", "chamado", "chamada", "called", "named",
+    "logo", "ja", "la", "ali", "com", "lateral", "sidebar", "recentes", "recente", "recent", "outro", "outra", "chamado", "chamada", "called", "named", "como", "as",
 ];
 /// What the editor has, and what a text has, which nobody opens as a file.
 const OF_THE_PROGRAM: [&str; 63] = [
@@ -424,7 +426,7 @@ impl Reader<'_> {
             }
             _ => Some(Role::From),
         };
-        let Some(before) = self.before(n) else { return Some(Role::At) };
+        let Some(before) = self.before(n) else { return Some(Role::Both) };
         let word = &self.words[before];
         if word.quoted || word.cut || word.is(&CONJUNCTIONS) {
             return named(verb);
@@ -440,7 +442,11 @@ impl Reader<'_> {
             return Some(Role::From);
         }
         // "Escreve veja dados.csv" and "abre lá dados.csv" go by the verb.
-        if word.is(&AT) || word.is(&TO) { Some(Role::At) } else { named(verb) }
+        match verb {
+            None | Some(Verb::Move | Verb::Cut) if word.is(&AT) => Some(Role::Both),
+            _ if word.is(&AT) || word.is(&TO) => Some(Role::At),
+            _ => named(verb),
+        }
     }
 
     /// The names of a file whose last word is `last`: that one alone, and with the words before it, which may be of its name.
@@ -673,10 +679,19 @@ impl Request {
             Verb::Go | Verb::Back | Verb::Create | Verb::Close => self.moves = true,
             Verb::Save => {
                 self.saves = true;
-                self.moves |= next.is_some_and(|next| next.is(&["como", "as"]));
+                // "Salva como X", "salva o arquivo como X".
+                self.moves |= reader.words[n + 1..reader.part.end].iter().take(4).any(|word| word.is(&["como", "as"]));
             }
             _ => {}
         }
+    }
+
+    /// Whether something goes from one file to another: "move isso para contas.txt", "recorta isso e cola em contas.txt". When the
+    /// other one does not open, what was cut would be in neither.
+    pub(crate) fn moves_to_another(&self) -> bool {
+        let cuts = self.parts.iter().position(|part| part.acts.contains(&Act::Cut));
+        let lands = |part: &Part| part.acts.contains(&Act::Paste) && part.files.iter().any(|(role, _)| *role == Role::At);
+        cuts.is_some_and(|at| self.parts[at..].iter().any(lands))
     }
 
     /// Whether it says which file has to be in front.
@@ -725,8 +740,8 @@ impl Request {
     /// The file that `act` is for in the part `n`, which asks for it.
     fn file_of(&self, n: usize, act: Act) -> Option<&File> {
         let fits = |role: &Role| match act {
-            Act::Copy | Act::Cut => *role == Role::From,
-            Act::Paste => *role == Role::At,
+            Act::Copy | Act::Cut => *role != Role::At,
+            Act::Paste => *role != Role::From,
             _ => true,
         };
         let own = self.parts[n].files.iter().rev().find(|(role, _)| fits(role)).map(|(_, file)| file);
