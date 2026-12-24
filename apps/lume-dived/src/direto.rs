@@ -1327,7 +1327,7 @@ mod tests {
         let half = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 5" } }));
         let pings = format!("for i in 1 2 3 4 5 6 7 8; do {}; sleep 0.2; done", event(json!({ "type": "ping" })));
         for (name, first) in [("mute", ":"), ("mute-half", &half), ("mute-pings", &pings)] {
-            let (_cli, mind, at) = mute_at_first(name, first, "sys nada\ndone \"Pronto.\"\n");
+            let (_cli, mind, at) = mute_at_first(name, first, "done \"Pronto.\"\n");
             let (shared, seen, task) = direct::tests::turn_of(name, "desenha", mind).await;
             let (read, _, _) = ends(&shared, task).await;
             assert!(read.iter().any(|line| line.starts_with("A IA está demorando; Esc")), "{name}: {read:?}");
