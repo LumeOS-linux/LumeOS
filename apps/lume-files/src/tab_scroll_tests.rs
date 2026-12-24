@@ -1205,7 +1205,7 @@ fn the_folder_is_read_under_the_list() {
 /// under the name, all of them as tall; where there is, there is just that.
 #[test]
 fn a_search_says_where_with_no_room_for_the_column() {
-    use lume_ui::text::Style::{Body, Subheadline};
+    use lume_ui::text::Style::Subheadline;
     if !crate::test_home::alone("tab_scroll_tests::a_search_says_where_with_no_room_for_the_column") {
         return;
     }
@@ -1222,22 +1222,27 @@ fn a_search_says_where_with_no_room_for_the_column() {
     });
     let (scan_gen, items) = (tab.scan_gen, items.collect());
     tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
-    let was = lume_ui::text::scale();
+    let was = (lume_ui::text::scale(), cosmic::font::text_scale());
     let (mut under, mut column) = (0, 0);
     for size in [12.5_f32, 18.0, 24.0] {
+        // Both, as `lume_ui::settings` does: a name is of libcosmic's body.
         lume_ui::text::set_scale(size / 13.0);
+        cosmic::font::set_text_scale(size / 14.0);
+        let line = cosmic::font::line_px(21.0);
         for w in (520..=1000).step_by(20).map(|w| w as f32) {
             let what = format!("letters of {size}, {w} wide");
             let words = words(&mut sim, w);
             let at = |text: &str| words.iter().filter(|(t, _)| t == text).map(|(_, at)| *at).collect::<Vec<_>>();
             let titled = !at("Location").is_empty();
             let layout = sim.app.effective_layout();
-            let pitch = layout.row_h.max(Body.line_height() + Subheadline.line_height() + 12.0 + layout.row_gap);
+            let pitch = layout.row_h.max(line + Subheadline.line_height() + 12.0 + layout.row_gap);
             let mut last: Option<f32> = None;
             for i in 0..30 {
                 let (names, folders) = (at(&format!("Item {i:04}.txt")), at(&format!("Plans {i}")));
                 assert_eq!((names.len(), folders.len()), (1, 1), "{what}: the item {i}");
                 let (name, folder) = (names[0], folders[0]);
+                // The name is on one line, with the room that names have.
+                assert!((name.height - line).abs() < 0.5 && name.width >= 9.6 * size - 0.5, "{what}: {name:?}");
                 if titled {
                     assert!(folder.x >= name.x + name.width, "{what}: {folder:?} is not beside {name:?}");
                 } else {
@@ -1256,7 +1261,8 @@ fn a_search_says_where_with_no_room_for_the_column() {
         }
     }
     assert!(under > 0 && column > 0, "{under} under, {column} beside");
-    lume_ui::text::set_scale(was);
+    lume_ui::text::set_scale(was.0);
+    cosmic::font::set_text_scale(was.1);
 }
 
 /// The column it is sorted by stays where there is room for just one, with

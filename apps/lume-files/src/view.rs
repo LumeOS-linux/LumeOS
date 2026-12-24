@@ -299,13 +299,16 @@ fn folder_under_name(tab: &Tab, layout: &Layout) -> bool {
 
 /// Over and under the two lines of a search's row.
 const TWO_LINES_PAD: f32 = 6.0;
+/// The line of a name in a list (libcosmic's body, `Item::list_display_name`).
+fn name_line() -> f32 {
+    cosmic::font::line_px(21.0)
+}
 
 fn list_row_h(tab: &Tab, layout: &Layout) -> f32 {
-    use lume_ui::text::Style::{Body, Subheadline};
     if !folder_under_name(tab, layout) {
         layout.row_h
     } else if tab.showing_search() {
-        let lines = Body.line_height() + Subheadline.line_height();
+        let lines = name_line() + lume_ui::text::Style::Subheadline.line_height();
         layout.row_h.max(lines + 2.0 * TWO_LINES_PAD + layout.row_gap)
     } else {
         layout.row_h.max(46.0)
@@ -1170,7 +1173,7 @@ fn list<'a>(
             rename_input(rename)
         } else if folder_under_name(tab, layout) {
             let mut col = widget::column::with_capacity(2)
-                .push(Item::list_display_name(item.display_name.as_str()))
+                .push(Item::list_display_name(item.display_name.as_str()).width(Length::Fill))
                 .width(Length::Fill);
             if let Some(dir) = tab::result_folder(item, &tab.location) {
                 col = col.push(
