@@ -336,7 +336,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 for browser, p in case.windows:
                     open_page(browser, [page(p)], *{"chrome": ["--new-window"], "private": ["--incognito", "--new-window"]}.get(browser, []))
             time.sleep(1.2)
-            if film.MODE != "0" and case.site and not (film.MODE == "apart" and case.measured):  # from the page on: a game that never began has its film too
+            if film.MODE != "0" and case.site:  # from the page on: a game that never began has its film too
                 record(here)
             if case.before:
                 here.dived = dived
@@ -473,7 +473,7 @@ def outside(level, name, a, config):
     if brain and jail.SITE and not jail.KEYPER:
         sys.exit("a model goes to a site only by Keyper")
     if jail.SITE or film.MODE != "0":
-        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": ("false" if os.environ.get("BENCH_FALSE_MODEL") == "1" else "model") if brain else "script", "site": jail.SITE, "note": os.environ.get("BENCH_FILM_NOTE", "")[:120]}))
+        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": ("false" if os.environ.get("BENCH_FALSE_MODEL") == "1" else "model") if brain else "script", "site": jail.SITE, "weight": os.environ.get("BENCH_FILM_WEIGHT", ""), "note": os.environ.get("BENCH_FILM_NOTE", "")[:120]}))
     ends = site_door.opened(box) if jail.SITE else []
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     python = [sys.executable]
@@ -693,6 +693,8 @@ def main():
                 r = outside(a.level, name, a, config)
             if NO_PAIR.search(json.dumps([r.get("reply"), r.get("errors"), r.get("why")], ensure_ascii=False)):  # a refusal that was right by chance too
                 r |= {"ok": False, "lab": True, "why": "NOT MEASURED: this daemon does not act on this lume-comp"}
+            if r.get("film"):
+                r["film"]["weight"] = os.environ.get("BENCH_FILM_WEIGHT") or "not measured"
             r |= {"destructive": wrong_kind(r) == "destructive", "ts": time.strftime("%FT%T%z"), "engine": a.engine, **stamp}
             results.append(r)
             if a.lines:

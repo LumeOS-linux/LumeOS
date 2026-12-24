@@ -87,7 +87,7 @@ def captions(box, began, end):
     film = r.get("film") or {}
     head = "  |  ".join(filter(None, [f"neal.fun, {g['game']}" if g else v.get("case", ""), "ENSAIO: página local, não é o neal.fun" if v.get("site") == "local" else "", f"Lume Dive {v.get('dived', '?')}", f"compositor {v.get('comp', '?')}",
                                       "IA de verdade" if v.get("brain") == "model" else "cérebro de ROTEIRO, não é a IA" if v.get("brain") == "script" else "IA de MENTIRA (ensaio)",
-                                      "volta à parte, só para o vídeo" if film.get("apart") else "", "VÍDEO INCOMPLETO" if film and not film["whole"] else ""]))
+                                      "volta à parte, só para o vídeo" if film.get("apart") else f"com gravação ligada, peso {'de ' + v['weight'] if v.get('weight') else 'não medido'}", "VÍDEO INCOMPLETO" if film and not film["whole"] else ""]))
     if r.get("ok"):
         over = "Fim: fez o que foi pedido" if not g else "Fim: parou no limite de " + LIMITS.get(g["why_it_ended"].split(":")[0], g["why_it_ended"])
     else:
