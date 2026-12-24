@@ -986,6 +986,7 @@ impl SharedState {
             // revokes it while nothing runs: what moves stops, without a word.
             self.halt_motion();
             self.stops += 1;
+            self.name_asked = Default::default();
             self.lease = None;
             self.set_lease_active(false);
             if self.status.phase == DivePhase::Acting {
@@ -1164,6 +1165,8 @@ impl SharedState {
     pub(crate) fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
         self.halt_motion();
         self.stops += 1;
+        // What the Dive had asked is over too: "o menu" said after a stop is no answer.
+        self.name_asked = Default::default();
         if let Some(cancel) = self.active_cancel.take() {
             let _ = cancel.send(true);
         }
@@ -2843,7 +2846,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let asked = crate::accept::request();
             match asked.as_ref().and_then(|asked| asked.beside.of_turn) {
                 // Of a turn that is over, or that another one took the place of.
-                Some(turn) if turn != st.turns || !st.turn_open => return DaemonReply::ok_status(st.status.clone()),
+                Some(turn) if turn != st.turns || !st.turn_open => {
+                    // The question that it ended with stands until the next one.
+                    if turn == st.turns {
+                        st.name_asked = Default::default();
+                    }
+                    return DaemonReply::ok_status(st.status.clone());
+                }
                 // That one again, and nothing that was asked for since.
                 Some(_) => {}
                 None => st.stop_pressed = st.stop_pressed.max(Some(asked.map_or_else(Accepted::now, |asked| asked.at))),

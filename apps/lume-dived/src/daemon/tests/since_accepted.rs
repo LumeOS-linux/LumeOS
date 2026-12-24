@@ -456,6 +456,33 @@ async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
     assert_eq!(shared.lock().await.stops, before);
 }
 
+/// R-G4, A3: whichever way the user stops, a question about a name is not answered by what is said after it.
+#[tokio::test]
+async fn a_stop_takes_back_the_question_about_a_name() {
+    let (shared, _, _) = strict("stop-and-name").await;
+    let turn = shared.lock().await.turns;
+    for (how, of_turn, forgets) in [("escape", 0, true), ("off", 0, true), ("cancel", 0, true), ("button", turn, true), ("button", turn + 1, false)] {
+        {
+            let mut st = shared.lock().await;
+            st.name_asked.ask(Instant::now());
+            match how {
+                "escape" => st.user_stopped(DiveAbortReason::DoubleEscape),
+                "off" => st.go_dark(),
+                "cancel" => st.cancel_turn_and_drop_lease(DivePhase::Idle, None),
+                _ => {}
+            }
+        }
+        if how == "button" {
+            // the turn is over, and its question is still on the screen
+            let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+            let line = Beside { asked_ms: None, of_turn: Some(of_turn) }.line(&ClientRequest::Stop).unwrap() + "\n";
+            write.write_all(line.as_bytes()).await.unwrap();
+            assert!(serde_json::from_str::<DaemonReply>(&answer(&mut lines).await).unwrap().ok);
+        }
+        assert_eq!(shared.lock().await.name_asked.take(Instant::now()).is_none(), forgets, "{how} {of_turn}");
+    }
+}
+
 /// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.
 #[tokio::test]
 async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {
