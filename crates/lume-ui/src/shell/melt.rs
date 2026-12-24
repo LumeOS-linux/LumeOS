@@ -63,7 +63,8 @@ struct Melting<'a, M> {
 #[derive(Debug, Default)]
 struct Scrolled(f32);
 
-/// Asks the first list down there how far it is.
+/// Asks the first list down there how far it is: not one that goes sideways,
+/// as a strip over it may.
 #[derive(Default)]
 struct Ask(Option<f32>);
 
@@ -74,8 +75,10 @@ impl Operation for Ask {
         }
     }
 
-    fn scrollable(&mut self, _: Option<&Id>, _: Rectangle, _: Rectangle, translation: Vector, _: &mut dyn Scrollable) {
-        self.0.get_or_insert(translation.y);
+    fn scrollable(&mut self, _: Option<&Id>, bounds: Rectangle, content: Rectangle, translation: Vector, _: &mut dyn Scrollable) {
+        if content.height > bounds.height {
+            self.0.get_or_insert(translation.y);
+        }
     }
 }
 
@@ -195,9 +198,11 @@ mod tests {
             fn scroll_to(&mut self, _: cosmic::iced::widget::scrollable::AbsoluteOffset<Option<f32>>) {}
             fn scroll_by(&mut self, _: cosmic::iced::widget::scrollable::AbsoluteOffset, _: Rectangle, _: Rectangle) {}
         }
-        let (mut ask, any) = (Ask::default(), Rectangle::with_size(Size::ZERO));
-        for y in [40.0, 7.0] {
-            ask.scrollable(None, any, any, Vector::new(0.0, y), &mut Still);
+        let of = |w: f32, h: f32| Rectangle::with_size(Size::new(w, h));
+        let (mut ask, shown) = (Ask::default(), of(200.0, 100.0));
+        // A strip of tabs, which goes sideways, is over them both.
+        for (all, by) in [(of(900.0, 100.0), Vector::new(30.0, 0.0)), (of(200.0, 800.0), Vector::new(0.0, 40.0)), (of(200.0, 800.0), Vector::new(0.0, 7.0))] {
+            ask.scrollable(None, shown, all, by, &mut Still);
         }
         assert_eq!(ask.0, Some(40.0));
     }

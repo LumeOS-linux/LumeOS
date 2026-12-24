@@ -1043,7 +1043,7 @@ mod tests {
 
     #[test]
     fn a_track_is_in_the_middle_of_the_window_and_off_what_is_beside_it() {
-        let aside = [57.0, 185.0];
+        let aside = [6.0, 182.0];
         for window in [1024.0_f32, 1366.0, 1920.0] {
             let room = window - aside[0] - aside[1];
             for n in 1..=12 {

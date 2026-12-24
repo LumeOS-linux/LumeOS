@@ -227,10 +227,11 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         let mut items = self.start;
         let middle: Element<'a, M> = match (self.tabs, self.title) {
             (Some(tabs), _) => tabs,
-            (None, Some(title)) => text::styled(title, Style::Title3, true)
+            (None, Some(title)) => widget::container(text::styled(title, Style::Title3, true)
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .class(cosmic::style::Text::Color(ink))
+                .class(cosmic::style::Text::Color(ink)))
+                .padding(Padding { right: t.title_end - t.gap, ..Padding::ZERO })
                 .into(),
             (None, None) => widget::Space::new().into(),
         };
@@ -392,6 +393,30 @@ pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Pal
         .clip(true)
         .into();
     Element::new(Plated { content, plates: Box::new(move |of, scale| page_plates(of, scale, beside, page, line)) })
+}
+
+/// Every word in `what` and where it is, laid in `room`: for an app to test its
+/// bar with.
+#[doc(hidden)]
+pub fn words<M>(mut what: Element<'_, M>, room: Size) -> Vec<(String, Rectangle)> {
+    use cosmic::iced::advanced::renderer::Headless;
+    struct Words(Vec<(String, Rectangle)>);
+    impl cosmic::iced::advanced::widget::Operation for Words {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&cosmic::iced::advanced::widget::Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_owned(), bounds));
+        }
+    }
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer without a screen");
+    let mut tree = Tree::new(&what);
+    tree.diff(&mut what);
+    let node = what.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, room));
+    let mut words = Words(Vec::new());
+    what.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut words);
+    words.0
 }
 
 /// How thick the lines between the plates are.
@@ -738,6 +763,8 @@ mod tests {
         if !set.nevoa() {
             return;
         }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
         let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
         let y = set.window.bar_h / 2.0;
         let button = |from_the_end: f32| Point::new(900.0 - set.window.pad_x - (from_the_end + 0.5) * set.window.button, y);
@@ -773,6 +800,8 @@ mod tests {
         if !set.nevoa() {
             return;
         }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
         let (t, p) = (&set.window, Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false));
         let down = cosmic::iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         let bar = || {

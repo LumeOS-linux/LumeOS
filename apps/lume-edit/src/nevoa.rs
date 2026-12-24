@@ -148,7 +148,7 @@ impl App {
         }
         let page = window::page(widget::column::with_children(page), beside > 0.0, p);
         let under = widget::row::with_children(vec![self.sidebar.view(self.doc().path(), look, now), page]);
-        let bar = self.nevoa_bar(p, beside);
+        let bar = self.nevoa_bar(p);
         // Nothing under them all: it would cover the glass.
         let ink = p.fg;
         container(widget::column::with_children(vec![bar, under.height(Length::Fill).into()]))
@@ -162,7 +162,7 @@ impl App {
             .into()
     }
 
-    fn nevoa_bar(&self, p: &Palette, beside: f32) -> Element<'_, Message> {
+    fn nevoa_bar(&self, p: &Palette) -> Element<'_, Message> {
         let doc = self.doc();
         // All of it is over the page, with the sidebar open or not.
         let solid = *p;
@@ -176,11 +176,6 @@ impl App {
             heading = heading.push(one_line(&doc.folder, Style::Subheadline, false).class(ink(p.fg_subtle)));
         }
         let toggle = tool(sym::SIDEBAR_LEFT, "Sidebar", 16.0, false, Message::Sidebar(sidebar::Message::Toggle), p);
-        // Beside the sidebar, in the page's corner; without one, by the
-        // window's menu.
-        let set = &tokens::now().window;
-        let after_menu = set.pad_x + set.button + set.gap;
-        let toggle = container(toggle).padding(Padding { left: (beside + 16.0 - after_menu).max(0.0), ..Padding::ZERO });
         let room = || widget::Space::new().width(8);
         let menu = self.menu || self.popup_is(|k| *k == Kind::Main);
         let tools = widget::row::with_children(vec![
@@ -193,18 +188,14 @@ impl App {
             tool(sym::ELLIPSIS, "More", 16.0, menu, Message::MenuToggle, p),
         ])
         .spacing(2);
-        window::bar(lume_ui::lights::State { active: self.active_window(), ..self.lights }, solid, |event| match event {
+        let bar = window::bar(lume_ui::lights::State { active: self.active_window(), ..self.lights }, solid, |event| match event {
             window::Event::Lights(event) => Message::Lights(event),
             window::Event::Menu => Message::WindowMenu,
             window::Event::Drag => Message::Drag,
             window::Event::Zoom => Message::ToggleMaximize,
         })
-        .maximized(self.core.window.is_maximized)
-        .start(toggle)
-        // Its title is of one line: this goes where the tabs would.
-        .tabs(container(heading).padding(Padding { left: 6.0, ..Padding::ZERO }).width(Length::Fill))
-        .end(tools)
-        .view()
+        .maximized(self.core.window.is_maximized);
+        named(bar, self.sidebar.head(self.active_window(), p), toggle, heading.into()).end(tools).view()
     }
 
     pub(crate) fn nevoa_tabs(&self, p: &Palette, now: Instant) -> Element<'_, Message> {
@@ -432,6 +423,21 @@ pub enum Entry<'a> {
     Place { label: &'a str, folder: Option<bool>, depth: usize, on: bool, press: sidebar::Message },
 }
 
+/// `bar` with `head` over the sidebar, and the page's side of it beginning with
+/// the `toggle` and then the document's name.
+fn named<'a, M: Clone + 'static>(bar: window::Bar<'a, M>, head: Element<'a, M>, toggle: Element<'a, M>, name: Element<'a, M>) -> window::Bar<'a, M> {
+    // The bar's title is of one line: this goes where the tabs would.
+    bar.side(head).nav(toggle).tabs(container(name).width(Length::Fill))
+}
+
+/// A title's from the list's edge.
+pub const TITLE_IN: f32 = 8.0;
+
+/// A title of the sidebar's, with the palette of what is over it.
+pub fn heading<'a>(title: &'a str, p: &Palette) -> text::Text<'a> {
+    one_line(title, Style::Subheadline, true).class(ink(p.control.ink_3))
+}
+
 pub fn side_list<'a>(entries: Vec<Entry<'a>>, focused: bool, p: &Palette) -> Element<'a, Message> {
     let (solid, p) = (*p, &on_glass(p));
     let glyph = |icon: Symbol, size: f32| symbol(icon, size, Style::Row.weight()).class(ink(p.fg));
@@ -446,8 +452,7 @@ pub fn side_list<'a>(entries: Vec<Entry<'a>>, focused: bool, p: &Palette) -> Ele
         match entry {
             Entry::Title(title) => {
                 flush(&mut places, &mut parts);
-                let title = one_line(title, Style::Subheadline, true).class(ink(p.control.ink_3));
-                parts.push(container(title).padding([12.0, 8.0, 5.0, 8.0]).into());
+                parts.push(container(heading(title, p)).padding([12.0, TITLE_IN, 5.0, TITLE_IN]).into());
             }
             Entry::Place { label, folder, depth, on, press } => {
                 let icon: Element<'a, Message> = match folder {
@@ -490,6 +495,29 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the sidebar open or not the toggle is 11 px into the page and the
+    /// name 47: the sidebar is counted once.
+    #[test]
+    fn the_name_is_where_the_page_begins() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        let p = Palette::new(true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+        let id = cosmic::iced::window::Id::unique();
+        for beside in [0.0, 90.0, sidebar::WIDTH] {
+            lume_ui::sidebar::declare(id, beside, true);
+            let side = tokens::now().control.height;
+            let toggle = container(text::text("T", Style::Body)).width(side).height(side);
+            let head = container(heading("Project", &p)).width(sidebar::WIDTH);
+            let bar = window::bar(lume_ui::lights::State::default(), p, |_| ());
+            let bar = named(bar, head.into(), toggle.into(), text::text("Name", Style::Body).into());
+            let words = window::words(bar.view(), cosmic::iced::Size::new(900.0, 600.0));
+            let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1.x;
+            assert_eq!((at("Project"), at("T"), at("Name")), (0.0, beside + 11.0, beside + 47.0));
+        }
+        lume_ui::sidebar::declare_bar(id, true);
+    }
 
     /// What the bar's menus are placed by, and the find bar slides to, is what
     /// is drawn: worked out from the tokens, of whichever set.
