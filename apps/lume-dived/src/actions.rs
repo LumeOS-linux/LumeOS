@@ -9083,11 +9083,12 @@ pub(crate) mod tests {
                 on("asked::what_never_went_out_spends_no_order", chat(1, "oi"), async |shared, desk| {
                     shared.lock().await.asked = "manda oi no chat".into();
                     desk.lock().unwrap().refuses = Some("refused: target window mismatch");
-                    assert!(clicks(&shared, "Enviar").await.error.is_some());
+                    let sends = [on_button("Enviar")];
+                    assert!(run_at(&shared, &sends).await.error.is_some());
                     assert!(desk.lock().unwrap().acted.is_empty() && shared.lock().await.turn_guard.told.is_empty());
                     desk.lock().unwrap().refuses = None;
                     later(&shared).await;
-                    assert_eq!(clicks(&shared, "Enviar").await.error, None);
+                    assert_eq!(run_at(&shared, &sends).await.error, None);
                     assert_eq!(desk.lock().unwrap().acted, ["clicked Enviar"]);
                 });
             }
