@@ -586,6 +586,20 @@ impl Scene {
         self.elements.iter().filter(is_entry).filter(move |e| if whole { normalize(&e.name) == wanted } else { entry_name(&e.name) == plain })
     }
 
+    /// Whether the window went on since `before`, by what it says of itself: another title, or something in it that came or went.
+    /// What only counts or tells the time changes by itself, and a menu that opened or closed is no answer either.
+    pub fn went_on_since(&self, before: &Scene) -> bool {
+        let words = |name: &str| name.chars().filter(|c| c.is_alphabetic()).flat_map(char::to_lowercase).collect::<String>();
+        let half = |scene: &Self| scene.window_id.is_empty() || scene.elements.is_empty() || scene.loading;
+        if half(self) || half(before) || self.window_id != before.window_id {
+            // Another window in front may be of anybody, and a page that is still coming shows more by itself.
+            return false;
+        }
+        // Also what is out of sight: a page that moved a little has the same in it.
+        let names = |of: &Self| of.elements.iter().filter(|e| !e.menu).map(|e| (e.role, words(&e.name))).filter(|(_, name)| !name.is_empty()).collect::<std::collections::HashSet<_>>();
+        words(&self.title) != words(&before.title) || names(self) != names(before)
+    }
+
     /// Whether something other than a menu that came or went tells this screen from `before`.
     pub fn differs_beside_menus(&self, before: &Scene) -> bool {
         let same = |a: &&Element, b: &Scene| b.elements.iter().any(|e| !e.offscreen && (e.role, &e.name, e.has(STATE_CHECKED)) == (a.role, &a.name, a.has(STATE_CHECKED)));
@@ -2722,6 +2736,36 @@ pub(crate) mod tests {
 
     fn window(x: i32, y: i32, width: i32, height: i32) -> WmWindow {
         WmWindow { id: "w".into(), x, y, width, height, ..WmWindow::default() }
+    }
+
+    #[test]
+    fn a_clock_a_menu_and_half_a_page_are_no_sign_that_the_window_went_on() {
+        let page = |title: &str, names: &[&str]| {
+            let mut scene = Scene::empty(1, None, "");
+            (scene.window_id, scene.title) = ("1".into(), title.into());
+            scene.elements = names.iter().enumerate().map(|(i, name)| element(name, 10.0 * i as f64, 10.0, false)).collect();
+            scene
+        };
+        let before = page("Corrida", &["Largar", "12:31", "faltam 5 min"]);
+        for (what, now, went_on) in [
+            ("the same", page("Corrida", &["Largar", "12:31", "faltam 5 min"]), false),
+            ("the clock", page("Corrida", &["Largar", "12:32", "faltam 4 min"]), false),
+            ("the counter of the title", page("(3) Corrida", &["Largar", "12:31", "faltam 5 min"]), false),
+            ("a button came", page("Corrida", &["Largar", "12:31", "faltam 5 min", "Parar"]), true),
+            ("a button went away", page("Corrida", &["12:31", "faltam 5 min"]), true),
+            ("another title", page("Resultado", &["Largar", "12:31", "faltam 5 min"]), true),
+            ("nothing was read", page("Corrida", &[]), false),
+            ("it still loads", Scene { loading: true, ..page("Corrida", &["Largar", "Parar"]) }, false),
+            ("another window", Scene { window_id: "2".into(), ..page("Resultado", &["Fechar"]) }, false),
+        ] {
+            assert_eq!(now.went_on_since(&before), went_on, "{what}");
+        }
+        let mut menu = page("Corrida", &["Largar", "12:31", "faltam 5 min", "Copiar"]);
+        menu.elements[3].menu = true;
+        assert!(!menu.went_on_since(&before), "a menu");
+        let mut moved = before.clone();
+        moved.elements[0].offscreen = true;
+        assert!(!moved.went_on_since(&before), "the page moved a little");
     }
 
     pub(crate) fn element(name: &str, x: f64, y: f64, offscreen: bool) -> Element {

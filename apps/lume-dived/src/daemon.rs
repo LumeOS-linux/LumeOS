@@ -6118,7 +6118,7 @@ impl TurnLog {
     fn looks_done(&self) -> String {
         let mut out = first_up(&self.did());
         // It says already that nobody could look.
-        out.push_str(if out.ends_with(BLIND) { "." } else { ". Pela imagem parece feito, mas não consegui confirmar." });
+        out.push_str(if out.ends_with(BLIND) { "." } else { ". Parece feito; não consegui conferir." });
         out
     }
 
@@ -7020,6 +7020,8 @@ async fn run_claude_skydive_loop(
     let mut quiet: Option<&str> = None;
     // The screen before a press whose effect was not seen yet.
     let mut waiting: Option<Waiting> = None;
+    // The same for the verdict: before the last press, also when something went out after it.
+    let mut unseen_since: Option<Arc<Scene>> = None;
     let mut stopped = false;
     let mut end: Option<(bool, String)> = None;
     let epoch = task_gen(&shared).await;
@@ -7241,6 +7243,17 @@ async fn run_claude_skydive_loop(
                     log.showed();
                 }
             }
+            // Something may have come later than the look after the press, or after another step since.
+            if plan.done != Some(false)
+                && let Some(before) = &unseen_since
+                && shared.lock().await.proof.may_have_gone_on()
+            {
+                let now = refresh_scene(&shared, "claude_fast_verdict").await;
+                if now.went_on_since(before) {
+                    trace::emit("turn.settled", json!({ "by": "the window went on" }));
+                    shared.lock().await.proof.went_on();
+                }
+            }
             // It may have closed while the model thought.
             let now = if log.menu == LeftMenu::No { Arc::clone(&scene) } else { refresh_scene(&shared, "claude_fast_menu").await };
             let st = shared.lock().await;
@@ -7272,11 +7285,12 @@ async fn run_claude_skydive_loop(
                 Some(true) | None if unread_only && !crate::proof::asks_to_act(prompt) => (true, with_acts(say)),
                 Some(true) | None if unread_only => (false, log.unconfirmed(proof)),
                 Some(true) if standing == Fate::Seen => (true, log.finished()),
-                // Only the model saw it, in the picture. It ends here, and it is not told as done.
-                Some(true) if standing == Fate::Ran => {
+                // Only the model saw it, in the picture. It ends here, told as what it is: no error, and nothing that was checked.
+                // A text that left its field may have gone to somebody, and the user has to look.
+                Some(true) if standing == Fate::Ran && !proof.has_lost_sight() => {
                     trace::emit("turn.unconfirmed", json!({ "why": "only the picture shows it", "done": log.done.len() }));
                     let said = if say.is_empty() { String::new() } else { format!(" O modelo respondeu: {say}") };
-                    (false, format!("{}{said}", log.looks_done()))
+                    (true, format!("{}{said}", log.looks_done()))
                 }
                 // It forgot the verdict. What was seen stands, when nothing is in doubt.
                 None if standing == Fate::Seen && !log.doubt && log.trouble.is_none() => (true, if say.is_empty() { log.finished() } else { with_acts(say) }),
@@ -7315,6 +7329,12 @@ async fn run_claude_skydive_loop(
         };
         let still = changed.is_none_or(|changed| proof::fate_of_change(changed) != Fate::Seen);
         let awaited = shared.lock().await.proof.awaited().filter(|_| still);
+        {
+            let st = shared.lock().await;
+            if st.proof.acts().iter().skip(acts_before).any(|act| act.kind.presses() && act.fate != Some(Fate::Nothing)) {
+                unseen_since = Some(Arc::clone(&scene));
+            }
+        }
         waiting = awaited.map(|kind| {
             let open = plan.open.as_ref().filter(|_| kind == Kind::Open);
             let launch = open.and_then(|o| crate::open::plan(o.app.as_deref(), o.url.as_deref(), &[], config, &command_exists).ok());
@@ -19611,10 +19631,10 @@ sys.stdin.read()
         #[tokio::test]
         async fn a_click_without_an_effect_is_not_reported_as_done() {
             let page = || worked("clicked \"Salvar rascunho\"", NOTHING, "Editor");
-            // the model saw the page: that is an answer
+            // the model saw the page: that is an answer, and no error, though nobody checked it
             let turn = run("seen", &[CLICK, r#"{"say":"O rascunho está salvo.","done":true}"#], vec![page()]).await;
-            let looks = "Cliquei em um item da tela. Pela imagem parece feito, mas não consegui confirmar. O modelo respondeu: O rascunho está salvo.";
-            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (false, looks, 2));
+            let looks = "Cliquei em um item da tela. Parece feito; não consegui conferir. O modelo respondeu: O rascunho está salvo.";
+            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, looks, 2));
             // it says so without having looked for it, or saw that it did not work
             for (i, verdict) in [r#"{"say":"Salvei o rascunho."}"#, r#"{"say":"O aviso cobre o botão.","done":false}"#, "Salvei o rascunho."].iter().enumerate() {
                 let turn = run(&format!("unseen{i}"), &[CLICK, verdict], vec![page()]).await;
@@ -19659,7 +19679,7 @@ sys.stdin.read()
             };
             assert_eq!(slow(true).await, (true, "O rascunho está salvo.\nFiz: clicar num ponto da tela.".into(), 2));
             let (ok, answer, asked) = slow(false).await;
-            assert!(!ok && asked == 2 && answer.contains("não consegui confirmar"), "{answer}");
+            assert!(ok && asked == 2 && answer.contains("Parece feito; não consegui conferir."), "{answer}");
             // what the last look adds to the end of the turn, and only where it would say that it does not know
             let (sock, _) = fake_comp("fast-late-cost", "ok");
             let shared = acting(&sock);

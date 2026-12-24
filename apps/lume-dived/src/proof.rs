@@ -272,7 +272,7 @@ impl Proof {
     }
 
     /// Whether a text went out that its field no longer holds: nobody knows what became of it, whatever worked after it.
-    fn has_lost_sight(&self) -> bool {
+    pub fn has_lost_sight(&self) -> bool {
         self.acts.iter().any(|act| act.kind == Kind::Type && act.why.is_some_and(|why| TAKEN.contains(&why)))
     }
 
@@ -344,6 +344,24 @@ impl Proof {
             act.fate = Some(Fate::Seen);
         }
         seen
+    }
+
+    /// Whether a window that went on since the last press tells that it worked. Not of an app or a window, which shows itself, nor
+    /// with a text or a scroll after it, which change the window too, nor while something is in doubt.
+    pub fn may_have_gone_on(&self) -> bool {
+        let press = self.acts.iter().rposition(|act| act.kind.presses() && act.fate != Some(Fate::Nothing));
+        self.standing() == Fate::Ran
+            && !self.has_lost_sight()
+            && press.is_some_and(|at| self.acts[at].fate == Some(Fate::Ran) && !matches!(self.acts[at].kind, Kind::Open | Kind::Window) && self.acts[at + 1..].iter().all(|act| act.kind == Kind::Hover || act.fate == Some(Fate::Nothing)))
+    }
+
+    /// And that it did.
+    pub fn went_on(&mut self) {
+        if self.may_have_gone_on()
+            && let Some(act) = self.acts.iter_mut().rfind(|act| act.kind.presses() && act.fate != Some(Fate::Nothing))
+        {
+            act.fate = Some(Fate::Seen);
+        }
     }
 
     /// The same, when who asks knows by itself that it worked: a window that is as it was asked to be.
@@ -702,6 +720,30 @@ fn without_accent(c: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_went_on_tells_only_of_the_press_before_it() {
+        use Fate::{Nothing, Ran, Refused, Seen, Unknown};
+        for (acts, tells) in [
+            (vec![(Kind::Click, Some(Ran))], true),
+            (vec![(Kind::Click, Some(Seen)), (Kind::Key, Some(Ran)), (Kind::Hover, Some(Seen))], true),
+            (vec![(Kind::Click, Some(Ran)), (Kind::Click, Some(Nothing))], false),
+            (vec![(Kind::Click, Some(Nothing))], false),
+            (vec![(Kind::Click, Some(Refused))], false),
+            (vec![(Kind::Click, Some(Unknown))], false),
+            (vec![(Kind::Click, None), (Kind::Click, Some(Ran))], false),
+            (vec![(Kind::Open, Some(Ran))], false),
+            (vec![(Kind::Window, Some(Ran))], false),
+            (vec![(Kind::Click, Some(Ran)), (Kind::Scroll, Some(Seen))], false),
+            (vec![(Kind::Click, Some(Ran)), (Kind::Type, Some(Seen))], false),
+        ] {
+            let mut proof = of(&acts);
+            let before = proof.standing();
+            assert_eq!(proof.may_have_gone_on(), tells, "{acts:?}");
+            proof.went_on();
+            assert_eq!(proof.standing(), if tells { Seen } else { before }, "{acts:?}");
+        }
+    }
 
     #[test]
     fn the_orders_of_a_request_are_counted_by_the_words_of_the_user() {
