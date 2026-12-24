@@ -35,7 +35,7 @@ use crate::look::MARK_BASE;
 use lume_dive_core::keys;
 use crate::risk::{self, Around, Kind, Link, Press, Verdict};
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, Words, WordsShown, scene_event, About};
+use crate::scene::{Element, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, Words, WordsShown, scene_event, About, ObjRef};
 use crate::times::{self, Part};
 use crate::titles::same_title;
 use crate::trace;
@@ -556,6 +556,50 @@ pub(crate) fn is_browser(app_id: &str) -> bool {
         .any(|b| app.contains(b))
 }
 
+/// An entry of an open menu, as the app listed it before the picture that tells where it is on the screen.
+#[derive(Debug, Clone)]
+struct Entry {
+    element: Element,
+    /// All that is listed in the open menus, itself too.
+    menu: Vec<(ObjRef, Rect)>,
+}
+
+impl Entry {
+    fn of(scene: &Scene, element: &Element) -> Self {
+        let menu = scene.elements.iter().filter(|e| e.menu && !e.offscreen).map(|e| (e.obj.clone(), e.rect)).collect();
+        Self { element: element.clone(), menu }
+    }
+
+    /// The other entries at its place in the list.
+    fn over(&self) -> impl Iterator<Item = &ObjRef> {
+        let (x, y) = self.element.rect.center();
+        self.menu.iter().filter(move |(obj, rect)| *obj != self.element.obj && rect.contains(x, y)).map(|(obj, _)| obj)
+    }
+
+    fn has_more_over_it_than(&self, was: &Self) -> bool {
+        self.over().any(|obj| !was.over().any(|old| old == obj))
+    }
+
+    /// Whether the point of the picture may be of something else by now: the entry, or another one of the menus, is `now`
+    /// elsewhere, or another one came to its place.
+    fn moved(&self, now: &Self) -> bool {
+        self.element.rect.is_elsewhere(&now.element.rect) || now.has_more_over_it_than(self) || self.is_another_menu(now)
+    }
+
+    /// Whether anything in the menu went, came or moved. The app tells places from the corner of the menu, so one that opens
+    /// upwards and gets another entry at its end moves on the screen, while all the places in it stay the same.
+    ///
+    /// A submenu tells its places from its own corner: its entries seem to be over the ones that are there, and do not count.
+    fn is_another_menu(&self, now: &Self) -> bool {
+        let is_new = |menu: &[(ObjRef, Rect)], (obj, rect): &(ObjRef, Rect)| {
+            let (x, y) = rect.center();
+            !menu.iter().any(|(old, there)| old == obj || there.contains(x, y))
+        };
+        let moved = |(obj, rect): &(ObjRef, Rect)| now.menu.iter().any(|(new, there)| new == obj && rect.is_elsewhere(there));
+        now.menu.iter().any(|entry| is_new(&self.menu, entry)) || self.menu.iter().any(|entry| is_new(&now.menu, entry) || moved(entry))
+    }
+}
+
 /// A target resolved to one global point, with the evidence for it.
 #[derive(Debug, Clone)]
 struct Aimed {
@@ -570,7 +614,7 @@ struct Aimed {
     /// A menu was open as the picture was taken, so the point may be in it.
     in_menu: bool,
     /// The entry of an open menu that was looked for: the app lists its name, and only the picture tells where it is.
-    entry: Option<Element>,
+    entry: Option<Entry>,
 }
 
 impl Aimed {
@@ -1355,7 +1399,11 @@ async fn aim_at_element(
     method: &str,
 ) -> Result<Aimed, String> {
     if element.menu {
-        // Its place is from the corner of the menu, and on the window something else is there.
+        // Its place is from the corner of the menu, and on the window something else is there. The list with this number may
+        // be from before the model thought, and the entry is compared with where it was as the picture was taken. With no
+        // window in front, as while a menu of GTK is open, nothing newer is told.
+        let now = Box::pin(scene_now(shared)).await;
+        let scene = if now.window_id == scene.window_id && now.menu_open() { &*now } else { scene };
         return aim_visually(shared, scene, &element.name, true).await;
     }
     aim_at_place(shared, scene, element, method).await
@@ -1406,7 +1454,10 @@ async fn aim_visually(
     if in_menu && scene.entries_called(description).count() > 1 {
         return Err(TWO_ENTRIES.into());
     }
-    let entry = if in_menu { scene.entries_called(description).next().cloned() } else { None };
+    let entry = if in_menu { scene.entries_called(description).next().map(|entry| Entry::of(scene, entry)) } else { None };
+    if in_menu && entry.is_none() {
+        return Err(TARGET_CHANGED.into());
+    }
     let (config, aimer, comp, arrivals) = {
         let st = shared.lock().await;
         (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
@@ -2768,7 +2819,7 @@ struct Meant {
     /// What a click is for, as it was found a moment ago.
     target: Option<Element>,
     /// The same, for an entry of an open menu. Its place in the list is not where it is.
-    entry: Option<Element>,
+    entry: Option<Entry>,
     /// What the model calls it.
     said: String,
     /// The text field that keys are for.
@@ -2824,6 +2875,9 @@ pub const NOTHING_KNOWN_THERE: &str = "refused: no known element is at that poin
      step an `element`";
 pub const TARGET_CHANGED: &str = "refused: the target changed or went away since the screen was read, so nothing was clicked. Look \
      again and choose from the new list";
+/// The same, for an entry of a menu that is still open: another picture tells where it is by now.
+const ENTRY_MOVED: &str = "refused: the target changed or went away since the screen was read, so nothing was clicked. Look \
+     again and choose from the new list. The menu is another one now";
 pub const NOT_THIS_SHORTCUT: &str = "refused: the Dive does not press this shortcut. Click on the screen instead";
 const FOCUS_MAY_MOVE: &str = "refused: a click or a key before it in the same batch may move the keyboard. Send it in a step of its own";
 
@@ -3705,8 +3759,14 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let point = pointer.ok_or(NOTHING_KNOWN_THERE)?;
                 // With a menu open what is under it does not count, not even for its name.
                 let in_menu = menu_over || scene.menu_open();
-                let mut listed = scene.entries_called(meant.entry.as_ref().map_or(&meant.said, |e| &e.name));
+                let mut listed = scene.entries_called(meant.entry.as_ref().map_or(&meant.said, |e| &e.element.name));
                 let entry = listed.next().filter(|_| listed.next().is_none()).cloned();
+                if let (Some(was), Some(now)) = (&meant.entry, &entry)
+                    && in_menu
+                    && was.moved(&Entry::of(&scene, now))
+                {
+                    return Err(ENTRY_MOVED.into());
+                }
                 let element = match &meant.target {
                     // It came up over what was meant.
                     Some(_) if in_menu => return Err(MENU_OPEN.into()),
@@ -4749,7 +4809,23 @@ async fn run_step(
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
             hand.known = windows_now(shared).await;
             shared.lock().await.asks_for_a_window(aimed.element.as_ref().is_some_and(|e| opens_a_window(&e.name)));
-            meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await?;
+            let mut pressed = meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await;
+            if pressed.as_ref().is_err_and(|err| err == ENTRY_MOVED) {
+                // Nothing was pressed. The menu was scrolled or filled in meanwhile: one more picture, and no third.
+                let was = aimed.entry.take();
+                aimed = resolve(shared, at, space).await?;
+                // The menu is gone, and what has that name now is something else. Or another entry came over it and stays.
+                let Some((was, now)) = was.as_ref().zip(aimed.entry.as_ref()) else { return Err(TARGET_CHANGED.into()) };
+                if now.has_more_over_it_than(was) {
+                    return Err(TARGET_CHANGED.into());
+                }
+                if aims_again(shared, hand, at, (*button == DiveMouseButton::Right, false), &aimed).await {
+                    return Err(REPEATED.into());
+                }
+                show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
+                pressed = meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await;
+            }
+            pressed.map_err(|err| if err == ENTRY_MOVED { TARGET_CHANGED.into() } else { err })?;
             hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
             Ok(format!("clicked \"{name}\""))
@@ -5324,6 +5400,39 @@ pub(crate) mod tests {
         assert!(not_found(&scene, "Mensagem").ends_with("is not visible on this window"));
         scene.silent = true;
         assert_eq!((not_found(&scene, "Mensagem").as_str(), proof::fate_of_failure(PAGE_SILENT, false)), (PAGE_SILENT, Fate::Nothing));
+    }
+
+    #[test]
+    fn an_entry_is_where_the_picture_showed_it_until_it_moves_in_its_menu() {
+        // rows of 20 px, by their name and where they begin
+        let menu = |rows: &[(&str, f64)]| {
+            let mut scene = Scene::empty(1, None, "");
+            scene.elements = rows.iter().map(|(name, y)| crate::scene::tests::entry(name, 10.0, *y)).collect();
+            scene
+        };
+        let named = |scene: &Scene| scene.elements.iter().find(|e| e.name == "Abrir").cloned().unwrap();
+        let then = menu(&[("Abrir", 0.0), ("Excluir", 20.0)]);
+        let was = Entry::of(&then, &named(&then));
+        for (rows, moved) in [
+            (&[("Abrir", 0.0), ("Excluir", 20.0)][..], false),
+            // drawn a pixel further
+            (&[("Abrir", 1.0), ("Excluir", 21.0)], false),
+            // a submenu, with places of its own
+            (&[("Abrir", 0.0), ("Excluir", 20.0), ("Colar", 21.0)], false),
+            // one more or one less at the end: a menu that opens upwards stands elsewhere
+            (&[("Abrir", 0.0), ("Excluir", 20.0), ("Copiar", 40.0)], true),
+            (&[("Abrir", 0.0)], true),
+            // scrolled, filled in above, and another one in its place
+            (&[("Abrir", -20.0), ("Excluir", 0.0)], true),
+            (&[("Copiar", 0.0), ("Abrir", 20.0), ("Excluir", 40.0)], true),
+            (&[("Abrir", 0.0), ("Excluir", 0.0)], true),
+        ] {
+            let now = menu(rows);
+            assert_eq!(was.moved(&Entry::of(&now, &named(&now))), moved, "{rows:?}");
+        }
+        // an app that puts all of them at one place tells nothing by it
+        let heap = menu(&[("Abrir", 0.0), ("Excluir", 0.0)]);
+        assert!(!Entry::of(&heap, &named(&heap)).moved(&Entry::of(&heap, &named(&heap))));
     }
 
     #[test]
@@ -6331,6 +6440,8 @@ pub(crate) mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 let said = String::from_utf8_lossy(&out.stdout);
                 assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+                // what it says of itself is for the log of a run that shows it
+                said.lines().filter(|line| line.starts_with("SIDE BY SIDE")).for_each(|line| println!("{line}"));
                 return;
             };
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -6632,6 +6743,42 @@ pub(crate) mod tests {
             });
         }
 
+        /// A picture to look at, and a model that finds what is looked for at each of these heights in turn.
+        async fn finds_at(shared: &Arc<Mutex<SharedState>>, name: &str, heights: &[i32]) -> crate::model_cli::tests::FakeCli {
+            let plans: Vec<String> = heights.iter().map(|y| json!({ "found": true, "x": 150, "y": y }).to_string()).collect();
+            let model = crate::daemon::tests::answers_in_order(name, &plans.iter().map(String::as_str).collect::<Vec<_>>());
+            shared.lock().await.config.claude_bin = Some(model.bin.clone());
+            crate::capture::PICTURE.set(Some(CapturedFrame {
+                mime_type: "image/jpeg".into(),
+                base64: "x".into(),
+                width: 800,
+                height: 600,
+                logical_width: 800,
+                logical_height: 600,
+                ..CapturedFrame::default()
+            }));
+            model
+        }
+
+        /// How many pictures the model of [`finds_at`] was asked about.
+        fn looks(model: &crate::model_cli::tests::FakeCli) -> usize {
+            std::fs::read_to_string(Path::new(&model.bin).with_file_name("asked")).map_or(0, |n| n.trim().parse().unwrap())
+        }
+
+        /// The model gives the number that it read, and the menu was scrolled or filled in while it thought.
+        #[test]
+        fn an_entry_by_its_number_is_where_the_menu_has_it_now() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
+            desk.floats = true;
+            on("an_entry_by_its_number_is_where_the_menu_has_it_now", desk, async |shared, desk| {
+                let model = finds_at(&shared, "menu-number", &[155]).await;
+                let id = scene_now(&shared).await.elements.iter().find(|e| e.name == "Próximo").unwrap().id;
+                desk.lock().unwrap().rows = vec![1, 0];
+                assert_eq!(run(&shared, &[json!({ "type": "click", "element": id })]).await.error, None);
+                assert_eq!((desk.lock().unwrap().acted.as_slice(), looks(&model)), (&["clicked Próximo".to_string()][..], 1), "one picture is enough");
+            });
+        }
+
         #[test]
         fn another_entry_on_top_in_a_menu_is_not_clicked() {
             let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
@@ -6657,6 +6804,37 @@ pub(crate) mod tests {
                 shared.lock().await.turn_guard = TurnGuard::default();
                 assert_eq!(run(&shared, &[click()]).await.error.as_deref(), Some(TARGET_CHANGED));
                 assert!(desk.lock().unwrap().acted.is_empty());
+            });
+        }
+
+        /// Two entries change places as the pointer comes: the first picture is old, and the second one tells where it is.
+        #[test]
+        fn an_entry_that_moved_in_its_menu_is_looked_for_once_more() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
+            desk.floats = true;
+            desk.hovered = |desk| desk.rows = vec![1, 0];
+            on("an_entry_that_moved_in_its_menu_is_looked_for_once_more", desk, async |shared, desk| {
+                let model = finds_at(&shared, "menu-moved", &[115, 155]).await;
+                let click = json!({ "type": "click", "target": "Próximo" });
+                assert_eq!(run(&shared, &[click]).await.error, None);
+                assert_eq!((desk.lock().unwrap().acted.as_slice(), looks(&model)), (&["clicked Próximo".to_string()][..], 2));
+            });
+        }
+
+        /// It gets another entry as the pointer comes. Where it stands on the screen by then only another picture tells.
+        #[test]
+        fn a_menu_that_grew_is_looked_at_once_more() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
+            desk.floats = true;
+            desk.hovered = |desk| {
+                if desk.widgets.len() == 2 {
+                    desk.widgets.push(widget("Renomear", BUTTON, ""));
+                }
+            };
+            on("a_menu_that_grew_is_looked_at_once_more", desk, async |shared, desk| {
+                let model = finds_at(&shared, "menu-grew", &[115]).await;
+                assert_eq!(run(&shared, &[json!({ "type": "click", "target": "Próximo" })]).await.error, None);
+                assert_eq!((desk.lock().unwrap().acted.as_slice(), looks(&model)), (&["clicked Próximo".to_string()][..], 2));
             });
         }
 
@@ -9178,6 +9356,37 @@ pub(crate) mod tests {
                 });
             }
 
+            /// The user orders the Enter where it sends a message, says yes to the question, and lume-comp never says what came of it:
+            /// they are told once, and the next request knows.
+            #[test]
+            fn an_enter_after_a_yes_that_nobody_confirmed_is_told_once() {
+                let field = Widget { one_line: false, ..widget("Mensagem", ENTRY, "até já") };
+                let desk = Desk { title: "Conversa", paged: true, tells: Tells::Nothing, address: Address::Told("https://chat.exemplo.com/ana"), ..Desk::new(Some(0), vec![field, widget("Enviar", BUTTON, "")]) };
+                on("asked::an_enter_after_a_yes_that_nobody_confirmed_is_told_once", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let mut ends = shared.lock().await.events_tx.subscribe();
+                    let order = async {
+                        let _ = crate::daemon::start_prompt_turn(&shared, "aperta enter".into(), None, None).await;
+                        let mut told = Vec::new();
+                        // the first one, and whatever comes in the second after it
+                        let mut left = Duration::from_secs(20);
+                        while let Ok(event) = tokio::time::timeout(left, ends.recv()).await {
+                            if let Ok(DaemonEvent::TurnFinished { ok, summary }) = event {
+                                told.push((ok, summary));
+                                left = Duration::from_secs(1);
+                            }
+                        }
+                        told
+                    };
+                    let (told, asked) = tokio::join!(order, user(&mut hud, vec![(true, nothing())]));
+                    assert!(asked[0].line().contains("Mensagem"), "{}", asked[0].line());
+                    assert_eq!(desk.lock().unwrap().acted, ["sent até já"], "{told:?}");
+                    let lost = "Perdi o controle da tela antes de confirmar isto: apertar Enter. Confira na tela antes de pedir de novo.";
+                    assert_eq!(told, [(false, lost.to_string())]);
+                    assert!(shared.lock().await.unsettled.is_some(), "the next request knows");
+                });
+            }
+
             /// How it is now, side by side, in a conversation that is open: with an order that names nobody, "Enviar" goes out at
             /// once and Enter asks first. Which of the two is right is for the user to say; this only holds what is so.
             #[test]
@@ -9267,6 +9476,22 @@ pub(crate) mod tests {
                 });
             }
 
+            /// The order to send comes back with what lume-comp turned down: the same step goes out later, and nobody is asked.
+            #[test]
+            fn a_quick_order_to_send_is_there_again_when_nothing_went_out() {
+                on("asked::a_quick_order_to_send_is_there_again_when_nothing_went_out", chat(1, "oi"), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    shared.lock().await.asked = "manda oi no chat".into();
+                    desk.lock().unwrap().refuses = Some("refused: not now");
+                    assert!(clicks(&shared, "Enviar").await.error.is_some_and(|error| error.contains("not now")));
+                    desk.lock().unwrap().refuses = None;
+                    later(&shared).await;
+                    assert_eq!(clicks(&shared, "Enviar").await.error, None);
+                    assert_eq!(desk.lock().unwrap().acted, ["clicked Enviar"]);
+                    assert!(hud.none_came(), "nobody was asked");
+                });
+            }
+
             /// A message that was sent, or may have been, is neither typed nor sent a second time by the same step.
             #[test]
             fn a_message_that_may_have_gone_is_not_sent_again_by_a_quick_step() {
@@ -9288,8 +9513,11 @@ pub(crate) mod tests {
                         desk.lock().unwrap().tells = Tells::Done;
                         later(&shared).await;
                         let again = run(&shared, &[sends("oi")]).await.error;
+                        // held back for that, and not for want of somebody to ask
+                        let why = if tells == Tells::Done { "already done" } else { FAILED_BEFORE };
+                        assert!(again.as_ref().is_some_and(|again| again.starts_with(why)), "{tells:?}: {again:?}");
                         let desk = desk.lock().unwrap();
-                        assert_eq!((again.is_some(), desk.texts(), desk.acted.len()), (true, 1, 1), "{tells:?}: {again:?}");
+                        assert_eq!((desk.texts(), desk.acted.len()), (1, 1), "{tells:?}: {again:?}");
                     }
                 });
             }
