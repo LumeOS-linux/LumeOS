@@ -18,7 +18,7 @@ asked for, a wrong button, a stray site. What is told as right, wrong or not jud
 the binaries; `--baseline` marks the run the next ones are compared with. A failure keeps its picture,
 trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails; in a round by Keyper, with the codes of `ledger.py`.
 """
-import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time, unicodedata
+import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, socket, statistics, subprocess, sys, tempfile, threading, time, unicodedata
 
 import film, jail, judgement, ledger, site_door
 from cases import CASES, LOST_TO_PRIVACY
@@ -285,6 +285,21 @@ def client(dived):
     return beside
 
 
+def nobody_answers(key):
+    """For the scripted brain: an invented key, and a port that takes a call, hangs up and is of nobody. The Dive looks at both before it
+    starts any model. This is the network and the config of the box, that go away with it: the way to the real Keyper is never here."""
+    if os.path.lexists(key):
+        raise RuntimeError("LAB: there is a key in the box already")
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(jail.INVENTED + "\n")
+    door = socket.create_server(("127.0.0.1", jail.KEYPER_PORT))
+
+    def loop():
+        while True:
+            door.accept()[0].close()
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     """Runs one case. Already in the box, inside a private D-Bus session."""
     import arena as lab
@@ -312,6 +327,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                       **json.loads((box / "config.json").read_text()), **case.config}
             if jail.KEYPER:  # this Dive starts no model without a key, not even the scripted one
                 jail.relay(jail.KEYPER_PORT, jail.KEYPER_DOOR)
+            elif level == "A":
+                nobody_answers(root / "config/lumeos/keyper.key")
             if jail.SITE:
                 jail.relay(site_door.PORT, site_door.SOCKET)
             if level == "A":
