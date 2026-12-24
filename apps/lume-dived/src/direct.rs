@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::capture::{CapturedFrame, SHARED_CAPTURE_DIM, capture_screen};
+use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{self, SharedState, in_front, refresh_windows};
 use crate::times::{self, Part, Spent};
 use crate::worker_pool::WarmWorkerPool;
@@ -95,7 +95,12 @@ pub(crate) enum Act {
         #[serde(default)]
         hold: Option<Held>,
     },
-    Type { text: String },
+    Type {
+        text: String,
+        /// Words a minute, of five letters each. Without it, as fast as it goes.
+        #[serde(default)]
+        wpm: Option<u32>,
+    },
     /// "ctrl+d", "Return".
     Keys { keys: String },
     Scroll {
@@ -132,7 +137,7 @@ pub(crate) struct Sistema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub para: Option<String>,
+    pub monitor: Option<String>,
 }
 
 /// What the model answers.
@@ -253,7 +258,7 @@ pub(crate) fn words(ask: &Ask<'_>, places: &str) -> String {
          {{\"type\":\"double_click\",\"x\":820,\"y\":431}}\n\
          {{\"type\":\"drag\",\"points\":[[300,200],[520,300]]}} presses at the first point, goes through the others and lets go at the last; \
          with \"hold\":\"alt\" most drawing programs leave a copy, \"hold\":\"shift\" keeps the shape\n\
-         {{\"type\":\"type\",\"text\":\"...\"}} where the keyboard is; \\n presses Enter\n\
+         {{\"type\":\"type\",\"text\":\"...\"}} where the keyboard is; \\n presses Enter; \"wpm\":120 types at that pace\n\
          {{\"type\":\"keys\",\"keys\":\"ctrl+d\"}} one key or one shortcut\n\
          {{\"type\":\"scroll\",\"x\":820,\"y\":431,\"dy\":500}} positive goes down\n\
          {{\"type\":\"wait\",\"ms\":500}}\n\
@@ -270,6 +275,16 @@ pub(crate) fn words(ask: &Ask<'_>, places: &str) -> String {
 }
 
 // ---- from the picture to the screen ----
+
+/// The longest edge of a picture that the API takes as it is: at most 1568 pixels and 1568 tiles of 28 by 28. A larger one is made
+/// smaller there, and the points that come back are of a picture nobody here has seen.
+fn longest_edge(wm: &WmState) -> u32 {
+    const MOST: u32 = 1568;
+    let (width, height) = wm.focused_output_ref().map_or((1920.0, 1080.0), lume_wm::WmOutput::logical_size);
+    let part = width.min(height) / width.max(height).max(1.0);
+    let fits = |edge: &u32| edge.div_ceil(28) * ((f64::from(*edge) * part).ceil() as u32 + 1).div_ceil(28) <= MOST;
+    (320..=MOST).rev().find(fits).unwrap_or(320)
+}
 
 /// The one place where a point of a picture becomes a point of the screen.
 #[derive(Debug, Clone, Copy)]
@@ -326,7 +341,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
         };
         let frame = {
             let _time = times::part(shared, Part::Picture).await;
-            capture_screen(&wm, &config, None, Some(SHARED_CAPTURE_DIM)).await
+            capture_screen(&wm, &config, None, Some(longest_edge(&wm))).await
         };
         let frame = match frame {
             Ok(frame) => frame,
@@ -473,11 +488,16 @@ async fn carry_out_one(shared: &Arc<Mutex<SharedState>>, act: &Act, scale: Scale
             trace::emit("input.sent", json!({ "backend": "direct", "ops": ops, "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
             went?;
         }
-        Act::Type { text } => {
+        Act::Type { text, wpm } => {
             daemon::will_type(shared, text).await;
-            for ops in typing(text) {
+            // One letter at a time when it has a pace: 60 s over five letters a word.
+            let (together, rhythm) = wpm.map_or((TOGETHER, RHYTHM), |wpm| (1, Duration::from_millis(12_000 / u64::from(wpm.clamp(10, 1000)))));
+            let mut next = Instant::now();
+            for ops in typing(text, together) {
                 send(shared, ops, None).await?;
-                tokio::time::sleep(RHYTHM).await;
+                // What the sending took counts too.
+                next = (next + rhythm).max(Instant::now());
+                tokio::time::sleep_until(next.into()).await;
             }
         }
         Act::Keys { keys } => {
@@ -496,11 +516,11 @@ async fn carry_out_one(shared: &Arc<Mutex<SharedState>>, act: &Act, scale: Scale
 }
 
 /// A text in small parts, its line ends and tabs as the keys they are.
-fn typing(text: &str) -> Vec<Vec<DiveInputOp>> {
+fn typing(text: &str, together: usize) -> Vec<Vec<DiveInputOp>> {
     let mut parts = Vec::new();
     let mut held = String::new();
     let key = |name: &str| vec![DiveInputOp::KeyCombo { keys: vec![name.into()] }];
-    let mut flush = |held: &mut String, parts: &mut Vec<Vec<DiveInputOp>>| {
+    let flush = |held: &mut String, parts: &mut Vec<Vec<DiveInputOp>>| {
         if !held.is_empty() {
             parts.push(vec![DiveInputOp::TypeText { text: std::mem::take(held) }]);
         }
@@ -513,7 +533,7 @@ fn typing(text: &str) -> Vec<Vec<DiveInputOp>> {
             }
             _ => held.push(letter),
         }
-        if held.chars().count() >= TOGETHER {
+        if held.chars().count() >= together {
             flush(&mut held, &mut parts);
         }
     }
@@ -636,7 +656,7 @@ mod tests {
 
     #[test]
     fn a_text_goes_out_whole_and_in_parts() {
-        let parts = typing("água e açúcar para nós\n\tfim");
+        let parts = typing("água e açúcar para nós\n\tfim", TOGETHER);
         let mut back = String::new();
         for op in parts.iter().flatten() {
             match op {
@@ -649,5 +669,95 @@ mod tests {
             }
         }
         assert_eq!(back, "água e açúcar para nós\n\tfim");
+    }
+
+    /// The largest picture that stays whole, and the edge of it for a monitor of any scale.
+    #[test]
+    fn the_picture_is_not_made_smaller_on_its_way() {
+        let edge = |width, height, scale| {
+            let output = lume_wm::WmOutput { name: "V".into(), width, height, scale, focused: true, ..Default::default() };
+            longest_edge(&WmState { outputs: vec![output], ..WmState::default() })
+        };
+        for (width, height, scale) in [(1920, 1080, 1.0), (3840, 2160, 2.0), (1080, 1920, 1.0), (1280, 800, 1.0), (3440, 1440, 1.0)] {
+            let long = edge(width, height, scale);
+            let other = (f64::from(long) * f64::from(width.min(height)) / f64::from(width.max(height))).round() as u32;
+            assert!(long <= 1568 && long.div_ceil(28) * other.div_ceil(28) <= 1568, "{width}x{height}: {long}x{other}");
+            assert!(long >= 1200, "{width}x{height}: {long}");
+        }
+        assert_eq!(edge(1920, 1080, 1.0), edge(3840, 2160, 2.0));
+    }
+
+    /// A turn of the direct Dive on a fake lume-comp, with what the model says given.
+    async fn turn(name: &str, answers: Vec<Answer>) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, tokio::task::JoinHandle<()>) {
+        STANDS_IN.set(true);
+        let picture = CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..CapturedFrame::default() };
+        crate::capture::PICTURE.set(Some(picture));
+        let (sock, seen) = daemon::tests::fake_comp(name, "ok");
+        let shared = daemon::tests::acting(&sock);
+        let (number, epoch) = {
+            let mut st = shared.lock().await;
+            (st.turns, st.turn_open) = (1, true);
+            st.turn_gen = st.halt.load(std::sync::atomic::Ordering::Acquire);
+            (st.turns, st.turn_gen)
+        };
+        let mind = Mind::Script(std::sync::Mutex::new(answers.into_iter().map(Ok).collect()));
+        let work = daemon::direct_turn(Arc::clone(&shared), mind, "desenha".into(), number, epoch, Allowed(()));
+        let task = tokio::spawn(daemon::in_task(epoch, work));
+        (shared, seen, task)
+    }
+
+    fn acts(acts: Vec<Act>) -> Answer {
+        Answer { acts, ..Answer::default() }
+    }
+
+    fn sent(seen: &std::sync::Mutex<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_from_picture_to_picture_until_the_model_says_done() {
+        let first = acts(vec![
+            Act::Click { x: 100.0, y: 50.0, button: DiveMouseButton::Left, count: 1 },
+            Act::Type { text: "oi".into(), wpm: None },
+        ]);
+        let end = Answer { done: true, say: Some("Está desenhado.".into()), ..Answer::default() };
+        let (shared, seen, task) = turn("direct-loop", vec![first, end]).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        let sent = sent(&seen);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!((sent[0]["x"].as_f64(), sent[0]["y"].as_f64()), (Some(200.0), Some(100.0)), "in places of the screen");
+        assert_eq!(sent[1]["text"], "oi");
+        let ended = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            lume_dive_core::protocol::DaemonEvent::TurnFinished { ok, summary } => Some((ok, summary)),
+            _ => None,
+        });
+        assert_eq!(ended, Some((true, "Está desenhado.".into())));
+        assert!(shared.lock().await.lease.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_it_while_the_model_thinks_and_in_the_middle_of_a_drag() {
+        let long = Act::Drag { points: vec![(10.0, 10.0), (390.0, 290.0), (10.0, 290.0)], hold: Some(Held::Alt) };
+        for (name, answers, first) in [("direct-thinks", vec![], 0), ("direct-drags", vec![acts(vec![long])], 4)] {
+            let (shared, seen, task) = turn(name, answers).await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while daemon::tests::inputs(&seen) < first {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("it began");
+            let stopped = Instant::now();
+            shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("it ends").unwrap();
+            assert!(stopped.elapsed() < Duration::from_millis(500), "{name}: {:?}", stopped.elapsed());
+            let went = daemon::tests::inputs(&seen);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(daemon::tests::inputs(&seen), went, "{name}: nothing after the stop");
+            assert!(shared.lock().await.lease.is_none(), "{name}");
+            let up = sent(&seen).iter().any(|op| op["type"] == "pointer_button" && op["pressed"] == false);
+            assert!(!up, "{name}: the connection closed with the button down, and lume-comp lets go");
+        }
     }
 }

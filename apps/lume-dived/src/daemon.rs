@@ -4707,7 +4707,7 @@ pub(crate) async fn start_prompt_turn(
 
 /// One request of the direct Dive. A stop drops all of it at once: the question to the model, and the lease, which lets go of what
 /// is held. Boxed by its name, as it is large and starts where `start_prompt_turn` is.
-fn direct_turn(
+pub(crate) fn direct_turn(
     shared: Arc<Mutex<SharedState>>,
     mind: crate::direct::Mind,
     prompt: String,
