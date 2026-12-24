@@ -224,7 +224,15 @@ pub fn raised_key<'a, M: Clone + 'a>(button: impl Into<Element<'a, M>>, plate: R
     Element::new(Key { button: button.into(), plate: Plate::Raised(plate), space: Some(space) })
 }
 
+/// A button that draws itself, pressed by the space bar too while the keyboard
+/// is on it: `space` is what it does. The other keys are the button's own.
+pub fn spaced<'a, M: Clone + 'a>(button: impl Into<Element<'a, M>>, space: M) -> Element<'a, M> {
+    Element::new(Key { button: button.into(), plate: Plate::Own, space: Some(space) })
+}
+
 enum Plate {
+    /// The button's.
+    Own,
     Round(Shades, Relief),
     Raised(Raised),
 }
@@ -339,6 +347,10 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Key<'_, M> {
             match event {
                 keyboard::Event::KeyPressed { key, modifiers, repeat, .. } => {
                     if !is_space(key) || !modifiers.is_empty() {
+                        if matches!(self.plate, Plate::Own) {
+                            let event = &Event::Keyboard(event.clone());
+                            self.button.as_widget_mut().update(&mut tree.children[0], event, button, cursor, renderer, clipboard, shell, viewport);
+                        }
                         return;
                     }
                     let mut asked = Asked(false);
@@ -415,6 +427,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Key<'_, M> {
         let (over, down) = tree.state.downcast_ref::<Press>().at(Instant::now());
         let scale = style.scale_factor as f32;
         match &self.plate {
+            Plate::Own => {}
             Plate::Round([rest, hover, pressed], relief) => {
                 let fill = mix(mix(*rest, *hover, over), *pressed, down);
                 draw_plate(renderer, layout.bounds(), fill, relief, scale);
