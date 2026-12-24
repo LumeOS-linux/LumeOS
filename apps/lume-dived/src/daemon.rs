@@ -956,8 +956,16 @@ impl SharedState {
     fn let_go_of_turn(&mut self) {
         let acted = self.outside_acted();
         self.turn_of_outside = None;
-        if let Some(turn) = self.comp_turn.take().filter(|_| acted && self.outside_may_act && !self.status.outside_shut && self.config.enabled) {
+        let Some(turn) = self.comp_turn.take().filter(|_| self.config.enabled) else { return };
+        if acted && self.outside_may_act && !self.status.outside_shut {
             self.hear_outside(turn);
+        } else if let Some(until) = self.name_asked.until().filter(|until| *until > Instant::now()) {
+            // The request ended with a question: Esc twice takes that back too, and only a turn has lume-comp say so.
+            let until = self.ear.as_ref().map_or(until, |ear| ear.until.max(until));
+            self.ear = Some(Ear { turn, until });
+            if let Some(ear) = &self.ear {
+                ear.turn.wake.notify_one();
+            }
         }
     }
 

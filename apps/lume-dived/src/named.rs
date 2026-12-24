@@ -73,8 +73,10 @@ const REST: usize = 1;
 pub(crate) struct Search {
     /// With exactly that name, and in which part.
     exact: Vec<(usize, Found)>,
-    /// The same words with something else between them, see [`is_same`]. They count as exact when nothing has the very name.
-    near: Vec<(usize, Found)>,
+    /// The same words with something else between them, see [`is_same`].
+    near: Vec<Found>,
+    /// The name was written with a "_", a "-" or its ending, so whoever wrote it knows which one it is.
+    spelled: bool,
     /// With a name like it. Never opens without a question.
     alike: Vec<Found>,
     /// The parts that were seen whole.
@@ -97,9 +99,11 @@ impl Search {
     /// Once a search is over. The ones in a folder called `shown`, which Files shows and tells only by its name, then part by
     /// part, the last changed first.
     fn sort(&mut self, shown: &str) {
+        // One that is spelled out is that one. Of the words alone nobody knows what is between them, so all of them count. And
+        // what is only near is as good as the very name once everything was seen: until then it is asked about, wherever it is.
         let near = std::mem::take(&mut self.near);
-        if self.exact.is_empty() {
-            self.exact = near;
+        if self.exact.is_empty() || !self.spelled {
+            self.exact.extend(near.into_iter().map(|found| (REST, found)));
         }
         let shown = low(shown);
         let first = |f: &Found| shown.is_empty() || f.folder().file_name().is_none_or(|n| low(&n.to_string_lossy()) != shown);
@@ -280,21 +284,16 @@ impl NameAsked {
         *self = Self(Some((now, Waiting(shown))), Some(other));
     }
 
-    /// The request of before, when `said` answers that it was for the menu or the program, and for no file. Only an answer
-    /// and nothing more, as "um menu" and "a opção 2, por favor": with any other word, as in "abre o menu Editar" and in "não
-    /// quero o menu", it is a new request.
+    /// How long the user may still answer.
+    pub(crate) fn until(&self) -> Option<Instant> {
+        self.0.as_ref().map(|(at, _)| *at + Self::LASTS)
+    }
+
+    /// The request of before, when `said` answers that it was for the menu or the program, and for no file, see [`picked`].
     pub(crate) fn other(&mut self, said: &str, now: Instant) -> Option<String> {
         let Other(request, last) = self.1.take()?;
         let waits = self.0.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) <= Self::LASTS);
-        const THINGS: [&str; 5] = ["menu", "programa", "program", "app", "aplicativo"];
-        const AROUND: [&str; 21] = [
-            "o", "a", "um", "uma", "the", "e", "era", "foi", "ou", "de", "do", "opcao", "numero", "por", "favor", "option", "number", "it", "is", "s", "please",
-        ];
-        let said = low(said);
-        let words: Vec<&str> = said.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        let says = |w: &str| THINGS.contains(&w) || nth(w) == Some(last);
-        let is_other = words.iter().any(|w| says(w)) && words.iter().all(|w| says(w) || AROUND.contains(w)) && !said.contains('?');
-        (waits && is_other).then(|| {
+        (waits && picked(said, Some(last)) == Some(last)).then(|| {
             self.0 = None;
             request
         })
@@ -306,9 +305,60 @@ impl NameAsked {
     }
 }
 
-/// Which one of a list a word says, from 0 on.
+/// Which one of a list a word says, from 0 on. "Um" is told apart in [`picked`].
 fn nth(word: &str) -> Option<usize> {
-    [["1", "um", "primeiro", "primeira"], ["2", "dois", "segundo", "segunda"], ["3", "tres", "terceiro", "terceira"]].iter().position(|names| names.contains(&word))
+    [["1", "one", "primeiro", "primeira"], ["2", "dois", "segundo", "segunda"], ["3", "tres", "terceiro", "terceira"]].iter().position(|names| names.contains(&word))
+}
+
+const THINGS: [&str; 5] = ["menu", "programa", "program", "app", "aplicativo"];
+/// What may stand around an answer and says nothing.
+const AROUND: [&str; 23] = [
+    "o", "a", "uma", "the", "era", "foi", "it", "is", "s", "opcao", "numero", "option", "number", "por", "favor", "please", "abre", "abra", "open", "arquivo", "pasta",
+    "file", "folder",
+];
+
+fn words_of(said: &str) -> Vec<String> {
+    let said = said.to_lowercase();
+    // "É o menu", and not the "e" of "o menu e o arquivo".
+    said.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && *w != "é").map(low).collect()
+}
+
+/// Which one of a list `said` answers, from 0 on: one number, and no word that is not of an answer. "O segundo vídeo da página"
+/// is a new request. `thing` is the number of the menu or the program, where that is one of the list.
+fn picked(said: &str, thing: Option<usize>) -> Option<usize> {
+    let words = words_of(said);
+    let (mut picks, mut one) = (Vec::new(), false);
+    for word in words.iter().map(String::as_str).filter(|w| !AROUND.contains(w)) {
+        if word == "um" {
+            one = true;
+        } else {
+            picks.push(if THINGS.contains(&word) { thing? } else { nth(word)? });
+        }
+    }
+    picks.dedup();
+    match picks.as_slice() {
+        _ if said.contains('?') => None,
+        [pick] => Some(*pick),
+        // "Opção um", and in "um menu" it is no number.
+        [] if one => Some(0),
+        _ => None,
+    }
+}
+
+/// Whether `said` has a no in it, and whether that is all: "nenhum dos dois" is, and "não, abre o Firefox" asks for something.
+fn turned_down(said: &str) -> (bool, bool) {
+    const NO: [&str; 11] = ["nao", "nem", "nenhum", "nenhuma", "nada", "not", "none", "neither", "cancela", "cancelar", "cancel"];
+    const WITH_NO: [&str; 21] = [
+        "um", "quero", "queria", "e", "dos", "das", "de", "duas", "desses", "dessas", "deles", "delas", "isso", "esse", "essa", "obrigado", "obrigada", "of", "them",
+        "these", "thanks",
+    ];
+    let words = words_of(said);
+    // Alone it is English; "no Documents" says where.
+    let english = matches!(words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["no"] | ["no", "thanks"]);
+    let is_no = |w: &&String| NO.contains(&w.as_str());
+    let all = words.iter().all(|w| is_no(&w) || nth(w).is_some() || [&WITH_NO[..], &AROUND, &THINGS].iter().any(|of| of.contains(&w.as_str())));
+    let any = words.iter().any(|w| is_no(&w));
+    (any || english, any && all || english)
 }
 
 impl Waiting {
@@ -334,13 +384,14 @@ impl Waiting {
         if self.0.is_empty() {
             return Some(by_name(name, Wanted::Either));
         }
-        let word = low(name);
-        // "Um menu" is no number one, and "um" alone is.
-        let alone = word.split_whitespace().count() == 1;
-        let nth = word.split_whitespace().filter(|w| alone || *w != "um").filter_map(nth).min();
+        match turned_down(said) {
+            (_, true) => return Some(Request::Nothing),
+            (true, _) => return None,
+            _ => {}
+        }
         let mut inside = self.0.iter().filter(|f| f.folder().file_name().is_some_and(|n| is_named(name, &n.to_string_lossy())));
         let by_folder = inside.next().filter(|_| inside.next().is_none());
-        by_folder.or_else(|| self.0.get(nth?)).cloned().map(Request::This)
+        by_folder.or_else(|| self.0.get(picked(said, None)?)).cloned().map(Request::This)
     }
 }
 
@@ -359,6 +410,8 @@ pub(crate) enum Request {
     Path(String),
     /// One of those the Dive had shown.
     This(Found),
+    /// None of them.
+    Nothing,
     /// A page of Settings.
     Page(&'static str),
 }
@@ -603,6 +656,16 @@ async fn look_in(shared: &Arc<TokioMutex<SharedState>>, name: &str, wanted: Want
     tokio::task::spawn_blocking(look).await.map_err(|err| err.to_string())
 }
 
+/// Leaves a question open, unless the request was stopped before it was asked: then nobody waits for an answer.
+async fn waits_for(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, ask: impl FnOnce(&mut NameAsked)) -> Result<(), Told> {
+    let mut st = shared.lock().await;
+    if st.halt.load(Ordering::Acquire) != epoch {
+        return Err(crate::daemon::STOPPED.to_string().into());
+    }
+    ask(&mut st.name_asked);
+    Ok(())
+}
+
 /// Does what [`request`] found. The answer is what the user reads.
 pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, request: Request) -> Result<Told, Told> {
     let home = crate::daemon::home();
@@ -614,6 +677,7 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             launch(shared, epoch, ("lume-settings", None), &[page.into()], (None, None), || Ok(())).await?;
             return Ok("Abri as configurações nessa página.".to_string().into());
         }
+        Request::Nothing => return Ok("Certo, não abri nada.".to_string().into()),
         Request::This(found) => (found.path.display().to_string(), Search { exact: vec![(COMMON, found)], whole: [true; 2], ..Search::default() }),
         Request::Path(path) => {
             let (of, home) = (path.clone(), home.clone());
@@ -623,11 +687,7 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             let first: Vec<Found> = seen.exact.into_iter().take(2).map(|(_, found)| found).collect();
             let list: Vec<String> = first.iter().zip(1..).map(|(f, n)| format!("{n}) {} em {}", called(f), shown(&place(f, &home)))).collect();
             let question = format!("Achei isso nas suas pastas, e também pode ser um menu ou um programa. Qual abro? {}; {}) o menu ou programa", list.join("; "), first.len() + 1);
-            let mut st = shared.lock().await;
-            if st.halt.load(Ordering::Acquire) != epoch {
-                return Err(crate::daemon::STOPPED.to_string().into());
-            }
-            st.name_asked.ask_either(Instant::now(), first, request);
+            waits_for(shared, epoch, |name| name.ask_either(Instant::now(), first, request)).await?;
             return Err(Told { user: question, model: "asked the user which one, on the HUD. Stop here: the user answers there".into() });
         }
         Request::Name(name, wanted) | Request::Guess(name, wanted) | Request::Part(name, wanted) => {
@@ -641,7 +701,7 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
     match next {
         Next::Say(why) => Err(why.into()),
         Next::Which(question, shown) => {
-            shared.lock().await.name_asked.ask_which(Instant::now(), shown);
+            waits_for(shared, epoch, |name| name.ask_which(Instant::now(), shown)).await?;
             let count = if seen.exact.is_empty() { seen.alike.len() } else { seen.exact.len() };
             let model = format!("found {count} with that name and asked the user which one, on the HUD. Stop here: the user answers there");
             Err(Told { user: question, model })
@@ -825,6 +885,7 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
     if name.is_empty() || name.contains('/') || is_closed(&name) {
         return add(&|seen| seen.whole = [true; 2]);
     }
+    add(&|seen| seen.spelled = name.contains(['_', '-', '.']));
     // What could not be read: a part with such a place was not seen whole.
     let mut unread = [false; 2];
     let mut real: Vec<PathBuf> = Vec::new();
@@ -856,13 +917,13 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
         add(&|seen| {
             if exact {
                 // The very name of something that a link had shown by another one.
-                seen.near.retain(|(_, f)| f.path != found.path);
+                seen.near.retain(|f| f.path != found.path);
             }
-            let known = seen.exact.iter().chain(&seen.near).map(|(_, f)| f).chain(&seen.alike).any(|f| f.path == found.path);
+            let known = seen.exact.iter().map(|(_, f)| f).chain(&seen.near).chain(&seen.alike).any(|f| f.path == found.path);
             if fits && !known && exact && seen.exact.len() < MOST {
                 seen.exact.push((part, found.clone()));
             } else if fits && !known && near && seen.near.len() < MOST {
-                seen.near.push((part, found.clone()));
+                seen.near.push(found.clone());
             } else if fits && !known && !exact && !near && seen.alike.len() < MOST {
                 seen.alike.push(found.clone());
             }
@@ -1179,6 +1240,14 @@ mod tests {
         for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
             assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
         }
+        // One that is only near waits for all of it, for the very name may be in what nobody saw: it is asked about, however it was said.
+        for (spelled, whole, opens) in [(true, [true, false], false), (false, [true, false], false), (true, [false, false], false), (true, [true, true], true), (false, [true, true], true)] {
+            let mut seen = Search { near: vec![file.clone()], spelled, whole, ..Search::default() };
+            seen.sort("");
+            let next = next("no-ta.txt", &seen, &home.0);
+            assert_eq!(matches!(next, Next::Open(_)), opens, "{spelled} {whole:?}: {next:?}");
+            assert!(opens || matches!(&next, Next::Which(q, _) if q.contains("até agora") && q.contains("nota.txt em ~/Documents/a")), "{next:?}");
+        }
     }
 
     #[test]
@@ -1309,11 +1378,14 @@ mod tests {
         assert!(question.contains("Achei 5") && at(1, "b") && at(2, "d") && at(3, "c") && !question.contains("Documents/a"), "{question}");
         // and the answer is one of these, by its number or its folder, once
         let answer = |said: &str| Waiting(shown.clone()).answer(said);
-        for (said, folder) in [("1", "b"), ("o segundo", "d"), ("a terceira", "c"), ("a da pasta d", "d"), ("b", "b")] {
+        for (said, folder) in [("1", "b"), ("o segundo", "d"), ("a terceira", "c"), ("a da pasta d", "d"), ("b", "b"), ("um", "b"), ("opção um", "b"), ("o número um", "b"), ("abre o 2, por favor", "d"), ("o segundo arquivo", "d")] {
             assert!(matches!(answer(said), Some(Request::This(f)) if f.path == home.0.join(format!("Documents/{folder}/nota.txt"))), "{said}");
         }
-        for said in ["4", "nenhum", "b ou d", ""] {
+        for said in ["4", "b ou d", "", "um ou dois", "o primeiro e o segundo", "abre o segundo vídeo da página", "não, abre o firefox", "não é a da pasta d, é outra coisa"] {
             assert_eq!(answer(said), None, "{said}");
+        }
+        for said in ["nenhum", "nenhum dos dois", "não quero o primeiro", "Não, obrigado.", "não é o 2", "nem um nem dois", "no", "cancela"] {
+            assert_eq!(answer(said), Some(Request::Nothing), "{said}");
         }
     }
 
@@ -1517,7 +1589,12 @@ mod tests {
             assert_eq!(home.next(&name), Next::Open(look(&home.0.join(file)).unwrap()), "{said}");
         }
         home.put("Development/app/gastos 2025.xlsx", b"PK", 1);
-        assert!(matches!(home.next("gastos 2025"), Next::Open(f) if f.path.ends_with("app/gastos 2025.xlsx")), "the very name, though the others are nearer");
+        // the words alone, spoken or written, do not say which: a space is no proof that it is the one with a space
+        let Next::Which(why, _) = home.next("gastos 2025") else { panic!("it asks") };
+        for one in ["gastos 2025.xlsx em ~/Development/app", "gastos_2025.xlsx em ~/Documents", "gastos-2025.xlsx em ~/Downloads"] {
+            assert!(why.contains("Achei 3.") && why.contains(one), "{why}");
+        }
+        assert!(matches!(home.next("gastos 2025.xlsx"), Next::Open(f) if f.path.ends_with("app/gastos 2025.xlsx")), "with its ending it is spelled out");
         // two with the very name are two
         home.put("Pictures/gastos_2025.xlsx", b"PK", 1);
         assert!(matches!(home.next("gastos_2025"), Next::Which(why, _) if why.contains("Achei 2.")));
@@ -1535,7 +1612,7 @@ mod tests {
             assert!(request == said && seen.exact.len() == 1 && seen.exact[0].1.path == home.0.join(file), "{either:?}");
             for (answer, other) in [
                 ("o menu", true), ("2", true), ("o segundo", true), ("o programa.", true), ("um menu", true), ("um programa", true), ("É o menu!", true),
-                ("o menu, por favor", true), ("a opção 2", true), ("1", false), ("um", false), ("o primeiro", false),
+                ("o menu, por favor", true), ("a opção 2", true), ("abre o menu", true), ("1", false), ("um", false), ("opção um", false), ("o menu ou o programa", false), ("nenhum dos dois", false), ("o primeiro", false),
                 // each is a new request, and opens nothing by itself
                 ("abre o menu Editar", false), ("não quero o menu", false), ("um menu bonito", false), ("o menu?", false),
             ] {
@@ -1545,7 +1622,8 @@ mod tests {
                 let mut st = runtime.block_on(shared.lock());
                 assert_eq!(st.name_asked.other(answer, Instant::now()).as_deref(), other.then_some(said), "{answer}");
                 let file = st.name_asked.take(Instant::now()).and_then(|waiting| waiting.answer(answer));
-                assert_eq!(matches!(file, Some(Request::This(_))), ["1", "um", "o primeiro"].contains(&answer), "{answer}: {file:?}");
+                assert_eq!(matches!(file, Some(Request::This(_))), ["1", "um", "opção um", "o primeiro"].contains(&answer), "{answer}: {file:?}");
+                assert_eq!(file == Some(Request::Nothing), ["não quero o menu", "nenhum dos dois"].contains(&answer), "{answer}: {file:?}");
             }
             // stopped before it was asked: there is nothing to answer
             assert_eq!(runtime.block_on(open(&shared, 7, either.clone())).unwrap_err().user, crate::daemon::STOPPED);
@@ -1579,10 +1657,16 @@ mod tests {
         // the search has 300 ms, and the machine of the tests may be busy
         let mut tries = (0..20).map(|_| runtime.block_on(open(&shared, 0, Request::Name("ata.pdf".into(), Wanted::Either))).unwrap_err());
         let why = tries.find(|why| why.user.contains("Achei 2")).unwrap();
+        // and nothing is opened, nor said to have failed, for a no
+        assert_eq!(runtime.block_on(open(&shared, 0, Request::Nothing)), Ok(Told::from("Certo, não abri nada.".to_string())));
+        let waits = || runtime.block_on(shared.lock()).name_asked.take(Instant::now()).is_some();
+        assert!(waits(), "the answer is waited for");
+        // stopped before it was asked
+        assert!((0..20).any(|_| runtime.block_on(open(&shared, 7, Request::Name("ata.pdf".into(), Wanted::Either))).unwrap_err().user == crate::daemon::STOPPED));
+        assert!(!waits(), "and no answer is waited for");
         crate::daemon::tests::HOME.set(None);
         assert!(why.user.contains("Divorcio") && why.user.contains("Contas"), "{why:?}");
         assert!(why.model.contains("found 2") && !["Divorcio", "Contas", "Documents"].iter().any(|name| why.model.contains(name)), "{why:?}");
-        assert!(runtime.block_on(shared.lock()).name_asked.take(Instant::now()).is_some(), "and the answer is waited for");
     }
 
     /// `said` right after the Dive asked for a name, with `home` as the home.
