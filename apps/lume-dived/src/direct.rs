@@ -1117,7 +1117,7 @@ pub(crate) mod tests {
             screen.elements.push(crate::scene::Element { id: 7, page: Some(1.0), ..button });
             crate::actions::tests::describe_screen(Some(screen));
             crate::actions::tests::PLACES.set(places.into());
-            let (_cli, mind) = writes(name, &[&["press #7", second], &["say \"Fim.\""]], false);
+            let (_cli, mind) = writes(name, &[&["press #7\n", second], &["say \"Fim.\""]], false);
             let (_shared, seen, task) = turn_of(name, "tenta de novo", mind).await;
             tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
             crate::actions::tests::PLACES.take();
