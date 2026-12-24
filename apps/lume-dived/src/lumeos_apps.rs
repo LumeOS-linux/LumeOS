@@ -15,7 +15,7 @@ use lume_wm::{DiveInputOp, DiveMouseButton, WmWindow};
 
 use crate::confirm::Asks;
 use crate::risk::{Kind, Verdict};
-use crate::which_file::{Act, File, Name, Request};
+use crate::which_file::{Act, File, Name, Request, Stray};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum App {
@@ -226,8 +226,11 @@ pub(crate) struct Typed {
     came: bool,
     /// The title of the editor when the user asked. None if it was not open.
     start: Option<String>,
-    /// The name in front when the user said yes to losing all of that text, where the request may be about another file.
-    agreed: Option<String>,
+    /// The name in front when the user said yes to it, where the request may be about another file, and whether that was to losing all
+    /// of its text. A yes to saving it is no yes to that.
+    agreed: Option<(String, bool)>,
+    /// What an earlier request leaves open. See [`Typed::may_be_elsewhere`].
+    doubt: Option<Doubt>,
     /// When the Dive let go of what was selected under this name, for the batch that comes next.
     let_go: Option<(std::time::Instant, String)>,
     /// The name in front when the Dive last clicked on what may be a file there, and what the model called it.
@@ -522,6 +525,14 @@ struct Waits {
     opened: Vec<Vec<String>>,
     at: std::time::Instant,
     takes: std::time::Duration,
+}
+
+/// Where the user said to go in an earlier request, without a name of a file that is known here, and that nobody saw.
+#[derive(Clone, PartialEq, Eq)]
+struct Doubt {
+    stray: Stray,
+    /// The name in front when they said so.
+    was: Option<String>,
 }
 
 /// How long what would change a text waits for the title: for a file that is opened in the editor, and for one that a program
@@ -895,7 +906,7 @@ impl std::fmt::Debug for Typed {
 
 impl Typed {
     fn of(&self, front: &WmWindow) -> Self {
-        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), asked: self.asked.clone(), may_lose: self.may_lose, last: self.last, said: self.said.clone(), tried: self.tried.clone(), waits: self.waits.clone(), began: self.began, came: self.came, start: self.start.clone(), agreed: self.agreed.clone(), ..Self::default() } }
+        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), asked: self.asked.clone(), may_lose: self.may_lose, last: self.last, said: self.said.clone(), tried: self.tried.clone(), waits: self.waits.clone(), began: self.began, came: self.came, start: self.start.clone(), agreed: self.agreed.clone(), doubt: self.doubt.clone(), ..Self::default() } }
     }
 
     pub(crate) fn may_lose(self, yes: bool) -> Self {
@@ -987,11 +998,19 @@ impl Typed {
         self.waits.as_ref().filter(|waits| !asked.has_files() && !asked.is_here() && self.tried.as_ref().is_none_or(|tried| tried.file.is_none()) && !waits.is_there(title))
     }
 
-    /// Whether `act` may be meant for a file that did not come: the request goes somewhere that nobody here knows for a part of the text
-    /// in front, and the title is the one of when they asked.
+    /// Whether `act` may be meant for a file that did not come: this request, or an earlier one that this says nothing of, goes somewhere
+    /// that nobody here knows for a part of the text in front, and the title does not say that it is that. Then the user is asked.
     fn may_be_elsewhere(&self, title: &str, asked: &Request, act: Act) -> bool {
         let name = name_of(title);
-        asked.may_be_elsewhere(act) && self.agreed.as_deref() != Some(name) && self.start.as_deref().is_none_or(|start| name_of(start) == name)
+        if self.agreed.as_ref().is_some_and(|(of, all)| of == name && (*all || act != Act::Erase)) {
+            return false;
+        }
+        if let Some(stray) = asked.stray_for(act) {
+            // "Abre aquilo": the Dive opened a file for it, by its path.
+            let opened = || self.tried.as_ref().and_then(|tried| tried.file.as_ref()).is_some_and(|file| self.is_there(file, title, asked, true));
+            return !(stray.is_reached(name, self.start.as_deref().map(name_of)) || !stray.has_words() && opened());
+        }
+        !asked.has_files() && !asked.is_here() && self.doubt.as_ref().is_some_and(|doubt| !doubt.stray.is_reached(name, doubt.was.as_deref()))
     }
 
     /// Whether `act` would be done in another file than the one that was asked for.
@@ -1006,9 +1025,16 @@ impl Typed {
     }
 
     /// Whether the file in front is one that nobody asked for: it was another when they did.
-    fn is_astray(&self, title: &str, asked: &str) -> bool {
+    fn is_astray(&self, title: &str, asked: &str, act: Act) -> bool {
         let Some(start) = self.start.as_deref().map(name_of).filter(|start| *start != name_of(title)) else { return false };
         let request = Request::read(asked);
+        if let Some(stray) = request.last_stray() {
+            // What would lose a text is asked, by the name of this one, and what they said yes to goes on.
+            let is_asked = matches!(act, Act::Save | Act::Close) || self.has_all(title) || act == Act::Erase && self.wants(title, asked) != Wants::No;
+            if stray.is_reached(name_of(title), Some(start)) || is_asked || self.agreed.as_ref().is_some_and(|(of, _)| of == name_of(title)) {
+                return false;
+            }
+        }
         // The first time that a text is saved gives it a name.
         let gets_a_name = start == UNTITLED && request.saves();
         let came = self.waits.as_ref().is_some_and(|waits| waits.is_there(title));
@@ -1026,7 +1052,7 @@ impl Typed {
                 if self.misses(title, asked, act) || tried && request.has_files() && !request.files_for(act, true).is_empty() {
                     return Some(NOT_OPEN);
                 }
-                if act != Act::Copy && self.is_astray(title, asked) {
+                if act != Act::Copy && self.is_astray(title, asked, act) {
                     return Some(ANOTHER_FILE);
                 }
             }
@@ -1078,13 +1104,24 @@ impl Typed {
         let (before, now) = (Request::read(&self.asked), Request::read(asked));
         let tried = self.tried.take();
         let file = before.files().last().filter(|file| matches!(file, File::Named(_))).cloned().or_else(|| tried.as_ref().and_then(|tried| tried.file.clone()));
+        let mut left = before.leaves_in_doubt();
         if self.came || now.has_files() || now.is_here() {
             self.waits = None;
         } else if let Some(file) = file.filter(|file| may_be_of_the_editor(file, tried.is_some())) {
             let at = tried.as_ref().map(|tried| tried.at).or(self.began).unwrap_or_else(std::time::Instant::now);
             let takes = tried.as_ref().map_or(FILE_OPENS, |tried| tried.takes);
             self.waits = Some(Waits { file, opened: tried.map(|tried| tried.opened).unwrap_or_default(), at, takes });
+            left = None;
+        } else if left.is_some() {
+            // They went on to somewhere else.
+            self.waits = None;
         }
+        // The same of where they said to go, which is no name of a file here.
+        let was = self.start.as_deref().map(|start| name_of(start).to_string());
+        let there = |doubt: &Doubt| titles.iter().any(|title| doubt.stray.is_reached(name_of(title), doubt.was.as_deref()));
+        let over = self.came || self.agreed.as_ref().is_some_and(|(_, all)| *all) || now.has_files() || now.is_here();
+        let doubt = left.map(|stray| Doubt { stray, was }).or_else(|| self.doubt.take());
+        self.doubt = doubt.filter(|doubt| !over && !there(doubt));
         (self.asked, self.began, self.came, self.agreed) = (asked.into(), Some(std::time::Instant::now()), false, None);
     }
 
@@ -1114,7 +1151,7 @@ impl Typed {
 
     /// The user stopped it: nothing that they asked for is waited for any more.
     pub(crate) fn stopped(&mut self) {
-        (self.waits, self.came) = (None, true);
+        (self.waits, self.doubt, self.agreed, self.came) = (None, None, None, true);
     }
 
     /// A program opened a file in the editor for `task`, by one of these `names`. With none it opens a new text where the editor
@@ -1239,9 +1276,14 @@ impl Typed {
             tried.new |= ops.iter().any(writes_over);
         }
         // They said yes to this one, by its name.
-        let all = self.has_all(&front.title) && ops.iter().any(writes_over);
+        // In one batch, or in two.
+        let selects = ops.iter().position(selects_all).or(self.has_all(&front.title).then_some(0));
+        let all = selects.is_some_and(|from| ops[from..].iter().any(writes_over));
+        let writes = |act: Act| ops.iter().any(|op| act_of(op, &self.said, from) == Some(act)) && self.may_be_elsewhere(name, &request, act);
         if all && self.may_be_elsewhere(name, &request, Act::Erase) {
-            self.agreed = Some(name.into());
+            self.agreed = Some((name.into(), true));
+        } else if writes(Act::Save) || writes(Act::Close) {
+            self.agreed = Some((name.into(), false));
         }
         let agreed = all || ops.iter().any(|op| writes_the_file(op, &self.said) || matches!(act_of(op, &self.said, from), Some(Act::Erase | Act::Cut)));
         if agreed && self.waits.as_ref().is_some_and(|waits| waits.at.elapsed() >= STILL_MEANT) {
@@ -2941,6 +2983,37 @@ mod tests {
             ("procura erro e troca por acerto", ONE, &[("a palavra erro", Twice("erro")), ("", Types("acerto"))], &[("notas.txt", "um acerto aqui")]),
             ("procura o erro, corrige e salva", ONE, &[("a palavra erro", Twice("erro")), ("", Types("acerto")), ("", Key("ctrl+s"))], &[("notas.txt", "um acerto aqui")]),
             ("vai para o fim e apaga a última linha", LINES, &[("", Key("ctrl+End")), ("", Key("Home")), ("", Key("shift+End")), ("", Key("Delete")), ("", Key("BackSpace"))], &[("notas.txt", "a\nb")]),
+            ("entra na lista de compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("clica na lista de compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("muda para a lista de compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("na lista de compras, apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("a lista de compras, apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("vai lá na lista de compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("abre aí a lista de compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("procura compras e apaga tudo", &[("notas.txt", "x"), ("lista-de-compras.txt", "pão")], &[("lista-de-compras.txt", Brings("lista-de-compras.txt")), ("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "x"), ("lista-de-compras.txt", "")]),
+            ("volta para as minhas notas e apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("Dive, por favor, apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("oi, pode apagar tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("ok, apaga tudo agora", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("tá, beleza, então apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("quero que você apague tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("abre o menu e apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("apaga tudo e entra na lista de compras", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("vai lá e apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
+            ("arruma os erros e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("corrige a introdução e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("revisa tudo e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("melhora o português e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("traduz para inglês e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("formata o texto e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("arruma isso e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("escreve leite, pão e ovos e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("escreve a lista de compras e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("escreve oi na lista de compras e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("procura erro e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("põe em ordem alfabética e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("faz uma lista de compras e salva", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
+            ("salva as alterações", ONE, &[("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
             ("vai para o fim, escreve oi e salva", ONE, &[("", Key("ctrl+End")), ("", Types("oi")), ("", Key("ctrl+s"))], &[("notas.txt", "um erro aquioi")]),
             ("seleciona tudo e apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
             ("seleciona o documento e apaga tudo", ONE, &[("", Key("ctrl+a")), ("", Key("Delete"))], &[("notas.txt", "")]),
@@ -3149,7 +3222,51 @@ mod tests {
             // Nobody knows whether that is a file: before a text is lost they are asked, by the name of the one in front.
             ("vai para a lista de compras e apaga tudo", &[("lista de compras", Nothing), ("", Key("ctrl+a"))], ASKS),
             ("vai para a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
-            ("volta para as minhas notas e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("entra na lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("clica na lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("passa para a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("pula para a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("muda para a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("troca para a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("põe na lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("na lista de compras, apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("a lista de compras, apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("lista de compras, apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("agora a lista de compras: apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("vai lá na lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("volta lá para a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("abre lá a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("abre pra mim a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("abre por favor a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("abre, por favor, a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("abre agora a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("abre aí a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("mostra aí a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("abre aqui a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("procura lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("procura relatório e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("mostra notas velhas e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("vai para o começo da lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("vai para o edital e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("carrega a ata de ontem, apaga tudo e salva", &[("", Key("ctrl+a"))], ASKS),
+            ("copia a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
+            ("apaga tudo depois de ir para a lista de compras", &[("", Key("ctrl+a"))], ASKS),
+            ("load the shopping list and erase everything", &[("", Key("ctrl+a"))], ASKS),
+            ("puxa a ata e salva", &[("", Key("ctrl+s"))], ASKS),
+            ("salva a lista de compras", &[("", Key("ctrl+s"))], ASKS),
+            ("corrige a ata de ontem e salva", &[("", Key("ctrl+s"))], ASKS),
+            ("traduz o relatório e salva", &[("", Key("ctrl+s"))], ASKS),
+            ("embeleza o rascunho e salva", &[("", Key("ctrl+s"))], ASKS),
+            ("puxa a ata e fecha", &[("o × da aba", Nothing)], ASKS),
+            ("fecha a lista de compras", &[("o × da aba", Nothing)], ASKS),
+            // The wrong one came: another title proves nothing.
+            ("vai para a lista de compras e apaga tudo", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a"))], ASKS),
+            ("entra na lista de compras e apaga tudo", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a"))], ASKS),
+            ("procura a lista de compras e apaga tudo", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a"))], ASKS),
+            ("na lista de compras, apaga tudo", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a"))], ASKS),
+            ("muda para a lista de compras e apaga tudo", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+a"))], ASKS),
+            ("procura a lista de compras e escreve oi", &[("contas.txt", Brings("contas.txt")), ("", Types("oi"))], ANOTHER_FILE),
+            ("entra na lista de compras e escreve oi", &[("contas.txt", Brings("contas.txt")), ("", Types("oi"))], ANOTHER_FILE),
             ("mostra a lista de compras e troca tudo por oi", &[("", Key("ctrl+a"))], ASKS),
             ("procura a lista de compras e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
             ("abre meu texto e apaga tudo", &[("", Key("ctrl+a"))], ASKS),
@@ -3286,6 +3403,48 @@ mod tests {
         assert_eq!((judged(&agreed, GOES, keys("ctrl+s")), judged(&agreed, GOES, keys("ctrl+a"))), (Say::Go, Say::Go));
         agreed.begins(GOES, &["notas.txt"]);
         assert!(matches!(judged(&agreed, GOES, keys("ctrl+a")), Say::Ask(_)));
+        // In one batch too. And a yes to save it is no yes to erase it.
+        let once = begins(GOES, Some("notas.txt")).in_the_editor(&front, &[keys("ctrl+a"), text("oi")], 7);
+        assert_eq!(judged(&once, GOES, keys("ctrl+s")), Say::Go);
+        const SAVES: &str = "entra na lista de compras, escreve oi, salva e apaga tudo";
+        let saved = begins(SAVES, Some("notas.txt")).in_the_editor(&front, &[keys("ctrl+s")], 7);
+        assert_eq!(judged(&saved, SAVES, keys("ctrl+s")), Say::Go);
+        assert!(matches!(judged(&saved, SAVES, keys("ctrl+a")), Say::Ask(_)));
+        // The yes is for that file, and a stop takes it back.
+        assert!(matches!(super::judge(App::Editor, "contas.txt", SAVES, "", &saved, &[keys("ctrl+s")]), Say::Ask(_)));
+        let mut stops = once.clone();
+        stops.stopped();
+        assert!(matches!(judged(&stops, GOES, keys("ctrl+s")), Say::Ask(_)));
+        // Said in two requests, the doubt goes on to the next one, until they say which file they mean, it comes, or they stop it.
+        for first in ["vai para a lista de compras", "entra na lista de compras", "muda para a lista de compras", "a lista de compras", "abre a lista de compras", "abre aí a lista de compras"] {
+            let next = |asked: &str, title: &str, stops: bool| {
+                let mut before = begins(first, Some("notas.txt"));
+                if stops {
+                    before.stopped();
+                }
+                before.begins(asked, &[title]);
+                before.starts_with(Some(title.into()));
+                super::judge(App::Editor, title, asked, "", &before, &[keys("ctrl+a")])
+            };
+            assert_eq!(asks(&next("apaga tudo", "notas.txt", false)), "Você quer que eu apague ou troque o texto todo de «notas.txt»?", "{first}");
+            assert!(matches!(next("apaga tudo", "contas.txt", false), Say::Ask(_)), "{first}: the wrong one");
+            assert_eq!(next("apaga tudo", "lista-de-compras.txt", false), Say::Go, "{first}: it came");
+            assert_eq!(next("apaga tudo neste", "notas.txt", false), Say::Go, "{first}");
+            assert_eq!(next("apaga tudo do notas.txt", "notas.txt", false), Say::Go, "{first}");
+            assert_eq!(next("apaga tudo", "notas.txt", true), Say::Go, "{first}: a stop");
+        }
+        // After a file that did not come, the last place that they said is what counts.
+        let mut before = begins("abre dados.csv", Some("notas.txt"));
+        before.begins("vai para a lista de compras", &["notas.txt"]);
+        assert!(before.waits.is_some());
+        before.begins("apaga tudo", &["notas.txt"]);
+        assert!(matches!(judged(&before, "apaga tudo", keys("ctrl+a")), Say::Ask(_)));
+        for first in ["abre o firefox", "vai para o fim", "procura erro", "escreve oi", "aumenta o volume", "abre o menu", "volta para as minhas notas"] {
+            let mut before = begins(first, Some("notas.txt"));
+            before.begins("apaga tudo", &["notas.txt"]);
+            before.starts_with(Some("notas.txt".into()));
+            assert_eq!(judged(&before, "apaga tudo", keys("ctrl+a")), Say::Go, "{first}");
+        }
         // What is no file of the editor is waited for by nobody.
         for asked in ["abre a foto.png", "abre o whatsapp", "vai para o fim", "abre o firefox"] {
             let mut before = begins(asked, Some("notas.txt"));

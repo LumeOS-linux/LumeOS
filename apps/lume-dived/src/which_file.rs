@@ -184,6 +184,39 @@ impl Verb {
     }
 }
 
+/// Somewhere that the request goes to, or something that it is about, that nobody here knows: maybe another file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stray {
+    /// Where it stands among the words of the request.
+    at: usize,
+    /// What is left of it, without what only leads there.
+    words: Vec<String>,
+    /// They go there, and the next request may be about it.
+    goes: bool,
+    /// It may as well be more of what is written, looked for or copied: it stands in the way of losing all of a text, and not of saving.
+    soft: bool,
+    looks: bool,
+}
+
+impl Stray {
+    /// Whether the text of the name `now` is it, the one in front having been `was`. Another title alone does not say so: that may be
+    /// the wrong file. Where nothing is left of what they said, it is all that there is to go by.
+    pub(crate) fn is_reached(&self, now: &str, was: Option<&str>) -> bool {
+        let changed = was.is_none_or(|was| low(was) != low(now));
+        let Some(name) = Name::of(now) else { return false };
+        let tells = |word: &&String| {
+            let word = word.as_str();
+            !(LIGHT.contains(&word) || KINDS.contains(&word) || ALSO_KINDS.contains(&word) || OTHERS.contains(&word) || word.chars().all(|c| c.is_ascii_digit()))
+        };
+        let is_it = Name::of(&self.words.join(" ")).is_some_and(|said| said.is(&name));
+        is_it || changed && (self.words.is_empty() || self.words.iter().filter(tells).any(|word| name.words.contains(word)))
+    }
+
+    pub(crate) fn has_words(&self) -> bool {
+        !self.words.is_empty()
+    }
+}
+
 /// How a file stands in its part of the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -201,9 +234,6 @@ struct Part {
     files: Vec<(Role, File)>,
     /// Where the names of them are in the request.
     names: Vec<Range<usize>>,
-    /// It goes to, opens or looks for something that nobody here knows for a part of the text in front or of the program: maybe a
-    /// file. See [`Reader::goes_elsewhere`].
-    strays: Option<Verb>,
 }
 
 impl Part {
@@ -229,6 +259,10 @@ pub(crate) struct Request {
     saves: bool,
     /// The names that it gives to a text: "salva como X".
     called: Vec<Name>,
+    /// Which words say each file, and where each verb that does something stands, among all the words.
+    cited: Vec<Range<usize>>,
+    acts: Vec<(Act, usize)>,
+    strays: Vec<Stray>,
 }
 
 const CONJUNCTIONS: [&str; 9] = ["e", "depois", "entao", "mas", "porem", "and", "then", "but", "ai"];
@@ -249,13 +283,61 @@ const OTHERS: [&str; 28] = [
     "outro", "outra", "other", "another", "seguinte", "proxima", "proximo", "next", "anterior", "previous", "segunda", "second", "terceira", "third", "primeira", "first", "ultima", "last", "lado", "beside", "direita",
     "right", "esquerda", "left", "primeiro", "segundo", "terceiro", "ultimo",
 ];
-/// What only a text has, besides [`PIECES`] and [`OF_THE_PROGRAM`]: who goes there, or looks for it, stays in the file in front.
-const PLACES: [&str; 41] = [
-    "fim", "final", "end", "comeco", "inicio", "start", "beginning", "topo", "top", "meio", "middle", "rodape", "cabecalho", "header", "conteudo", "content", "corpo", "body", "letra", "letras", "letter", "caractere", "cursor", "selecao",
-    "selection", "secao", "section", "capitulo", "chapter", "item", "parte", "part", "resto", "rest", "linhas", "lines", "paragrafos", "paragraphs", "frases", "ponto", "virgula",
+/// What a text has, or is made to be, besides [`PIECES`] and [`OF_THE_PROGRAM`]: who goes there, or looks for it, stays in the file in front.
+const PLACES: [&str; 77] = [
+    "fim", "final", "end", "comeco", "inicio", "start", "beginning", "topo", "top", "meio", "middle", "rodape", "cabecalho", "header", "conteudo",
+    "content", "corpo", "body", "letra", "letras", "letter", "caractere", "cursor", "selecao", "selection", "secao", "section", "capitulo", "chapter",
+    "item", "parte", "part", "resto", "rest", "linhas", "lines", "paragrafos", "paragraphs", "frases", "ponto", "virgula", "baixo", "cima", "embaixo",
+    "abaixo", "acima", "negrito", "italico", "sublinhado", "maiusculas", "maiuscula", "minusculas", "minuscula", "ordem", "ingles", "portugues",
+    "espanhol", "frances", "italiano", "alemao", "english", "alteracoes", "alteracao", "mudancas", "mudanca", "trabalho", "progresso", "changes",
+    "work", "botao", "button", "icone", "icon", "erro", "erros", "error", "errors",
 ];
 /// These are of the program in [`OF_THE_PROGRAM`], and what is there is not the text in front.
-const BEYOND: [&str; 12] = ["pasta", "folder", "site", "link", "navegador", "browser", "calculadora", "arquivos", "app", "aplicativo", "programa", "program"];
+const BEYOND: [&str; 12] = [
+    "pasta", "folder", "site", "link", "navegador", "browser", "calculadora", "arquivos", "app", "aplicativo", "programa", "program",
+];
+/// How people speak to someone, which says nothing of what they want.
+const VOICE: [&str; 81] = [
+    "dive", "lume", "oi", "ola", "ei", "hey", "opa", "hi", "hello", "ok", "okay", "beleza", "blz", "ta", "certo", "pronto", "valeu", "obrigada",
+    "thanks", "sim", "yes", "pode", "podia", "poderia", "consegue", "quero", "queria", "gostaria", "preciso", "precisa", "voce", "vc", "tu", "me",
+    "te", "nos", "eu", "gente", "vamos", "vem", "ver", "vez", "so", "bom", "boa", "dia", "tarde", "noite", "rapido", "rapidinho", "direto", "mesmo",
+    "ainda", "assim", "bem", "mais", "muito", "pouco", "tambem", "can", "could", "would", "you", "want", "need", "like", "i", "us", "let", "just",
+    "up", "manda", "mande", "tenta", "tente", "perguntar", "confirmar", "avisar", "jeito", "hein", "ne",
+];
+/// To press on something, and no more than that.
+const HANDS: [&str; 12] = [
+    "clica", "clique", "clicar", "aperta", "aperte", "apertar", "toca", "toque", "tocar", "click", "press", "tap",
+];
+/// What comes after these is made by them.
+const MAKES: [&str; 11] = [
+    "faz", "faca", "fazer", "gera", "gere", "gerar", "monta", "monte", "montar", "do", "generate",
+];
+/// These are done to the text in front, whatever the rest of it says, but for [`OTHER_TEXTS`].
+const FIXES: [&str; 48] = [
+    "arruma", "arrume", "arrumar", "revisa", "revise", "revisar", "melhora", "melhore", "melhorar", "formata", "formate", "formatar", "ajusta",
+    "ajuste", "ajustar", "organiza", "organize", "organizar", "ordena", "ordene", "ordenar", "continua", "continue", "continuar", "completa",
+    "complete", "completar", "aumenta", "aumente", "aumentar", "diminui", "diminua", "diminuir", "centraliza", "centralize", "centralizar", "encurta",
+    "encurte", "encurtar", "simplifica", "simplifique", "simplificar", "conta", "conte", "contar", "improve", "format", "review",
+];
+/// A text of its own, by what it is.
+const OTHER_TEXTS: [&str; 29] = [
+    "ata", "atas", "lista", "listas", "relatorio", "relatorios", "carta", "cartas", "contrato", "contratos", "roteiro", "roteiros", "receita",
+    "receitas", "curriculo", "curriculos", "planilha", "diario", "agenda", "orcamento", "orcamentos", "proposta", "propostas", "minutes", "list",
+    "report", "letter", "contract", "recipe",
+];
+/// Words that many names have, and that tell none from another.
+const LIGHT: [&str; 22] = [
+    "ontem", "hoje", "amanha", "semana", "mes", "ano", "velho", "velha", "velhos", "velhas", "antigo", "antiga", "antigos", "antigas", "yesterday",
+    "today", "old", "texto", "text", "grande", "pequeno", "pequena",
+];
+/// The one in front, when they are said of what comes after them.
+const THIS: [&str; 13] = [
+    "este", "esse", "esta", "essa", "neste", "nesse", "nesta", "nessa", "deste", "desse", "desta", "dessa", "this",
+];
+/// Someone points at it, with no name.
+const THAT: [&str; 7] = [
+    "isso", "isto", "ele", "ela", "aquilo", "it", "that",
+];
 const NEWS: [&str; 3] = ["novo", "nova", "new"];
 const HERE: [&str; 16] = ["neste", "nesse", "nesta", "nessa", "deste", "desse", "desta", "dessa", "aqui", "here", "this", "atual", "current", "aberto", "aberta", "frente"];
 /// The words that no name begins or goes on with.
@@ -373,6 +455,172 @@ fn parts_of(words: &[Token]) -> Vec<Range<usize>> {
         }
     }
     parts
+}
+
+/// All that the request says and that is no file of `cited`, nothing done to a text and nothing known of the one in front or of the
+/// program. No list of verbs or of names has an end, so each piece is taken apart until nothing is left of it, whatever its verb.
+fn strays_of(words: &[Token], cited: &[Range<usize>]) -> Vec<Stray> {
+    // "Apaga tudo neste arquivo": they say which one.
+    let is_this = |n: usize| {
+        let next = words.get(n + 1).filter(|_| !words[n].cut);
+        words[n].is(&THIS) && !words[n].is(&["este", "esse", "esta", "essa"]) && next.is_none_or(|next| next.is(&KINDS) || next.is(&ALSO_KINDS) || is_of_the_text(next) || next.is(&CONJUNCTIONS) || next.is(&VOICE))
+    };
+    if (0..words.len()).any(is_this) {
+        return Vec::new();
+    }
+    let mut strays = Vec::new();
+    // What came last is done to the text: "escreve leite, pão e ovos".
+    let mut in_text = false;
+    let mut is_written = false;
+    let mut from = 0;
+    while from < words.len() {
+        let verb = verb_at(words, from);
+        let begins = |n: usize| words[n - 1].cut || words[n].is(&CONJUNCTIONS) && !words[n].is(&["ai"]) || verb_at(words, n).is_some();
+        let to = (from + 1..words.len()).find(|n| begins(*n)).unwrap_or(words.len());
+        let denied = match verb {
+            Some(_) => is_denied(words, from, &DENIES),
+            None => words[from..to].iter().find(|word| !is_small(word)).is_some_and(|word| word.is(&DENIES)),
+        };
+        let skips = std::mem::replace(&mut is_written, verb == Some(Verb::Write) && words[from].colon);
+        let is_a_file = cited.iter().any(|file| file.start < to && from < file.end);
+        if !(denied || skips || is_a_file) {
+            // "Apaga tudo depois de ir para a lista de compras": there first.
+            let first = (from.saturating_sub(3)..from).any(|n| words[n].is(&["depois", "after"]) && !words[n].cut && words.get(n + 1).is_some_and(|next| next.is(&FROM) || next.is(&["que"])));
+            strays.extend(stray_in(words, from..to, verb, in_text).map(|stray| Stray { at: if first { 0 } else { stray.at }, ..stray }));
+        }
+        in_text = match verb {
+            None => in_text && !goes_by_a_verb(words, from..to),
+            Some(verb) => !matches!(verb, Verb::Open | Verb::Go | Verb::Back | Verb::Look | Verb::Save | Verb::Close),
+        };
+        from = to;
+    }
+    strays
+}
+
+/// Whether a word leads somewhere, or is only how people speak.
+fn is_small(word: &Token) -> bool {
+    word.is(&ARTICLES) || word.is(&AT) || word.is(&TO) || word.is(&FROM) || word.is(&NEWS) || word.is(&HERE) || word.is(&NO_NAME) || word.is(&CONJUNCTIONS) || word.is(&VOICE) || word.is(&THAT)
+}
+
+fn is_of_the_text(word: &Token) -> bool {
+    word.is(&OF_THE_PROGRAM) && !word.is(&BEYOND) || word.is(&PLACES) || word.is(&PIECES) || !word.quoted && word.text.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The next word in `said` that is more than how people speak: "lá na", "aí a".
+fn leads(words: &[Token], said: Range<usize>) -> Option<&Token> {
+    let speaks = |word: &Token| word.is(&VOICE) || word.is(&["la", "ali", "ai", "aqui", "here", "logo", "ja", "agora", "now", "there"]);
+    words[said].iter().find(|word| !speaks(*word))
+}
+
+/// The first word of a piece with no known verb, when that word may be one: "entra na lista", and not "a lista" or "lista de compras".
+fn unknown_verb(words: &[Token], said: Range<usize>) -> Option<usize> {
+    let first = said.clone().find(|n| !is_small(&words[*n]))?;
+    let next = words.get(first + 1).filter(|_| first + 1 < said.end);
+    let after_a_noun = first > said.start && (words[first - 1].is(&ARTICLES) || words[first - 1].is(&AT) || words[first - 1].is(&FROM) || words[first - 1].is(&TO));
+    let is_led = next.is_some_and(|next| next.is(&ARTICLES) || next.is(&AT) || next.is(&TO));
+    let known = is_of_the_text(&words[first]) || words[first].is(&KINDS) || words[first].is(&ALSO_KINDS) || words[first].is(&OTHERS);
+    (!(words[first].quoted || after_a_noun || next.is_some_and(|next| next.is(&["de", "of"])) || known && !is_led)).then_some(first)
+}
+
+/// "Entra na", "pula para a", with a verb that nobody knows here.
+fn goes_by_a_verb(words: &[Token], said: Range<usize>) -> bool {
+    unknown_verb(words, said.clone()).is_some_and(|verb| leads(words, verb + 1..said.end).is_some_and(|next| next.is(&AT) || next.is(&TO)))
+}
+
+/// What is left of `said` without what only leads there, and nothing where all of it is of the text in front or of the program: "o
+/// começo", and not "o começo da lista de compras". `opens`: a text or a file is another one then. `goes`: so is "a outra".
+fn left_of(words: &[Token], said: Range<usize>, opens: bool, goes: bool) -> Option<Vec<String>> {
+    let mut left: Vec<String> = Vec::new();
+    let (mut known, mut untold, mut leads) = (false, false, false);
+    for n in said {
+        let word = &words[n];
+        if word.is(&DENIES) || word.is(&["editor", "bloco"]) || word.is(&PIECES) && !word.is(&PIECES[6..8]) {
+            break;
+        }
+        if word.is(&AT) || word.is(&TO) || word.is(&FROM) {
+            leads = true;
+            continue;
+        }
+        if word.is(&KINDS) || word.is(&ALSO_KINDS) || word.is(&PIECES[6..8]) {
+            (known, untold) = (known || !opens, untold || opens && !known);
+        } else if word.is(&OTHERS) || word.is(&THAT) {
+            untold |= !known && (goes && word.is(&OTHERS) || opens && word.is(&THAT));
+            continue;
+        } else if is_of_the_text(word) {
+            known = true;
+        } else if is_small(word) {
+            continue;
+        } else if known && !leads && left.is_empty() {
+            // "O parágrafo sobre custos", "no fim oi".
+            break;
+        } else {
+            left.extend(word.text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(String::from));
+        }
+        leads = false;
+    }
+    (!left.is_empty() || untold && !known).then_some(left)
+}
+
+/// What is left of one piece of the request, `verb` being the known one that it begins with.
+fn stray_in(words: &[Token], said: Range<usize>, verb: Option<Verb>, in_text: bool) -> Option<Stray> {
+    const PUTS: [&str; 10] = ["poe", "ponha", "coloca", "coloque", "colocar", "bota", "bote", "botar", "put", "insere"];
+    let (from, to) = (said.start, said.end);
+    let stray = |at: usize, left: Option<Vec<String>>, goes: bool| left.map(|words| Stray { at, words, goes, soft: false, looks: false });
+    let next = leads(words, from + 1..to);
+    let is_this = |said: Range<usize>| words[said].iter().any(|word| word.is(&THIS));
+    // "Corrige os erros", and not "corrige a ata de ontem". "Resume em uma lista" says what it is to be.
+    let fixes = |at: usize| {
+        let before = |n: usize| (at + 1..n).rev().find(|n| !words[*n].is(&ARTICLES)).map(|n| &words[n]);
+        let other = (at + 1..to).find(|n| words[*n].is(&OTHER_TEXTS) && !before(*n).is_some_and(|word| word.is(&["em", "in", "into", "como", "as"])))?;
+        let left = if is_this(at + 1..to) { None } else { left_of(words, at + 1..to, false, false).or_else(|| Some(vec![words[other].text.clone()])) };
+        stray(at, left, false)
+    };
+    let Some(verb) = verb else {
+        let Some(at) = unknown_verb(words, said.clone()) else {
+            return stray(from, left_of(words, said, false, false), !in_text).map(|stray| Stray { soft: in_text, ..stray });
+        };
+        if words[at].is(&MAKES) {
+            return None;
+        }
+        if words[at].is(&FIXES) {
+            return fixes(at);
+        }
+        let goes = goes_by_a_verb(words, said) || words[at].is(&HANDS);
+        let alone = !words[at].is(&HANDS) && !is_of_the_text(&words[at]) && words[at + 1..to].iter().all(is_small);
+        let left = left_of(words, at + 1..to, true, goes);
+        // "Compras, apaga tudo", and "formata o arquivo e salva" is of the one in front.
+        let untold = left.as_ref().is_some_and(Vec::is_empty);
+        let alone = left.is_none() && alone;
+        let left = if alone { Some(vec![words[at].text.clone()]) } else { left };
+        return stray(from, left, goes).map(|stray| Stray { soft: alone || !goes && (in_text || untold), ..stray });
+    };
+    match verb {
+        Verb::Open => stray(from, left_of(words, from + 1..to, true, true), true),
+        Verb::Go | Verb::Back => stray(from, left_of(words, from + 1..to, false, true), true),
+        // "Põe na lista de compras" and "muda para a lista de compras" say nothing that is put or changed.
+        Verb::Write if words[from].is(&PUTS) && next.is_some_and(|next| next.is(&AT)) => stray(from, left_of(words, from + 1..to, false, false), true),
+        Verb::Change if next.is_some_and(|next| next.is(&["para", "pra", "pro", "to"])) => stray(from, left_of(words, from + 1..to, false, true), true),
+        Verb::Rewrite if words[from].is(&["edita", "edite", "editar", "edit"]) && !is_this(from + 1..to) => stray(from, left_of(words, from + 1..to, false, false), false),
+        Verb::Rewrite => fixes(from),
+        Verb::Look => {
+            let picks = words[from].text.starts_with("sele");
+            if next.is_some_and(|next| next.quoted) {
+                return None;
+            }
+            let left = left_of(words, from + 1..to, !picks, false)?;
+            // "Procura erro" is most likely about a word of the text.
+            let bare = left.len() == 1 && next.is_some_and(|next| next.text == left[0]);
+            Some(Stray { at: from, words: left, goes: !bare && !picks, soft: bare, looks: true })
+        }
+        Verb::Copy if !is_this(from + 1..to) => stray(from, left_of(words, from + 1..to, false, false), false).map(|stray| Stray { soft: true, ..stray }),
+        // "Salva a lista de compras", and not what comes after it: "como X", "na pasta", "sem perguntar".
+        Verb::Save | Verb::Close if !is_this(from + 1..to) => {
+            let ends = |word: &Token| word.is(&AT) || word.is(&TO) || word.is(&["como", "com", "with", "que", "that"]) || word.is(&["as"]) && words[from].is(&["save"]);
+            let to = (from + 1..to).find(|n| ends(&words[*n])).unwrap_or(to);
+            stray(from, left_of(words, from + 1..to, false, false), false)
+        }
+        _ => None,
+    }
 }
 
 /// The words of a name from `n` on, and where they end.
@@ -549,33 +797,6 @@ impl Reader<'_> {
         None
     }
 
-    /// Whether the verb at `n` goes to, opens or looks for what is not known for a part of the text in front or of the program. No list
-    /// of verbs or of names of files has an end, so what is known is what stays: the rest is asked before a text is lost by it.
-    fn goes_elsewhere(&self, n: usize, verb: Verb) -> bool {
-        if !matches!(verb, Verb::Open | Verb::Go | Verb::Back | Verb::Look) || self.words[n].cut {
-            return false;
-        }
-        let ends = (n + 1..self.part.end).find(|at| verb_at(self.words, *at).is_some() || self.words[*at].is(&CONJUNCTIONS) || *at > n + 1 && self.words[at - 1].cut);
-        let said = &self.words[n + 1..ends.unwrap_or(self.part.end)];
-        let known = |word: &Token| (word.is(&OF_THE_PROGRAM) && !word.is(&BEYOND)) || word.is(&PLACES) || word.is(&PIECES);
-        if said.iter().any(|word| word.is(&HERE) || !word.quoted && word.text.contains("edit")) {
-            return false;
-        }
-        let small = |word: &Token| word.is(&ARTICLES) || word.is(&TO) || word.is(&AT) || word.is(&FROM) || word.is(&NEWS) || word.is(&OTHERS);
-        let Some(at) = said.iter().position(|word| !small(word)) else { return said.iter().any(|word| word.is(&OTHERS)) };
-        let word = &said[at];
-        let is_a_kind = word.is(&KINDS) || word.is(&ALSO_KINDS);
-        match verb {
-            // "Abre meu texto", "vai para o texto da reunião", and not "o texto da nota".
-            _ if word.is(&PIECES[6..8]) => verb == Verb::Open || said.get(at + 1).is_some_and(|of| of.is(&FROM)) && said.get(at + 2).is_some_and(|of| !known(of) && !of.is(&KINDS) && !of.is(&ALSO_KINDS)),
-            Verb::Look if word.quoted || word.is(&NO_NAME) || is_a_kind && self.words[n].text.starts_with("sele") => false,
-            Verb::Open if word.is(&NO_NAME) => word.is(&["isso", "isto", "ele", "ela", "it", "that"]),
-            // "Procura erro", "vai logo": with nothing before it, a word is no thing that they have.
-            Verb::Look | Verb::Go | Verb::Back if at == 0 && !is_a_kind && !word.quoted => false,
-            _ => !(known(word) || word.is(&NO_NAME) || word.text.chars().all(|c| c.is_ascii_digit())),
-        }
-    }
-
     /// Where the words before a name begin, when they only say that it is a file: "o arquivo dados.csv", "o texto dados.csv".
     fn from_kind(&self, n: usize) -> usize {
         let is_a_text = |word: &Token| word.is(&PIECES[6..8]) && !self.words[n].quoted;
@@ -654,18 +875,19 @@ impl Request {
             _ => verb.acts().iter().any(|act| !matches!(act, Act::Copy | Act::Undo)),
         };
         let loses = (0..words.len()).any(|n| verb_at(&words, n).is_some_and(|verb| changes(n, verb)) && !is_denied(&words, n, &DENIES));
-        let mut now = Self { parts: Vec::new(), here: false, moves: false, saves: false, called: Vec::new() };
+        let mut now = Self { parts: Vec::new(), here: false, moves: false, saves: false, called: Vec::new(), cited: Vec::new(), acts: Vec::new(), strays: Vec::new() };
         for (n, range) in ranges.iter().enumerate() {
             let from = if n == 0 { 0 } else { words[range.start].at.start };
             let to = ranges.get(n + 1).map_or(asked.len(), |next| words[next.start].at.start);
             let part = now.part(&words, range.clone(), from..to, loses);
             now.parts.push(part);
         }
+        now.strays = strays_of(&words, &now.cited);
         now
     }
 
     fn part(&mut self, words: &[Token], range: Range<usize>, at: Range<usize>, loses: bool) -> Part {
-        let mut part = Part { at, acts: Vec::new(), files: Vec::new(), names: Vec::new(), strays: None };
+        let mut part = Part { at, acts: Vec::new(), files: Vec::new(), names: Vec::new() };
         // What is after "escreve:" is only written.
         let written = range.clone().find(|n| words[*n].colon && verb_at(words, *n) == Some(Verb::Write)).map_or(range.end, |n| n + 1);
         let reader = Reader { words, part: range.start..written, written: written..range.end, loses };
@@ -693,8 +915,7 @@ impl Request {
                     match (file, role) {
                         (File::Named(names), None) if is_a_name => self.called.extend(names),
                         (file, Some(role)) if !denied => {
-                            // Which file it is that they go to is known: that one has to be in front.
-                            part.strays = None;
+                            self.cited.push(said.clone());
                             // "Cria o arquivo compras": it is new, and this is its name.
                             let made = reader.verb_before(n).is_some_and(|(_, verb)| verb == Verb::Create) || part.files.iter().any(|(_, file)| *file == File::New);
                             match file {
@@ -723,10 +944,7 @@ impl Request {
     }
 
     fn verb(&mut self, reader: &Reader, n: usize, verb: Verb, part: &mut Part) {
-        // "Neste arquivo, procura a lista": what is there is of the one in front. And who goes back, goes to where they were.
-        if !self.here && !(verb == Verb::Back && self.has_files()) && reader.goes_elsewhere(n, verb) {
-            (part.strays, self.moves) = (Some(verb), true);
-        }
+        self.acts.extend(verb.acts().iter().map(|act| (*act, n)));
         part.acts.extend(verb.acts().iter().filter(|act| !part.acts.contains(act)).copied().collect::<Vec<_>>());
         let next = (n + 1..reader.part.end).find(|n| !reader.words[*n].is(&ARTICLES)).map(|n| &reader.words[n]);
         match verb {
@@ -768,13 +986,32 @@ impl Request {
         self.moves
     }
 
-    /// Whether what `act` would lose may be of another file than the one in front, which the request never names so that anyone here
-    /// knows it: "vai para a lista de compras e apaga tudo". What comes after `act` says nothing of it.
-    pub(crate) fn may_be_elsewhere(&self, act: Act) -> bool {
+    /// The last thing before `act`, or of it, that is no file here, no text to write and nothing of the text in front or of the program:
+    /// "entra na lista de compras e apaga tudo". Which file that would be nobody knows. After a file that is known, that one counts.
+    pub(crate) fn stray_for(&self, act: Act) -> Option<&Stray> {
         // "Procura o erro, corrige e salva": what is looked for and changed is in the text.
-        let changes = act == Act::Save && self.parts.iter().any(|part| [Act::Write, Act::Erase].iter().all(|act| part.acts.contains(act)));
-        let last = self.parts.iter().rposition(|part| part.acts.contains(&act)).map_or(self.parts.len(), |last| last + 1);
-        self.parts[..last].iter().filter_map(|part| part.strays).any(|verb| !(changes && verb == Verb::Look))
+        let changes = self.acts.iter().any(|(act, at)| *act == Act::Write && self.acts.contains(&(Act::Erase, *at)));
+        let ends = self.acts.iter().filter(|(of, _)| *of == act).map(|(_, at)| *at).max().unwrap_or(usize::MAX);
+        let begins = self.cited.iter().filter(|file| file.start <= ends).map(|file| file.end).max().unwrap_or(0);
+        let counts = |stray: &&Stray| act == Act::Erase || !(stray.soft || changes && stray.looks);
+        self.strays.iter().filter(|stray| (begins..=ends).contains(&stray.at)).filter(counts).next_back()
+    }
+
+    pub(crate) fn last_stray(&self) -> Option<&Stray> {
+        self.strays.last()
+    }
+
+    /// Where they said to go, for the next request, which may say nothing of it: "vai para a lista de compras", and then "apaga tudo".
+    pub(crate) fn leaves_in_doubt(&self) -> Option<Stray> {
+        let begins = self.cited.iter().map(|file| file.end).max().unwrap_or(0);
+        let named = || match self.files().last() {
+            Some(File::Named(names)) if !names.iter().any(Name::has_end) => names.last().map(|name| Stray { at: 0, words: name.words.clone(), goes: true, soft: false, looks: false }),
+            _ => None,
+        };
+        let stray = self.strays.iter().rfind(|stray| stray.goes && stray.at >= begins).cloned().or_else(named)?;
+        // "Abre o firefox" is about no text.
+        let is_beyond = stray.words.iter().any(|word| BEYOND.contains(&word.as_str())) || crate::open::is_an_app(&stray.words.join(" "));
+        (!is_beyond).then_some(stray)
     }
 
     pub(crate) fn saves(&self) -> bool {
