@@ -583,7 +583,20 @@ impl Entry {
     /// Whether the point of the picture may be of something else by now: the entry, or another one of the menus, is `now`
     /// elsewhere, or another one came to its place.
     fn moved(&self, now: &Self) -> bool {
-        self.element.rect.is_elsewhere(&now.element.rect) || now.has_more_over_it_than(self)
+        self.element.rect.is_elsewhere(&now.element.rect) || now.has_more_over_it_than(self) || self.is_another_menu(now)
+    }
+
+    /// Whether anything in the menu went, came or moved. The app tells places from the corner of the menu, so one that opens
+    /// upwards and gets another entry at its end moves on the screen, while all the places in it stay the same.
+    ///
+    /// A submenu tells its places from its own corner: its entries seem to be over the ones that are there, and do not count.
+    fn is_another_menu(&self, now: &Self) -> bool {
+        let is_new = |menu: &[(ObjRef, Rect)], (obj, rect): &(ObjRef, Rect)| {
+            let (x, y) = rect.center();
+            !menu.iter().any(|(old, there)| old == obj || there.contains(x, y))
+        };
+        let moved = |(obj, rect): &(ObjRef, Rect)| now.menu.iter().any(|(new, there)| new == obj && rect.is_elsewhere(there));
+        now.menu.iter().any(|entry| is_new(&self.menu, entry)) || self.menu.iter().any(|entry| is_new(&now.menu, entry) || moved(entry))
     }
 }
 
@@ -5402,9 +5415,13 @@ pub(crate) mod tests {
         let was = Entry::of(&then, &named(&then));
         for (rows, moved) in [
             (&[("Abrir", 0.0), ("Excluir", 20.0)][..], false),
-            // drawn a pixel further, or with one more at the end
+            // drawn a pixel further
             (&[("Abrir", 1.0), ("Excluir", 21.0)], false),
-            (&[("Abrir", 0.0), ("Excluir", 20.0), ("Copiar", 40.0)], false),
+            // a submenu, with places of its own
+            (&[("Abrir", 0.0), ("Excluir", 20.0), ("Colar", 21.0)], false),
+            // one more or one less at the end: a menu that opens upwards stands elsewhere
+            (&[("Abrir", 0.0), ("Excluir", 20.0), ("Copiar", 40.0)], true),
+            (&[("Abrir", 0.0)], true),
             // scrolled, filled in above, and another one in its place
             (&[("Abrir", -20.0), ("Excluir", 0.0)], true),
             (&[("Copiar", 0.0), ("Abrir", 20.0), ("Excluir", 40.0)], true),
@@ -6800,6 +6817,23 @@ pub(crate) mod tests {
                 let model = finds_at(&shared, "menu-moved", &[115, 155]).await;
                 let click = json!({ "type": "click", "target": "Próximo" });
                 assert_eq!(run(&shared, &[click]).await.error, None);
+                assert_eq!((desk.lock().unwrap().acted.as_slice(), looks(&model)), (&["clicked Próximo".to_string()][..], 2));
+            });
+        }
+
+        /// It gets another entry as the pointer comes. Where it stands on the screen by then only another picture tells.
+        #[test]
+        fn a_menu_that_grew_is_looked_at_once_more() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
+            desk.floats = true;
+            desk.hovered = |desk| {
+                if desk.widgets.len() == 2 {
+                    desk.widgets.push(widget("Renomear", BUTTON, ""));
+                }
+            };
+            on("a_menu_that_grew_is_looked_at_once_more", desk, async |shared, desk| {
+                let model = finds_at(&shared, "menu-grew", &[115]).await;
+                assert_eq!(run(&shared, &[json!({ "type": "click", "target": "Próximo" })]).await.error, None);
                 assert_eq!((desk.lock().unwrap().acted.as_slice(), looks(&model)), (&["clicked Próximo".to_string()][..], 2));
             });
         }
