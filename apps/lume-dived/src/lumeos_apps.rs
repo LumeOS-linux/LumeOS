@@ -761,9 +761,10 @@ impl Combo {
         self.ctrl && !self.alt && !self.superkey && matches!(self.key, "Home" | "End" | "Left" | "Right" | "Up" | "Down")
     }
 
-    /// In the editor: a new tab, or the one beside.
+    /// In the editor: a new tab, or the one beside. Not Ctrl+Page_Down, which does nothing on the last tab, and then the
+    /// keyboard stays where it was.
     fn brings_a_tab(&self) -> bool {
-        self.ctrl("t") || self.ctrl("Page_Up") || self.ctrl("Page_Down") || self.ctrl && !self.alt && !self.superkey && self.key == "Tab"
+        self.ctrl("t") || self.ctrl("Page_Up") || self.ctrl && !self.alt && !self.superkey && self.key == "Tab"
     }
 
     fn makes_a_folder(&self) -> bool {
@@ -1772,10 +1773,11 @@ mod tests {
         }
         // Nor after a shortcut that leaves the menu where it is.
         for place in ["mais opções", "Salvar"] {
-            for between in ["ctrl+s", "ctrl+shift+s", "ctrl+o", "ctrl+plus", "ctrl+minus", "ctrl+0", "ctrl+c", "ctrl+Down", "Down", "Tab"] {
+            // Ctrl+Page_Down does nothing when there is no tab after this one, and no title tells.
+            for between in ["ctrl+s", "ctrl+shift+s", "ctrl+o", "ctrl+plus", "ctrl+minus", "ctrl+0", "ctrl+c", "ctrl+Down", "ctrl+Page_Down", "Down", "Tab"] {
                 assert_eq!(run("escreve oi", &[(place, &[click()]), ("", &[keys(between)]), ("", &[oi()])]), Err(WHICH_FIELD), "{place}, {between}");
             }
-            for tab in ["ctrl+t", "ctrl+Tab", "ctrl+shift+Tab", "ctrl+Page_Up", "ctrl+Page_Down", "ctrl+w"] {
+            for tab in ["ctrl+t", "ctrl+Tab", "ctrl+shift+Tab", "ctrl+Page_Up", "ctrl+w"] {
                 assert_eq!(run("escreve oi", &[(place, &[click()]), ("", &[keys(tab)]), ("", &[oi()])]).unwrap(), format!("click {tab} - 'oi"), "{place}, {tab}");
             }
         }
