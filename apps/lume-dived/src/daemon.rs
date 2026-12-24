@@ -160,8 +160,10 @@ pub(crate) struct SharedState {
     pub(crate) asked_in: Option<String>,
     /// Every window that was there then: what "sem salvar" was said of.
     pub(crate) asked_among: Vec<crate::risk::Was>,
-    /// Names that more than one thing had, and the request did not say which. No other way leads to one of them.
+    /// Names that more than one thing had, and the request did not say which: the user is asked about these.
     pub(crate) in_doubt: Vec<String>,
+    /// The same of the request before, which this one may answer: "o de baixo".
+    pub(crate) answers: Vec<String>,
     /// What the Dive waits for: the name of a file, or which one of those it found.
     pub(crate) name_asked: crate::named::NameAsked,
     /// The title of that window then: the picture that "essa foto" is.
@@ -316,9 +318,15 @@ impl SharedState {
         self.wm_state.windows.iter().filter(|w| lumeos_apps::is_editor(w)).map(|w| w.title.as_str()).collect()
     }
 
+    /// What the user means by a name, see `alike`.
+    pub(crate) fn request(&self) -> crate::alike::Request {
+        crate::alike::Request { asked: self.asked.clone(), answers: self.answers.clone() }
+    }
+
     /// The user said something, with this window in front.
     pub(crate) fn heard(&mut self, text: &str) {
         self.asked = text.into();
+        self.answers = std::mem::take(&mut self.in_doubt);
         self.asked_here();
     }
 
@@ -386,6 +394,7 @@ impl SharedState {
             asked_in: None,
             asked_among: Vec::new(),
             in_doubt: Vec::new(),
+            answers: Vec::new(),
             name_asked: crate::named::NameAsked::default(),
             typed: crate::lumeos_apps::Typed::default(),
             active_cancel: None,
@@ -4016,7 +4025,6 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     st.let_go_of_turn();
     st.only_looks = None;
     st.asked.clear();
-    st.in_doubt.clear();
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
     st.status.last_message = Some(summary.to_string());
@@ -4186,8 +4194,11 @@ pub(crate) async fn start_prompt_turn(
         st.message = asks_to_send(&prompt).then(|| crate::router::normalize_pt(&prompt));
         st.texts.clear();
         st.unsure_text = false;
+        // By voice it was heard already.
+        if st.asked != prompt {
+            st.answers = std::mem::take(&mut st.in_doubt);
+        }
         st.asked = prompt.clone();
-        st.in_doubt.clear();
         st.asked_in = None;
         st.asked_among.clear();
         st.asked_with.clear();

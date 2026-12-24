@@ -101,6 +101,8 @@ const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
 /// Icon, image, label, table cell, tooltip, paragraph, heading, section, static: what a page says and nobody
 /// can click.
 const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
+/// The name of a field that has none.
+pub(crate) const UNNAMED_FIELD: &str = "(campo sem nome)";
 /// More than these at once is another page, and nobody reads them one by one.
 const MAX_NEW_WORDS: usize = 40;
 /// Menu and popup menu.
@@ -1359,14 +1361,12 @@ impl SceneClient {
             let others = |obj: &ObjRef| boxes.iter().enumerate().any(|(other, above)| other != i && above.contains(obj));
             boxes[i].iter().take_while(|obj| !others(obj)).last().cloned()
         };
-        let mut words = Vec::new();
-        for (i, element) in all.iter().enumerate() {
-            words.push(match own(i) {
-                Some(own) => tokio::time::timeout(AROUND_TIMEOUT, texts_below(&conn, vec![own], &element.obj)).await.ok().map(|(words, _)| words),
-                None => None,
-            });
-        }
-        words
+        let conn = &conn;
+        let words = all.iter().enumerate().map(|(i, element)| {
+            let own = own(i);
+            async move { Some(texts_below(conn, vec![own?], &element.obj).await.0) }
+        });
+        tokio::time::timeout(AROUND_TIMEOUT, join_all(words)).await.unwrap_or_else(|_| vec![None; all.len()])
     }
 
     /// Whether an element is part of a page. The list of a scene may have missed the page it is in, some
@@ -2433,7 +2433,7 @@ async fn read_element(
             if !editable {
                 return None;
             }
-            name = "(campo sem nome)".into();
+            name = UNNAMED_FIELD.into();
         }
         let rect = mapping.to_global(area, page.unwrap_or(1.0));
         let (cx, cy) = rect.center();
