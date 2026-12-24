@@ -150,6 +150,10 @@ pub enum Message {
     ReopenTab,
     /// The window took the keyboard for the first time: the text gets it.
     FirstFocus,
+    /// The text took the keyboard.
+    TextFocused,
+    /// A button of the mouse came up in the window, whoever had the press.
+    Released,
     /// The text box changed the buffer (typing, undo, paste…).
     Changed,
     /// The text changed, with no draft of it on its way.
@@ -393,8 +397,28 @@ impl App {
         self.moving = self.tab_motion.running(now) || self.find.moving(now) || self.sidebar.moving(now);
     }
 
+    fn focus_text(&mut self) -> Task<Message> {
+        self.find.text_focused();
+        widget::text_input::focus(self.text_box_id.clone())
+    }
+
+    /// The keyboard to where it was before a press outside the text took it: the
+    /// find bar's field, or the text. Not while something open wants it.
+    fn keyboard_back(&self) -> Task<Message> {
+        let wanted = self.close.is_open()
+            || self.dialog_open
+            || self.menu
+            || self.popup.is_some()
+            || self.recent.is_open()
+            || matches!(self.banner(), Banner::Unkept(..));
+        if wanted {
+            return Task::none();
+        }
+        widget::text_input::focus(self.find.keyboard().unwrap_or(&self.text_box_id).clone())
+    }
+
     fn after_switch(&mut self) -> Task<Message> {
-        Task::batch([self.shown(), widget::text_input::focus(self.text_box_id.clone())])
+        Task::batch([self.shown(), self.focus_text()])
     }
 
     /// As [`Self::after_switch`], the keyboard left where it is.
@@ -661,7 +685,7 @@ impl App {
     fn finish_close(&mut self, outcome: close::Outcome) -> Task<Message> {
         match outcome {
             close::Outcome::None => Task::none(),
-            close::Outcome::Focus => widget::text_input::focus(self.text_box_id.clone()),
+            close::Outcome::Focus => self.focus_text(),
             close::Outcome::CloseTab(index) => self.force_close_tab(index),
             close::Outcome::SaveAs(index) => {
                 let switch = if index != self.active { self.activate(index) } else { Task::none() };
@@ -874,6 +898,7 @@ fn heard(event: Event, status: event::Status, window_id: window::Id) -> Option<M
         Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
             Some(Message::FieldKey(modifiers, key))
         }
+        Event::Mouse(iced::mouse::Event::ButtonReleased(_)) => Some(Message::Released),
         Event::Window(window::Event::CloseRequested) => {
             Some(Message::Close(close::Msg::WindowClose(window_id)))
         }
@@ -1047,15 +1072,15 @@ impl Application for App {
         }
         if self.popup.is_some() {
             let close = self.popup_close();
-            return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
+            return Task::batch([close, self.focus_text()]);
         }
         if self.menu {
             self.menu_set(false);
-            return widget::text_input::focus(self.text_box_id.clone());
+            return self.focus_text();
         }
         if self.recent.close() || self.find.close() {
             self.note_motion();
-            return widget::text_input::focus(self.text_box_id.clone());
+            return self.focus_text();
         }
         Task::none()
     }
@@ -1082,6 +1107,7 @@ impl Application for App {
         };
         let mut text = text_box(&doc.tab.editor, self.config.metrics(doc.tab.zoom_adj()))
             .id(self.text_box_id.clone())
+            .on_focus(Message::TextFocused)
             .padding(iced::Padding { top: 6.0, right: 0.0, bottom: 0.0, left })
             .look(look.text_box(right))
             .on_changed(Message::Changed)
@@ -1284,7 +1310,7 @@ impl App {
         match message {
             Message::Key(_, Key::Named(Named::Escape)) if self.popup.is_some() => {
                 let close = self.popup_close();
-                return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
+                return Task::batch([close, self.focus_text()]);
             }
             Message::Key(mods, key) => return self.on_key(mods, key),
             // From the find bar one goes to the next, to Replace, to a line.
@@ -1304,9 +1330,11 @@ impl App {
             Message::FirstFocus => {
                 self.focus_pending = false;
                 if !self.find.is_open() && !self.close.is_open() && !self.dialog_open {
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.focus_text();
                 }
             }
+            Message::TextFocused => self.find.text_focused(),
+            Message::Released => return self.keyboard_back(),
             Message::Changed => return self.changed(),
             Message::Typed => {
                 self.doc_mut().refresh();
@@ -1332,9 +1360,7 @@ impl App {
             }
             Message::OpenResult(paths) => {
                 self.dialog_open = false;
-                if !paths.is_empty() {
-                    return self.open_paths(paths);
-                }
+                return if paths.is_empty() { self.keyboard_back() } else { self.open_paths(paths) };
             }
             Message::Save => return self.save(),
             Message::SaveAsDialog => return self.open_save_as(self.active).unwrap_or_else(Task::none),
@@ -1344,7 +1370,7 @@ impl App {
                 // The tab may have moved, or be gone.
                 let index = self.docs.iter().position(|doc| doc.draft_id == id);
                 let (Some(path), Some(index)) = (path, index) else {
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.focus_text();
                 };
                 // Two tabs of one file would write over each other.
                 let others = self.files_of_others(index);
@@ -1387,7 +1413,7 @@ impl App {
                 if let Some(copy) = self.doc_mut().kept.take() {
                     cosmic_edit::write::discard(&copy);
                 }
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::Copy => {
                 if let Some(text) = self.doc().tab.editor.lock().unwrap().copy_selection() {
@@ -1498,22 +1524,23 @@ impl App {
                         self.unread = self.doc().path().map(|path| (path.to_path_buf(), e.kind())).into_iter().collect();
                         return Task::none();
                     }
-                    return Task::batch([self.changed(), widget::text_input::focus(self.text_box_id.clone())]);
+                    return Task::batch([self.changed(), self.focus_text()]);
                 }
                 watch::Msg::Later => {
                     self.doc_mut().save_over = false;
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.focus_text();
                 }
                 watch::Msg::SaveOver => {
                     self.doc_mut().ignore_disk();
-                    return Task::batch([self.save(), widget::text_input::focus(self.text_box_id.clone())]);
+                    return Task::batch([self.save(), self.focus_text()]);
                 }
                 watch::Msg::Ignore => {
                     self.doc_mut().ignore_disk();
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.focus_text();
                 }
             },
-            Message::Drag => return self.core.drag(None),
+            // The compositor has the pointer from here on: no release comes.
+            Message::Drag => return Task::batch([self.core.drag(None), self.keyboard_back()]),
             Message::Lights(event) => match self.lights.update(event) {
                 // As the compositor's close and Ctrl+Q: no prompt; the session and the
                 // unsaved drafts are saved, then the app exits.
@@ -1559,7 +1586,10 @@ impl App {
                 let close = self.popup_close();
                 return Task::batch([close, self.update(edit.message())]);
             }
-            Message::PopupDone(id) => self.popup_done(id),
+            Message::PopupDone(id) => {
+                self.popup_done(id);
+                return self.keyboard_back();
+            }
             Message::WindowMode(mode) => lume_ui::sidebar::set_fullscreen(mode.fullscreen),
             Message::WindowWidth(id, width) => {
                 if self.core.main_window_id() == Some(id) {
@@ -1590,7 +1620,7 @@ impl App {
             Message::MenuClose => {
                 self.menu_set(false);
                 let close = self.popup_close();
-                return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
+                return Task::batch([close, self.focus_text()]);
             }
             Message::FromMenu(message) => {
                 self.menu_set(false);
@@ -1621,19 +1651,19 @@ impl App {
             }
             Message::Stay => {
                 (self.leaving, self.unkept) = (false, None);
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::UndraftedSeen => {
                 self.session.failed = None;
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::UnsavedSeen => {
                 self.unsaved.pop();
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::UnreadSeen => {
                 self.unread.clear();
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::Dbus(dbus::Event::Open(paths)) => {
                 let mut tasks = Vec::new();
@@ -1655,7 +1685,7 @@ impl App {
             } {
                 recent::Action::None => {}
                 recent::Action::Task(task) => return task,
-                recent::Action::Close => return widget::text_input::focus(self.text_box_id.clone()),
+                recent::Action::Close => return self.focus_text(),
                 recent::Action::Open(path) => return self.open_path(path),
                 recent::Action::Browse => return self.update(Message::OpenDialog),
             },

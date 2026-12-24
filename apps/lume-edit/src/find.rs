@@ -50,10 +50,12 @@ pub enum Message {
     GoToChanged(String),
     GoToSubmit,
     Modifiers(Modifiers),
+    /// A field has the keyboard, by a click in it.
+    Focused(Field),
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Field {
+pub enum Field {
     Search,
     Replace,
     Line,
@@ -112,6 +114,8 @@ pub struct Find {
 
     /// Which field of the replace bar has the keyboard (for Tab).
     in_replace: bool,
+    /// The field that has the keyboard, or had it until a press outside.
+    keyboard: Option<Field>,
     search_id: widget::Id,
     replace_id: widget::Id,
     goto_id: widget::Id,
@@ -132,6 +136,7 @@ impl Find {
             shown: Mode::Closed,
             slide: Slide::at(0.0),
             in_replace: false,
+            keyboard: None,
             // Named, as each may stand where another was: a unique one would be
             // taken over by it, and the keyboard asked for in vain.
             search_id: widget::Id::new("find"),
@@ -162,12 +167,23 @@ impl Find {
         matches!(self.mode, Mode::Find | Mode::Replace)
     }
 
+    /// The field that the keyboard is of, when it is not of the text.
+    pub fn keyboard(&self) -> Option<&widget::Id> {
+        self.keyboard.filter(|_| self.is_open()).map(|field| self.id_of(field))
+    }
+
+    /// The text has the keyboard.
+    pub fn text_focused(&mut self) {
+        self.keyboard = None;
+    }
+
     /// Closes any open bar. Returns `true` if one was open.
     pub fn close(&mut self) -> bool {
         if self.mode == Mode::Closed {
             return false;
         }
         self.set_mode(Mode::Closed);
+        self.keyboard = None;
         true
     }
 
@@ -206,6 +222,7 @@ impl Find {
                 self.seed_from_selection(tab, config, self.mode != Mode::Find && self.mode != Mode::Replace);
                 self.set_mode(Mode::Find);
                 self.in_replace = false;
+                self.keyboard = Some(Field::Search);
                 self.recount(tab, config);
                 return (focus_and_select(&self.search_id), false);
             }
@@ -217,12 +234,14 @@ impl Find {
                 self.set_mode(Mode::Replace);
                 self.recount(tab, config);
                 self.in_replace = was_find && !self.query.is_empty();
+                self.keyboard = Some(if self.in_replace { Field::Replace } else { Field::Search });
                 let target = if self.in_replace { &self.replace_id } else { &self.search_id };
                 return (focus_and_select(target), false);
             }
             Message::OpenGoToLine => {
                 self.goto_value.clear();
                 self.set_mode(Mode::GoToLine);
+                self.keyboard = Some(Field::Line);
                 return (widget::text_input::focus(self.goto_id.clone()), false);
             }
             Message::ToggleReplace => {
@@ -232,6 +251,7 @@ impl Find {
                 // The search goes on as it is.
                 self.set_mode(Mode::Find);
                 self.in_replace = false;
+                self.keyboard = Some(Field::Search);
                 return (widget::text_input::focus(self.search_id.clone()), false);
             }
             Message::Close => {
@@ -265,6 +285,7 @@ impl Find {
             Message::OtherField => {
                 if self.mode == Mode::Replace {
                     self.in_replace = !self.in_replace;
+                    self.keyboard = Some(if self.in_replace { Field::Replace } else { Field::Search });
                     let target = if self.in_replace { &self.replace_id } else { &self.search_id };
                     return (focus_and_select(target), false);
                 }
@@ -289,6 +310,7 @@ impl Find {
                     return (widget::text_input::focus(text_box_id.clone()), false);
                 }
             }
+            Message::Focused(field) => self.keyboard = Some(field),
             Message::Modifiers(modifiers) => {
                 self.modifiers = modifiers;
             }
@@ -419,6 +441,7 @@ impl Find {
     ) -> widget::TextInput<'a, Message> {
         widget::text_input::text_input(placeholder, value)
             .id(self.id_of(field).clone())
+            .on_focus(Message::Focused(field))
             .size(Style::Body.size())
             .padding([0, 0])
             .style(bare(*look))
