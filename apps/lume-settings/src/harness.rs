@@ -2346,7 +2346,6 @@ fn the_title_is_right_after_the_arrows() {
     }
     let _alone = own_letters();
     let w = &lume_ui::tokens::now().window;
-    let begins = lume_ui::shell::window::title_at(2.0 * NAV_BTN + NAV_GAP);
     for letters in [1.0, 18.0 / 13.0] {
         lume_ui::text::set_scale(letters);
         for section in sections::ALL.iter().map(|i| i.section) {
@@ -2357,6 +2356,8 @@ fn the_title_is_right_after_the_arrows() {
                 let mut b = Bench::new(section);
                 b.size = Size::new(width, 700.0);
                 let _ = b.draw();
+                // Once drawn: the window says there how wide its sidebar is.
+                let begins = lume_ui::shell::window::title_at(2.0 * NAV_BTN + NAV_GAP);
                 let here = word_in_the_bar(&mut b, section.info().label).expect("the title");
                 let first = section.parent().map_or(here, |on| word_in_the_bar(&mut b, on.info().label).expect("the page it is in"));
                 let right = here.x + here.width;
