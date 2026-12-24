@@ -81,6 +81,8 @@ pub(crate) struct Lapis {
     /// So many of the last things that went out to the board are shapes of this drawing: no more of them are ever taken back. Whether
     /// they came out there, the hands do not know.
     drew: usize,
+    /// The shape that goes out goes corner by corner.
+    by_corners: bool,
 }
 
 impl Lapis {
@@ -92,7 +94,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, drew: 0 })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, drew: 0, by_corners: false })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -164,8 +166,12 @@ impl Lapis {
     pub(crate) async fn draw(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape, area: &Area) -> Result<(), Missed> {
         let began = Instant::now();
         let mut ready = None;
+        self.by_corners = false;
         let went = Box::pin(self.draws(shared, shape, area, &mut ready)).await;
         self.drew = match &went {
+            // Excalidraw writes down every corner by itself (`scheduleCapture` as the pointer leaves one): an undo would take the last
+            // corner and leave the rest, open.
+            Ok(()) if self.by_corners => 0,
             Ok(()) => self.drew + 1,
             Err(missed) if missed.nothing => self.drew,
             // What the last thing on the board is now, nobody knows.
@@ -251,6 +257,11 @@ impl Lapis {
                 Ok(())
             }
         }
+    }
+
+    /// So many of the last shapes can be taken back, each by one undo.
+    pub(crate) fn takes_back(&self) -> usize {
+        self.drew
     }
 
     /// One undo of the app, at most once for each shape that went out. That it went out does not tell that the app took it: when the shape was
@@ -394,7 +405,8 @@ impl Lapis {
     }
 
     /// One click for each corner, and the last one on `closes`, or a key that ends the line.
-    async fn clicks(&self, shared: &Arc<Mutex<SharedState>>, corners: &[(f64, f64)], closes: Option<(f64, f64)>) -> Result<(), Missed> {
+    async fn clicks(&mut self, shared: &Arc<Mutex<SharedState>>, corners: &[(f64, f64)], closes: Option<(f64, f64)>) -> Result<(), Missed> {
+        self.by_corners = true;
         let all: Vec<DiveInputOp> = corners.iter().chain(closes.iter()).map(|at| click(*at)).collect();
         for (i, some) in all.chunks(TOGETHER).enumerate() {
             self.send(shared, some.to_vec()).await.map_err(|why| if i == 0 { before(why) } else { after(why) })?;
@@ -558,6 +570,21 @@ mod tests {
             daemon::as_task(&shared, lapis.undo(&shared)).await.unwrap();
         }
         assert!(daemon::as_task(&shared, lapis.undo(&shared)).await.is_err_and(|missed| missed.nothing));
+    }
+
+    /// Its corners are undone one by one, and the rest of it would stay on the board.
+    #[tokio::test]
+    async fn a_shape_by_corners_is_not_taken_back_and_neither_is_what_is_under_it() {
+        let (shared, seen, mut lapis) = taken("corners").await;
+        let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
+        for (shape, left) in [(&box_at(300.0, BLUE), 1), (&triangle, 0), (&box_at(300.0, BLUE), 1)] {
+            daemon::as_task(&shared, lapis.draw(&shared, shape, &AREA)).await.unwrap();
+            assert_eq!(lapis.takes_back(), left, "{shape:?}");
+        }
+        daemon::as_task(&shared, lapis.undo(&shared)).await.unwrap();
+        let from = ops(&seen).len();
+        assert!(daemon::as_task(&shared, lapis.undo(&shared)).await.is_err_and(|missed| missed.nothing));
+        assert_eq!(ops(&seen).len(), from);
     }
 
     /// What the user has out of sight is not seen before a scene, and would come under it if the view went on.

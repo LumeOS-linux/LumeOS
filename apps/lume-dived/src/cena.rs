@@ -89,6 +89,15 @@ impl Hand {
         }
     }
 
+    /// So many of the last shapes can be taken back.
+    fn takes_back(&self) -> usize {
+        match self {
+            Self::Lapis(lapis) => lapis.takes_back(),
+            #[cfg(test)]
+            Self::Fake(fake) => fake.takes_back(),
+        }
+    }
+
     async fn undo(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         match self {
             Self::Lapis(lapis) => lapis.undo(shared).await,
@@ -473,6 +482,10 @@ impl Cena {
             return;
         }
         let (undos, began) = (above.len(), Instant::now());
+        // All of them or none: what is taken back and does not come again is lost.
+        if undos > self.hand.takes_back() {
+            return;
+        }
         for _ in 0..undos {
             if self.hand.undo(shared).await.is_err() {
                 break;
@@ -1086,6 +1099,10 @@ pub(crate) mod tests {
             }
             self.shows();
             Ok(())
+        }
+
+        pub(super) fn takes_back(&self) -> usize {
+            self.undos.len()
         }
 
         pub(super) fn undo(&mut self) -> Result<(), Missed> {
