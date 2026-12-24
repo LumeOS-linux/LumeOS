@@ -1501,9 +1501,10 @@ pub fn items_in_rect(
     hit
 }
 
-/// Where the items are, for a drag (in the scrolled content, as
-/// `marquee::Marquee` sees it): asked only when a drag starts and when one
-/// moves over the pane, so the rows are measured once per view, lazily.
+/// Where the items are, for a drag, and for a press while the listing glides
+/// (in the scrolled content, as `marquee::Marquee` sees it): asked only then
+/// and when a drag moves over the pane, so the rows are measured once per view,
+/// lazily.
 struct Geometry<'a> {
     tab: &'a Tab,
     layout: Layout,
@@ -1617,6 +1618,13 @@ impl<'a> Geometry<'a> {
         let item = self.tab.item_at(pos)?;
         (item.metadata.is_dir() && item.path_opt().is_some()).then_some(pos)
     }
+}
+
+/// The item at `p` of the scrolled content, as [`items`] lays it out.
+#[cfg(test)]
+pub fn item_under(tab: &Tab, layout: &Layout, content_w: f32, top_inset: f32, prefs: &ViewPrefs, p: cosmic::iced::Point) -> Option<usize> {
+    let cols = sized_columns(tab, prefs.columns_of(tab), tab.sort);
+    Geometry::new(tab, *layout, content_w, top_inset, cols).item_at(p)
 }
 
 /// A sidebar row or a tab that files can be dropped onto: `to` takes them;
@@ -1809,9 +1817,14 @@ pub fn items<'a>(
         View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
     };
     let tab_id = tab.id;
+    let geo = std::rc::Rc::new(Geometry::new(tab, *layout, content_w, top_inset, cols));
     let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
         .id(listing_id())
         .locked(locked)
+        .picks({
+            let geo = geo.clone();
+            move |p| geo.item_at(p)
+        })
         .pin(pin)
         .on_scroll(move |v: lume_ui::shell::fast_wheel::Viewport| Message::Scrolled(tab_id, v.absolute_offset().y, v.bounds().height))
         .width(Length::Fill)
@@ -1850,7 +1863,6 @@ pub fn items<'a>(
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
         Some(window) => {
-            let geo = std::rc::Rc::new(Geometry::new(tab, *layout, content_w, top_inset, cols));
             let drag = (!tab.location.is_trash() || tab.is_starred()).then(|| file_drag(tab, geo.clone(), window, scale));
             wrapped.file_drag(drag).file_drop(Some(file_drop(tab, Some(geo)))).into()
         }

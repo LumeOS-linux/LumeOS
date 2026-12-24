@@ -56,6 +56,17 @@ const BAR_GROW_TIME: Duration = anim::ms(anim::BASE);
 const PAGE_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const PAGE_REPEAT_EVERY: Duration = Duration::from_millis(50);
 
+// A press chooses what it is on only if that was there for this long
+// (`FastWheel::picks`), up to the frame that is on the screen. That one is
+// `LATE_FRAMES` behind the last at the most, and no more than `LATE`: what was
+// seen in the virtual machine, which draws one in 13 to 40 ms. How long a frame
+// is, is the longest of the last few: they come mixed there.
+const SURE: Duration = Duration::from_millis(100);
+const LATE_FRAMES: u32 = 2;
+const LATE: Duration = Duration::from_millis(80);
+/// The places of the content remembered for that: 180 ms of them at 240 Hz.
+const WENT: usize = 48;
+
 // Touch drag deadband before claiming a swipe over a tap (logical px).
 const TOUCH_DEADBAND: f32 = 8.0;
 
@@ -147,7 +158,11 @@ pub struct FastWheel<'a, M> {
     content: Element<'a, M>,
     on_scroll: Option<Box<dyn Fn(Viewport) -> M + 'a>>,
     pin: Pin,
+    picks: Option<Picks<'a>>,
 }
+
+/// The item at a point of the content.
+type Picks<'a> = Box<dyn Fn(Point) -> Option<usize> + 'a>;
 
 /// Where the app wants the content, for the very frame it lays out: a zoom
 /// that keeps an item in place while the rows around it grow. (A `scroll_to`
@@ -178,7 +193,19 @@ impl<'a, M> FastWheel<'a, M> {
             content,
             on_scroll: None,
             pin: Pin::default(),
+            picks: None,
         }
+    }
+
+    /// Has a press on a list on its way stop it, and choose only what it is
+    /// surely on: `at` gives the item at a point of the content, and where
+    /// that was another a moment ago, the press does nothing more, with its
+    /// release ([`only_stopped`]). What is on the screen is a frame or two
+    /// behind where the list already is. Off, a press is the content's and the
+    /// list goes on, as it is without this.
+    pub fn picks(mut self, at: impl Fn(Point) -> Option<usize> + 'a) -> Self {
+        self.picks = Some(Box::new(at));
+        self
     }
 
     /// Puts the content at `pin.y` whenever `pin` has a new `run` or `step`.
@@ -235,6 +262,24 @@ impl<'a, M> FastWheel<'a, M> {
         self.class = class;
         self
     }
+}
+
+std::thread_local! {
+    static ONLY_STOPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the press just given to a list with [`FastWheel::picks`] only
+/// stopped it, for what is around the list and acts on a press too. It is told
+/// once: asked before the press as well, what is told after is of that one.
+pub fn only_stopped() -> bool {
+    ONLY_STOPPED.with(|stopped| stopped.replace(false))
+}
+
+/// What a press that only stopped the list was of: its release is as lost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Held {
+    Button(mouse::Button),
+    Finger(touch::Finger),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -347,6 +392,14 @@ struct State {
     /// The last pin seen, and the run scrolling by hand let go of.
     pin: Pin,
     unpinned: Option<u32>,
+    /// Where the content was on its way, and until when: the last first.
+    went: [Option<(f32, Instant)>; WENT],
+    /// The last frame, and how long each of the last ones came after the one
+    /// before.
+    frame: Option<Instant>,
+    every: [Option<Duration>; 4],
+    /// The press that only stopped it, still down.
+    held: Option<Held>,
 }
 
 impl Default for State {
@@ -367,6 +420,10 @@ impl Default for State {
             last_status: None,
             pin: Pin::default(),
             unpinned: None,
+            went: [None; WENT],
+            frame: None,
+            every: [None; 4],
+            held: None,
         }
     }
 }
@@ -464,6 +521,29 @@ impl State {
             self.last_scrolled = Some(now);
         }
         moves
+    }
+
+    /// It left `from` for where it is now.
+    fn leaves(&mut self, from: f32, now: Instant) {
+        self.went.rotate_right(1);
+        self.went[0] = Some((from, now));
+    }
+
+    /// Whether what is at `at`, from the list's corner, may not be what was
+    /// seen there.
+    fn unsure(&self, at: Point, max_offset: f32, now: Instant, picks: &Picks<'_>) -> bool {
+        let every = self.every.iter().flatten().max();
+        let since = SURE + every.map_or(LATE, |every| every.saturating_mul(LATE_FRAMES).min(LATE));
+        let there = |y: f32| Point::new(at.x, at.y + scroll::snap_offset(y));
+        let here = there(self.current_offset(max_offset));
+        let mut item = None;
+        self.went.iter().flatten().take_while(|(_, until)| now.saturating_duration_since(*until) <= since).any(|(y, _)| {
+            let was = there(*y);
+            was != here && {
+                let item = *item.get_or_insert_with(|| picks(here));
+                item.is_none() || picks(was) != item
+            }
+        })
     }
 
     /// Stops any glide where it is.
@@ -778,6 +858,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         // Advance active wheel animation and autohide fade only on frame ticks.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let running = state.step_anim(*now, max_offset);
+            if self.picks.is_some() {
+                if let Some(last) = state.frame.replace(*now) {
+                    state.every.rotate_right(1);
+                    state.every[0] = Some(now.saturating_duration_since(last));
+                }
+                if state.current_offset(max_offset) != last_offset {
+                    state.leaves(last_offset, *now);
+                }
+            }
             if tracing() {
                 // The value: how long ago (ms) the redraw's `now` was taken.
                 trace(
@@ -977,11 +1066,46 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
             }
         }
 
+        // `picks`: it stops for a press, which may be no more than that.
+        let mut only_stops = false;
+        if let Some(picks) = &self.picks {
+            let (down, up) = match event {
+                Event::Mouse(mouse::Event::ButtonPressed(button)) => (Some(Held::Button(*button)), None),
+                Event::Touch(touch::Event::FingerPressed { id, .. }) => (Some(Held::Finger(*id)), None),
+                Event::Mouse(mouse::Event::ButtonReleased(button)) => (None, Some(Held::Button(*button))),
+                Event::Touch(touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }) => (None, Some(Held::Finger(*id))),
+                _ => (None, None),
+            };
+            if down.is_some() {
+                state.held = None;
+                if let Some(pos) = cursor_over
+                    && !mouse_over_scrollbar
+                    && !self.locked
+                {
+                    let at = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                    only_stops = state.unsure(at, max_offset, scroll_motion::event_now(), picks);
+                    state.halt();
+                    if only_stops {
+                        state.held = down;
+                        ONLY_STOPPED.with(|stopped| stopped.set(true));
+                        shell.request_redraw();
+                    }
+                }
+            } else if up.is_some() && up == state.held {
+                state.held = None;
+                only_stops = true;
+            }
+            if only_stops {
+                shell.capture_event();
+            }
+        }
+
         if !handled_by_scrollbar {
             // Forward to inner content first so nested scrollables or controls
             // get priority, except wheel events during an active scroll burst.
-            if state.last_scrolled.is_none()
-                || !matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+            if !only_stops
+                && (state.last_scrolled.is_none()
+                    || !matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })))
             {
                 let translation = Vector::new(0.0, crate::scroll::snap_offset(state.current_offset(max_offset)));
                 let child_cursor = match cursor_over {
@@ -1185,6 +1309,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
             let now = Instant::now();
             state.moved_at = Some(now);
             shell.request_redraw_at(window::RedrawRequest::At(now + SCROLLBAR_HOLD));
+        }
+
+        // With no frame between: a wheel with no glide.
+        if self.picks.is_some()
+            && matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+            && state.current_offset(max_offset) != last_offset
+        {
+            state.leaves(last_offset, scroll_motion::event_now());
         }
 
         let status_changed = state.last_status != Some(status);
