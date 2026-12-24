@@ -542,6 +542,16 @@ impl ChooserState {
             .into()
     }
 
+    /// The keyboard back to the name being saved, which the menu of the types
+    /// took it from.
+    pub fn after_filter_menu(&self) -> cosmic::app::Task<Message> {
+        if look::nevoa() && self.is_save_file() {
+            widget::text_input::focus(self.save_input_id.clone())
+        } else {
+            cosmic::app::Task::none()
+        }
+    }
+
     /// Floating LumeOS menu card for selecting the active file filter.
     pub fn filter_menu_view(&self) -> Option<Element<'_, Message>> {
         if !self.filter_menu_open || self.req.filters.is_empty() {
@@ -557,7 +567,7 @@ impl ChooserState {
             if self.has_all_files_fallback {
                 lines.push(row("All Files", self.active_filter.is_none(), None));
             }
-            return Some(menu::menu(lines, look::palette()).marks_left().width(240.0).view());
+            return Some(menu::menu(lines, look::palette()).marks_left().width(240.0).keys().view());
         }
         let theme = cosmic::theme::active();
         let dark = theme.cosmic().is_dark;

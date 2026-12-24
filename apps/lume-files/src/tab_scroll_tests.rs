@@ -1224,6 +1224,8 @@ fn a_search_says_where_with_no_room_for_the_column() {
     tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
     let was = (lume_ui::text::scale(), cosmic::font::text_scale());
     let (mut under, mut column) = (0, 0);
+    // How far the words are from the middle of their row, on one line and on two.
+    let mut off: [Vec<f32>; 2] = Default::default();
     for size in [12.5_f32, 18.0, 24.0] {
         // Both, as `lume_ui::settings` does: a name is of libcosmic's body.
         lume_ui::text::set_scale(size / 13.0);
@@ -1257,10 +1259,17 @@ fn a_search_says_where_with_no_room_for_the_column() {
                 last = Some(name.y);
             }
             assert!(size > 13.0 || titled, "{what}: there is room for the column");
+            let (tab, name, folder) = (sim.app.tab(), at("Item 0000.txt")[0], at("Plans 0")[0]);
+            let rows = view::rows(tab, &layout, sim.app.content_w());
+            let middle = view::rows_inset(tab.view, sim.app.header_h()) + (rows.top(0) + rows.top(1)) / 2.0;
+            let end = if titled { name } else { folder };
+            off[usize::from(!titled)].push((name.y + end.y + end.height) / 2.0 - middle);
             if titled { column += 1 } else { under += 1 }
         }
     }
     assert!(under > 0 && column > 0, "{under} under, {column} beside");
+    let one = off[0][0];
+    assert!(off.iter().flatten().all(|off| (off - one).abs() < 2.0), "they are not in the middle: {off:?}");
     lume_ui::text::set_scale(was.0);
     cosmic::font::set_text_scale(was.1);
 }
@@ -1342,6 +1351,50 @@ fn a_dragged_column_leaves_the_others_and_the_names() {
         back += usize::from(after.len() > before.len());
     }
     assert!(dragged > 0 && back > 0, "{dragged} dragged, and in {back} there was room for another");
+}
+
+/// The title in the bar is all of it, or no less than three of its letters.
+#[test]
+fn a_title_of_two_letters_is_none() {
+    if !look::nevoa() || !crate::test_home::alone("tab_scroll_tests::a_title_of_two_letters_is_none") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    let width = |title: &str| view::label_w(title, lume_ui::text::Style::Title3, true);
+    let mut gone = Vec::new();
+    for size in [12.5_f32, 18.0, 24.0] {
+        lume_ui::text::set_scale(size / 13.0);
+        for title in ["Many", "A folder of a name so long that it does not fit in the bar with the rest"] {
+            sim.app.tab_mut().title = title.into();
+            for w in (520..=1400).step_by(20).map(|w| w as f32) {
+                sim.app.window_w = w;
+                let (said, fit) = (sim.app.bar_title(), sim.app.bar_fit());
+                let room = sim.app.bar_room() - fit.tools(sim.app.search_w());
+                let three: String = title.chars().take(3).chain(['…']).collect();
+                let reads = width(title) <= room || width(&three) <= room;
+                assert_eq!(said, if reads { title } else { "" }, "{size}, {title}, {w}: room for {room}");
+                if !reads {
+                    gone.push((size, title.len(), w));
+                }
+            }
+        }
+    }
+    // Without it the arrows and the tools are where they are with one, and a
+    // name of one letter is all there.
+    lume_ui::text::set_scale(18.0 / 13.0);
+    let bar = |sim: &mut Sim, title: &str| {
+        sim.app.tab_mut().title = title.into();
+        let words = words(sim, 520.0);
+        let bar = words.into_iter().filter(|(text, at)| at.y + at.height <= look::bar_h() && !text.is_empty() && text != title);
+        (sim.app.bar_title(), sim.app.bar_fit(), bar.map(|(text, at)| (text, at.x, at.width)).collect::<Vec<_>>())
+    };
+    let (none, one) = (bar(&mut sim, "Many"), bar(&mut sim, "M"));
+    assert_eq!((none.0.as_str(), one.0.as_str()), ("", "M"));
+    assert!(none.2.len() >= 5, "{none:?}");
+    assert_eq!((none.1, none.2), (one.1, one.2));
+    assert!(gone.contains(&(18.0, 4, 520.0)) && !gone.iter().any(|&(size, len, _)| size < 13.0 && len == 4), "{gone:?}");
+    lume_ui::text::set_scale(was);
 }
 
 /// The search that is not open says «Search» or is just its button, never a

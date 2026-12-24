@@ -74,6 +74,16 @@ pub enum Pane {
     Sub,
 }
 
+impl Pane {
+    /// What its scroll is called.
+    pub fn scroll_id(self) -> widget::Id {
+        widget::Id::new(match self {
+            Pane::Main => "menu-rows",
+            Pane::Sub => "submenu-rows",
+        })
+    }
+}
+
 /// One template file discovered in `dirs::template_dir()`.
 #[derive(Clone, Debug)]
 pub struct Template {
@@ -465,7 +475,7 @@ pub fn view_rows<'a>(tab: &Tab, prefs: &ViewPrefs) -> Vec<Row<'a>> {
 }
 
 /// A submenu's rows.
-fn sub_rows<'a>(sub: Sub, tab: &Tab, templates: &[Template], open_with: &[AppChoice]) -> Vec<Row<'a>> {
+pub fn sub_rows<'a>(sub: Sub, tab: &Tab, templates: &[Template], open_with: &[AppChoice]) -> Vec<Row<'a>> {
     use lume_ui::symbol::sym;
     match sub {
         // The Finder's: the default app named "(default)", a line, the rest.
@@ -642,6 +652,37 @@ pub struct PopupCard<'a> {
     pub sub_row_y: Option<f32>,
 }
 
+/// The rows of `menu`'s own card.
+#[allow(clippy::too_many_arguments)]
+pub fn main_rows<'a>(
+    menu: &ContextMenu,
+    tab: &Tab,
+    starred: &Starred,
+    bookmarks: &[(PathBuf, String)],
+    open_with: &[AppChoice],
+    prefs: &ViewPrefs,
+    alt: bool,
+    allow_new_window: bool,
+    with_views: bool,
+) -> Vec<Row<'a>> {
+    let mut rows = match menu.kind {
+        Kind::Item => item_rows(tab, starred, open_with, menu.sub, allow_new_window),
+        Kind::Empty => empty_rows(tab, menu.sub, alt),
+        Kind::Folder => folder_rows(tab, bookmarks, menu.sub, allow_new_window),
+        Kind::View => view_rows(tab, prefs),
+    };
+    if with_views && menu.kind == Kind::Folder {
+        rows.splice(0..0, views_rows(tab));
+    }
+    rows
+}
+
+/// How tall a card of `rows` is, where they scroll in it.
+pub fn cap_of(rows: &[Row<'_>]) -> Option<f32> {
+    let all = menu_ui::row_top(rows, rows.len()) + menu_ui::metrics::CARD_PAD;
+    (all > POPUP_MAX_H).then_some(POPUP_MAX_H)
+}
+
 /// Builds the main menu card for a standalone Wayland `xdg_popup` surface
 /// (no in-window shadow bleed: the surface bounds match the rounded card).
 #[allow(clippy::too_many_arguments)]
@@ -656,25 +697,17 @@ pub fn popup_main<'a>(
     allow_new_window: bool,
     with_views: bool,
 ) -> PopupCard<'a> {
-    let mut rows = match menu.kind {
-        Kind::Item => item_rows(tab, starred, open_with, menu.sub, allow_new_window),
-        Kind::Empty => empty_rows(tab, menu.sub, alt),
-        Kind::Folder => folder_rows(tab, bookmarks, menu.sub, allow_new_window),
-        Kind::View => view_rows(tab, prefs),
-    };
-    if with_views && menu.kind == Kind::Folder {
-        rows.splice(0..0, views_rows(tab));
-    }
+    let rows = main_rows(menu, tab, starred, bookmarks, open_with, prefs, alt, allow_new_window, with_views);
     let width = menu_ui::natural_width(&rows);
     let natural_h = menu_ui::row_top(&rows, rows.len()) + menu_ui::metrics::CARD_PAD;
-    let cap = (natural_h > POPUP_MAX_H).then_some(POPUP_MAX_H);
+    let cap = cap_of(&rows);
     let height = cap.unwrap_or(natural_h);
     let sub_row_y = menu.sub.and_then(|sub| {
         rows.iter()
             .position(|r| matches!(r, Row::Sub { sub: s, .. } if *s == sub))
             .map(|i| (menu_ui::row_top(&rows, i) - menu_ui::metrics::CARD_PAD).max(0.0))
     });
-    let element = menu_ui::card_capped(rows, width, menu.hover, cap, |h| Message::MenuHover(Pane::Main, h));
+    let element = menu_ui::card_capped(rows, width, menu.hover, cap, Some(Pane::Main.scroll_id()), |h| Message::MenuHover(Pane::Main, h));
     PopupCard { element, width, height, sub_row_y }
 }
 
@@ -689,9 +722,9 @@ pub fn popup_sub<'a>(
     let rows = sub_rows(sub, tab, templates, open_with);
     let width = menu_ui::natural_width(&rows);
     let natural_h = menu_ui::row_top(&rows, rows.len()) + menu_ui::metrics::CARD_PAD;
-    let cap = (natural_h > POPUP_MAX_H).then_some(POPUP_MAX_H);
+    let cap = cap_of(&rows);
     let height = cap.unwrap_or(natural_h);
-    let element = menu_ui::card_capped(rows, width, sub_hover, cap, |h| Message::MenuHover(Pane::Sub, h));
+    let element = menu_ui::card_capped(rows, width, sub_hover, cap, Some(Pane::Sub.scroll_id()), |h| Message::MenuHover(Pane::Sub, h));
     (element, width, height)
 }
 
@@ -754,7 +787,7 @@ pub fn view<'a>(
     let eff_sub_h = sub_cap.unwrap_or(sub_h);
     let sub_top = top.min((height - eff_sub_h).max(0.0)).max(0.0);
     let card = crate::float::menu_shadow(
-        menu_ui::card_capped(rows, sub_w, menu.sub_hover, sub_cap, |h| Message::MenuHover(Pane::Sub, h)),
+        menu_ui::card_capped(rows, sub_w, menu.sub_hover, sub_cap, None, |h| Message::MenuHover(Pane::Sub, h)),
         menu_ui::metrics::CARD_RADIUS,
     );
     let card: Element<'a, Message> = widget::container(card).padding([sub_top, 0.0, 0.0, 0.0]).into();
