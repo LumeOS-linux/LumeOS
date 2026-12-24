@@ -532,6 +532,37 @@ pub(crate) fn bar_pill_dx() -> Option<f32> {
     BAR_PILL_DX.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// Where the bar's pill was on its last frame and how wide, whether it is to
+    /// slide on from there, and how far its two edges are from where they are laid out.
+    static BAR_PILL_WAS: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+    static SLIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EDGES_OFF: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
+}
+
+/// What the pill says or what is beside it changes with the next layout, having
+/// waited for the island to be gone: it slides there, and does not jump.
+pub(crate) fn pill_slides() {
+    SLIDES.with(|s| s.set(true));
+}
+
+/// On a frame of the bar's pill, now `dx` right of the middle and `w` wide: where
+/// it is to slide on from, if it is to, as `(dx, w)`.
+pub(crate) fn slides_from(dx: f32, w: f32) -> Option<(f32, f32)> {
+    let was = BAR_PILL_WAS.with(|b| b.replace(Some((dx, w))));
+    was.filter(|_| SLIDES.with(|s| s.replace(false)))
+}
+
+/// The pill's left and right edges are drawn this far from where they are laid
+/// out: what is beside them goes along.
+pub(crate) fn edges_are_off(off: (f32, f32)) {
+    EDGES_OFF.with(|e| e.set(off));
+}
+
+pub(crate) fn edges_off() -> (f32, f32) {
+    EDGES_OFF.with(std::cell::Cell::get)
+}
+
 /// How far into the fade the bar is, `since` its first frame of it, that was at
 /// `was`.
 fn faded(since: Instant, now: Instant, was: f32) -> f32 {
@@ -622,6 +653,11 @@ pub(crate) fn trade() {
 /// itself.
 pub(crate) fn island_has_lens() -> bool {
     matches!(HANDOVER.with(std::cell::Cell::get), Handover::Asked | Handover::Going { lens: true, .. })
+}
+
+/// Whether the island is back in the pill and the bar has not taken all of it.
+pub(crate) fn is_between() -> bool {
+    !matches!(HANDOVER.with(std::cell::Cell::get), Handover::Over) && !handed_over()
 }
 
 /// Whether the bar has begun to take its pill back, and is not done.

@@ -61,6 +61,8 @@ struct Growing {
     /// No frame of it yet.
     fresh: bool,
     told_gone: bool,
+    /// It goes from where it was to where it is, and what is beside it as well.
+    slides: bool,
 }
 
 /// A pill new this long after it started to show grows; later, it is a new
@@ -146,10 +148,21 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
     ) {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let at = layout.bounds();
-            super::glass::bar_pill_at(at.center_x() - viewport.center_x());
+            let dx = at.center_x() - viewport.center_x();
+            super::glass::bar_pill_at(dx);
+            let from = super::glass::slides_from(dx, at.width).map(|(was, w)| Pill { w, dx: was - dx, ..self.rest(at.size()) });
             let rest = self.rest(at.size());
             let state = tree.state.downcast_mut::<Growing>();
+            if let Some(from) = from {
+                self.slide(state, from);
+            }
             let moving = self.step(state, *now, rest, at.height, shell);
+            if self.leaving || state.morph.is_none() {
+                state.slides = false;
+            }
+            let (drawn, ..) = self.drawn(state, at);
+            let off = (drawn.x - at.x, drawn.x + drawn.width - at.x - at.width);
+            super::glass::edges_are_off(if state.slides { off } else { (0.0, 0.0) });
             // The island folded back into it: it takes over from the island's.
             if (self.lens && super::glass::bar_frame(*now)) || moving {
                 shell.request_redraw();
@@ -249,6 +262,15 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
 }
 
 impl<M: Clone> PillGrow<'_, M> {
+    /// From `from` to where it is laid out now. Growing out of the handle, or
+    /// going back into it, it has its way to go already.
+    fn slide(&self, state: &mut Growing, from: Pill) {
+        if self.animated && !self.leaving && self.grow_at.is_none() && state.morph.is_none() {
+            state.morph = Some(Morph::grown(from, Feel::pill(self.physics)));
+            state.slides = true;
+        }
+    }
+
     /// Moves on to the frame at `now`; `true` while it wants another.
     fn step(&self, state: &mut Growing, now: Instant, rest: Pill, content: f32, shell: &mut Shell<'_, M>) -> bool {
         let fresh = std::mem::take(&mut state.fresh);
@@ -374,6 +396,35 @@ mod tests {
         assert!(!more && state.morph.is_none(), "at rest it is drawn as laid out, with no layer");
         assert!(said.is_empty() && said2.is_empty());
         assert_eq!(width(&p, &state), REST.w);
+    }
+
+    /// Something came beside it, or it says a longer thing: it goes there from
+    /// where it was, in steps, and is let go of at rest.
+    #[test]
+    fn what_waited_makes_it_slide_and_not_jump() {
+        let mut now = Instant::now();
+        let p = pill(false, None);
+        for from in [Pill { dx: 41.0, ..REST }, Pill { w: 131.0, dx: -20.0, ..REST }] {
+            // New in the bar's row, as it is with one more beside it.
+            let mut state = fresh();
+            p.slide(&mut state, from);
+            let edges = |state: &Growing| {
+                let (b, ..) = p.drawn(state, Rectangle { x: 0.0, y: 0.0, width: REST.w, height: REST.h });
+                [b.x, b.x + b.width - REST.w]
+            };
+            let middle = REST.w / 2.0;
+            let was = [middle + from.dx - from.w / 2.0, middle + from.dx + from.w / 2.0 - REST.w];
+            assert!(edges(&state).iter().zip(was).all(|(a, b)| (a - b).abs() < 0.01), "{:?} {was:?}", edges(&state));
+            let (mut last, mut more) = (was, true);
+            for n in 0..90 {
+                more = frames(&p, &mut state, &mut now, REST, 1).0;
+                let at = edges(&state);
+                // The way it goes, a sixth of it in a frame at most.
+                assert!(at.iter().zip(last).zip(was).all(|((a, b), way)| (a - b).abs() <= way.abs() / 6.0 + 0.1), "frame {n}: {last:?} {at:?}");
+                last = at;
+            }
+            assert!(!more && state.morph.is_none() && last == [0.0, 0.0]);
+        }
     }
 
     #[test]

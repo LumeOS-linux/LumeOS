@@ -4,13 +4,13 @@
 //! own and not all that the bar knows to say, and as the one took the other's
 //! place all of it jumped (seen by the owner, 23/12).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use cosmic::Element;
 use cosmic::iced::widget::{row, text::Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color};
 use cosmic::widget::{self, container, svg};
-use lume_shell_core::media::Player;
+use lume_shell_core::media::{Player, State};
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use super::glass::IslandGlass;
@@ -76,6 +76,80 @@ impl<'a> Has<'a> {
             return Some(Said::Quiet);
         }
         self.pomo_running.then(|| focus(false))
+    }
+}
+
+/// All the pill and the orbs beside it are drawn from, as it was at one moment.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Held {
+    pub recording: Option<(bool, i64)>,
+    pub transcribing: bool,
+    pub pill: super::PillState,
+    pub media: Option<Player>,
+    /// The earbuds are there, and how full they are, left and right.
+    pub buds: Option<(i32, i32)>,
+    pub chosen: Option<&'static str>,
+}
+
+thread_local! {
+    static HELD: RefCell<Held> = RefCell::default();
+    /// Something came that waits.
+    static WAITS: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Held {
+    pub(crate) fn of(sv: &crate::services::Services, media: &State, pill: super::PillState, chosen: Option<&'static str>) -> Self {
+        Held {
+            recording: sv.sys.screenrec.map(|since| (true, since)).or(sv.sys.voice.map(|since| (false, since))),
+            transcribing: sv.sys.transcribing,
+            pill,
+            media: media.current().cloned(),
+            buds: sv.buds.connected.then_some((sv.buds.left, sv.buds.right)),
+            chosen,
+        }
+    }
+
+    pub(crate) fn has(&self) -> Has<'_> {
+        Has {
+            recording: self.recording,
+            transcribing: self.transcribing,
+            activity: self.pill.activity.as_ref(),
+            shelf: self.pill.shelf_count,
+            media: self.media.as_ref(),
+            pomo_running: self.pill.pomo_running,
+            pomo_secs: self.pill.pomo_secs,
+            chosen: self.chosen,
+        }
+    }
+
+    /// The same pill and orbs, but for the second a clock is at.
+    fn is_as(&self, other: &Self) -> bool {
+        let song = |held: &Self| held.media.as_ref().map(|p| (p.title.clone(), p.artist.clone(), p.identity.clone()));
+        let at = other.pill.pomo_secs;
+        (self.recording, self.transcribing, self.buds, self.chosen) == (other.recording, other.transcribing, other.buds, other.chosen)
+            && super::PillState { pomo_secs: at, ..self.pill.clone() } == other.pill
+            && song(self) == song(other)
+    }
+
+    /// What is to be drawn, this being so now. The folded island and the bar are
+    /// two windows, with no frame in common: while the one fades into the other
+    /// (about a second, for no step of it to be seen) a pill that moved or said
+    /// another thing would be there twice, or half gone. So it is what it was
+    /// when the island folded back, and right after that what it is now.
+    pub(crate) fn shown(self) -> Self {
+        HELD.with_borrow(|held| if super::glass::is_between() && !self.is_as(held) { held.clone() } else { self })
+    }
+
+    /// The same, as the bar draws it: what is shown now is what is to stay. What
+    /// waited comes in from where the pill was ([`super::glass::pill_slides`]).
+    pub(crate) fn shown_in_the_bar(self) -> Self {
+        let waits = super::glass::is_between() && !HELD.with_borrow(|held| self.is_as(held));
+        if WAITS.replace(waits) && !waits {
+            super::glass::pill_slides();
+        }
+        let shown = self.shown();
+        HELD.set(shown.clone());
+        shown
     }
 }
 
@@ -282,6 +356,41 @@ mod tests {
             let now = of(secs);
             assert!(at.iter().zip(now).all(|(a, b)| (a - b).abs() < 0.01), "{secs}: {at:?} {now:?}");
         }
+    }
+
+    /// While the bar's pill takes the island's place, both stay as they were:
+    /// only a clock goes on. What came meanwhile is there right after.
+    #[test]
+    fn what_comes_while_it_is_handed_over_waits() {
+        use super::super::glass;
+        let song = |title: &str| Player { title: title.into(), ..Player::default() };
+        let at = |secs, media| Held { pill: super::super::PillState { pomo_running: true, pomo_secs: secs, ..Default::default() }, media, ..Held::default() };
+        let title = |held: &Held| held.media.as_ref().map(|p| p.title.clone());
+        glass::opened();
+        assert_eq!(title(&at(90, Some(song("One"))).shown_in_the_bar()).as_deref(), Some("One"));
+        glass::collapsed();
+        // Another song, none, an activity, no more focus: for either window.
+        let held = at(89, Some(song("One"))).shown_in_the_bar();
+        assert_eq!(held.pill.pomo_secs, 89, "the clock goes on");
+        let activity = Some(LiveActivity { title: "Build".into(), subtitle: String::new(), badge: String::new() });
+        let mut told = at(88, Some(song("One")));
+        told.pill.activity = activity;
+        let mut done = at(0, Some(song("One")));
+        done.pill.pomo_running = false;
+        for now in [at(88, Some(song("Two"))), at(88, None), told.clone(), done, Held { buds: Some((80, 90)), ..at(88, Some(song("One"))) }] {
+            for shown in [now.clone().shown(), now.shown_in_the_bar()] {
+                assert_eq!(title(&shown).as_deref(), Some("One"));
+                assert!(shown.pill == held.pill && shown.buds.is_none(), "{shown:?}");
+            }
+        }
+        assert_eq!(glass::slides_from(0.0, 200.0), None);
+        glass::opened();
+        assert!(matches!(told.clone().shown_in_the_bar().has().said(), Some(Said::Activity(_))));
+        // From where the pill was, once.
+        assert_eq!(glass::slides_from(-20.0, 240.0), Some((0.0, 200.0)));
+        told.shown_in_the_bar();
+        assert_eq!(glass::slides_from(-20.0, 240.0), None);
+        HELD.take();
     }
 
     #[test]

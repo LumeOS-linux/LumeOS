@@ -284,14 +284,14 @@ impl Island {
         }
     }
 
+    /// What the pill shows ([`said::Held::shown`]).
+    fn held(&self, shared: &Shared<'_>) -> said::Held {
+        said::Held::of(shared.sv, shared.media, self.pill_state(), said::of_the_bar().0).shown()
+    }
+
     /// Something to show in the pill.
     fn is_live(&self, shared: &Shared<'_>) -> bool {
-        shared.media.current().is_some()
-            || self.recording
-            || shared.sys.transcribing
-            || self.pomo_running
-            || self.activity.is_some()
-            || said::of_the_bar().0.is_some()
+        self.held(shared).has().said().is_some()
     }
 
     /// The open island's top: level with the pill's.
@@ -1709,15 +1709,18 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
     }
 }
 
-/// What sits beside the pill, out of the island's way while it is open. Drawn
-/// with the island's shape, on the bar's own frames.
+/// What sits beside the pill: out of the island's way while it is open, drawn
+/// with the island's shape, and along with the pill's edge when that slides
+/// ([`glass::edges_off`]), on the bar's own frames.
 pub(crate) struct Beside<'a, M> {
     content: Element<'a, M>,
-    morph: &'a Cell<Morph>,
+    /// The island's, while it is there.
+    morph: Option<&'a Cell<Morph>>,
+    right: bool,
 }
 
-pub(crate) fn beside<'a, M: 'a>(content: impl Into<Element<'a, M>>, morph: &'a Cell<Morph>) -> Element<'a, M> {
-    Element::new(Beside { content: content.into(), morph })
+pub(crate) fn beside<'a, M: 'a>(content: impl Into<Element<'a, M>>, morph: Option<&'a Cell<Morph>>, right: bool) -> Element<'a, M> {
+    Element::new(Beside { content: content.into(), morph, right })
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
@@ -1760,11 +1763,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        let morph = self.morph.get();
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) && morph.is_moving() {
+        let morph = self.morph.map(Cell::get);
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) && morph.is_some_and(|m| m.is_moving()) {
             shell.request_redraw();
         }
-        if morph.beside() > 0.5 {
+        if morph.is_none_or(|m| m.beside() > 0.5) {
             self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
         }
     }
@@ -1790,14 +1793,28 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let opacity = self.morph.get().beside();
-        if self.morph.get().is_moving() {
+        let (left, right) = glass::edges_off();
+        let by = Vector::new(if self.right { right } else { left }, 0.0);
+        let seen = *viewport - by;
+        let draw = |renderer: &mut cosmic::Renderer| {
+            if by.x == 0.0 {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            } else {
+                renderer::Renderer::with_translation(renderer, by, |renderer| {
+                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &seen);
+                });
+            }
+        };
+        let Some(morph) = self.morph.map(Cell::get) else {
+            draw(renderer);
+            return;
+        };
+        let opacity = morph.beside();
+        if morph.is_moving() {
             trace::mark("bar-draw", format_args!(""));
         }
         if opacity > 0.005 {
-            renderer::Renderer::with_opacity(renderer, opacity, |renderer| {
-                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-            });
+            renderer::Renderer::with_opacity(renderer, opacity, draw);
         }
     }
 }
@@ -1985,17 +2002,8 @@ impl Island {
         };
 
         // What the bar says, as it says it: the two are the same pill.
-        let sys = &shared.sys;
-        let has = said::Has {
-            recording: sys.screenrec.map(|since| (true, since)).or(sys.voice.map(|since| (false, since))),
-            transcribing: sys.transcribing,
-            activity: self.activity.as_ref(),
-            shelf: self.shelf.len(),
-            media: shared.media.current(),
-            pomo_running: self.pomo_running,
-            pomo_secs: self.pomo_secs,
-            chosen: said::of_the_bar().0,
-        };
+        let held = self.held(shared);
+        let has = held.has();
         let inks = said::Inks::of(&shared.look, media_ink(&shared.look, shared.config.island_skin, glass), glass, dark, fg, fg_muted, red);
         let how = said::How { compact: shared.config.island_style == IslandStyle::Compact, animated: shared.animations };
         let inner: Element<'a, Msg> = if let Some(says) = has.said() {

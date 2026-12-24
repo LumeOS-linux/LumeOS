@@ -23,7 +23,7 @@ use lume_settings_core::store;
 use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
 use lume_ui::{anim, tokens};
 
-use crate::surfaces::island::said::{Has, How, Inks, Said};
+use crate::surfaces::island::said::{Has, Held, How, Inks, Said};
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
 
 /// Unified height (30 px inside the 38 px topbar -> 4 px top & bottom gap)
@@ -1075,6 +1075,17 @@ impl Topbar {
             surfaces::island::glass::bar_pill_is(None);
             return widget::Space::new().width(0).height(0).into();
         }
+        // Resolve scrolled preview override (cleared automatically if disabled)
+        let scrolled_view = self.island_view.filter(|&v| match v {
+            "live" => s.config.island_modules.media,
+            "shelf" => s.config.island_modules.shelf,
+            "focus" => s.config.island_modules.focus,
+            "mirror" => s.config.island_modules.mirror,
+            _ => false,
+        });
+        // All of it from here: nothing else is asked what is so now.
+        let held = Held::of(s.sv, s.media, s.island.clone(), scrolled_view).shown_in_the_bar();
+        let scrolled_view = held.chosen;
         if s.island_open {
             // The island is the pill now; when it is gone, the pill is as it is.
             *self.pill_shift.borrow_mut() = PillShift::default();
@@ -1195,22 +1206,11 @@ impl Topbar {
             pill_look.mark.recording
         } else if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
 
-        let rec_since = s.sv.sys.screenrec.or(s.sv.sys.voice);
-        let media_now = s.media.current();
-        let pomo_on = s.island.pomo_running;
-        let activity = s.island.activity.as_ref();
-
-        // Resolve scrolled preview override (cleared automatically if disabled)
-        let scrolled_view = self.island_view.filter(|&v| match v {
-            "live" => s.config.island_modules.media,
-            "shelf" => s.config.island_modules.shelf,
-            "focus" => s.config.island_modules.focus,
-            "mirror" => s.config.island_modules.mirror,
-            _ => false,
-        });
+        let media_now = held.media.as_ref();
+        let pomo_on = held.pill.pomo_running;
         // Stopped: the pill goes back into the handle with what was playing,
         // unless something else is to show in it.
-        let others = rec_since.is_some() || s.sv.sys.transcribing || activity.is_some() || scrolled_view.is_some() || pomo_on;
+        let others = held.recording.is_some() || held.transcribing || held.pill.activity.is_some() || scrolled_view.is_some() || pomo_on;
         let leaving = self.pill_shift.borrow_mut().leaving(
             media_now,
             others,
@@ -1242,16 +1242,7 @@ impl Topbar {
         };
 
         surfaces::island::said::bar_has(scrolled_view, self.rec_dot_opacity());
-        let has = Has {
-            recording: s.sv.sys.screenrec.map(|since| (true, since)).or(s.sv.sys.voice.map(|since| (false, since))),
-            transcribing: s.sv.sys.transcribing,
-            activity,
-            shelf: s.island.shelf_count,
-            media,
-            pomo_running: pomo_on,
-            pomo_secs: s.island.pomo_secs,
-            chosen: scrolled_view,
-        };
+        let has = Has { media, ..held.has() };
         let inks = Inks::of(&pill_look, eq_color, glass, dark, fg, fg_muted, red);
         let says = has.said();
         let (primary, on_left, on_right): (Primary, Msg, Msg) = match says {
@@ -1404,25 +1395,19 @@ impl Topbar {
             return main_pill;
         }
 
-        let buds_pct: Option<i32> = if s.sv.buds.connected {
-            let l = s.sv.buds.left;
-            let r = s.sv.buds.right;
-            match (l >= 0, r >= 0) {
-                (true, true) => Some((l + r) / 2),
-                (true, false) => Some(l),
-                (false, true) => Some(r),
-                (false, false) => None,
-            }
-        } else {
-            None
-        };
+        let buds_pct: Option<i32> = held.buds.and_then(|(l, r)| match (l >= 0, r >= 0) {
+            (true, true) => Some((l + r) / 2),
+            (true, false) => Some(l),
+            (false, true) => Some(r),
+            (false, false) => None,
+        });
 
         let is_orb_active = |k: OrbKind| -> bool {
             match k {
                 OrbKind::Media => media.is_some() && primary != Primary::Media,
                 OrbKind::Focus => pomo_on && primary != Primary::Focus,
-                OrbKind::Shelf => s.island.shelf_count > 0 && primary != Primary::Shelf,
-                OrbKind::Buds => s.sv.buds.connected,
+                OrbKind::Shelf => held.pill.shelf_count > 0 && primary != Primary::Shelf,
+                OrbKind::Buds => held.buds.is_some(),
             }
         };
 
@@ -1444,7 +1429,7 @@ impl Topbar {
             _ => None,
         };
 
-        let build_orb = |kind: OrbKind| -> Element<'a, Msg> {
+        let build_orb = |kind: OrbKind, right: bool| -> Element<'a, Msg> {
             let is_dragged = dragging_orb == Some(kind);
             let orb_edge = if is_dragged {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.42)
@@ -1457,7 +1442,7 @@ impl Topbar {
                     equalizer_bars(playing, self.animations, eq_color, 10.0)
                 }
                 OrbKind::Focus => {
-                    let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
+                    let clock = format!("{:02}:{:02}", held.pill.pomo_secs / 60, held.pill.pomo_secs % 60);
                     row![
                         make_dot(6.5, amber),
                         surfaces::island::said::figures(clock, TextStyle::Footnote, true)
@@ -1470,7 +1455,7 @@ impl Topbar {
                 OrbKind::Shelf => {
                     row![
                         right::sym("folder_open", 11.0, shelf_ink(new_look, fg)),
-                        ui_text::emphasized(s.island.shelf_count.to_string(), TextStyle::Footnote)
+                        ui_text::emphasized(held.pill.shelf_count.to_string(), TextStyle::Footnote)
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
                             .class(cosmic::style::Text::Color(fg)),
                     ]
@@ -1544,11 +1529,7 @@ impl Topbar {
             if kind == OrbKind::Media {
                 area = area.on_right_press(Msg::MediaCmd(media::Command::PlayPause));
             }
-            let hit = bar_hit(area);
-            match s.island_morph {
-                Some(morph) => surfaces::island::beside(hit, morph),
-                None => hit,
-            }
+            surfaces::island::beside(bar_hit(area), s.island_morph, right)
         };
 
         // Left orbs: inside-out order means index 0 sits right next to the pill,
@@ -1556,13 +1537,13 @@ impl Topbar {
         let mut cluster: Vec<Element<'a, Msg>> = Vec::new();
         for kind in layout.left_items().into_iter().rev() {
             if allowed.contains(&kind) {
-                cluster.push(build_orb(kind));
+                cluster.push(build_orb(kind, false));
             }
         }
         cluster.push(main_pill);
         for kind in layout.right_items() {
             if allowed.contains(&kind) {
-                cluster.push(build_orb(kind));
+                cluster.push(build_orb(kind, true));
             }
         }
 
