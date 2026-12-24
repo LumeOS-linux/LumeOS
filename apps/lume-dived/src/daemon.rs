@@ -15924,6 +15924,43 @@ pub(crate) mod tests {
         assert_eq!(seen.lock().unwrap()[0]["op"], "snapshot", "the windows first");
     }
 
+    /// "Abre dados.csv" did not open, and what they said while the Dive came on went nowhere: "apaga tudo" is still about that file.
+    #[tokio::test]
+    async fn what_is_turned_down_while_the_dive_comes_on_forgets_no_file_that_did_not_open() {
+        let (sock, seen) = fake_comp("waking-file", "ok");
+        let shared = acting(&sock);
+        let ask = |text: &str| ClientRequest::Prompt { text: text.into(), mode: None, engine: None };
+        {
+            let mut st = shared.lock().await;
+            st.wm_state.windows = vec![lume_wm::WmWindow { id: "9".into(), app_id: "org.lumeos.Edit".into(), title: "notas.txt".into(), ..Default::default() }];
+            st.heard("abre dados.csv");
+            st.coming_on = true;
+        }
+        for text in ["apaga tudo", "abre o firefox", "apaga tudo neste"] {
+            assert_eq!(dispatch_request(ask(text), &shared).await.error.as_deref(), Some(WAKING), "{text}");
+        }
+        assert!(carried_out(&seen).is_empty(), "nothing went out");
+        let mut st = shared.lock().await;
+        assert_eq!(st.asked, "abre dados.csv", "nobody was heard meanwhile");
+        st.coming_on = false;
+        st.heard("apaga tudo");
+        let typed = st.typed_now(st.halt.load(Ordering::Acquire));
+        let ops = [DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] }, DiveInputOp::TypeText { text: "oi".into() }];
+        let said = lumeos_apps::judge(lumeos_apps::App::Editor, "notas.txt", "apaga tudo", "", &typed, &ops);
+        assert_eq!(said, lumeos_apps::Say::Never(lumeos_apps::NOT_OPEN));
+        // The same of a place that is no name of a file: there they are asked, by the name of the one in front.
+        st.heard("vai para a lista de compras");
+        st.coming_on = true;
+        drop(st);
+        assert_eq!(dispatch_request(ask("apaga tudo neste"), &shared).await.error.as_deref(), Some(WAKING));
+        let mut st = shared.lock().await;
+        st.coming_on = false;
+        st.heard("apaga tudo");
+        let typed = st.typed_now(st.halt.load(Ordering::Acquire));
+        let said = lumeos_apps::judge(lumeos_apps::App::Editor, "notas.txt", "apaga tudo", "", &typed, &ops[..1]);
+        assert!(matches!(said, lumeos_apps::Say::Ask(_)), "{said:?}");
+    }
+
     #[tokio::test]
     async fn what_acts_right_after_the_click_waits_for_the_first_word_of_lume_comp() {
         let (sock, seen) = fake_comp("first-word", "ok");
