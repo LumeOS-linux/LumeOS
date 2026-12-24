@@ -278,3 +278,88 @@ async fn a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off() {
         listens.abort();
     }
 }
+
+/// What the window was told of it, each time that it changed.
+fn told_of_coming(events: &mut broadcast::Receiver<DaemonEvent>) -> Vec<bool> {
+    let mut told: Vec<bool> = all_of(events).iter().filter_map(|e| if let DaemonEvent::Status { status } = e { Some(status.coming_on) } else { None }).collect();
+    told.dedup();
+    told
+}
+
+#[tokio::test]
+async fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off() {
+    for (name, late, last) in [("coming-on", 3, None), ("coming-never", NEVER, None), ("coming-off", NEVER, Some(false))] {
+        let (shared, file, _) = off_with(name, late, json!(NAMES)).await;
+        assert!(!shared.lock().await.status.coming_on, "{name}: off is off");
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let on = clicks(&shared, true);
+        is_waiting(&file).await;
+        if late == NEVER {
+            let st = shared.lock().await;
+            assert!(st.status.coming_on && !st.config.enabled, "{name}");
+        }
+        if let Some(last) = last {
+            assert!(clicks(&shared, last).await.unwrap().ok);
+            assert!(!shared.lock().await.status.coming_on, "{name}: at once");
+        }
+        let ok = tokio::time::timeout(LONG, on).await.expect("it ends").unwrap().ok;
+        assert_eq!(ok, late != NEVER || last.is_some(), "{name}");
+        let told = told_of_coming(&mut events);
+        if late == NEVER {
+            assert_eq!(told, [true, false], "{name}");
+            continue;
+        }
+        // on, and lume-comp has not spoken to the one that hears it all along yet
+        assert_eq!(told, [true], "{name}");
+        let (tell, heard) = lume_wm::dive_feed();
+        let listens = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { listen(&shared, heard).await }
+        });
+        for (event, coming) in [(DiveStreamEvent::State(alone("1", "firefox", PLACE)), false), (DiveStreamEvent::Disconnected, true), (DiveStreamEvent::State(alone("1", "firefox", PLACE)), false)] {
+            tell.tell(event);
+            let says = async {
+                while shared.lock().await.status.coming_on != coming {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(LONG, says).await.expect("it says so");
+            assert_eq!(shared.lock().await.deaf, coming, "{name}: it says what it does");
+        }
+        assert_eq!(told_of_coming(&mut events), [false, true, false], "{name}: and tells the window");
+        listens.abort();
+    }
+}
+
+/// A session that begins with the screen locked: the Dive is on in its file, and nobody can say yet that Esc is heard.
+#[tokio::test]
+async fn a_dive_that_begins_on_a_locked_screen_says_that_it_comes_on() {
+    let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "act" }).to_string();
+    let (shared, file) = started_with("coming-locked", &on);
+    let (sock, seen) = fake_comp("coming-locked", "refused: session locked");
+    shared.lock().await.comp = LumeCompBackend::with_socket(&sock);
+    assert!(shared.lock().await.status.coming_on, "from the first word to the window");
+    let (tell, heard) = lume_wm::dive_feed();
+    let listens = tokio::spawn({
+        let shared = Arc::clone(&shared);
+        async move { listen(&shared, heard).await }
+    });
+    tell.tell(DiveStreamEvent::State(alone("1", "firefox", PLACE)));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let st = shared.lock().await;
+        assert!(st.status.coming_on && st.config.enabled && st.status.off_notice.is_none());
+    }
+    assert!((1..=4).contains(&asks(&seen)), "less and less often: {}", asks(&seen));
+    assert_eq!(carry_out(focus_on("1"), &shared).await.error.as_deref(), Some(DEAF));
+    // unlocked, it says so by itself
+    let _ = fake_comp("coming-locked", "ok");
+    let on = async {
+        while shared.lock().await.status.coming_on {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LONG, on).await.expect("nobody has to click for that");
+    assert!(!shared.lock().await.deaf && saved(&file)["enabled"] == true);
+    listens.abort();
+}

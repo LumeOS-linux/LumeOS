@@ -56,6 +56,9 @@ pub struct DiveStatus {
     /// Why the Dive is off although the user had turned it on, until they decide again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_notice: Option<String>,
+    /// The Dive is to be on, and lume-comp did not say yet that it listens for Esc twice: until then nothing acts.
+    #[serde(default)]
+    pub coming_on: bool,
     /// The user pressed Esc twice: programs outside the Dive may not act until its window lets them.
     #[serde(default)]
     pub outside_shut: bool,

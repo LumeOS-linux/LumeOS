@@ -349,6 +349,8 @@ impl SharedState {
             active_window_title: None,
             last_message: None,
             off_notice: None,
+            // Nobody has heard lume-comp yet.
+            coming_on: config.enabled,
             outside_shut: false,
             accessibility: None,
             turn: 0,
@@ -555,6 +557,19 @@ impl SharedState {
         crate::a11y::note_beside(&self.settings_file)
     }
 
+    /// Puts in the status whether the Dive is still to come on, and gives back whether that is new.
+    fn note_coming_on(&mut self) -> bool {
+        let coming = self.coming_on || self.config.enabled && self.deaf;
+        std::mem::replace(&mut self.status.coming_on, coming) != coming
+    }
+
+    /// The same, and tells the clients.
+    fn tell_coming_on(&mut self) {
+        if self.note_coming_on() {
+            self.broadcast_status();
+        }
+    }
+
     /// Writes the settings down.
     fn save_settings(&self) {
         let mut config = self.config.clone();
@@ -584,6 +599,7 @@ impl SharedState {
         self.awake.send_replace(!config.enabled);
         self.config = config.clone();
         self.status.off_notice = notice;
+        self.note_coming_on();
         self.broadcast_status();
         let _ = self.events_tx.send(DaemonEvent::ConfigUpdated { config });
     }
@@ -620,6 +636,7 @@ impl SharedState {
         // New ones: whoever still holds the old ones writes there for nobody.
         self.screen_cache = ScreenCache::new();
         self.scene_client = SceneClient::default();
+        self.note_coming_on();
         self.broadcast_status();
     }
 
@@ -1509,6 +1526,7 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
         } else if known {
             st.deaf = false;
         }
+        st.tell_coming_on();
     }
 }
 
@@ -2675,6 +2693,7 @@ fn stays_off(st: &mut SharedState, why: &str, error: Option<&io::Error>) -> Daem
         }
     }
     st.status.off_notice = Some(said.clone());
+    st.note_coming_on();
     st.broadcast_status();
     DaemonReply::err(said)
 }
@@ -2683,6 +2702,7 @@ fn stays_off(st: &mut SharedState, why: &str, error: Option<&io::Error>) -> Daem
 fn on_not_saved(st: &mut SharedState) -> DaemonReply {
     if std::mem::take(&mut st.coming_on) {
         let _ = st.save_control(&st.config);
+        st.tell_coming_on();
     }
     DaemonReply::err(ON_NOT_SAVED)
 }
@@ -2744,6 +2764,7 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
                     return on_not_saved(&mut st);
                 }
                 st.coming_on = true;
+                st.tell_coming_on();
                 drop(st);
                 let listens = begins_to_listen(shared, &socket, click).await;
                 st = shared.lock().await;
