@@ -1164,18 +1164,87 @@ fn asks_to_move(asked: &str) -> bool {
     orders(asked, &MOVES)
 }
 
+/// A word of a request, with what stands right before it.
+struct Word<'a> {
+    text: &'a str,
+    comma: bool,
+    /// It begins a sentence, or comes after a "mas".
+    begins: bool,
+}
+
+const BUT: [&str; 2] = ["mas", "but"];
+
+fn words_of(asked: &str) -> Vec<Word<'_>> {
+    let mut words = Vec::new();
+    let (mut comma, mut begins, mut dot) = (false, false, false);
+    for piece in asked.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let text = piece.trim_end_matches(|c: char| !c.is_alphanumeric());
+        if !text.is_empty() {
+            words.push(Word { text, comma, begins });
+            (comma, begins, dot) = (false, BUT.contains(&text), false);
+        }
+        match piece.chars().last() {
+            Some(',') => comma = true,
+            Some(';' | '!' | '?') => begins = true,
+            // Not the one of "notas.txt".
+            Some('.') => dot = true,
+            Some(c) if c.is_whitespace() => begins |= dot,
+            _ => {}
+        }
+    }
+    words
+}
+
 /// Whether one of these verbs is in the request, and none of them after a "não". What was not wanted ends at a
 /// "mas": in "não salva, mas apaga tudo" only the first is left.
 fn orders(asked: &str, verbs: &[&str]) -> bool {
     let asked = low(asked);
-    let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let leaves = |at: usize| {
-        let mut before = words[at.saturating_sub(3)..at].iter().rev().take_while(|w| !["mas", "but"].contains(*w));
-        // "De jeito nenhum" stands between the "não" and its verb.
-        before.any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca", "nenhum"].contains(w))
-    };
-    let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at])).collect();
-    !said.is_empty() && !said.into_iter().any(leaves)
+    let words = words_of(&asked);
+    let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at].text)).collect();
+    !said.is_empty() && !said.into_iter().any(|at| is_not_wanted(&words, at))
+}
+
+/// Whether the verb at `at` is one that the user does not want.
+fn is_not_wanted(words: &[Word], at: usize) -> bool {
+    // "De jeito nenhum" stands between the "não" and its verb.
+    const NOT: [&str; 9] = ["nao", "sem", "not", "don", "dont", "without", "never", "nunca", "nenhum"];
+    let near = || (at.saturating_sub(3)..at).rev().take_while(move |i| !BUT.contains(&words[*i].text));
+    let Some((from, to)) = denies_on(words, at) else { return near().any(|i| NOT.contains(&words[i].text)) };
+    if !orders_again(words, to, at) {
+        return true;
+    }
+    // Only the "não" that began it is over.
+    near().filter(|i| !(from..to).contains(i)).any(|i| NOT.contains(&words[i].text) || words[i].text == "nem")
+}
+
+/// Where the last of these stands before `at` in its sentence. What they deny is all that comes after them, however far:
+/// "não quero que você, por favor, apague tudo".
+fn denies_on(words: &[Word], at: usize) -> Option<(usize, usize)> {
+    const OPEN: [&[&str]; 4] = [&["nao", "quero", "que"], &["nao", "e", "para"], &["nao", "e", "pra"], &["nao", "precisa"]];
+    let start = (0..=at).rev().find(|i| words[*i].begins).unwrap_or(0);
+    (start..at).rev().find_map(|from| {
+        let opens = |open: &&&[&str]| {
+            let there = words[from..at].get(..open.len());
+            // "Não, precisa apagar" is another thing.
+            there.is_some_and(|there| there.iter().map(|word| word.text).eq(open.iter().copied()) && !there[1..].iter().any(|word| word.comma))
+        };
+        OPEN.iter().find(opens).map(|open| (from, from + open.len()))
+    })
+}
+
+/// Whether the verb at `at` is an order of its own after what was denied up to `to`. It takes a comma, and the form tells:
+/// "não precisa perguntar, apaga tudo" does, and "apague" or "apagar" may still be what is not wanted.
+fn orders_again(words: &[Word], to: usize, at: usize) -> bool {
+    const TELLS: [&str; 28] = [
+        "troca", "substitui", "apaga", "deleta", "exclui", "remove", "tira", "limpa", "corrige", "muda", "altera", "recorta", "reescreve", "traduz", "refaz", "salva", "grava",
+        "guarda", "cola", "move", "copia", "duplica", "passa", "leva", "poe", "coloca", "renomeia", "seleciona",
+    ];
+    // With any form: "não precisa perguntar, pode apagar tudo".
+    const LETS: [&str; 8] = ["pode", "quero", "quero que", "quero que voce", "e so", "e para", "e pra", "basta"];
+    let Some(comma) = (to..=at).rev().find(|i| words[*i].comma) else { return false };
+    let before: Vec<&str> = words[comma..at].iter().map(|word| word.text).collect();
+    // What is called "nome" is no verb.
+    TELLS.contains(&words[at].text) || words[at].text == "nome" || LETS.contains(&before.join(" ").as_str())
 }
 
 /// What changes a text that is there already.
@@ -1638,6 +1707,45 @@ mod tests {
             let save = judge(App::Editor, "notas.txt", asked, &[keys("ctrl+s")]);
             assert!(if saves { save == Say::Go } else { matches!(save, Say::Ask(_)) }, "{asked}: {save:?}");
         }
+    }
+
+    #[test]
+    fn what_the_user_does_not_want_goes_on_until_another_order() {
+        for (asked, erases) in [
+            ("não quero que você, por favor, apague tudo", false),
+            ("Dive, não quero que você, por favor, apague tudo", false),
+            ("não quero que você, de jeito nenhum, apaga tudo", false),
+            ("não quero que apague o título, só o parágrafo", false),
+            ("não quero que você salve, mas apaga tudo", true),
+            // Another order, by the form of the verb and after a comma.
+            ("não precisa me perguntar, apaga tudo", true),
+            ("não precisa confirmar comigo, apaga tudo", true),
+            ("não é para perguntar nada, apaga tudo", true),
+            ("não quero que você me pergunte, apaga tudo", true),
+            ("não precisa salvar, apaga tudo", true),
+            ("não precisa perguntar, pode apagar tudo", true),
+            ("não é para perguntar, é para apagar tudo", true),
+            ("não precisa perguntar, quero que apague tudo", true),
+            ("não é pra apaga tudo", false),
+            ("não precisa perguntar, não apaga tudo", false),
+            ("não precisa salvar, nem apaga tudo", false),
+            // It may be either, and nothing is lost by a no.
+            ("não precisa perguntar, apague tudo", false),
+            // The sentence ends, and the dot of a file ends none.
+            ("não precisa me perguntar nada. Apague tudo", true),
+            ("não precisa me perguntar nada; apague tudo", true),
+            ("não quero que você abra o notas.txt e depois apague tudo", false),
+            // These say only what is not wanted there any more.
+            ("não quero mais esse texto, apaga tudo", true),
+            ("não quero mais nada disso, apague tudo", true),
+            ("não quero o texto antigo aqui, troca tudo por oi", true),
+        ] {
+            assert_eq!(changes_all(asked), erases, "{asked}");
+            let all = judge(App::Editor, "notas.txt", asked, &[keys("ctrl+a"), text("oi")]);
+            assert_eq!(all, if erases { Say::Go } else { Say::Never(KEEPS_THE_TEXT) }, "{asked}");
+        }
+        assert!(asks_to_save("não precisa abrir outra janela, salva") && !asks_to_save("apaga tudo, não precisa, por favor, salvar"));
+        assert!(asks_to_rename("não quero que mude o texto, só troca o nome para Viagem") && !asks_to_rename("não quero que você mude o nome"));
     }
 
     #[test]
