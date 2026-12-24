@@ -319,6 +319,8 @@ impl Drop for Trip {
 pub struct WarmWorkerPool {
     inner: Arc<Mutex<Hands>>,
     warming: Arc<AtomicBool>,
+    /// A request of the direct Dive goes on.
+    busy: Arc<AtomicBool>,
     switch: Switch,
     comes_up_in: Duration,
     #[cfg(test)]
@@ -330,6 +332,7 @@ impl WarmWorkerPool {
         Self {
             inner: Arc::default(),
             warming: Arc::new(AtomicBool::new(false)),
+            busy: Arc::default(),
             switch,
             comes_up_in: COMES_UP_IN,
             #[cfg(test)]
@@ -401,14 +404,22 @@ impl WarmWorkerPool {
         });
     }
 
-    /// Two that nobody asked anything, until [`Self::one_is_enough`].
-    pub(crate) fn keep_two(&self, config: &DiveConfig) {
+    /// A request of the direct Dive begins: from here on two wait, until [`Self::one_is_enough`].
+    pub(crate) fn begins(&self, config: &DiveConfig) {
+        self.busy.store(true, Ordering::Release);
+        self.keep_ready(config);
+    }
+
+    /// One that nobody asked anything, and two while a request goes on.
+    pub(crate) fn keep_ready(&self, config: &DiveConfig) {
         let (spec, pool) = (WorkerSpec::for_fast(config), self.clone());
         tokio::spawn(async move {
             // Under the lock, so that two calls do not start one each. To start a process takes a few milliseconds.
             let mut hands = pool.inner.lock().await;
             let hands = &mut *hands;
-            for slot in [&mut hands.spare, &mut hands.second] {
+            // Read under the lock: a request that ended meanwhile leaves no second one behind.
+            let second = Some(&mut hands.second).filter(|_| pool.busy.load(Ordering::Acquire));
+            for slot in [Some(&mut hands.spare), second].into_iter().flatten() {
                 if !pool.switch.is_on() || slot.as_mut().is_some_and(|worker| worker.serves(&spec)) {
                     continue;
                 }
@@ -426,6 +437,7 @@ impl WarmWorkerPool {
 
     /// The request is over: one spare stays for the next.
     pub(crate) async fn one_is_enough(&self) {
+        self.busy.store(false, Ordering::Release);
         if let Some(second) = self.inner.lock().await.second.take() {
             second.kill().await;
         }
@@ -549,7 +561,7 @@ impl WarmWorkerPool {
             first.or_else(|| hands.spare.take())
         };
         let mut worker = spare.map_or_else(|| spawn_live_worker(&spec), Ok)?;
-        self.keep_two(config);
+        self.keep_ready(config);
         let bytes = picture.map_or(0, |(_, base64)| base64.len());
         let mut trip = Trip {
             began,
@@ -1152,8 +1164,10 @@ mod tests {
             }
             panic!("never {many}");
         };
-        pool.keep_two(&config);
-        pool.keep_two(&config);
+        pool.keep_ready(&config);
+        pool.keep_ready(&config);
+        two(1).await;
+        pool.begins(&config);
         two(2).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         for _ in 0..2 {
@@ -1164,8 +1178,18 @@ mod tests {
         // the second question came right after the first, and still found one that was up
         let told = pool.told.lock().unwrap().clone();
         assert!(told.iter().all(|trip| trip["worker"] == "new" && trip["worker_wait_ms"].is_u64()), "{told:?}");
+        // a process is counted once it runs
+        for _ in 0..200 {
+            if cli.count() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(cli.count(), 4, "two for the questions, and two that wait");
         pool.one_is_enough().await;
+        // what was asked for late brings no second one back
+        pool.keep_ready(&config);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         two(1).await;
         pool.rest().await;
         assert!(cli.all_gone().await);

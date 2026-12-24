@@ -4371,7 +4371,7 @@ pub(crate) async fn start_prompt_turn(
             let status = st.status.clone();
             let mind = crate::direct::Mind::Claude { pool: st.worker_pool.clone(), config: st.config.clone() };
             drop(st);
-            mind.warm();
+            mind.begins();
             spawn_turn(shared, turn, epoch, direct_turn(Arc::clone(shared), mind, prompt, turn, epoch, allowed));
             return DaemonReply::ok_status(status);
         }
@@ -4719,6 +4719,7 @@ pub(crate) fn direct_turn(
     Box::pin(async move {
         if arm_kill_switch(&shared).await.is_err() {
             // `spawn_turn` ends it, with why.
+            mind.over().await;
             return;
         }
         let ended = tokio::select! {

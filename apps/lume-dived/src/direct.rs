@@ -206,9 +206,19 @@ pub(crate) enum Mind {
 
 impl Mind {
     /// Gets it ready for the next question. It does not wait.
+    #[allow(dead_code)] // for when the pill opens (D21)
     pub(crate) fn warm(&self) {
         match self {
-            Self::Claude { pool, config } => pool.keep_two(config),
+            Self::Claude { pool, config } => pool.keep_ready(config),
+            #[cfg(test)]
+            Self::Script(_) => {}
+        }
+    }
+
+    /// A request begins, and [`Self::over`] ends it.
+    pub(crate) fn begins(&self) {
+        match self {
+            Self::Claude { pool, config } => pool.begins(config),
             #[cfg(test)]
             Self::Script(_) => {}
         }
