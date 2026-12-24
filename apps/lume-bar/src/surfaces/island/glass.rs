@@ -529,15 +529,16 @@ pub(crate) fn bar_pill_at(dx: f32, bar_w: f32) {
     BAR_W.with(|b| b.set(Some(bar_w)));
 }
 
-/// How far to the right the island is drawn in its window, `width` wide, for its
-/// pill to fall on the very pixels of the bar's. Its window is in the middle of
-/// the bar's, at a whole logical pixel: at a fractional scale that is between two
-/// of the screen's, and lume-comp puts it on the nearest one. What is written
-/// twice while the one fades into the other was a third of a pixel apart.
-pub(crate) fn off_the_grid(width: f32, scale: f32) -> f32 {
-    let Some(bar_w) = BAR_W.with(std::cell::Cell::get).filter(|w| *w > width && scale > 0.0) else { return 0.0 };
-    let at = ((bar_w / 2.0).floor() - (width / 2.0).floor()) * scale;
-    (at - at.round()) / scale
+/// How far to the right the island is drawn in its window for its pill to fall on
+/// the very pixels of the bar's: what is written twice while the one fades into
+/// the other is to be one text. The window was `asked` for so wide, in the middle
+/// of the bar's. At a fractional scale lume-comp puts it on the nearest pixel, and
+/// it is a whole number of them wide: `width`, as laid out, is not what was asked,
+/// and its middle is up to a pixel off the bar's.
+pub(crate) fn off_the_grid(asked: f32, width: f32, scale: f32) -> f32 {
+    let Some(bar_w) = BAR_W.with(std::cell::Cell::get).filter(|w| *w > asked && scale > 0.0) else { return 0.0 };
+    let at = (((bar_w.round() / 2.0).floor() - (asked / 2.0).floor()) * scale).round();
+    (bar_w - width) / 2.0 - at / scale
 }
 
 /// Where the bar said last ([`bar_pill_at`]).
@@ -718,14 +719,16 @@ pub(crate) fn ink_part(share: f32) -> f32 {
 ///
 /// Both whole, the soft edges of the letters would add up: they looked bold
 /// until the island was gone, and then not, from one frame to the next. So this
-/// one goes as the bar's comes through its card, for a point with `EDGE` of ink
-/// to be as dark all along: with soft edges and hearts together, the name and
-/// the artist weigh within 5 % of themselves. The heart of a stroke is a ninth
-/// lighter halfway.
+/// one goes as the bar's comes through its card, for a point with so much ink
+/// (`edge`) to be as dark all along: with soft edges and hearts together, the name
+/// and the artist weigh within 5 % of themselves. The heart of a stroke is a ninth
+/// lighter halfway. In the last of it a lighter point is the one that stays, and
+/// this one goes sooner: a cover's white note, drawn over its colour in both, came
+/// back to white by a tenth from one frame to the next.
 pub(crate) fn ink_part_over(a: f32, share: f32) -> f32 {
-    const EDGE: f32 = 0.75;
     let under = (1.0 - part(a, share)) * ink_part(1.0 - share);
-    (1.0 - under) / (1.0 - under * EDGE)
+    let edge = 0.5 + 0.24 * (share / 0.15).clamp(0.0, 1.0);
+    (1.0 - under) / (1.0 - under * edge)
 }
 
 #[cfg(test)]
@@ -1210,21 +1213,56 @@ mod tests {
         }
     }
 
+    /// A cover's white note is drawn over its colour, in both windows: it fades by
+    /// more than a letter does, and comes back to white little by little too.
+    #[test]
+    fn the_note_on_a_cover_comes_back_little_by_little() {
+        for a in [0.2, 0.5, 0.74] {
+            for late in [-1.0, 0.0, 1.0] {
+                // The note and the colour beside it, black on a card of 0.8.
+                let seen = |n: i32| {
+                    let bar = n as f32 * FADE_STEP;
+                    let island = 1.0 - (bar + late * FADE_STEP).clamp(0.0, 1.0);
+                    let over = if island > 1e-6 { ink_part_over(a, island) } else { 0.0 };
+                    let (cover, under) = (part(a, island), ink_part(bar));
+                    let drawn = |ink: f32, ground: [f32; 2]| {
+                        let color = ground.map(|g| g * (1.0 - ink));
+                        [ink + (1.0 - ink) * color[0], color[1]]
+                    };
+                    let bar = drawn(under, [0.8; 2]).map(|c| cover * 0.8 + (1.0 - cover) * c);
+                    let [note, color] = drawn(over, bar);
+                    note - color
+                };
+                for n in 0..=60 {
+                    let (now, last) = (seen(n), if n == 0 { 1.0 } else { seen(n - 1) });
+                    assert!(now > 0.55 && (now - last).abs() < 0.075, "{last} to {now} on {a}, {n}, {late}");
+                }
+            }
+        }
+    }
+
     /// The island's window, in the middle of the bar's, is off the pixels of a
-    /// fractional scale: its pill makes up for it.
+    /// fractional scale, and a whole number of them wide: its pill makes up for it.
     #[test]
     fn the_island_s_pill_falls_on_the_pixels_of_the_bar_s() {
-        assert_eq!(off_the_grid(568.0, 4.0 / 3.0), 0.0, "no bar to match");
-        for (bar_w, scale) in [(1440.0, 4.0 / 3.0), (1536.0, 1.25), (1707.0, 1.5), (1920.0, 1.0), (1920.0, 1.6)] {
-            bar_pill_at(0.0, bar_w);
-            let by = off_the_grid(568.0, scale);
-            // Where lume-comp puts the window, and a pill at 100 of it, on screen.
-            let window = ((bar_w / 2.0_f32).floor() - 284.0) * scale;
-            assert!((window.round() + (100.0 + by) * scale - (window + 100.0 * scale)).abs() < 1e-3, "{bar_w} at {scale}: {by}");
-            assert!(by.abs() * scale <= 0.5 + 1e-3);
-            assert!(scale != 1.0 || by == 0.0, "nothing at a whole scale");
-            assert_eq!(off_the_grid(bar_w, scale), 0.0, "a window as wide as the bar's is where that is");
+        assert_eq!(off_the_grid(568.0, 567.75, 4.0 / 3.0), 0.0, "no bar to match");
+        for (bar_w, scale) in [(1440.0, 4.0 / 3.0), (1536.0, 1.25), (1707.0, 1.5), (1920.0, 1.0), (1200.0, 1.6), (1800.0, 16.0 / 15.0)] {
+            // As wide as laid out: so many pixels, either way.
+            for pixels in [(568.0_f32 * scale).floor(), (568.0_f32 * scale).round(), (568.0_f32 * scale).ceil()] {
+                bar_pill_at(0.0, bar_w);
+                let width = pixels / scale;
+                let by = off_the_grid(568.0, width, scale);
+                // Where lume-comp puts the window, and the middle of the island and of the bar, on screen.
+                let window = (((bar_w / 2.0_f32).floor() - 284.0) * scale).round();
+                let (island, bar) = (window + (width / 2.0 + by) * scale, bar_w / 2.0 * scale);
+                assert!((island - bar).abs() < 1e-3, "{bar_w} at {scale}, {pixels} pixels: {by}");
+                assert!(by.abs() * scale <= 1.0 + 1e-3 || bar_w % 2.0 > 0.0, "{by}");
+                assert!(scale != 1.0 || by == 0.0, "nothing at a whole scale");
+            }
         }
+        // The owner's, as recorded: 757 pixels, half of one to the left of the bar's middle.
+        bar_pill_at(0.0, 1440.0);
+        assert!((off_the_grid(568.0, 567.75, 4.0 / 3.0) - 0.375).abs() < 1e-3);
         BAR_W.with(|b| b.set(None));
         BAR_PILL_DX.with(|b| b.set(None));
     }
