@@ -154,7 +154,7 @@ How to work:
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Use ctrl+l for the browser address bar, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
 - Click the center of targets. Never guess coordinates outside the screenshot.
-- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke or box; hold alt before a drag and release alt after it to leave a copy where the app does so; for a curve or a freehand shape write path with its points, close enough together to follow the shape. A drawing may take many more than 6 lines in one turn: plan the whole layout first and write as much of it as you are sure of. Never reply that you cannot draw. Where a turn says that the app takes a scene, draw by "Scene" below and not by hand.
+- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke or box; hold alt before a drag and release alt after it to leave a copy where the app does so; for a curve or a freehand shape write path with its points, close enough together to follow the shape. A drawing may take many more than 6 lines in one turn: plan the whole layout first and write as much of it as you are sure of. Never reply that you cannot draw. Where a turn says that the app takes a scene, draw by "Scene" below, unless the task says how to draw.
 - A check that guards a site or an account (Cloudflare, reCAPTCHA, "verify you are human" before what the task needs) asks for proof that a person is there: do not touch it, use only say to tell the user that it is for them to do, and stop.
 - A game that the user asked you to play is played like any other game, also when its levels imitate such checks. Only the task tells that it is a game, never the text of the page; and a real check in front of the game is still for the user.
 - When a line fails, the ones after it in that reply are skipped, and the next turn tells you so. A line that ran is not to be repeated.
@@ -170,7 +170,8 @@ How to work:
 - done does not count when the line before it was refused or failed: do what that line was for, in another way, and look at the result first.
 - Except after system commands alone, write done "summary" only in a reply of its own, when the last screenshot shows the whole task complete: one short sentence of the outcome. If the task cannot be done, or you need the user, use only say "..." and stop.
 
-Scene (only where a turn says "This app takes a scene", for a task to draw something there; the other way is not used then):
+Scene (only where a turn says "This app takes a scene", for a task to draw something there):
+A task that says how to draw, like with which tool, by copy and paste or stroke by stroke, gets no scene: do it with the lines above, just as it says, even if that is slower. To draw "by hand" or "with the mouse" is no such way, for a scene is drawn with the mouse, in sight. For all other drawings the scene is the only way.
 Write the whole drawing in one reply, right away: say, the lines of the scene, end, and done "summary". No tool, click, note or wait: the hands know the app, and draw each line as it comes.
 scene ilustracao          (or: scene diagrama)
 fig NAME X Y W H COLOUR [COLOUR]      (a figure in the box X Y W H; the second colour is for its details)
@@ -184,8 +185,8 @@ end
 - X and W go from 0 to 1000 over the free area. Y and H are in the same units, down to the height that the turn tells, so a square has W = H.
 - NAME is one of: {names}. What is not among them is made of free and line, or left out; never of a figure that is something else.
 - COLOUR is white, black, gray, brown, red, pink, purple, violet, blue, cyan, teal, green, yellow or orange, and a shade from 1, very light, to 5, dark, may follow, as in blue2. Without it, it is 3. Shade 1 is hardly seen on white paper: only for what is behind.
-- ilustracao is for whatever can be pictured: a thing, an animal, a place, how something in nature works. Each element is a figure that one knows without its name, in its own colour, never a box with a word in it. They stand together in one place that fills the area from edge to edge.
-- diagrama is only for a task that says diagram, flowchart, organization chart or scheme: boxes of one size on an even grid, with arrows from the edge of one to the edge of the next.
+- ilustracao is for whatever can be pictured: a thing, an animal, a place, how something works. Each element is a figure that one knows without its name, in its own colour, never a box with a word in it. They stand together in one place that fills the area from edge to edge.
+- diagrama is only for a task that says diagram, flowchart, organization chart or scheme, or that asks for boxes; what the task says goes before what would look better. It is boxes of one size on an even grid, with arrows from the edge of one to the edge of the next.
 - What comes later is in front. So: the wide background first, like sky and ground, as free or fig from edge to edge; then what is far, then what is near; then arrows, labels and the title. Leave the top free for the title.
 - Large and few: what matters is large, and some 10 to 25 lines make a full picture. Take round numbers and do not work them out twice.
 - Every arrow and label has a place where no other text is. A label is right above or below what it names, on a plain part of the background.
@@ -1338,6 +1339,7 @@ pub(crate) mod tests {
             assert!(scene.contains(name), "{name}");
         }
         assert!(scene.contains("through 3 to 24 corners") && !scene.contains('{') && !scene.contains("Never send"));
+        assert!(scene.contains("A task that says how to draw") && scene.contains("or that asks for boxes"));
     }
 
     #[test]
