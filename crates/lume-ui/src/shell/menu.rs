@@ -181,7 +181,8 @@ pub fn menu<'a, M: Clone + 'static>(lines: Vec<Line<'a, M>>, palette: Palette) -
 }
 
 /// How wide a menu has to be for a row of it, with an icon, to say all of its
-/// name and of its shortcut. It is measured letter by letter: to be kept.
+/// name and of its shortcut. It is measured letter by letter: to be kept. The
+/// check at the right and the arrow of a submenu are not counted.
 pub fn width_for(label: &str, key: Option<&str>) -> f32 {
     let t = &tokens::now().menu;
     let said = |words, style: Style| text::width(words, style.font(), style.size()).ceil();

@@ -145,6 +145,8 @@ struct Is {
     on: bool,
     /// Where the program moves the keyboard itself, whether it is on it.
     marked: Option<bool>,
+    /// Without its tip, which would be over what it opened.
+    quiet: bool,
 }
 
 /// What is under a row or a button without a plate of its own: at rest, under
@@ -184,12 +186,13 @@ fn flat<'a>(content: impl Into<Element<'a, Message>>, name: &'static str, (width
     let named = focus::named(button, name, radius, &p);
     match is.marked {
         Some(marked) => focus::ring(named.no_tip(), radius, &p).marked(marked).into(),
+        None if is.quiet => named.no_tip().into(),
         None => named.into(),
     }
 }
 
 fn small<'a>(glyph: icon::Handle, name: &'static str, (side, size): (f32, f32), on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
-    flat(icon::icon(glyph).size(size as u16), name, (side, side), Is { on, marked: None }, press, p)
+    flat(icon::icon(glyph).size(size as u16), name, (side, side), Is { on, ..Is::default() }, press, p)
 }
 
 fn framed(event: window::Event) -> Message {
@@ -376,7 +379,9 @@ impl App {
             let room = window::title_room();
             bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 4.0 * set.button + 2.0 * set.gap + room.right, ..room }))
         };
-        let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), *p, Message::MenuToggle);
+        // Without the focus it fades, as those of the window beside it.
+        let look = if self.lights.active { *p } else { Palette { fg: p.fg_subtle, ..*p } };
+        let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), look, Message::MenuToggle);
         bar.end(crate::pressed_at_once(more, Message::MenuToggle, self.menu_prewarms())).view()
     }
 
@@ -472,7 +477,7 @@ impl App {
         let finds = self.find && self.find_pane == Some(pane);
         let (glyph, grows) = if maximized { (icons::restore(), "Restore") } else { (icons::maximize(), "Maximize") };
         let buttons = widget::row::with_children(vec![
-            small(icons::find(), "Find", size, finds, Message::PaneFind(pane), p),
+            flat(icon::icon(icons::find()).size(PANE_GLYPH as u16), "Find", (PANE_BUTTON, PANE_BUTTON), Is { on: finds, quiet: finds, marked: None }, Message::PaneFind(pane), p),
             small(icons::split(), "Split Right", size, false, Message::PaneSplitTarget(pane, pane_grid::Axis::Vertical), p),
             small(icons::split_h(), "Split Down", size, false, Message::PaneSplitTarget(pane, pane_grid::Axis::Horizontal), p),
             small(glyph, grows, size, maximized, Message::PaneMaximizeTarget(pane), p),
@@ -523,10 +528,18 @@ impl App {
 }
 
 /// The tab that is dragged, on a surface of its own: solid, there is no glass
-/// under it.
+/// under it, and flat, for the surface ends where it does and would cut the
+/// shadow.
 pub fn ghost(name: String, p: Palette) -> Element<'static, ()> {
+    let (t, p) = (&tokens::now().sheet, p.on_sheet());
     let name = container(one_line(name, Style::Subheadline, true)).max_width(TAB_W).center_y(GHOST_H).padding([0.0, 14.0]);
-    sheet::sheet(p, |_| name).corners(tokens::now().sheet.card_radius).view()
+    name.class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        text_color: Some(p.fg),
+        background: Some(Background::Color(p.sheet.solid)),
+        border: Border { radius: t.card_radius.into(), width: t.line_w, color: p.control.line },
+        ..Default::default()
+    })))
+    .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -703,7 +716,7 @@ pub(crate) fn menu_wider(config: &shortcuts::ShortcutsConfig) -> u16 {
 pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: Palette) -> Menu<'a, Message> {
     let item = |kind: MenuItem, glyph: icon::Handle| -> Line<'a, Message> {
         let (label, action) = said(kind, more.maximized);
-        let item = menu::item(label, kind.message()).icon(icon::icon(glyph).size(MENU_GLYPH as u16)).lit(more.focused == Some(kind));
+        let item = menu::item(label, kind.message()).icon(icon::icon(glyph).size(MENU_GLYPH as u16));
         match key_of(config, action) {
             Some(keys) => item.key(keys).into(),
             None => item.into(),
@@ -728,13 +741,33 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
     let on_sheet = p.on_sheet();
     lines.extend([
         menu::separator(),
-        menu::own(menu_theme(more, &on_sheet), theme_h()),
-        menu::own(menu_zoom(more, &on_sheet), MENU_ZOOM_H),
+        menu::own(leaves(menu_theme(more, &on_sheet), more), theme_h()),
+        menu::own(leaves(menu_zoom(more, &on_sheet), more), MENU_ZOOM_H),
         menu::separator(),
         item(MenuItem::Prefs, icons::prefs()),
         item(MenuItem::Shortcuts, crate::menu::icon_keyboard()),
     ]);
-    menu(lines, p).width(MENU_W + f32::from(more.shape.wider))
+    let rows = rows(more.shape);
+    let lit = rows.iter().position(|row| row.is_some() && *row == more.focused);
+    menu(lines, p).width(MENU_W + f32::from(more.shape.wider)).lit(lit).on_pointer(move |i| Message::MenuPoint(rows.get(i).copied().flatten()))
+}
+
+/// A line of controls: the pointer that moves on it has left the row it was
+/// on, which is not to be what Enter presses after one of them is.
+fn leaves<'a>(line: Element<'a, Message>, more: More) -> Element<'a, Message> {
+    let area = widget::mouse_area(line);
+    if more.focused.is_some() { area.on_move(|_| Message::MenuPoint(None)).into() } else { area.into() }
+}
+
+/// What each line of [`more_menu`] is, where it is a row.
+fn rows(shape: Shape) -> Vec<Option<MenuItem>> {
+    use MenuItem::{Find, PaneClose, PaneToggleMaximized, Prefs, Shortcuts, SplitHorizontal, SplitVertical, TabClose, TabNew};
+    let mut rows = vec![Some(TabNew), Some(SplitVertical), Some(SplitHorizontal), Some(Find)];
+    rows.extend(shape.panes.then_some(Some(PaneToggleMaximized)));
+    rows.extend(shape.tabs.then_some(Some(TabClose)));
+    rows.extend(shape.panes.then_some(Some(PaneClose)));
+    rows.extend([None, None, None, None, Some(Prefs), Some(Shortcuts)]);
+    rows
 }
 
 fn menu_theme<'a>(more: More, p: &Palette) -> Element<'a, Message> {
@@ -754,7 +787,7 @@ fn menu_zoom<'a>(more: More, p: &Palette) -> Element<'a, Message> {
     let set = tokens::now();
     let t = &set.stepper;
     let part = |content: Element<'a, Message>, name, width: f32, step: i8| {
-        let is = Is { on: false, marked: Some(more.focused == Some(MenuItem::Zoom(step))) };
+        let is = Is { marked: Some(more.focused == Some(MenuItem::Zoom(step))), ..Is::default() };
         flat(content, name, (width, t.height), is, MenuItem::Zoom(step).message(), p)
     };
     let sign = |glyph: icon::Handle| Element::from(icon::icon(glyph).size(PANE_GLYPH as u16));
@@ -1120,6 +1153,39 @@ mod tests {
         [true, false].into_iter().flat_map(move |dark| [lume_ui::theme::accent(None, dark), picked[0], picked[1]].map(|accent| (dark, accent)))
     }
 
+    /// The surface of the tab that is dragged is as large as the tab, so there
+    /// is nothing of it out of it: a shadow would end in a rectangle.
+    #[test]
+    fn the_tab_that_is_dragged_casts_nothing() {
+        use cosmic::iced::advanced::renderer::{Headless, Style as Ink};
+        use cosmic::iced::mouse;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        if !on() {
+            return;
+        }
+        let (at_x, room) = (40_usize, (240_usize, 120_usize));
+        for (dark, accent) in accents() {
+            let p = Palette::new(dark, accent, 1.0);
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+            let held: Element<'_, ()> = container(ghost("Garden".into(), p)).padding(at_x as f32).into();
+            let mut ui = UserInterface::build(held, Size::new(room.0 as f32, room.1 as f32), Cache::default(), &mut renderer);
+            let ink = Ink { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
+            ui.draw(&mut renderer, &cosmic::theme::Theme::dark(), &ink, mouse::Cursor::Unavailable);
+            let ground = Color::from_rgb8(0x00, 0xFF, 0x00);
+            let rgba = renderer.screenshot(Size::new(room.0 as u32, room.1 as u32), 1.0, ground);
+            let at = |x: usize, y: usize| <[u8; 3]>::try_from(&rgba[(y * room.0 + x) * 4..][..3]).unwrap();
+            let tall = at_x..at_x + GHOST_H as usize;
+            for (x, y) in (0..room.0).flat_map(|x| (0..room.1).map(move |y| (x, y))) {
+                if x < at_x || !tall.contains(&y) {
+                    assert_eq!(at(x, y), [0, 0xFF, 0], "dark {dark}, {x}, {y}");
+                }
+            }
+            assert_eq!(at(at_x, at_x), [0, 0xFF, 0], "its corner is round");
+            assert_ne!(at(at_x + 20, at_x + 4), [0, 0xFF, 0], "and it is there");
+        }
+    }
+
     /// What is on is seen on the header of a pane, in use or not, and tells
     /// the pointer over it and the button held down.
     #[test]
@@ -1155,6 +1221,44 @@ mod tests {
             for (name, ground) in &grounds {
                 let seen = contrast(seen_on(mark, *ground), *ground);
                 assert!(seen >= SEEN, "{name}, dark {dark}, {accent:?}: {seen:.2}");
+            }
+        }
+    }
+
+    /// Whichever has the keyboard: a line that is one takes the pointer's move,
+    /// and says the row it draws.
+    #[test]
+    fn the_menu_says_the_row_the_pointer_is_on() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::advanced::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let config = shortcuts::ShortcutsConfig::new(Default::default());
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = iced::futures::executor::block_on(new).expect("tiny-skia");
+        for (panes, tabs) in [(false, false), (true, false), (false, true), (true, true)] {
+            let shape = Shape { panes, tabs, wider: 0 };
+            let of = |focused| more_menu(&config, More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused }, Palette::current());
+            let rows = rows(shape);
+            let height = of(None).height();
+            // The first line that is no row is a separator, the theme and the zoom after it.
+            let first = rows.iter().position(Option::is_none).unwrap();
+            for (i, row) in rows.iter().enumerate() {
+                let middle = |menu: &Menu<'_, Message>| (menu.line_y(i) + if i + 1 < rows.len() { menu.line_y(i + 1) } else { height - tokens::now().menu.card_pad }) / 2.0;
+                for lit in [None, *row, Some(MenuItem::Shortcuts)] {
+                    let menu = of(lit);
+                    let at = iced::Point::new(MENU_W / 2.0, middle(&menu));
+                    let mut ui = UserInterface::build(menu.view(), Size::new(MENU_W, height), Cache::default(), &mut renderer);
+                    let mut said = Vec::new();
+                    let _ = ui.update(&[Event::Mouse(mouse::Event::CursorMoved { position: at })], mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut said);
+                    let said: Vec<_> = said.iter().filter_map(|m| if let Message::MenuPoint(row) = m { Some(*row) } else { None }).collect();
+                    let want = match row {
+                        Some(_) if lit != *row => vec![*row],
+                        None if (first + 1..=first + 2).contains(&i) && lit.is_some() => vec![None],
+                        _ => vec![],
+                    };
+                    assert_eq!(said, want, "{shape:?}, line {i}, lit {lit:?}");
+                }
             }
         }
     }
