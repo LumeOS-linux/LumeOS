@@ -336,7 +336,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 for browser, p in case.windows:
                     open_page(browser, [page(p)], *{"chrome": ["--new-window"], "private": ["--incognito", "--new-window"]}.get(browser, []))
             time.sleep(1.2)
-            if film.MODE != "0" and case.site:  # from the page on: a game that never began has its film too
+            if film.MODE != "0" and case.site and not (film.MODE == "apart" and case.measured):  # from the page on: a game that never began has its film too
                 record(here)
             if case.before:
                 here.dived = dived

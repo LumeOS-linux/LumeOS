@@ -8,6 +8,9 @@
     neal.py rest --comp X --dived Y                   the other games
     ... --before <lines>                              the lines of the games already played, when they are no longer in this VM
 
+With BENCH_FILM=apart each game has two laps, one measured and one filmed, and they share its limits: 5 minutes, 5 requests and 100
+thousand tokens each. The film adds nothing to what a game may spend.
+
 The limits are written here and in `neal_cases.py`, and no option raises them: 10 minutes, 10 requests and 200 thousand tokens a game,
 1 million a round. What the earlier games spent is read from the lines of `--json`, so a round that was cut goes on with what is left.
 """
@@ -50,6 +53,7 @@ if a.before and not os.path.exists(a.before):
     sys.exit(f"{a.before} is not there")  # or the round would start over with all its tokens
 lines = {l for f in (a.lines, a.before) if f and os.path.exists(f) for l in open(f) if l.strip()}  # a set: the same line may be in both
 before = [r for r in map(json.loads, lines) if r.get("note") == NOTE]
+apart = os.environ["BENCH_FILM"] == "apart"
 left = neal_cases.ROUND - sum(map(bench.cost, before))
 played = {r["case"] for r in before if not r.get("lab")}
 if real:
@@ -57,7 +61,10 @@ if real:
         sys.exit(f"the round spent its {neal_cases.ROUND} tokens")
     if a.cases:
         sys.exit("the round goes in its own order: first, and then rest")
-    names = [f"neal-{g}" for g in GAMES if f"neal-{g}" not in played]
+    round_ = [f"neal-{g}{lap}" for g in GAMES for lap in (("-half", "-film") if apart else ("",))]
+    if other := played - set(round_):
+        sys.exit(f"this round has laps of the other kind ({', '.join(sorted(other))}): BENCH_FILM changed in the middle of it")
+    names = [n for n in round_ if n not in played]
     if a.what == "first":
         if before:
             sys.exit("the first game was played already")
@@ -71,5 +78,5 @@ else:
     names = a.cases or (["ens-model"] if a.what == "rehearse-model" else [n for n, c in neal_cases.CASES.items() if c.site == "local" and c.script])
 level = "B" if real or a.what == "rehearse-model" else "A"
 sys.argv = ["bench.py", level, *names, "--cases", str(HERE / "neal_cases.py"), "--comp", a.comp, "--dived", a.dived, "--client", "--keep", "--no-score", "--engine", "claude",
-            "--most", "80", "--tokens", str(neal_cases.TOKENS), "--all-tokens", str(left if real else neal_cases.TOKENS), "--note", NOTE if real else "neal-rehearsal", "--json", a.lines]
+            "--most", "80", "--tokens", str(neal_cases.TOKENS // (2 if real and apart else 1)), "--all-tokens", str(left if real else neal_cases.TOKENS), "--note", NOTE if real else "neal-rehearsal", "--json", a.lines]
 bench.main()

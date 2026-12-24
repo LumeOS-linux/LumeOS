@@ -185,11 +185,14 @@ def far(run):
     return "" if g["progress"]["moved"] or g["progress"]["moved"] is None else "no progress"
 
 
-def game(name):
-    return Case(far, start=f"https://neal.fun/{GAMES[name][0]}", say=GAMES[name][2], own_words=True, before=ready(name), hand=play(name), seconds=MINUTES * 60 + 60, scale=1.0, site="real")
+def game(name, laps=1, **more):
+    """With the film in a lap apart, the two laps share the limits of the game, half for each: the film costs the user nothing more."""
+    return Case(far, start=f"https://neal.fun/{GAMES[name][0]}", say=GAMES[name][2], own_words=True, before=ready(name), hand=play(name, MINUTES / laps, REQUESTS // laps, TOKENS // laps), seconds=round(MINUTES * 60 / laps) + 60, scale=1.0, site="real", **more)
 
 
 CASES = {f"neal-{name}": game(name) for name in GAMES}
+CASES |= {f"neal-{name}-half": game(name, 2, measured=True) for name in GAMES}
+CASES |= {f"neal-{name}-film": game(name, 2) for name in GAMES}
 
 
 # --- The rehearsal: a scripted brain on the pages of `neal/`. What the bench concludes is held against what the pages saw.
