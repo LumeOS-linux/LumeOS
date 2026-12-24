@@ -764,6 +764,9 @@ async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
             let reply = dispatch_request(global(asked.clone()), &shared).await;
             if open && !goes {
                 assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(MENU_OPEN), 0), "{name}");
+            } else if name == "shift-escape" {
+                // without a menu it is turned down as well, and for its own reason
+                assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(crate::actions::NOT_THIS_SHORTCUT), 0), "{name}");
             } else {
                 assert!(inputs(&seen) > 0 && reply.error.as_deref() != Some(MENU_OPEN), "{name} {open}: {reply:?}");
             }
