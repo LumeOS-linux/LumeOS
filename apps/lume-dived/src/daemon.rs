@@ -15833,6 +15833,12 @@ pub(crate) mod tests {
         APP.get_or_init(start).id()
     }
 
+    /// A command for what is not there: started, it would say so. Written here, for the tests in files of their own are read by the
+    /// guards of what may start a program, see [`crate::sources`].
+    fn to_nowhere() -> tokio::process::Command {
+        tokio::process::Command::new(std::env::temp_dir().join("lume-dived-not-there/lume-dive"))
+    }
+
     /// A program that does nothing, of the test itself: no other one is started by a test (`session::program`).
     fn own_true(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("lume-dived-true-{}-{name}", std::process::id()));
