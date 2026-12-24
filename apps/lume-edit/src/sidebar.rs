@@ -258,15 +258,30 @@ impl Sidebar {
         widget::row::with_children(vec![column.into(), line.into()]).into()
     }
 
-    /// In the set `nevoa`, where the window's bar is over it.
+    /// The first of its titles.
+    fn first(&self) -> Option<&str> {
+        if self.root.is_some() { Some(&self.title) } else { (!self.recent.is_empty()).then_some("Recent") }
+    }
+
+    /// In the set `nevoa` the first title is on the window's bar.
+    pub fn head(&self, focused: bool, p: &Palette) -> Element<'_, crate::Message> {
+        let p = lume_ui::sidebar::over_glass(p, lume_ui::sidebar::sheet(p, focused));
+        let title = self.first().map(|title| nevoa::heading(title, &p));
+        // As wide as it is when open: it slides with the list.
+        widget::container(widget::row::with_capacity(1).push_maybe(title)).padding([0.0, PAD + nevoa::TITLE_IN]).width(Length::Fixed(WIDTH)).into()
+    }
+
+    /// In the set `nevoa`, where the window's bar is over it, with its first
+    /// title ([`Self::head`]).
     fn nevoa(&self, width: f32, current: Option<&Path>, look: &Look, p: &Palette) -> Element<'_, crate::Message> {
         let mut entries = Vec::new();
         if let Some(root) = &self.root {
-            entries.push(Entry::Title(&self.title));
             self.places(root, 0, current, &mut entries);
         }
         if !self.recent.is_empty() {
-            entries.push(Entry::Title("Recent"));
+            if self.root.is_some() {
+                entries.push(Entry::Title("Recent"));
+            }
             entries.extend(self.recent.iter().map(|entry| {
                 let on = self.root.is_none() && current == Some(entry.path.as_path());
                 Entry::Place { label: &entry.name, folder: None, depth: 0, on, press: Message::Open(entry.path.clone()) }
