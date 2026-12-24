@@ -278,6 +278,8 @@ enum Msg {
     GuideSweep,
     AnimTick,
     RequestResult(Result<(), String>),
+    /// What the daemon answered to the prompt of this number, which it does once the turn began.
+    PromptTaken(u64, Result<(), String>),
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +321,10 @@ struct DiveApp {
     alias_spoken_input: String,
     alias_cmd_input: String,
     active_task: Option<String>,
+    /// The prompt that went to the daemon and that it did not begin yet: while the Dive wakes up that takes seconds, and
+    /// the user has to be able to stop it.
+    sent: Option<u64>,
+    prompts: u64,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
     /// Why another engine answers; the daemon says it once and it stays apart from the answer.
@@ -720,9 +726,14 @@ impl DiveApp {
         ) || self.status.lease_active
     }
 
+    /// Something runs, or is about to since the user sent it.
+    fn has_work(&self) -> bool {
+        self.is_busy() || self.sent.is_some()
+    }
+
     /// Whether the Stop button is there, in the place of the microphone.
     fn offers_stop(&self) -> bool {
-        self.status.voice_listening || self.is_busy()
+        self.status.voice_listening || self.has_work()
     }
 
     /// How to stop it. Esc twice reaches only what may act: lume-comp follows no turn that only looks.
@@ -743,7 +754,7 @@ impl DiveApp {
     }
 
     fn capsule_label(&self) -> String {
-        if self.is_busy() {
+        if self.has_work() {
             if let Some(task) = self.active_task.as_deref().filter(|s| !s.trim().is_empty()) {
                 return truncate_chars(task, 32);
             }
@@ -997,6 +1008,8 @@ impl Application for DiveApp {
             alias_spoken_input: String::new(),
             alias_cmd_input: String::new(),
             active_task: None,
+            sent: None,
+            prompts: 0,
             bubble_text: String::new(),
             bubble_updated_at: None,
             engine_note: None,
@@ -1028,6 +1041,7 @@ impl Application for DiveApp {
             }
             Msg::Daemon(DaemonSignal::Disconnected) => {
                 self.daemon_connected = false;
+                self.sent = None;
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Event(ev)) => match ev {
@@ -1040,7 +1054,9 @@ impl Application for DiveApp {
                     if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut || a11y {
                         self.tell_off();
                     }
-                    if !self.is_busy() && was_busy {
+                    if self.is_busy() {
+                        self.sent = None;
+                    } else if was_busy && self.sent.is_none() {
                         self.active_task = None;
                     }
                     if self.says_it_outside(&was) {
@@ -1089,12 +1105,14 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::TurnFinished { summary, .. } => {
                     self.active_task = None;
+                    self.sent = None;
                     self.bubble_text = summary;
                     self.bubble_updated_at = Some(Instant::now());
                     return self.sync_panel();
                 }
                 DaemonEvent::Aborted { reason } => {
                     self.active_task = None;
+                    self.sent = None;
                     self.bubble_text = reason;
                     self.bubble_updated_at = Some(Instant::now());
                     return self.sync_panel();
@@ -1136,20 +1154,21 @@ impl Application for DiveApp {
                 self.bubble_text.clear();
                 self.engine_note = None;
                 self.active_task = Some(prompt.clone());
+                self.prompts += 1;
+                let number = self.prompts;
+                self.sent = Some(number);
                 self.settings_open = false;
                 let mode = self.status.mode;
                 let engine = self.status.engine;
                 return Task::batch([
                     self.sync_panel(),
                     cosmic::task::future(async move {
-                        Msg::RequestResult(
-                            send_request(ClientRequest::Prompt {
-                                text: prompt,
-                                mode: Some(mode),
-                                engine: Some(engine),
-                            })
-                            .await,
-                        )
+                        let ask = ClientRequest::Prompt {
+                            text: prompt,
+                            mode: Some(mode),
+                            engine: Some(engine),
+                        };
+                        Msg::PromptTaken(number, ipc::ask(ask).await)
                     }),
                 ]);
             }
@@ -1378,10 +1397,13 @@ impl Application for DiveApp {
                 return self.sync_panel();
             }
             Msg::Stop => {
+                // What is on its way is stopped too, and the daemon ends the voice with it.
+                let works = self.has_work();
                 self.overlays.clear();
                 self.active_task = None;
+                self.sent = None;
                 self.voice_partial.clear();
-                if self.status.voice_listening && !self.is_busy() {
+                if self.status.voice_listening && !works {
                     self.status.voice_listening = false;
                     return Task::batch([
                         self.sync_panel(),
@@ -1403,6 +1425,7 @@ impl Application for DiveApp {
                 self.drag = None;
                 self.overlays.clear();
                 self.active_task = None;
+                self.sent = None;
                 self.voice_partial.clear();
                 let was_listening = self.status.voice_listening;
                 self.status.voice_listening = false;
@@ -1524,6 +1547,18 @@ impl Application for DiveApp {
                 self.bubble_updated_at = Some(Instant::now());
             }
             Msg::RequestResult(Ok(())) => {}
+            Msg::PromptTaken(number, said) => {
+                if self.sent.take_if(|sent| *sent == number).is_none() {
+                    // It began, was stopped, or another one was sent since.
+                    return Task::none();
+                }
+                if let Err(err) = said {
+                    self.active_task = None;
+                    self.bubble_text = err;
+                    self.bubble_updated_at = Some(Instant::now());
+                }
+                return self.sync_panel();
+            }
         }
         Task::none()
     }
@@ -1658,7 +1693,7 @@ impl DiveApp {
         // 2. Smooth radial-gradient SVG AI presence orb (22×22, native subpixel antialiased!)
         let orb_kind = if self.is_deep_active() {
             PillIconKind::OrbDeep
-        } else if self.status.voice_listening || self.is_busy() {
+        } else if self.offers_stop() {
             PillIconKind::OrbLive
         } else {
             PillIconKind::OrbIdle
@@ -2285,6 +2320,76 @@ mod tests {
                 assert!(told(mode, phase, false).1, "{mode:?} {phase:?}: the button is there");
             }
         }
+    }
+
+    /// While the Dive wakes up the daemon says nothing of a prompt for seconds, and it may be stopped all the same.
+    #[test]
+    fn stop_is_there_from_when_a_prompt_is_sent() {
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = |phase, voice_listening| DaemonEvent::Status { status: DiveStatus { phase, voice_listening, ..DiveStatus::default() } };
+        let sends = |hud: &mut DiveApp, text: &str| {
+            let _ = hud.update(Msg::PromptChanged(text.into()));
+            let _ = hud.update(Msg::SubmitPrompt);
+        };
+        let new = || {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } }));
+            hud
+        };
+        let mut hud = new();
+        sends(&mut hud, "   ");
+        assert!(!hud.offers_stop(), "nothing was sent");
+        // each of these ends the wait
+        for (name, ends, stays) in [
+            ("stopped", Msg::Stop, false),
+            ("taken", Msg::PromptTaken(1, Ok(())), false),
+            ("turned down", Msg::PromptTaken(1, Err("não deu".into())), false),
+            ("finished", event(DaemonEvent::TurnFinished { ok: true, summary: "Pronto.".into() }), false),
+            ("aborted", event(DaemonEvent::Aborted { reason: "Parei.".into() }), false),
+            ("hidden", Msg::HideHud, false),
+            ("gone", Msg::Daemon(DaemonSignal::Disconnected), false),
+            // and these do not: it is still on its way, or the daemon has it by now
+            ("says nothing of it", event(status(DivePhase::Idle, false)), true),
+            ("begins", event(status(DivePhase::Thinking, false)), true),
+            ("answer to another", Msg::PromptTaken(7, Ok(())), true),
+        ] {
+            let mut hud = new();
+            sends(&mut hud, "rola pra baixo");
+            assert!(hud.offers_stop(), "{name}: right after it was sent");
+            assert_eq!(hud.capsule_label(), "rola pra baixo", "{name}");
+            let _ = hud.update(ends);
+            assert_eq!(hud.offers_stop(), stays, "{name}");
+        }
+        // what the daemon answers is read: it may have waited in vain
+        let mut hud = new();
+        sends(&mut hud, "rola pra baixo");
+        let _ = hud.update(Msg::PromptTaken(1, Err("ainda está começando".into())));
+        assert_eq!(hud.current_bubble().as_deref(), Some("ainda está começando"));
+        // the answer to the first says nothing of the second, nor of one that was stopped
+        let mut hud = new();
+        sends(&mut hud, "um");
+        sends(&mut hud, "dois");
+        let _ = hud.update(Msg::PromptTaken(1, Err("trocado".into())));
+        assert!(hud.offers_stop() && hud.current_bubble().is_none());
+        let _ = hud.update(Msg::Stop);
+        let _ = hud.update(Msg::PromptTaken(2, Err("tarde".into())));
+        assert!(!hud.offers_stop() && hud.current_bubble().is_none());
+        // it began, and then it ended: the button goes with the turn
+        let mut hud = new();
+        sends(&mut hud, "rola pra baixo");
+        for (phase, stop) in [(DivePhase::Acting, true), (DivePhase::Idle, false)] {
+            let _ = hud.update(event(status(phase, false)));
+            assert_eq!(hud.offers_stop(), stop, "{phase:?}");
+        }
+        // stopped while the microphone is open: that is for the prompt, so the voice is not taken for off yet
+        let mut hud = new();
+        let _ = hud.update(event(status(DivePhase::Idle, true)));
+        sends(&mut hud, "rola pra baixo");
+        let _ = hud.update(Msg::Stop);
+        assert!(hud.status.voice_listening, "the daemon says when it is over");
+        let _ = hud.update(Msg::Stop);
+        assert!(!hud.status.voice_listening, "alone, the voice is what is stopped");
     }
 
     #[test]
