@@ -27,6 +27,7 @@ use cosmic::widget;
 use crate::frame::{on_grid, physical_px};
 use crate::lights::{self, Light};
 use crate::palette::{Palette, atop};
+use crate::shell::hold::hold;
 use crate::shell::{button, focus, stop};
 use crate::text::{self, Style};
 use crate::{sidebar, tokens, unified};
@@ -56,7 +57,7 @@ pub enum Event {
     /// For [`lights::State::update`], which gives the button pressed.
     Lights(lights::Event),
     /// The window's menu is asked for, by a right press on the button that
-    /// maximizes: [`menu`].
+    /// maximizes or a finger held there: [`menu`].
     Menu,
     /// The bar is dragged, and the window with it.
     Drag,
@@ -260,8 +261,12 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
                 Light::Close => (CLOSE, "Close"),
             };
             let button = disc_button(glyph, name, ink, Veils::of(&p, Some(light)), &p, on(Event::Lights(lights::Event::Press(light))));
+            if light != Light::Zoom {
+                return button;
+            }
+            let button = focus::tip_more(button, name, "Right-click for more", p);
             // As a menu's: when the button goes down, wherever it comes up.
-            if light == Light::Zoom { widget::mouse_area(focus::tip_more(button, name, "Right-click for more", p)).on_right_press(menu.clone()).into() } else { button }
+            hold(widget::mouse_area(button).on_right_press(menu.clone()), menu.clone())
         });
         let buttons: Element<'a, M> = widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>()).into();
         // All the rest is what fills, so it is they that are given their room first.
@@ -804,6 +809,44 @@ mod tests {
                 assert_eq!(says(bar(), &[(other, down(right)), (other, up(right))]).concat(), [], "maximized {maximized}: at {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_finger_held_on_the_one_that_maximizes_opens_the_menu() {
+        use cosmic::iced::touch::{Event as Touch, Finger};
+        use std::time::{Duration, Instant};
+        let set = tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
+        let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+        let t = &set.window;
+        let zoom = Point::new(900.0 - t.pad_x - 1.5 * t.button, t.bar_h / 2.0);
+        let away = Point::new(450.0, t.bar_h / 2.0);
+        let touch = |event| cosmic::iced::Event::Touch(event);
+        let (one, two) = (Finger(1), Finger(2));
+        let down = |id, position| (position, touch(Touch::FingerPressed { id, position }));
+        let moved = |id, position| (position, touch(Touch::FingerMoved { id, position }));
+        let up = |id, position| (position, touch(Touch::FingerLifted { id, position }));
+        let frame = |ms: u64| (zoom, cosmic::iced::Event::Window(cosmic::iced::window::Event::RedrawRequested(Instant::now() + Duration::from_millis(ms))));
+        let (menu, maximize) = (vec![Event::Menu], vec![Event::Lights(lights::Event::Press(Light::Zoom))]);
+        let bar = || super::bar(lights::State::default(), p, |e| e).title("A window");
+        let all = |events: &[(Point, cosmic::iced::Event)]| says(bar(), events).concat();
+        // Told once, and lifted it presses nothing.
+        assert_eq!(all(&[down(one, zoom), frame(600), frame(700), up(one, zoom)]), menu);
+        // One that never came up does not keep the next from it.
+        assert_eq!(all(&[down(one, zoom), frame(600), down(two, zoom), frame(700), frame(1300), up(two, zoom)]), [Event::Menu, Event::Menu]);
+        // Lifted before, it is a press as it was.
+        assert_eq!(all(&[down(one, zoom), frame(100), up(one, zoom), frame(600)]), maximize);
+        // Gone from the button, or with another finger down, it is not held.
+        assert_eq!(all(&[down(one, zoom), moved(one, away), frame(600), up(one, away)]), []);
+        assert!(!all(&[down(one, zoom), down(two, away), frame(600)]).contains(&Event::Menu));
+        // The mouse's button held is not a finger.
+        let left = |event| (zoom, cosmic::iced::Event::Mouse(event));
+        let (press, release) = (mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left));
+        assert_eq!(all(&[left(press), frame(600), left(release)]), maximize);
     }
 
     /// However much there is before them, and however narrow the window.
