@@ -263,6 +263,8 @@ struct App {
     fine: u32,
     /// The window has a size that nobody has looked at yet (`settled`).
     settles: bool,
+    /// The size it was made where there was not the room for more of `wish`: it has it once it is moved.
+    cramped: Option<f32>,
     focused: bool,
     hidden: bool,
     hides: u64,
@@ -407,6 +409,7 @@ impl App {
         // To ask for more where there is no more is no wish for less.
         if (zoom - self.zoom).abs() > 0.001 {
             self.wish = zoom;
+            self.cramped = None;
         }
         self.resize(self.shape, zoom)
     }
@@ -419,12 +422,35 @@ impl App {
     }
 
     /// The size it has on this screen: the person's, or as much of it as there is room for.
-    fn fitting(&self) -> f32 {
-        let most = self.most();
-        if self.zoom > most { most } else { self.wish.min(most).min(self.most_where_it_is()) }
+    fn fitting(&mut self) -> f32 {
+        let was = self.zoom;
+        let zoom = self.as_wished(self.shape);
+        // One that is not all on the screen, and could be, was left so.
+        if was <= self.most() { zoom.max(was) } else { zoom }
     }
 
-    /// The largest it may be where it is.
+    /// The person's size in `shape`, or as much of it as goes to the right and down from where it is.
+    fn as_wished(&mut self, shape: (u32, u32)) -> f32 {
+        let Some(room) = self.room else { return self.wish };
+        let all = self.wish.min(zoom_in(shape, room.size));
+        let zoom = all.min(zoom_in(shape, room.where_it_is()));
+        self.cramped = (zoom < all - 0.001).then_some(zoom);
+        zoom
+    }
+
+    /// Moved to where there is more room for one that had too little. It takes it
+    /// once: where the compositor gives it less it does so again.
+    fn roomier(&mut self) -> Option<f32> {
+        let was = self.cramped?;
+        let zoom = self.as_wished(self.shape);
+        if zoom > was + 0.001 {
+            return Some(zoom.max(self.zoom));
+        }
+        self.cramped = Some(was);
+        None
+    }
+
+    /// The largest it may be on this screen, wherever it is on it.
     fn most(&self) -> f32 {
         self.room.map_or(ZOOMS[ZOOMS.len() - 1], |room| zoom_in(self.shape, room.size))
     }
@@ -550,7 +576,7 @@ impl App {
             session::Event::Size(w, h) if is_same_shape(self.shape, (w, h)) => Task::none(),
             session::Event::Size(w, h) => {
                 // On its side it may have less room.
-                let zoom = self.room.map_or(self.wish, |room| self.wish.min(zoom_in((w, h), room.where_it_is())));
+                let zoom = self.as_wished((w, h));
                 self.resize((w, h), zoom)
             }
             session::Event::Showing => {
@@ -716,6 +742,7 @@ impl cosmic::Application for App {
             opening: false,
             fine: 1600,
             settles: false,
+            cramped: None,
             options,
             focused: true,
             hidden: false,
@@ -756,7 +783,11 @@ impl cosmic::Application for App {
                 self.room = room.or(self.room);
                 let opens = std::mem::take(&mut self.opening).then(|| self.connect());
                 // Only for another screen: where the compositor gave it less, it does so again.
-                let zoom = if is_other { self.fitting() } else { self.zoom.min(self.most()) };
+                let zoom = if is_other {
+                    self.fitting()
+                } else {
+                    self.roomier().unwrap_or_else(|| self.zoom.min(self.most()))
+                };
                 let fits = ((self.zoom - zoom).abs() > 0.001).then(|| self.resize(self.shape, zoom));
                 self.settles |= is_other;
                 if fits.is_none() && std::mem::take(&mut self.settles) {
@@ -1071,6 +1102,59 @@ mod tests {
         }
         let wide = window_size(app.shape, app.zoom).width;
         assert!(wide <= 1800.0 && wide > 1795.0, "{wide}");
+    }
+
+    #[test]
+    fn one_that_had_too_little_room_has_its_size_again_once_it_is_moved() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.0);
+        let at = |right: f32, down: f32| room::Room::new(Size::new(2864.0, 1518.0), Size::new(right, down), 1.0);
+        // At the right end of the screen, and turned.
+        app.room = Some(at(374.0, 1200.0));
+        let _ = app.session(session::Event::Size(SHAPE.1, SHAPE.0));
+        let small = app.zoom;
+        assert!(small < 0.5 && app.wish == 1.0, "{small}");
+        // Moved to where there is no more, and asked for more there: neither is a wish for less.
+        let _ = app.update(Message::Room(Some(at(300.0, 1200.0))));
+        let _ = app.step_zoom(1);
+        assert_eq!((app.zoom, app.wish), (small, 1.0));
+        // A little to the left, and to the middle.
+        let _ = app.update(Message::Room(Some(at(600.0, 1200.0))));
+        assert!(app.zoom > small && app.zoom < 1.0, "{}", app.zoom);
+        let _ = app.update(Message::Room(Some(at(1600.0, 1200.0))));
+        assert_eq!(app.zoom, 1.0);
+        // It is over: neither the compositor's size nor the person's is made larger.
+        for less in [0.8, 0.5] {
+            app.zoom = less;
+            let _ = app.update(Message::Room(Some(at(1700.0, 1200.0))));
+            assert_eq!(app.zoom, less);
+        }
+    }
+
+    #[test]
+    fn a_compositor_that_gives_less_is_not_asked_for_the_same_again() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.9);
+        let here = room::Room::new(Size::new(2864.0, 1518.0), Size::new(2000.0, 1200.0), 1.0);
+        let _ = app.update(Message::Room(Some(here)));
+        assert!(app.zoom > 1.0 && app.cramped.is_some());
+        app.zoom = 1.2;
+        let _ = app.update(Message::Room(Some(here)));
+        assert_eq!(app.zoom, 1.2);
+    }
+
+    #[test]
+    fn one_too_large_for_another_screen_is_all_on_it() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.9, 1.9);
+        let small = Size::new(1904.0, 1098.0);
+        let _ = app.update(Message::Room(Some(room::Room::new(small, Size::new(1500.0, 800.0), 1.0))));
+        assert!(window_size(app.shape, app.zoom).height <= 800.0 && app.wish == 1.9);
+        let _ = app.update(Message::Room(Some(room::Room::new(small, Size::new(1500.0, 1098.0), 1.0))));
+        assert!(window_size(app.shape, app.zoom).height > 1090.0);
     }
 
     #[test]
