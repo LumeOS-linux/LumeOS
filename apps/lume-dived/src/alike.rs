@@ -679,6 +679,10 @@ mod tests {
             }
         }
         assert_eq!(meant("adiciona o café", "Adicionar", &["Café torrado", "Café moído", "Leite"]), Told::Unsaid, "two of them");
+        assert_eq!(meant("adiciona o café", "Adicionar", &["Leite", "Pão", "Chá"]), Told::Unsaid, "none of them");
+        assert_eq!(told(&said("adiciona o café", "Adicionar"), &[(Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, true); 2], &[Some(vec!["Café torrado".into()]), None]), Told::Unsaid, "the other did not tell what it is");
+        let one_in_view = [(Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, true), (Rect { x: 0.0, y: 900.0, w: 9.0, h: 9.0 }, false)];
+        assert_eq!(told(&said("adiciona o café", "Adicionar"), &one_in_view, &parts(&["Leite", "Pão"])), Told::Unsaid, "the only one in view is of something else");
         assert_eq!(meant("adiciona o café moído", "Adicionar", &["Café torrado", "Café moído", "Leite"]), these(&[1]));
     }
 

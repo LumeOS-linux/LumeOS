@@ -1627,7 +1627,13 @@ async fn not_the_one_meant(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> O
     let scene = match listed {
         Some(scene) => scene,
         // The windows are those of a moment ago, when it was aimed at.
-        None => read_scene(shared, &wm).await,
+        None => {
+            // What this costs a click, and nothing of what is on the screen.
+            let began = Instant::now();
+            let scene = read_scene(shared, &wm).await;
+            trace::emit("alike.read_again", json!({ "ms": began.elapsed().as_millis() as u64, "elements": scene.elements.len() }));
+            scene
+        }
     };
     if scene.menu_open() || scene.window_id != aimed.window.id {
         return None;
@@ -1640,7 +1646,10 @@ async fn not_the_one_meant(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> O
             None => scene.elements_at(x, y).first().copied()?.clone(),
         },
     };
-    let alike = alike::of(&client, &request, &scene, &under.name, Some(under.is_editable())).await?;
+    let began = Instant::now();
+    let alike = alike::of(&client, &request, &scene, &under.name, Some(under.is_editable())).await;
+    trace::emit("alike.checked", json!({ "ms": began.elapsed().as_millis() as u64, "alike": alike.as_ref().map_or(0, |alike| alike.all.len()) }));
+    let alike = alike?;
     (!alike.allows((x, y), Some(&under), aimed.method.starts_with("vision"))).then_some((scene, alike))
 }
 
