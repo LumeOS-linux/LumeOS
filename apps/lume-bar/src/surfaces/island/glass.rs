@@ -754,7 +754,7 @@ mod tests {
     fn drawn(draw: impl FnOnce()) -> Option<Lens> {
         lens::begin(cosmic::iced::window::Id::unique());
         draw();
-        lens::end().and_then(|(_, lens)| lens)
+        lens::end().and_then(|drawn| drawn.lens)
     }
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {

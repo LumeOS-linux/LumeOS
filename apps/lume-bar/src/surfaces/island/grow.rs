@@ -224,7 +224,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         }
         let Some(content) = layout.children().next().filter(|_| shown > 0.0) else { return };
         if state.morph.is_none() {
-            let mut draw = |renderer: &mut cosmic::Renderer| {
+            let draw = |renderer: &mut cosmic::Renderer| {
                 self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, viewport);
             };
             if share < 1.0 {
