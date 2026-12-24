@@ -35,7 +35,7 @@ use crate::look::MARK_BASE;
 use lume_dive_core::keys;
 use crate::risk::{self, Around, Kind, Link, Press, Verdict};
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, Words, WordsShown, scene_event, About, ObjRef};
+use crate::scene::{Element, LiveTarget, OUT_OF_VIEW, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, Words, WordsShown, scene_event, About, ObjRef};
 use crate::times::{self, Part};
 use crate::titles::same_title;
 use crate::trace;
@@ -1436,6 +1436,82 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
         menu_of: None,
         in_menu: false, entry: None,
     })
+}
+
+/// An app takes no longer than this to say where an element is, and as long again to bring it into view. The controls are asked for
+/// outside of it: whoever is dropped while waiting for them has stopped the request.
+const PLACED_IN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 2 });
+
+/// Where an element is, and what its app tells of the place.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) at: (f64, f64),
+    /// What of the same window is over it. `None` also when its app does not tell.
+    pub(crate) under: Option<String>,
+    /// Its app scrolled to bring it into view, so no point of an older picture counts any more.
+    pub(crate) scrolled: bool,
+}
+
+/// How far the wheel has to turn for a point at `y` to come to the middle of the window that has it.
+pub(crate) fn to_the_middle(wm: &WmState, (x, y): (f64, f64)) -> Option<((f64, f64), f64)> {
+    let front = focused_window(wm)?;
+    let (left, top, width, height) = (f64::from(front.x), f64::from(front.y), f64::from(front.width), f64::from(front.height));
+    let inside = x >= left && x <= left + width && y >= top && y <= top + height;
+    let middle = (left + width / 2.0, top + height / 2.0);
+    inside.then_some((middle, y - middle.1))
+}
+
+/// Where `element` of `scene` is right now, for the direct Dive to click on: read from the app again, brought into view when it is not
+/// there any more, and at a point that is its own. What the list said of its place counts for nothing. `Err` is for the model, and
+/// nothing was pressed then.
+pub(crate) async fn place_now(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: &Element) -> Result<Place, String> {
+    #[cfg(test)]
+    if tests::screen().is_some() {
+        return tests::PLACES.with_borrow_mut(|places| if places.len() > 1 { places.pop_front() } else { places.front().cloned() }).ok_or_else(|| "a test has no place".into());
+    }
+    let began = Instant::now();
+    let there = there_now(shared, scene, element).await;
+    let (end, moved, scrolled) = match &there {
+        Ok(there) => {
+            let (was, now) = (element.rect.center(), there.rect.center());
+            (there.hit_test, Some((was.0 - now.0).hypot(was.1 - now.1).round()), there.scrolled)
+        }
+        Err((class, _)) => (*class, None, false),
+    };
+    trace::emit("direct.place", json!({ "ms": began.elapsed().as_millis() as u64, "end": end, "moved": moved, "scrolled": scrolled }));
+    match there {
+        Ok(there) => {
+            let under = (there.hit_test == "covered").then(|| there.covered_by.unwrap_or_default());
+            Ok(Place { at: there.point, under, scrolled: there.scrolled })
+        }
+        Err((_, why)) => Err(why),
+    }
+}
+
+/// The part of [`place_now`] that looks. An error has a class for the trace, one of a closed list.
+async fn there_now(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: &Element) -> Result<LiveTarget, (&'static str, String)> {
+    const LATE: &str = "its app did not say in time where it is: use coordinates";
+    let wm = fresh_wm(shared).await;
+    if focused_window(&wm).is_some_and(|front| front.id != scene.window_id) {
+        return Err(("front", "another window is in front now: look again".into()));
+    }
+    let client = { shared.lock().await.scene_client.clone() };
+    let reads = async {
+        if client.read_again(scene, element).await.is_some_and(|now| now.name != element.name || now.role != element.role) {
+            return Err(("changed", "it is something else by now: look again".to_string()));
+        }
+        client.resolve_live(scene, element, &wm, None).await.map_err(|why| (if why == OUT_OF_VIEW { OUT_OF_VIEW } else { "unread" }, why))
+    };
+    match tokio::time::timeout(PLACED_IN, reads).await {
+        Err(_) => return Err(("late", LATE.into())),
+        Ok(Err((OUT_OF_VIEW, _))) => {}
+        Ok(there) => return there,
+    }
+    // Only what the app does by itself needs the leave of the brake. Where it is not given, the model may scroll.
+    let reveal = Action::Element { element, on: &scene.window_id, touch: Touch::Reveal };
+    let way = Brake::admit(shared, &reveal).await.map_err(|why| ("no leave", format!("it is out of view now, and was not brought back ({why}): scroll to it")))?;
+    let scrolls = client.resolve_live(scene, element, &wm, Some(&way));
+    tokio::time::timeout(PLACED_IN, scrolls).await.map_err(|_| ("late", LATE.to_string()))?.map_err(|why| ("unread", why))
 }
 
 /// Nobody found `target`. A page that told nothing of itself may have it all the same.
@@ -5536,6 +5612,11 @@ pub(crate) mod tests {
         (times(&yes) > times(&done)).then_some(done)
     }
 
+    thread_local! {
+        /// Where every element of the described screen is, one for each time that somebody looks. The last one stays.
+        pub(crate) static PLACES: std::cell::RefCell<std::collections::VecDeque<Place>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
     /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test has.
     pub(crate) fn describe_screen(screen: Option<Scene>) {
         SCREEN.with(|s| *s.borrow_mut() = screen.map(Arc::new));
@@ -6321,6 +6402,8 @@ pub(crate) mod tests {
             /// Until when it does, and which one.
             stale: Option<(Instant, Option<usize>)>,
             selected: bool,
+            /// How long lume-comp takes to give the controls.
+            lends_after: Duration,
             /// Keys on their way to the page, one each `pace`.
             queue: VecDeque<String>,
             pace: Duration,
@@ -6396,7 +6479,7 @@ pub(crate) mod tests {
                     mute: None,
                     late: Duration::ZERO,
                     stale: None,
-                    selected: false,
+                    selected: false, lends_after: Duration::ZERO,
                     queue: VecDeque::new(),
                     pace: Duration::ZERO,
                     reacts: |_| {},
@@ -6561,7 +6644,11 @@ pub(crate) mod tests {
                             let req: Value = serde_json::from_str(&line).unwrap();
                             let reply = match req["op"].as_str() {
                                 Some("snapshot") => json!({ "ok": true, "state": desk.lock().unwrap().windows() }),
-                                Some("dive_acquire") => json!({ "ok": true, "lease_id": 1, "features": lume_wm::lume_comp::NEEDED }),
+                                Some("dive_acquire") => {
+                                    let after = { desk.lock().unwrap().lends_after };
+                                    tokio::time::sleep(after).await;
+                                    json!({ "ok": true, "lease_id": 1, "features": lume_wm::lume_comp::NEEDED })
+                                }
                                 Some("dive_input") => {
                                     let mut desk = desk.lock().unwrap();
                                     let ops = req["ops"].as_array().unwrap();
@@ -7140,6 +7227,65 @@ pub(crate) mod tests {
                 assert_eq!(aim_at_place(&shared, &scene, &field, "list").await.err().as_deref(), Some(NOT_HEARD));
                 let desk = desk.lock().unwrap();
                 assert!(desk.focus == Some(0) && !desk.rows.is_empty() && desk.checked.is_empty());
+            });
+        }
+
+        /// The direct Dive clicks where the element is, and not where the list had it.
+        #[test]
+        fn an_element_is_looked_for_again_right_before_the_click() {
+            on("an_element_is_looked_for_again_right_before_the_click", Desk::new(None, page()), async |shared, desk| {
+                let scene = scene_now(&shared).await;
+                let field = scene.elements.iter().find(|e| e.name == "Buscar nota").cloned().expect("it is listed");
+                let row = |place: Place| {
+                    let Place { at: (x, y), under: None, .. } = place else { panic!("{place:?}") };
+                    assert!(x > 100.0, "{x}");
+                    ((y - 100.0) / 40.0).floor() as usize
+                };
+                let place = || place_now(&shared, &scene, &field);
+                assert_eq!(row(place().await.unwrap()), 1);
+                // the page went on under it
+                desk.lock().unwrap().rows = vec![0, 5, 2];
+                assert_eq!(row(place().await.unwrap()), 5);
+                // far below the window: the app brings it back
+                desk.lock().unwrap().rows = vec![0, 20, 2];
+                assert_eq!(row(place().await.unwrap()), 1);
+                assert!(desk.lock().unwrap().rows.is_empty());
+                // something else stands on it
+                desk.lock().unwrap().rows = vec![0, 1, 1];
+                assert!(matches!(place().await, Ok(Place { under: Some(what), .. }) if what == "Observação"));
+                // the same place holds another one
+                {
+                    let mut desk = desk.lock().unwrap();
+                    desk.rows.clear();
+                    desk.widgets[1].name = "Excluir nota";
+                }
+                assert!(place().await.unwrap_err().contains("something else"));
+                desk.lock().unwrap().widgets[1].name = "Buscar nota";
+                // another window came to the front
+                desk.lock().unwrap().front = "2";
+                assert!(place().await.unwrap_err().contains("another window"));
+                assert!(desk.lock().unwrap().sent.is_empty(), "it only looked");
+            });
+        }
+
+        /// The controls take longer than an app may: only the line waits, and the request is not stopped.
+        #[test]
+        fn controls_that_come_late_do_not_stop_the_request() {
+            let mut desk = Desk::new(None, page());
+            desk.lends_after = PLACED_IN + Duration::from_millis(500);
+            on("controls_that_come_late_do_not_stop_the_request", desk, async |shared, desk| {
+                let scene = scene_now(&shared).await;
+                let field = scene.elements.iter().find(|e| e.name == "Buscar nota").cloned().expect("it is listed");
+                desk.lock().unwrap().rows = vec![0, 20, 2];
+                let halted = async || shared.lock().await.halt.load(Ordering::Acquire);
+                let before = halted().await;
+                assert!(shared.lock().await.lease.is_none());
+                let began = Instant::now();
+                let place = as_task(&shared, place_now(&shared, &scene, &field)).await;
+                assert!(place.is_ok(), "{place:?}");
+                assert!(began.elapsed() > PLACED_IN);
+                assert_eq!(halted().await, before, "the request goes on");
+                assert!(shared.lock().await.lease.is_some());
             });
         }
 

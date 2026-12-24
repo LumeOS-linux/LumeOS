@@ -88,6 +88,9 @@ impl Click {
 pub(crate) struct Volta {
     place: Place,
     scene: Option<Arc<Scene>>,
+    /// The name of what the next click is for, when the page was scrolled to show it: the list has something else at that point. It
+    /// may be empty.
+    shown: Option<String>,
     /// How many acts since the last picture but one may lead somewhere, and the last of them when it is a click.
     leads: usize,
     last: Option<Click>,
@@ -139,10 +142,20 @@ impl Volta {
                 self.led(None);
             }
         }
+        if did == Did::Scroll {
+            self.scene = None;
+        }
         if matches!(did, Did::Scroll | Did::Work | Did::Leads) {
             // Another thing may be there now.
             self.wrong.retain(|click| click.from != self.place);
         }
+    }
+
+    /// The Dive itself scrolled the page, to show the element `name` for the click that comes next. What the page listed is somewhere
+    /// else now. Unlike a scroll that the model asks for, it does not tell that the model means to stay or looks for something else.
+    pub(crate) fn rolled(&mut self, name: &str) {
+        self.scene = None;
+        self.shown = Some(crate::router::normalize_pt(name));
     }
 
     fn led(&mut self, click: Option<Click>) {
@@ -155,23 +168,26 @@ impl Volta {
 
     /// Before a click at `at`, a point of the screen, with the windows as they are. `Err`: it is not to go out, and why.
     pub(crate) fn click(&mut self, wm: &WmState, at: (f64, f64), button: DiveMouseButton) -> Result<(), String> {
+        let shown = self.shown.take();
         if button != DiveMouseButton::Left {
             return Ok(());
         }
         let now = Place::of(wm);
         self.comes_back(&now);
-        let name = self.name(at);
+        // Everything that is brought into view comes to about the same point, so one without a name there may be anything.
+        let is_any = shown.as_deref() == Some("");
+        let name = shown.or_else(|| self.name(at)).filter(|name| !name.is_empty());
         if goes_back(wm, at, name.as_deref()) {
             self.does(Did::Back);
             return Ok(());
         }
         let click = Click { from: now, at, name };
-        if let Some(i) = self.wrong.iter().position(|wrong| wrong.is(&click)) {
+        if let Some(i) = self.wrong.iter().position(|wrong| !is_any && wrong.is(&click)) {
             self.told.push(self.wrong.swap_remove(i));
             return Err(REFUSED.into());
         }
         self.away = None;
-        self.led(Some(click));
+        self.led(Some(click).filter(|_| !is_any));
         Ok(())
     }
 
@@ -324,5 +340,43 @@ mod tests {
             volta.sees(&page, there(then));
             assert_eq!(volta.click(&page, AD, LEFT).is_err(), refused, "{then}");
         }
+    }
+
+    /// A button that a scroll brought there is not what the list had at that point, which may be a «Voltar».
+    #[test]
+    fn after_a_scroll_the_list_gives_no_point_its_name() {
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements = vec![crate::scene::tests::element("Voltar", 370.0, 735.0, false)];
+        let (mut volta, page) = (Volta::default(), wm("1", "Corrida"));
+        volta.sees(&page, Some(Arc::new(scene)));
+        assert_eq!(volta.name(AD).as_deref(), Some("voltar"));
+        volta.does(Did::Scroll);
+        assert_eq!(volta.name(AD), None);
+        volta.click(&page, AD, LEFT).unwrap();
+        volta.sees(&wm("1", "Oferta"), None);
+        volta.does(Did::Back);
+        volta.sees(&page, None);
+        assert!(volta.click(&page, AD, LEFT).is_err(), "it was a click like any other");
+    }
+
+    /// The button is covered each time, so the Dive scrolls before each click, and brings it to about the same point as any other.
+    #[test]
+    fn a_wrong_click_is_known_again_after_the_dive_scrolled_for_it() {
+        let (mut volta, page, offer) = (Volta::default(), wm("1", "Corrida"), wm("1", "Oferta"));
+        let goes = |volta: &mut Volta, name: &str| {
+            volta.rolled(name);
+            volta.click(&page, AD, LEFT)
+        };
+        volta.sees(&page, None);
+        goes(&mut volta, "Patrocinado").unwrap();
+        volta.sees(&offer, None);
+        // back by a button that was out of view as well
+        volta.rolled("Voltar");
+        volta.click(&offer, (400.0, 500.0), LEFT).unwrap();
+        volta.sees(&page, None);
+        goes(&mut volta, "Praticar").unwrap();
+        goes(&mut volta, " ").unwrap();
+        assert!(goes(&mut volta, "Patrocinado").is_err());
+        goes(&mut volta, "Patrocinado").unwrap();
     }
 }

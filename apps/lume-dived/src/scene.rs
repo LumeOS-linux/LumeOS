@@ -820,6 +820,9 @@ fn is_shortcut(words: &[&str]) -> bool {
     key.len() < words[0].len() && (words.len() == 1 || LONG.contains(&key) && words.len() <= 4)
 }
 
+/// Why [`SceneClient::resolve_live`] gives no place without a way to scroll.
+pub(crate) const OUT_OF_VIEW: &str = "element is out of view";
+
 /// Outcome of re-checking an element right before the click.
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveTarget {
@@ -1168,7 +1171,7 @@ impl SceneClient {
         let mut scrolled = false;
         let (cx, cy) = rect.center();
         if !mapping.content.contains(cx, cy) || states >> STATE_SHOWING & 1 == 0 {
-            let way = way.ok_or("element is out of view")?;
+            let way = way.ok_or(OUT_OF_VIEW)?;
             let brake = &way.brake;
             let _ = way.clear().await?.touch(call(&conn, &element.obj, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,))).await?;
             scrolled = true;

@@ -22,7 +22,7 @@ use crate::keys::{is_modifier, normalize_key, parse_combo};
 
 pub const VERBS: &[&str] = &[
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "say", "done",
-    "note", "focus", "open", "sys", "path",
+    "note", "focus", "open", "sys", "path", "find",
 ];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
@@ -41,7 +41,7 @@ pub const VERB_ALIASES: &[(&str, &str)] = &[
 ];
 pub const ELEMENT_VERBS: &[&str] = &["el_press", "el_type", "el_focus"];
 pub const POINTER: &[&str] = &["move", "click", "double", "drag", "scroll", "path"];
-pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "open"];
+pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "open", "find"];
 pub const MAX_WAIT_MS: i64 = 10_000;
 pub const MAX_TYPE_CHARS: usize = 2_000;
 /// The points of one `path`.
@@ -494,6 +494,9 @@ pub fn parse_line(
                     "open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)"
                 ));
             }
+        }
+        if verb == "find" && !(!strip(&t).is_empty() && len(&t) <= MAX_OPEN_CHARS && is_printable(&t)) {
+            return bad(format!("find needs words of what you look for (1-{MAX_OPEN_CHARS} printable chars)"));
         }
         let mut a = args! {"text" => t};
         if let Some(w) = wpm {

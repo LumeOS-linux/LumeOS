@@ -929,6 +929,7 @@ pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)]
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::actions::Place;
 
     thread_local! {
         /// A test stands in for the marked machine.
@@ -1099,6 +1100,119 @@ pub(crate) mod tests {
         assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::StepLog { step } if step.kind == doing::PHRASE && step.detail == "Abrindo o menu")), "{told:?}");
         assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: true, summary } if summary == "Está desenhado.")), "{told:?}");
         drop(cli);
+    }
+
+    /// The model thought for a while, and the page went on under it.
+    #[tokio::test]
+    async fn by_lines_a_number_is_clicked_where_its_element_is_now() {
+        let mut screen = crate::scene::Scene::empty(1, None, "");
+        screen.elements.push(crate::scene::Element { id: 7, ..crate::scene::tests::element("Salvar", 100.0, 100.0, false) });
+        crate::actions::tests::describe_screen(Some(screen));
+        crate::actions::tests::PLACES.set([Place { at: (321.0, 432.0), ..Place::default() }].into());
+        let (_cli, mind) = writes("lines-moved", &[&["press #7"], &["done \"Pronto.\""]], false);
+        let (_shared, seen, task) = turn_of("lines-moved", "clica em Salvar", mind).await;
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        crate::actions::tests::PLACES.take();
+        crate::actions::tests::describe_screen(None);
+        let sent = sent(&seen);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["x"].as_f64(), sent[0]["y"].as_f64()), (Some(321.0), Some(432.0)));
+    }
+
+    fn clear(y: f64) -> Place {
+        Place { at: (300.0, y), ..Place::default() }
+    }
+
+    fn under(y: f64) -> Place {
+        Place { under: Some("Anúncio".into()), ..clear(y) }
+    }
+
+    /// An advertisement stands at the foot of the page, over the button. The page is scrolled, and then the button is clicked where it
+    /// is in the clear, or not at all. What did not come along with the page leaves it as it was.
+    #[tokio::test]
+    async fn by_lines_what_stands_over_a_button_gets_no_click() {
+        // The foot of a window of 600 is 280 below its middle.
+        for (name, of_a_page, places, scrolls, clicks) in [
+            ("lines-under-ad", true, vec![under(580.0), clear(310.0)], vec![280.0], vec![310.0]),
+            ("lines-in-the-clear", true, vec![clear(580.0)], vec![], vec![580.0]),
+            ("lines-stays-under", true, vec![under(580.0), under(310.0)], vec![280.0], vec![]),
+            // a bar that stays where it is, or a board that the wheel drags along
+            ("lines-stays-put", true, vec![under(580.0)], vec![280.0, -280.0], vec![]),
+            // what was over it went away with the pointer
+            ("lines-was-a-hint", true, vec![under(580.0), clear(580.0)], vec![280.0, -280.0], vec![580.0]),
+            // the page was at its end: only the way back moved it
+            ("lines-at-the-end", true, vec![under(580.0), under(580.0), clear(860.0), under(580.0)], vec![280.0, -280.0, 280.0], vec![]),
+            ("lines-under-window", false, vec![under(580.0)], vec![], vec![]),
+        ] {
+            let mut screen = crate::scene::Scene::empty(1, None, "");
+            let button = crate::scene::tests::element("Tentar de novo", 280.0, 570.0, false);
+            let page = of_a_page.then_some(1.0);
+            screen.elements.push(crate::scene::Element { id: 7, page, ..button });
+            crate::actions::tests::describe_screen(Some(screen));
+            crate::actions::tests::PLACES.set(places.into());
+            let (_cli, mind) = writes(name, &[&["press #7"], &["say \"Fim.\""]], false);
+            let (_shared, seen, task) = turn_of(name, "tenta de novo", mind).await;
+            tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+            crate::actions::tests::PLACES.take();
+            crate::actions::tests::describe_screen(None);
+            let sent = sent(&seen);
+            let of = |kind: &str, field: &str| sent.iter().filter(|op| op["type"] == kind).filter_map(|op| op[field].as_f64()).collect::<Vec<_>>();
+            assert_eq!((of("pointer_scroll", "dy"), of("pointer_click", "y")), (scrolls, clicks), "{name}: {sent:?}");
+        }
+    }
+
+    /// Once the page was scrolled for a button, a point that the model took from the picture before is another place. A number is
+    /// looked for again, so it still counts.
+    #[tokio::test]
+    async fn by_lines_a_point_of_the_picture_before_the_scroll_gets_no_click() {
+        let brought = || Place { scrolled: true, ..clear(310.0) };
+        for (name, places, second, clicks) in [
+            ("lines-old-point", vec![under(580.0), clear(310.0)], "click 30 40", 1),
+            ("lines-old-point-brought", vec![brought()], "click 30 40", 1),
+            ("lines-number-after", vec![brought()], "press #7", 2),
+            ("lines-same-page", vec![clear(310.0)], "click 30 40", 2),
+            // the page is as it was
+            ("lines-page-is-back", vec![under(580.0), clear(580.0)], "click 30 40", 2),
+        ] {
+            let mut screen = crate::scene::Scene::empty(1, None, "");
+            let button = crate::scene::tests::element("Tentar de novo", 280.0, 570.0, false);
+            screen.elements.push(crate::scene::Element { id: 7, page: Some(1.0), ..button });
+            crate::actions::tests::describe_screen(Some(screen));
+            crate::actions::tests::PLACES.set(places.into());
+            let (_cli, mind) = writes(name, &[&["press #7\n", second], &["say \"Fim.\""]], false);
+            let (_shared, seen, task) = turn_of(name, "tenta de novo", mind).await;
+            tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+            crate::actions::tests::PLACES.take();
+            crate::actions::tests::describe_screen(None);
+            let sent = sent(&seen);
+            assert_eq!(sent.iter().filter(|op| op["type"] == "pointer_click").count(), clicks, "{name}: {sent:?}");
+        }
+    }
+
+    /// What is out of view gets a number once the model looks for it, and only then.
+    #[tokio::test]
+    async fn by_lines_what_was_looked_for_can_be_pressed() {
+        use lume_dive_core::protocol::DaemonEvent::TurnFinished;
+        for (name, replies, clicks, fine) in [
+            ("lines-find", vec![&["find \"salvar\""][..], &["press #7"], &["done \"Pronto.\""]], 1, true),
+            // no place for it, and nothing goes out
+            ("lines-covered", vec![&["find \"salvar\""][..], &["press #7"], &["say \"Não achei.\""]], 0, false),
+            ("lines-no-find", vec![&["press #7"][..], &["say \"Não achei.\""]], 0, false),
+        ] {
+            let mut screen = crate::scene::Scene::empty(1, None, "");
+            screen.elements.push(crate::scene::Element { id: 7, ..crate::scene::tests::element("Salvar", 100.0, 900.0, true) });
+            crate::actions::tests::describe_screen(Some(screen));
+            crate::actions::tests::PLACES.set([if name == "lines-covered" { under(580.0) } else { clear(110.0) }].into());
+            let (_cli, mind) = writes(name, &replies, false);
+            let (shared, seen, task) = turn_of(name, "clica em Salvar", mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+            crate::actions::tests::PLACES.take();
+            crate::actions::tests::describe_screen(None);
+            assert_eq!(sent(&seen).len(), clicks, "{name}");
+            let ends: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, .. } = event { Some(ok) } else { None }).collect();
+            assert_eq!(ends, [fine], "{name}");
+        }
     }
 
     /// Nothing went out, and the user must not read that it is done.
