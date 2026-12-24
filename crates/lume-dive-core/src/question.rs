@@ -57,6 +57,8 @@ pub enum InApp {
     Write,
     Trash,
     Save,
+    /// Of the editor: all of the text of `what` is selected, to be erased or written over.
+    ChangeAll,
     Paste,
     /// Enter in a window that opens or saves.
     Confirm,
@@ -263,6 +265,7 @@ pub mod pt {
             },
             InApp::Trash => format!("Mando {} para a lixeira?", named("algo que não sei o que é")),
             InApp::Save => format!("Salvo o arquivo {}?", named("que está aberto")),
+            InApp::ChangeAll => format!("Você quer que eu apague ou troque o texto todo de {}?", named("um arquivo sem nome")),
             InApp::Paste => format!("Colo em {} o que foi copiado ou recortado? Não consigo ver o que é nem o caminho.", named("um lugar sem nome")),
             InApp::Confirm => format!("Confirmo a janela {}? Não consigo ver o arquivo nem a pasta.", named("que está na frente")),
             InApp::OpenProgram => {
@@ -402,6 +405,8 @@ mod tests {
             (InApp::Trash, "praia.jpg", "Mando «praia.jpg» para a lixeira?"),
             (InApp::Trash, "a» para o lixo? «b", "Mando «a para o lixo? b» para a lixeira?"),
             (InApp::Save, ".zshrc", "Salvo o arquivo «.zshrc»?"),
+            (InApp::ChangeAll, "notas.txt", "Você quer que eu apague ou troque o texto todo de «notas.txt»?"),
+            (InApp::ChangeAll, "", "Você quer que eu apague ou troque o texto todo de um arquivo sem nome?"),
             (InApp::Paste, "bin", "Colo em «bin» o que foi copiado ou recortado? Não consigo ver o que é nem o caminho."),
             (InApp::Confirm, "Save As", "Confirmo a janela «Save As»? Não consigo ver o arquivo nem a pasta."),
         ] {

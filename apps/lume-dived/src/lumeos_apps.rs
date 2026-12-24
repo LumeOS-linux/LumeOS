@@ -192,6 +192,8 @@ pub(crate) struct Typed {
     leaves: Option<String>,
     /// What the Dive selected in the text of the editor, when that is only a piece of it.
     piece: Option<Piece>,
+    /// The task that selected all of the text in the batch right before, and the title it had, mark and all.
+    whole: Option<(u64, String)>,
     /// Where the keyboard of the editor is since the last click of `task` there.
     keyboard: Option<(u64, Keyboard)>,
     /// What the model calls the target of the batch that is looked at now.
@@ -368,6 +370,16 @@ fn selects_a_piece(op: &DiveInputOp) -> bool {
     }
 }
 
+fn selects_all(op: &DiveInputOp) -> bool {
+    !goes_up(op) && Combo::of(op).is_some_and(|c| c.ctrl && c.key == "a")
+}
+
+/// Whether `op` does nothing but select, write or erase in a text.
+fn only_writes(op: &DiveInputOp) -> bool {
+    let key = || Combo::of(op).is_some_and(|c| c.goes_in_text() || c.plain() && !(c.key.len() > 1 && c.key.starts_with('F')));
+    matches!(op, DiveInputOp::TypeText { .. }) || goes_up(op) || selects_all(op) || matches!(op, DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. }) && key()
+}
+
 /// Whether what is selected in a text could be gone after `op`. A key that nobody knows counts.
 fn writes_over(op: &DiveInputOp) -> bool {
     const KEEP: [&str; 18] = ["a", "c", "s", "o", "f", "h", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", ""];
@@ -393,7 +405,8 @@ pub(crate) fn keeps_the_text(to: &WmWindow, focused: bool, ops: Vec<DiveInputOp>
 }
 
 fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before: &Typed) -> Vec<DiveInputOp> {
-    if changes_all(asked) {
+    let wants = wants_all(asked);
+    if wants == Wants::Yes {
         return ops;
     }
     // Enter and space press a button of its question, which Escape would close.
@@ -402,9 +415,12 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
     let changes = orders(asked, &CHANGES);
     let mut selected = before.selected(title);
     let mut keyboard = before.keyboard();
+    // Where nobody knows whether they want all of it changed, Ctrl+A only goes out after their yes, and that one is for the
+    // first thing that writes after it.
+    let mut agreed = wants == Wants::Unsure && before.has_all(title);
     let mut kept = Vec::with_capacity(ops.len() + 1);
     for op in ops {
-        let lets_go = if !keyboard.in_text() {
+        let lets_go = if agreed || !keyboard.in_text() {
             false
         } else if writes_over(&op) {
             selected == Selected::Unknown || !changes && selected != Selected::Nothing
@@ -421,6 +437,7 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
         keyboard = keyboard.after(&op, &before.said);
         // Nor does a click on a button, which may bring another text.
         selected = if was.in_text() && !clicks_beside(&op, &before.said) { selected.after(&op) } else { Selected::Unknown };
+        agreed = agreed && !writes_over(&op) || wants == Wants::Unsure && selects_all(&op);
         kept.push(op);
     }
     kept
@@ -470,6 +487,11 @@ impl Typed {
         self.keyboard.map_or(Keyboard::Text, |(_, at)| at)
     }
 
+    /// Whether the last thing that the Dive did here was to select all of this text.
+    fn has_all(&self, title: &str) -> bool {
+        self.whole.as_ref().is_some_and(|(_, of)| of == title.trim())
+    }
+
     fn selected(&self, title: &str) -> Selected {
         self.piece.as_ref().filter(|piece| piece.of == name_of(title)).map_or(Selected::Unknown, |piece| Selected::Piece(piece.steps))
     }
@@ -489,7 +511,7 @@ impl Typed {
 
     /// Another window is in front: what a key does there is about something else.
     pub(crate) fn window_changed(&mut self) {
-        self.naming = None;
+        (self.naming, self.whole) = (None, None);
     }
 
     /// The name that the next Enter would give to a new folder.
@@ -507,6 +529,7 @@ impl Typed {
         self.naming = self.naming.filter(|n| n.task == task);
         self.trashed = self.trashed.filter(|of| *of == task);
         self.piece = self.piece.filter(|piece| piece.task == task);
+        self.whole = self.whole.filter(|(of, _)| *of == task);
         self.keyboard = self.keyboard.filter(|(of, _)| *of == task);
         self
     }
@@ -522,6 +545,7 @@ impl Typed {
         let to = at(from, ops);
         self.piece = self.piece_after(&front.title, ops, task).filter(|_| in_text);
         self.keyboard = Some((task, to));
+        self.whole = matches!(ops, [op] if selects_all(op)).then(|| (task, front.title.trim().into()));
         self
     }
 
@@ -592,14 +616,19 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     if app == App::Settings && typed.chars().count() > MOST_SHOWN {
         return Say::Never(TOO_LONG);
     }
-    let selects_all = |op: &DiveInputOp| Combo::of(op).is_some_and(|c| c.ctrl && c.key == "a");
-    if app == App::Editor && ops.iter().any(selects_all) && !changes_all(asked) {
+    let wants = if app == App::Editor { wants_all(asked) } else { Wants::No };
+    let asks_first = wants == Wants::Unsure && ops.iter().any(selects_all) && !before.has_all(title);
+    if asks_first && !ops.iter().all(only_writes) {
+        // The yes would be for the rest too.
+        return Say::Never(KEEPS_THE_TEXT);
+    }
+    if app == App::Editor && ops.iter().any(selects_all) && wants == Wants::No {
         // The editor selects a little after the key, when what comes next in the batch may be there already.
         if ops.iter().any(writes_over) || !orders(asked, &["seleciona", "selecione", "selecionar", "select", "copia", "copie", "copiar", "copy"]) {
             return Say::Never(KEEPS_THE_TEXT);
         }
     }
-    if app == App::Editor && !changes_all(asked) {
+    if app == App::Editor && wants != Wants::Yes {
         let asks = before.leaves.as_deref() == Some(title);
         let mut keyboard = before.keyboard();
         for op in ops {
@@ -615,6 +644,9 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
                 _ => keyboard = keyboard.after(op, said),
             }
         }
+    }
+    if asks_first {
+        return ask(Does::InApp(InApp::ChangeAll), name);
     }
     if app == App::Editor && writes_elsewhere(ops) {
         return Say::Other;
@@ -1164,12 +1196,59 @@ fn asks_to_move(asked: &str) -> bool {
     orders(asked, &MOVES)
 }
 
+/// The request as it is looked at. A line that ends keeps two words apart, and ends no sentence.
+fn request(asked: &str) -> String {
+    low(&asked.chars().map(|c| if matches!(c, '\n' | '\r') { '|' } else if c.is_control() { ' ' } else { c }).collect::<String>())
+}
+
+/// A word of a request, with what stands right before it.
+struct Word<'a> {
+    text: &'a str,
+    comma: bool,
+    /// The end of a sentence.
+    stop: bool,
+    /// Any of these, a colon or the end of a line.
+    cut: bool,
+}
+
+const BUT: [&str; 2] = ["mas", "but"];
+
+impl Word<'_> {
+    /// "Mas" is written for "mais" too, and heard for it: only after a comma or another sentence does it turn what was said.
+    fn turns(&self) -> bool {
+        BUT.contains(&self.text) && (self.comma || self.stop)
+    }
+}
+
+fn words_of(asked: &str) -> Vec<Word<'_>> {
+    let mut words = Vec::new();
+    let (mut comma, mut stop, mut cut, mut dot) = (false, false, false, false);
+    for piece in asked.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let text = piece.trim_end_matches(|c: char| !c.is_alphanumeric());
+        if !text.is_empty() {
+            words.push(Word { text, comma, stop, cut: comma || stop || cut });
+            (comma, stop, cut, dot) = (false, false, false, false);
+        }
+        match piece.chars().last() {
+            Some(',') => comma = true,
+            Some(';' | '!' | '?') => stop = true,
+            Some(':' | '|') => cut = true,
+            // Not the one of "notas.txt".
+            Some('.') => dot = true,
+            Some(c) if c.is_whitespace() => stop |= dot,
+            _ => {}
+        }
+    }
+    words
+}
+
 /// Whether one of these verbs is in the request, and none of them after a "não".
 fn orders(asked: &str, verbs: &[&str]) -> bool {
-    let asked = low(asked);
-    let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"].contains(w));
-    let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at])).collect();
+    const NOT: [&str; 8] = ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"];
+    let asked = request(asked);
+    let words = words_of(&asked);
+    let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().rev().take_while(|word| !word.turns()).any(|word| NOT.contains(&word.text));
+    let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at].text)).collect();
     !said.is_empty() && !said.into_iter().any(leaves)
 }
 
@@ -1182,8 +1261,28 @@ const CHANGES: [&str; 53] = [
 ];
 const REWRITES: [&str; 10] = ["reescreve", "reescreva", "reescrever", "rewrite", "traduz", "traduza", "traduzir", "translate", "refaz", "refaca"];
 
-/// Whether the user asked for the whole text to be changed: what is after the verb says so, and names no piece.
-fn changes_all(asked: &str) -> bool {
+/// Whether the user wants the whole text to be changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wants {
+    No,
+    /// They speak of it with a "não" somewhere, and it may be either: they are asked, and nothing goes out before.
+    Unsure,
+    Yes,
+}
+
+fn wants_all(asked: &str) -> Wants {
+    let asked = request(asked);
+    let words = words_of(&asked);
+    let said: Vec<Wants> = (0..words.len()).filter(|at| is_of_all(&words, *at)).map(|at| wants(&words, at)).collect();
+    match said.first() {
+        Some(first) if said.iter().all(|one| one == first) => *first,
+        Some(_) => Wants::Unsure,
+        None => Wants::No,
+    }
+}
+
+/// Whether the word at `at` changes a text, and what is after it says the whole of it and names no piece.
+fn is_of_all(words: &[Word], at: usize) -> bool {
     const WHOLE: [&str; 13] = ["tudo", "todo", "inteiro", "all", "everything", "whole", "entire", "texto", "text", "documento", "document", "conteudo", "content"];
     const BESIDE: [&str; 26] = [
         "o", "esse", "este", "do", "no", "de", "desse", "deste", "nesse", "neste", "arquivo", "editor", "que", "esta", "tem", "escrito", "ai", "aqui", "la",
@@ -1191,18 +1290,53 @@ fn changes_all(asked: &str) -> bool {
     ];
     const ENDS: [&str; 15] = ["e", "por", "pelo", "pela", "com", "depois", "agora", "and", "with", "by", "then", "para", "pra", "to", "please"];
     const HOW: [&str; 6] = ["em", "mais", "como", "into", "in", "more"];
-    if !orders(asked, &CHANGES) {
+    if !CHANGES.contains(&words[at].text) {
         return false;
     }
-    low(asked).split([',', '.', ';', ':', '!', '?', '\n']).any(|clause| {
-        let words: Vec<&str> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        (0..words.len()).filter(|at| CHANGES.contains(&words[*at])).any(|at| {
-            let rewrites = REWRITES.contains(&words[at]);
-            let ends = |word: &&str| ENDS.contains(word) || rewrites && HOW.contains(word);
-            let what: Vec<&str> = words[at + 1..].iter().copied().take_while(|word| !ends(word)).collect();
-            what.iter().any(|word| WHOLE.contains(word)) && what.iter().all(|word| WHOLE.contains(word) || BESIDE.contains(word))
-        })
-    })
+    let rewrites = REWRITES.contains(&words[at].text);
+    let ends = |word: &Word| word.cut || ENDS.contains(&word.text) || rewrites && HOW.contains(&word.text);
+    let what: Vec<&str> = words[at + 1..].iter().take_while(|word| !ends(word)).map(|word| word.text).collect();
+    what.iter().any(|word| WHOLE.contains(word)) && what.iter().all(|word| WHOLE.contains(word) || BESIDE.contains(word))
+}
+
+/// The same for the verb at `at` alone. In doubt it is a question: a wrong one costs a touch, and not the text.
+fn wants(words: &[Word], at: usize) -> Wants {
+    const DENIES: [&str; 25] = [
+        "nao", "n", "nunca", "jamais", "nem", "sem", "nenhum", "nenhuma", "ninguem", "nada", "evita", "evite", "evitar", "proibido", "not", "don", "dont", "doesn", "didn", "won", "never", "without",
+        "nothing", "nobody", "none",
+    ];
+    // Between it and the verb, when it is of this verb and of nothing else.
+    const JOINS: [&str; 17] = [
+        "", "de", "e para", "e pra", "precisa", "quero", "quero mais", "quero que", "quero que voce", "vai", "pode", "deve", "t", "t want to", "t want you to", "t need to", "t you",
+    ];
+    // An order by its form. "Apague" and "apagar" are also what is not wanted: "não quero que apague".
+    const TELLS: [&str; 24] = [
+        "troca", "substitui", "apaga", "deleta", "exclui", "remove", "tira", "limpa", "corrige", "muda", "altera", "recorta", "reescreve", "traduz", "refaz", "erase", "delete", "clear", "replace", "change",
+        "rewrite", "translate", "correct", "fix",
+    ];
+    let denied = |i: &usize| DENIES.contains(&words[*i].text);
+    if let Some(near) = (0..at).rev().find(denied) {
+        let between: Vec<&str> = words[near + 1..at].iter().map(|word| word.text).collect();
+        if JOINS.contains(&between.join(" ").as_str()) && !words[near + 1..=at].iter().any(|word| word.cut) {
+            return Wants::No;
+        }
+    }
+    // "Apaga tudo, não, espera".
+    if (at..words.len()).filter(denied).any(|i| words.get(i + 1).is_none_or(|next| next.cut)) {
+        return Wants::Unsure;
+    }
+    if !(0..at).any(|i| denied(&i)) {
+        return Wants::Yes;
+    }
+    if !TELLS.contains(&words[at].text) {
+        return Wants::Unsure;
+    }
+    let began = (0..=at).rev().find(|i| words[*i].stop || words[*i].turns()).unwrap_or(0);
+    let Some(first) = (began..at).find(denied) else { return Wants::Yes };
+    // "Não precisa perguntar, apaga tudo", and not "não quero que você, por favor, apaga tudo".
+    let commas = words[first + 1..=at].iter().filter(|word| word.comma).count();
+    let that = words[first..at].iter().any(|word| matches!(word.text, "que" | "that"));
+    if words[at].comma && commas == 1 && !that { Wants::Yes } else { Wants::Unsure }
 }
 
 /// A name that shows it is a document. Hidden ones, and those without an ending, are not.
@@ -1594,7 +1728,7 @@ mod tests {
             "reescreve o texto mais formal", "traduz o texto para inglês", "reescreve tudo em inglês", "apaga o que está escrito aí no texto", "replace everything with oi",
             "erase all the text", "não salva, mas apaga tudo",
         ] {
-            assert!(changes_all(asked), "{asked}");
+            assert_eq!(wants_all(asked), Wants::Yes, "{asked}");
             assert_eq!(judge(App::Editor, "notas.txt", asked, &[keys("ctrl+a"), text("oi")]), Say::Go, "{asked}");
         }
         for asked in [
@@ -1602,7 +1736,7 @@ mod tests {
             "não apaga tudo", "escreve sem apagar o texto", "apaga oi e salva tudo", "troca todo oi por olá", "apaga o texto em negrito", "apaga o arquivo",
             "troca a palavra oi no texto inteiro", "copia o texto todo", "seleciona tudo", "adiciona oi no texto",
         ] {
-            assert!(!changes_all(asked), "{asked}");
+            assert_eq!(wants_all(asked), Wants::No, "{asked}");
             for select in ["ctrl+a", "ctrl+shift+a"] {
                 assert_eq!(judge(App::Editor, "notas.txt", asked, &[keys(select), text("oi")]), Say::Never(KEEPS_THE_TEXT), "{asked}: {select}");
             }
@@ -1610,6 +1744,145 @@ mod tests {
         assert_eq!(judge(App::Editor, "notas.txt", "escreve oi", &[keys("ctrl+a")]), Say::Never(KEEPS_THE_TEXT));
         for asked in ["copia o texto todo", "seleciona tudo"] {
             assert_eq!(judge(App::Editor, "notas.txt", asked, &[keys("ctrl+a")]), Say::Go, "{asked}");
+        }
+    }
+
+    /// What the review of the first rule found, and what was asked for: yes, a question, or no.
+    #[test]
+    fn a_no_in_the_request_makes_it_a_question_unless_the_order_is_clear() {
+        use Wants::{No, Unsure, Yes};
+        for (asked, wants) in [
+            ("apaga tudo", Yes),
+            // "Mas" for "mais", and "mas" that turns it.
+            ("não quero mas apagar tudo", Unsure),
+            ("não precisa mas apagar tudo", Unsure),
+            ("não é para mas apagar tudo", Unsure),
+            ("não quero mas que apague tudo", Unsure),
+            ("não quero mas apaga tudo", Unsure),
+            ("não salva mas apaga tudo", Unsure),
+            ("não salva, mas apaga tudo", Yes),
+            ("não quero que você salve, mas apaga tudo", Yes),
+            ("não salva, mas não fecha, mas apaga tudo", Yes),
+            ("don't save, but erase everything", Yes),
+            ("não salva, mas espera, mas não apaga tudo", No),
+            ("não quero que você salve, mas nem pense em apagar tudo", Unsure),
+            // Another order, by the form of the verb and what stands before it.
+            ("não precisa me perguntar, apaga tudo", Yes),
+            ("não precisa salvar, apaga tudo", Yes),
+            ("não é para perguntar nada, apaga tudo", Yes),
+            ("não precisa perguntar nem salvar, apaga tudo", Yes),
+            ("não quero erro nenhum, corrige o texto todo", Yes),
+            ("não quero mais esse texto, apaga tudo", Yes),
+            ("não gostei, apaga tudo", Yes),
+            ("não quero isso, apaga tudo", Yes),
+            ("não precisa abrir o notas.txt. Apaga tudo", Yes),
+            ("Não! Apaga tudo", Yes),
+            ("don't save, erase everything", Yes),
+            ("apaga tudo, mas não salva", Yes),
+            ("apague tudo e não salva", Yes),
+            ("não precisa, quero apagar tudo depois", Unsure),
+            ("não precisa me perguntar apaga tudo", Unsure),
+            ("não precisa perguntar pode apagar tudo", Unsure),
+            ("não precisa perguntar e apaga tudo", Unsure),
+            ("não precisa perguntar: apaga tudo", Unsure),
+            ("não precisa perguntar, pode apagar tudo", Unsure),
+            ("não precisa perguntar, você pode apagar tudo", Unsure),
+            ("não precisa salvar, só apagar tudo", Unsure),
+            ("não precisa me perguntar, apague tudo", Unsure),
+            ("problema nenhum, pode apagar tudo", Unsure),
+            ("não quero que você me pergunte, apaga tudo", Unsure),
+            // These went through, and nobody was asked.
+            ("não quero que você, por favor, apague tudo", Unsure),
+            ("não quero que você, por favor, apaga tudo", Unsure),
+            ("não quero que você, de jeito nenhum, apague tudo", Unsure),
+            ("não quero, de forma alguma, que você apague tudo", Unsure),
+            ("não quero, de forma nenhuma, apaga tudo", Unsure),
+            ("de forma nenhuma apague tudo", No),
+            ("não pedi para você apagar tudo", Unsure),
+            ("não estou pedindo para apagar tudo", Unsure),
+            ("não há necessidade de apagar tudo", Unsure),
+            ("não deixe que o Dive apague tudo", Unsure),
+            ("ninguém mandou apagar tudo", Unsure),
+            ("nem pense em apagar tudo", Unsure),
+            ("não salva o arquivo agora nem apaga tudo", No),
+            ("jamais apague tudo", No),
+            ("n apaga tudo", No),
+            ("evita apagar tudo", No),
+            ("nada de apagar tudo", No),
+            ("I don't want you to erase everything", No),
+            ("you don't need to erase everything", No),
+            ("I don't want you to, please, erase everything", Unsure),
+            ("apaga tudo, não, espera", Unsure),
+            ("não apaga tudo, mas troca tudo por oi", Unsure),
+            // No other verb is in between.
+            ("não quero que você apague tudo", No),
+            ("não quero apagar tudo", No),
+            ("não quero mais apagar tudo", No),
+            ("não é pra apaga tudo", No),
+            ("não vai apagar tudo", No),
+            ("nunca apague tudo", No),
+            ("não quero que apague o título, só o parágrafo", No),
+            // A line that ends keeps the words apart.
+            ("escreve oi\nnão apaga tudo", No),
+            ("não quero que você\napaga tudo", Unsure),
+            ("apaga tudo\nescreve oi", Yes),
+        ] {
+            assert_eq!(wants_all(asked), wants, "{asked}");
+            let on = |ops: &[DiveInputOp]| judge(App::Editor, "\u{2022} notas.txt", asked, ops);
+            for ops in [vec![keys("ctrl+a")], vec![keys("ctrl+a"), text("oi")], vec![keys("ctrl+a"), keys("Delete")]] {
+                match wants {
+                    Yes => assert_eq!(on(&ops), Say::Go, "{asked}"),
+                    Unsure => assert_eq!(asks(&on(&ops)), "Você quer que eu apague ou troque o texto todo de «notas.txt»?", "{asked}"),
+                    No => assert_eq!(on(&ops), Say::Never(KEEPS_THE_TEXT), "{asked}"),
+                }
+            }
+        }
+        // The question is for the text alone.
+        for more in [press(LEFT, 1), keys("ctrl+s"), keys("ctrl+w")] {
+            assert_eq!(judge(App::Editor, "notas.txt", "não quero mas apagar tudo", &[keys("ctrl+a"), text("oi"), more]), Say::Never(KEEPS_THE_TEXT));
+        }
+        // For what else is asked, only the "mas" has to come after a comma.
+        for (asked, saves) in [
+            ("não quero mas salvar", false), ("não apaga mas salva", false), ("não apaga, mas salva", true), ("apaga tudo, mas não salva", false), ("não quero que apague, quero que salve", true),
+            ("escreve oi\nnão salva", false), ("escreve oi e salva", true),
+        ] {
+            assert_eq!(asks_to_save(asked), saves, "{asked}");
+        }
+    }
+
+    #[test]
+    fn the_yes_to_change_a_whole_text_is_for_the_next_thing_that_writes_there() {
+        const ASKED: &str = "não quero mas apagar tudo";
+        let front = |title: &str| WmWindow { id: "1".into(), title: title.into(), ..WmWindow::default() };
+        let select = || vec![keys("ctrl+a")];
+        // What goes out for `ops`, after `before`. An Escape is a "-".
+        let out = |title: &str, before: &Typed, ops: Vec<DiveInputOp>| {
+            let kept = keeps(title, true, ops, ASKED, &before.of(&front(title)));
+            kept.iter().map(|op| if matches!(op, DiveInputOp::KeyCombo { keys } if keys == &["Escape"]) { "-" } else { "x" }).collect::<String>()
+        };
+        assert_eq!(out(NOTES, &Typed::default(), select()), "x");
+        assert_eq!(out(NOTES, &Typed::default(), vec![keys("ctrl+a"), text("oi"), text("tudo")]), "xxx", "in one batch: after the first one nothing is selected");
+        assert_eq!(out(NOTES, &Typed::default(), vec![keys("ctrl+a"), text("oi"), keys("shift+Left"), keys("Delete")]), "xxx-x", "the yes was for the first one");
+        assert_eq!(out(NOTES, &Typed::default(), vec![text("oi")]), "-x", "nobody said yes");
+        let picked = Typed::default().in_the_editor(&front(NOTES), &select(), 7);
+        let picked = Typed { window: "1".into(), ..picked };
+        assert_eq!((out(NOTES, &picked, vec![text("oi")]), out(NOTES, &picked, vec![keys("Delete")])), ("x".into(), "x".into()));
+        // Nobody is asked twice about the same.
+        assert_eq!(super::judge(App::Editor, NOTES, ASKED, "", &picked, &select()), Say::Go);
+        // Written once, another request or a stop, another text, the mark of what changed there, another window.
+        let mut away = picked.clone();
+        away.window_changed();
+        for (what, before, title) in [
+            ("written", Typed { window: "1".into(), ..picked.clone().in_the_editor(&front(NOTES), &[text("oi")], 7) }, NOTES),
+            ("moved", Typed { window: "1".into(), ..picked.clone().in_the_editor(&front(NOTES), &[keys("Down")], 7) }, NOTES),
+            ("a stop", picked.clone().during(8), NOTES),
+            ("another text", picked.clone(), "outro.txt"),
+            ("it changed", picked.clone(), "\u{2022} notas.txt"),
+            ("another window", Typed { window: "2".into(), ..picked.clone() }, NOTES),
+            ("away and back", away, NOTES),
+        ] {
+            assert_eq!(out(title, &before, vec![keys("Delete")]), "-x", "{what}");
+            assert!(matches!(super::judge(App::Editor, title, ASKED, "", &before.of(&front(title)), &select()), Say::Ask(_)), "{what}: it is asked about again");
         }
     }
 
