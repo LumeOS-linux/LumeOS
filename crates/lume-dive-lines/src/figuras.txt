@@ -126,8 +126,7 @@ oval gray5 72 16 6 11
 = peixe, fish ; 1.7 ; orange4
 round 2 40,20! 52,-2 72,10!
 round 1 100,50! 82,22 54,12 24,42! 0,4! 8,50 0,98! 24,58! 54,88 82,78
-oval white/gray5 76 32 10 17
-oval gray5 80 38 4 7
+oval gray5 76 35 7 13
 
 = gato, cat, cats ; 1 ; pink3
 round 1 8,0! 32,18! 50,14 68,18! 92,0! 98,56 82,90 50,100 18,90 2,56

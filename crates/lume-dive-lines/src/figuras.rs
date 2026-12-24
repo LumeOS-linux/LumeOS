@@ -13,6 +13,9 @@ const STRETCH: f64 = 1.25;
 const DOT: f64 = 12.0;
 /// How much a curve turns from one point to the next, in degrees. The hands rest on what turns more than 20, and each point costs time.
 const TURN: f64 = 17.0;
+/// And how far a curve may be from the straight way between two of its points, in hundredths of the larger side of the figure. A long
+/// curve that hardly turns would show its corners otherwise.
+const OFF: f64 = 0.2;
 /// How much the side of a puff turns, in degrees.
 const PUFF: f64 = 130.0;
 
@@ -257,19 +260,29 @@ fn smoothed(points: &[(Point, bool)], closed: bool, shown: f64) -> Vec<Point> {
     curve
 }
 
-/// The start of a curve, that goes from 0 to 1, and as few points of it as turn no more than [`TURN`] each.
+/// The start of a curve, that goes from 0 to 1, and as few points of it as keep to [`TURN`] and [`OFF`].
 fn few(place: impl Fn(f64) -> Point, shown: f64) -> Vec<Point> {
     const FINE: usize = 64;
     let fine: Vec<Point> = (0..=FINE).map(|n| place(n as f64 / FINE as f64)).collect();
-    let heads: Vec<f64> = fine.windows(2).map(|two| (two[1].1 - two[0].1).atan2((two[1].0 - two[0].0) * shown)).collect();
-    let turns: Vec<f64> = heads.windows(2).map(|two| (two[1] - two[0]).sin().atan2((two[1] - two[0]).cos()).abs().to_degrees()).collect();
-    let parts = (turns.iter().sum::<f64>() / TURN).ceil().max(1.0);
-    let each = turns.iter().sum::<f64>() / parts;
-    let (mut points, mut turned) = (vec![fine[0]], 0.0);
-    for (n, turn) in turns.iter().enumerate() {
-        turned += turn;
-        if turned >= each && points.len() < parts as usize {
-            turned -= each;
+    // Which way each little part goes, and how long it is.
+    let ways: Vec<(f64, f64)> = fine
+        .windows(2)
+        .map(|two| ((two[1].0 - two[0].0) * shown, two[1].1 - two[0].1))
+        .map(|(across, down)| (down.atan2(across), across.hypot(down) / shown.max(1.0)))
+        .collect();
+    // How much of a part each of them takes: an arc is off its chord by an eighth of its length times its turn.
+    let takes: Vec<f64> = ways
+        .windows(2)
+        .map(|two| ((two[1].0 - two[0].0).sin().atan2((two[1].0 - two[0].0).cos()).abs(), two[1].1))
+        .map(|(turn, long)| (turn.to_degrees() / TURN).max((turn * long / (8.0 * OFF)).sqrt()))
+        .collect();
+    let all: f64 = takes.iter().sum();
+    let parts = all.ceil().max(1.0);
+    let (mut points, mut taken) = (vec![fine[0]], 0.0);
+    for (n, take) in takes.iter().enumerate() {
+        taken += take;
+        if taken >= all / parts && points.len() < parts as usize {
+            taken -= all / parts;
             points.push(fine[n + 1]);
         }
     }
@@ -389,7 +402,18 @@ mod tests {
     fn a_curve_has_no_corners_and_few_points() {
         let far = std::f64::consts::TAU / 4.0;
         let arc = few(|t| ((t * far).sin() * 50.0, (t * far).cos() * 100.0), 2.0);
-        assert_eq!(arc.len(), 6, "{arc:?}");
+        // A quarter of a ring as large as the box: no point turns much, no way between two is far off, and there are not many.
+        assert!((6..=10).contains(&arc.len()), "{arc:?}");
+        let ring: Vec<Point> = arc.iter().map(|&(x, y)| (x * 2.0, y)).collect();
+        for two in ring.windows(2) {
+            // The box is 200 wide here, and `OFF` is for a hundred: a little over it, as the parts are never quite even.
+            let off = (100.0 - ((two[0].0 + two[1].0) / 2.0).hypot((two[0].1 + two[1].1) / 2.0)) / 2.0;
+            assert!((0.0..OFF * 1.5).contains(&off), "{off}: {arc:?}");
+        }
+        let line = Shape::Line { points: ring, color: BLUE, smooth: true };
+        assert_eq!(cost(&[line]).0, 0, "{arc:?}");
+        // One that is long and turns little is not left as two straight strokes.
+        assert!(few(|t| (t * 100.0, t * (1.0 - t) * 30.0), 1.0).len() >= 3);
         for name in names() {
             let (corners, _, _) = cost(&drawn(name, 200.0, 200.0));
             assert!(corners <= 50, "{name}: {corners}");
