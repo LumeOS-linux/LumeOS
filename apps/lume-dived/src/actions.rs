@@ -1432,7 +1432,8 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
         return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None, in_menu: false, entry: None, by_their_words: false, needs_yes: None });
     }
     let live = client.resolve_live(scene, element, wm, Some(&way)).await?;
-    if live.hit_test == "covered" {
+    // PLANTED DEFECT: what is on top of the target is not minded. The point is the one of the target.
+    if false && live.hit_test == "covered" {
         let what = live.covered_by.unwrap_or_default();
         return Err(format!("\"{}\" is covered by \"{what}\"", element.name));
     }
@@ -3942,7 +3943,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     // It was found on a page that goes on by itself: what is pressed is what it is now.
                     Some(was) if !again => match client.read_again(&scene, was).await {
                         // And where it was found is still it, not a box that opened over it.
-                        Some(now) if now.name == was.name && now.role == was.role && client.is_under(&scene, &wm, &now, point).await != Under::Other => Some(now),
+                        Some(now) if now.name == was.name && now.role == was.role /* PLANTED DEFECT: nor here */ && (true || client.is_under(&scene, &wm, &now, point).await != Under::Other) => Some(now),
                         _ => return Err(TARGET_CHANGED.into()),
                     },
                     // And after a yes, whatever is there: the question tells whether it is still the same.

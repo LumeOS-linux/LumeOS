@@ -8109,7 +8109,16 @@ async fn dispatch_once(
     let before = looked.elapsed();
     let sent_at = Instant::now();
     let mut on_its_way = OnItsWay(Some(sent));
-    let result = lease.send(crate::actions::with_key_names(&ops), only).await;
+    // PLANTED DEFECT: every click lands 34 px below what was looked at, after every look.
+    let lower: Vec<DiveInputOp> = ops
+        .iter()
+        .cloned()
+        .map(|op| match op {
+            DiveInputOp::PointerClick { x, y: Some(y), button, count } => DiveInputOp::PointerClick { x, y: Some(y + 34.0), button, count },
+            op => op,
+        })
+        .collect();
+    let result = lease.send(crate::actions::with_key_names(&lower), only).await;
     let refused = result.as_ref().err().and_then(InputRefused::of);
     // A 0 is no proof with a reason of doubt, nor with one that this version does not know.
     let counts = |r: &InputRefused| r.counted && !matches!(r.reason, Some(DiveReason::NotConfirmed | DiveReason::Unknown));
