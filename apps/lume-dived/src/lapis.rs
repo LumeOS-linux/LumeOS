@@ -630,6 +630,43 @@ mod tests {
         assert_eq!(ops(&seen).len(), sent);
     }
 
+    /// Nothing goes out after a stop, not even to tidy up: the line stays open in the app, and the next drawing must not go on with it.
+    #[tokio::test]
+    async fn a_drawing_after_a_stop_in_a_polygon_closes_what_was_left_open_first() {
+        let (shared, seen, mut lapis) = taken("open-line").await;
+        let clicks = |from: usize| told(&seen, from).iter().filter(|what| what.starts_with("click")).count();
+        let round = (0..24).map(|i| f64::from(i) * std::f64::consts::TAU / 24.0).map(|a| (500.0 + 200.0 * a.cos(), 300.0 + 200.0 * a.sin())).collect();
+        let round = Shape::Polygon { points: round, paint: BLUE };
+        // So that all that is chosen is chosen, and what is stopped is in the middle of its corners.
+        daemon::as_task(&shared, lapis.draw(&shared, &round, &AREA)).await.unwrap();
+        let before = ops(&seen).len();
+        daemon::as_task(&shared, async {
+            tokio::select! {
+                biased;
+                () = async { while clicks(before) == 0 { tokio::task::yield_now().await } } => {}
+                _ = lapis.draw(&shared, &round, &AREA) => panic!("it was over before"),
+            }
+        })
+        .await;
+        drop(lapis);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let next = ops(&seen).len();
+        assert!((1..24).contains(&clicks(before)), "the line is open: {}", clicks(before));
+
+        let sees = Arc::clone(&seen);
+        daemon::as_task(&shared, async {
+            let scene = crate::actions::refresh_scene(&shared, "test").await;
+            let mut lapis = Lapis::seen_by(&shared, scene, Eyes::Told(Box::new(move |sign| board(&sees, sign)))).await.expect("it is known");
+            lapis.ready(&shared).await.unwrap();
+            lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.unwrap();
+        })
+        .await;
+        let sent = told(&seen, next);
+        assert_eq!(sent[..2], ["escape", "r"], "the line is closed before anything else: {sent:?}");
+        assert_eq!(sent.iter().filter(|what| *what == "q").count(), 0, "the tools stay already: {sent:?}");
+        assert_eq!(sent[sent.len() - 4..], ["to 300.0 300.0", "down", "to 380.0 360.0", "up"]);
+    }
+
     #[test]
     fn points_that_are_one_place_for_the_app_are_left_out_only_when_the_way_stays() {
         let line = |points: &[(f64, f64)]| thin(points, 9.0, false);
