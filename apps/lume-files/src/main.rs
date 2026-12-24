@@ -4891,7 +4891,7 @@ impl App {
     /// What the bar has for the title and what is after it, up to the window's
     /// buttons.
     fn bar_room(&self) -> f32 {
-        self.window_buttons_x() - lume_ui::shell::window::title_at(NAV_W) - TITLE_CLEAR
+        self.window_buttons_x() - lume_ui::shell::window::title_at(NAV_W) - title_clear()
     }
 
     fn bar_fit(&self) -> BarFit {
@@ -4984,9 +4984,6 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        // As far from a title that is cut as it is to be.
-        let clear = if fit.more { TITLE_CLEAR - lume_ui::tokens::now().window.gap } else { 0.0 };
-        let tools = widget::container(tools).padding([0.0, 0.0, 0.0, clear]);
         let bar = bar.nav(nav);
         if fit.more { bar.title(self.bar_title()).end(tools).view() } else { bar.tabs(tools).view() }
     }
@@ -5028,13 +5025,16 @@ const VIEWS_W: f32 = 102.0;
 const NAV_GAP: f32 = 2.0;
 const NAV_W: f32 = 2.0 * BAR_GLYPH + NAV_GAP;
 const SEARCH_MIN_W: f32 = 96.0;
-/// From the end of the title to what is after it, and what a long one keeps of
-/// itself before that gives way.
-const TITLE_CLEAR: f32 = 12.0;
+/// What a long title keeps of itself before what is after it gives way.
 const TITLE_MIN_W: f32 = 60.0;
 /// What an open field has at least, to read what is typed: for it the rest
 /// gives way.
 const SEARCH_OPEN_W: f32 = 160.0;
+
+/// From the end of the title to what is after it, as the bar cuts it.
+fn title_clear() -> f32 {
+    lume_ui::tokens::now().window.title_end
+}
 
 /// What the new look's bar has after the title. It gives way in this order: the
 /// field narrows, the title shortens, the field is a button, and the views go
@@ -5085,7 +5085,7 @@ impl BarFit {
             }
         }
         // With no title there is nothing to be clear of.
-        Self { title: false, views: false, more: false, search: Some(room + TITLE_CLEAR) }
+        Self { title: false, views: false, more: false, search: Some(room + title_clear()) }
     }
 
     /// How wide all of it is, the search being `search`.
