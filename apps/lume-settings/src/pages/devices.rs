@@ -1052,6 +1052,14 @@ impl Page {
         })
     }
 
+    /// `button`, which needs Bluetooth, with a tip that says why it is off. One that is `busy` says so by itself.
+    fn why_off<'a>(&self, button: Element<'a, Msg>, busy: bool, look: &Look) -> Element<'a, Msg> {
+        match self.no_bluetooth().filter(|_| !busy) {
+            Some(why) => focus::tip(button, why, look.palette),
+            None => button,
+        }
+    }
+
     /// Why no earbuds can be on this computer, in the new look.
     fn no_bluetooth(&self) -> Option<&'static str> {
         match self.buds.bluetooth {
@@ -1124,10 +1132,12 @@ impl Page {
             .spacing(2)
             .width(Length::Fill)
             .into(),
-            small_button(locate_label, (!self.buds.locating && self.buds_known()).then_some(Msg::BudsLocate), look),
-            text_button(bring_label)
-                .filled()
-                .view((!self.buds.bringing && self.buds_known()).then_some(Msg::BudsBringHere), look),
+            self.why_off(small_button(locate_label, (!self.buds.locating && self.buds_known()).then_some(Msg::BudsLocate), look), self.buds.locating, look),
+            self.why_off(
+                text_button(bring_label).filled().view((!self.buds.bringing && self.buds_known()).then_some(Msg::BudsBringHere), look),
+                self.buds.bringing,
+                look,
+            ),
         ])
         .spacing(8)
         .align_y(Alignment::Center)
@@ -2726,6 +2736,60 @@ mod tests {
         page.buds.found = found("Galaxy S22 Ultra of the living room", 1010);
         page.now = at(1200);
         assert_eq!(page.whereabouts().as_deref(), Some("Last seen on Galaxy S22 Ultra of…, 3 min ago").filter(|_| nevoa()));
+    }
+
+    /// Whether something opens over `of` once the pointer has rested on it.
+    fn opens_a_tip(mut of: Element<'_, Msg>) -> bool {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, renderer::Headless, widget::Tree};
+        use cosmic::iced::{Event, mouse, window};
+        let _letters = crate::harness::letters();
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
+        let room = Size::new(400.0, 200.0);
+        let view = Rectangle::with_size(room);
+        let mut tree = Tree::new(&of);
+        let node = of.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, room));
+        let at = Rectangle::with_size(node.size()).center();
+        let mut messages = Vec::new();
+        let waits = Duration::from_millis(u64::from(tokens::now().tip.delay_ms) + 50);
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: at });
+        for later in [false, true] {
+            if later {
+                std::thread::sleep(waits);
+            }
+            let event = if later { Event::Window(window::Event::RedrawRequested(Instant::now())) } else { moved.clone() };
+            let mut shell = Shell::new(&mut messages);
+            let cursor = mouse::Cursor::Available(at);
+            of.as_widget_mut().update(&mut tree, &event, Layout::new(&node), cursor, &renderer, &mut clipboard::Null, &mut shell, &view);
+        }
+        of.as_widget_mut().overlay(&mut tree, Layout::new(&node), &renderer, &view, Vector::new(0.0, 0.0)).is_some()
+    }
+
+    #[test]
+    fn a_button_that_is_off_for_bluetooth_says_why_under_the_pointer() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-why-{}", std::process::id()));
+        let ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        for (bluetooth, busy, tip) in [
+            (Bluetooth::Off, false, true),
+            (Bluetooth::NoAdapter, false, true),
+            (Bluetooth::Silent, false, true),
+            (Bluetooth::Off, true, false),
+            (Bluetooth::On, false, false),
+            (Bluetooth::Unread, false, false),
+        ] {
+            page.buds = buds::State { bluetooth, ..Default::default() };
+            let locate = small_button("Locate", None, &ctx.look);
+            let bring = text_button("Bring Earbuds Here").filled().view(None, &ctx.look);
+            for (name, button) in [("Locate", locate), ("Bring", bring)] {
+                assert_eq!(opens_a_tip(page.why_off(button, busy, &ctx.look)), tip && nevoa(), "{name}, {bluetooth:?}, {busy}");
+            }
+        }
     }
 
     #[test]
