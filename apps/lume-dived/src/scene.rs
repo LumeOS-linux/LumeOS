@@ -2910,7 +2910,7 @@ pub(crate) mod tests {
     async fn the_address_of_a_page_is_read_in_chromium_and_in_firefox() {
         for (known_as, expected) in [("URI", Some("http://app.test/a")), ("DocURL", Some("http://app.test/a")), ("Other", None)] {
             // Two ends of a private socket: no bus of the session is involved.
-            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
             let guid = zbus::Guid::generate();
             let app = zbus::connection::Builder::unix_stream(theirs).server(guid).unwrap().p2p();
             let app = app.serve_at("/page", Page(known_as)).unwrap().build();

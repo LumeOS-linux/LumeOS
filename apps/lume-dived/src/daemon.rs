@@ -67,7 +67,7 @@ use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
-use crate::brake::{ANOTHER_PICTURE, Action, Brake, HeldLease, Loan};
+use crate::brake::{ANOTHER_PICTURE, Action, Admitted, Brake, HeldLease, Loan};
 use crate::confirm::{self, ASKING, Subject, Try, Yes};
 use crate::peer::Peer;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
@@ -2242,14 +2242,14 @@ fn spawn_overlay_sweeper(shared: Arc<Mutex<SharedState>>) {
 }
 
 /// The process on the other end, if it is the user's, and for a model the turn it acts in.
-fn same_uid_peer(stream: &UnixStream) -> Option<(Peer, Option<u64>, Option<i32>)> {
+fn same_uid_peer(stream: &UnixStream) -> Option<(Peer, Option<u64>)> {
     let cred = stream.peer_cred().ok()?;
     if cred.uid() != current_uid() {
         return None;
     }
     let peer = Peer::of(cred.pid());
     let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok()).filter(|_| peer == Peer::Model);
-    Some((peer, pid.and_then(crate::peer::turn_of), cred.pid()))
+    Some((peer, pid.and_then(crate::peer::turn_of)))
 }
 
 pub(crate) fn current_uid() -> u32 {
@@ -2377,7 +2377,7 @@ async fn reading_ahead(
 }
 
 async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> io::Result<()> {
-    let Some((peer, turn, pid)) = same_uid_peer(&stream) else {
+    let Some((peer, turn)) = same_uid_peer(&stream) else {
         log::warn!("Rejected lume-dive IPC client with mismatched UID");
         return Ok(());
     };
@@ -2386,6 +2386,8 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
 
 /// Answers `peer`, which is a model of the turn `turn` if there is one.
 async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, turn: Option<u64>) -> io::Result<()> {
+    // Of the two HUDs that there may be, only the one that shows a question answers it.
+    let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     // What the client sent while its last request was carried out.
