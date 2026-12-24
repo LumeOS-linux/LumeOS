@@ -174,12 +174,13 @@ pub enum Seen {
 }
 
 /// Why what was to unlock the phone did not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// It was typed, and the phone is locked.
     Wrong,
-    /// It was not typed: the phone did not ask for it, or not for what can be typed.
-    NotAsked,
+    /// It was not typed: the phone did not ask for it, or not for what can be
+    /// typed. With the name of the window that was there instead, or none.
+    NotAsked(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +200,12 @@ impl Video {
             }
         }
     }
+}
+
+/// Of a window there: it is shown and logged, so only what a name is made of.
+fn name(said: &[u8]) -> String {
+    let of_a_name = |c: &char| c.is_ascii_alphanumeric() || "._-/:$".contains(*c);
+    String::from_utf8_lossy(said).chars().filter(of_a_name).take(200).collect()
 }
 
 /// `None` for something newer than us.
@@ -228,7 +235,8 @@ fn parse(mut message: Vec<u8>) -> io::Result<Option<Seen>> {
             1 => Panel::Dark,
             _ => Panel::Kept,
         })),
-        Some(5) => Some(Seen::StillLocked(if word(0)? == 1 { Refusal::Wrong } else { Refusal::NotAsked })),
+        Some(5) if word(0)? == 1 => Some(Seen::StillLocked(Refusal::Wrong)),
+        Some(5) => Some(Seen::StillLocked(Refusal::NotAsked(name(&data[3..])))),
         _ => None,
     })
 }
@@ -670,6 +678,16 @@ mod tests {
         println!("PICTURES {pictures}, of them whole {keys}, {size:?}, {} bytes", all.len());
         std::fs::write(out, all).unwrap();
         assert!(keys > 0 && size.is_some());
+    }
+
+    #[test]
+    fn what_was_in_the_way_of_the_lock_is_named() {
+        let status = |words: &[u8]| parse([&(1u64 << 61).to_be_bytes()[..], words].concat()).unwrap();
+        assert_eq!(status(&[5, 0, 1]), Some(Seen::StillLocked(Refusal::Wrong)));
+        let not_asked = |name: &str| Some(Seen::StillLocked(Refusal::NotAsked(name.into())));
+        assert_eq!(status(&[5, 0, 2]), not_asked(""));
+        assert_eq!(status(b"\x05\0\x02Sub Keyguard\n\xff"), not_asked("SubKeyguard"));
+        assert!(parse([&(1u64 << 61).to_be_bytes()[..], &[5, 0]].concat()).is_err());
     }
 
     #[test]

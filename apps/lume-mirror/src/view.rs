@@ -99,6 +99,8 @@ pub enum Unlock {
 pub struct Lock<'a> {
     pub typed: &'a str,
     pub unlock: Unlock,
+    /// The window the phone had in front, where it did not take any.
+    pub front: &'a str,
 }
 
 impl Lock<'_> {
@@ -144,6 +146,10 @@ impl Notice {
                     Unlock::Asks => format!("Type the PIN or password of your {phone}, or unlock it there."),
                     Unlock::Tries => format!("Unlocking your {phone}…"),
                     Unlock::Wrong => "Not unlocked. Check the PIN or password. After many tries, wait.".into(),
+                    // To be read out to who can do something about it.
+                    Unlock::NotAsked if !who.lock.front.is_empty() => {
+                        format!("Not typed. On the phone's screen: {}", window(who.lock.front))
+                    }
                     Unlock::NotAsked => format!("Your {phone} did not take it. Unlock it there."),
                     Unlock::Away => format!("Your {phone} did not answer. Unlock it there."),
                 },
@@ -169,6 +175,13 @@ impl Notice {
             Notice::Locked => vec![button("Unlock", true, Press::Unlock), button("Disconnect", false, Press::Disconnect)],
         }
     }
+}
+
+/// The end of a window's name, which says which it is: an app's begins with
+/// the app's. All of it is in the log.
+fn window(name: &str) -> String {
+    let last = name.rsplit(['/', '.']).next().unwrap_or(name);
+    short(last, 26)
 }
 
 /// Its name and its model; of two that have the same, how its serial ends,

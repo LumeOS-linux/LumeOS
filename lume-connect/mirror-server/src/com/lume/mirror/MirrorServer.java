@@ -110,7 +110,8 @@ public final class MirrorServer {
     private static final int STATUS_SIZE = 2;
     private static final int STATUS_CODEC = 3;
     private static final int STATUS_PANEL = 4;
-    /** 1: it was typed and was not it. 2: it was not typed. */
+    /** 1: it was typed and was not it. 2: it was not typed; the name of the window that is in the
+     * way of it comes after, where there is one. */
     private static final int STATUS_STILL_LOCKED = 5;
 
     /** How long the PC may take to connect. */
@@ -613,6 +614,7 @@ public final class MirrorServer {
             }
             isTrying = true;
             still = 0;
+            inTheWay = "";
             Thread it = new Thread(() -> {
                 int is = 2;
                 try {
@@ -664,7 +666,10 @@ public final class MirrorServer {
             int now = still;
             if (now == 0) return;
             still = 0;
-            out.sendStatus(STATUS_STILL_LOCKED, now);
+            byte[] name = now == 2 ? inTheWay.getBytes(StandardCharsets.UTF_8) : new byte[0];
+            ByteBuffer b = ByteBuffer.allocate(3 + name.length);
+            b.put((byte) STATUS_STILL_LOCKED).putShort((short) now).put(name).flip();
+            out.send(FLAG_STATUS, b);
         }
 
         /** 0 when it is unlocked. */
@@ -713,6 +718,7 @@ public final class MirrorServer {
         private static int refused() {
             if (!isLocked()) return 0;
             System.err.println("lume-mirror-server: not unlocked: in front is " + front);
+            if (!LOCKS.contains(front)) inTheWay = front.length() > 200 ? front.substring(0, 200) : front;
             return 2;
         }
 
@@ -735,6 +741,8 @@ public final class MirrorServer {
 
         /** The name of the window that had the keys, when it was looked at last. */
         private static volatile String front = "";
+        /** That name, when it is why nothing was typed. */
+        private static volatile String inTheWay = "";
 
         /** Whether the keys are the lock's, by the name of the window that has them. */
         private static boolean isLockFocused() {

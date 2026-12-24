@@ -336,9 +336,9 @@ mod tests {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let mut paints = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
         let window = Rectangle::with_size(Size::new(265.0, 552.0));
-        for (dark, typed, unlock) in [(true, "2468", Unlock::Asks), (false, "", Unlock::Wrong)] {
+        for (dark, typed, unlock, front) in [(true, "", Unlock::NotAsked, "SubScreenKeyguard"), (false, "", Unlock::Wrong, "")] {
             let look = Palette::new(dark, Color::from_rgb8(0xAB, 0xB1, 0xFF), 1.0);
-            let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[], lock: view::Lock { typed, unlock } };
+            let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[], lock: view::Lock { typed, unlock, front } };
             let mut all = notice(Notice::Locked, who, &look, 1.0, Duration::ZERO, |_| 0, |_| 1);
             let mut tree = Tree::new(&all);
             tree.diff(&mut all);
@@ -402,7 +402,10 @@ mod tests {
             in_two_lines(notice, who);
         }
         for unlock in [Unlock::Tries, Unlock::Wrong, Unlock::NotAsked, Unlock::Away] {
-            in_two_lines(Notice::Locked, Who { lock: view::Lock { typed: "", unlock }, ..who });
+            in_two_lines(Notice::Locked, Who { lock: view::Lock { unlock, ..Default::default() }, ..who });
+        }
+        for front in ["SubScreenKeyguard", "com.sec.android.app/com.sec.android.app.camera.SecureCameraActivity"] {
+            in_two_lines(Notice::Locked, Who { lock: view::Lock { unlock: Unlock::NotAsked, front, typed: "" }, ..who });
         }
     }
 

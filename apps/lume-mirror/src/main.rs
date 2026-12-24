@@ -312,6 +312,8 @@ struct App {
     is_kept: bool,
     typed: Secret,
     unlock: Unlock,
+    /// What the phone had in front when it did not take it.
+    front: String,
     /// How often it was tried.
     unlocks: u64,
     /// Whose lock it is: what was typed is for no other phone.
@@ -340,7 +342,7 @@ impl App {
 
     /// Sends what was typed, once. It is kept nowhere.
     fn unlock(&mut self) -> Task<Message> {
-        let lock = Lock { typed: &self.typed.0, unlock: self.unlock };
+        let lock = Lock { typed: &self.typed.0, unlock: self.unlock, front: "" };
         if self.phase != Phase::Notice(Notice::Locked) || !lock.can_unlock() {
             return Task::none();
         }
@@ -689,10 +691,12 @@ impl App {
                 }
                 self.go(Phase::Notice(Notice::Locked))
             }
-            session::Event::StillLocked(why) => self.still_locked(match why {
-                Refusal::Wrong => Unlock::Wrong,
-                Refusal::NotAsked => Unlock::NotAsked,
-            }),
+            session::Event::StillLocked(Refusal::Wrong) => self.still_locked(Unlock::Wrong),
+            session::Event::StillLocked(Refusal::NotAsked(front)) => {
+                log::warn!("not typed: in front on the phone is {front:?}");
+                self.front = front;
+                self.still_locked(Unlock::NotAsked)
+            }
             // Its picture comes next.
             session::Event::Locked(false) => Task::none(),
             session::Event::Size(w, h) if is_same_shape(self.shape, (w, h)) => Task::none(),
@@ -928,6 +932,7 @@ impl cosmic::Application for App {
             keys_down: HashSet::new(),
             typed: Secret::default(),
             unlock: Unlock::Asks,
+            front: String::new(),
             unlocks: 0,
             phone: None,
             hushed: None,
@@ -1112,7 +1117,7 @@ impl cosmic::Application for App {
         self.declare_glass();
         let time = self.connecting_since.elapsed();
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
-        let lock = Lock { typed: &self.typed.0, unlock: self.unlock };
+        let lock = Lock { typed: &self.typed.0, unlock: self.unlock, front: &self.front };
         let typed = |text| Message::Typed(Secret(text));
         let mut show = |phase: Phase, alpha: f32| match phase {
             Phase::Notice(notice) => {
