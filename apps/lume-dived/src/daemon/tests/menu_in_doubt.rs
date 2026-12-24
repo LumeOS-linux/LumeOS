@@ -62,6 +62,7 @@ async fn now_is(shared: &Arc<Mutex<SharedState>>) -> u64 {
 async fn in_doubt(name: &str) -> (std::path::PathBuf, Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<Value>>>, u64) {
     let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(windows(false))]);
     let shared = acting(&sock);
+    agrees_once(&shared, SLOW).await;
     let request = now_is(&shared).await;
     assert_eq!(in_task(request, dispatch_to(&shared, &right(), &on(SLOW, &right()))).await, Err(UNCONFIRMED.into()), "{name}");
     assert_eq!(inputs(&seen), 1, "{name}");
@@ -98,11 +99,16 @@ async fn escape_goes_out_and_the_window_is_held_all_the_same_after_it() {
 async fn another_window_and_another_request_are_as_ever() {
     let (_sock, shared, seen, request) = in_doubt("doubt-others").await;
     let beside = click(900.0, lume_wm::DiveMouseButton::Left);
+    agrees_once(&shared, "2").await;
     assert_eq!(in_task(request, dispatch_to(&shared, &beside, &on("2", &beside))).await, Ok("lume-comp"));
     assert_eq!(inputs(&seen), 2);
+    // which lets nothing out to the first one
+    let said = in_task(request, dispatch_to(&shared, &left(), &on(SLOW, &left()))).await;
+    assert_eq!((said, inputs(&seen)), (Err(MENU_IN_DOUBT.into()), 2));
     // the user asks for something else, or says it again
     shared.lock().await.halt_motion();
     let next = now_is(&shared).await;
+    agrees_once(&shared, SLOW).await;
     assert_eq!(in_task(next, dispatch_to(&shared, &left(), &on(SLOW, &left()))).await, Ok("lume-comp"));
     assert_eq!(inputs(&seen), 3);
 }
@@ -126,6 +132,7 @@ async fn a_right_click_without_an_answer_that_tells_holds_the_window_as_well() {
     for id in ["hangs-up", "silent", "from-the-future"] {
         let (sock, seen) = fake_comp_showing(&format!("doubt-{id}"), "ok", vec![Some(alone(id, "gimp", PLACE))]);
         let shared = acting(&sock);
+        agrees_once(&shared, id).await;
         let request = now_is(&shared).await;
         let (ops, pin) = (right(), on(id, &right()));
         let sends = in_task(request, dispatch_to(&shared, &ops, &pin));
@@ -193,6 +200,7 @@ async fn the_model_chooses_nothing_in_that_menu_whatever_way_it_asks() {
     let (sock, seen) = fake_comp_showing("doubt-one-answer", "ok", vec![Some(windows(false))]);
     let shared = acting(&sock);
     shared.lock().await.looked = Some(SLOW.into());
+    agrees_once(&shared, SLOW).await;
     let request = now_is(&shared).await;
     let report = in_task(request, run_steps(&shared, &[right(), entry()], None, Some("global"), Actor::Agent, None)).await;
     assert_eq!((report.error.as_deref(), inputs(&seen)), (Some(UNCONFIRMED), 1), "{report:?}");
@@ -204,6 +212,7 @@ async fn the_model_chooses_nothing_in_that_menu_whatever_way_it_asks() {
         let shared = acting(&sock);
         shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
         turn_that_waits(&shared).await;
+        agrees_once(&shared, SLOW).await;
         let (turn, request) = { let st = shared.lock().await; (st.turns, st.turn_gen) };
         a_picture();
         in_task(request, async {
@@ -218,6 +227,8 @@ async fn the_model_chooses_nothing_in_that_menu_whatever_way_it_asks() {
                 }
                 let said = dispatch_request(act(vec![next.clone()]), &shared).await;
                 assert!(!said.ok && said.error.is_some(), "{name}, {next}: {said:?}");
+                // it is held for the menu, and not for want of a yes, which the user could give
+                assert!(!said.error.as_deref().unwrap_or_default().contains(crate::actions::UNKNOWN_TARGET), "{name}, {next}: {said:?}");
                 assert_eq!(inputs(&seen), 1, "{name}, {next}: {:?}", said.error);
             }
         })
