@@ -981,10 +981,6 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 return ended(false, &daemon::long_failure(&why, !history.is_empty()));
             }
             told = this.told();
-            if repairs == Some(0) {
-                // The one that broke off was to go over the drawing.
-                told.push_str(LAST_LOOK);
-            }
             continue;
         }
         failures = 0;
