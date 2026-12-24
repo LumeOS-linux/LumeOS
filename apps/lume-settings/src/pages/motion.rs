@@ -1956,10 +1956,7 @@ impl StageCanvas {
         for (top, share) in [(30.0, 0.62), (43.0, 0.84), (56.0, 0.48), (69.0, 0.72)] {
             bar(12.0, top, share, 6.0, sheet.line);
         }
-        for i in 0..3 {
-            let at = Point::new(x + w - (14.0 + 10.0 * i as f32) * k, y + 12.5 * k);
-            frame.fill(&Path::circle(at, 2.2 * k), of(sheet.faint));
-        }
+        mini::window_signs(frame, x + w - 8.0 * k, y + 12.5 * k, 11.0 * k, of(sheet.faint));
     }
 
     /// A strip of the window the Genie bends: of its bar, or of its page (one
