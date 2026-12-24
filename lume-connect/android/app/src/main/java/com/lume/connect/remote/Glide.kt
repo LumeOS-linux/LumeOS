@@ -17,7 +17,7 @@ internal class Glide(private val clock: () -> Long, val accel: Accel, private va
     private val lock = Object()
     /** Nothing before it; and when the motion so far is over, at its pace. */
     private var free = Long.MIN_VALUE
-    private var due = Long.MIN_VALUE
+    private var due = Long.MIN_VALUE / 2
     private var over = false
 
     /** So far, and the hand took [ms]. */

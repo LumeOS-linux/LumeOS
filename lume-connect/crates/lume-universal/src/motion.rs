@@ -508,8 +508,8 @@ pub(crate) mod tests {
             pc.take(mv(0, 1, 0), t + Duration::from_millis(at));
         }
         assert_eq!((pc.place.at, pc.place.ms), (At::Way(6 * 16, 0), 4 + 4 + 4 + 12 + 4 + 4));
-        // 2000 px/s: 1 + 1500 / 2500 * 2. A slower setting brings it under what is accelerated.
-        for (setting, gain) in [(0, 2.2), (-7, 1.0)] {
+        // 2000 px/s: 1 + 1500 / 2500 * 2. The slowest setting makes them 595.
+        for (setting, gain) in [(0, 2.2), (-7, 1.0757)] {
             let mut pc = Motion::new(&k, t);
             pc.speed(Some(setting));
             for i in 0..100 {
