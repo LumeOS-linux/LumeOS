@@ -1061,9 +1061,10 @@ pub(crate) mod tests {
     /// What BlueZ hands over is one more stream: it proves the same key, and takes a visit.
     #[tokio::test]
     async fn by_bluetooth_it_is_the_same_channel() {
+        let (_peers, waited) = watch::channel(BTreeSet::from(["phone".to_string()]));
         let shared = |events| Shared {
             keys: Ring::new(&[("phone", 7), ("stranger", 8)]),
-            peers: watch::channel(BTreeSet::from(["phone".to_string()])).1,
+            peers: waited.clone(),
             events,
             pending: Semaphore::new(MAX_PENDING),
             next: AtomicU64::new(1),
@@ -1081,9 +1082,10 @@ pub(crate) mod tests {
             assert!(r.is_err(), "{who}");
         }
         assert!(events.try_recv().is_err());
-        let (mut far, near) = pair();
+        let (far, near) = pair();
         let sh = shared(etx);
         let device = async {
+            let mut far = far;
             let keys = channel::dial(&mut far, &[7; 32], &hello("phone")).await.unwrap();
             let Some(Event::Up { by: By::Bluetooth, tx, .. }) = events.recv().await else { panic!() };
             let mut reader = Reader::new(&mut far, &keys.desktop);
@@ -1096,10 +1098,7 @@ pub(crate) mod tests {
             assert!(got.contains(&ToDevice::Enter), "{got:?}");
         };
         // It ends with the stream.
-        let (r, ()) = tokio::join!(connection(near, "bt", &sh), async {
-            device.await;
-            drop(far);
-        });
+        let (r, ()) = tokio::join!(connection(near, "bt", &sh), device);
         assert!(r.is_ok());
         assert!(matches!(events.recv().await, Some(Event::Down { .. })));
     }
