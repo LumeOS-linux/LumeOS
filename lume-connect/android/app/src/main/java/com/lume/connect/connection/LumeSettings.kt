@@ -2,6 +2,7 @@ package com.lume.connect.connection
 
 import android.content.Context
 import android.os.Build
+import com.lume.connect.pair.PairRecord
 
 data class LumeConfig(
     val deviceId: String,
@@ -14,7 +15,7 @@ data class LumeConfig(
     val clipSyncEnabled: Boolean
 )
 
-class LumeSettings(context: Context) {
+class LumeSettings(private val context: Context) {
     private val prefs = context.getSharedPreferences("lume_connect_prefs", Context.MODE_PRIVATE)
 
     fun load(): LumeConfig {
@@ -31,7 +32,11 @@ class LumeSettings(context: Context) {
         )
     }
 
+    /** Another token or id closes the device until its cable ([PairRecord]). */
     fun save(cfg: LumeConfig) {
+        val pair = PairRecord.of(context)
+        // How it stood with what it had, before there is anything else to judge by.
+        pair.standing()
         prefs.edit()
             .putString("device_id", cfg.deviceId.trim())
             .putString("device_name", cfg.deviceName.trim())
@@ -42,5 +47,6 @@ class LumeSettings(context: Context) {
             .putString("headset_mac", cfg.headsetMac.trim())
             .putBoolean("clipsync_enabled", cfg.clipSyncEnabled)
             .apply()
+        pair.standing()
     }
 }

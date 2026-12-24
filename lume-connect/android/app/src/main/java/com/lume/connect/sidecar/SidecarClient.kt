@@ -172,6 +172,12 @@ class SidecarClient(
         val asking: Boolean = false
     )
 
+    /** The desktop asked the person since this began: it asks across several tries. */
+    @Volatile private var asked = false
+
+    /** What to do on the desktop stays on the screen from one try to the next. */
+    private fun says(progress: String) = if (asked) ASKING else progress
+
     /**
      * Connects and keeps the session: when the stream drops (Wi-Fi swapped, the PC slept, a Tailscale
      * route changed) it connects again on its own, with a new handshake and new keys, for up to
@@ -186,7 +192,7 @@ class SidecarClient(
         var everConnected = false
         var attempt = 0
         var closedAtPreamble = 0
-        var asked = false
+        asked = false
         try {
             while (!closed.get()) {
                 val ended = runOnce(attempt)
@@ -194,6 +200,7 @@ class SidecarClient(
                 closedAtPreamble = if (ended.closedAtPreamble) closedAtPreamble + 1 else 0
                 if (ended.wasConnected) {
                     everConnected = true
+                    asked = false
                     downSince = System.nanoTime()
                     attempt = 0
                 }
@@ -212,7 +219,7 @@ class SidecarClient(
                 attempt++
                 _stats.value = _stats.value.copy(
                     connected = false,
-                    statusText = if (ended.asking) ASKING else "Reconectando...",
+                    statusText = says("Reconectando..."),
                     error = if (ended.asking) null else ended.reason
                 )
                 delay(RETRY_DELAYS_MS[minOf(attempt - 1, RETRY_DELAYS_MS.size - 1)])
@@ -269,7 +276,7 @@ class SidecarClient(
         _stats.value = _stats.value.copy(
             hostUsed = hostUsed,
             transportLabel = transportLabel,
-            statusText = "Autenticando ($transportLabel)..."
+            statusText = says("Autenticando ($transportLabel)...")
         )
         val sessionOver = AtomicBoolean(false)
         val inputEnded = java.util.concurrent.atomic.AtomicReference<Ended?>(null)
@@ -472,7 +479,7 @@ class SidecarClient(
     private fun connectFirstAvailable(hosts: List<String>, port: Int): Pair<Socket, String>? {
         val n = hosts.size
         if (n == 0 || closed.get()) return null
-        _stats.value = _stats.value.copy(statusText = "Tentando ${hosts.joinToString()} :$port...")
+        _stats.value = _stats.value.copy(statusText = says("Tentando ${hosts.joinToString()} :$port..."))
         val lock = ReentrantLock()
         val changed = lock.newCondition()
         val sockets = arrayOfNulls<Socket>(n)

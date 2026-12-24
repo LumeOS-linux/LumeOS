@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use clap::Parser;
-use lume_desktop::{DaemonConfig, default_runtime_dir, run_daemon};
+use clap::{Parser, Subcommand};
+use lume_desktop::{DaemonConfig, default_runtime_dir, pair_keys, run_daemon};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -38,6 +38,32 @@ struct Args {
     /// Optional Bluetooth MAC of shared headset (e.g. wireless earbuds).
     #[arg(long, env = "LUME_HEADSET_MAC")]
     headset_mac: Option<String>,
+
+    /// The devices' own keys, the ones the relay never learns.
+    #[arg(long, env = "LUME_PAIR_KEYS")]
+    pair_keys: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Writes down, once, the devices paired before there were keys: they go on as they were until
+    /// the cable brings theirs. Refuses when they were written down already, and while lumed runs.
+    MigrateLegacy {
+        /// The settings that name them (phone_device_id, tablet_device_id).
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
+}
+
+/// `~/.config/<rest>`; without a home there is no such file, and none is guessed.
+fn config(rest: &str) -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join(rest))
+        .ok_or_else(|| "HOME is not set".to_string())
 }
 
 #[tokio::main]
@@ -49,6 +75,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    let rt = default_runtime_dir();
+    let socket_path = args.socket.unwrap_or_else(|| rt.join("lume-connect.sock"));
+    let keys = match args.pair_keys {
+        Some(p) => p,
+        None => config("lume-connect/pair-keys.json")?,
+    };
+    // Before anything is written, and until the end.
+    let _one = pair_keys::claim(&rt, &socket_path)?;
+    if let Some(Command::MigrateLegacy { settings }) = args.command {
+        let settings = match settings {
+            Some(p) => p,
+            None => config("lumeos/settings.json")?,
+        };
+        for id in pair_keys::migrate_legacy(&keys, &settings)? {
+            println!("{id}: as before, until the cable brings its key");
+        }
+        return Ok(());
+    }
     let token = match (args.token, args.token_file) {
         (Some(t), _) => t.trim().to_string(),
         (None, Some(path)) => std::fs::read_to_string(path)?.trim().to_string(),
@@ -63,7 +107,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let rt = default_runtime_dir();
     let cfg = DaemonConfig {
         device_id: args.device_id,
         device_name: args.device_name,
@@ -74,10 +117,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(args.direct_bind)
         },
         relay_url: args.relay_url.filter(|s| !s.trim().is_empty()),
-        socket_path: args.socket.unwrap_or_else(|| rt.join("lume-connect.sock")),
+        socket_path,
         state_file: args
             .state_file
             .unwrap_or_else(|| rt.join("lume-devices.json")),
+        pair_keys: std::sync::Arc::new(pair_keys::PairKeys::open(keys)),
         headset_mac: args.headset_mac.filter(|s| !s.trim().is_empty()),
         enable_clipboard_watcher: true,
         came_online: std::sync::Arc::default(),
@@ -88,8 +132,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // signal: no adb server is started behind the user's back, and the signal
     // never kills lumed.
     let mut universal = lume_universal::Options::default();
-    // Without the cable it needs a key the relay does not have (`net.pair_key`). The pairing
-    // token is not one: the relay checks it, and could be this desktop to the phone.
+    // Without the cable only with a device that has its own key. The pairing token is not one:
+    // the relay checks it, and could be this desktop to the phone.
+    universal.net.keys = Some(cfg.pair_keys.clone());
     universal.net.lumed = cfg.socket_path.clone();
     universal.net.online = cfg.came_online.clone();
     if std::env::var("LUME_UNIVERSAL").as_deref() != Ok("0") {

@@ -41,7 +41,7 @@ class PointerService : AccessibilityService() {
     /** Keys down in a field, as the desktop names them. */
     private val held = mutableSetOf<Int>()
     private var stroke: GestureDescription.StrokeDescription? = null
-    private val finger = Finger(::perform)
+    private val finger = Finger(SystemClock::uptimeMillis, { ms, go -> main.postDelayed(go, ms) }, ::perform)
 
     override fun onServiceConnected() {
         instance = this
