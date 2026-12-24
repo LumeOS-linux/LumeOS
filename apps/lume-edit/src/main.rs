@@ -1141,7 +1141,7 @@ impl Application for App {
             self.find.view(&self.config, &look).map(Message::Find),
             banner,
             widget::container(text).width(Length::Fill).height(Length::Fill).into(),
-            self.footer(&look),
+            self.footer(&look, now),
         ];
         let (window, lights) = if let Some(p) = &look.nevoa {
             // The window's buttons are in the bar.
