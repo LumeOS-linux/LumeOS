@@ -1235,6 +1235,15 @@ pub(crate) mod tests {
             ("lines-in-part-undone", vec![in_part, refused, done, done], 1, false),
             // it finds another way, which counts
             ("lines-redone", vec![refused, done, &["type \"oi\""], done], 1, true),
+            // to wait and to move the pointer are no other way
+            ("lines-waits", vec![refused, &["wait 10"], done, done], 0, false),
+            ("lines-moves", vec![refused, &["move 30 40"], done, done], 1, false),
+            // a click may be one: it is asked once to look, and then its word counts
+            ("lines-other-way", vec![refused, &["click 30 40"], done, done], 1, true),
+            // the picture shows it that the text is missing
+            ("lines-other-then-redone", vec![refused, &["click 30 40"], done, &["type \"oi\""], done], 2, true),
+            // the second time it is not asked any more
+            ("lines-asked-once", vec![refused, &["click 30 40"], done, refused, &["click 50 40"], done], 2, true),
         ] {
             let (_cli, mind) = writes(name, &replies, false);
             let (shared, seen, task) = turn_of(name, "desenha", mind).await;
@@ -1251,6 +1260,7 @@ pub(crate) mod tests {
     async fn by_lines_words_after_a_line_that_was_refused_do_not_hide_it() {
         use lume_dive_core::protocol::DaemonEvent::TurnFinished;
         const FAILED: &str = "Não terminei: o último passo falhou.";
+        const OTHER: &str = "Não terminei: um passo falhou e não foi refeito.";
         let long = format!("type \"{}\"", "a".repeat(2001));
         let refused: &[&str] = &[&long];
         let in_part: &[&str] = &["click 100 50\n", &long];
@@ -1260,9 +1270,11 @@ pub(crate) mod tests {
             ("lines-says-ready-in-part", vec![in_part, says], 1, false, FAILED.to_string()),
             ("lines-says-why", vec![refused, &["say \"O campo está bloqueado.\""]], 0, false, format!("{FAILED} O campo está bloqueado.")),
             ("lines-says-ask", vec![refused, &["say \"Pronto para enviar?\""]], 0, false, format!("{FAILED} Pronto para enviar?")),
-            // it left that step alone, and the task came out in another way
+            // the text went out after all
             ("lines-says-redone", vec![refused, &["type \"oi\""], says], 1, true, "Pronto.".to_string()),
-            ("lines-says-redone-in-part", vec![in_part, &["click 30 40"], says], 2, true, "Pronto.".to_string()),
+            // it did something else, and whether that was another way it does not say
+            ("lines-says-other", vec![in_part, &["click 30 40"], says], 2, false, OTHER.to_string()),
+            ("lines-says-waited", vec![refused, &["wait 10\nmove 30 40"], says], 1, false, FAILED.to_string()),
             // nothing failed
             ("lines-says-only", vec![says], 0, true, "Pronto.".to_string()),
         ] {
@@ -1654,6 +1666,30 @@ pub(crate) mod tests {
         });
         assert_eq!(ended, Some((true, "«firefox» já estava em frente. «firefox» já estava de volta na tela".into())));
         assert!(sent(&seen).is_empty());
+    }
+
+    /// One act of the system fails, and in the next reply another one goes well: the user reads both.
+    #[tokio::test]
+    async fn by_lines_an_act_of_the_system_that_failed_is_told_at_the_end() {
+        let fails: &[&str] = &["sys focar inexistente"];
+        for (name, replies, fine) in [
+            ("lines-system-both", vec![fails, &["sys restaurar 1\ndone \"Feito.\"\n"]], false),
+            // it failed twice, and is told once
+            ("lines-system-again", vec![&["sys restaurar 1\nsys focar inexistente"], fails, &["sys restaurar 1\ndone \"Feito.\"\n"]], false),
+            ("lines-system-fine", vec![&["sys restaurar 1\ndone \"Feito.\"\n"]], true),
+        ] {
+            let (_cli, mind) = writes(name, &replies, false);
+            let (shared, _seen, task) = turn_of(name, "desenha", mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+            let ended = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+                lume_dive_core::protocol::DaemonEvent::TurnFinished { ok, summary } => Some((ok, summary)),
+                _ => None,
+            });
+            let (ok, summary) = ended.expect("it ends");
+            assert_eq!((ok, summary.matches("inexistente»: não foi feito").count()), (fine, usize::from(!fine)), "{name}: {summary}");
+            assert!(summary.starts_with("«firefox» já estava de volta na tela"), "{name}: {summary}");
+        }
     }
 
     /// An act that is not one holds back the lines after it, and the model reads why.

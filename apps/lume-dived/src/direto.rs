@@ -718,15 +718,93 @@ fn elements(scene: Option<&Scene>, scale: Scale, wanted: Option<&str>) -> String
 
 // ---- the loop ----
 
-/// The last line that was to do something did not go out, and none has since: a `done` is not taken at its word.
-#[derive(Clone, Copy, PartialEq)]
-enum Undone {
+/// What became of the reply of a line that failed, and of the ones after it. The later in this order, the less a `done` counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Since {
+    /// Something else went out in a later reply. It may have been another way to the same thing, or not.
+    Other,
     /// Others of its reply did. It may have been one that the task does not need, so a second `done` counts.
     InPart,
-    /// Nothing of its reply did.
+    /// Nothing that does anything.
     Nothing,
     /// And the model said once that it is done all the same.
     Insists,
+}
+
+/// The line that failed. Its text is not for the user nor for the trace: it may have a password.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Did(Act),
+    /// It could not be read, and this is its first word.
+    Unread(String),
+}
+
+/// A line that failed and that no other made good since: a `done` is not taken at its word.
+#[derive(Debug, Clone, PartialEq)]
+struct Undone {
+    step: Step,
+    why: String,
+    /// It may have gone out all the same, whole or in part.
+    in_doubt: bool,
+    since: Since,
+}
+
+impl Undone {
+    /// `act` went out as the line `said`, in a later reply. Whether it is this one again: any text for a text, for what is missing may be
+    /// only the rest of it, and the same act on the same thing for all others.
+    fn is_redone_by(&self, said: &str, act: &Act) -> bool {
+        let types = |act: &Act| matches!(act, Act::Type { .. } | Act::TypeItem { .. });
+        match (&self.step, act) {
+            (Step::Unread(word), _) => first_word(said) == *word,
+            (Step::Did(Act::Sys { name, fields }), Act::Sys { name: other, fields: others }) => {
+                let on = |name: &str, fields: &[String]| sistema::Ato::of(name, fields).ok().map(|ato| (ato.nome, normalize_pt(&ato.alvo), ato.monitor));
+                on(name, fields) == on(other, others)
+            }
+            (Step::Did(this), _) => this == act || types(this) && types(act),
+        }
+    }
+
+    /// For the user, when it is an act of the system: which one, and why not.
+    fn of_the_system(&self) -> Option<String> {
+        let Step::Did(Act::Sys { name, fields }) = &self.step else { return None };
+        let ato = sistema::Ato::of(name, fields).ok()?;
+        let name = match ato.nome.as_str() {
+            "telacheia" => "tela cheia",
+            "naoperturbe" => "não perturbe",
+            "saida" => "saída de som",
+            "wifi" => "Wi-Fi",
+            name => name,
+        };
+        Some(if ato.alvo.is_empty() { format!("{name}: {}", self.why) } else { format!("{name} «{}»: {}", ato.alvo, self.why) })
+    }
+}
+
+fn first_word(said: &str) -> String {
+    said.split_whitespace().next().unwrap_or_default().to_lowercase()
+}
+
+/// Whether `act` may make good what another one did not do. These only wait, look or let go.
+fn does_something(act: &Act) -> bool {
+    !matches!(act, Act::Move { .. } | Act::Wait { .. } | Act::Release { .. } | Act::ReleaseMouse { .. } | Act::ReleaseAll | Act::Find { .. } | Act::Say { .. } | Act::Note { .. } | Act::Done { .. })
+}
+
+/// What is still undone after a reply of which `went` went out, and then `failed` did not.
+fn still_undone(undone: &mut Vec<Undone>, went: &[(String, Act)], failed: Option<Undone>) {
+    let went: Vec<_> = went.iter().filter(|(_, act)| does_something(act)).collect();
+    undone.retain(|undone| !went.iter().any(|(said, act)| undone.is_redone_by(said, act)));
+    // An act of the system tells how it came out, so another one says nothing of it.
+    let only_the_system = went.iter().all(|(_, act)| matches!(act, Act::Sys { .. }));
+    if !went.is_empty() {
+        for undone in undone.iter_mut().filter(|undone| !only_the_system || undone.of_the_system().is_none()) {
+            undone.since = Since::Other;
+        }
+    }
+    if let Some(failed) = failed {
+        // The same again: what the model heard of it stands.
+        let before = undone.iter().position(|undone| undone.step == failed.step).map(|at| undone.remove(at).since);
+        let since = if went.is_empty() { Since::Nothing } else { Since::InPart };
+        undone.push(Undone { since: before.filter(|before| *before == Since::Insists).unwrap_or(since), ..failed });
+    }
 }
 
 /// What went over the screen with a button down.
@@ -851,19 +929,26 @@ const LAST_LOOK: &str = "If this was not a drawing, just write done again. If it
 const LOOK_AGAIN: &str = "This shows your repairs. Repair what is still wrong by the same list, for the last time, or write done.\n";
 const NO_MORE: &str = "The time for repairs is over: finish only what is half made, and write done.\n";
 
-/// What the user reads when the model ends with `said` and nothing went out since a line that failed. A bare «Pronto.» would tell them
+/// What the user reads when the model ends with `said` and a line that failed was not made good. A bare «Pronto.» would tell them
 /// that all is there; a reason or a question is for them to read, whole.
-fn not_ended(said: &str) -> String {
-    const FAILED: &str = "Não terminei: o último passo falhou.";
+fn not_ended(said: &str, undone: &[Undone]) -> String {
+    let failed = if undone.iter().all(|undone| undone.since == Since::Other) { "Não terminei: um passo falhou e não foi refeito." } else { "Não terminei: o último passo falhou." };
     const BARE: &[&str] = &["pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished"];
-    if BARE.contains(&normalize_pt(said).as_str()) { FAILED.into() } else { format!("{FAILED} {}", said.trim()) }
+    if BARE.contains(&normalize_pt(said).as_str()) { failed.into() } else { format!("{failed} {}", said.trim()) }
 }
+
+const NOTHING_SINCE: &str = "done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n";
+const OTHER_SINCE: &str = "done does not count yet: a command failed earlier, and none like it ran since. Look at the new picture for what that one was for. \
+    If it is there, or the task does not need it, write done again. If it is missing, do it now.\n";
 
 /// What one reply came to.
 #[derive(Default)]
 struct Round {
     /// The lines that went out, as the model wrote them.
     ran: Vec<String>,
+    /// The same with what they do.
+    went: Vec<(String, Act)>,
+    failed: Option<Undone>,
     /// The first line that did not, and why.
     broken: Option<String>,
     skipped: usize,
@@ -919,7 +1004,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut seen: Option<CapturedFrame> = None;
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
-    let mut undone: Option<Undone> = None;
+    let mut undone: Vec<Undone> = Vec::new();
+    // Whether the model was asked about a step that failed long before. Once is enough.
+    let mut checked = false;
     let mut listed_before = HashSet::new();
     let earlier = shared.lock().await.before.tells();
     let mut strokes = Strokes::default();
@@ -1076,7 +1163,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 drop(_time);
                 quiet.lock().unwrap().begins();
                 heard = Instant::now();
-                if undone.is_none() && this.is_over() && !last_look {
+                if undone.is_empty() && this.is_over() && !last_look {
                     // Nothing that comes after it counts.
                     break;
                 }
@@ -1139,17 +1226,23 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         history.append(&mut this.ran.clone());
         strokes.drags += this.strokes.drags;
         strokes.paths += this.strokes.paths;
-        undone = match (&this.broken, this.ran.is_empty()) {
-            (Some(_), false) => Some(Undone::InPart),
-            (Some(_), true) => Some(undone.filter(|undone| *undone != Undone::InPart).unwrap_or(Undone::Nothing)),
-            (None, false) => None,
-            (None, true) => undone,
-        };
-        if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over() && !last_look) {
+        still_undone(&mut undone, &std::mem::take(&mut this.went), this.failed.take());
+        if checked && this.done.is_some() {
+            undone.retain(|undone| undone.since != Since::Other);
+        }
+        if !undone.is_empty() {
+            trace::emit("direct.undone", json!({ "round": round, "steps": undone.len(), "since": format!("{:?}", undone.iter().map(|undone| undone.since).max()), "in_doubt": undone.iter().any(|undone| undone.in_doubt) }));
+        }
+        if let Some(done) = this.done.as_ref().filter(|_| undone.is_empty() && this.is_over() && !last_look) {
             // What the model says of an act of the system it wrote before it was done.
             let of_the_system = sistema::in_one_line(&this.of_the_system);
             let say = [of_the_system.as_str(), done.trim(), "Pronto."].into_iter().find(|say| !say.is_empty());
             return ended(true, say.unwrap_or_default());
+        }
+        // It did some of its acts and not others, and the user reads both.
+        let not_done: Vec<String> = undone.iter().filter_map(Undone::of_the_system).collect();
+        if this.is_over() && !last_look && !this.of_the_system.is_empty() && not_done.len() == undone.len() {
+            return ended(false, &sistema::in_one_line(&[this.of_the_system, not_done].concat()));
         }
         if let Some(why) = failed {
             failures += 1;
@@ -1166,16 +1259,26 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         failures = 0;
         told = this.told();
-        if let (Some(which), true) = (undone, this.done.is_some()) {
-            told.push_str("done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n");
-            undone = match which {
-                Undone::Nothing => Some(Undone::Insists),
-                Undone::Insists => return ended(false, "Não terminei: o último passo não saiu."),
-                Undone::InPart => {
-                    told.push_str("If the new picture shows all of the task there without it, write done again.\n");
-                    None
+        if let (Some(worst), true) = (undone.iter().map(|undone| undone.since).max(), this.done.is_some()) {
+            match worst {
+                Since::Insists => return ended(false, "Não terminei: o último passo não saiu."),
+                Since::Nothing => {
+                    told.push_str(NOTHING_SINCE);
+                    for undone in undone.iter_mut().filter(|undone| undone.since == Since::Nothing) {
+                        undone.since = Since::Insists;
+                    }
                 }
-            };
+                Since::InPart => {
+                    told.push_str(NOTHING_SINCE);
+                    told.push_str("If the new picture shows all of the task there without it, write done again.\n");
+                    undone.clear();
+                }
+                Since::Other => {
+                    checked = true;
+                    told.push_str(OTHER_SINCE);
+                    undone.clear();
+                }
+            }
         } else if last_look && this.is_over() {
             told.push_str(LAST_LOOK);
             repairs = Some(0);
@@ -1185,7 +1288,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         } else if this.ran.is_empty() && this.broken.is_none() && this.wanted.is_none() {
             if let Some(said) = this.said.filter(|said| !said.trim().is_empty()) {
                 // An answer, or a question to the user.
-                return if undone.is_none() { ended(true, &said) } else { ended(false, &not_ended(&said)) };
+                return if undone.is_empty() { ended(true, &said) } else { ended(false, &not_ended(&said, &undone)) };
             }
             told.push_str("Your last reply had no command that can be read.\n");
         }
@@ -1218,6 +1321,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
             if this.broken.is_some() {
                 this.skipped += 1;
             } else {
+                this.failed = Some(Undone { step: Step::Unread(first_word(&bad.said)), why: bad.why.to_string(), in_doubt: false, since: Since::Nothing });
                 this.broken = Some(format!("the line {:?} could not be read: {}", bad.said, bad.why));
             }
             return;
@@ -1271,10 +1375,15 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     match went {
         Ok(()) => {
             this.strokes.count(&line.act);
-            this.ran.push(line.said);
+            this.ran.push(line.said.clone());
+            this.went.push((line.said, line.act));
         }
         Err(why) => {
             this.in_doubt = !this.untouched && may_have_acted(&line.act, &why);
+            // An act that the system does not know is as good as a line that cannot be read.
+            let is_known = !matches!(&line.act, Act::Sys { name, fields } if sistema::Ato::of(name, fields).is_err());
+            let step = if is_known { Step::Did(line.act.clone()) } else { Step::Unread(first_word(&line.said)) };
+            this.failed = Some(Undone { step, why: why.clone(), in_doubt: this.in_doubt, since: Since::Nothing });
             this.broken = Some(format!("{:?} failed: {why}", line.said));
         }
     }
@@ -1899,6 +2008,49 @@ mod tests {
         assert!(!ok && summary.contains("demorou demais"), "{summary}");
         assert_eq!(read.iter().filter(|line| *line == ASKS_AGAIN).count(), 1);
         assert_eq!(daemon::tests::inputs(&seen), 0);
+    }
+
+    #[test]
+    fn only_the_same_step_makes_a_failed_one_good() {
+        let click = |x: i64| Act::Click { x, y: 5, button: Button::Left, count: 1 };
+        let types = |text: &str| Act::Type { text: text.into(), wpm: None };
+        let sys = |name: &str, fields: &[&str]| Act::Sys { name: name.into(), fields: fields.iter().map(|field| field.to_string()).collect() };
+        let after = |failed: Act, went: &[Act]| {
+            let mut undone = Vec::new();
+            still_undone(&mut undone, &[], Some(Undone { step: Step::Did(failed), why: "não foi feito: teste".into(), in_doubt: false, since: Since::Nothing }));
+            let went: Vec<_> = went.iter().map(|act| ("x".to_string(), act.clone())).collect();
+            still_undone(&mut undone, &went, None);
+            undone.first().map(|undone| undone.since)
+        };
+        let scroll = Act::Scroll { x: 5, y: 5, dx: 0, dy: 300 };
+        // none of these does anything
+        for idle in [Act::Wait { ms: 100 }, Act::Move { x: 5, y: 5 }, Act::ReleaseAll, Act::Release { key: "ctrl".into() }, Act::Find { what: "salvar".into() }] {
+            assert_eq!(after(types("oi"), &[idle.clone()]), Some(Since::Nothing), "{idle:?}");
+        }
+        for (failed, went, since) in [
+            (types("oi"), vec![types("o resto")], None),
+            (types("oi"), vec![Act::TypeItem { item: 7, text: "oi".into(), wpm: None }], None),
+            (types("oi"), vec![click(5)], Some(Since::Other)),
+            (types("oi"), vec![scroll.clone(), Act::Wait { ms: 100 }], Some(Since::Other)),
+            (click(5), vec![click(5)], None),
+            // «Salvar» did not go out, and what went out is another button
+            (click(5), vec![click(300)], Some(Since::Other)),
+            (click(5), vec![Act::Press { keys: vec!["ctrl".into(), "s".into()] }], Some(Since::Other)),
+            (sys("brilho", &["40"]), vec![sys("brilho", &["50"])], None),
+            (sys("brilho", &["40", "DP-1"]), vec![sys("brilho", &["40"])], Some(Since::Nothing)),
+            (sys("brilho", &["40"]), vec![sys("som", &["30"])], Some(Since::Nothing)),
+            // by hand
+            (sys("brilho", &["40"]), vec![click(5)], Some(Since::Other)),
+        ] {
+            assert_eq!(after(failed.clone(), &went), since, "{failed:?}, {went:?}");
+        }
+        // what failed first is not forgotten for what failed later and was made good
+        let mut undone = Vec::new();
+        for (failed, went) in [(Some(types("oi")), vec![]), (Some(click(5)), vec![]), (None, vec![click(5)])] {
+            let went: Vec<_> = went.into_iter().map(|act| ("x".to_string(), act)).collect();
+            still_undone(&mut undone, &went, failed.map(|act| Undone { step: Step::Did(act), why: String::new(), in_doubt: true, since: Since::Nothing }));
+        }
+        assert_eq!(undone.iter().map(|undone| (&undone.step, undone.since, undone.in_doubt)).collect::<Vec<_>>(), [(&Step::Did(types("oi")), Since::Other, true)]);
     }
 
     #[test]
