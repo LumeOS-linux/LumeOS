@@ -645,10 +645,10 @@ fn clicks(op: &DiveInputOp) -> bool {
 }
 
 /// Whether `op` does something where nothing has the keyboard: Tab goes to a button, for the next Enter to press, and a paste
-/// goes over what is selected.
+/// goes over what is selected. What is undone would be of the user, since what the Dive typed may be lost.
 fn acts_without_the_keyboard(op: &DiveInputOp) -> bool {
     let tab = |c: &Combo| c.key == "Tab" && !c.ctrl && !c.alt && !c.superkey;
-    let pastes = |c: &Combo| (c.ctrl || c.alt || c.superkey) && writes_over(op);
+    let pastes = |c: &Combo| (c.ctrl || c.alt || c.superkey) && (writes_over(op) || matches!(c.key, "z" | "y"));
     matches!(op, DiveInputOp::TypeText { text } if text.contains('\t')) || !goes_up(op) && Combo::of(op).is_some_and(|c| tab(&c) || pastes(&c))
 }
 
@@ -840,7 +840,8 @@ impl Typed {
     /// What only the editor needs to be told of `ops`.
     fn in_the_editor(mut self, front: &WmWindow, ops: &[DiveInputOp], task: u64) -> Self {
         self = self.during(task);
-        // The editor may be asking already, and what is pressed under its question does nothing.
+        // The editor may be asking already. The button that saves is then the one of its question, which closes the tab, and the
+        // next one may have the same name.
         let asked = self.leaves.as_deref() == Some(front.title.trim());
         self.leaves = leaves_with(front, ops, self.leaves);
         let at = |from: Keyboard, ops: &[DiveInputOp]| ops.iter().fold(from, |at, op| at.after(op, &self.said));
@@ -863,7 +864,7 @@ impl Typed {
             _ if ops.iter().any(clicks) => {
                 let (of, saves) = (name_of(&front.title).to_string(), saves(&self.said));
                 // One without a file asks for its name, and comes back without the keyboard.
-                let gives = if saves { !of.is_empty() && of != "Untitled" } else { !asked };
+                let gives = !asked && !(saves && (of.is_empty() || of == "Untitled"));
                 gives.then_some(Back { of, saves })
             }
             // The mark comes with what is written.
@@ -2326,9 +2327,24 @@ mod tests {
                 assert_eq!(run(ASKED, &[pressed, (NOTES, "", std::slice::from_ref(&write))]), Ok("c-x".into()), "{gives}: {write:?}");
             }
             // An older editor leaves it nowhere: a text is lost there, and these are not.
-            for acts in [keys("Tab"), keys("shift+Tab"), text("a\tb\n"), keys("ctrl+v"), keys("ctrl+x")] {
+            for acts in [keys("Tab"), keys("shift+Tab"), text("a\tb\n"), keys("ctrl+v"), keys("ctrl+x"), keys("ctrl+z"), keys("ctrl+shift+z"), keys("ctrl+y")] {
                 assert_eq!(run(ASKED, &[pressed, (NOTES, "", std::slice::from_ref(&acts))]), Err(WHICH_FIELD), "{gives}: {acts:?}");
                 assert_eq!(run(ASKED, &[pressed, (NOTES, "", &oi), (NOTES, "", std::slice::from_ref(&acts))]), Err(WHICH_FIELD), "{gives}, after a text: {acts:?}");
+            }
+            // The shortcuts that are no text leave it as it is, and the title goes on telling.
+            for key in ["ctrl+s", "ctrl+c", "ctrl+f", "ctrl+Home", "Down", "ctrl+plus"] {
+                let then = |title: &str| run(ASKED, &[pressed, (NOTES, "", &[keys(key)]), (title, "o texto", &on), (title, "", &oi)]);
+                assert_eq!(then(NOTES), Ok("cxc-x".into()), "{gives}, {key}");
+            }
+            for key in ["ctrl+s", "ctrl+c", "ctrl+Home", "Down"] {
+                assert_eq!(run(ASKED, &[pressed, (NOTES, "", &[keys(key)]), ("outro.txt", "", &oi)]), Err(WHICH_FIELD), "{gives}, {key}: another tab");
+            }
+            for key in ["ctrl+o", "ctrl+Page_Down", "ctrl+Tab"] {
+                assert_eq!(run(ASKED, &[pressed, (NOTES, "", &[keys(key)]), (NOTES, "", &oi)]), Err(NOT_OPEN), "{gives}, {key}: no other file came");
+            }
+            // Of its question: the tab closes, and the next one is another text of the same name.
+            for closes in [("", keys("ctrl+w")), ("o × da aba", press(LEFT, 1))] {
+                assert_eq!(run(ASKED, &[(DIRTY, closes.0, std::slice::from_ref(&closes.1)), (DIRTY, gives, &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{gives}, {closes:?}");
             }
             // To where it was: a field, or a place that nobody knows.
             for place in ["Find", "Replace", "Go to Line", "mais opções", "Open"] {
