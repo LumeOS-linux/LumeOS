@@ -1075,7 +1075,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             Some(talk) => talk,
             None => match Talk::take(config).await {
                 Ok(talk) => talk,
-                Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
+                Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty() || in_doubt)),
             },
         };
         // For the process that gets it: another one saw nothing yet.
@@ -1102,7 +1102,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if !crate::session::keyper_takes_calls().await {
             doing::waits(shared, CUT_OFF).await;
             if let Err(err) = keyper::is_there().await {
-                return ended(false, &daemon::long_failure(&err, !history.is_empty()));
+                return ended(false, &daemon::long_failure(&err, !history.is_empty() || in_doubt));
             }
             doing::waits(shared, doing::FOR_THE_MODEL).await;
         }
@@ -1192,7 +1192,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 doing::waits(shared, ASKS_AGAIN).await;
                 now = match Talk::take(config).await {
                     Ok(talk) => talk,
-                    Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
+                    Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty() || in_doubt)),
                 };
                 // The other one was mute for so long that its picture tells little of the screen by now.
                 if Allowed::here().is_none() {
@@ -1262,7 +1262,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             failures += 1;
             // What ran is in `history`, so another process may go on.
             if !refusal::may_pass(&why) || failures >= FAILED {
-                return ended(false, &daemon::long_failure(&why, !history.is_empty()));
+                return ended(false, &daemon::long_failure(&why, !history.is_empty() || in_doubt));
             }
             told = this.told();
             if repairs == Some(0) {
