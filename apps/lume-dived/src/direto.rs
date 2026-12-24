@@ -708,6 +708,14 @@ const LAST_LOOK: &str = "If this was not a drawing, just write done again. If it
 const LOOK_AGAIN: &str = "This shows your repairs. Repair what is still wrong by the same list, for the last time, or write done.\n";
 const NO_MORE: &str = "The time for repairs is over: finish only what is half made, and write done.\n";
 
+/// What the user reads when the model ends with `said` and nothing went out since a line that failed. A bare «Pronto.» would tell them
+/// that all is there; a reason or a question is for them to read, whole.
+fn not_ended(said: &str) -> String {
+    const FAILED: &str = "Não terminei: o último passo falhou.";
+    const BARE: &[&str] = &["pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished"];
+    if BARE.contains(&normalize_pt(said).as_str()) { FAILED.into() } else { format!("{FAILED} {}", said.trim()) }
+}
+
 /// What one reply came to.
 #[derive(Default)]
 struct Round {
@@ -1000,7 +1008,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         } else if this.ran.is_empty() && this.broken.is_none() {
             if let Some(said) = this.said.filter(|said| !said.trim().is_empty()) {
                 // An answer, or a question to the user.
-                return ended(undone.is_none(), &said);
+                return if undone.is_none() { ended(true, &said) } else { ended(false, &not_ended(&said)) };
             }
             told.push_str("Your last reply had no command that can be read.\n");
         }
