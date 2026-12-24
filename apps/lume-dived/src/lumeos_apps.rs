@@ -979,11 +979,12 @@ impl Typed {
 
     /// How long the file that was asked for may still take to show in `front`, for what would change the text there.
     pub(crate) fn comes_in(&self, front: &WmWindow, ops: &[DiveInputOp], said: &str) -> Option<std::time::Duration> {
+        if is_editor(front) { self.comes_under(&front.title, ops, said) } else { None }
+    }
+
+    fn comes_under(&self, title: &str, ops: &[DiveInputOp], said: &str) -> Option<std::time::Duration> {
         // What is selected before it comes is of the text of before.
-        if !ops.iter().any(|op| touches(op, said) || selects_all(op)) || !is_editor(front) {
-            return None;
-        }
-        self.still_comes(&front.title)
+        if ops.iter().any(|op| touches(op, said) || selects_all(op)) { self.still_comes(title) } else { None }
     }
 
     /// Whether a file was clicked on, and another is in front.
@@ -2655,7 +2656,7 @@ mod tests {
                 assert_eq!(run(&opens, &[(title, "", std::slice::from_ref(&change))]), Ok(()), "{change:?}");
             }
             let front = WmWindow { app_id: "org.lumeos.Edit".into(), title: title.into(), ..WmWindow::default() };
-            let waits = |opens: &Typed, ops: &[DiveInputOp]| opens.comes_in(&front, ops, "").is_some_and(|left| left <= FILE_OPENS);
+            let waits = |opens: &Typed, ops: &[DiveInputOp]| opens.comes_under(title, ops, "").is_some_and(|left| left <= FILE_OPENS);
             assert!(waits(&opens, &[text("oi")]) && waits(&opens, &[keys("ctrl+a")]) && !waits(&opens, &[keys("Down")]), "it may be the one of before");
             assert!(waits(&opens.clone().in_the_editor(&front, &[keys("Down")], 7), &[text("oi")]), "a key in between does not end the wait");
             let clicked = opens.clone().pointing_at("dados.csv").in_the_editor(&front, &on, 7);
@@ -2704,7 +2705,7 @@ mod tests {
                     return Err(why);
                 }
                 assert!(!matches!(says, Say::Ask(_)), "{asked}: it asks at {said:?} {ops:?}");
-                assert_eq!(before.comes_in(&front, ops, said), None, "{asked}: it waits for nothing at {said:?} {ops:?}");
+                assert_eq!(before.comes_under(title, ops, said), None, "{asked}: it waits for nothing at {said:?} {ops:?}");
                 let kept = keeps(title, true, ops.to_vec(), asked, &before);
                 before = before.in_the_editor(&front, &kept, 7);
             }

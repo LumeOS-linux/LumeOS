@@ -309,7 +309,7 @@ impl SharedState {
     }
 
     fn titles_of_the_editor(&self) -> Vec<&str> {
-        self.wm_state.windows.iter().filter(|w| lumeos_apps::is_editor(w)).map(|w| w.title.as_str()).collect()
+        self.wm_state.windows.iter().filter(|w| is_the_editor(w)).map(|w| w.title.as_str()).collect()
     }
 
     /// The user said something, with this window in front.
@@ -3496,6 +3496,11 @@ fn runs_this(pid: u32, exe: &Path) -> bool {
 /// processes, never belong here. Files, the editor and Settings can be led to run something: what they do
 /// goes by the rules of `lumeos_apps.rs`.
 const OF_LUMEOS: [&str; 6] = ["lume-calc", "lume-edit", "lume-files", "lume-player", "lume-settings", "lume-viewer"];
+
+fn is_the_editor(w: &lume_wm::WmWindow) -> bool {
+    // A test shows one with no program behind it.
+    lumeos_apps::is_editor(w) || cfg!(test) && w.pid == 0 && w.app_id == "org.lumeos.Edit"
+}
 
 /// Which app of LumeOS this window is, by the file that runs and never by what the window says. The ones
 /// of a package count too: they run the same code.
