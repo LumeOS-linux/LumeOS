@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.lume.connect.sidecar.SidecarTargets
 import com.lume.connect.LumeApp
+import com.lume.connect.pair.PairProvider
 import com.lume.connect.pair.PairRecord
 import com.lume.connect.pair.Standing
 import com.lume.connect.remote.UniversalHosts
@@ -558,7 +559,8 @@ class LumeConnectionManager(
         val command = m.optString("command")
         val t0 = System.currentTimeMillis()
         // It came in the open, and the relay could have written it.
-        val result = if (PairRecord.of(context).standing() == Standing.OLD) shizuku.exec(command)
+        val result = if (PairProvider.of(context).running()) Result.failure(IllegalStateException("pairing: ask again when it ends"))
+            else if (PairRecord.of(context).standing() == Standing.OLD) shizuku.exec(command)
             else Result.failure(SecurityException("no_pair_key: only sealed commands are taken here"))
         val ms = System.currentTimeMillis() - t0
         val stdout = result.getOrElse { "ERROR: ${it.message}" }
