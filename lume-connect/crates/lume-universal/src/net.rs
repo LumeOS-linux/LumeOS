@@ -1142,6 +1142,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// As `lumed` listens, for this many seconds, in a network of its own made for it: who gets
+    /// through is seen from outside.
+    #[tokio::test]
+    #[ignore = "wants a network made for it"]
+    async fn listening() {
+        let secs: u64 = std::env::var("LUME_BENCH").unwrap().parse().unwrap();
+        let (_peers, prx) = watch::channel(BTreeSet::from(["phone".to_string()]));
+        let (etx, _events) = mpsc::channel(16);
+        let opts = Options { keys: Some(Ring::new(&[("phone", 7)])), lumed: "/nonexistent".into(), ..Options::from_env() };
+        let _ = tokio::time::timeout(Duration::from_secs(secs), serve(opts, prx, etx)).await;
+    }
+
     /// `LUME_BENCH=<seconds>`, in a network of its own with a bad air (`tc netem`): how old the
     /// position on the device is, and how long a click takes, while a hand moves.
     #[tokio::test(flavor = "multi_thread")]
