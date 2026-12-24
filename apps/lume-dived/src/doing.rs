@@ -33,7 +33,7 @@ pub(crate) enum As {
 }
 
 /// A name of the page, cut short and on one line.
-fn name(raw: &str) -> Option<String> {
+pub(crate) fn name(raw: &str) -> Option<String> {
     let safe = crate::proof::of_the_page(raw);
     let safe = safe.trim_matches('"').trim();
     let mut short: String = safe.chars().take(24).collect();

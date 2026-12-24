@@ -285,6 +285,7 @@ impl WarmWorkerPool {
 
     /// Ends the warm workers: the Dive was turned off.
     pub(crate) async fn rest(&self) {
+        crate::direto::rest().await;
         let all: Vec<_> = self.inner.lock().await.all().collect();
         for worker in all {
             worker.kill().await;
@@ -313,6 +314,7 @@ impl WarmWorkerPool {
 
     /// Spawns a background pre-warm task (non-blocking) so that a process nobody asked anything is hot before you speak.
     pub fn prewarm_in_background(&self, config: DiveConfig) {
+        crate::direto::warm(&config);
         let spec = WorkerSpec::for_fast(&config);
         let pool = self.clone();
         tokio::spawn(async move {

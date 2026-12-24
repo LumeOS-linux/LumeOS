@@ -4368,9 +4368,8 @@ pub(crate) async fn start_prompt_turn(
             st.status.phase = DivePhase::Acting;
             st.broadcast_status();
             let status = st.status.clone();
-            let mind = crate::direct::Mind::Claude { pool: st.worker_pool.clone(), config: st.config.clone() };
+            let mind = crate::direct::Mind::of_here(st.worker_pool.clone(), st.config.clone());
             drop(st);
-            mind.warm();
             spawn_turn(shared, turn, epoch, direct_turn(Arc::clone(shared), mind, prompt, turn, epoch, allowed));
             return DaemonReply::ok_status(status);
         }
@@ -4723,8 +4722,15 @@ pub(crate) fn direct_turn(
         let ended = tokio::select! {
             biased;
             () = halted(&shared, epoch) => crate::direct::Ended { ok: false, say: not_done(STOPPED, None) },
-            ended = Box::pin(crate::direct::run(&shared, &mind, &prompt, epoch, allowed)) => ended,
+            ended = async {
+                match &mind {
+                    crate::direct::Mind::Lines { config } => Box::pin(crate::direto::run(&shared, config, &prompt, epoch, allowed)).await,
+                    mind => Box::pin(crate::direct::run(&shared, mind, &prompt, epoch, allowed)).await,
+                }
+            } => ended,
         };
+        // For the request after this one.
+        mind.warm();
         let mut st = shared.lock().await;
         if st.turns == turn && st.lease.is_none() {
             // Dropped in the middle of an act, that act told nobody that its lease is gone.
@@ -4790,6 +4796,19 @@ pub(crate) async fn drag_direct(
     st.lease = client;
     st.set_lease_active(active);
     (went, elsewhere)
+}
+
+/// Ends the lease of the direct Dive, and with it all that is held down. The next act takes another.
+pub(crate) async fn drop_the_lease(shared: &Arc<Mutex<SharedState>>) {
+    let mut st = shared.lock().await;
+    (st.lease, st.leased_turn) = (None, None);
+    st.set_lease_active(false);
+}
+
+/// Opens an address or an app for the direct Dive.
+pub(crate) async fn open_direct(shared: &Arc<Mutex<SharedState>>, url: Option<String>, app: Option<String>) -> Result<(), String> {
+    let opened = Box::pin(execute_mcp_open(shared, url, app, Vec::new())).await;
+    if opened.ok { Ok(()) } else { Err(opened.error.unwrap_or_else(|| "it did not open".into())) }
 }
 
 /// What the direct Dive is about to type, which the trace keeps out of the last word.

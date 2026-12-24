@@ -188,15 +188,24 @@ pub(crate) struct NoAnswer {
 /// of the picture before they leave `ask`. To stop it, drop the future: whatever it started has to end with it.
 pub(crate) enum Mind {
     Claude { pool: WarmWorkerPool, config: DiveConfig },
+    /// Claude too, one act per line and each at once: it has a loop of its own, `direto.rs`.
+    Lines { config: DiveConfig },
     #[cfg(test)]
     Script(std::sync::Mutex<std::collections::VecDeque<Result<Answer, NoAnswer>>>),
 }
 
 impl Mind {
+    /// The one that the mark of this machine names: "json" for a whole list of acts at a time. Any other word, or none, is by lines.
+    pub(crate) fn of_here(pool: WarmWorkerPool, config: DiveConfig) -> Self {
+        let named = std::fs::read_to_string(daemon::home().join(MARK)).unwrap_or_default();
+        if named.trim() == "json" { Self::Claude { pool, config } } else { Self::Lines { config } }
+    }
+
     /// Gets it ready for the next question. It does not wait.
     pub(crate) fn warm(&self) {
         match self {
             Self::Claude { pool, config } => pool.prewarm_in_background(config.clone()),
+            Self::Lines { config } => crate::direto::warm(config),
             #[cfg(test)]
             Self::Script(_) => {}
         }
@@ -206,6 +215,7 @@ impl Mind {
     pub(crate) async fn rest(&self) {
         match self {
             Self::Claude { pool, .. } => pool.rest().await,
+            Self::Lines { .. } => crate::direto::rest().await,
             #[cfg(test)]
             Self::Script(_) => {}
         }
@@ -219,6 +229,7 @@ impl Mind {
                 let raw = Box::pin(pool.ask_once(config, &text, picture, spent)).await;
                 raw.map_err(|error| NoAnswer { class: refusal::class(&error), may_pass: refusal::may_pass(&error), error }).and_then(|raw| read(&raw))
             }
+            Self::Lines { .. } => Err(NoAnswer { class: "unreadable", error: "the lines have a loop of their own".into(), may_pass: false }),
             #[cfg(test)]
             Self::Script(answers) => {
                 let next = answers.lock().unwrap().pop_front();
@@ -291,14 +302,14 @@ fn longest_edge(wm: &WmState) -> u32 {
 
 /// The one place where a point of a picture becomes a point of the screen.
 #[derive(Debug, Clone, Copy)]
-struct Scale {
+pub(crate) struct Scale {
     of: (f64, f64),
     at: (f64, f64),
     size: (f64, f64),
 }
 
 impl Scale {
-    fn of(frame: &CapturedFrame) -> Self {
+    pub(crate) fn of(frame: &CapturedFrame) -> Self {
         Self {
             of: (f64::from(frame.width), f64::from(frame.height)),
             at: (f64::from(frame.logical_x), f64::from(frame.logical_y)),
@@ -306,8 +317,14 @@ impl Scale {
         }
     }
 
+    /// The way back, for what the screen tells of itself. `None` for what the picture does not show.
+    pub(crate) fn picture(self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+        let (x, y) = ((x - self.at.0) * self.of.0 / self.size.0, (y - self.at.1) * self.of.1 / self.size.1);
+        ((0.0..self.of.0).contains(&x) && (0.0..self.of.1).contains(&y)).then_some((x, y))
+    }
+
     /// `None` for a point outside of the picture.
-    fn screen(self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+    pub(crate) fn screen(self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
         let inside = (0.0..self.of.0).contains(&x) && (0.0..self.of.1).contains(&y);
         inside.then(|| (self.at.0 + x * self.size.0 / self.of.0, self.at.1 + y * self.size.1 / self.of.1))
     }
@@ -420,12 +437,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
 }
 
 /// The user's switch for pictures stands. The list of private windows does not count here.
-fn open_eyed(config: &DiveConfig) -> DiveConfig {
+pub(crate) fn open_eyed(config: &DiveConfig) -> DiveConfig {
     DiveConfig { blocked_app_ids: Vec::new(), ..config.clone() }
 }
 
 
-fn windows_of(wm: &WmState) -> String {
+pub(crate) fn windows_of(wm: &WmState) -> String {
     let line = |w: &lume_wm::WmWindow| format!("- {} {:?}{}\n", w.app_id, w.title, if w.focused { " [in front]" } else { "" });
     wm.windows.iter().filter(|w| !w.minimized).take(12).map(line).collect()
 }
@@ -524,7 +541,7 @@ async fn carry_out_one(shared: &Arc<Mutex<SharedState>>, act: &Act, scale: Scale
 }
 
 /// A text in small parts, its line ends and tabs as the keys they are.
-fn typing(text: &str, together: usize) -> Vec<Vec<DiveInputOp>> {
+pub(crate) fn typing(text: &str, together: usize) -> Vec<Vec<DiveInputOp>> {
     let mut parts = Vec::new();
     let mut held = String::new();
     let key = |name: &str| vec![DiveInputOp::KeyCombo { keys: vec![name.into()] }];
@@ -551,7 +568,7 @@ fn typing(text: &str, together: usize) -> Vec<Vec<DiveInputOp>> {
 
 /// The windows that input at `at` may be for, the likeliest first: lume-comp tells which of them is really there. For keys it is
 /// the one in front.
-fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
+pub(crate) fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
     let front = in_front(wm).map(|w| w.id.clone());
     let Some((x, y)) = at else { return front.into_iter().collect() };
     let holds = |w: &&lume_wm::WmWindow| {
@@ -570,14 +587,19 @@ fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
 }
 
 /// Sends `ops` to the window they land on, straight to lume-comp.
-async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
-    let began = Instant::now();
+pub(crate) async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
     refresh_windows(shared).await;
     let windows = aims(&shared.lock().await.wm_state, at);
+    send_to(shared, ops, windows).await.map(drop)
+}
+
+/// The same for the first of `windows` that is there. Which one it was.
+pub(crate) async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>) -> Result<String, String> {
+    let began = Instant::now();
     let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
         let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id).await;
-        went = sent;
+        went = sent.map(|()| id.clone());
         if !elsewhere {
             break;
         }
@@ -589,7 +611,7 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Optio
     went
 }
 
-async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], hold: Option<Hold>, from: (f64, f64)) -> Result<(), String> {
+pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], hold: Option<Hold>, from: (f64, f64)) -> Result<(), String> {
     refresh_windows(shared).await;
     let windows = aims(&shared.lock().await.wm_state, Some(from));
     let mut went = Err(NOBODY_THERE.to_string());
@@ -697,6 +719,10 @@ mod tests {
 
     /// A turn of the direct Dive on a fake lume-comp, with what the model says given.
     async fn turn(name: &str, answers: Vec<Answer>) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, tokio::task::JoinHandle<()>) {
+        turn_of(name, Mind::Script(std::sync::Mutex::new(answers.into_iter().map(Ok).collect()))).await
+    }
+
+    async fn turn_of(name: &str, mind: Mind) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, tokio::task::JoinHandle<()>) {
         STANDS_IN.set(true);
         let picture = CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..CapturedFrame::default() };
         crate::capture::PICTURE.set(Some(picture));
@@ -708,10 +734,92 @@ mod tests {
             st.turn_gen = st.halt.load(std::sync::atomic::Ordering::Acquire);
             (st.turns, st.turn_gen)
         };
-        let mind = Mind::Script(std::sync::Mutex::new(answers.into_iter().map(Ok).collect()));
         let work = daemon::direct_turn(Arc::clone(&shared), mind, "desenha".into(), number, epoch, Allowed(()));
         let task = tokio::spawn(daemon::in_task(epoch, work));
         (shared, seen, task)
+    }
+
+    /// A `claude` that writes each of `replies` to one question, in parts, and says that it is over. The last one never ends when it
+    /// `hangs`.
+    fn writes(name: &str, replies: &[&[&str]], hangs: bool) -> (crate::model_cli::tests::FakeCli, Mind) {
+        let mut script = String::new();
+        for (i, parts) in replies.iter().enumerate() {
+            script.push_str("read -r l\n");
+            for part in *parts {
+                let line = json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": part } } });
+                script.push_str(&format!("printf '%s\\n' '{line}'\n"));
+            }
+            script.push_str(if hangs && i + 1 == replies.len() { "exec sleep 60\n" } else { "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'\n" });
+        }
+        let cli = crate::model_cli::tests::FakeCli::saying(name, &script);
+        let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        (cli, Mind::Lines { config })
+    }
+
+    #[tokio::test]
+    async fn by_lines_each_act_goes_out_as_its_line_ends_and_done_ends_it() {
+        let first: &[&str] = &["say \"Abrindo", " o menu\"\nclick 100", " 50\ntype \"oi\"\npress ctrl+d"];
+        let (cli, mind) = writes("lines-loop", &[first, &["done \"Está desenhado.\""]], false);
+        let (shared, seen, task) = turn_of("lines-loop", mind).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        let sent = sent(&seen);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!((sent[0]["x"].as_f64(), sent[0]["y"].as_f64()), (Some(200.0), Some(100.0)), "in places of the screen");
+        assert_eq!((sent[1]["text"].as_str(), sent[2]["type"].as_str()), (Some("oi"), Some("key_combo")), "also the last line, which has no end of its own");
+        let told: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::StepLog { step } if step.kind == doing::PHRASE && step.detail == "Abrindo o menu")), "{told:?}");
+        assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: true, summary } if summary == "Está desenhado.")), "{told:?}");
+        drop(cli);
+    }
+
+    /// The model is still writing: what it wrote so far is on the screen already, what is held does not stay down, and after a stop
+    /// nothing goes out.
+    #[tokio::test]
+    async fn by_lines_what_is_held_is_let_go_when_no_line_comes() {
+        let (_cli, mind) = writes("lines-held", &[&["move 10 10\nhold mouse left\nmove 300 200\nmove 20 2"]], true);
+        let (shared, seen, task) = turn_of("lines-held", mind).await;
+        let is = |op: &serde_json::Value, pressed: bool| op["type"] == "pointer_button" && op["pressed"] == pressed;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !sent(&seen).iter().any(|op| is(op, false)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it is let go");
+        let all = sent(&seen);
+        assert_eq!(all.iter().filter(|op| is(op, true)).count(), 1);
+        let far = all.iter().filter_map(|op| op["x"].as_f64()).fold(0.0, f64::max);
+        assert_eq!(far, 600.0, "the line without an end did not run");
+        assert!(all.iter().filter(|op| op["type"] == "pointer_move_abs").count() > 10, "in small steps");
+        let stopped = Instant::now();
+        shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("it ends").unwrap();
+        assert!(stopped.elapsed() < Duration::from_millis(500), "{:?}", stopped.elapsed());
+        let went = daemon::tests::inputs(&seen);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(daemon::tests::inputs(&seen), went);
+    }
+
+    /// Alt of a line is given to the drag, which presses it once the button is down, and is held again after it.
+    #[tokio::test]
+    async fn by_lines_alt_that_is_held_goes_with_the_drag() {
+        let (_cli, mind) = writes("lines-alt", &[&["hold alt\ndrag 10 10 200 100\nrelease alt\n"], &["done \"Copiei.\""]], false);
+        let (_shared, seen, task) = turn_of("lines-alt", mind).await;
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        let ways: Vec<String> = sent(&seen)
+            .iter()
+            .filter(|op| op["type"] != "pointer_move_abs")
+            .map(|op| format!("{} {}", op["keysym"].as_str().map_or("button".into(), str::to_lowercase), op["pressed"]))
+            .collect();
+        let alt = |up: &str| up.starts_with("alt");
+        let button = |what: &str| ways.iter().position(|way| way == what).unwrap();
+        let (down, up) = (button("button true"), button("button false"));
+        assert!(down < up, "{ways:?}");
+        // held by the line, up, held by the drag, up, held again, and released by its line
+        let state = |until: usize| ways[..until].iter().filter(|way| alt(way)).map(|way| if way.ends_with("true") { 1 } else { -1 }).sum::<i32>();
+        assert_eq!((state(down), state(up), state(ways.len())), (0, 1, 0), "{ways:?}");
+        assert_eq!(ways.iter().filter(|way| alt(way)).count(), 6, "{ways:?}");
     }
 
     fn acts(acts: Vec<Act>) -> Answer {
