@@ -1440,9 +1440,11 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
 
 /// Where `element` of `scene` is right now, for the direct Dive to click on: read from the app again, brought into view when it is not
 /// there any more, and at a point that is its own. What the list said of its place counts for nothing. `Err` is for the model.
-// The loop that asks for it is changed by somebody else right now, and calls it from the next commit on.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn place_now(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: &Element) -> Result<(f64, f64), String> {
+    #[cfg(test)]
+    if tests::screen().is_some() {
+        return Ok(tests::PLACE.get().unwrap_or(element.rect.center()));
+    }
     let began = Instant::now();
     let wm = fresh_wm(shared).await;
     if focused_window(&wm).is_some_and(|front| front.id != scene.window_id) {
@@ -5571,6 +5573,11 @@ pub(crate) mod tests {
         let told = &shared.lock().await.turn_guard.told;
         let times = |what: &String| told.iter().filter(|told| *told == what).count();
         (times(&yes) > times(&done)).then_some(done)
+    }
+
+    thread_local! {
+        /// Where every element of the described screen is by the time of the click, when not where the list had it.
+        pub(crate) static PLACE: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
     }
 
     /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test has.

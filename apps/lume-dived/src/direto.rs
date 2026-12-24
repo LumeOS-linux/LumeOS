@@ -37,6 +37,8 @@ const SHOWS: Duration = Duration::from_millis(250);
 const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
+/// An app takes no longer than this to say where one of them is now, also when it has to scroll to it.
+const PLACED_IN: Duration = Duration::from_secs(2);
 const MOST_LISTED: usize = 120;
 const LONGEST_WAIT: u64 = 10_000;
 /// What a line holds down is let go when no other line came for this long.
@@ -1000,14 +1002,20 @@ fn shown(act: &Act, scene: Option<&Scene>) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, this: &mut Round, epoch: u64) -> Result<(), String> {
     let place = |x: i64, y: i64| scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"));
-    let item = |item: i64| {
-        let found = scene.into_iter().flat_map(listed).find(|e| i64::from(e.id) == item);
-        found.map(|e| e.rect.center()).ok_or_else(|| format!("#{item} is not in the list of this turn"))
+    // Where it is by now: the list is as old as the thinking of the model.
+    let item = async |item: i64| {
+        let found = scene.and_then(|scene| Some((scene, listed(scene).find(|e| i64::from(e.id) == item)?)));
+        let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
+        let now = Box::pin(crate::actions::place_now(shared, scene, element));
+        tokio::time::timeout(PLACED_IN, now).await.unwrap_or_else(|_| Err("its app did not say in time where it is: use coordinates".into()))
     };
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
-        Act::PressItem { item: n } | Act::FocusItem { item: n } => hands.click(shared, item(*n)?, DiveMouseButton::Left, 1).await,
+        Act::PressItem { item: n } | Act::FocusItem { item: n } => {
+            let at = item(*n).await?;
+            hands.click(shared, at, DiveMouseButton::Left, 1).await
+        }
         Act::Drag { x1, y1, x2, y2 } => hands.drag(shared, &[place(*x1, *y1)?, place(*x2, *y2)?]).await,
         Act::Path { points } => hands.drag(shared, &points.iter().map(|&(x, y)| place(x, y)).collect::<Result<Vec<_>, _>>()?).await,
         Act::Scroll { x, y, dx, dy } => {
@@ -1019,7 +1027,8 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
         Act::TypeItem { item: n, text, wpm } => {
-            hands.click(shared, item(*n)?, DiveMouseButton::Left, 1).await?;
+            let at = item(*n).await?;
+            hands.click(shared, at, DiveMouseButton::Left, 1).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
             Box::pin(direct::write(shared, text, *wpm)).await
         }

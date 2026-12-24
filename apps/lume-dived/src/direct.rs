@@ -1039,6 +1039,23 @@ pub(crate) mod tests {
         drop(cli);
     }
 
+    /// The model thought for a while, and the page went on under it.
+    #[tokio::test]
+    async fn by_lines_a_number_is_clicked_where_its_element_is_now() {
+        let mut screen = crate::scene::Scene::empty(1, None, "");
+        screen.elements.push(crate::scene::Element { id: 7, ..crate::scene::tests::element("Salvar", 100.0, 100.0, false) });
+        crate::actions::tests::describe_screen(Some(screen));
+        crate::actions::tests::PLACE.set(Some((321.0, 432.0)));
+        let (_cli, mind) = writes("lines-moved", &[&["press #7"], &["done \"Pronto.\""]], false);
+        let (_shared, seen, task) = turn_of("lines-moved", "clica em Salvar", mind).await;
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        crate::actions::tests::PLACE.set(None);
+        crate::actions::tests::describe_screen(None);
+        let sent = sent(&seen);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["x"].as_f64(), sent[0]["y"].as_f64()), (Some(321.0), Some(432.0)));
+    }
+
     /// Nothing went out, and the user must not read that it is done.
     #[tokio::test]
     async fn by_lines_done_after_a_line_that_was_refused_is_not_the_end() {
