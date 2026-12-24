@@ -1669,14 +1669,17 @@ async fn an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one
         after_inputs(&sock, 0, after);
         shared.lock().await.looked = Some(front.clone());
         crate::scene::tests::ROLE.set(role);
+        // which page this is can be told, and so the second one can be asked about
+        crate::scene::tests::ADDRESS.set(Some(SHOP));
         describe_screen(Some(page(&front, vec![button()])));
         let press = || dispatch_request(step(json!({ "type": "click", "target": "Excluir" })), &shared);
         let second = press().await;
         assert_eq!((second.ok, acts(&seen).len()), (goes, 1 + usize::from(goes)), "{name}: {:?}", second.error);
-        assert!(goes || second.error.unwrap().ends_with(confirm::OPEN_IT), "{name}");
+        assert!(goes || second.error.as_ref().unwrap().ends_with(confirm::OPEN_IT), "{name}: {:?}", second.error);
         // whichever did it, that was the one time
         let third = press().await;
         assert!(!third.ok && acts(&seen).len() == 1 + usize::from(goes), "{name}: {:?}", third.error);
+        crate::scene::tests::ADDRESS.set(None);
         crate::scene::tests::ROLE.set(None);
         describe_screen(None);
     }
@@ -1691,12 +1694,14 @@ async fn an_entry_that_erases_at_once_erases_one_thing_for_one_order() {
     shared.lock().await.config.claude_bin = Some(cli.bin.clone());
     a_picture();
     only_asks(&shared, "exclui este arquivo").await;
+    crate::scene::tests::ADDRESS.set(Some(SHOP));
     for goes in [true, false] {
         describe_screen(Some(listed(vec![element(if goes { "contrato.pdf" } else { "contas.pdf" }, 300.0, 300.0, false), entry("Excluir", 24.0, 148.0)])));
         let reply = dispatch_request(step(json!({ "type": "click", "target": "Excluir" })), &shared).await;
         assert_eq!((reply.ok, acts(&seen).len()), (goes, 1), "{:?}", reply.error);
-        assert!(goes || reply.error.unwrap().ends_with(confirm::OPEN_IT));
+        assert!(goes || reply.error.as_ref().unwrap().ends_with(confirm::OPEN_IT), "{:?}", reply.error);
     }
+    crate::scene::tests::ADDRESS.set(None);
     describe_screen(None);
 }
 
