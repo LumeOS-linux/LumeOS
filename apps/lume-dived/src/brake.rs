@@ -29,6 +29,7 @@ use crate::daemon::{
     update_wm_state,
 };
 use crate::glide::Halt;
+use crate::lumeos_apps::{is_same_picture, keeps_the_text};
 use crate::risk::is_window_asked_for;
 use crate::scene::Element;
 use crate::terminals;
@@ -36,6 +37,8 @@ use crate::trace;
 
 /// How long `lume-comp` has to say which windows there are. Without an answer nothing goes out.
 const WINDOWS_WITHIN: Duration = Duration::from_secs(1);
+
+pub(crate) const ANOTHER_PICTURE: &str = "refused: the viewer shows another picture now, so nothing was erased. Look again";
 
 /// How long an open menu has to go after an Escape. A click that comes sooner is taken by the menu, and lume-comp says
 /// that all went well. Without a menu nobody waits.
@@ -284,7 +287,7 @@ impl Brake {
         // 1 and 2: the Dive is on, it may act, nobody stopped the task, and Esc twice would be heard.
         may_go(st, self.epoch)?;
         // 3. The window and its program.
-        let (ops, programs) = window_of(st, action)?;
+        let (mut ops, programs) = window_of(st, action)?;
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
@@ -303,9 +306,21 @@ impl Brake {
         // target. What a model asks to close may not be saved.
         match action {
             Action::Input { ops, .. } if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
-            Action::Seen { seen, yes, .. } => {
+            Action::Seen { ops: given, only, seen, yes } => {
                 seen.holds(&st.wm_state)?;
+                let agreed = seen.asks.as_ref().map(|subject| subject.name.as_str());
+                // The window that gets it, whichever is in front.
+                let to = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state));
+                if to.is_some_and(|to| !is_same_picture(to, given, &st.asked, &st.typed_now(self.epoch), agreed)) {
+                    return Err(ANOTHER_PICTURE.into());
+                }
                 confirm::allows(seen.asks.as_ref(), *yes)?;
+                if let Some(to) = to {
+                    let focused = in_front(&st.wm_state).is_some_and(|front| front.id == to.id);
+                    ops = keeps_the_text(to, focused, ops, &st.asked, &st.typed_now(self.epoch).pointing_at(&seen.said));
+                    // It may put an Escape before a text, which no menu can take: with one open no window has the
+                    // keyboard, and the text was refused above.
+                }
             }
             Action::Window(action, yes) => confirm::allows(confirm::closing(st, action, false)?.as_ref(), *yes)?,
             Action::Shortcut(action, yes) => confirm::allows(confirm::closing(st, action, true)?.as_ref(), *yes)?,

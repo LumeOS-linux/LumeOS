@@ -954,10 +954,22 @@ pub fn is_dotted(title: &str) -> bool {
     head.starts_with('•') || head.ends_with('•')
 }
 
-/// Whether the user wants something closed even if it is not saved.
+/// Whether the user wants something closed even if it is not saved. "Não fecha sem salvar" wants the opposite, and in
+/// "não precisa salvar" the word is part of the order.
 pub fn lets_go(asked: &str) -> bool {
-    let said = plain(&clauses(asked).join(" "));
-    has(&said, LETS_GO) && !has(&said, &["nao descart*", "nao joga fora", "don t discard"])
+    const NOT: &[&str] = &["nao", "nunca", "jamais", "nem", "not", "never", "don t", "dont"];
+    clauses(asked).iter().any(|clause| {
+        // Of "não fecha essa mas fecha a outra sem salvar" the last part counts.
+        [" mas ", " but "].iter().fold(vec![format!(" {clause} ")], |parts, cut| parts.iter().flat_map(|part| part.split(cut).map(|part| format!(" {} ", part.trim())).collect::<Vec<_>>()).collect()).iter().any(|part| {
+            LETS_GO.iter().any(|order| {
+                let words = order.strip_suffix('*').map_or_else(|| format!(" {order} "), |start| format!(" {start}"));
+                part.match_indices(&words).any(|(at, found)| {
+                    let after = format!(" {}", part[at + found.len()..].trim_start());
+                    !has(&part[..at + 1], NOT) && !starts(&after, NOT)
+                })
+            })
+        })
+    })
 }
 
 /// Whether "sem salvar" was said about this. By the name of a file, it is about that file. By the name of a program, or
@@ -1870,6 +1882,18 @@ fn says_itself(kind: Kind, target: &Target, around: &Around) -> bool {
         Kind::LetIn => named(target.name) == Some(Kind::Account),
         _ => named(target.name) == Some(kind),
     }
+}
+
+/// Whether the user asked to erase the file that a window shows. `called` is all it may be called, beside
+/// the title.
+pub fn asks_to_erase(asked: &str, called: &str, title: &str) -> bool {
+    let target = Target { name: called, role: "button", ..Target::default() };
+    is_asked(Kind::Erase, &target, &Around { asked, title, ..Around::default() })
+}
+
+/// Whether these words name something that erases.
+pub fn says_erase(said: &str) -> bool {
+    named(said) == Some(Kind::Erase) || has(&plain(said), &["lixeira"])
 }
 
 /// Words that name a kind of thing, and not which one.
@@ -3976,6 +4000,18 @@ mod tests {
         assert!(!close("fecha o firefox", true) && !close("vê a página", true) && !close("não fecha a ata", true) && !close("", true));
         assert!(is_window_asked_for("fecha o navegador", "firefox", "Notícias", false));
         assert!(lets_go("fecha a janela sem salvar") && !lets_go("fecha a ata") && !lets_go("escreve \"sem salvar\" na nota"));
+        for asked in [
+            "fecha, não precisa salvar", "don't save, just close", "fecha e descarta", "não salva, só fecha", "não, fecha sem salvar", "fecha mesmo assim", "you can discard it",
+            "não fecha essa mas fecha a outra sem salvar", "fecha sem salvar mas não apaga nada",
+        ] {
+            assert!(lets_go(asked), "{asked}");
+        }
+        for asked in [
+            "don't close it without saving", "não quero que feche sem salvar", "nunca fecha sem salvar", "não sai sem salvar", "fecha a aba, mas não fecha sem salvar", "do not discard it",
+            "never close without saving", "não descarta nada", "não joga fora", "sem salvar não fecha", "nem fecha nem descarta",
+        ] {
+            assert!(!lets_go(asked), "{asked}");
+        }
     }
 
     #[test]

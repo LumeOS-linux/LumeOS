@@ -491,7 +491,7 @@ fn realtime_tools_schema() -> Value {
         {
             "type": "function",
             "name": "dive_open",
-            "description": "Start a desktop app by name (resolving spoken aliases like graphee -> asterly-graphee, pyxis -> asterly-pyxis, chrome, firefox). Terminals never open. To go to a website, type its address in the address bar of the browser instead.",
+            "description": "Start a desktop app by name (resolving spoken aliases like graphee -> asterly-graphee, pyxis -> asterly-pyxis, chrome, firefox). Terminals never open. Also opens a file or folder, by its name exactly as the user said it. To go to a website, type its address in the address bar of the browser instead.",
             "parameters": {
                 "type": "object",
                 "required": ["app"],

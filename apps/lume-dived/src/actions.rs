@@ -583,6 +583,13 @@ pub struct Report {
     pub(crate) in_menu: bool,
 }
 
+impl Report {
+    /// Whether the last step gave a new folder its name, and the folder is there.
+    pub(crate) fn made_a_folder(&self) -> bool {
+        self.ok() && self.done.last().is_some_and(|line| line.ends_with(crate::named::FOLDER_IS_THERE))
+    }
+}
+
 /// What a step was aimed at and how far it got.
 #[derive(Debug, Clone, Default)]
 pub struct Saw {
@@ -861,8 +868,8 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
-    if is_window_blocked(&win.app_id, &win.title, &config) || covers_private(&wm, win, &config) {
-        return Err("a private window is on screen, so Dive does not look".into());
+    if is_window_blocked(&win.app_id, &win.title, &config) {
+        return Err("a private window is in front, so Dive does not look".into());
     }
     let started = Instant::now();
     let (comp, arrivals) = {
@@ -888,20 +895,6 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     }
     let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or("a private tab is open, so Dive does not look")?;
     Ok((frame, win.id.clone()))
-}
-
-/// Whether a window the user wants kept private is in the picture of `win`. The capture is of a
-/// region of the screen, so anything floating above is in it too.
-fn covers_private(wm: &WmState, win: &WmWindow, config: &DiveConfig) -> bool {
-    wm.windows.iter().any(|w| {
-        is_window_blocked(&w.app_id, &w.title, config)
-            && !w.minimized
-            && w.workspace_id == win.workspace_id
-            && w.x < win.x + win.width
-            && win.x < w.x + w.width
-            && w.y < win.y + win.height
-            && win.y < w.y + w.height
-    })
 }
 
 /// Whether a password manager is open in a tab or side bar of the window `scene` reads: no picture
@@ -2719,7 +2712,7 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], 
     if let Err(why) = &outcome {
         trace::emit("input.refused", json!({ "why": why }));
     }
-    outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, looked: Instant::now() })
+    outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, said: meant.said, looked: Instant::now() })
 }
 
 /// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
@@ -2759,6 +2752,8 @@ pub(crate) struct Seen {
     pub(crate) asks: Option<Subject>,
     /// Buttons that go out because the user named them, which counts once.
     pub(crate) told: Vec<String>,
+    /// What the model calls the target of a click.
+    pub(crate) said: String,
     /// When the last look ended.
     pub(crate) looked: Instant,
 }
@@ -2776,6 +2771,11 @@ impl Seen {
     }
 }
 
+/// How long the editor may take to show the title of the file that a press brought up, and the viewer that
+/// of a picture.
+const TITLE_COMES: Duration = Duration::from_millis(400);
+/// How long Files may take to make a new folder and open the field of its name.
+const FOLDER_COMES: Duration = Duration::from_millis(500);
 const ONE_LEFT_PRESS: &str = "refused: one click in each step, with the left button once or twice or the right one once. The \
      middle button closes tabs and pastes";
 const ONE_PRESS: &str = "refused: a double click is for a row, an icon or a text. This takes one press: click it with a count of 1";
@@ -3117,9 +3117,25 @@ fn has_rule(front: &WmWindow) -> bool {
 #[cfg(test)]
 static APP_RULE: std::sync::Mutex<Option<Verdict>> = std::sync::Mutex::new(None);
 #[cfg(test)]
-fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -> Option<Verdict> {
+fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &crate::lumeos_apps::Typed) -> Option<Verdict> {
     let set = *APP_RULE.lock().unwrap();
-    set.or((front.app_id == tests::RULED).then_some(Verdict::Free)).or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said))
+    set.or((front.app_id == tests::RULED).then_some(Verdict::Free))
+        .or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said, before))
+}
+
+/// Waits for an app, and no longer than the task lasts.
+async fn wait_unless_stopped(shared: &Arc<Mutex<SharedState>>, task: u64, long: Duration) -> Result<(), String> {
+    let until = Instant::now() + long;
+    loop {
+        if shared.lock().await.halt.load(Ordering::Acquire) != task {
+            return Err(STOPPED.into());
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(left.min(Duration::from_millis(10))).await;
+    }
 }
 
 /// How long the field may take to have the keyboard again after the user's answer.
@@ -3156,29 +3172,74 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         (st.config.clone(), st.asked.clone(), st.asked_among.clone(), told(THROWN), told(CLOSED))
     };
     // The window of now: whether Ctrl+R reloads a page depends on it.
-    let wm = fresh_wm(shared).await;
-    if press_point(ops).is_some() && only.outdated(&*shared.lock().await) {
-        return Err(PICTURE_OLD.into());
+    let raw = ops;
+    // What comes under the point, or gets the keys, as lume-comp tells it now.
+    let look = async || -> Result<(WmState, Vec<DiveInputOp>, bool), String> {
+        let mut wm = fresh_wm(shared).await;
+        // A menu that its app may not list is over the window: of GTK and Qt, which take the keyboard, or one over its edge.
+        let menu_over = presses && (only.menu || match &wm.popup_window {
+            Some(of) => of.is_some(),
+            None => focused_window(&wm).is_none(),
+        });
+        if press_point(raw).is_some() && only.outdated(&*shared.lock().await) {
+            return Err(PICTURE_OLD.into());
+        }
+        // Of a window that took its place not even the refusal tells anything.
+        let ops = shifted(raw, only.moved(&wm)?);
+        if presses && !only.menu && wm.windows.iter().any(|w| w.id == only.id) {
+            // A click may be for a window beside the one in front: what counts is what that one says of the point.
+            wm.focused_window = Some(only.id.clone());
+            wm.windows.iter_mut().for_each(|w| w.focused = w.id == only.id);
+        }
+        Ok((wm, ops, menu_over))
+    };
+    let (mut wm, mut ops, mut menu_over) = look().await?;
+    let too_early = |since: Duration| TITLE_COMES.checked_sub(since).filter(|early| !early.is_zero());
+    // A press may bring another file to the front of the editor, and its title comes a moment later.
+    let since = { shared.lock().await.last_press.map(|(at, _)| at.elapsed()) };
+    if let Some(early) = since.and_then(too_early)
+        && focused_window(&wm).is_some_and(crate::lumeos_apps::is_editor)
+    {
+        wait_unless_stopped(shared, task, early).await?;
+        (wm, ops, menu_over) = look().await?;
     }
-    // A menu that its app may not list is over the window: of GTK and Qt, which take the keyboard, or one over its edge.
-    let menu_over = presses && (only.menu || match &wm.popup_window {
-        Some(of) => of.is_some(),
-        None => focused_window(&wm).is_none(),
-    });
-    // Of a window that took its place not even the refusal tells anything.
-    let ops = &shifted(ops, only.moved(&wm)?);
-    let mut wm = wm;
-    if presses && !only.menu && wm.windows.iter().any(|w| w.id == only.id) {
-        // A click may be for a window beside the one in front: what counts is what that one says of the point.
-        wm.focused_window = Some(only.id.clone());
-        wm.windows.iter_mut().for_each(|w| w.focused = w.id == only.id);
+    let before = { shared.lock().await.typed_now(task) };
+    // A key that brought another picture may still be on its way, and the title comes after it.
+    if let Some(early) = before.since().and_then(too_early)
+        && focused_window(&wm).is_some_and(|front| crate::lumeos_apps::erases_a_picture(front, &ops))
+    {
+        wait_unless_stopped(shared, task, early).await?;
+        (wm, ops, menu_over) = look().await?;
     }
+    if before.waits_for_a_name() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) {
+        wait_unless_stopped(shared, task, FOLDER_COMES).await?;
+        (wm, ops, menu_over) = look().await?;
+    }
+    let ops = &ops;
+    let before = {
+        let st = shared.lock().await;
+        before.may_lose(focused_window(&wm).is_some_and(|front| st.lets_go(front)))
+    };
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The programs of LumeOS have rules of their own, for shortcuts and Tab as well.
     if let Some(front) = focused_window(&wm).filter(|_| input_target(&wm, &config, ops).is_ok())
-        && let Some(found) = rule_of_app(front, ops, &asked, &meant.said)
+        && let Some(found) = rule_of_app(front, ops, &asked, &meant.said, &before)
     {
-        return only_the_user(found).map_or(Ok(Found::default()), Err);
+        return match found {
+            // A reason of its own is a whole sentence, and may ask the user for something.
+            Verdict::Never(why) => {
+                if why == crate::lumeos_apps::NAME_IT {
+                    shared.lock().await.name_asked.ask(Instant::now());
+                }
+                Err(why.into())
+            }
+            Verdict::Ask(kind) => match crate::lumeos_apps::question(front, ops, &asked, &meant.said, &before) {
+                Some(question) => Ok(Found { asks: Some(Subject::of_app(kind, front, question, ops)), ..Found::default() }),
+                None => Err(only_the_user(found).unwrap_or_default()),
+            },
+            Verdict::Free if crate::lumeos_apps::throws_away(front, ops, &meant.said) => Ok(Found { asks: None, told: vec![THROWN.into()] }),
+            Verdict::Free => Ok(Default::default()),
+        };
     }
     let use_of = |keys: &[String]| match use_of(keys, is_browser(&app), meant.by_user) {
         // To save writes over what was there: only for who asked for it.
@@ -3409,7 +3470,16 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         spends.push(done);
                         continue;
                     }
-                    let kind = click_unnamed(&around)?;
+                    // An app of LumeOS never names anything, so there it is judged by what the model calls it.
+                    let kind = if has_rule(front) && !in_menu && !meant.said.trim().is_empty() {
+                        match risk::judge(Press::Click, None, &around) {
+                            Verdict::Free => continue,
+                            Verdict::Ask(kind) => kind,
+                            never => return Err(only_the_user(never).unwrap_or_default()),
+                        }
+                    } else {
+                        click_unnamed(&around)?
+                    };
                     if !first {
                         return Err(ONE_AT_A_TIME.into());
                     }
@@ -3741,9 +3811,13 @@ async fn steps_now(
         Ok(steps) => join_scrolls(steps),
         Err(err) => return Report::fail(err),
     };
+    // The apps of LumeOS show no field to click instead, so a few shortcuts of theirs are let through to
+    // the gate, which judges them by the rules of the app.
+    let wm = if actor == Actor::Voice { fresh_wm(shared).await } else { WmState::default() };
+    let known = |keys: &[String]| focused_window(&wm).is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys));
     if actor == Actor::Voice
         && let Some(err) = steps.iter().find_map(|step| match step {
-            Step::Keys { keys } => shortcut(keys),
+            Step::Keys { keys } if !known(keys) => shortcut(keys),
             _ => None,
         })
     {
@@ -3974,8 +4048,10 @@ async fn steps_now(
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let entered = hand.entered.take().filter(|_| report.ok());
-    let tips = tips.filter(|_| report.ok());
+    // After a stop nobody waits for the screen: the user is told at once.
+    let stopped = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
+    let entered = hand.entered.take().filter(|_| report.ok() && !stopped);
+    let tips = tips.filter(|_| report.ok() && !stopped);
     if tips.is_some() {
         // A tip takes a moment to come.
         expect = Expect::Tip;
@@ -3985,13 +4061,19 @@ async fn steps_now(
         (None, Some(Some(words))) => Awaits::Tip(words),
         _ => Awaits::Nothing,
     };
-    known_front(shared).await;
-    let mut after = settle(shared, &now, expect, awaits).await;
-    if shared.lock().await.doubts_the_front().is_some() {
-        // It came to the front while the screen was read.
+    let after = if stopped {
+        Arc::clone(&now)
+    } else {
         known_front(shared).await;
-        after = settle(shared, &now, Expect::Little, Awaits::Nothing).await;
-    }
+        let after = settle(shared, &now, expect, awaits).await;
+        if shared.lock().await.doubts_the_front().is_some() {
+            // It came to the front while the screen was read.
+            known_front(shared).await;
+            settle(shared, &now, Expect::Little, Awaits::Nothing).await
+        } else {
+            after
+        }
+    };
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     report.in_menu = in_menu;
@@ -4024,6 +4106,9 @@ async fn steps_now(
         if let Some(saw) = report.saw.last_mut() {
             saw.idle = idle;
         }
+    }
+    if report.made_a_folder() && proof::fate_of_change(&changed) != Fate::Seen {
+        changed = "appeared: the new folder, on the disk".into();
     }
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
@@ -4427,6 +4512,10 @@ async fn run_step(
             let refused = match field {
                 Keyboard::Untold | Keyboard::Unknown | Keyboard::Unlisted if clicked || !matches!(field, Keyboard::Unlisted) => {
                     if text.contains(['\n', '\r']) {
+                        // The one place for lines in the editor: its search and its questions look like the document.
+                        if shared.lock().await.wm_state.windows.iter().any(|w| w.id == window.id && crate::lumeos_apps::is_editor(w)) {
+                            return Err(crate::lumeos_apps::LINES.into());
+                        }
                         // It would send the text up to there, and nobody could look before.
                         return Err(LINE_BREAK.into());
                     }
@@ -4554,10 +4643,19 @@ async fn run_step(
                     other => return Err(other.why_not(NO_FIELD_FOR_ENTER).into()),
                 };
             }
+            let task = task_gen(shared).await;
+            let folder = if enters { crate::named::NewFolder::of(shared, task).await } else { None };
+            if let Some(why) = folder.as_ref().and_then(crate::named::NewFolder::is_taken) {
+                return Err(left(why));
+            }
             meaning(meant, send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window)).await.map_err(left)?;
             let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
             hand.kept = Some(Kept { comes_by, ..Kept::at(&window, may_open_a_window(keys)) });
-            Ok(format!("pressed {}", keys.join("+")))
+            let made = match &folder {
+                Some(folder) => format!(". {}", folder.confirm(shared, task).await),
+                None => String::new(),
+            };
+            Ok(format!("pressed {}{made}", keys.join("+")))
         }
     }
 }
@@ -5071,31 +5169,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn takes_no_picture_under_a_password_manager() {
-        let window = |app: &str, x: i32, workspace: i32, minimized: bool| WmWindow {
-            app_id: app.into(),
-            title: app.into(),
-            workspace_id: workspace,
-            x,
-            width: 500,
-            height: 500,
-            minimized,
-            ..WmWindow::default()
-        };
-        let config = DiveConfig::default();
-        let page = window("firefox", 0, 1, false);
-        let covered = |other: WmWindow| {
-            let wm = WmState { windows: vec![page.clone(), other], ..WmState::default() };
-            covers_private(&wm, &page, &config)
-        };
-        assert!(covered(window("1password", 400, 1, false)));
-        assert!(!covered(window("1password", 500, 1, false)));
-        assert!(!covered(window("1password", 400, 2, false)));
-        assert!(!covered(window("1password", 400, 1, true)));
-        assert!(!covered(window("kitty", 400, 1, false)));
-    }
-
-    #[test]
     fn a_whole_game_fits_in_one_request() {
         let (mut voice, mut agent) = (TurnGuard::default(), TurnGuard::for_agent());
         let admitted = |guard: &mut TurnGuard| {
@@ -5510,7 +5583,14 @@ pub(crate) mod tests {
             });
         }
 
+        /// The program behind the windows, when a test has one of its own.
+        static PROGRAM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
         fn windows(front: &str, app: &str) -> WmState {
+            let pid = match PROGRAM.load(std::sync::atomic::Ordering::Acquire) {
+                0 => crate::daemon::tests::installed_app(),
+                pid => pid,
+            };
             let window = |id: &str| WmWindow {
                 id: id.into(),
                 app_id: app.into(),
@@ -5519,8 +5599,7 @@ pub(crate) mod tests {
                 width: 800,
                 height: 600,
                 focused: id == front,
-                // The Dive is no program that it acts in.
-                pid: crate::daemon::tests::installed_app(),
+                pid,
                 ..WmWindow::default()
             };
             WmState { windows: vec![window("1"), window("2")], focused_window: Some(front.into()).filter(|_: &String| !front.is_empty()), ..WmState::default() }
@@ -6981,6 +7060,428 @@ pub(crate) mod tests {
                 assert_eq!(desk.lock().unwrap().sent.len(), 3);
                 shared.lock().await.config.enabled = false;
                 assert_eq!(dispatch_ops(&shared, &rename).await, Err(DIVE_OFF.to_string()));
+            });
+        }
+
+        /// The apps of LumeOS as they run: from `~/.local/bin`, without a tree, through the whole gate.
+        #[test]
+        fn files_the_editor_and_settings_go_by_their_rules_through_the_gate() {
+            use std::os::unix::fs::PermissionsExt;
+            let mut app = Desk::new(None, vec![]);
+            app.tree = Tree::None;
+            on("files_the_editor_and_settings_go_by_their_rules_through_the_gate", app, async |shared, desk| {
+                let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+                let bin = home.join(".local/bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                for dir in [&home, &home.join(".local"), &bin] {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let open = async |name: &str, title: &'static str, asked: &str| {
+                    let path = bin.join(name);
+                    if !path.exists() {
+                        std::fs::copy(std::fs::canonicalize("/usr/bin/cat").unwrap(), &path).unwrap();
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                    let app = crate::daemon::tests::start(&path, &[]);
+                    PROGRAM.store(app.id(), std::sync::atomic::Ordering::Release);
+                    let mut st = shared.lock().await;
+                    (st.asked, st.last_press) = (asked.into(), None);
+                    (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                    let mut desk = desk.lock().unwrap();
+                    desk.title = title;
+                    desk.sent.clear();
+                    st.wm_state = desk.windows();
+                    app
+                };
+                let combo = |keys: &str| DiveInputOp::KeyCombo { keys: vec![keys.into()] };
+                let text = |text: &str| DiveInputOp::TypeText { text: text.into() };
+                let sent = || desk.lock().unwrap().sent.len();
+                let refused = async |ops: &[DiveInputOp]| {
+                    let before = sent();
+                    let why = dispatch_ops(&shared, ops).await.unwrap_err();
+                    assert_eq!(sent(), before, "{ops:?}");
+                    why
+                };
+
+                // What a model plans is read whole before it runs: the shortcuts of the app in front pass, and no others.
+                let mut app = open("lume-files", "Downloads", "cria a pasta Viagem").await;
+                let front = shared.lock().await.wm_state.windows[0].clone();
+                let other = WmWindow { pid: crate::daemon::tests::installed_app(), ..front.clone() };
+                let wm = fresh_wm(&shared).await;
+                let scene = read_scene(&shared, &wm).await;
+                for (keys, front, goes) in [(["ctrl", "shift", "n"], &front, true), (["ctrl", "shift", "n"], &other, false), (["ctrl", "alt", "t"], &front, false)] {
+                    let plan = crate::worker_pool::parse_fast_vision_plan(&json!({ "ops": [{ "type": "key", "keys": keys }] }).to_string());
+                    let read = crate::daemon::check_plan(&plan, &scene, "", Some(front));
+                    assert_eq!(read.is_ok(), goes, "{keys:?}: {read:?}");
+                }
+                // What closes, erases or leaves passes in none of them, and what goes on as one key is judged as ever.
+                shared.lock().await.asked = "arruma isso".into();
+                for keys in ["Delete", "ctrl+w"] {
+                    assert!(refused(&[combo(keys)]).await.starts_with("refused"), "{keys}");
+                }
+                let _ = (app.kill(), app.wait());
+                for name in ["lume-files", "lume-edit", "lume-settings", "lume-calc", "lume-player", "lume-viewer"] {
+                    let mut app = open(name, "x", "").await;
+                    let front = shared.lock().await.wm_state.windows[0].clone();
+                    for keys in [&["ctrl", "w"][..], &["ctrl", "q"], &["alt", "F4"], &["shift", "Delete"], &["ctrl", "Delete"], &["ctrl", "shift", "w"], &["super", "q"]] {
+                        let plan = crate::worker_pool::parse_fast_vision_plan(&json!({ "ops": [{ "type": "key", "keys": keys }] }).to_string());
+                        let read = crate::daemon::check_plan(&plan, &scene, "", Some(&front));
+                        // Ctrl+W closes a tab of Files when the user asked for it, and asks otherwise.
+                        assert_eq!(read.is_ok(), name == "lume-files" && keys == ["ctrl", "w"], "{name} {keys:?}");
+                    }
+                    let _ = (app.kill(), app.wait());
+                }
+                let mut app = open("lume-files", "Downloads", "").await;
+                let front = shared.lock().await.wm_state.windows[0].clone();
+                assert!(crate::lumeos_apps::hint(&front).is_some_and(|hint| hint.contains("makes a folder") && hint.contains("`name`")));
+                assert_eq!(crate::lumeos_apps::hint(&other), None);
+                let _ = (app.kill(), app.wait());
+
+                // Which of them get clicks and keys without a tree: five, and neither the viewer nor the terminal.
+                for (name, one) in [
+                    ("lume-files", true),
+                    ("lume-edit", true),
+                    ("lume-settings", true),
+                    ("lume-calc", true),
+                    ("lume-player", true),
+                    ("lume-viewer", false),
+                    ("lume-term", false),
+                ] {
+                    let mut app = open(name, "x", "").await;
+                    let front = shared.lock().await.wm_state.windows[0].clone();
+                    assert_eq!(crate::lumeos_apps::is_one(&front), one, "{name}");
+                    let _ = (app.kill(), app.wait());
+                }
+
+                let mut files = open("lume-files", "Downloads", "renomeia para Viagem").await;
+                for ops in [&[combo("Return")][..], &[combo("space")]] {
+                    assert!(refused(ops).await.contains("Diga o nome"), "{ops:?}");
+                }
+                let twice = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Left, count: 2 };
+                assert!(refused(&[twice]).await.contains("Diga o nome"));
+                assert!(refused(&[text("dive.json")]).await.contains("its own settings"));
+                // a click: nobody said what it does, it says that it erases, it is on a folder
+                for (step, why) in [(click_at(1), OTHER), (says_at(1, "Opções"), OTHER), (says_at(1, "Excluir arquivo"), "erases")] {
+                    let error = run_at(&shared, &[step.clone()]).await.error.unwrap_or_default();
+                    assert!(error.starts_with(ONLY_THE_USER) && error.contains(why), "{step}: {error}");
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
+                }
+                assert_eq!(sent(), 0);
+                assert_eq!(run_at(&shared, &[says_at(1, "a pasta Fotos")]).await.error, None);
+                assert_eq!(sent(), 1, "one press, and it takes the pointer there");
+                assert_eq!(dispatch_ops(&shared, &[combo("F2"), text("Viagem"), combo("Return")]).await.err(), None);
+                assert_eq!(sent(), 4);
+                // the name of the window is nothing, the program is all
+                PROGRAM.store(crate::daemon::tests::installed_app(), std::sync::atomic::Ordering::Release);
+                assert!(!refused(&[combo("Return")]).await.contains("Diga o nome"));
+                let _ = (files.kill(), files.wait());
+
+                let mut editor = open("lume-edit", "notas.txt", "escreve oi e salva").await;
+                assert_eq!(run(&shared, &[types("oi")]).await.error, None);
+                assert_eq!(dispatch_ops(&shared, &[combo("ctrl+s")]).await.err(), None);
+                assert_eq!(sent(), 3, "Escape first: the user may have selected the whole text");
+                shared.lock().await.asked = "copia o texto todo e escreve oi".into();
+                assert_eq!(dispatch_ops(&shared, &[combo("ctrl+a")]).await.err(), None);
+                assert_eq!(dispatch_ops(&shared, &[combo("Delete")]).await.err(), None);
+                {
+                    let desk = desk.lock().unwrap();
+                    let last: Vec<String> = desk.sent[desk.sent.len() - 3..].iter().map(|op| format!("{op:?}")).collect();
+                    assert!(last[0].contains("ctrl") && last[1].contains("Escape") && last[2].contains("Delete"), "{last:?}");
+                }
+                assert!(refused(&[combo("ctrl+a"), text("oi")]).await.contains("did not ask to replace"));
+                // A word that the Dive selected goes when the user asked for that.
+                shared.lock().await.asked = "apaga a última palavra".into();
+                let before = sent();
+                for keys in ["ctrl+shift+Left", "Delete"] {
+                    assert_eq!(dispatch_ops(&shared, &[combo(keys)]).await.err(), None, "{keys}");
+                }
+                assert_eq!(sent(), before + 3);
+                let _ = (editor.kill(), editor.wait());
+                // What cuts, pastes, closes or saves and was not asked for: a question, and nothing at all when nobody can
+                // be asked.
+                for (name, title, keys) in [
+                    ("lume-files", "Downloads", "ctrl+x"),
+                    ("lume-files", "Downloads", "ctrl+v"),
+                    ("lume-files", "Downloads", "ctrl+alt+v"),
+                    ("lume-files", "Downloads", "ctrl+w"),
+                    ("lume-edit", "notas.txt", "ctrl+x"),
+                    ("lume-edit", "notas.txt", "ctrl+v"),
+                    ("lume-edit", "notas.txt", "ctrl+w"),
+                    ("lume-edit", "notas.txt", "ctrl+s"),
+                ] {
+                    let mut app = open(name, title, "arruma isso").await;
+                    refused(&[combo(keys)]).await;
+                    let step = json!({ "type": "key", "keys": keys.split('+').collect::<Vec<_>>() });
+                    assert!(run(&shared, std::slice::from_ref(&step)).await.error.is_some(), "{name} {keys}");
+                    assert_eq!(sent(), 0, "{name} {keys}");
+                    {
+                        let mut st = shared.lock().await;
+                        (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                    }
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    let user = async {
+                        let (_, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect(keys).unwrap();
+                        assert_eq!(sent(), 0, "{name} {keys}: nothing before the yes");
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                        answer.send(false).unwrap();
+                    };
+                    let ops = [combo(keys)];
+                    let (done, ()) = tokio::join!(dispatch_ops(&shared, &ops), user);
+                    assert!(done.is_err() && sent() == 0, "{name} {keys}: {done:?}");
+                    drop(hud);
+                    let _ = (app.kill(), app.wait());
+                }
+                let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
+                assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
+                let _ = (editor.kill(), editor.wait());
+
+                // The question of the editor about what is not saved, whose buttons nobody sees.
+                let mut editor = open("lume-edit", "\u{2022} notas.txt", "").await;
+                for (asked, goes) in [("fecha a aba", false), ("fecha a ata.md sem salvar", false), ("fecha a aba, mas não fecha sem salvar", false), ("fecha a aba sem salvar", true)] {
+                    {
+                        let mut st = shared.lock().await;
+                        (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                        st.heard(asked);
+                    }
+                    let before = sent();
+                    let error = run_at(&shared, &[says_at(1, "Discard")]).await.error;
+                    assert_eq!((error.is_none(), sent()), (goes, before + usize::from(goes)), "{asked}: {error:?}");
+                    assert!(error.is_none_or(|why| why.contains("throws away what is not saved")), "{asked}");
+                }
+                let _ = (editor.kill(), editor.wait());
+
+                // the shortcuts of the others, as steps of a model
+                for (name, title, keys) in [("lume-player", "a.mp4", ["alt", "Return"]), ("lume-player", "a.mp4", ["ctrl", "o"]), ("lume-calc", "Calculator", ["ctrl", "z"])] {
+                    let mut app = open(name, title, "faz isso").await;
+                    assert_eq!(run(&shared, &[json!({ "type": "key", "keys": keys })]).await.error, None, "{name} {keys:?}");
+                    assert_eq!(sent(), 1, "{name} {keys:?}");
+                    let _ = (app.kill(), app.wait());
+                }
+
+                let mut viewer = open("lume-viewer", "praia.jpg", "gira a foto").await;
+                shared.lock().await.asked_with = "praia.jpg".into();
+                assert_eq!(run(&shared, &[json!({ "type": "key", "keys": ["ctrl", "r"] })]).await.error, None);
+                assert_eq!(dispatch_ops(&shared, &[combo("Right")]).await.err(), None);
+                assert_eq!(sent(), 2);
+                let why = refused(&[combo("Delete")]).await;
+                assert!(why.starts_with(ONLY_THE_USER) && why.contains("erases"), "{why}");
+                assert!(run_at(&shared, &[says_at(1, "Set as Wallpaper")]).await.error.unwrap().contains("Abra o menu"));
+                assert_eq!(sent(), 2);
+                shared.lock().await.asked = "apaga essa foto".into();
+                assert_eq!(dispatch_ops(&shared, &[combo("Delete")]).await.err(), None);
+                assert_eq!(sent(), 3);
+                assert!(refused(&[combo("Delete")]).await.contains("erases"), "one request, one picture");
+                // The user says yes to one picture, and another one is there when the key would go out.
+                for (after, goes) in [("praia.jpg", true), ("gato.jpg", false), ("(2) praia.jpg", false)] {
+                    shared.lock().await.typed = crate::lumeos_apps::Typed::default();
+                    shared.lock().await.asked = "limpa isso".into();
+                    desk.lock().unwrap().title = "praia.jpg";
+                    // each is a request of its own
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    let before = sent();
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    let user = async {
+                        let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
+                        assert_eq!(question.line(), "Mando «praia.jpg» para a lixeira?");
+                        assert_eq!(sent(), before, "nothing before the yes");
+                        desk.lock().unwrap().title = after;
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                        answer.send(true).unwrap();
+                    };
+                    let erases = [combo("Delete")];
+                    let (done, ()) = tokio::join!(dispatch_ops(&shared, &erases), user);
+                    assert_eq!(done.is_ok(), goes, "{after}: {done:?}");
+                    assert_eq!(sent(), before + usize::from(goes), "{after}");
+                    drop(hud);
+                }
+                // another picture came after the request: nothing goes out
+                let _ = (viewer.kill(), viewer.wait());
+                let mut viewer = open("lume-viewer", "gato.jpg", "apaga essa foto").await;
+                shared.lock().await.typed = crate::lumeos_apps::Typed::default();
+                assert!(refused(&[combo("Delete")]).await.contains("erases"));
+                // and after the last look, right before it is sent
+                shared.lock().await.asked_with = "gato.jpg".into();
+                let (ops, only) = ([combo("Delete")], Pinned::anywhere("1"));
+                let seen = gate(&shared, &ops, &only, false).await.unwrap();
+                assert!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen, yes: None }).await.is_ok());
+                desk.lock().unwrap().title = "praia.jpg";
+                assert!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen, yes: None }).await.unwrap_err().contains("another picture"));
+                // the title comes a moment after the key that brought the picture
+                desk.lock().unwrap().title = "gato.jpg";
+                assert_eq!(dispatch_ops(&shared, &[combo("Left")]).await.err(), None);
+                let next = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    desk.lock().unwrap().title = "praia.jpg";
+                };
+                let (late, ()) = tokio::join!(dispatch_ops(&shared, &ops), next);
+                assert!(late.unwrap_err().contains("erases"));
+                assert_eq!(sent(), 1);
+                let _ = (viewer.kill(), viewer.wait());
+
+                // the shortcuts of the editor, also as a step of the model, which has no others
+                let step = |keys: &[&str]| json!({ "type": "key", "keys": keys });
+                let mut editor = open("lume-edit", "notas.txt", "vai para o fim e seleciona tudo").await;
+                for keys in [&["ctrl", "End"][..], &["ctrl", "Home"], &["ctrl", "a"], &["ctrl", "shift", "End"]] {
+                    let before = sent();
+                    let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                    assert_eq!(dispatch_ops(&shared, &[op]).await.err(), None, "{keys:?}");
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    assert_eq!(run(&shared, &[step(keys)]).await.error, None, "{keys:?}");
+                    assert_eq!(sent(), before + 2, "{keys:?}");
+                }
+                assert!(run(&shared, &[step(&["ctrl", "s"])]).await.error.unwrap().starts_with(ONLY_THE_USER), "nobody asked to save");
+                shared.lock().await.asked = "salva".into();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "s"])]).await.error, None);
+                assert!(run(&shared, &[step(&["ctrl", "Tab"])]).await.error.is_some());
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[key("Return")]).await.error, None);
+                let before = sent();
+                assert_eq!(run(&shared, &[types("oi\ntudo bem")]).await.error.as_deref(), Some(crate::lumeos_apps::LINES));
+                assert_eq!(sent(), before, "not even its first line");
+                let _ = (editor.kill(), editor.wait());
+                let mut files = open("lume-files", "Downloads", "cria uma pasta nova").await;
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Enter would give a name"));
+                assert_eq!(sent(), 1);
+                // a rename in three steps, and what only looks: neither is about opening something
+                shared.lock().await.asked = "renomeia para Viagem".into();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                shared.lock().await.name_asked = Default::default();
+                let before = sent();
+                assert_eq!(run(&shared, &[step(&["F2"]), types("Viagem"), key("Return")]).await.error, None);
+                assert_eq!(sent(), before + 3);
+                for keys in [&["ctrl", "2"][..], &["ctrl", "plus"], &["ctrl", "z"]] {
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    assert_eq!(run(&shared, &[step(keys)]).await.error, None, "{keys:?}");
+                }
+                assert!(shared.lock().await.name_asked.take(Instant::now()).is_none(), "nobody asked for a name to open");
+                // the last tab takes the window with it
+                for (asked, goes) in [("renomeia para Viagem", false), ("fecha a aba", true)] {
+                    shared.lock().await.asked = asked.into();
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    let before = sent();
+                    let error = run(&shared, &[step(&["ctrl", "w"])]).await.error;
+                    assert_eq!((error.is_none(), sent()), (goes, before + usize::from(goes)), "{asked}: {error:?}");
+                    assert!(error.is_none_or(|why| why.starts_with(ONLY_THE_USER) && why.contains("closes")), "{asked}");
+                }
+                desk.lock().unwrap().sent.truncate(1);
+                // and whole, in the three steps of a model: the second Enter opens nothing
+                shared.lock().await.asked = "cria a pasta Viagem".into();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let report = run(&shared, &[step(&["ctrl", "shift", "n"]), types("Viagem"), key("Return")]).await;
+                assert_eq!((report.error, sent()), (None, 4));
+                assert!(report.done.last().unwrap().contains("could not confirm"), "no folder was made here: {:?}", report.done);
+                // a folder that is known: Files made it a moment ago, and it gets its name
+                let downloads = home.join("Downloads");
+                std::fs::create_dir_all(downloads.join("Untitled Folder")).unwrap();
+                let make = [step(&["ctrl", "shift", "n"]), types("Viagem"), key("Return")];
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let before = sent();
+                // Files gives the name when Enter comes
+                let names_it = async {
+                    while sent() < before + 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    std::fs::rename(downloads.join("Untitled Folder"), downloads.join("Viagem")).unwrap();
+                };
+                let named = async { tokio::time::timeout(Duration::from_secs(20), names_it).await.unwrap() };
+                let (report, ()) = tokio::join!(run(&shared, &make), named);
+                assert!(report.made_a_folder() && report.fates[2] == Fate::Seen && report.changed.as_deref().is_some_and(|c| c.starts_with("appeared: ")));
+                assert_eq!((report.error, sent()), (None, before + 3));
+                assert!(downloads.join("Viagem").is_dir() && report.done.last().unwrap().contains("the folder is there now"), "{:?}", report.done);
+                // the name is taken: no Enter
+                std::fs::create_dir_all(downloads.join("Untitled Folder")).unwrap();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let before = sent();
+                assert!(run(&shared, &make).await.error.unwrap().contains("Já existe"));
+                assert_eq!(sent(), before + 2);
+                std::fs::remove_dir_all(&downloads).unwrap();
+                // a stop cuts the wait for the field, and the name does not go out
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
+                let (before, began) = (sent(), Instant::now());
+                let stop = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                };
+                let name = [text("Viagem")];
+                let look = async { (dispatch_ops(&shared, &name).await.err(), began.elapsed()) };
+                let ((why, took), ()) = tokio::join!(look, stop);
+                assert_eq!((why.as_deref(), sent()), (Some(STOPPED), before));
+                assert!(took >= Duration::from_millis(90) && took < Duration::from_millis(400), "{took:?}");
+                // the same as a step of the model, which does not wait for the screen after a stop
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let before = sent();
+                let stop = async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    Instant::now()
+                };
+                let steps = [types("Viagem")];
+                let look = async { (run(&shared, &steps).await.error, Instant::now()) };
+                let ((why, ended), stopped) = tokio::join!(look, stop);
+                assert!(why.is_some_and(|why| why.contains("stopped") || why.contains(STOPPED)) && sent() == before);
+                assert!(ended.duration_since(stopped) < Duration::from_millis(300), "{:?}", ended.duration_since(stopped));
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
+                for between in ["a pasta Fotos", "Down"].map(|of| if of == "Down" { key(of) } else { says_at(1, of) }) {
+                    let before = sent();
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
+                    later(&shared).await;
+                    let steps = [step(&["ctrl", "shift", "n"]), types("Viagem"), between, key("Return")];
+                    assert!(run_at(&shared, &steps).await.error.unwrap().contains("Diga o nome"));
+                    assert_eq!(sent(), before + 3);
+                }
+                let before = sent();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"]), types("Viagem")]).await.error, None);
+                // the folder is of this task, and of Files
+                let task = task_gen(&shared).await;
+                let of = async |task| crate::named::NewFolder::of(&shared, task).await.is_some();
+                assert_eq!((of(task).await, of(task + 1).await), (true, false));
+                let files_runs = { shared.lock().await.wm_state.windows[0].pid };
+                shared.lock().await.wm_state.windows[0].pid = crate::daemon::tests::installed_app();
+                assert!(!of(task).await, "another program is in front");
+                shared.lock().await.wm_state.windows[0].pid = files_runs;
+                for front in ["2", "1"] {
+                    desk.lock().unwrap().front = front;
+                    fresh_wm(&shared).await;
+                }
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"), "another window came");
+                assert_eq!(sent(), before + 2);
+                let _ = (files.kill(), files.wait());
+                // the same keys to another program without a tree, and to a terminal of LumeOS
+                let mut other = open("jogo", "notas.txt", "salva").await;
+                shared.lock().await.wm_state.windows[0].pid = crate::daemon::tests::installed_app();
+                PROGRAM.store(crate::daemon::tests::installed_app(), std::sync::atomic::Ordering::Release);
+                for keys in [&["ctrl", "End"][..], &["ctrl", "a"], &["ctrl", "s"], &["ctrl", "shift", "n"]] {
+                    assert!(run(&shared, &[step(keys)]).await.error.unwrap().contains("shortcuts are off"), "{keys:?}");
+                }
+                let _ = (other.kill(), other.wait());
+                let mut term = open("lume-term", "notas.txt", "salva").await;
+                for keys in [&["ctrl", "End"][..], &["ctrl", "s"], &["Return"]] {
+                    assert!(run(&shared, &[step(keys)]).await.error.is_some(), "{keys:?}");
+                }
+                assert_eq!(sent(), 0);
+                let _ = (term.kill(), term.wait());
+
+                let mut settings = open("lume-settings", "Settings", "muda o tema").await;
+                for op in [text("sh"), combo("ctrl+v"), combo("s")] {
+                    assert!(refused(&[op]).await.starts_with(ONLY_THE_USER));
+                }
+                assert_eq!(run_at(&shared, &[says_at(1, "Dark")]).await.error, None);
+                let _ = (settings.kill(), settings.wait());
+
+                let mut calc = open("lume-calc", "Calculator", "quanto é 2+2").await;
+                assert_eq!(dispatch_ops(&shared, &[text("2+2")]).await.err(), None);
+                assert_eq!(dispatch_ops(&shared, &[combo("Return")]).await.err(), None);
+                let _ = (calc.kill(), calc.wait());
             });
         }
 

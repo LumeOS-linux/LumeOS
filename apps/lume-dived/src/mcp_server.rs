@@ -214,7 +214,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "app": {
                         "type": "string",
-                        "description": "Optional app: a Lume app (lume-files, lume-edit, lume-calc, lume-viewer, lume-player, lume-settings), a browser (chrome, firefox, chromium, brave) or an alias the user saved. Nothing else opens. If omitted with url, uses the default browser."
+                        "description": "Optional app: a Lume app (lume-files, lume-edit, lume-calc, lume-viewer, lume-player, lume-settings), a browser (chrome, firefox, chromium, brave) or an alias the user saved; or the name of a file or folder exactly as the user wrote it in the request. Nothing else opens. If omitted with url, uses the default browser."
                     }
                 }
             }
