@@ -30,6 +30,7 @@ use crate::router::normalize_pt;
 use crate::scene::Scene;
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
+use crate::worker_pool::Thinks;
 use crate::{doing, keyper, refusal, sistema, trace};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
@@ -177,12 +178,15 @@ How to work:
 
 // ---- the process of the model ----
 
+/// The program, the model, and how much it may think.
+type Who = (String, String, Thinks);
+
 /// One `claude` with the rules, and its conversation.
 struct Talk {
     child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
-    of: (String, String),
+    of: Who,
     started: Instant,
     pictures: u32,
     picture_bytes: usize,
@@ -224,17 +228,18 @@ type SharedQuiet = Arc<std::sync::Mutex<Quiet>>;
 /// One that was asked nothing yet.
 static SPARE: Mutex<Option<Talk>> = Mutex::const_new(None);
 
-fn who(config: &DiveConfig) -> (String, String) {
+fn who(config: &DiveConfig, thinks: Thinks) -> Who {
     let model = config.claude_model.as_deref().map(str::trim).filter(|model| !model.is_empty()).unwrap_or("sonnet");
-    (claude_bin(config), model.to_string())
+    (claude_bin(config), model.to_string(), thinks)
 }
 
 impl Talk {
-    fn new(config: &DiveConfig) -> Result<Self, String> {
-        let of = who(config);
+    fn new(config: &DiveConfig, thinks: Thinks) -> Result<Self, String> {
+        let of = who(config, thinks);
         let mut cmd = claude(&of.0, Reach::Nothing)?;
         cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"])
             .args(["--system-prompt", &rules(PIXELS), "--model", &of.1, "--effort", "low"])
+            .envs(thinks.environment().iter().copied())
             .stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|err| format!("failed to start the warm Claude worker ({}): {err}", of.0))?;
         let stdin = child.stdin.take().ok_or("warm worker missing stdin")?;
@@ -243,7 +248,7 @@ impl Talk {
     }
 
     fn serves(&mut self, config: &DiveConfig) -> bool {
-        self.of == who(config) && matches!(self.child.try_wait(), Ok(None))
+        self.of == who(config, direct::thinks()) && matches!(self.child.try_wait(), Ok(None))
     }
 
     /// The one that is ready, or a new one. Another gets ready at once: for the next request, or for when this conversation is long.
@@ -251,7 +256,7 @@ impl Talk {
         let wants = Instant::now();
         keyper::is_there().await?;
         let spare = SPARE.lock().await.take();
-        let mut talk = spare.and_then(|mut spare| spare.serves(config).then_some(spare)).map_or_else(|| Self::new(config), Ok)?;
+        let mut talk = spare.and_then(|mut spare| spare.serves(config).then_some(spare)).map_or_else(|| Self::new(config, direct::thinks()), Ok)?;
         warm(config);
         talk.waited = wants.elapsed();
         Ok(talk)
@@ -270,7 +275,7 @@ impl Talk {
             waited: std::mem::take(&mut self.waited),
             quiet,
             told: json!({
-                "path": "direct", "worker": if !fresh { "same" } else if self.started.elapsed() < COMES_UP_IN { "coming up" } else { "new" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
+                "path": "direct", "thinks": self.of.2.name(), "worker": if !fresh { "same" } else if self.started.elapsed() < COMES_UP_IN { "coming up" } else { "new" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
                 "picture_bytes": bytes, "pictures": self.pictures, "all_pictures_bytes": self.picture_bytes, "again": again, "end": "dropped",
             }),
         };
@@ -381,7 +386,7 @@ pub(crate) fn warm(config: &DiveConfig) {
         if spare.as_mut().is_some_and(|spare| spare.serves(&config)) {
             return;
         }
-        match Talk::new(&config) {
+        match Talk::new(&config, direct::thinks()) {
             Ok(talk) => *spare = Some(talk),
             Err(err) => log::warn!("lume-dived: the direct Dive has no process ready: {err}"),
         }
@@ -1257,6 +1262,31 @@ mod tests {
         assert!(rules.contains("always Practice, never a race against other people") && rules.contains("One race is one"));
         for gone in ["Never send", "delete, buy", "signature", "arrow X1", "box X Y"] {
             assert!(!rules.contains(gone), "{gone}");
+        }
+    }
+
+    #[tokio::test]
+    async fn how_much_it_thinks_is_told_to_the_process_of_the_lines_too() {
+        for (word, told) in [("", None), ("ligado", None), ("limitado\n", Some("MAX_THINKING_TOKENS=1024")), ("desligado", Some("MAX_THINKING_TOKENS=0"))] {
+            let env = std::env::temp_dir().join(format!("lume-dived-lines-think-{}-{}", std::process::id(), word.trim()));
+            let _ = std::fs::remove_file(&env);
+            let cli = crate::model_cli::tests::FakeCli::saying("lines-think", &format!("env > '{0}.new'; mv '{0}.new' '{0}'; exec sleep 60", env.display()));
+            let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+            let mut talk = Talk::new(&config, Thinks::read(word)).unwrap();
+            let mut read = None;
+            for _ in 0..500 {
+                read = std::fs::read_to_string(&env).ok();
+                if read.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let read = read.expect("it started");
+            assert_eq!(read.lines().find(|line| line.starts_with("MAX_THINKING_TOKENS")), told, "{word}");
+            assert_eq!(read.contains("_THINKING=1"), told.is_some(), "{word}");
+            // One that is ready and was started with another word is not taken.
+            assert_eq!(talk.serves(&config), told.is_none(), "{word}: this machine has no word");
+            let _ = std::fs::remove_file(&env);
         }
     }
 
