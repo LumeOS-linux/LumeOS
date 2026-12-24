@@ -27,6 +27,9 @@ class PairRecordTest {
     private class Store : PairRecord.Mark {
         @Volatile var key: ByteArray? = null
         @Volatile var silent = false
+
+        /** What Android's does when it cannot answer: there is no such key. */
+        @Volatile var lying = false
         val made = AtomicInteger()
 
         private fun answer() {
@@ -35,7 +38,7 @@ class PairRecordTest {
 
         override fun exists(): Boolean {
             answer()
-            return key != null
+            return key != null && !lying
         }
 
         override fun create() {
@@ -46,6 +49,7 @@ class PairRecordTest {
 
         private fun cipher(mode: Int, iv: ByteArray) = Cipher.getInstance("AES/GCM/NoPadding").apply {
             answer()
+            if (lying || key == null) throw IOException("no key of that name")
             init(mode, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
         }
 
@@ -68,7 +72,15 @@ class PairRecordTest {
     private var token = "tok"
     private var updated = true
     private val file by lazy { File(tmp.root, "pair") }
+    private val decided by lazy { File(tmp.root, "pair.decided") }
     private val key = PairFormat.PairKey(ByteArray(32) { 7 })
+
+    /** Another device, new. */
+    private fun forget() {
+        store.key = null
+        file.delete()
+        decided.delete()
+    }
 
     /** The app started again. */
     private fun start(mark: PairRecord.Mark = store) = PairRecord(file, mark, {}) { PairRecord.Facts(id, token, updated) }
@@ -99,7 +111,7 @@ class PairRecordTest {
     fun aTokenWithoutTheUpdateOrTheUpdateWithoutATokenIsClosed() {
         updated = false
         assertStands(Standing.CLOSED, start())
-        store.key = null
+        forget()
         updated = true
         token = ""
         assertStands(Standing.CLOSED, start())
@@ -107,15 +119,54 @@ class PairRecordTest {
 
     @Test
     fun droppedBetweenTheMarkAndTheRecordIsClosed() {
-        store.create()
-        assertStands(Standing.CLOSED, start())
+        for (before in listOf<() -> Unit>({ decided.createNewFile() }, { decided.createNewFile(); store.create() }, { store.create() })) {
+            forget()
+            before()
+            assertStands(Standing.CLOSED, start())
+        }
         // The same when the record could not be written.
-        store.key = null
-        val nowhere = File(tmp.root, "none/pair")
-        val r = PairRecord(nowhere, store, {}) { PairRecord.Facts(id, token, updated) }
-        assertEquals(Standing.CLOSED, r.standing())
-        assertEquals(Standing.CLOSED, r.standing())
+        forget()
+        File(tmp.root, "pair.tmp/x").mkdirs()
+        assertEquals(Standing.CLOSED, start().standing())
+        File(tmp.root, "pair.tmp").deleteRecursively()
         assertStands(Standing.CLOSED, start())
+    }
+
+    @Test
+    fun withoutAPlaceToSayItWasDecidedNothingIs() {
+        val r = PairRecord(File(tmp.root, "none/pair"), store, {}) { PairRecord.Facts(id, token, updated) }
+        assertEquals(Standing.CLOSED, r.standing())
+        assertEquals(0, store.made.get())
+    }
+
+    /** `containsAlias` says no when the Keystore does not answer, and when the key is gone. */
+    @Test
+    fun aKeystoreThatSaysThereIsNoKeyMakesNothingOldAndLosesNothing() {
+        for (was in Standing.entries) {
+            forget()
+            val r = start()
+            assertEquals(Standing.OLD, r.standing())
+            if (was == Standing.KEYED) r.keep("s22", key)
+            if (was == Standing.CLOSED) r.close()
+            val made = store.made.get()
+            val before = if (file.exists()) file.readBytes() else null
+
+            store.lying = true
+            val again = start()
+            repeat(2) { assertEquals("$was", Standing.CLOSED, again.standing()) }
+            assertNull(again.forUse(PairFormat.Use.EXEC))
+            store.lying = false
+            assertArrayEquals("$was", before, if (file.exists()) file.readBytes() else null)
+            assertEquals("and as it was when it answers", was, again.standing())
+            assertStands(was, again)
+
+            // Gone for good: closed until the cable, which makes another.
+            store.key = null
+            assertStands(Standing.CLOSED, start())
+            assertEquals(made, store.made.get())
+            start().keep("s22", key)
+            assertStands(Standing.KEYED, start())
+        }
     }
 
     @Test
@@ -128,8 +179,7 @@ class PairRecordTest {
                 { f -> f.writeBytes(f.readBytes().also { it[20] = (it[20] + 1).toByte() }) },
                 { f -> f.writeBytes(f.readBytes().copyOf(30)) },
             )) {
-                store.key = null
-                file.delete()
+                forget()
                 val r = start()
                 assertEquals(Standing.OLD, r.standing())
                 if (keyed) r.keep("s22", key)
@@ -153,8 +203,7 @@ class PairRecordTest {
     @Test
     fun anotherTokenOrAnotherIdCloses() {
         for (keyed in listOf(false, true)) for (change in listOf({ token = "new" }, { id = "other" })) {
-            store.key = null
-            file.delete()
+            forget()
             id = "s22"
             token = "tok"
             val r = start()
@@ -180,7 +229,7 @@ class PairRecordTest {
         }
         val raw = String(file.readBytes(), Charsets.ISO_8859_1)
         assertFalse(raw.contains("07".repeat(32)) || raw.contains("tok") || raw.contains("s22"))
-        assertEquals("nothing left beside it", listOf("pair"), tmp.root.list()!!.toList())
+        assertEquals("nothing left beside it", listOf("pair", "pair.decided"), tmp.root.list()!!.sorted())
     }
 
     @Test
@@ -211,8 +260,8 @@ class PairRecordTest {
         store.silent = true
         val r = start()
         assertEquals(Standing.CLOSED, r.standing())
-        assertThrows(IllegalStateException::class.java) { r.keep("s22", key) }
-        assertFalse(file.exists())
+        assertThrows(IOException::class.java) { r.keep("s22", key) }
+        assertFalse(file.exists() || decided.exists())
         store.silent = false
         assertStands(Standing.OLD, r)
     }

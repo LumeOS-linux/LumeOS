@@ -35,10 +35,10 @@ enum class Standing {
  * How this device stands with its computer, and the key of the two ([PairFormat]).
  *
  * It is decided once, by whoever asks first, whether the device is [Standing.OLD]: it had the
- * token already and the app was updated, not installed. The [Mark] is made before the record is
- * written, so there is no second time: from then on only the record says, and one that is not
- * there, does not open or is about another token or id is [Standing.CLOSED]. Nothing goes back
- * to [Standing.OLD].
+ * token already and the app was updated, not installed. That it was decided is written first, in
+ * a file of its own, so there is no second time: from then on only the record says, and one that
+ * is not there, does not open or is about another token or id is [Standing.CLOSED]. Nothing goes
+ * back to [Standing.OLD].
  */
 class PairRecord internal constructor(
     private val file: File,
@@ -49,8 +49,9 @@ class PairRecord internal constructor(
     /** What the device has of its pairing. */
     internal class Facts(val id: String, val token: String, val updated: Boolean)
 
-    /** The key that never leaves this device. It seals the record, and that it exists says the decision was made. */
+    /** The key that never leaves this device and seals the record. */
     internal interface Mark {
+        /** False too when the Keystore did not answer: Android tells no difference. */
         fun exists(): Boolean
         fun create()
         fun seal(plain: ByteArray): ByteArray
@@ -62,6 +63,9 @@ class PairRecord internal constructor(
     private class Kept(val id: String, val token: String, val key: PairFormat.PairKey?) {
         val standing get() = if (key == null) Standing.OLD else Standing.KEYED
     }
+
+    /** There since before the first decision, and never deleted. */
+    private val decided = File(file.parentFile, file.name + ".decided")
 
     /** What the record said last; null for closed, and it is read again. */
     private var kept: Kept? = null
@@ -80,7 +84,9 @@ class PairRecord internal constructor(
         current()
         val now = facts()
         if (now.id != device) throw IOException("agreed as another device")
-        if (!mark.exists()) throw IOException("not decided yet")
+        if (!decided.exists()) throw IOException("not decided yet")
+        // The one of before is gone: what it sealed does not open any more, and is written over.
+        if (!mark.exists()) mark.create()
         val next = Kept(now.id, digest(now.token), key)
         write(next)
         kept = next
@@ -100,7 +106,7 @@ class PairRecord internal constructor(
     private fun current(): Kept? {
         val now = facts()
         // No answer from the Keystore is no decision, and nothing is let in meanwhile.
-        val k = kept ?: runCatching { if (mark.exists()) read() else decide(now) }
+        val k = kept ?: runCatching { if (decided.exists() || file.exists() || mark.exists()) read() else decide(now) }
             .onFailure { tell("closed: ${it.javaClass.simpleName}") }
             .getOrNull()
         if (k != null && (k.id != now.id || k.token != digest(now.token))) {
@@ -112,6 +118,8 @@ class PairRecord internal constructor(
     }
 
     private fun decide(now: Facts): Kept? {
+        FileOutputStream(decided).use { it.fd.sync() }
+        syncFolder()
         mark.create()
         if (now.token.isBlank() || !now.updated) return null
         return Kept(now.id, digest(now.token), null).also(::write)
@@ -150,6 +158,7 @@ class PairRecord internal constructor(
     /** So that a power cut does not bring back what was there before. */
     private fun syncFolder() {
         runCatching { FileChannel.open(file.parentFile!!.toPath(), StandardOpenOption.READ).use { it.force(true) } }
+            .onFailure { tell("the folder was not synced: ${it.javaClass.simpleName}") }
     }
 
     companion object {

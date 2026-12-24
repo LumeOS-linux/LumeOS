@@ -210,7 +210,11 @@ fn put(
         f.write_all(bytes)?;
         f.sync_all()?;
         place(&tmp, path)?;
-        File::open(dir)?.sync_all()
+        // It is there already: saying it is not would leave what is here and what is there two things.
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!(folder = %dir.display(), error = %e, "not synced: a power cut may undo it");
+        }
+        Ok(())
     })();
     // Gone already where it was renamed; a link's other name where it was linked.
     let _ = fs::remove_file(&tmp);
