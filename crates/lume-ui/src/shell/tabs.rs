@@ -567,11 +567,13 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Crossed<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        // As it was seen: a finger comes with its press, and is not on a ×
+        // that comes with it.
         let held = tree.state.downcast_mut::<Held>();
+        let crossed = held.crossed(true);
         if held.point(cursor.is_over(layout.bounds()), true) {
             shell.request_redraw();
         }
-        let crossed = held.crossed(true);
         let mut at = layout.children();
         let (Some(pill), Some(close)) = (at.next(), at.next()) else { return };
         // The × first: what is pressed on it is not the tab's.
@@ -1359,6 +1361,44 @@ mod tests {
         }
     }
 
+    /// A finger that comes where the × would be is on the tab; it is on the ×
+    /// only where that is seen, or came with the pointer before.
+    #[test]
+    fn a_press_is_not_on_a_close_that_comes_with_it() {
+        use cosmic::iced::advanced::clipboard;
+        let (t, renderer) = (&nevoa().tab, software());
+        let room = Beside { sides: t.pad_x, close: t.close_edge + t.close_gap + t.close };
+        let at = Point::new(75.0 - t.close_edge - t.close / 2.0, t.height / 2.0);
+        let finger = touch::Finger(0);
+        let down = Event::Touch(touch::Event::FingerPressed { id: finger, position: at });
+        let up = Event::Touch(touch::Event::FingerLifted { id: finger, position: at });
+        let over = Event::Mouse(mouse::Event::CursorMoved { position: at });
+        for (named, events, said) in [
+            (45.0, vec![down.clone(), up.clone()], ["the tab"]),
+            (45.0, vec![over, down.clone(), up.clone()], ["the close"]),
+            (20.0, vec![down, up], ["the close"]),
+        ] {
+            let part = |w: f32| -> Element<'_, &'static str> { Element::new(Name(w)) };
+            let press = |content: Element<'static, &'static str>, says: &'static str| -> Element<'static, &'static str> {
+                widget::button::custom(content).padding(0).on_press(says).into()
+            };
+            let pill = Element::new(Titled { name: Element::new(Name(named)), active: true, room, height: t.height });
+            let close = widget::Space::new().width(t.close_button).height(t.close_button).into();
+            let edge = t.close_edge - (t.close_button - t.close) / 2.0;
+            let mut tab: Element<'_, &'static str> = Element::new(Crossed { parts: [press(pill, "the tab"), press(close, "the close"), part(named)], room, edge });
+            let mut tree = Tree::new(&tab);
+            let limits = layout::Limits::new(Size::new(75.0, 0.0), Size::new(75.0, t.height));
+            let node = tab.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut messages = Vec::new();
+            for event in &events {
+                let mut shell = Shell::new(&mut messages);
+                let cursor = mouse::Cursor::Available(at);
+                tab.as_widget_mut().update(&mut tree, event, Layout::new(&node), cursor, &renderer, &mut clipboard::Null, &mut shell, &node.bounds());
+            }
+            assert_eq!(messages, said, "a name {named} wide");
+        }
+    }
+
     #[test]
     fn the_pointer_moves_a_name_only_where_the_close_comes_and_goes() {
         let mut held = Held { pointed: false, fits: true };
@@ -1419,7 +1459,7 @@ mod tests {
     /// A name that is `0` wide, cut to what it is given, as a text is.
     struct Name(f32);
 
-    impl Widget<(), cosmic::Theme, cosmic::Renderer> for Name {
+    impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Name {
         fn size(&self) -> Size<Length> {
             Size::new(Length::Shrink, Length::Shrink)
         }
