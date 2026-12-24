@@ -473,7 +473,7 @@ def outside(level, name, a, config):
     if brain and jail.SITE and not jail.KEYPER:
         sys.exit("a model goes to a site only by Keyper")
     if jail.SITE or film.MODE != "0":
-        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": ("false" if os.environ.get("BENCH_FALSE_MODEL") == "1" else "model") if brain else "script", "site": jail.SITE}))
+        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": ("false" if os.environ.get("BENCH_FALSE_MODEL") == "1" else "model") if brain else "script", "site": jail.SITE, "note": os.environ.get("BENCH_FILM_NOTE", "")[:120]}))
     ends = site_door.opened(box) if jail.SITE else []
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     python = [sys.executable]

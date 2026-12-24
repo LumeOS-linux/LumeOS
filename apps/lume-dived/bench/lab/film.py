@@ -3,6 +3,7 @@
 
     BENCH_FILM=1 bench.py ...        records the screen from before the request to after the end. The result does not depend on it.
     BENCH_FILM=apart bench.py ...    the same, and the caption says that this is a lap apart, and not the one that was measured
+    BENCH_FILM_NOTE="..."            a line of its own in the caption, all along: what whoever watches has to know (120 letters)
     film.py <kept folder> [out.mp4]  puts the caption on: the request, the versions, the clock, the end, and whether it failed
 
 It looks at the outer desktop (sway), so lume-comp draws nothing more for it; the encoder still shares the processor (`film_weight.py`
@@ -92,9 +93,11 @@ def captions(box, began, end):
     else:
         over = "FALHOU: " + (r.get("why") or "; ".join(r.get("side") or []) or "a bancada não registrou o fim")
     turns = g.get("turns") or ([{"n": 1, "say": r["asked"], "at": r["asked_at"], "until": r["asked_at"] + (r.get("turn_ms") or r.get("total_ms") or 0) / 1000, "reply": r.get("reply") or "", "tokens": max(sum((r.get("tokens") or {}).values()), r.get("spent") or 0)}] if r.get("asked_at") else [])
-    said = "[Script Info]\nPlayResX: 1600\nPlayResY: 1130\nWrapStyle: 0\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Alignment, MarginL, MarginR, MarginV\n"
-    said += "Style: head,DejaVu Sans,16,&H00C0C0C0,7,14,14,98\nStyle: turn,DejaVu Sans,28,&H00FFFFFF,7,14,130,8\nStyle: clock,DejaVu Sans Mono,26,&H0000FFFF,9,14,14,8\nStyle: err,DejaVu Sans,20,&H008080FF,7,14,14,50\nStyle: over,DejaVu Sans,24,&H0000FFFF,7,14,14,48\n"
+    said = "[Script Info]\nPlayResX: 1600\nPlayResY: 1160\nWrapStyle: 0\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Alignment, MarginL, MarginR, MarginV\n"
+    said += "Style: head,DejaVu Sans,16,&H00C0C0C0,7,14,14,98\nStyle: turn,DejaVu Sans,28,&H00FFFFFF,7,14,130,8\nStyle: clock,DejaVu Sans Mono,26,&H0000FFFF,9,14,14,8\nStyle: err,DejaVu Sans,20,&H008080FF,7,14,14,50\nStyle: note,DejaVu Sans,22,&H0000A5FF,7,14,14,124\nStyle: over,DejaVu Sans,24,&H0000FFFF,7,14,14,48\n"
     said += "[Events]\nFormat: Start, End, Style, Text\n" + line(began, end, "head", head)
+    if v.get("note"):
+        said += line(began, end, "note", v["note"])
     for i, t in enumerate(turns):
         after = turns[i + 1]["at"] if i + 1 < len(turns) else end
         said += line(t["at"] if i else began, after, "turn", ("Pedido" if len(turns) == 1 else f"Pedido {t['n']}") + f": «{t['say']}»")
@@ -129,7 +132,7 @@ def main():
         sys.exit("nothing was recorded")
     captions(box, began, end)
     # The strip with the words is above the screen and covers none of it.
-    subprocess.run(["nice", "-n19", "ffmpeg", "-y", "-v", "error", *source, "-vf", "scale=1600:1000:force_original_aspect_ratio=decrease,pad=1600:1130:(ow-iw)/2:130:color=0x202020,ass=captions.ass,fps=15",
+    subprocess.run(["nice", "-n19", "ffmpeg", "-y", "-v", "error", *source, "-vf", "scale=1600:1000:force_original_aspect_ratio=decrease,pad=1600:1160:(ow-iw)/2:160:color=0x202020,ass=captions.ass,fps=15",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)], cwd=folder, check=True)
     print(out, f"{end - began:.0f} s")
 
