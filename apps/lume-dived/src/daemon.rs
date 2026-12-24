@@ -9396,7 +9396,8 @@ pub(crate) mod tests {
     const MAY_DO: &str = "escreve no firefox, no lume-edit ou no leitor, manda a mensagem e aperta enter";
 
     pub(crate) fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
-        let (events_tx, _) = broadcast::channel(16);
+        // as much as the daemon has
+        let (events_tx, _) = broadcast::channel(256);
         let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, events_tx);
         st.comp = LumeCompBackend::with_socket(socket);
         st.status.mode = DiveMode::Act;
@@ -19273,7 +19274,7 @@ sys.stdin.read()
             let types = r#"{"say":null,"doing":"Escrevendo o nome","ops":[{"type":"type_text","text":"hunter2"},{"type":"key","key":"Tab"}]}"#;
             let turn = run_with("pill", &[types, GIVES_UP], vec![], in_a_game).await;
             let lines: Vec<(&str, &str)> = turn.going.iter().map(|(kind, line)| (kind.as_str(), line.as_str())).collect();
-            for line in [("doing", "Olhando a tela"), ("wait", "Esperando a IA"), ("phrase", "Escrevendo o nome"), ("doing", "Digitando…"), ("next", "apertar tab")] {
+            for line in [("doing", "Olhando a tela"), ("wait", "Esperando a IA"), ("phrase", "Escrevendo o nome"), ("doing", "Digitando…"), ("next", "apertar Tab")] {
                 assert!(lines.contains(&line), "{line:?}: {lines:?}");
             }
             assert!(lines.iter().position(|l| l.1 == "Esperando a IA") < lines.iter().position(|l| l.1 == "Digitando…"), "{lines:?}");
