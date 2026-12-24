@@ -3722,6 +3722,7 @@ impl App {
                         &self.prefs,
                         self.modifiers.alt(),
                         allow_new_window,
+                        look::nevoa() && !self.bar_fit().views,
                     );
                     let w = built.width.round();
                     let h = built.height.round();
@@ -3792,6 +3793,7 @@ impl App {
                     &self.prefs,
                     self.modifiers.alt(),
                     self.chooser.is_none(),
+                    look::nevoa() && !self.bar_fit().views,
                 );
                 let row_y = main_built.sub_row_y.unwrap_or(0.0).round() as i32;
                 let main_w = main_built.width.round() as i32;
@@ -4307,6 +4309,7 @@ impl App {
         let cols = self.columns();
         // In sight is also clear of what says what is selected.
         let inset = view::rows_inset(self.tab().view, self.header_h()) + view::selection_clear();
+        let clear = look::nevoa().then(view::melts);
         let tab = self.tab_mut();
         let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
@@ -4314,7 +4317,7 @@ impl App {
             View::List => cursor,
             View::Grid => tab.grid_row_starts(cols).partition_point(|&s| s <= cursor).saturating_sub(1),
         };
-        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w), inset) {
+        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w), inset, clear) {
             Some(y) => {
                 tab.scroll_y = y;
                 self.zoom_hold = None;
@@ -4885,18 +4888,42 @@ impl App {
         self.window_w - t.pad_x - 3.0 * t.button - t.gap
     }
 
-    /// The search field's width: it gives way to a long title.
-    fn search_w(&self) -> f32 {
-        let gap = lume_ui::tokens::now().window.gap;
-        let title = view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true);
-        let before = lume_ui::shell::window::title_at(NAV_W) + title + gap;
-        let tools = VIEWS_W + 2.0 * TOOLBAR_GAP + BAR_GLYPH;
-        (self.window_buttons_x() - before - tools).clamp(SEARCH_MIN_W, SEARCH_W)
+    /// What the bar has for the title and what is after it, up to the window's
+    /// buttons.
+    fn bar_room(&self) -> f32 {
+        self.window_buttons_x() - lume_ui::shell::window::title_at(NAV_W) - title_clear()
     }
 
-    /// The bar of the new look, along the whole of the window: its menu, back
-    /// and forward by it, the title at the folder's edge, the view and the
-    /// folder's actions, the search and the window's buttons.
+    fn bar_fit(&self) -> BarFit {
+        let (room, title) = (self.bar_room(), view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true));
+        let fit = BarFit::of(room, title);
+        if self.tab().search_query().is_some() { fit.open(room, title) } else { fit }
+    }
+
+    /// The search field's width, or its button's.
+    fn search_w(&self) -> f32 {
+        self.bar_fit().search.unwrap_or(BAR_GLYPH)
+    }
+
+    /// The title in the bar, where it fits: a file chooser's says the folder
+    /// alone if it is too long with the rest, and a search open over it none.
+    fn bar_title(&self) -> String {
+        let fit = self.bar_fit();
+        if !fit.title {
+            return String::new();
+        }
+        let title = self.toolbar_title();
+        let room = self.bar_room() - fit.tools(self.search_w());
+        if self.chooser.is_some() && view::label_w(&title, lume_ui::text::Style::Title3, true) > room {
+            return self.tab().title.clone();
+        }
+        title
+    }
+
+    /// The bar of the new look, along the whole of the window: the first title
+    /// of the sidebar, and from where the folder begins back and forward, the
+    /// title, the view and the folder's actions, the search and the window's
+    /// buttons.
     fn window_bar(&self) -> Element<'_, Message> {
         use lume_ui::shell::window as frame;
         use lume_ui::symbol::sym;
@@ -4911,7 +4938,8 @@ impl App {
             .push(go(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
             .spacing(NAV_GAP);
         let menu_open = |kind| self.menu.as_ref().is_some_and(|m| m.kind == kind);
-        let views = widget::row::with_capacity(2)
+        let fit = self.bar_fit();
+        let views = fit.views.then(|| widget::row::with_capacity(2)
             .push(look::choices(vec![
                 look::choice(named("list.bullet", 16.0), tab.view == View::List, Message::SetView(View::List)),
                 look::choice(named("square.grid.2x2", 15.0), tab.view == View::Grid, Message::SetView(View::Grid)),
@@ -4922,16 +4950,18 @@ impl App {
                 menu_open(menu::Kind::View),
                 Some(Message::ViewMenuToggle),
             ))
-            .spacing(2);
+            .spacing(2));
         let more = look::bar_button(
             named("ellipsis", 16.0),
             BAR_GLYPH,
-            menu_open(menu::Kind::Folder),
+            menu_open(menu::Kind::Folder) || !fit.views && menu_open(menu::Kind::View),
             Some(Message::FolderMenuToggle),
         );
         let search_w = self.search_w();
         let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
             look::open_field(query, self.search_id.clone(), search_w).into()
+        } else if fit.search.is_none() {
+            look::bar_button(look::field_glyph(sym::MAGNIFYINGGLASS), BAR_GLYPH, false, Some(Message::SearchToggle))
         } else {
             let label = widget::row::with_capacity(2)
                 .push(look::field_glyph(sym::MAGNIFYINGGLASS))
@@ -4940,11 +4970,16 @@ impl App {
                 .align_y(Alignment::Center);
             look::closed_field(label, search_w, Message::SearchToggle)
         };
+        // Each has its place whether it is there or not: the search is the same
+        // one, with its focus and cursor, as the window changes in size.
+        fn slot<'a>(tool: Option<Element<'a, Message>>) -> Element<'a, Message> {
+            let gap = if tool.is_some() { TOOLBAR_GAP } else { 0.0 };
+            widget::container(tool.unwrap_or_else(|| widget::Space::new().into())).padding([0.0, gap, 0.0, 0.0]).into()
+        }
         let tools = widget::row::with_capacity(3)
-            .push(views)
-            .push(more)
+            .push(slot(views.map(Into::into)))
+            .push(slot(fit.more.then(|| more.into())))
             .push(search)
-            .spacing(TOOLBAR_GAP)
             .align_y(Alignment::Center);
 
         let lights = lume_ui::lights::State { active: self.active_window(), ..self.lights };
@@ -4954,7 +4989,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.nav(nav).title(self.toolbar_title()).end(tools).view()
+        bar.nav(nav).title(self.bar_title()).end(tools).view()
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface
@@ -4974,7 +5009,9 @@ impl App {
     /// Right edge of the view-options capsule in window coordinates.
     fn view_menu_right(&self) -> f32 {
         if look::nevoa() {
-            return self.folder_menu_right() - BAR_GLYPH - TOOLBAR_GAP;
+            // With no button of its own, it is the folder's menu that opens it.
+            let own = if self.bar_fit().views { BAR_GLYPH + TOOLBAR_GAP } else { 0.0 };
+            return self.folder_menu_right() - own;
         }
         self.folder_menu_right() - (lume_ui::glass::ITEM + 2.0 * lume_ui::glass::CAPSULE_PAD) - TOOLBAR_GAP
     }
@@ -4992,6 +5029,75 @@ const VIEWS_W: f32 = 102.0;
 const NAV_GAP: f32 = 2.0;
 const NAV_W: f32 = 2.0 * BAR_GLYPH + NAV_GAP;
 const SEARCH_MIN_W: f32 = 96.0;
+/// What a long title keeps of itself before what is after it gives way.
+const TITLE_MIN_W: f32 = 60.0;
+/// What an open field has at least, to read what is typed: for it the rest
+/// gives way.
+const SEARCH_OPEN_W: f32 = 160.0;
+
+/// From the end of the title to what is after it, as the bar cuts it.
+fn title_clear() -> f32 {
+    lume_ui::tokens::now().window.title_end
+}
+
+/// What the new look's bar has after the title. It gives way in this order: the
+/// field narrows, the title shortens, the field is a button, and the views go
+/// into the folder's menu. That one never does but to an open search
+/// ([`BarFit::open`]), and back and forward to nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BarFit {
+    title: bool,
+    views: bool,
+    /// The folder's menu.
+    more: bool,
+    /// The field's width; None: only its button.
+    search: Option<f32>,
+}
+
+impl BarFit {
+    fn of(room: f32, title: f32) -> Self {
+        let left = |views, search: f32| room - Self::closed(views, None).tools(search);
+        let field = (left(true, 0.0) - title).clamp(SEARCH_MIN_W, SEARCH_W);
+        let keeps = title.min(TITLE_MIN_W);
+        if left(true, field) >= keeps {
+            Self::closed(true, Some(field))
+        } else {
+            Self::closed(left(true, BAR_GLYPH) >= keeps, None)
+        }
+    }
+
+    fn closed(views: bool, search: Option<f32>) -> Self {
+        Self { title: true, views, more: true, search }
+    }
+
+    /// The same with the search open. For it to be [`SEARCH_OPEN_W`] wide, in
+    /// this order: the title shortens, it goes over the title, over the views,
+    /// and over all there is up to the window's buttons.
+    fn open(self, room: f32, title: f32) -> Self {
+        if self.search.is_some_and(|w| w >= SEARCH_OPEN_W) {
+            return self;
+        }
+        let beside = Self { search: Some(SEARCH_OPEN_W), ..self };
+        if self.search.is_some() && room - beside.tools(SEARCH_OPEN_W) >= title.min(TITLE_MIN_W) {
+            return beside;
+        }
+        for views in [self.views, false] {
+            let over = Self { title: false, views, ..self };
+            let field = room - over.tools(0.0);
+            if field >= SEARCH_OPEN_W {
+                return Self { search: Some(field), ..over };
+            }
+        }
+        Self { title: false, views: false, more: false, search: Some(room + title_clear() - lume_ui::tokens::now().window.gap) }
+    }
+
+    /// How wide all of it is, the search being `search`.
+    fn tools(self, search: f32) -> f32 {
+        let views = if self.views { VIEWS_W + TOOLBAR_GAP } else { 0.0 };
+        let more = if self.more { BAR_GLYPH + TOOLBAR_GAP } else { 0.0 };
+        views + more + search
+    }
+}
 const TOOLBAR_END: f32 = 14.0;
 
 /// An SF Symbol by name, or a dot where F12's map lacks it.
@@ -5272,6 +5378,7 @@ impl Application for App {
                     &self.prefs,
                     self.modifiers.alt(),
                     allow_new_window,
+                    look::nevoa() && !self.bar_fit().views,
                 )
                 .element;
             }
@@ -5412,14 +5519,16 @@ impl Application for App {
             .width(Length::Fill)
             .height(Length::Fill)
             .class(view::fill(under));
-        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
+        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
         layers.push(ground.into());
         layers.push(float::mute_cursor(content, popup_open));
-        let sidebar = widget::container(sidebar).padding([look::bar_h(), 0.0, 0.0, 0.0]);
-        layers.push(float::mute_cursor(sidebar.width(Length::Shrink).height(Length::Fill), popup_open));
         if new {
+            let ground = places::ground(sidebar_w, self.active_window());
+            layers.push(widget::container(ground).padding([look::bar_h(), 0.0, 0.0, 0.0]).into());
             layers.push(float::mute_cursor(self.window_bar(), popup_open));
         }
+        // Over the bar, which has the presses it takes nothing of.
+        layers.push(float::mute_cursor(widget::container(sidebar).width(Length::Shrink).height(Length::Fill), popup_open));
         // Typing a path (Go to Folder): the field over the toolbar's middle,
         // its suggestions hanging under it over the folder.
         if let Some(edit) = &self.path_edit {

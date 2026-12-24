@@ -1342,6 +1342,12 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
         .into()
 }
 
+/// How far under the bar, and under the list's header, what goes up to it melts
+/// into the page, in the look in use ([`lume_ui::shell::melt`]).
+pub fn melts() -> f32 {
+    if look::nevoa() { lume_ui::tokens::now().window.melt_h } else { 0.0 }
+}
+
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
 /// toolbar and, in the list, its header.
 pub fn rows_inset(view: View, top_inset: f32) -> f32 {
@@ -1839,7 +1845,7 @@ pub fn items<'a>(
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
     .lid(look::nevoa() && tab.view == View::List)
-    .melts(look::nevoa() && tab.view == View::Grid)
+    .melts(look::nevoa())
     .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
@@ -1856,7 +1862,7 @@ pub fn items<'a>(
     let shown: Element<'a, Message> = match tab.view {
         View::List => {
             // The new look's header is as solid as the page (`marquee` draws it),
-            // and the rows end where it does.
+            // and the rows melt under it.
             let over: Element<'a, Message> = if look::nevoa() {
                 widget::Space::new().into()
             } else {
