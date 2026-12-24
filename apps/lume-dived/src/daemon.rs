@@ -2944,9 +2944,9 @@ async fn window_once(
     }
     delivered();
     let sent_at = Instant::now();
-    send_admitted(shared, epoch, comp, &admitted, action).await?;
+    send_admitted(shared, task_gen(shared).await, comp, &admitted, action).await?;
     marks.acted(sent_at);
-    Ok(())
+    Ok(Try::Done(()))
 }
 
 /// Sends a window action that was let through, for the turn that it was let through in.
