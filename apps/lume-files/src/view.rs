@@ -1342,11 +1342,12 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
         .into()
 }
 
-/// How far under the bar the icons that go up to it melt into the page.
+/// How far under the bar, and under the list's header, what goes up to it melts
+/// into the page.
 const MELT_H: f32 = 12.0;
-/// That, for the view: a list's rows end at its header, whole.
-pub fn melts(view: View) -> f32 {
-    if look::nevoa() && view == View::Grid { MELT_H } else { 0.0 }
+/// That, in the look in use.
+pub fn melts() -> f32 {
+    if look::nevoa() { MELT_H } else { 0.0 }
 }
 
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
@@ -1846,7 +1847,7 @@ pub fn items<'a>(
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
     .lid(look::nevoa() && tab.view == View::List)
-    .melt(melts(tab.view))
+    .melt(melts())
     .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
@@ -1863,7 +1864,7 @@ pub fn items<'a>(
     let shown: Element<'a, Message> = match tab.view {
         View::List => {
             // The new look's header is as solid as the page (`marquee` draws it),
-            // and the rows end where it does.
+            // and the rows melt under it.
             let over: Element<'a, Message> = if look::nevoa() {
                 widget::Space::new().into()
             } else {

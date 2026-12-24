@@ -368,7 +368,7 @@ fn the_item_chosen_is_in_sight() {
             };
             let (inset, rows) = (view::rows_inset(view, app.header_h()), view::rows(tab, &eff, w));
             let (top, end) = (rows.top(row) - at, inset + rows.top(row + 1) - at);
-            assert!(top >= -0.5 + if row == 0 { 0.0 } else { view::melts(view) }, "{view:?}, key {k}: the row melts at {top}");
+            assert!(top >= -0.5 + if row == 0 { 0.0 } else { view::melts() }, "{view:?}, key {k}: the row melts at {top}");
             assert!(!look::nevoa() || row > 0 || at == 0.0, "{view:?}, key {k}: the first row, and the folder is not at its top but at {at}");
             assert!(top >= -0.5 && end + view::selection_clear() <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
         }
@@ -738,9 +738,8 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
     check(&mut sim, "a search");
 }
 
-/// Under the bar there is no line, and what is scrolled ends clean: in a list,
-/// under a header of the page's colour and a little below its titles; in a
-/// grid, going into the page. At the top nothing is over the folder.
+/// Under the bar there is no line, and what is scrolled goes into the page: in a
+/// list, under a header of its colour and a little below the titles. At the top nothing is over the folder.
 #[test]
 fn what_is_scrolled_ends_clean_under_the_bar() {
     use cosmic::iced::Color;
@@ -797,7 +796,8 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
                 sim.done(view::scroll_task(y));
                 // Over the names, where the header has nothing written.
                 let drawn = below(&mut sim, scale, [120.0, 300.0]);
-                let clear = if view == View::List { view::rows_inset(view, 0.0) } else { 1.0 };
+                // And the first px of what melts.
+                let clear = view::rows_inset(view, 0.0) + 1.0;
                 let clear = (clear * scale).floor() as usize;
                 let over = drawn[..clear].iter().max().unwrap();
                 if *over > 3 {

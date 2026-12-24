@@ -4309,7 +4309,7 @@ impl App {
         let cols = self.columns();
         // In sight is also clear of what says what is selected.
         let inset = view::rows_inset(self.tab().view, self.header_h()) + view::selection_clear();
-        let clear = look::nevoa().then(|| view::melts(self.tab().view));
+        let clear = look::nevoa().then(view::melts);
         let tab = self.tab_mut();
         let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
