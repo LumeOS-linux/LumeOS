@@ -1328,9 +1328,13 @@ fn doubts(words: &[Word], i: usize) -> bool {
 /// Whether the word at `i` only makes them be asked, in a request that would be done: "num apaga tudo", "posso apagar tudo",
 /// "traduz o texto e mantém o original". Apart from [`doubts`], where a word may also end in a refusal that asks nothing.
 fn wonders(words: &[Word], i: usize) -> bool {
-    const WONDERS: [&str; 12] = ["num", "naum", "quem", "sera", "posso", "devo", "mantem", "mantenha", "preserva", "original", "tirando", "espera"];
+    const WONDERS: [&str; 17] = [
+        "num", "naum", "quem", "sera", "posso", "devo", "mantem", "mantenha", "preserva", "original", "tirando", "espera", "embaixo", "abaixo", "keep", "below", "under",
+    ];
+    const PLACES: [[&str; 2]; 2] = [["em", "cima"], ["ao", "lado"]];
+    let place = words.get(i + 1).is_some_and(|next| PLACES.contains(&[words[i].text, next.text]));
     // After the verb it is most likely what is to be written: "escreve se cuida".
-    WONDERS.contains(&words[i].text) || words[i].text == "se" && words[i + 1..].iter().any(|word| CHANGES.contains(&word.text))
+    place || WONDERS.contains(&words[i].text) || words[i].text == "se" && words[i + 1..].iter().any(|word| CHANGES.contains(&word.text))
 }
 
 const DENIES: [&str; 36] = [
@@ -1369,7 +1373,15 @@ fn is_a_polite_order(asked: &str, words: &[Word]) -> bool {
     const CAN: [&str; 6] = ["pode ", "poderia ", "consegue ", "voce pode ", "voce poderia ", "voce consegue "];
     let one = asked.strip_suffix('?').is_some_and(|rest| !rest.contains(['?', '.', ';', ':', '!']));
     let whole = without_courtesy(words);
-    one && CAN.iter().find_map(|can| whole.strip_prefix(can)).is_some_and(|act| is_plain_act(act, true))
+    one && CAN.iter().find_map(|can| whole.strip_prefix(can)).is_some_and(|act| is_plain_act(act, true) || is_a_translation(act))
+}
+
+/// "Traduzir o texto para inglês": the one act that also says into what, and only into one of these.
+fn is_a_translation(act: &str) -> bool {
+    const INTO: [&str; 3] = [" para ", " em ", " pro "];
+    const TONGUES: [&str; 7] = ["portugues", "portugues do brasil", "ingles", "espanhol", "frances", "alemao", "italiano"];
+    let into = INTO.iter().find_map(|into| act.split_once(into));
+    act.starts_with("traduzir ") && into.is_some_and(|(act, tongue)| TONGUES.contains(&tongue) && is_plain_act(act, true))
 }
 
 /// The words of a request in a row, but for its courtesy.
@@ -1906,7 +1918,7 @@ mod tests {
     #[test]
     fn a_whole_text_is_changed_only_by_a_request_that_nothing_in_it_takes_back() {
         // Nothing that denies or doubts, or one of the few that are known word by word.
-        const DONE: [&str; 41] = [
+        const DONE: [&str; 47] = [
             "apaga tudo", "Dive, apaga tudo, por favor", "troca tudo no texto por oi", "apaga tudo no editor", "traduz o texto para inglês", "corrige o texto todo", "pode apagar tudo", "apaga tudo e escreve oi",
             "não precisa perguntar, apaga tudo", "não precisa me perguntar, apaga tudo", "não precisa me perguntar apaga tudo", "não precisa perguntar, pode apagar tudo", "não precisa perguntar pode apagar tudo",
             "não precisa confirmar, você já pode limpar o texto todo", "não precisa avisar, troca tudo", "não precisa me pedir confirmação, apaga o texto inteiro", "não precisa me perguntar. Apague tudo",
@@ -1919,8 +1931,11 @@ mod tests {
             "apaga tudo e escreve se cuida", "troca tudo por se cuida", "limpa o texto e escreve: se der, eu vou",
             // With a hand on it.
             "apaga tudo isso", "apaga isso tudo", "limpa tudo isto", "Apaga tudo isso aqui", "troca tudo isso por oi",
+            // Into another language, too.
+            "você pode traduzir o texto para inglês?", "consegue traduzir tudo pro espanhol?", "poderia traduzir o texto todo em francês, por favor?",
+            "Dive, você pode traduzir o documento para português do Brasil?", "pode traduzir o texto para alemão?", "você consegue traduzir o texto para italiano?",
         ];
-        const ASKED: [&str; 135] = [
+        const ASKED: [&str; 149] = [
             // Said against something else than the whole text, which is what goes when it is written over.
             "traduz o texto para inglês e escreve embaixo, sem apagar o original", "traduz o texto e escreve embaixo, sem apagar o original", "traduz o texto para inglês, mas não apaga o original",
             "traduz o texto para inglês sem apagar o original", "não apaga o original, traduz o texto", "não apaga nada, traduz o texto e coloca no fim", "reescreve o texto, mas não apaga o antigo",
@@ -1957,6 +1972,13 @@ mod tests {
             "num apaga tudo", "naum apaga tudo", "quem mandou apagar tudo", "será que apaga tudo", "posso apagar tudo", "devo apagar tudo", "traduz o texto e mantém o título",
             "traduz o texto e mantenha o título", "traduz o texto, preserva o título", "traduz o texto e coloca embaixo do original", "translate the text and keep the original",
             "apaga tudo, tirando o título", "apaga tudo, espera", "espera, apaga tudo", "vê se apaga tudo", "muda o título e, se der, apaga tudo",
+            // Into something else, more than that, or another act.
+            "você pode traduzir o texto para o João?", "você pode traduzir o texto para inglês e português?", "você pode traduzir o texto para inglês embaixo?",
+            "você pode corrigir o texto para inglês?", "você pode trocar tudo em inglês?", "posso traduzir o texto para inglês?",
+            "você pode traduzir o texto para inglês sem apagar o original?",
+            // What is there stays, and the new goes beside it.
+            "traduz o texto e deixa embaixo", "traduz o texto e escreve abaixo", "traduz o texto e coloca em cima", "traduz o texto e escreve ao lado", "translate the text and keep it",
+            "translate the text and write it below", "translate the text and put it under this one",
         ];
         const NOT: [&str; 26] = [
             "não quero que você apague tudo", "não quero apagar tudo", "não quero mais apagar tudo", "não é pra apaga tudo", "não é para... apaga tudo", "não precisa... apaga tudo", "não vai apagar tudo", "não apaga tudo sem perguntar",
