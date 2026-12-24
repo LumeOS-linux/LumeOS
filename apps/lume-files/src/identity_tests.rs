@@ -1064,7 +1064,8 @@ fn a_press_on_the_list_s_header_is_not_on_the_row_under_it() {
 #[test]
 fn a_press_on_the_list_s_header_ends_a_name_being_written() {
     let mut sim = Sim::new(View::List, false);
-    let from = sim.dir.join(sim.shown()[0].0.clone());
+    let name = sim.shown()[0].0.clone();
+    let from = sim.dir.join(name);
     let rename = tab::Rename {
         text: from.file_name().unwrap().to_string_lossy().into_owned(),
         from,
