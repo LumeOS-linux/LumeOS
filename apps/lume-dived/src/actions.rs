@@ -1653,7 +1653,7 @@ async fn resolve_inner(
         if scene.menu_open() {
             // It may have closed since.
             scene = Box::pin(scene_now(shared)).await;
-        } else if was_kept && scene.find_by_name(text).is_none() {
+        } else if was_kept && std::env::var("D8_G1").as_deref() != Ok("sem-reler") && scene.find_by_name(text).is_none() {
             // It may have come up since, and another look at the list costs far less than a picture and a model.
             scene = refresh_scene(shared, "missing").await;
         }
@@ -4510,7 +4510,7 @@ async fn steps_now(
             intent,
             screen: after.signature(),
             moved_on: only_opens && moved_on,
-            never_left: nothing,
+            never_left: nothing || std::env::var("D8_G1").as_deref() == Ok("pode-ter-saido"),
             error: report.error.clone(),
         });
     }
@@ -5444,6 +5444,35 @@ pub(crate) mod tests {
             guard.last = Some(LastBatch { intent: vec![step.clone()], screen: 2, moved_on, never_left: false, error: None });
             assert_eq!(guard.admit(&[step.clone()], 2).is_ok(), moved_on);
         }
+    }
+
+    /// Each defect in a process of its own, and each watcher has to fall by its own words. Without one all of them hold.
+    #[test]
+    fn d8_g1_negatives() {
+        const NO_PICTURE: &str = "no pictures in tests";
+        const TWICE: &str = "it may have gone out, and goes no second time";
+        const AGAIN: &str = "Failed: ";
+        let kept = ["a_long_request_presses_no_button_that_sends_to_type", "a_quick_request_presses_no_button_that_sends_to_type", "nothing_is_bought_or_thrown_away_to_type",
+            "a_field_that_is_called_like_an_act_is_typed_into", "a_button_that_opens_the_field_spends_no_order_to_send", "the_button_that_opens_and_the_one_that_sends_may_have_one_name",
+            "the_box_of_an_act_is_of_that_kind_of_act"].map(|name| ("sem-reler", name, NO_PICTURE));
+        let left = [("pode-ter-saido", "a_quick_step_that_never_went_out_goes_once_the_way_is_free", TWICE), ("pode-ter-saido", "a_message_that_may_have_gone_is_not_sent_again_by_a_quick_step", AGAIN)];
+        let mut wrong = Vec::new();
+        for (defect, name, says) in kept.into_iter().chain(left) {
+            for planted in ["", defect] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &format!("actions::tests::desk::asked::{name}"), "--nocapture"])
+                    .env("D8_G1", planted)
+                    .output()
+                    .unwrap();
+                let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                let as_it_should = if planted.is_empty() { out.status.success() && said.contains("1 passed") } else { !out.status.success() && said.contains("1 failed") && said.contains("assertion") && said.contains(says) };
+                println!("G1 {planted:?} {name}: {}", if as_it_should { "as it should" } else { "WRONG" });
+                if !as_it_should {
+                    wrong.push(format!("{planted:?} {name}\n{said}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n----\n"));
     }
 
     #[test]
