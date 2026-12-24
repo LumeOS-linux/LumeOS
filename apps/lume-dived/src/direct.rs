@@ -1046,7 +1046,7 @@ mod tests {
         let cli = crate::model_cli::tests::FakeCli::saying("lines-pace", &script);
         let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let began = Instant::now();
-        let (_shared, seen, task) = turn_of("lines-pace", Mind::Lines { config }).await;
+        let (_shared, seen, task) = turn_of("lines-pace", "desenha", Mind::Lines { config }).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         let letters: Vec<String> = sent(&seen).iter().filter_map(|op| op["text"].as_str().map(String::from)).collect();
         assert!(letters.iter().all(|letter| letter.chars().count() == 1), "one at a time");
@@ -1065,7 +1065,7 @@ mod tests {
         let script = format!("read -r l\nprintf '%s\\n' '{part}'\nprintf '%s\\n' '{cut}'\n{end}\nread -r l\nprintf '%s\\n' '{done}'\n{end}\n");
         let cli = crate::model_cli::tests::FakeCli::saying("lines-cut", &script);
         let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
-        let (_shared, seen, task) = turn_of("lines-cut", Mind::Lines { config }).await;
+        let (_shared, seen, task) = turn_of("lines-cut", "desenha", Mind::Lines { config }).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         assert_eq!(sent(&seen).len(), 1, "{:?}", sent(&seen));
     }
