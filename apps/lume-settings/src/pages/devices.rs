@@ -867,7 +867,8 @@ impl Page {
         let online_count = self.connect.devices.iter().filter(|d| d.online).count();
         let total_count = self.connect.devices.len();
         let missing = self.missing();
-        let dot_color = if missing {
+        let unread = nevoa() && !self.loaded;
+        let dot_color = if missing || unread {
             look.fg_subtle
         } else if self.connect.daemon_running {
             look.palette.success
@@ -908,7 +909,7 @@ impl Page {
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        if !missing {
+        if !missing && !unread {
             // Of what is not there it would start nothing.
             hub_header = hub_header.push(small_button(if self.busy { "Restarting…" } else { "Restart" }, (!self.busy).then_some(Msg::RestartLumed), look));
         }
@@ -999,6 +1000,11 @@ impl Page {
         nevoa() && self.loaded && self.absent
     }
 
+    /// Whether the new look says that this computer knows no earbuds: there is nothing to find or to bring.
+    fn no_buds(&self) -> bool {
+        nevoa() && !self.buds.connected && self.buds.mac.is_empty()
+    }
+
     fn may_pair(&self) -> bool {
         !self.missing()
     }
@@ -1010,7 +1016,7 @@ impl Page {
             self.buds.name.clone()
         };
         let subtitle = if self.buds.connected {
-            let mut parts: Vec<String> = vec!["Connected to this PC".into()];
+            let mut parts: Vec<String> = vec![said("Connected to this PC", "Connected to this computer").into()];
             if self.buds.left >= 0 {
                 let chg = if self.buds.charging_left { "⚡" } else { "" };
                 parts.push(format!("L {}%{chg}", self.buds.left));
@@ -1030,8 +1036,10 @@ impl Page {
                 String::new()
             };
             format!("Connected on {}{bat}", self.buds.where_at)
+        } else if self.no_buds() {
+            "No earbuds paired with this computer".to_string()
         } else {
-            "Ready to hand off between phone, tablet, and desktop".to_string()
+            said("Ready to hand off between phone, tablet, and desktop", "Not connected to this computer").to_string()
         };
 
         let status_dot_c = if self.buds.connected { look.palette.success } else { look.fg_subtle };
@@ -1053,10 +1061,10 @@ impl Page {
             .spacing(2)
             .width(Length::Fill)
             .into(),
-            small_button(locate_label, (!self.buds.locating).then_some(Msg::BudsLocate), look),
+            small_button(locate_label, (!self.buds.locating && !self.no_buds()).then_some(Msg::BudsLocate), look),
             text_button(bring_label)
                 .filled()
-                .view((!self.buds.bringing).then_some(Msg::BudsBringHere), look),
+                .view((!self.buds.bringing && !self.no_buds()).then_some(Msg::BudsBringHere), look),
         ])
         .spacing(8)
         .align_y(Alignment::Center)
@@ -2571,6 +2579,22 @@ mod tests {
             assert_eq!(page.missing(), nevoa() && absent, "{runs} {absent}");
             assert_eq!(page.may_pair(), !(nevoa() && absent), "{runs} {absent}");
             assert_eq!(page.pairing() == Pairing::Absent, absent, "{runs} {absent}");
+        }
+    }
+
+    #[test]
+    fn earbuds_are_looked_for_only_when_this_computer_knows_some() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-buds-{}", std::process::id()));
+        let ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        for (mac, connected, none) in [("", false, true), ("AA:BB:CC:DD:EE:FF", false, false), ("AA:BB:CC:DD:EE:FF", true, false)] {
+            page.buds = buds::State { mac: mac.into(), connected, ..Default::default() };
+            assert_eq!(page.no_buds(), nevoa() && none, "{mac:?} {connected}");
         }
     }
 
