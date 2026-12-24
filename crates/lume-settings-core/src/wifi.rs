@@ -207,16 +207,18 @@ pub fn display_security(security: &str) -> &str {
     if security.is_empty() { "Open" } else { security }
 }
 
-/// The name people know a saved connection's `key-mgmt` by; one that is not
-/// known here is shown as it came.
+/// The name people know a saved connection's `key-mgmt` by, after
+/// nm-settings(5); one that is not known here is shown as it came. An open
+/// network has no `key-mgmt`: "none" is of one that has a key all the same.
 pub fn security_name(key_mgmt: &str) -> &str {
     match key_mgmt {
         "" => "Open",
         "owe" => "Enhanced Open",
         "none" => "WEP",
-        "wpa-psk" => "WPA2 Personal",
+        "wpa-psk" => "WPA2/WPA3 Personal",
         "sae" => "WPA3 Personal",
-        "wpa-eap" | "ieee8021x" => "Enterprise",
+        "wpa-eap" => "Enterprise",
+        "ieee8021x" => "Dynamic WEP",
         "wpa-eap-suite-b-192" => "WPA3 Enterprise",
         other => other,
     }
@@ -465,7 +467,8 @@ IP4.DNS[2]:8.8.8.8
 
     #[test]
     fn a_known_security_has_its_name() {
-        for (key_mgmt, name) in [("", "Open"), ("wpa-psk", "WPA2 Personal"), ("sae", "WPA3 Personal"), ("wpa-eap", "Enterprise"), ("wpa-x", "wpa-x")] {
+        let named = [("", "Open"), ("none", "WEP"), ("owe", "Enhanced Open"), ("wpa-psk", "WPA2/WPA3 Personal"), ("sae", "WPA3 Personal")];
+        for (key_mgmt, name) in named.into_iter().chain([("ieee8021x", "Dynamic WEP"), ("wpa-eap", "Enterprise"), ("wpa-x", "wpa-x")]) {
             assert_eq!(security_name(key_mgmt), name);
         }
     }
