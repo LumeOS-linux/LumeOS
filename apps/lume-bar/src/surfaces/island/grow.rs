@@ -61,6 +61,8 @@ struct Growing {
     /// No frame of it yet.
     fresh: bool,
     told_gone: bool,
+    /// It goes from where it was to where it is, and what is beside it as well.
+    slides: bool,
 }
 
 /// A pill new this long after it started to show grows; later, it is a new
@@ -123,6 +125,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         let content = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        super::glass::bar_pill_is((!self.leaving).then_some(content.size().width));
         layout::Node::with_children(content.size(), vec![content])
     }
 
@@ -145,9 +148,23 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
     ) {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let at = layout.bounds();
+            let dx = at.center_x() - viewport.center_x();
+            super::glass::bar_pill_at(dx, viewport.width);
+            let from = super::glass::slides_from(dx, at.width).map(|(was, w)| Pill { w, dx: was - dx, ..self.rest(at.size()) });
             let rest = self.rest(at.size());
             let state = tree.state.downcast_mut::<Growing>();
-            if self.step(state, *now, rest, at.height, shell) {
+            if let Some(from) = from {
+                self.slide(state, from);
+            }
+            let moving = self.step(state, *now, rest, at.height, shell);
+            if self.leaving || state.morph.is_none() {
+                state.slides = false;
+            }
+            let (drawn, ..) = self.drawn(state, at);
+            let off = (drawn.x - at.x, drawn.x + drawn.width - at.x - at.width);
+            super::glass::edges_are_off(if state.slides { off } else { (0.0, 0.0) });
+            // The island folded back into it: it takes over from the island's.
+            if (self.lens && super::glass::bar_frame(*now)) || moving {
                 shell.request_redraw();
             }
         }
@@ -186,6 +203,8 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         let (bounds, r, p, shown) = self.drawn(state, at);
         let moving = state.morph.is_some_and(|m| m.is_moving());
         let coat = self.coat;
+        // While it takes over from the island's pill, over the very place.
+        let share = if self.lens { super::glass::bar_share() } else { 1.0 };
         let width = if coat.hairline { lume_ui::frame::physical_px(style.scale_factor as f32) } else { coat.border.width };
         let border = if self.notch {
             let radius = cosmic::iced::border::Radius { top_left: 0.0, top_right: 0.0, bottom_right: r, bottom_left: r };
@@ -197,25 +216,35 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         // handle's fill while it is one, the card's once grown, so that
         // neither takes the other's place at once.
         let bg = if self.lens { super::glass::mix(handle_bg(coat.bg), coat.bg, p) } else { coat.bg };
+        let bg = super::glass::part_of(bg, share);
+        let border = Border { color: super::glass::part_of(border.color, share), ..border };
         // The handle has no shadow; the pill's comes with it.
-        let shadow = Shadow {
+        let mut shadow = Shadow {
             color: Color { a: coat.shadow.color.a * p, ..coat.shadow.color },
             offset: coat.shadow.offset * p,
             blur_radius: coat.shadow.blur_radius * p,
         };
+        shadow.color = super::glass::part_of(shadow.color, share);
         let rest = renderer::Quad::default();
         renderer.fill_quad(renderer::Quad { bounds, border, shadow, snap: rest.snap && !moving }, Background::Color(bg));
         if self.lens {
             // Captured in a band of the bar that stays as it is while the pill
             // grows, swells and says another thing inside it.
             super::glass::set_lens(super::glass::pill_area(at, self.notch), bounds, r, self.notch);
-            super::glass::pill_drawn();
+            super::glass::trade();
             let scale = style.scale_factor as f32;
-            super::glass::draw_edge(renderer, bounds, r, self.notch, self.tone, scale, moving, p);
+            super::glass::draw_edge(renderer, bounds, r, self.notch, self.tone, scale, moving, p * share);
         }
         let Some(content) = layout.children().next().filter(|_| shown > 0.0) else { return };
         if state.morph.is_none() {
-            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, viewport);
+            let draw = |renderer: &mut cosmic::Renderer| {
+                self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, viewport);
+            };
+            if share < 1.0 {
+                renderer::Renderer::with_opacity(renderer, super::glass::ink_part(share), draw);
+            } else {
+                draw(renderer);
+            }
             return;
         }
         let Some(clip) = bounds.intersection(viewport).filter(|c| c.width > 1.0 && c.height > 1.0) else { return };
@@ -223,7 +252,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         let by = Vector::new(bounds.center_x() - at.center_x(), bounds.center_y() - at.center_y());
         renderer.with_layer(clip, |renderer| {
             renderer::Renderer::with_translation(renderer, by, |renderer| {
-                renderer::Renderer::with_opacity(renderer, shown, |renderer| {
+                renderer::Renderer::with_opacity(renderer, shown * super::glass::ink_part(share), |renderer| {
                     let seen = Rectangle { x: clip.x - by.x, y: clip.y - by.y, ..clip };
                     self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, &seen);
                 });
@@ -233,6 +262,15 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
 }
 
 impl<M: Clone> PillGrow<'_, M> {
+    /// From `from` to where it is laid out now. Growing out of the handle, or
+    /// going back into it, it has its way to go already.
+    fn slide(&self, state: &mut Growing, from: Pill) {
+        if self.animated && !self.leaving && self.grow_at.is_none() && state.morph.is_none() {
+            state.morph = Some(Morph::grown(from, Feel::pill(self.physics)));
+            state.slides = true;
+        }
+    }
+
     /// Moves on to the frame at `now`; `true` while it wants another.
     fn step(&self, state: &mut Growing, now: Instant, rest: Pill, content: f32, shell: &mut Shell<'_, M>) -> bool {
         let fresh = std::mem::take(&mut state.fresh);
@@ -358,6 +396,35 @@ mod tests {
         assert!(!more && state.morph.is_none(), "at rest it is drawn as laid out, with no layer");
         assert!(said.is_empty() && said2.is_empty());
         assert_eq!(width(&p, &state), REST.w);
+    }
+
+    /// Something came beside it, or it says a longer thing: it goes there from
+    /// where it was, in steps, and is let go of at rest.
+    #[test]
+    fn what_waited_makes_it_slide_and_not_jump() {
+        let mut now = Instant::now();
+        let p = pill(false, None);
+        for from in [Pill { dx: 41.0, ..REST }, Pill { w: 131.0, dx: -20.0, ..REST }] {
+            // New in the bar's row, as it is with one more beside it.
+            let mut state = fresh();
+            p.slide(&mut state, from);
+            let edges = |state: &Growing| {
+                let (b, ..) = p.drawn(state, Rectangle { x: 0.0, y: 0.0, width: REST.w, height: REST.h });
+                [b.x, b.x + b.width - REST.w]
+            };
+            let middle = REST.w / 2.0;
+            let was = [middle + from.dx - from.w / 2.0, middle + from.dx + from.w / 2.0 - REST.w];
+            assert!(edges(&state).iter().zip(was).all(|(a, b)| (a - b).abs() < 0.01), "{:?} {was:?}", edges(&state));
+            let (mut last, mut more) = (was, true);
+            for n in 0..90 {
+                more = frames(&p, &mut state, &mut now, REST, 1).0;
+                let at = edges(&state);
+                // The way it goes, a sixth of it in a frame at most.
+                assert!(at.iter().zip(last).zip(was).all(|((a, b), way)| (a - b).abs() <= way.abs() / 6.0 + 0.1), "frame {n}: {last:?} {at:?}");
+                last = at;
+            }
+            assert!(!more && state.morph.is_none() && last == [0.0, 0.0]);
+        }
     }
 
     #[test]

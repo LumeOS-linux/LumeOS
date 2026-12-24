@@ -23,6 +23,7 @@ use lume_settings_core::store;
 use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
 use lume_ui::{anim, tokens};
 
+use crate::surfaces::island::said::{Has, Held, How, Inks, Said};
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
 
 /// Unified height (30 px inside the 38 px topbar -> 4 px top & bottom gap)
@@ -885,6 +886,12 @@ impl Topbar {
         token == self.hover_switch_gen && self.hover == Some(seg) && self.drag.is_none()
     }
 
+    /// With the wheel's tab over the island's pill on `view`.
+    #[cfg(test)]
+    pub(crate) fn scrolled_to(view: Option<&'static str>) -> Topbar {
+        Topbar { island_view: view, ..Topbar::new(Look::new(true, Color::WHITE, 0.85)) }
+    }
+
     pub fn new(look: Look) -> Topbar {
         let mut t = Topbar {
             hover: None,
@@ -1060,16 +1067,31 @@ impl Topbar {
     /// to 4 simultaneous draggable side orbs (`media`, `focus`, `shelf`, `buds`).
     /// Hides cleanly when disabled (`island_enabled = false`) or while the
     /// unified expanded island surface is open (`s.island_open`).
-    fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
+    pub(crate) fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         use lume_ui::text::{self as ui_text, Style as TextStyle};
 
         if !s.config.island_enabled {
+            surfaces::island::said::bar_has(None, 1.0);
+            surfaces::island::glass::bar_pill_is(None);
             return widget::Space::new().width(0).height(0).into();
         }
+        // Resolve scrolled preview override (cleared automatically if disabled)
+        let scrolled_view = self.island_view.filter(|&v| match v {
+            "live" => s.config.island_modules.media,
+            "shelf" => s.config.island_modules.shelf,
+            "focus" => s.config.island_modules.focus,
+            "mirror" => s.config.island_modules.mirror,
+            _ => false,
+        });
+        // All of it from here: nothing else is asked what is so now.
+        let held = Held::of(s.sv, s.media, s.island.clone(), scrolled_view).shown_in_the_bar();
+        let scrolled_view = held.chosen;
         if s.island_open {
+            surfaces::island::glass::pill_rests();
             // The island is the pill now; when it is gone, the pill is as it is.
             *self.pill_shift.borrow_mut() = PillShift::default();
             if s.config.island_max_orbs == 0 {
+                surfaces::island::glass::bar_pill_is(None);
                 return widget::Space::new().width(0).height(0).into();
             }
         }
@@ -1173,40 +1195,23 @@ impl Topbar {
         let eq_color = surfaces::island::media_ink(&pill_look, s.config.island_skin, glass);
         let dark = glass.map_or(dark, |g| g.dark());
 
-        let accent = pill_look.accent;
-        // The accent written with: on the glass, its variant for the glass's tone.
-        let ink = glass.map_or(accent, |g| g.accent_text(accent));
         let good = Color::from_rgb8(0x30, 0xD1, 0x58);
-        let amber = Color::from_rgb8(0xF5, 0x9E, 0x0B);
+        let amber = FOCUS_TODAY;
         // The green is written with: on the glass, as far as it reads there.
         let (good, amber) = if new_look {
             (glass.map_or(pill_look.success, |g| g.success()), pill_look.mark.focus)
         } else {
             (good, amber)
         };
-        // A dot and what is said beside it.
-        let (dot, dot_gap) = if new_look { (6.0, 8.0) } else { (7.0, 6.0) };
         let red = if new_look {
             pill_look.mark.recording
         } else if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
 
-        let now_unix = chrono::Utc::now().timestamp();
-        let rec_since = s.sv.sys.screenrec.or(s.sv.sys.voice);
-        let media_now = s.media.current();
-        let pomo_on = s.island.pomo_running;
-        let activity = s.island.activity.as_ref();
-
-        // Resolve scrolled preview override (cleared automatically if disabled)
-        let scrolled_view = self.island_view.filter(|&v| match v {
-            "live" => s.config.island_modules.media,
-            "shelf" => s.config.island_modules.shelf,
-            "focus" => s.config.island_modules.focus,
-            "mirror" => s.config.island_modules.mirror,
-            _ => false,
-        });
+        let media_now = held.media.as_ref();
+        let pomo_on = held.pill.pomo_running;
         // Stopped: the pill goes back into the handle with what was playing,
         // unless something else is to show in it.
-        let others = rec_since.is_some() || s.sv.sys.transcribing || activity.is_some() || scrolled_view.is_some() || pomo_on;
+        let others = held.recording.is_some() || held.transcribing || held.pill.activity.is_some() || scrolled_view.is_some() || pomo_on;
         let leaving = self.pill_shift.borrow_mut().leaving(
             media_now,
             others,
@@ -1237,189 +1242,31 @@ impl Topbar {
                 .into()
         };
 
-        let (primary, inner, on_left, on_right): (Primary, Element<'a, Msg>, Msg, Msg) = if let Some(since) = rec_since {
-            let secs = (now_unix - since).max(0);
-            let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
-            let is_screen = s.sv.sys.screenrec.is_some();
-            let alpha = self.rec_dot_opacity();
-            let dot_color = Color { a: alpha, ..red };
-            let label_txt = if is_screen { "REC" } else { "Whisper" };
-            let el = row![
-                make_dot(dot, dot_color),
-                ui_text::emphasized(label_txt, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline(clock)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            let right_action = if is_screen { Msg::Press(Seg::ScreenRec) } else { Msg::Press(Seg::Voice) };
-            (Primary::Rec, el, Msg::OpenIslandTab("live"), right_action)
-        } else if s.sv.sys.transcribing {
-            let lead: Element<'a, Msg> = if new_look { right::sym("mic_fill", 11.0, fg) } else { make_dot(dot, ink) };
-            let el = row![
-                lead,
-                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Rec, el, Msg::OpenIslandTab("live"), Msg::VoiceCancel)
-        } else if let Some(act) = activity {
-            let lead = svg(glyphs::lume_logo(eq_color)).width(11).height(11);
-            let mut parts: Vec<Element<'a, Msg>> = vec![
-                lead.into(),
-                ui_text::emphasized(surfaces::island::truncate_chars(&act.title, 18), TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg))
-                    .into(),
-            ];
-            if !act.badge.is_empty() {
-                let (badge_bg, badge_ink) = match new_look {
-                    true => (pill_look.control.fill_2, fg),
-                    false => (Color { a: if dark { 0.18 } else { 0.12 }, ..accent }, if dark { Color::WHITE } else { ink }),
-                };
-                parts.push(
-                    container(
-                        ui_text::emphasized(surfaces::island::truncate_chars(&act.badge, 8), TextStyle::Footnote)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .class(cosmic::style::Text::Color(badge_ink)),
-                    )
-                    .padding([1, 6])
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(badge_bg.into()),
-                        border: Border { radius: 5.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })))
-                    .into(),
-                );
-            }
-            let el = row(parts).spacing(7).align_y(Alignment::Center).into();
-            (Primary::Activity, el, Msg::OpenIslandTab("live"), Msg::Noop)
-        } else if scrolled_view == Some("shelf") {
-            let n = s.island.shelf_count;
-            let cnt = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
-            let el = row![
-                right::sym("folder_open", 12.0, shelf_ink(new_look, fg)),
-                ui_text::emphasized("Shelf", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline(cnt)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Shelf, el, Msg::OpenIslandTab("shelf"), Msg::Noop)
-        } else if scrolled_view == Some("focus") {
-            let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
-            let el = row![
-                make_dot(dot, amber),
-                ui_text::emphasized("Focus", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::emphasized(clock, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::Noop)
-        } else if scrolled_view == Some("mirror") {
-            let el = row![
-                right::sym("picture_in_picture", 12.0, fg_muted),
-                ui_text::emphasized("Mirror", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline("Camera")
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Mirror, el, Msg::OpenIslandTab("mirror"), Msg::Noop)
-        } else if let Some(p) = media {
-            let raw = if p.title.trim().is_empty() { p.identity.trim() } else { p.title.trim() };
-            let title = surfaces::island::truncate_chars(raw, if is_compact { 12 } else { 17 });
-            let artist = if is_compact { String::new() } else { surfaces::island::truncate_chars(p.artist.trim(), 12) };
-            let eq = equalizer_bars(p.playing, self.animations, eq_color, 11.0);
-            let art_side = if is_compact { 16.0 } else { 19.0 };
-            let art_note = if is_compact { 9.0 } else { 10.0 };
-            let art_bg = pill_look.mark.music;
-            let art_radius = pill_t.art_radius;
-            let art = container(right::sym("music_note", art_note, Color::WHITE))
-                .width(art_side)
-                .height(art_side)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(art_bg.into()),
-                    border: Border { radius: art_radius.into(), ..Default::default() },
-                    ..Default::default()
-                })));
-            let mut label_parts: Vec<Element<'a, Msg>> = vec![
-                ui_text::emphasized(title, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg))
-                    .into(),
-            ];
-            if !artist.is_empty() {
-                label_parts.push(
-                    ui_text::subheadline(format!("· {artist}"))
-                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                        .class(cosmic::style::Text::Color(fg_muted))
-                        .into(),
-                );
-            }
-            let el = row![
-                art,
-                row(label_parts).spacing(5).align_y(Alignment::Center),
-                eq,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Media, el, Msg::OpenIslandTab("live"), Msg::MediaCmd(media::Command::PlayPause))
-        } else if scrolled_view == Some("live") {
-            let el = row![
-                right::sym("music_note", 11.5, fg_muted),
-                ui_text::emphasized("Now Playing", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Media, el, Msg::OpenIslandTab("live"), Msg::Noop)
-        } else if pomo_on {
-            let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
-            let el = row![
-                make_dot(dot, amber),
-                ui_text::emphasized("Focus", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::emphasized(clock, TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(dot_gap)
-            .align_y(Alignment::Center)
-            .into();
-            (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::OpenIslandTab("focus"))
-        } else {
+        surfaces::island::said::bar_has(scrolled_view, self.rec_dot_opacity());
+        let has = Has { media, ..held.has() };
+        let inks = Inks::of(&pill_look, eq_color, glass, dark, fg, fg_muted, red);
+        let says = has.said();
+        let (primary, on_left, on_right): (Primary, Msg, Msg) = match says {
+            Some(Said::Recording { screen, .. }) => (Primary::Rec, Msg::OpenIslandTab("live"), Msg::Press(if screen { Seg::ScreenRec } else { Seg::Voice })),
+            Some(Said::Transcribing) => (Primary::Rec, Msg::OpenIslandTab("live"), Msg::VoiceCancel),
+            Some(Said::Activity(_)) => (Primary::Activity, Msg::OpenIslandTab("live"), Msg::Noop),
+            Some(Said::Shelf(_)) => (Primary::Shelf, Msg::OpenIslandTab("shelf"), Msg::Noop),
+            Some(Said::Focus { chosen, .. }) => (Primary::Focus, Msg::OpenIslandTab("focus"), if chosen { Msg::Noop } else { Msg::OpenIslandTab("focus") }),
+            Some(Said::Mirror) => (Primary::Mirror, Msg::OpenIslandTab("mirror"), Msg::Noop),
+            Some(Said::Playing(_)) => (Primary::Media, Msg::OpenIslandTab("live"), Msg::MediaCmd(media::Command::PlayPause)),
+            Some(Said::Quiet) => (Primary::Media, Msg::OpenIslandTab("live"), Msg::Noop),
             // Ultra-minimalist iOS idle capsule: pure empty pill with no icon inside.
-            (Primary::Idle, widget::Space::new().width(0).height(0).into(), Msg::Press(Seg::Island), Msg::Noop)
+            None => (Primary::Idle, Msg::Press(Seg::Island), Msg::Noop),
+        };
+        let inner: Element<'a, Msg> = match says {
+            Some(says) => surfaces::island::said::drawn(says, inks, How { compact: is_compact, animated: self.animations }),
+            None => widget::Space::new().width(0).height(0).into(),
         };
 
         let is_idle = primary == Primary::Idle;
+        if is_idle {
+            surfaces::island::glass::pill_rests();
+        }
         let shrinking = media_now.is_none() && leaving.is_some() && primary == Primary::Media;
         let grow_at = self.pill_shift.borrow_mut().shown(is_idle, primary == Primary::Media, media_now.is_some(), Instant::now());
         if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {
@@ -1438,22 +1285,10 @@ impl Topbar {
             })
             .unwrap_or(0.0);
 
-        let base_pill_h = if is_notch {
-            32.0
-        } else if is_compact {
-            26.0
-        } else {
-            ISLAND_H
-        };
-        let pill_h = (base_pill_h + 2.2 * absorb_swell).clamp(8.0, 34.0);
+        let pill_h = (surfaces::island::said::pill_h(style) + 2.2 * absorb_swell).clamp(8.0, 34.0);
         let extra_pad = (7.5 * absorb_swell).max(0.0);
-        let pad_x = if is_compact {
-            (8.0 + extra_pad, 9.0 + extra_pad)
-        } else if is_notch {
-            (13.0 + extra_pad, 14.0 + extra_pad)
-        } else {
-            (9.0 + extra_pad, 11.0 + extra_pad)
-        };
+        let pads = surfaces::island::said::pads(style);
+        let pad_x = (pads.0 + extra_pad, pads.1 + extra_pad);
 
         let pill_edge = if absorb_swell > 0.02 {
             let boost = 0.16 * absorb_swell;
@@ -1564,25 +1399,19 @@ impl Topbar {
             return main_pill;
         }
 
-        let buds_pct: Option<i32> = if s.sv.buds.connected {
-            let l = s.sv.buds.left;
-            let r = s.sv.buds.right;
-            match (l >= 0, r >= 0) {
-                (true, true) => Some((l + r) / 2),
-                (true, false) => Some(l),
-                (false, true) => Some(r),
-                (false, false) => None,
-            }
-        } else {
-            None
-        };
+        let buds_pct: Option<i32> = held.buds.and_then(|(l, r)| match (l >= 0, r >= 0) {
+            (true, true) => Some((l + r) / 2),
+            (true, false) => Some(l),
+            (false, true) => Some(r),
+            (false, false) => None,
+        });
 
         let is_orb_active = |k: OrbKind| -> bool {
             match k {
                 OrbKind::Media => media.is_some() && primary != Primary::Media,
                 OrbKind::Focus => pomo_on && primary != Primary::Focus,
-                OrbKind::Shelf => s.island.shelf_count > 0 && primary != Primary::Shelf,
-                OrbKind::Buds => s.sv.buds.connected,
+                OrbKind::Shelf => held.pill.shelf_count > 0 && primary != Primary::Shelf,
+                OrbKind::Buds => held.buds.is_some(),
             }
         };
 
@@ -1604,7 +1433,7 @@ impl Topbar {
             _ => None,
         };
 
-        let build_orb = |kind: OrbKind| -> Element<'a, Msg> {
+        let build_orb = |kind: OrbKind, right: bool| -> Element<'a, Msg> {
             let is_dragged = dragging_orb == Some(kind);
             let orb_edge = if is_dragged {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.42)
@@ -1617,11 +1446,10 @@ impl Topbar {
                     equalizer_bars(playing, self.animations, eq_color, 10.0)
                 }
                 OrbKind::Focus => {
-                    let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
+                    let clock = format!("{:02}:{:02}", held.pill.pomo_secs / 60, held.pill.pomo_secs % 60);
                     row![
                         make_dot(6.5, amber),
-                        ui_text::emphasized(clock, TextStyle::Footnote)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        surfaces::island::said::figures(clock, TextStyle::Footnote, true)
                             .class(cosmic::style::Text::Color(fg)),
                     ]
                     .spacing(5)
@@ -1631,7 +1459,7 @@ impl Topbar {
                 OrbKind::Shelf => {
                     row![
                         right::sym("folder_open", 11.0, shelf_ink(new_look, fg)),
-                        ui_text::emphasized(s.island.shelf_count.to_string(), TextStyle::Footnote)
+                        ui_text::emphasized(held.pill.shelf_count.to_string(), TextStyle::Footnote)
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
                             .class(cosmic::style::Text::Color(fg)),
                     ]
@@ -1643,8 +1471,7 @@ impl Topbar {
                     let pct_txt = buds_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "Buds".to_string());
                     row![
                         right::sym("headphones", 11.5, good),
-                        ui_text::emphasized(pct_txt, TextStyle::Footnote)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        surfaces::island::said::figures(pct_txt, TextStyle::Footnote, true)
                             .class(cosmic::style::Text::Color(good)),
                     ]
                     .spacing(4)
@@ -1706,11 +1533,7 @@ impl Topbar {
             if kind == OrbKind::Media {
                 area = area.on_right_press(Msg::MediaCmd(media::Command::PlayPause));
             }
-            let hit = bar_hit(area);
-            match s.island_morph {
-                Some(morph) => surfaces::island::beside(hit, morph),
-                None => hit,
-            }
+            surfaces::island::beside(bar_hit(area), s.island_morph, right)
         };
 
         // Left orbs: inside-out order means index 0 sits right next to the pill,
@@ -1718,13 +1541,13 @@ impl Topbar {
         let mut cluster: Vec<Element<'a, Msg>> = Vec::new();
         for kind in layout.left_items().into_iter().rev() {
             if allowed.contains(&kind) {
-                cluster.push(build_orb(kind));
+                cluster.push(build_orb(kind, false));
             }
         }
         cluster.push(main_pill);
         for kind in layout.right_items() {
             if allowed.contains(&kind) {
-                cluster.push(build_orb(kind));
+                cluster.push(build_orb(kind, true));
             }
         }
 
@@ -2784,9 +2607,12 @@ impl Measures {
     }
 }
 
+/// A focus session's dot, in today's look.
+pub(crate) const FOCUS_TODAY: Color = Color::from_rgb8(0xF5, 0x9E, 0x0B);
+
 /// The shelf's folder, on its orb and in the island's pill. In the new look it
 /// is of the words' own ink: today's light blue is 1.7:1 on a light pill.
-fn shelf_ink(new_look: bool, fg: Color) -> Color {
+pub(crate) fn shelf_ink(new_look: bool, fg: Color) -> Color {
     if new_look { fg } else { Color::from_rgb8(0x60, 0xA5, 0xFA) }
 }
 
@@ -3824,7 +3650,7 @@ mod tests {
     #[test]
     fn the_island_s_pill_takes_nothing_of_the_bar_s_look() {
         let code = include_str!("topbar.rs");
-        let pill = code.split("\n    fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
+        let pill = code.split("\n    pub(crate) fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
         assert!(pill.contains("let pill_look = s.base_look;"));
         for of_the_bar in ["s.look", "s.off", "s.mark", "s.least"] {
             assert!(!pill.contains(of_the_bar), "{of_the_bar}");
@@ -3840,8 +3666,11 @@ mod tests {
             assert_eq!((shelf_ink(true, fg), shelf_ink(false, fg)), (fg, blue));
         }
         // Both places ask for it: the blue is written once, in `shelf_ink`.
+        // The orb's is here, the pill's is in `said.rs`.
         let code = include_str!("topbar.rs").split("\nmod tests {").next().unwrap();
-        assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (1, 2));
+        for (code, blues) in [(code, 1), (include_str!("surfaces/island/said.rs"), 0)] {
+            assert_eq!((code.matches("0x60, 0xA5, 0xFA").count(), code.matches("shelf_ink(new_look, fg)").count()), (blues, 1));
+        }
     }
 
     /// One build of the pill: what plays, whether anything else is to show,
