@@ -311,7 +311,9 @@ mod tests {
     fn another_element_at_the_same_point_is_another_click() {
         let there = |name: &str| {
             let element = crate::scene::tests::element(name, 370.0, 735.0, false);
-            Some(Arc::new(Scene { elements: vec![element], ..Scene::empty(1, None, "") }))
+            let mut scene = Scene::empty(1, None, "");
+            scene.elements = vec![element];
+            Some(Arc::new(scene))
         };
         for (then, refused) in [("Patrocinado", true), ("Praticar", false)] {
             let (mut volta, page) = (Volta::default(), wm("1", "Corrida"));
