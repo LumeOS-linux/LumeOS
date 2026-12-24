@@ -640,7 +640,7 @@ impl Application for App {
                 StageEvent::ZoomAt(factor, at) => self.zoom_at(factor, at),
                 StageEvent::Swipe(dir) => return self.update(if dir < 0 { Message::Prev } else { Message::Next }),
                 StageEvent::DoubleClick => return self.update(Message::Fullscreen),
-                StageEvent::Menu(_) => self.menu_open = !self.menu_open,
+                StageEvent::Menu(_) => return self.update(Message::MenuToggle),
             },
             Message::ZoomIn => self.zoom_at(1.25, Vector::ZERO),
             Message::ZoomOut => self.zoom_at(1.0 / 1.25, Vector::ZERO),
@@ -667,7 +667,12 @@ impl Application for App {
             }
             Message::Fullscreen => return self.set_fullscreen(!self.fullscreen),
             Message::NextFrame => self.viewport.increment_frame_index(),
-            Message::MenuToggle => self.menu_open = !self.menu_open,
+            Message::MenuToggle => {
+                self.menu_open = !self.menu_open;
+                if self.menu_open {
+                    return lume_ui::shell::focus::let_go();
+                }
+            }
             Message::MenuClose => self.menu_open = false,
             Message::Actions(msg) => {
                 // Only what the user asked for closes the menu, not a toast expiring.

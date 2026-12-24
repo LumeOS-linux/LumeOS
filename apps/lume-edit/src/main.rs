@@ -1661,9 +1661,14 @@ impl App {
                     if self.popup_is(|k| *k == popup::Kind::Main) {
                         return self.popup_close();
                     }
-                    return self.popup_open(popup::Kind::Main, iced::Point::ORIGIN);
+                    let open = self.popup_open(popup::Kind::Main, iced::Point::ORIGIN);
+                    return Task::batch([open, lume_ui::shell::focus::let_go()]);
                 }
-                self.menu_set(!self.menu);
+                let opens = !self.menu;
+                self.menu_set(opens);
+                if opens {
+                    return lume_ui::shell::focus::let_go();
+                }
             }
             Message::MenuClose => {
                 self.menu_set(false);
