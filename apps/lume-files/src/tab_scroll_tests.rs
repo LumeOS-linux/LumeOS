@@ -368,6 +368,8 @@ fn the_item_chosen_is_in_sight() {
             };
             let (inset, rows) = (view::rows_inset(view, app.header_h()), view::rows(tab, &eff, w));
             let (top, end) = (rows.top(row) - at, inset + rows.top(row + 1) - at);
+            assert!(top >= -0.5 + if row == 0 { 0.0 } else { view::melts(view) }, "{view:?}, key {k}: the row melts at {top}");
+            assert!(!look::nevoa() || row > 0 || at == 0.0, "{view:?}, key {k}: the first row, and the folder is not at its top but at {at}");
             assert!(top >= -0.5 && end + view::selection_clear() <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
         }
     }

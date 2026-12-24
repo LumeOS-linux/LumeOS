@@ -1344,6 +1344,10 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
 
 /// How far under the bar the icons that go up to it melt into the page.
 const MELT_H: f32 = 12.0;
+/// That, for the view: a list's rows end at its header, whole.
+pub fn melts(view: View) -> f32 {
+    if look::nevoa() && view == View::Grid { MELT_H } else { 0.0 }
+}
 
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
 /// toolbar and, in the list, its header.
@@ -1842,7 +1846,7 @@ pub fn items<'a>(
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
     .lid(look::nevoa() && tab.view == View::List)
-    .melt(if look::nevoa() && tab.view == View::Grid { MELT_H } else { 0.0 })
+    .melt(melts(tab.view))
     .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
