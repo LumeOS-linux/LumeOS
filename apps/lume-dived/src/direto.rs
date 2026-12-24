@@ -684,6 +684,8 @@ struct Round {
     done: Option<String>,
     /// What the system said of its own acts.
     of_the_system: Vec<String>,
+    /// What the user reads of an act that they were asked about and that did not get their yes. The request ends with it.
+    refused: Option<String>,
     first_act: Option<Duration>,
     /// The line that failed may have gone out all the same, whole or in part.
     in_doubt: bool,
@@ -915,6 +917,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             (None, false) => None,
             (None, true) => undone,
         };
+        // Nobody looks for another way to what the user did not allow.
+        if let Some(refused) = this.refused.take() {
+            this.of_the_system.push(refused);
+            return ended(false, &sistema::in_one_line(&this.of_the_system));
+        }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over()) {
             // What the model says of an act of the system it wrote before it was done.
             let of_the_system = sistema::in_one_line(&this.of_the_system);
@@ -1149,7 +1156,9 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Sys { name, fields } => {
             hands.let_go(shared).await;
             let ato = sistema::Ato::of(name, fields)?;
-            this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
+            let did = Box::pin(sistema::faz(shared, epoch, &ato)).await;
+            this.refused = did.as_ref().err().and_then(|why| sistema::refused_by_the_user(why));
+            this.of_the_system.push(did?);
             Ok(())
         }
         Act::Say { .. } | Act::Note { .. } | Act::Done { .. } => Ok(()),

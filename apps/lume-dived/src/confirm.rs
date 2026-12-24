@@ -215,10 +215,17 @@ impl Subject {
         Self { name: name.into(), about: folder.into(), app: Some(app), ..Self::of_window(Kind::Other, &WmWindow::default()) }
     }
 
-    /// Whether its window has to be in front again for the act. One that closes needs no front, and a program
-    /// that opens is in no window yet.
+    /// For the app `name`, which is taken off the computer. `id` is what the system calls it, and `is` all that tells it from
+    /// another one of that name.
+    pub fn of_removal(name: &str, id: &str, is: &[&str]) -> Self {
+        let app = AppAsk { does: Does::InApp(InApp::Uninstall), input: fingerprint(&format!("{:?}", (name, id, is))), place: None };
+        Self { name: name.into(), about: id.into(), app: Some(app), ..Self::of_window(Kind::Erase, &WmWindow::default()) }
+    }
+
+    /// Whether its window has to be in front again for the act. One that closes needs no front, and neither a program
+    /// that opens nor an app that goes is in a window.
     fn needs_front(&self) -> bool {
-        self.role != "window" && self.app.as_ref().is_none_or(|app| app.does != Does::InApp(InApp::OpenProgram))
+        self.role != "window" && self.app.as_ref().is_none_or(|app| !matches!(app.does, Does::InApp(InApp::OpenProgram | InApp::Uninstall)))
     }
 
     /// Whether this closes what shows that it is not saved, or is the button that throws it away.

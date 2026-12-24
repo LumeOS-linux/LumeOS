@@ -290,6 +290,10 @@ pub(crate) mod tests {
         let line = drawn(&program.question.line());
         assert!(line.width <= room && program.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
         assert!(crate::panel::size(false, program.height()).height >= crate::panel::TOP + crate::PILL_H + 8.0 + program.height());
+        let file = "W".repeat(FILE_NAME_MAX);
+        let app = Asked::new(Question { does: Does::InApp(InApp::Uninstall), what: file.clone(), near: file, site: Vec::new(), ..question(1) });
+        let line = drawn(&app.question.line());
+        assert!(line.width <= room && app.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
         let closes = Asked::new(Question { does: Does::Close, what: "W".repeat(60), loses: true, site: Vec::new(), ..question(1) });
         let line = drawn(&closes.question.line());
         assert!(line.width <= room && closes.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);

@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lume_wm::{WmAction, WmState, WmWindow};
@@ -20,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake};
+use crate::confirm::{self, Subject, Try, Yes};
 use crate::daemon::{self, STOPPED, SharedState, halted, in_front, in_task, refresh_windows};
 use crate::direct::Allowed;
 use crate::router::normalize_pt;
@@ -300,7 +302,17 @@ enum After<'a> {
 
 /// What was started for a request and is not to be stopped halfway, if there is such a thing now.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct GoesOn(Option<(Option<Pid>, String)>);
+pub(crate) struct GoesOn(Option<Left>);
+
+#[derive(Debug, Clone)]
+enum Left {
+    /// See [`After::Whole`]: the program, and what it does.
+    Whole(Pid, String),
+    /// See [`After::MayEnd`].
+    MayEnd(String),
+    /// The user is being asked, and nothing was done yet: "não removi GIMP".
+    Not(String),
+}
 
 impl GoesOn {
     /// Has `st` tell of this from now on, unless another request took over since `turn`: what is left of the one before is not its own.
@@ -313,8 +325,9 @@ impl GoesOn {
     /// What the user reads when the request is stopped meanwhile: nothing of the Dive goes on, and this does.
     pub(crate) fn told(&self) -> Option<String> {
         match self.0.as_ref()? {
-            (Some(pid), what) => out_of_reach(*pid).then(|| format!("Parei o pedido, mas {what} continua: não dá para parar no meio.")),
-            (None, what) => Some(format!("Parei o pedido, mas {what}.")),
+            Left::Whole(pid, what) => out_of_reach(*pid).then(|| format!("Parei o pedido, mas {what} continua: não dá para parar no meio.")),
+            Left::MayEnd(what) => Some(format!("Parei o pedido, mas {what}.")),
+            Left::Not(what) => Some(format!("Parei o pedido, e {what}.")),
         }
     }
 }
@@ -379,8 +392,8 @@ impl Hands<'_> {
             st.went_out();
             // Not before: a program that never started left nothing.
             let left = after.and_then(|after| match after {
-                After::Whole(what) => Some((Some(family.0?), what.to_string())),
-                After::MayEnd(what) => Some((None, what.to_string())),
+                After::Whole(what) => Some(Left::Whole(family.0?, what.to_string())),
+                After::MayEnd(what) => Some(Left::MayEnd(what.to_string())),
             });
             GoesOn(left).is_left(&mut st, turn);
         }
@@ -806,11 +819,27 @@ impl Hands<'_> {
     }
 
     /// Takes one app away, and only that one: what the user named, what brings nothing else along, and what nobody needs.
+    ///
+    /// Without a question only where the user gave the direct Dive the machine. Anywhere else they are asked first, whatever
+    /// takes it away and whether a password follows, and all that is no yes leaves the app there.
     async fn uninstall(self, said: &str) -> Result<String, String> {
-        // Only where the user gave the direct Dive the machine. Anywhere else this wants a question first, and there is none yet.
-        if Allowed::here().is_none() {
-            return Err("nesta máquina só tiro um app perguntando antes, e ainda não sei fazer essa pergunta; não tirei nada. Tire pela loja ou pelo terminal".into());
+        if Allowed::here().is_some() {
+            return match self.take_away(said, None, None).await? {
+                Try::Done(did) => Ok(did),
+                Try::Asks(_) => Err("não tirei nada".into()),
+            };
         }
+        let (turn, name) = (self.shared.lock().await.turns, std::sync::OnceLock::new());
+        let went = confirm::until_done(self.shared, |yes| self.take_away(said, yes, Some(&name))).await;
+        if self.shared.lock().await.halt.load(Ordering::Acquire) != self.epoch {
+            return Err(STOPPED.into());
+        }
+        GoesOn::default().is_left(&mut *self.shared.lock().await, turn);
+        went.map_err(|why| not_taken(name.get().map_or(said, String::as_str), why))
+    }
+
+    /// One try. With `asks`, which gets the name of the app, it does nothing before a [`Yes`] to all that it found just now.
+    async fn take_away(self, said: &str, yes: Option<Yes>, asks: Option<&std::sync::OnceLock<String>>) -> Result<Try<String>, String> {
         let apps = all_apps().await;
         let mut found = best(said, apps.clone())?;
         let app = found.remove(0);
@@ -828,10 +857,23 @@ impl Hands<'_> {
             Named::Elsewhere if has_the_name(&asked, &app) => return Err(format!("não tirei nada: o seu pedido pode ser sobre outra coisa. Para tirar o app do computador, diga «desinstala o {}»", app.name)),
             _ => return Err(format!("o seu pedido não diz para desinstalar {}, e não tirei nada", app.name)),
         }
-        if app.file.to_string_lossy().contains("/flatpak/") { self.uninstall_flatpak(&app).await } else { self.uninstall_package(&app).await }
+        if app.file.to_string_lossy().contains("/flatpak/") { self.uninstall_flatpak(&app, yes, asks).await } else { self.uninstall_package(&app, yes, asks).await }
     }
 
-    async fn uninstall_flatpak(self, app: &App) -> Result<String, String> {
+    /// What the user has to be asked first, if there is something. `Err` when their yes was to another thing.
+    async fn wants(self, asks: Option<&std::sync::OnceLock<String>>, yes: Option<&Yes>, subject: Subject) -> Result<Option<Subject>, String> {
+        let Some(name) = asks else { return Ok(None) };
+        let _ = name.set(subject.name.clone());
+        if yes.is_some() {
+            return confirm::allows(Some(&subject), yes).map(|()| None);
+        }
+        let mut st = self.shared.lock().await;
+        let turn = st.turns;
+        GoesOn(Some(Left::Not(format!("não removi {}", subject.name)))).is_left(&mut st, turn);
+        Ok(Some(subject))
+    }
+
+    async fn uninstall_flatpak(self, app: &App, yes: Option<Yes>, asks: Option<&std::sync::OnceLock<String>>) -> Result<Try<String>, String> {
         let name = &app.name;
         // One flatpak may have many files, and says in each whose it is.
         let whose = |file: &Path| {
@@ -847,12 +889,15 @@ impl Hands<'_> {
         let files = std::fs::read_dir(folder).map_err(|err| format!("não consegui ver o que sai junto com {name} ({err}), e não tirei nada"))?;
         let files: Vec<PathBuf> = files.flatten().map(|entry| entry.path()).filter(|file| file.extension().is_some_and(|end| end == "desktop") && whose(file) == id).collect();
         alone(app, &files, &id, &format!("flatpak uninstall {of} {id}"))?;
+        if let Some(asks) = self.wants(asks, yes.as_ref(), Subject::of_removal(name, &format!("{id}, do flatpak"), &[of, &app.file.to_string_lossy()])).await? {
+            return Ok(Try::Asks(asks));
+        }
         let did = self.does_as("flatpak", &["uninstall", "-y", "--noninteractive", of, &id], LONG, Some(After::MayEnd(&format!("a remoção de {name} pode terminar sozinha")))).await;
         self.is_gone(app, did, "flatpak", &["info", of, &id]).await?;
-        Ok(format!("desinstalou {name} ({id}). Para pôr de volta, diga «instala o {id}». {DATA_STAYS}"))
+        Ok(Try::Done(format!("desinstalou {name} ({id}). Para pôr de volta, diga «instala o {id}». {DATA_STAYS}")))
     }
 
-    async fn uninstall_package(self, app: &App) -> Result<String, String> {
+    async fn uninstall_package(self, app: &App, yes: Option<Yes>, asks: Option<&std::sync::OnceLock<String>>) -> Result<Try<String>, String> {
         let name = &app.name;
         let owner = self.run("pacman", &["-Qoq", &app.file.to_string_lossy()], QUICK).await?;
         let package = owner.said.trim().to_string();
@@ -883,11 +928,14 @@ impl Hands<'_> {
         let files: Vec<PathBuf> = files.said.lines().map(PathBuf::from).filter(|file| file.extension().is_some_and(|end| end == "desktop") && folders.iter().any(|folder| file.starts_with(folder))).collect();
         alone(app, &files, &package, &format!("sudo pacman -R {package}"))?;
         let comes_back = self.run("pacman", &["-Si", &package], Duration::from_secs(5)).await.is_ok_and(|ran| ran.ok);
+        if let Some(asks) = self.wants(asks, yes.as_ref(), Subject::of_removal(name, &format!("{package}, do pacman"), &[&app.file.to_string_lossy()])).await? {
+            return Ok(Try::Asks(asks));
+        }
         // Neither -n nor -s: its settings and what came with it stay.
         let did = self.does_as("pkexec", &["pacman", "-R", "--noconfirm", &package], LONG, Some(After::Whole(&format!("a remoção de {package}")))).await;
         self.is_gone(app, did, "pacman", &["-Q", &package]).await?;
         let back = if comes_back { format!("Para pôr de volta, diga «instala o {package}»") } else { format!("O pacote {package} não está nos repositórios: para pôr de volta, só do jeito que ele veio") };
-        Ok(format!("desinstalou {name} (pacote {package}). {back}. {DATA_STAYS}"))
+        Ok(Try::Done(format!("desinstalou {name} (pacote {package}). {back}. {DATA_STAYS}")))
     }
 
     /// Whether an app went, by two things that agree: who had it no longer has it, and its file is no more.
@@ -1184,6 +1232,31 @@ fn begins_a_word(asked: &str, with: &[&str]) -> bool {
 }
 
 const DATA_STAYS: &str = "Não apaguei os dados dele, mas não garanto que voltem como estavam";
+
+/// Begins what is told of an app that stays because the user did not say yes. Nothing else may begin like this.
+const NOT_TAKEN: &str = "não removi ";
+
+/// Why the app `name` stays, when the question is why. Any other reason has its own words already.
+fn not_taken(name: &str, why: String) -> String {
+    let because = match why.as_str() {
+        confirm::SAID_NO => "você disse não",
+        confirm::NO_ANSWER => "faltou a sua resposta",
+        confirm::ENOUGH => "já perguntei duas vezes neste pedido",
+        confirm::CHANGED => "alguma coisa mudou depois da sua resposta",
+        confirm::TOO_LONG => "o nome dele não cabe na pergunta",
+        confirm::TAKEN_BACK => "a pergunta foi interrompida",
+        confirm::ASKING => "já há uma pergunta aberta",
+        why if why.ends_with(confirm::OPEN_IT) || why == confirm::NO_HUD => "preciso perguntar antes, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo",
+        why if why.starts_with("refused") => "não consegui perguntar antes",
+        _ => return why,
+    };
+    format!("{NOT_TAKEN}{name}: {because}")
+}
+
+/// What the user reads of an act that the question about it held back.
+pub(crate) fn refused_by_the_user(why: &str) -> Option<String> {
+    why.strip_prefix("não foi feito: ").filter(|why| why.starts_with(NOT_TAKEN)).map(str::to_string)
+}
 
 /// Which flatpak has this file: a program may be there twice, and only the one that was named goes.
 fn installation_of(file: &Path) -> &'static str {
@@ -1646,14 +1719,13 @@ fn file_or_site(text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::Ordering;
-
     use super::*;
 
     /// The processes that count as those of root: no test has one.
     pub(super) static AS_ROOT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
     use crate::daemon::tests::{acting, asked_to_act, fake_comp, fake_comp_showing, window};
+    use crate::confirm::{TOO_SOON, tests::cards};
     use crate::direct::tests::STANDS_IN;
 
     fn app(id: &str, name: &str, exec: &str) -> App {
@@ -2394,18 +2466,116 @@ esac"#;
         assert!(!dir.join("asked").exists());
     }
 
-    /// Without the mark of the machine nothing is taken away, whatever is asked: that is what the code does by itself.
-    #[tokio::test]
-    async fn without_the_mark_nothing_is_taken_away() {
-        let dir = system("remove-unmarked", &[("pacman", PACMAN), ("pacman-conf", HELD), ("pkexec", ROOT), ("flatpak", "echo flatpak >> asked")]);
-        std::fs::write(dir.join("mine"), "gimp").unwrap();
+    /// A machine without the mark, where GIMP is of pacman and Foto of flatpak. `dir` tells what was asked of the two.
+    async fn unmarked(name: &str) -> (PathBuf, Arc<Mutex<SharedState>>) {
+        const FLAT: &str = r#"echo flatpak "$@" >> asked; case $1 in info) [ ! -e gone ];; uninstall) echo > gone; rm flatpak/exports/share/applications/org.a.Foto.desktop;; esac"#;
+        let dir = system(name, &[("pacman", PACMAN), ("pacman-conf", HELD), ("pkexec", ROOT), ("flatpak", FLAT)]);
+        for file in ["mine", "has"] {
+            std::fs::write(dir.join(file), "gimp").unwrap();
+        }
         entry(dir.join("apps/gimp.desktop"), "GIMP", "");
-        let (sock, _) = fake_comp("sistema-remove-unmarked", "ok");
-        let shared = acting(&sock);
-        shared.lock().await.asked = "desinstala o GIMP".into();
+        let folder = dir.join("flatpak/exports/share/applications");
+        std::fs::create_dir_all(&folder).unwrap();
+        entry(folder.join("org.a.Foto.desktop"), "Foto", "X-Flatpak=org.a.Foto\n");
+        PLACE.with_borrow_mut(|place| place.apps.push(folder));
         STANDS_IN.set(false);
-        assert!(now(&shared, &["desinstalar", "gimp"]).await.unwrap_err().contains("só tiro um app perguntando antes"));
-        assert!(!dir.join("asked").exists() && dir.join("apps/gimp.desktop").exists());
+        let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
+        let shared = acting(&sock);
+        shared.lock().await.asked = "desinstala o GIMP e o Foto".into();
+        (dir, shared)
+    }
+
+    fn taken(dir: &Path) -> Vec<String> {
+        let asked = std::fs::read_to_string(dir.join("asked")).unwrap_or_default();
+        asked.lines().filter(|line| line.starts_with("pkexec") || line.starts_with("flatpak uninstall")).map(str::to_string).collect()
+    }
+
+    /// Without the mark of the machine the user is asked first: that is what the code does by itself, and only a yes takes it away.
+    #[tokio::test]
+    async fn without_the_mark_an_app_goes_only_after_a_yes() {
+        for (app, asks, did) in [
+            ("GIMP", "Removo do computador o app «GIMP» («gimp, do pacman»)? Os dados dele ficam.", "pkexec pacman -R --noconfirm gimp"),
+            ("Foto", "Removo do computador o app «Foto» («org.a.Foto, do flatpak»)? Os dados dele ficam.", "flatpak uninstall -y --noninteractive --user org.a.Foto"),
+        ] {
+            for yes in [true, false] {
+                let (dir, shared) = unmarked(&format!("asks-{app}-{yes}")).await;
+                let mut cards = cards(&*shared.lock().await);
+                let user = async {
+                    let (question, answer) = cards.recv().await.unwrap();
+                    assert_eq!(question.line(), asks);
+                    // A press that was on its way already is none.
+                    tokio::time::sleep(TOO_SOON + Duration::from_millis(20)).await;
+                    assert!(taken(&dir).is_empty(), "before the answer");
+                    answer.send(yes).unwrap();
+                };
+                let (done, ()) = tokio::join!(now(&shared, &["desinstalar", app]), user);
+                if yes {
+                    assert!(done.unwrap().starts_with(&format!("desinstalou {app}")));
+                    assert_eq!(taken(&dir), [did]);
+                } else {
+                    assert_eq!((done.as_ref().unwrap_err().as_str(), taken(&dir).len()), (format!("não foi feito: não removi {app}: você disse não").as_str(), 0));
+                    assert_eq!(refused_by_the_user(&done.unwrap_err()).unwrap(), format!("não removi {app}: você disse não"));
+                    // It is not asked again in the same request, nor done.
+                    assert!(now(&shared, &["desinstalar", app]).await.unwrap_err().contains("não removi"));
+                    assert!(taken(&dir).is_empty() && cards.none_came());
+                }
+                assert_eq!(shared.lock().await.goes_on.told(), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn all_that_is_no_yes_leaves_the_app_there() {
+        // Nobody to ask.
+        let (dir, shared) = unmarked("asks-nobody").await;
+        assert_eq!(now(&shared, &["desinstalar", "GIMP"]).await, no("não removi GIMP: preciso perguntar antes, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo"));
+        assert!(taken(&dir).is_empty());
+
+        // Nobody who answers; and the answer of another program than the HUD is none.
+        let (dir, shared) = unmarked("asks-silence").await;
+        let mut hud = cards(&*shared.lock().await);
+        let desk = shared.lock().await.confirm.clone();
+        let other = async {
+            let (question, _answer) = hud.recv().await.unwrap();
+            tokio::time::sleep(TOO_SOON + Duration::from_millis(20)).await;
+            assert!(desk.answer(Some(1), question.id, true).is_err() && desk.answer(None, question.id, true).is_err());
+        };
+        let (done, ()) = tokio::join!(now(&shared, &["desinstalar", "GIMP"]), other);
+        assert_eq!((done, taken(&dir).len()), (no("não removi GIMP: faltou a sua resposta"), 0));
+
+        // Esc with the question up: the user reads that it is still there.
+        let (dir, shared) = unmarked("asks-esc").await;
+        let mut hud = cards(&*shared.lock().await);
+        let esc = async {
+            let _open = hud.recv().await.unwrap();
+            let mut st = shared.lock().await;
+            st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
+            st.status.last_message.clone()
+        };
+        let (done, told) = tokio::join!(now(&shared, &["desinstalar", "GIMP"]), esc);
+        assert!(done.unwrap_err().contains(STOPPED) && taken(&dir).is_empty());
+        assert_eq!(told.as_deref(), Some("Parei o pedido, e não removi GIMP."));
+
+        // The name is of another app by the time of the yes.
+        let (dir, shared) = unmarked("asks-changed").await;
+        let mut hud = cards(&*shared.lock().await);
+        let changes = async {
+            let (_, answer) = hud.recv().await.unwrap();
+            std::fs::write(dir.join("mine"), "krita").unwrap();
+            tokio::time::sleep(TOO_SOON + Duration::from_millis(20)).await;
+            answer.send(true).unwrap();
+        };
+        let (done, ()) = tokio::join!(now(&shared, &["desinstalar", "GIMP"]), changes);
+        assert_eq!((done, taken(&dir).len()), (no("não removi GIMP: alguma coisa mudou depois da sua resposta"), 0));
+
+        // What is refused anyway is not asked about.
+        let (dir, shared) = unmarked("asks-not").await;
+        let mut hud = cards(&*shared.lock().await);
+        for asked in ["tira o GIMP da barra", "desinstala tudo menos o GIMP", "desinstala o GIMP do celular"] {
+            shared.lock().await.asked = asked.into();
+            assert!(now(&shared, &["desinstalar", "GIMP"]).await.unwrap_err().contains("não tirei nada"));
+        }
+        assert!(taken(&dir).is_empty() && hud.none_came());
     }
 
     #[tokio::test]
@@ -2563,7 +2733,7 @@ esac"#;
         st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
         assert_eq!(st.status.last_message.as_deref(), Some("Parei."));
         // And whatever the one before is late with, to tell or to take back, is not of this one.
-        let of = |what: &str| GoesOn(Some((None, what.to_string())));
+        let of = |what: &str| GoesOn(Some(Left::MayEnd(what.to_string())));
         let turn = st.turns;
         of("a de antes").is_left(&mut st, turn - 1);
         assert_eq!(st.goes_on.told(), None);

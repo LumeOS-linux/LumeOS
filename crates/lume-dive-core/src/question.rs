@@ -64,6 +64,8 @@ pub enum InApp {
     Confirm,
     /// A file that may run, `what`, of the folder `near`.
     OpenProgram,
+    /// The app `what` is taken off the computer. `near` is what the system calls it, and who has it.
+    Uninstall,
 }
 
 /// What a payment takes and who gets it, as the screen tells it: nothing where it could not be read, and
@@ -319,6 +321,7 @@ pub mod pt {
                 let folder = if folder.is_empty() { "uma pasta que não consegui ler".into() } else { format!("«{folder}»") };
                 format!("Abro {}, de {folder}? Ele pode rodar como programa.", named("um arquivo sem nome"))
             }
+            InApp::Uninstall => format!("Removo do computador o app {} («{}»)? Os dados dele ficam.", named("sem nome"), quoted(&question.near, usize::MAX)),
         }
     }
 
@@ -482,6 +485,9 @@ mod tests {
         assert_eq!(Question { near: String::new(), ..program }.line(), "Abro «jogo.sh», de uma pasta que não consegui ler? Ele pode rodar como programa.");
         let name = format!("{}.sh", "x".repeat(FILE_NAME_MAX - 3));
         assert!(of(InApp::Trash, &name).line().contains(&format!("«{name}»")), "whole");
+        let app = Question { near: "org.a.Foto, do flatpak".into(), ..of(InApp::Uninstall, "Foto") };
+        assert_eq!(app.line(), "Removo do computador o app «Foto» («org.a.Foto, do flatpak»)? Os dados dele ficam.");
+        assert_eq!(serde_json::to_string(&app.does).unwrap(), r#"{"in_app":"uninstall"}"#);
         assert_eq!(serde_json::to_string(&Does::InApp(InApp::OpenProgram)).unwrap(), r#"{"in_app":"open_program"}"#);
     }
 
