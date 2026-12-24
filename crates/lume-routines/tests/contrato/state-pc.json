@@ -1,0 +1,8 @@
+{
+  "v": 1, "device": "pc", "name": "This PC", "reachable": true, "seen_ms": 1798146120000,
+  "epoch": 1798143000000, "seq": 31, "available": true, "why": null, "paused": false,
+  "routines": [
+    { "id": "r-7f3a90c2", "rev": 4, "name": "YouTube with a purpose", "icon": { "app": "YouTube" }, "enabled": true, "active": true,
+      "waiting": [], "since_ms": 1798145400000, "error": null }
+  ]
+}

@@ -13,5 +13,10 @@ pub mod pick;
 pub mod state;
 pub mod words;
 
+// What the PC can do, a routine, and the words of the errors of lume-routined.sock (F70).
+pub mod catalog;
+pub mod routine;
+pub mod texts;
+
 /// The version of the contract understood here.
 pub const VERSION: u32 = 1;
