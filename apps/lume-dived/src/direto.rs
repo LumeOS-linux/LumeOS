@@ -706,16 +706,20 @@ fn asks_for_a_drawing(request: &str) -> bool {
 
 /// A window has this much of the width or the height of its screen, or it is small for a drawing: the site hides its colours then.
 const ROOM: f64 = 0.75;
-/// How much of the screen has to be free on the left and on the right of a window that nobody put to a side. Every place that windows
-/// are snapped to has one of the two edges, less the gap and a panel that may stand there.
-const FREE_SIDE: f64 = 1.0 / 12.0;
+/// Every place that windows are snapped to has the left or the right edge, less the gap and a panel that may stand there: together no
+/// more than this part of the screen.
+const AT_A_SIDE: f64 = 1.0 / 12.0;
+/// And its height is half of the free one or all of it. No such place has a height in between, in parts of the screen. A window that
+/// lume-comp opens next to others can come to an edge too, but keeps its own height.
+const NOT_SNAPPED: std::ops::Range<f64> = 0.55..0.80;
 /// The bar of a window as lume-comp draws it, in both looks and with some room for error.
 const BAR: std::ops::RangeInclusive<f64> = 28.0..=48.0;
 /// A window gets its new size within this time.
 const GROWS_IN: Duration = Duration::from_millis(800);
 
 /// The browser in front that is small for a drawing, and a point in the empty part of its bar, where a double click maximizes it. `None`
-/// too for a window that somebody gave its place, and where the point is not sure.
+/// too for a window that is snapped or tiled, and where the point is not sure. One that the user made small by hand is taken for small:
+/// nothing tells it from the others, and another double click takes it back.
 fn small_for_a_drawing(wm: &WmState, scene: Option<&Scene>) -> Option<(String, (f64, f64))> {
     let window = daemon::in_front(wm)?;
     // One that is tiled among others is not floating.
@@ -729,7 +733,9 @@ fn small_for_a_drawing(wm: &WmState, scene: Option<&Scene>) -> Option<(String, (
         return None;
     }
     let left = f64::from(window.x) - f64::from(output.x);
-    if left < wide * FREE_SIDE || wide - (left + width) < wide * FREE_SIDE {
+    let at_a_side = left < wide * AT_A_SIDE || wide - (left + width) < wide * AT_A_SIDE;
+    // lume-comp does not tell which are snapped.
+    if at_a_side && !NOT_SNAPPED.contains(&(height / high)) {
         return None;
     }
     // Windows in one place are the tabs of a stack, and its bar has no empty part that is sure.
@@ -1470,12 +1476,18 @@ mod tests {
             // clear of the buttons at both ends, and inside of the bar
             assert!(x > 503.0 + 150.0 && x < 503.0 + 913.0 - 250.0 && y > 200.0 && y < 200.0 + f64::from(bar), "{x} {y}");
         }
+        // The third one that opens, and the one that goes around to the right: at an edge, and as small as the first.
+        for rect in [(16, 296, 913, 774), (991, 184, 913, 774)] {
+            let (wm, scene) = browser_at(rect, 32);
+            assert!(found(&wm, &scene).is_some(), "{rect:?}");
+        }
         for (what, rect, bar) in [
             ("large already", (180, 40, 1560, 1100), 32),
             ("the left half", (8, 40, 948, 1100), 32),
             ("the right half", (964, 40, 948, 1100), 32),
             ("a quarter, with a dock at the side", (90, 40, 870, 560), 32),
             ("the upper half", (8, 40, 1904, 560), 32),
+            ("the left half, clear of a bar and a dock", (8, 48, 948, 980), 32),
             ("its own bar, or none", SMALL, 0),
             ("no bar that is known", SMALL, 70),
             ("too narrow to be sure", (700, 200, 400, 774), 32),
