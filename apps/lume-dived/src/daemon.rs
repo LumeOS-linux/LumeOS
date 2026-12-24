@@ -2583,7 +2583,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             };
             send_event(&mut write_half, &DaemonEvent::Status { status: initial_status }).await?;
             send_event(&mut write_half, &DaemonEvent::ConfigUpdated { config: initial_config }).await?;
-            send_event(&mut write_half, &DaemonEvent::HudVisibility { visible: hud_visible }).await?;
+            send_event(&mut write_half, &DaemonEvent::HudVisibility { visible: hud_visible, toggled: false }).await?;
             send_event(
                 &mut write_half,
                 &DaemonEvent::OverlayUpdated {
@@ -2969,7 +2969,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                     st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
                     st.clear_overlays();
                 }
-                let _ = st.events_tx.send(DaemonEvent::HudVisibility { visible: vis });
+                let _ = st.events_tx.send(DaemonEvent::HudVisibility { visible: vis, toggled: true });
                 vis
             };
             if !visible {
@@ -2982,7 +2982,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             st.hud_visible = true;
             let _ = st
                 .events_tx
-                .send(DaemonEvent::HudVisibility { visible: true });
+                .send(DaemonEvent::HudVisibility { visible: true, toggled: false });
             DaemonReply::ok_payload(json!({ "visible": true }))
         }
         ClientRequest::HudSettings => {
@@ -2997,7 +2997,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             st.confirm.stop(&st.events_tx);
             let _ = st
                 .events_tx
-                .send(DaemonEvent::HudVisibility { visible: false });
+                .send(DaemonEvent::HudVisibility { visible: false, toggled: false });
             DaemonReply::ok_payload(json!({ "visible": false }))
         }
         ClientRequest::Stop => {

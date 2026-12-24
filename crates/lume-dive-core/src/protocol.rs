@@ -262,7 +262,12 @@ pub enum DaemonEvent {
     /// Live normalized microphone input meter level (`0.0..=1.0`).
     VoiceLevel { level: f32 },
     /// Live visibility update for the `lume-dive` floating HUD pill.
-    HudVisibility { visible: bool },
+    HudVisibility {
+        visible: bool,
+        /// By the shortcut or the tray, which show or hide it as it is, and not by one that asks for either.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        toggled: bool,
+    },
     /// Live visibility update that also opens the settings/composer drawer.
     HudOpenSettings,
     /// Full config snapshot pushed on connect and after any settings update.

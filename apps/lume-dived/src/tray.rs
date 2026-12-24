@@ -4,8 +4,7 @@
 //!
 //! Appears directly in `lume-bar`'s topbar tray next to background apps:
 //! - Left click: Show / Hide floating Lume Dive orb
-//! - Middle click: Toggle live voice
-//! - Right click menu: Show/Hide, Toggle Voice, Settings, Quit Lume Dive
+//! - Right click menu: Show/Hide, Settings, Quit Lume Dive
 
 use std::collections::HashMap;
 use std::process::{Command as StdCommand, Stdio};
@@ -27,7 +26,6 @@ const WATCHER_IFACE: &str = "org.kde.StatusNotifierWatcher";
 #[derive(Debug, Clone, Copy)]
 enum TrayAction {
     ToggleHud,
-    ToggleVoice,
     OpenSettings,
     Quit,
 }
@@ -100,9 +98,7 @@ impl StatusNotifierItem {
     }
 
     #[zbus(name = "SecondaryActivate")]
-    fn secondary_activate(&self, _x: i32, _y: i32) {
-        let _ = self.action_tx.send(TrayAction::ToggleVoice);
-    }
+    fn secondary_activate(&self, _x: i32, _y: i32) {}
 
     #[zbus(name = "ContextMenu")]
     fn context_menu(&self, _x: i32, _y: i32) {}
@@ -169,7 +165,6 @@ impl DiveDbusMenu {
         }
         let children = vec![
             menu_item(1, "Show / Hide Lume Dive"),
-            menu_item(2, "Toggle Voice"),
             menu_item(3, "Settings"),
             menu_separator(4),
             menu_item(5, "Quit Lume Dive"),
@@ -185,9 +180,6 @@ impl DiveDbusMenu {
         match id {
             1 => {
                 let _ = self.action_tx.send(TrayAction::ToggleHud);
-            }
-            2 => {
-                let _ = self.action_tx.send(TrayAction::ToggleVoice);
             }
             3 => {
                 let _ = self.action_tx.send(TrayAction::OpenSettings);
@@ -215,9 +207,6 @@ pub fn spawn_tray_icon() {
                 match action {
                     TrayAction::ToggleHud => {
                         let _ = daemon_request(&sock, &ClientRequest::HudToggle).await;
-                    }
-                    TrayAction::ToggleVoice => {
-                        let _ = daemon_request(&sock, &ClientRequest::VoiceToggle).await;
                     }
                     TrayAction::OpenSettings => {
                         let _ = daemon_request(&sock, &ClientRequest::HudSettings).await;

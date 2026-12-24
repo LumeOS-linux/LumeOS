@@ -7,14 +7,10 @@ Exec=/home/gabriel/.local/bin/lume-dive toggle
 Icon=lume-dive
 Terminal=false
 Categories=Utility;System;
-Keywords=ai;voice;assistant;skydive;computer;dive;
+Keywords=ai;assistant;skydive;computer;dive;
 StartupNotify=false
-Actions=Settings;Voice;
+Actions=Settings;
 
 [Desktop Action Settings]
 Name=Open Settings
 Exec=/home/gabriel/.local/bin/lume-dive open
-
-[Desktop Action Voice]
-Name=Toggle Voice
-Exec=/home/gabriel/.local/bin/lume-dive voice

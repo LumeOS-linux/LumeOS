@@ -7,6 +7,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use cosmic::iced::platform_specific::shell::commands::layer_surface::KeyboardInteractivity;
 use cosmic::iced::widget::canvas::{self, Geometry};
 use cosmic::iced::{Event, Point, Rectangle, Size, Vector, mouse, window};
 
@@ -51,7 +52,7 @@ pub struct Panel {
     pub size: Size,
     pub margin: [i32; 4],
     pub zone: Vec<Rectangle>,
-    pub keyboard: bool,
+    pub keyboard: KeyboardInteractivity,
     /// The compositor gave it a size, so it draws from now on.
     pub opened: bool,
     /// The pill has been on screen here for a frame, so the other copies of it can go.
