@@ -6683,8 +6683,12 @@ pub(crate) mod tests {
             let at: Option<usize> = path.strip_prefix("/w/").and_then(|n| n.parse().ok());
             let (tree, focus, one, count, points, floats, paged, crossed, unlisted, wrap, hides_pages) = {
                 let desk = desk.lock().unwrap();
-                (desk.tree, desk.says_focus(), at.map(|i| desk.widgets[i].clone()), desk.widgets.len(), desk.points, desk.floats, desk.paged, desk.crossed, desk.unlisted, desk.wrap, desk.hides_pages)
+                (desk.tree, desk.says_focus(), at.and_then(|i| desk.widgets.get(i).cloned()), desk.widgets.len(), desk.points, desk.floats, desk.paged, desk.crossed, desk.unlisted, desk.wrap, desk.hides_pages)
             };
+            if at.is_some() && one.is_none() {
+                // It was on the page before. An app answers so for what is gone.
+                return refuse(&header);
+            }
             const PAGE: u32 = 95;
             const FILLER: u32 = 20;
             const DIALOG: u32 = 16;
@@ -8414,7 +8418,8 @@ pub(crate) mod tests {
                 let mut editor = open("lume-edit", "notas.txt", "arruma isso").await;
                 {
                     let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
-                    assert!(refused(&[combo("ctrl+x")]).await.starts_with("refused"));
+                    let why = refused(&[combo("ctrl+x")]).await;
+                    assert!(why.starts_with("keyboard shortcuts are off "), "{why}");
                     let step = json!({ "type": "key", "keys": ["ctrl", "x"] });
                     assert!(run(&shared, &[step]).await.error.is_some());
                     assert!(sent() == 0 && hud.none_came());
@@ -8941,6 +8946,7 @@ pub(crate) mod tests {
                         (desk.focus, desk.stale) = (Some(0), None);
                     }
                     later(&shared).await;
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
                     shared.lock().await.turn_guard.told = agreed_to(&["1"]);
                     let report = run_at(&shared, &steps).await;
                     assert_eq!(report.error.as_deref(), Some(FOCUS_UNKNOWN), "{steps:?}");
@@ -8953,6 +8959,7 @@ pub(crate) mod tests {
                     (desk.focus, desk.stale) = (Some(0), None);
                 }
                 later(&shared).await;
+                shared.lock().await.agent_guard = TurnGuard::for_agent();
                 assert_eq!(run_at(&shared, &[click_at(1)]).await.error, None);
                 let report = run_at(&shared, &[types("oi")]).await;
                 assert_eq!((report.error.as_deref(), desk.lock().unwrap().texts()), (Some(FOCUS_UNKNOWN), 0));
@@ -9077,14 +9084,18 @@ pub(crate) mod tests {
         /// The next cell has the same text, or one that begins as it: nothing tells the two apart. What was written stays, and is told.
         #[test]
         fn a_cell_with_the_same_text_is_no_sign_of_a_tab() {
-            for next in ["10", "100"] {
-                on("a_cell_with_the_same_text_is_no_sign_of_a_tab", sheet(vec![next]), async |shared, desk| {
+            // on one desktop: a second one in the same process finds the socket of the first
+            on("a_cell_with_the_same_text_is_no_sign_of_a_tab", sheet(vec![]), async |shared, desk| {
+                for next in ["10", "100"] {
+                    *desk.lock().unwrap() = sheet(vec![next]);
+                    later(&shared).await;
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
                     let report = run_at(&shared, &[types("10"), key("Tab"), types("20")]).await;
                     assert_eq!((report.error.as_deref(), report.done.len(), report.fates.last()), (Some(TAB_UNSEEN), 2, Some(&Fate::Nothing)), "{next}");
                     let desk = desk.lock().unwrap();
                     assert_eq!((desk.acted.clone(), desk.widgets[0].text.as_str(), desk.texts()), (vec!["cell 10".to_string()], next, 1));
-                });
-            }
+                }
+            });
         }
 
         /// Put in order as the keyboard goes: the field shows another text and is not the one in use. It is not asked back, and keeps it.
@@ -9144,6 +9155,9 @@ pub(crate) mod tests {
                     assert_eq!(run_at(&shared, &[key("Tab"), next.clone()]).await.error.as_deref(), Some(TAB_UNSEEN), "{next}");
                 }
                 later(&shared).await;
+                // a request of its own: three that failed in a row are the end of one
+                shared.lock().await.agent_guard = TurnGuard::for_agent();
+                shared.lock().await.asked = "aperta tab, escreve 5 e aperta enter".into();
                 let report = run_at(&shared, &[key("Tab"), sends("5")]).await;
                 let desk = desk.lock().unwrap();
                 assert_eq!((report.error, desk.widgets[0].text.as_str(), selects(&desk)), (None, "5", 0));
@@ -9170,6 +9184,7 @@ pub(crate) mod tests {
                     }
                     shared.lock().await.asked = if what == "asked" { "aperta tab e escreve a minha senha" } else { "aperta tab e escreve isto" }.into();
                     later(&shared).await;
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
                     let report = run_at(&shared, &[key("Tab"), types(if what == "said" { "minha senha é 5" } else { "5" })]).await;
                     assert_eq!(report.error.as_deref(), Some(TAB_UNSEEN), "{what}");
                     assert_eq!(desk.lock().unwrap().texts(), 0, "{what}");
@@ -9207,6 +9222,8 @@ pub(crate) mod tests {
                 later(&shared).await;
                 assert_eq!(run_at(&shared, &[key("Tab"), json!({ "type": "key_combo", "keys": ["ctrl", "a"] })]).await.error.as_deref(), Some(TAB_UNSEEN));
                 desk.lock().unwrap().acted.clear();
+                // asked for, or the Enter is refused before any of it: here it is held back because nobody read the text
+                shared.lock().await.asked = "aperta tab, escreve oi e manda".into();
                 for steps in [vec![key("Tab"), sends("oi")], vec![key("Tab"), types("oi"), key("Return")]] {
                     later(&shared).await;
                     let report = run_at(&shared, &steps).await;
