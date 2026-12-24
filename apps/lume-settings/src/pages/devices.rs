@@ -16,7 +16,7 @@ use lume_settings_core::clipboard::Copied;
 use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
-use lume_shell_core::buds;
+use lume_shell_core::buds::{self, Bluetooth};
 use lume_ui::shell::focus;
 use lume_ui::shell::label::{Kind as Tone, label as tag};
 use lume_ui::shell::level::{Kind as Level, level};
@@ -1002,12 +1002,22 @@ impl Page {
 
     /// Whether the new look says that this computer knows no earbuds: there is nothing to find or to bring.
     fn no_buds(&self) -> bool {
-        nevoa() && self.buds.read && !self.buds.connected && self.buds.mac.is_empty()
+        nevoa() && self.buds.bluetooth == Bluetooth::On && !self.buds.connected && self.buds.mac.is_empty()
     }
 
     /// Whether they may be looked for and brought: not before it is known that there are some.
     fn buds_known(&self) -> bool {
-        !nevoa() || self.buds.read && !self.no_buds()
+        !nevoa() || self.buds.bluetooth == Bluetooth::On && !self.no_buds()
+    }
+
+    /// Why no earbuds can be on this computer, in the new look.
+    fn no_bluetooth(&self) -> Option<&'static str> {
+        match self.buds.bluetooth {
+            _ if !nevoa() => None,
+            Bluetooth::Silent | Bluetooth::NoAdapter => Some("Bluetooth is not available"),
+            Bluetooth::Off => Some("Bluetooth is off"),
+            Bluetooth::Unread | Bluetooth::On => None,
+        }
     }
 
     fn may_pair(&self) -> bool {
@@ -1034,6 +1044,8 @@ impl Page {
                 parts.push(format!("Case {}%", self.buds.case_level));
             }
             parts.join(" · ")
+        } else if let Some(why) = self.no_bluetooth() {
+            why.to_string()
         } else if !self.buds.where_at.is_empty() && self.buds.where_at != "none" {
             let bat = if self.buds.where_battery >= 0 {
                 format!(" · {}%", self.buds.where_battery)
@@ -1041,10 +1053,10 @@ impl Page {
                 String::new()
             };
             format!("Connected on {}{bat}", self.buds.where_at)
-        } else if nevoa() && !self.buds.read {
+        } else if nevoa() && self.buds.bluetooth == Bluetooth::Unread {
             "Checking…".to_string()
         } else if self.no_buds() {
-            "No earbuds paired with this computer".to_string()
+            "No Galaxy Buds paired with this computer".to_string()
         } else {
             said("Ready to hand off between phone, tablet, and desktop", "Not connected to this computer").to_string()
         };
@@ -2599,15 +2611,21 @@ mod tests {
             page_scroll: Default::default(),
         };
         let (mut page, _reads) = Page::new(&ctx);
-        for (read, mac, connected, none, known) in [
-            (false, "", false, false, false),
-            (true, "", false, true, false),
-            (true, "AA:BB:CC:DD:EE:FF", false, false, true),
-            (true, "AA:BB:CC:DD:EE:FF", true, false, true),
+        let mac = "AA:BB:CC:DD:EE:FF";
+        for (bluetooth, mac, connected, none, known, why) in [
+            (Bluetooth::Unread, "", false, false, false, None),
+            (Bluetooth::Silent, "", false, false, false, Some("Bluetooth is not available")),
+            (Bluetooth::NoAdapter, "", false, false, false, Some("Bluetooth is not available")),
+            (Bluetooth::Off, "", false, false, false, Some("Bluetooth is off")),
+            (Bluetooth::Off, mac, false, false, false, Some("Bluetooth is off")),
+            (Bluetooth::On, "", false, true, false, None),
+            (Bluetooth::On, mac, false, false, true, None),
+            (Bluetooth::On, mac, true, false, true, None),
         ] {
-            page.buds = buds::State { read, mac: mac.into(), connected, ..Default::default() };
-            assert_eq!(page.no_buds(), nevoa() && none, "{read} {mac:?} {connected}");
-            assert_eq!(page.buds_known(), !nevoa() || known, "{read} {mac:?} {connected}");
+            page.buds = buds::State { bluetooth, mac: mac.into(), connected, ..Default::default() };
+            assert_eq!(page.no_buds(), nevoa() && none, "{bluetooth:?} {mac:?} {connected}");
+            assert_eq!(page.buds_known(), !nevoa() || known, "{bluetooth:?} {mac:?} {connected}");
+            assert_eq!(page.no_bluetooth(), why.filter(|_| nevoa()), "{bluetooth:?} {mac:?} {connected}");
         }
     }
 
