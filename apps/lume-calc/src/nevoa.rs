@@ -250,15 +250,15 @@ impl App {
         }
         let mut head = vec![text::headline("History").width(Length::Fill).into()];
         if !self.history.is_empty() {
-            head.push(self.small(p, sym::TRASH, SMALL_ICON, false, Message::ClearHistory));
+            head.push(self.small(p, sym::TRASH, "Clear History", SMALL_ICON, false, Message::ClearHistory));
         }
         let head = widget::row::with_children(head).align_y(Alignment::Center);
         bar.end(container(head).padding(Padding { left: 14.0, ..Padding::ZERO }).width(HISTORY_HEAD_W)).view()
     }
 
     /// A button with an icon alone, in the ink of `p`, flat until the pointer is on it; `on`:
-    /// what it opens is open.
-    fn small(&self, p: Palette, icon: Symbol, size: f32, on: bool, message: Message) -> Element<'_, Message> {
+    /// what it opens is open. `name` is for who hears the screen.
+    fn small(&self, p: Palette, icon: Symbol, name: &'static str, size: f32, on: bool, message: Message) -> Element<'_, Message> {
         let radius = tokens::now().control.radius_small;
         let ink = if on { mark(&p) } else { p.fg };
         let style = move |fill: Option<Color>| widget::button::Style {
@@ -272,7 +272,8 @@ impl App {
         let rest = on.then_some(c.row_on);
         let (hover, pressed) = if on { (c.row_on_hover, c.row_on_pressed) } else { (c.fill, c.pressed) };
         let icon = symbol(icon, size, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(ink));
-        widget::button::custom(container(icon).center(Length::Fill))
+        let space = message.clone();
+        let button = widget::button::custom(container(icon).center(Length::Fill))
             .on_press(message)
             .width(SMALL)
             .height(SMALL)
@@ -282,15 +283,16 @@ impl App {
                 disabled: Box::new(move |_| style(rest)),
                 hovered: Box::new(move |_, _| style(Some(hover))),
                 pressed: Box::new(move |_, _| style(Some(pressed))),
-            })
-            .into()
+            });
+        // Told where the keyboard is, as the keys: it is never on what does not show it.
+        plate::spaced(focus::named(button, name, radius, &p).no_tip().in_bar().view(), space)
     }
 
     fn nevoa_display(&self, room: f32) -> Element<'_, Message> {
         let p = self.look;
-        let mut line = vec![self.small(self.look, sym::CLOCK, CLOCK, self.history_open, Message::ToggleHistory)];
+        let mut line = vec![self.small(self.look, sym::CLOCK, "History", CLOCK, self.history_open, Message::ToggleHistory)];
         if !self.expression.is_empty() {
-            line.push(self.small(self.look, sym::DOC_ON_DOC, SMALL_ICON, false, Message::Copy));
+            line.push(self.small(self.look, sym::DOC_ON_DOC, "Copy", SMALL_ICON, false, Message::Copy));
         }
         if self.drawn.0 {
             let unit = if self.prefs.degrees { "Deg" } else { "Rad" };
@@ -379,12 +381,12 @@ impl App {
                         .into(),
                     one_line(&entry.result, Style::Title2, p.fg).font(figures).into(),
                 ]);
-                widget::button::custom(lines)
+                let row = widget::button::custom(lines)
                     .on_press(Message::Pick(i))
                     .padding([7.5, 10.0])
                     .width(Length::Fill)
-                    .class(crate::flat(p.control.fill, p.control.pressed, tokens::now().control.radius))
-                    .into()
+                    .class(crate::flat(p.control.fill, p.control.pressed, tokens::now().control.radius));
+                plate::spaced(focus::ring(row, tokens::now().control.radius, &p).inside(), Message::Pick(i))
             });
             self.tape_of(rows.collect(), p.window.page)
         };
@@ -397,6 +399,9 @@ impl App {
 mod tests {
     use super::*;
     use crate::{KEY, keys_across};
+    use cosmic::iced::Rectangle;
+    use cosmic::iced::advanced::widget::operation::Focusable;
+    use cosmic::iced::advanced::widget::{Id, Operation};
 
     fn set() -> lume_tokens::Set {
         lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set
@@ -520,5 +525,68 @@ mod tests {
     fn the_ring_goes_between_the_keys() {
         let t = set().control;
         assert!(t.focus_gap + t.focus_w < GAP, "{} {}", t.focus_gap, t.focus_w);
+    }
+
+    /// The places of the window that take the keyboard, each with whether it has it.
+    struct Places(Vec<(Rectangle, bool)>);
+
+    impl Operation for Places {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+            self.0.push((bounds, state.is_focused()));
+        }
+    }
+
+    /// From the display Tab goes to the first key, along all of them to =, and
+    /// comes back to the display by the buttons over it, which Shift+Tab goes to
+    /// first. It never stops where nothing has the keyboard.
+    #[test]
+    fn tab_goes_from_the_display_to_the_keys_and_back_by_the_buttons() {
+        use cosmic::iced::advanced::renderer::Headless;
+        use cosmic::iced::advanced::widget::operation::{Outcome, focusable};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        if !on() {
+            return;
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let mut app = crate::tests::app();
+        app.expression = "12".into();
+        let mut ui = UserInterface::build(app.nevoa(), Size::new(320.0, window_height()), Cache::default(), &mut renderer);
+        let mut run = |mut op: Box<dyn Operation<()>>| {
+            loop {
+                ui.operate(&renderer, op.as_mut());
+                match op.finish() {
+                    Outcome::Chain(next) => op = next,
+                    Outcome::None | Outcome::Some(()) => break,
+                }
+            }
+            let mut places = Places(Vec::new());
+            ui.operate(&renderer, &mut places);
+            let with: Vec<Rectangle> = places.0.iter().filter(|(_, focused)| *focused).map(|(bounds, _)| *bounds).collect();
+            assert_eq!(with.len(), 1, "{with:?}");
+            with[0]
+        };
+        let entry = run(Box::new(focusable::focus(App::entry_id())));
+        let key = |i: usize| -> Box<dyn Fn(Rectangle) -> bool> {
+            let size = keys(Size::new(320.0, window_height()), 0.0, BASIC_COLS);
+            Box::new(move |b: Rectangle| {
+                let (col, row) = ((b.x - PAD) / (size.width + GAP), (b.y - window::height() - DISPLAY_H) / (size.height + GAP));
+                (b.height - size.height).abs() < 0.5 && (col.round() as usize, row.round() as usize) == (i % BASIC_COLS, i / BASIC_COLS)
+            })
+        };
+        for i in 0..BASIC.len() {
+            let at = run(Box::new(focusable::focus_next()));
+            assert!(key(i)(at), "stop {i} is at {at:?}");
+        }
+        // Basic | Scientific, the history's, the copy's.
+        let over: Vec<Rectangle> = (0..3).map(|_| run(Box::new(focusable::focus_next()))).collect();
+        assert!(over[0].y < window::height() && over[1..].iter().all(|b| b.y > window::height() && b.y < entry.y), "{over:?}");
+        assert_eq!(run(Box::new(focusable::focus_next())), entry);
+        assert_eq!(run(Box::new(focusable::focus_previous())), over[2]);
+        assert_eq!(run(Box::new(focusable::focus_previous())), over[1]);
     }
 }
