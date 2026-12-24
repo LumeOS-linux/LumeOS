@@ -1071,6 +1071,36 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_goes_leaves_nobody_waiting_for_its_lens() {
+        let drawn = |id, lens, trades| {
+            iced_runtime::platform_specific::wayland::lens::Drawn { id, lens, trades }
+        };
+        let (gone, stays) = (window::Id::unique(), window::Id::unique());
+        let (mut one, one_surface, _wire) = shown_at(3);
+        let (two, two_surface, _wire) = shown_at(3);
+        assert!(one.set_lens(Some(lens(10.0))));
+        one.before_frame(&one_surface, OPEN);
+        let mut motions = HashMap::from([(gone, one), (stays, two)]);
+        let mut trade = Trade::default();
+
+        // One waits, the other said its part, and is closed before its frame.
+        assert!(trade.said(motions.get_mut(&stays).unwrap(), &drawn(stays, Some(lens(4.0)), true)));
+        assert!(!trade.before_frame(&mut motions, stays, &two_surface, OPEN));
+        assert!(trade.said(motions.get_mut(&gone).unwrap(), &drawn(gone, None, true)));
+        trade.forget(gone);
+        _ = motions.remove(&gone);
+
+        // On its next frame, with no trade, the one that stays has its lens.
+        let two = motions.get_mut(&stays).unwrap();
+        assert!(!trade.said(two, &drawn(stays, Some(lens(4.0)), false)));
+        assert!(two.set_lens(Some(lens(4.0))));
+        two.before_frame(&two_surface, OPEN);
+        assert_eq!(sent(two), Some(lens(4.0)));
+        assert!(!trade.before_frame(&mut motions, stays, &two_surface, OPEN));
+        assert!(trade.sides.is_empty());
+    }
+
+    #[test]
     fn a_lens_that_is_not_all_numbers_is_none() {
         let (mut motions, surface, _wire) = shown_at(3);
         let mut broken = lens(10.0);
