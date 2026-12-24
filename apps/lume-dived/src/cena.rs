@@ -5,7 +5,7 @@
 //! The picture proves that a shape is there, and not that the drawing is good. What it cannot tell is never taken for right.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::RgbImage;
 use lume_dive_lines::figuras;
@@ -30,6 +30,10 @@ const EDGE: f64 = 6.0;
 const WIDE: f64 = 0.6;
 /// Under its bar an app may show a line of help, this high, until a tool is chosen.
 const HELP: f64 = 40.0;
+/// So many shapes at most are taken off for one that is missing under them.
+const MOST_OFF: usize = 6;
+/// Once the repairs took this long, nothing more is taken off, and the user reads what is missing.
+const REPAIRS: Duration = Duration::from_secs(6);
 const INK: Color = Color::new(Hue::Black, 3);
 
 /// Who draws.
@@ -89,12 +93,21 @@ impl Hand {
         }
     }
 
-    /// So many of the last shapes can be taken back.
-    fn takes_back(&self) -> usize {
+    /// Takes off the shape that is in front at this point of the screen.
+    async fn removes(&mut self, shared: &Arc<Mutex<SharedState>>, at: Point) -> Result<(), Missed> {
         match self {
-            Self::Lapis(lapis) => lapis.takes_back(),
+            Self::Lapis(lapis) => lapis.removes(shared, at).await,
             #[cfg(test)]
-            Self::Fake(fake) => fake.takes_back(),
+            Self::Fake(fake) => fake.removes(at),
+        }
+    }
+
+    /// Brings back what [`Self::removes`] took off right before.
+    async fn restores(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        match self {
+            Self::Lapis(lapis) => lapis.restores(shared).await,
+            #[cfg(test)]
+            Self::Fake(fake) => fake.restores(),
         }
     }
 
@@ -178,6 +191,12 @@ pub(crate) struct Cena {
     hand: Hand,
     area: Area,
     before: Option<Photo>,
+    /// The last picture of it.
+    now: Option<Photo>,
+    /// That one shows something that is not of this drawing, or not where it was: the user did something there. Then nothing is repaired.
+    is_strange: bool,
+    /// How long the repairs took so far.
+    repaired: Duration,
     kind: Option<Kind>,
     lines: Vec<Line>,
     plan: Vec<Planned>,
@@ -214,7 +233,7 @@ impl Cena {
             return None;
         }
         Some(Self {
-            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand, area, before, now: None, is_strange: false, repaired: Duration::ZERO, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
         })
     }
 
@@ -273,12 +292,8 @@ impl Cena {
         if self.background && !is_wide {
             self.background = false;
             // What stands on the background cannot be put on it again later.
-            for _ in 0..if self.plan.is_empty() { 0 } else { 2 } {
-                self.looks(shared).await;
-                self.uncovers(shared).await;
-                if !self.draws_again(shared).await? {
-                    break;
-                }
+            if !self.plan.is_empty() {
+                self.repairs(shared, "background").await?;
             }
         }
         if self.asked {
@@ -325,7 +340,7 @@ impl Cena {
         const TRIES: usize = 4;
         for nth in 0..TRIES {
             if nth > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
             }
             if let Some(photo) = photo(shared).await.filter(|photo| photo.is_blank(&self.area)) {
                 return Some(photo);
@@ -424,17 +439,42 @@ impl Cena {
         (at.0.clamp(half.min(most / 2.0), most - half.min(most / 2.0)), at.1.clamp(high, self.height() - high))
     }
 
+    /// Looks, draws again what is not there, and looks again. Where all is well this is one picture and nothing else. `when` is for the
+    /// trace: at the end of the background the hands wait for it, and at the end of the drawing nothing does.
+    async fn repairs(&mut self, shared: &Arc<Mutex<SharedState>>, when: &str) -> Result<(), String> {
+        const TIMES: usize = 2;
+        self.looks(shared, when).await;
+        for _ in 0..TIMES {
+            if self.is_strange {
+                return Ok(());
+            }
+            let began = Instant::now();
+            self.uncovers(shared).await;
+            let drew = if self.is_strange { false } else { self.draws_again(shared).await? };
+            self.repaired += began.elapsed();
+            if !drew {
+                return Ok(());
+            }
+            self.looks(shared, "repair").await;
+        }
+        Ok(())
+    }
+
     /// Takes a picture and holds the plan against it.
-    async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
+    async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>, when: &str) {
         let began = Instant::now();
         let photo = photo(shared).await;
         let shot = began.elapsed();
         self.judges(photo);
-        trace::emit("direct.scene.look", json!({ "shot_ms": shot.as_millis() as u64, "judge_ms": (began.elapsed() - shot).as_millis() as u64, "shapes": self.plan.len() }));
+        let wrong = self.plan.iter().filter(|planned| planned.sight == Sight::Wrong).count();
+        let gone = self.plan.iter().filter(|planned| planned.is_gone()).count();
+        trace::emit("direct.scene.look", json!({ "when": when, "wrong": wrong, "gone": gone, "strange": self.is_strange, "shot_ms": shot.as_millis() as u64, "judge_ms": (began.elapsed() - shot).as_millis() as u64, "shapes": self.plan.len() }));
     }
 
     fn judges(&mut self, photo: Option<Photo>) {
-        let (Some(before), Some(now)) = (&self.before, &photo) else {
+        self.now = photo;
+        self.is_strange = false;
+        let (Some(before), Some(now)) = (&self.before, &self.now) else {
             for planned in &mut self.plan {
                 (planned.sight, planned.there_is) = (Sight::Unknown, (planned.went == Went::Nothing).then_some(false));
             }
@@ -455,6 +495,8 @@ impl Cena {
                 sights[at] = Sight::Wrong;
             }
         }
+        let odd: Vec<bool> = sights.iter().zip(&is_there).map(|(sight, there_is)| *sight == Sight::Wrong && *there_is == Some(true)).collect();
+        self.is_strange = is_strange(&there, &odd, &self.area, before, now, &letter);
         for ((planned, sight), there_is) in self.plan.iter_mut().zip(sights).zip(is_there) {
             (planned.sight, planned.there_is) = (sight, there_is);
         }
@@ -467,8 +509,8 @@ impl Cena {
         if let Some(at) = odd
             && self.hand.undo(shared).await.is_ok()
         {
-            self.looks(shared).await;
-            if !self.plan[at].is_gone() {
+            self.looks(shared, "repair").await;
+            if self.is_strange || !self.plan[at].is_gone() {
                 return Ok(false);
             }
         }
@@ -491,28 +533,95 @@ impl Cena {
         (self.plan[last].there_is == Some(true)).then_some(last)
     }
 
-    /// Takes back what lies on a missing shape, one undo for each that a picture shows to be there, so that it can be drawn in its turn.
-    /// Whether they went is told by a picture again.
+    /// Takes off what lies on a missing shape, so that all of it can be drawn in its turn. One by one, from the front: a click where a
+    /// picture shows it, and a picture that tells whether that very one went. The board was empty when the drawing began, and nothing is
+    /// taken off where the picture shows anything that is not of it.
     async fn uncovers(&mut self, shared: &Arc<Mutex<SharedState>>) {
-        let on_top: Vec<usize> = (0..self.plan.len()).filter(|at| self.plan[*at].is_missing()).flat_map(|at| self.on_it(at)).collect();
-        let Some(lowest) = on_top.into_iter().map(|at| self.plan[at].nth).min() else { return };
-        let above: Vec<&Planned> = self.plan.iter().filter(|planned| planned.nth >= lowest && !planned.is_gone()).collect();
-        if above.iter().any(|planned| planned.sight != Sight::Right) {
-            return;
-        }
-        let (undos, began) = (above.len(), Instant::now());
-        // All of them or none: what is taken back and does not come again is lost.
-        if undos > self.hand.takes_back() {
-            return;
-        }
-        for _ in 0..undos {
-            if self.hand.undo(shared).await.is_err() {
-                break;
+        let began = Instant::now();
+        let mut off = 0;
+        let mut why = "";
+        'all: for at in 0..self.plan.len() {
+            if !self.plan[at].is_missing() || self.on_it(at).is_empty() {
+                continue;
+            }
+            let Some(on_top) = self.lies_on(at).filter(|on_top| on_top.iter().all(|piece| self.grip(*piece).is_some())) else {
+                why = "too much on it";
+                continue;
+            };
+            for piece in on_top.into_iter().rev() {
+                if self.repaired + began.elapsed() >= REPAIRS {
+                    why = "time";
+                    break 'all;
+                }
+                let Some(grip) = self.grip(piece) else {
+                    why = "hidden";
+                    break 'all;
+                };
+                // Also one that nobody can tell to be right: it is there, and must not go in silence.
+                let were: Vec<usize> = (0..self.plan.len()).filter(|other| *other != piece && self.plan[*other].there_is == Some(true)).collect();
+                if self.hand.removes(shared, grip).await.is_err() {
+                    why = "hands";
+                    break 'all;
+                }
+                self.looks(shared, "repair").await;
+                let is_another = were.iter().any(|other| self.plan[*other].is_gone());
+                if is_another {
+                    let _ = self.hand.restores(shared).await;
+                    self.looks(shared, "repair").await;
+                }
+                if is_another || self.is_strange || !self.plan[piece].is_gone() {
+                    why = if is_another { "another one went" } else { "it did not go" };
+                    break 'all;
+                }
+                off += 1;
             }
         }
-        let ms = began.elapsed().as_millis() as u64;
-        self.looks(shared).await;
-        trace::emit("direct.scene.back", json!({ "undos": undos, "undos_ms": ms, "all_ms": began.elapsed().as_millis() as u64 }));
+        if off > 0 || !why.is_empty() {
+            trace::emit("direct.scene.back", json!({ "off": off, "why": why, "ms": began.elapsed().as_millis() as u64, "repaired_ms": self.repaired.as_millis() as u64 }));
+        }
+    }
+
+    /// What lies on the shape `at`, and what lies on that, in the order in which it was drawn. `None` when it is too much, or when a
+    /// picture does not show that all of it is right.
+    fn lies_on(&self, at: usize) -> Option<Vec<usize>> {
+        let mut all = self.on_it(at);
+        let mut next = 0;
+        while next < all.len() {
+            if all.len() > MOST_OFF || self.plan[all[next]].sight != Sight::Right {
+                return None;
+            }
+            for later in self.on_it(all[next]) {
+                if !all.contains(&later) {
+                    all.push(later);
+                }
+            }
+            next += 1;
+        }
+        all.sort_unstable();
+        Some(all)
+    }
+
+    /// A point of the screen where the last picture shows the shape `at` in front of all others.
+    fn grip(&self, at: usize) -> Option<Point> {
+        const ACROSS: usize = 15;
+        let (now, there) = (self.now.as_ref()?, &self.plan[at].there);
+        let letter = |size| self.hand.letter(size);
+        let is_free = |point: &Point| !self.plan[at + 1..].iter().any(|later| !later.is_gone() && depth(&later.there, *point, &letter) > -EDGE);
+        let has = |point: &Point, color: Color| now.near(*point, color.rgb(), 1).is_some_and(|away| away <= ALIKE);
+        match there {
+            Shape::Ellipse { paint, .. } | Shape::Rectangle { paint, .. } | Shape::Polygon { paint, .. } => {
+                let rect = around(there, &letter);
+                let step = |i: usize, from: f64, size: f64| from + size * (i as f64 + 0.5) / ACROSS as f64;
+                let all = (0..ACROSS * ACROSS).map(|i| (step(i % ACROSS, rect.x, rect.w), step(i / ACROSS, rect.y, rect.h)));
+                let deep = |point: &Point| depth(there, *point, &letter);
+                all.filter(|point| deep(point) > EDGE && is_free(point) && has(point, paint.fill)).max_by(|a, b| deep(a).total_cmp(&deep(b)))
+            }
+            Shape::Line { color, .. } | Shape::Arrow { color, .. } => {
+                let all: Vec<Point> = outline(there).into_iter().filter(|point| is_free(point) && has(point, *color)).collect();
+                all.get(all.len() / 2).copied()
+            }
+            Shape::Text { at: middle, .. } => Some(*middle).filter(is_free),
+        }
     }
 
     /// What came after the shape `at`, may be on the board and touches it.
@@ -558,10 +667,7 @@ impl Cena {
     /// After the last line: looks, repairs what can be repaired without a model, and looks again. What is still missing goes to the
     /// model once, as the text that comes back.
     pub(crate) async fn ends(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<Option<String>, String> {
-        self.looks(shared).await;
-        if self.draws_again(shared).await? {
-            self.looks(shared).await;
-        }
+        self.repairs(shared, "end").await?;
         let count = |sight| self.plan.iter().filter(|planned| planned.sight == sight).count();
         trace::emit(
             "direct.scene",
@@ -900,6 +1006,34 @@ fn sight(plan: &[Shape], at: usize, before: &Photo, now: &Photo, letter: &impl F
     }
 }
 
+/// Whether `area` shows a colour that neither the plan nor the paper has there: the user drew something, or moved what is there. `odd` are
+/// the shapes that are known to have come out otherwise. Near the edge of a shape and among letters nobody can tell.
+fn is_strange(plan: &[Shape], odd: &[bool], area: &Area, before: &Photo, now: &Photo, letter: &impl Fn(Size) -> f64) -> bool {
+    /// In points of the screen.
+    const EACH: f64 = 3.0;
+    /// So many of them are no accident.
+    const MOST: usize = 12;
+    let boxes: Vec<Rect> = plan.iter().map(|shape| around(shape, letter)).collect();
+    let is_known = |point: Point, is: [u8; 3]| {
+        let here = Rect { x: point.0, y: point.1, w: 0.0, h: 0.0 };
+        plan.iter().enumerate().filter(|(i, _)| meet(&here, &boxes[*i], 2.0 * EDGE + HEAD)).any(|(i, shape)| match shape {
+            Shape::Text { .. } => meet(&here, &boxes[i], boxes[i].h + 0.2 * boxes[i].w),
+            Shape::Line { .. } | Shape::Arrow { .. } => depth(shape, point, letter) > -2.0 * EDGE,
+            Shape::Ellipse { paint, .. } | Shape::Rectangle { paint, .. } | Shape::Polygon { paint, .. } => {
+                let deep = depth(shape, point, letter);
+                deep.abs() <= EDGE || deep > 0.0 && (odd[i] || far(paint.fill.rgb(), is) <= ALIKE)
+            }
+        })
+    };
+    let (across, down) = ((area.w / EACH) as usize, (area.h / EACH) as usize);
+    let points = (0..across * down).map(|i| (area.x + EACH * (i % across) as f64, area.y + EACH * (i / across) as f64));
+    let new = points.filter(|point| {
+        let at = |photo: &Photo| photo.pixel(*point).and_then(|(x, y)| photo.get(x, y));
+        at(before).zip(at(now)).is_some_and(|(was, is)| far(was, is) > ALIKE && !is_known(*point, is))
+    });
+    new.take(MOST).count() == MOST
+}
+
 /// Whether something of the shape `at` came to its place, as it should be or not. Only what is sure counts: points that nothing later
 /// covers, where the one below is right or where none is, and where the shape has another colour than that. `sights` and `is_there` are of
 /// those before it. `None`: nobody can tell.
@@ -1054,8 +1188,16 @@ pub(crate) mod tests {
     /// Hands with a paper of their own, which is what a picture of the screen shows.
     pub(crate) struct Fake {
         paper: RgbImage,
-        /// The paper before each shape that is on it.
-        undos: Vec<RgbImage>,
+        /// The paper without any shape.
+        blank: RgbImage,
+        /// What is on it, as it is on the screen.
+        on: Vec<Shape>,
+        /// What was on it before each thing that was done.
+        undos: Vec<(Vec<Shape>, Vec<Shape>)>,
+        /// What the next click takes off instead of what it should.
+        slip: Option<Slip>,
+        /// The user draws this once so many shapes are on the paper.
+        user: Option<(usize, Shape)>,
         /// The app says that its board is empty. What it shows for that goes away when the app gets ready.
         pub(super) welcome: bool,
         /// What becomes of each shape that is drawn, from the first on. After these all is well.
@@ -1063,10 +1205,19 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Slip {
+        Nothing,
+        /// This one, counted from the first shape on the paper.
+        Another(usize),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
     pub(crate) enum Fate {
         Fine,
         /// It says so, and it is there in another colour.
         Odd,
+        /// It says so, and so much of it is there that a picture cannot tell whether it is right: only that something came.
+        Part,
         /// It says so, and nothing is there.
         Lost,
         /// It says that nothing went out.
@@ -1077,7 +1228,8 @@ pub(crate) mod tests {
 
     impl Fake {
         pub(crate) fn new(fate: &[Fate]) -> Self {
-            let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), undos: Vec::new(), welcome: false, fate: fate.iter().copied().collect() };
+            let blank = RgbImage::from_pixel(800, 600, image::Rgb([255; 3]));
+            let fake = Self { paper: blank.clone(), blank, on: Vec::new(), undos: Vec::new(), slip: None, user: None, welcome: false, fate: fate.iter().copied().collect() };
             fake.shows();
             fake
         }
@@ -1123,30 +1275,71 @@ pub(crate) mod tests {
             }
             DREW.with_borrow_mut(|drew| drew.push(word));
             if fate != Fate::Lost {
-                self.undos.push(self.paper.clone());
+                self.keeps();
                 THERE.with_borrow_mut(|there| there.push(shape.clone()));
                 let mut shape = on_screen(shape, area);
                 if let (Fate::Odd, Shape::Polygon { paint, .. }) = (fate, &mut shape) {
                     *paint = Paint::plain(Color::new(Hue::Purple, 5));
                 }
+                if let (Fate::Part, Shape::Polygon { points, .. }) = (fate, &mut shape) {
+                    let left = points.iter().map(|point| point.0).fold(f64::INFINITY, f64::min);
+                    points.iter_mut().for_each(|point| point.0 = left + 0.6 * (point.0 - left));
+                }
                 paint(&mut self.paper, &shape);
+                self.on.push(shape);
+            }
+            if let Some((_, theirs)) = self.user.take_if(|(when, _)| *when <= self.on.len()) {
+                let theirs = on_screen(&theirs, area);
+                paint(&mut self.paper, &theirs);
+                paint(&mut self.blank, &theirs);
             }
             self.shows();
             Ok(())
         }
 
-        pub(super) fn takes_back(&self) -> usize {
-            self.undos.len()
+        fn keeps(&mut self) {
+            self.undos.push((self.on.clone(), THERE.with_borrow(Clone::clone)));
+        }
+
+        fn paints(&mut self) {
+            self.paper = self.blank.clone();
+            self.on.iter().for_each(|shape| paint(&mut self.paper, shape));
+            self.shows();
+        }
+
+        pub(super) fn removes(&mut self, at: Point) -> Result<(), Missed> {
+            DREW.with_borrow_mut(|drew| drew.push("remove".into()));
+            let hit = self.on.iter().rposition(|shape| depth(shape, at, &letter) > if matches!(shape, Shape::Line { .. } | Shape::Arrow { .. }) { -4.0 } else { 0.0 });
+            let hit = match self.slip.take() {
+                Some(Slip::Nothing) => None,
+                Some(Slip::Another(which)) => Some(which),
+                None => hit,
+            };
+            if let Some(hit) = hit {
+                self.keeps();
+                self.on.remove(hit);
+                THERE.with_borrow_mut(|there| there.remove(hit));
+                self.paints();
+            }
+            Ok(())
+        }
+
+        pub(super) fn restores(&mut self) -> Result<(), Missed> {
+            DREW.with_borrow_mut(|drew| drew.push("restore".into()));
+            self.goes_back();
+            Ok(())
+        }
+
+        fn goes_back(&mut self) {
+            let (on, there) = self.undos.pop().expect("an undo of what was there before this drawing");
+            self.on = on;
+            THERE.set(there);
+            self.paints();
         }
 
         pub(super) fn undo(&mut self) -> Result<(), Missed> {
             DREW.with_borrow_mut(|drew| drew.push("undo".into()));
-            assert!(!self.undos.is_empty(), "an undo of what was there before this drawing");
-            if let Some(last) = self.undos.pop() {
-                THERE.with_borrow_mut(Vec::pop);
-                self.paper = last;
-            }
-            self.shows();
+            self.goes_back();
             Ok(())
         }
     }
@@ -1229,7 +1422,7 @@ pub(crate) mod tests {
     #[test]
     fn the_name_of_an_arrow_is_beside_its_middle() {
         let cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, now: None, is_strange: false, repaired: Duration::ZERO, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
         };
         for (from, to) in [((200.0, 300.0), (600.0, 300.0)), ((600.0, 300.0), (200.0, 300.0)), ((400.0, 100.0), (400.0, 600.0)), ((400.0, 600.0), (400.0, 100.0)), ((200.0, 200.0), (600.0, 500.0)), ((200.0, 500.0), (600.0, 200.0))] {
             let shapes = cena.shapes(Part::Arrow { from, to, text: Some("sobe devagar".into()) }, Kind::Illustration).unwrap();
@@ -1243,11 +1436,16 @@ pub(crate) mod tests {
 
     /// What the user reads at the end of a drawing by a model that writes `replies`, with hands of this `fate`, and what it was asked.
     async fn drawn(name: &str, replies: &[&[&str]], fate: &[Fate]) -> (bool, String, Vec<String>, Vec<String>) {
+        drawn_by(name, replies, Fake::new(fate)).await
+    }
+
+    async fn drawn_by(name: &str, replies: &[&[&str]], fake: Fake) -> (bool, String, Vec<String>, Vec<String>) {
         let (cli, mind) = crate::direct::tests::writes(name, replies, false);
         let (shared, seen, task) = crate::direct::tests::turn_of(name, "desenha", mind).await;
         DREW.take();
         // The task has not begun yet, and this is the screen that it finds.
-        FAKE.set(Some(Fake::new(fate)));
+        fake.shows();
+        FAKE.set(Some(fake));
         THERE.take();
         let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
         let there = THERE.with_borrow(Clone::clone);
@@ -1292,8 +1490,8 @@ pub(crate) mod tests {
             ("ground", &[Fine, Lost][..], &["polygon", "polygon", "polygon", "polygon", "line"][..]),
             // It came, but not as it should be.
             ("ground-odd", &[Fine, Odd], &["polygon", "polygon", "undo", "polygon", "polygon", "line"]),
-            // The sky. The ground that touches it is taken back for it, and not drawn over itself.
-            ("sky", &[Lost], &["polygon", "polygon", "undo", "polygon", "polygon", "polygon", "line"]),
+            // The sky. The ground that touches it is taken off for it, and not drawn over itself.
+            ("sky", &[Lost], &["polygon", "polygon", "remove", "polygon", "polygon", "polygon", "line"]),
             ("both", &[Lost, Lost], &["polygon", "polygon", "polygon", "polygon", "polygon", "line"]),
             // One of the things, which nothing else touches: no other is taken back for it.
             ("thing", &[Fine, Fine, Lost], &["polygon", "polygon", "polygon", "line", "arrow", "text", "text", "polygon", "left"]),
@@ -1311,28 +1509,92 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_background_that_is_missing_at_the_end_is_told_and_covers_nothing() {
         use Fate::{Fine, Lost};
-        let (ok, says, drew, asked) = drawn("scene-no-sky", &[&[PLACE, THINGS, END]], &[Lost, Fine, Lost, Fine, Lost, Fine]).await;
+        let (ok, says, drew, asked) = drawn("scene-no-sky", &[&[PLACE, THINGS, "label 800 100 \"a\"\nlabel 800 200 \"b\"\n", END]], &[Lost, Fine, Lost, Fine, Lost, Fine]).await;
         assert!(!ok && says.contains("faltou uma figura") && asked.len() == 1, "{says}");
-        assert_eq!(drew[8..], ["polygon", "line", "arrow", "text", "text", "left"], "{drew:?}");
+        assert_eq!(drew[8..], ["polygon", "line", "arrow", "text", "text", "text", "text", "left"], "{drew:?}");
+    }
+
+    fn shown() -> RgbImage {
+        use base64::Engine;
+        let base64 = crate::capture::PICTURE.with_borrow(|shows| shows.as_ref().unwrap().base64.clone());
+        image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(base64).unwrap()).unwrap().to_rgb8()
+    }
+
+    /// How many pixels are not the same in both.
+    fn differ(one: &RgbImage, other: &RgbImage) -> usize {
+        one.pixels().zip(other.pixels()).filter(|(a, b)| far(a.0, b.0) > ALIKE).count()
+    }
+
+    fn of_figure(name: &str) -> String {
+        format!("scene ilustracao\nfree blue2 0 0 1000 0 1000 500 0 500\nfree green3 0 500 1000 500 1000 750 0 750\nfig {name} 300 150 400 450 red4 brown4\nend\ndone \"Pronto.\"\n")
     }
 
     /// Whichever shape is lost or comes out odd, and also when the model writes all of the scene again instead of what is missing.
     #[tokio::test]
-    async fn no_shape_is_on_the_board_twice() {
-        let scene = "scene ilustracao\nfree blue2 0 0 1000 0 1000 500 0 500\nfree green3 0 500 1000 500 1000 750 0 750\nfig casa 350 250 300 350 red4 brown4\nfig sol 750 40 150 150 yellow3\nlabel 500 680 \"casa\"\nend\ndone \"Pronto.\"\n";
-        let (ok, says, clean, _) = drawn("twice-clean", &[&[scene]], &[]).await;
-        assert!(ok, "{says}");
-        let shapes = clean.len() - 1;
-        for lost in 0..shapes {
-            for bad in [Fate::Lost, Fate::Odd] {
-                let mut fate = vec![Fate::Fine; lost];
-                fate.push(bad);
-                // `drawn` looks for shapes that are there twice.
-                let (ok, says, _, asked) = drawn(&format!("twice-{lost}-{bad:?}"), &[&[scene], &[scene]], &fate).await;
-                let there = THERE.with_borrow(Vec::len);
-                assert!(there <= shapes && (!ok || there == shapes || bad == Fate::Odd), "{lost} {bad:?}: {there} of {shapes}, asked {} times: {says}", asked.len());
+    async fn no_shape_is_on_the_board_twice_and_a_lost_one_comes_under_what_lies_on_it() {
+        let (mut all, mut whole) = (0, 0);
+        for figure in ["casa", "montanha", "sol", "arvore"] {
+            let scene = of_figure(figure);
+            let (ok, says, clean, _) = drawn(&format!("twice-{figure}"), &[&[&scene]], &[]).await;
+            assert!(ok, "{figure}: {says}");
+            let (shapes, clean) = (clean.len() - 1, shown());
+            for lost in 0..shapes {
+                for bad in [Fate::Lost, Fate::Odd] {
+                    let mut fate = vec![Fate::Fine; lost];
+                    fate.push(bad);
+                    // `drawn` looks for shapes that are there twice.
+                    let (ok, says, drew, asked) = drawn(&format!("twice-{figure}-{lost}-{bad:?}"), &[&[&scene], &[&scene]], &fate).await;
+                    let there = THERE.with_borrow(Vec::len);
+                    assert!(there <= shapes, "{figure} {lost} {bad:?}: {there} of {shapes}");
+                    if bad == Fate::Lost {
+                        (all, whole) = (all + 1, whole + usize::from(ok && there == shapes));
+                        // What nobody told is a small thing, and what was repaired is as it would have been.
+                        assert!(!ok || differ(&shown(), &clean) < 900, "{figure} {lost}: {} pixels, {there} of {shapes}: {drew:?}, asked {}: {says}", differ(&shown(), &clean), asked.len());
+                    }
+                }
             }
         }
+        assert!(whole * 5 >= all * 4, "{whole} of {all} came out whole");
+    }
+
+    #[tokio::test]
+    async fn when_another_one_goes_it_comes_back_and_nothing_more_is_taken_off() {
+        let scene = of_figure("casa");
+        // The first shape of the house, with the others on it.
+        let fate = [Fate::Fine, Fate::Fine, Fate::Lost];
+        for (slip, then) in [(Slip::Nothing, "left"), (Slip::Another(0), "restore")] {
+            let (ok, says, drew, asked) = drawn_by(&format!("slip-{then}"), &[&[&scene]], Fake { slip: Some(slip), ..Fake::new(&fate) }).await;
+            assert!(!ok && says.contains("faltou casa") && asked.len() == 1, "{slip:?}: {says}");
+            let at = drew.iter().position(|what| what == "remove").expect("it tried");
+            assert_eq!(drew[at + 1], then, "{slip:?}: {drew:?}");
+            assert!(drew.iter().filter(|what| *what == "remove").count() == 1 && drew.last().unwrap() == "left", "{slip:?}: {drew:?}");
+            assert_eq!(THERE.with_borrow(Vec::len), drew.iter().filter(|what| !["remove", "restore", "left"].contains(&what.as_str())).count() - 1, "all but the one that was lost");
+        }
+    }
+
+    /// A picture shows that it is there, and not whether it is right.
+    #[tokio::test]
+    async fn one_that_nobody_can_tell_to_be_right_comes_back_too_when_it_goes() {
+        let scene = of_figure("casa").replace("fig ", "free red4 40 40 240 40 240 140 40 140\nfig ");
+        let fate = [Fate::Fine, Fate::Fine, Fate::Part, Fate::Lost];
+        let (ok, says, drew, _) = drawn_by("slip-part", &[&[&scene]], Fake { slip: Some(Slip::Another(2)), ..Fake::new(&fate) }).await;
+        assert!(!ok && says.contains("faltou casa"), "{says}");
+        let at = drew.iter().position(|what| what == "remove").expect("it tried");
+        assert_eq!(drew[at..], ["remove", "restore", "left"], "{drew:?}");
+        // The third to come was that one, and the one after it was lost.
+        assert_eq!(THERE.with_borrow(Vec::len), at - 1, "all but the one that was lost");
+        assert!(THERE.with_borrow(|there| matches!(&there[2], Shape::Polygon { points, .. } if points.len() == 4)), "and it is in its place");
+    }
+
+    #[tokio::test]
+    async fn what_the_user_did_meanwhile_is_left_alone() {
+        let scene = of_figure("casa");
+        let theirs = Shape::Line { points: vec![(60.0, 60.0), (260.0, 200.0)], color: INK, smooth: false };
+        let fake = Fake { user: Some((3, theirs)), ..Fake::new(&[Fate::Fine, Fate::Fine, Fate::Lost]) };
+        let (ok, says, drew, _) = drawn_by("user-draws", &[&[&scene]], fake).await;
+        assert!(!ok && says.contains("faltou casa"), "{says}");
+        assert!(!drew.iter().any(|what| ["remove", "undo", "restore"].contains(&what.as_str())), "{drew:?}");
+        assert_eq!(drew.iter().filter(|what| *what != "left").count(), THERE.with_borrow(Vec::len) + 1, "and nothing is drawn again over it: {drew:?}");
     }
 
     #[tokio::test]
@@ -1406,7 +1668,7 @@ pub(crate) mod tests {
         let dot = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }, paint: Paint::plain(INK) };
         let large = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 90.0, h: 90.0 }, paint: Paint::plain(INK) };
         let mut cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, now: None, is_strange: false, repaired: Duration::ZERO, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
         };
         assert_eq!(cena.fitting(vec![large.clone(), dot.clone()], "sol", true), Some(vec![large.clone()]));
         assert_eq!(cena.skipped, [("sol".to_string(), 1)]);
@@ -1481,11 +1743,11 @@ pub(crate) mod tests {
             if DREW.with_borrow(Vec::len) == 2 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(DREW.with_borrow(Vec::len), 2, "drawn while the model still writes");
         shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
-        tokio::time::timeout(std::time::Duration::from_secs(5), task).await.expect("a stop ends it").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("a stop ends it").unwrap();
         assert_eq!(DREW.with_borrow(Vec::len), 2);
     }
 }
