@@ -16,6 +16,7 @@ use lume_settings_core::clipboard::Copied;
 use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
+use lume_settings_core::pair_key;
 use lume_shell_core::buds;
 use lume_ui::shell::focus;
 use lume_ui::shell::label::{Kind as Tone, label as tag};
@@ -24,7 +25,7 @@ use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::Style;
 use lume_ui::tokens;
 
-use super::Ctx;
+use super::{Ctx, device_key};
 use crate::demo::Drawn;
 use crate::look::{Look, mix};
 use crate::widgets::{
@@ -85,6 +86,8 @@ enum Pairing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
     PairDevice,
+    /// A device gets its own key over the cable ([`device_key`]).
+    DeviceKey,
     AddFolder,
 }
 
@@ -111,7 +114,7 @@ pub struct Page {
     /// page, out of sight of the button.
     token_note: Option<String>,
     token_failed: bool,
-    /// The last restart found no Lume Connect here.
+    /// There is no Lume Connect here: the last read, or the last restart, said so.
     absent: bool,
     token_gen: u64,
 
@@ -120,6 +123,7 @@ pub struct Page {
     /// The window has its private title (`private_title`): until then the pairing dialog is
     /// drawn without its code.
     pub secret_allowed: bool,
+    exchange: Option<device_key::Exchange>,
     modal_born: Option<Instant>,
     modal_closing: Option<Instant>,
 
@@ -181,6 +185,9 @@ pub enum Msg {
     SetRateLimit(f32),
 
     // Modals
+    OpenKeyModal(String),
+    Key(device_key::Msg),
+    KeyTick,
     OpenPairModal,
     OpenAddFolderModal,
     CloseModal,
@@ -200,6 +207,7 @@ pub enum Msg {
 fn empty_connect() -> LumeConnectState {
     LumeConnectState {
         daemon_running: false,
+        absent: false,
         socket_exists: false,
         relay_url: String::new(),
         token_present: false,
@@ -288,6 +296,7 @@ impl Page {
             token_gen: 0,
             modal: None,
             secret_allowed: false,
+            exchange: None,
             modal_born: None,
             modal_closing: None,
             folder_label: String::new(),
@@ -307,6 +316,9 @@ impl Page {
     }
 
     pub fn left(&mut self) {
+        if let Some(exchange) = self.exchange.take().filter(|_| self.modal == Some(ModalKind::DeviceKey)) {
+            exchange.left();
+        }
         self.close_modal_immediately();
         buds::set_watching(false);
     }
@@ -328,6 +340,9 @@ impl Page {
         match self.modal? {
             ModalKind::PairDevice => Some(self.pair_modal(look)),
             ModalKind::AddFolder => Some(self.add_folder_modal(look)),
+            ModalKind::DeviceKey => {
+                self.exchange.as_ref().map(|x| x.view(self.modal_progress(), look).map(Msg::Key))
+            }
         }
     }
 
@@ -372,6 +387,30 @@ impl Page {
         self.modal_closing = None;
     }
 
+    fn key(&mut self, msg: device_key::Msg, ctx: &Ctx) -> Task<Msg> {
+        // One that goes away is still drawn, and does nothing more.
+        let is_there = self.modal == Some(ModalKind::DeviceKey) && self.modal_closing.is_none();
+        let Some(exchange) = self.exchange.as_mut().filter(|_| is_there) else {
+            // Started for a sheet that is gone.
+            return match (msg, self.exchange.as_ref()) {
+                (device_key::Msg::Started(_, Ok(answer)), Some(exchange))
+                    if lume_settings_core::pair_key::started(&answer).is_none() =>
+                {
+                    device_key::take_back(exchange.device()).map(Msg::Key)
+                }
+                _ => Task::none(),
+            };
+        };
+        let (task, after) = exchange.update(msg);
+        let task = task.map(Msg::Key);
+        if after == device_key::After::Stays {
+            return task;
+        }
+        self.begin_modal_close();
+        // The device's row says how it stands now.
+        Task::batch([task, read_snapshot_task(ctx.store.clone())])
+    }
+
     fn modal_animating(&self) -> bool {
         if self.modal.is_none() {
             return false;
@@ -404,7 +443,7 @@ impl Page {
             }
             Msg::SnapshotLoaded(Some(snap)) => {
                 self.connect = snap.connect;
-                self.absent &= !self.connect.daemon_running;
+                self.absent = self.connect.absent;
                 self.syncthing = snap.syncthing;
                 self.loaded = true;
             }
@@ -460,7 +499,7 @@ impl Page {
                             Msg::ActionDone { ok: true, message: format!("{name}: {reply}"), refresh: false }
                         }
                         Ok(_) => Msg::ActionDone { ok: true, message: format!("Pinged {name}"), refresh: false },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Ping {name} failed: {e}"), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Ping {name} failed: {}", why(e)), refresh: false },
                     }
                 });
             }
@@ -599,7 +638,7 @@ impl Page {
                     match res {
                         Ok(m) if !m.trim().is_empty() => Msg::ActionDone { ok: true, message: m, refresh: false },
                         Ok(_) => Msg::ActionDone { ok: true, message: "Sent test clipboard item".into(), refresh: false },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Test clip failed: {e}"), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Test clip failed: {}", why(e)), refresh: false },
                     }
                 });
             }
@@ -734,9 +773,21 @@ impl Page {
                 self.folder_mode_idx = 0;
                 self.open_modal(ModalKind::AddFolder);
             }
+            // Esc: while the key is being kept it does nothing.
+            Msg::CloseModal if self.modal == Some(ModalKind::DeviceKey) => {
+                return self.key(device_key::Msg::Leave, ctx);
+            }
             Msg::CloseModal => {
                 self.begin_modal_close();
             }
+            Msg::OpenKeyModal(id) => {
+                if let Some(dev) = self.connect.devices.iter().find(|dev| dev.id == id) {
+                    self.exchange = Some(device_key::Exchange::new(dev));
+                    self.open_modal(ModalKind::DeviceKey);
+                }
+            }
+            Msg::Key(msg) => return self.key(msg, ctx),
+            Msg::KeyTick => {}
             Msg::ModalTick => {
                 if let Some(at) = self.modal_closing
                     && at.elapsed().as_secs_f32() * 1000.0 >= MODAL_OUT_MS
@@ -828,6 +879,9 @@ impl Page {
             // One step per frame drawn, none when the window is not.
             subs.push(cosmic::iced::window::frames().map(|_| Msg::ModalTick));
         }
+        if self.modal == Some(ModalKind::DeviceKey) && self.exchange.as_ref().is_some_and(device_key::Exchange::counts) {
+            subs.push(cosmic::iced::time::every(Duration::from_millis(500)).map(|_| Msg::KeyTick));
+        }
         Subscription::batch(subs)
     }
 
@@ -871,6 +925,8 @@ impl Page {
         } else if self.connect.daemon_running {
             let sock = if self.connect.socket_exists { "Socket ready" } else { "Socket missing" };
             format!("Running · {sock} · {online_count} of {total_count} online")
+        } else if nevoa() && self.absent {
+            "Not installed".to_string()
         } else {
             widgets::said(
                 "Daemon stopped · Start or restart lumed to accept peer connections",
@@ -879,7 +935,7 @@ impl Page {
             .to_string()
         };
 
-        let hub_header = widget::row::with_children(vec![
+        let mut hub_header = widget::row::with_children(vec![
             status_dot(dot_color, 9.0),
             widget::column::with_children(vec![
                 name(widgets::said("Desktop Hub (lumed)", "Desktop Hub"), 14.0, look),
@@ -889,11 +945,16 @@ impl Page {
             .width(Length::Fill)
             .into(),
             small_button("Refresh", Some(Msg::Refresh), look),
-            small_button(if self.busy { "Restarting…" } else { "Restart" }, (!self.busy).then_some(Msg::RestartLumed), look),
         ])
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill);
+
+        // Restarting what is not here is of no use.
+        if !(nevoa() && self.absent) {
+            let label = if self.busy { "Restarting…" } else { "Restart" };
+            hub_header = hub_header.push(small_button(label, (!self.busy).then_some(Msg::RestartLumed), look));
+        }
 
         // 3-card transport priority selector
         let transport_cards: Vec<Element<'a, Msg>> = TRANSPORTS
@@ -906,7 +967,11 @@ impl Page {
 
         let transport_section = widget::column::with_children(vec![
             text::<Msg>("Transport Priority", 12.0, look.fg_subtle, Weight::Medium).into(),
-            widget::row::with_children(transport_cards).spacing(8).width(Length::Fill).into(),
+            if nevoa() {
+                crate::even_row::even_row(transport_cards, 8.0)
+            } else {
+                widget::row::with_children(transport_cards).spacing(8).width(Length::Fill).into()
+            },
         ])
         .spacing(8)
         .width(Length::Fill);
@@ -1155,7 +1220,7 @@ impl Page {
                 self.syncthing.connected_peers, self.syncthing.total_peers
             )
         } else {
-            "Syncthing daemon is stopped".to_string()
+            widgets::said("Syncthing daemon is stopped", "Syncthing is not running").to_string()
         };
 
         let pause_label = if self.syncthing.all_paused { "Resume All" } else { "Pause All" };
@@ -1284,15 +1349,48 @@ impl Page {
     pub(crate) fn stage(&mut self, which: &str) {
         self.modal = match which {
             "pasta" => Some(ModalKind::AddFolder),
+            w if w.starts_with("chave") => Some(ModalKind::DeviceKey),
             w if w.starts_with("parear") => Some(ModalKind::PairDevice),
             _ => None,
         };
+        #[cfg(test)]
+        if let Some(state) = which.strip_prefix("linha-") {
+            use pair_key::{Key, Standing};
+            let (standing, is_pending) = match state {
+                "antigo" => (Standing::Old, false),
+                "falta-pc" => (Standing::Closed, true),
+                "com-chave" => (Standing::Keyed, false),
+                _ => (Standing::Closed, false),
+            };
+            let dev = |id: &str, name: &str, kind: &str| PeerDevice {
+                id: id.into(),
+                name: name.into(),
+                kind: kind.into(),
+                online: true,
+                transport: "WSS Relay".into(),
+                battery: Some(64),
+                charging: false,
+                signal: "5G".into(),
+                clip_sync: true,
+                notif_mirror: true,
+                radios: true,
+                key: Some(Key { standing, is_pending }),
+            };
+            self.connect.devices = vec![dev("p1", "Pixel 9", "phone")];
+            self.expanded_device = (state == "com-chave").then(|| "p1".into());
+        }
+        #[cfg(test)]
+        if let Some(step) = which.strip_prefix("chave-") {
+            let (kind, step) = step.strip_prefix("tablet-").map_or(("phone", step), |step| ("tablet", step));
+            self.exchange = Some(device_key::Exchange::at(kind, step));
+        }
         self.connect.pairing_pin = "123 456".into();
         self.secret_allowed = true;
         // Of no computer: there is no token here, only that there would be one.
         self.loaded = which != "parear-lendo";
-        self.connect.daemon_running = !matches!(which, "parear-parado" | "parear-reiniciando" | "parear-falhou" | "parear-ausente");
-        self.absent = which == "parear-ausente";
+        self.connect.daemon_running = !matches!(which, "parear-parado" | "parado" | "parear-reiniciando" | "parear-falhou" | "parear-ausente" | "ausente");
+        self.connect.absent = matches!(which, "parear-ausente" | "ausente");
+        self.absent = self.connect.absent;
         self.connect.token_present = which != "parear-sem-token";
         self.connect.relay_url = if which == "parear-sem-relay" { String::new() } else { "wss://relay.example.net".into() };
         self.busy = which == "parear-reiniciando";
@@ -1632,6 +1730,17 @@ fn state_of(dev: &PeerDevice) -> String {
     parts.join(" · ")
 }
 
+/// How `dev` stands with its key. Seen as long as there is something to do about it.
+fn security_row<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Option<Element<'a, Msg>> {
+    let (words, button) = pair_key::row(dev.key?, &dev.kind);
+    let does = match button {
+        Some(label) => small_button(label, Some(Msg::OpenKeyModal(dev.id.clone())), look),
+        None if expanded => about("Secured".into(), look),
+        None => return None,
+    };
+    Some(row("Security", Some(words.into()), does, look))
+}
+
 fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<'a, Msg> {
     let dot_c = if dev.online { look.palette.success } else { look.fg_subtle };
     let badge = if dev.online {
@@ -1711,6 +1820,7 @@ fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<
     let mut col = widget::column::with_capacity(4).spacing(10).width(Length::Fill).push(head).push(actions);
     if nevoa() {
         let mut rows = vec![padded(col, 6.0)];
+        rows.extend(security_row(dev, expanded, look));
         if expanded {
             rows.extend(settings());
         }
@@ -1980,10 +2090,10 @@ fn step<'a>(number: &'static str, words: &'static str, does: Option<Element<'a, 
 }
 
 fn address_row<'a>(name: &'static str, at: String, look: &Look) -> Element<'a, Msg> {
-    let at = lume_ui::text::code(at, Style::Callout, false).wrapping(Wrapping::WordOrGlyph);
+    let at = styled::<Msg>(at, Style::Callout, false, look.fg).wrapping(Wrapping::WordOrGlyph);
     let lines = widget::column::with_children(vec![
         styled::<Msg>(name, Style::Subheadline, false, look.fg_subtle).into(),
-        at.class(cosmic::style::Text::Color(look.fg)).into(),
+        at.into(),
     ]);
     crate::widgets::words(lines.spacing(3).width(Length::Fill))
 }
@@ -2134,6 +2244,16 @@ fn not_restarted(why: &str) -> String {
         return format!("Restart failed: {why}");
     }
     if why.contains("lumed.service not found") { NOT_INSTALLED } else { "Lume Connect didn't start. Try again." }.into()
+}
+
+/// Why Lume Connect could not do what it was asked, in the new look in words of
+/// the user's when it did not answer; the whole of it goes to the log.
+fn why(e: String) -> String {
+    if !(nevoa() && devices::unanswered(&e)) {
+        return e;
+    }
+    log::warn!("lumed did not answer: {e}");
+    "Lume Connect didn't answer.".into()
 }
 
 /// The first row of a part, a little taller than the others, and as tall as its
@@ -2456,6 +2576,13 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_lume_connect_is_said_in_words_of_the_users() {
+        let (raw, told) = ("lumed closed connection without reply", "device did not respond");
+        assert_eq!(why(raw.into()), if nevoa() { "Lume Connect didn't answer." } else { raw });
+        assert_eq!(why(told.into()), told);
+    }
+
+    #[test]
     fn a_phone_is_paired_with_the_token_and_an_address_and_never_with_a_made_up_code() {
         let dir = std::env::temp_dir().join(format!("lume-devices-pair-{}", std::process::id()));
         let mut ctx = Ctx {
@@ -2508,6 +2635,7 @@ mod tests {
             clip_sync: true,
             notif_mirror: true,
             radios: false,
+            key: None,
         };
         assert_eq!(state_of(&dev), "Battery 64% ⚡ · 5G");
         dev.online = false;
