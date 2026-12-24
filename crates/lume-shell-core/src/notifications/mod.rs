@@ -6,6 +6,8 @@
 //! - [`apps`]: WHICH APP a notification came from (desktop entries, Chromium
 //!   web apps by the site's host, PWAs, the TMPDIR tag) and the text helpers;
 //! - [`model`]: the history and the toasts as plain data, no I/O, tested;
+//! - [`in_use`]: Sidecar, Phone Mirroring and Universal Control, in the list
+//!   for as long as they are on;
 //! - `server`: the D-Bus side, which feeds the model and runs its effects;
 //! - [`activate`]: a click takes you to the app's window.
 //!
@@ -19,6 +21,7 @@
 
 pub mod activate;
 pub mod apps;
+pub mod in_use;
 pub mod model;
 mod server;
 
@@ -192,6 +195,8 @@ pub struct Notification {
     /// A frozen copy: the app closed it (or replaced its text). No actions
     /// reach the app any more; clicking it still focuses the app's window.
     pub frozen: bool,
+    /// The shell's own, not a program's: what it is of.
+    pub own: Option<in_use::Own>,
     pub app: AppInfo,
 }
 
@@ -236,6 +241,15 @@ impl Notification {
     /// An entry the shell posted for itself (common/Notifs.qml).
     pub fn is_local(&self) -> bool {
         self.hint_str("x-lume-local").is_some_and(|s| !s.is_empty())
+    }
+
+    /// What it tells of is in use, and it stays until that is over: neither its
+    /// × nor «Clear All» takes it.
+    pub fn in_use(&self) -> Option<in_use::Kind> {
+        match self.own {
+            Some(in_use::Own::InUse(kind)) => Some(kind),
+            _ => None,
+        }
     }
 
     /// What decides a re-toast on replace: summary and body.
@@ -391,6 +405,16 @@ impl State {
 
     pub fn is_held(&self, key: &str) -> bool {
         self.holds.get(key).is_some_and(|s| !s.is_empty())
+    }
+
+    /// How many there are to be read or cleared: not what is in use.
+    pub fn count(&self) -> usize {
+        self.list.iter().filter(|n| n.in_use().is_none()).count()
+    }
+
+    /// What is in use now.
+    pub fn in_use(&self) -> impl Iterator<Item = in_use::Kind> + '_ {
+        self.list.iter().filter_map(|n| n.in_use())
     }
 }
 

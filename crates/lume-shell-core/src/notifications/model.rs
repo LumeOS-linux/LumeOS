@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use super::in_use::{InUse, Kind, Own};
 use super::{Command, Id, Notification, Popup, State, Urgency, activate};
 
 pub const HISTORY_CAP: usize = 50;
@@ -42,6 +43,8 @@ pub enum Effect {
     Focus(activate::Target),
     /// A screenshot result was clicked: open this image.
     ShotOpen(String),
+    /// The button of one of the shell's own was pressed.
+    Own(Own),
 }
 
 #[derive(Debug, Clone)]
@@ -90,13 +93,59 @@ impl Model {
         self.store.get(&id)
     }
 
+    /// What is in use now, all of it: each has one entry, on top of the list,
+    /// where the rest comes and goes under it.
+    pub fn set_in_use(&mut self, used: &[InUse], now: i64, muted: &[String], screen: &str) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        let over: Vec<Id> = self.list.iter().copied().filter(|id| self.kind_of(*id).is_some_and(|k| !used.iter().any(|u| u.kind == k))).collect();
+        for id in over {
+            self.take(id, &mut fx);
+        }
+        for u in used {
+            let mut n = u.notification();
+            if let Some(id) = self.list.iter().copied().find(|id| self.kind_of(*id) == Some(u.kind)) {
+                n.id = id;
+                n.received_at = self.store[&id].received_at;
+                self.store.insert(id, Arc::new(n));
+                continue;
+            }
+            if u.kind == Kind::Universal {
+                // On again: what said how to turn it on has nothing to say.
+                let said = |id: &Id| matches!(self.store.get(id).and_then(|n| n.own.as_ref()), Some(Own::TurnedOff(_)));
+                for id in self.list.iter().copied().filter(said).collect::<Vec<_>>() {
+                    self.take(id, &mut fx);
+                }
+            }
+            let id = self.alloc() as Id;
+            n.id = id;
+            n.received_at = now;
+            self.live.insert(id as u32, vec![n.text_key()]);
+            let n = Arc::new(n);
+            self.store.insert(id, n.clone());
+            let mut next = vec![id];
+            next.extend(self.list.iter().copied());
+            self.set_list(next, &mut fx);
+            if !u.quiet && self.toasts(&n, muted) {
+                self.push_popup(id, screen, now, &mut fx);
+            }
+        }
+        self.gc();
+        fx
+    }
+
+    fn kind_of(&self, id: Id) -> Option<Kind> {
+        self.store.get(&id).and_then(|n| n.in_use())
+    }
+
     /// A Notify call. `n.id`, `received_at` and `frozen` are set here; `n.app`
     /// must be resolved already. `muted` is the settings' `muted_apps`,
     /// `screen` the monitor focused now. Returns the id to answer with.
     pub fn notify(&mut self, mut n: Notification, replaces_id: u32, now: i64, muted: &[String], screen: &str) -> (u32, Vec<Effect>) {
         let mut fx = Vec::new();
         n.frozen = false;
-        if replaces_id != 0 && self.live.contains_key(&replaces_id) {
+        // None but the shell writes over what is its own.
+        let own = self.store.get(&(replaces_id as Id)).is_some_and(|old| old.own.is_some());
+        if replaces_id != 0 && !own && self.live.contains_key(&replaces_id) {
             self.replace(n, replaces_id, now, muted, screen, &mut fx);
             self.gc();
             return (replaces_id, fx);
@@ -128,7 +177,9 @@ impl Model {
     /// history keeps it as a frozen copy, in place.
     pub fn close(&mut self, id: u32, reason: u32) -> Vec<Effect> {
         let mut fx = Vec::new();
-        self.closed(id, reason, &mut fx);
+        if self.store.get(&(id as Id)).is_none_or(|n| n.own.is_none()) {
+            self.closed(id, reason, &mut fx);
+        }
         self.gc();
         fx
     }
@@ -139,7 +190,7 @@ impl Model {
         match c {
             Command::Dismiss(id) => self.dismiss(id, &mut fx),
             Command::DismissGroup(key) => {
-                let members: Vec<Id> = self.list.iter().copied().filter(|id| self.key_of(*id) == Some(&key)).collect();
+                let members: Vec<Id> = self.list.iter().copied().filter(|id| self.key_of(*id) == Some(&key) && self.kind_of(*id).is_none()).collect();
                 self.list.retain(|id| !members.contains(id));
                 for id in &members {
                     self.drop_from_popups(*id, &mut fx);
@@ -149,17 +200,18 @@ impl Model {
                 }
             }
             Command::ClearAll => {
-                let old = std::mem::take(&mut self.list);
+                let (stay, old): (Vec<Id>, Vec<Id>) = std::mem::take(&mut self.list).into_iter().partition(|id| self.kind_of(*id).is_some());
+                self.list = stay;
                 let popped: Vec<Id> = self.popups.drain(..).flat_map(|p| p.members).collect();
                 for id in old {
                     self.close_live(id, DISMISSED, &mut fx);
                 }
                 // Transient toasts too (the QML left them tracked forever).
-                for id in popped {
+                for id in popped.into_iter().filter(|id| !self.list.contains(id)) {
                     self.close_live(id, DISMISSED, &mut fx);
                 }
                 // Close any remaining live id so nothing stays tracked after ClearAll.
-                let rest: Vec<u32> = self.live.keys().copied().collect();
+                let rest: Vec<u32> = self.live.keys().copied().filter(|id| !self.list.contains(&(*id as Id))).collect();
                 for id in rest {
                     self.forget(id, DISMISSED, &mut fx);
                 }
@@ -298,6 +350,8 @@ impl Model {
     /// The history becomes `next`, capped: what falls off is closed on the
     /// server when still live (a frozen copy just goes).
     fn set_list(&mut self, mut next: Vec<Id>, fx: &mut Vec<Effect>) {
+        // What is in use is first, so it never falls off.
+        next.sort_by_key(|id| self.kind_of(*id).is_none());
         let cut = if next.len() > HISTORY_CAP { next.split_off(HISTORY_CAP) } else { Vec::new() };
         self.list = next;
         for id in cut {
@@ -334,7 +388,16 @@ impl Model {
         self.forget(id, reason, fx);
     }
 
+    /// The × of one. What is in use only leaves the toasts.
     fn dismiss(&mut self, id: Id, fx: &mut Vec<Effect>) {
+        if self.kind_of(id).is_some() {
+            self.drop_from_popups(id, fx);
+        } else {
+            self.take(id, fx);
+        }
+    }
+
+    fn take(&mut self, id: Id, fx: &mut Vec<Effect>) {
         self.list.retain(|x| *x != id);
         self.drop_from_popups(id, fx);
         self.close_live(id, DISMISSED, fx);
@@ -349,7 +412,7 @@ impl Model {
             }
             return;
         }
-        if n.color().is_some() {
+        if n.color().is_some() || n.own.is_some() {
             return; // nothing to open: the click just closes the toast
         }
         if n.is_local() {
@@ -376,6 +439,13 @@ impl Model {
         }
         let Some(n) = self.store.get(&id).cloned() else { return };
         if !n.actions.iter().any(|(a, _)| a == action) {
+            return;
+        }
+        if let Some(own) = &n.own {
+            fx.push(Effect::Own(own.clone()));
+            if n.in_use().is_none() {
+                self.take(id, fx);
+            }
             return;
         }
         fx.push(Effect::ActionInvoked { id: id as u32, action: action.to_string() });
@@ -711,6 +781,78 @@ mod tests {
         post(&mut m, n("C", "c", ""));
         m.command(Command::ClearAll, 0);
         assert_eq!(m.state(), State { holds: m.state().holds, ..State::default() });
+    }
+
+    #[test]
+    fn what_is_in_use_stays_on_top_until_it_is_over() {
+        use crate::notifications::in_use::{Device, Way};
+        let used = |kind: Kind, way: Way, quiet: bool| InUse { kind, devices: vec![Device { id: "s22".into(), name: "S22".into(), way }], quiet, ending: false };
+        let set = |m: &mut Model, used: &[InUse], now: i64| m.set_in_use(used, now, &[], "DP-1");
+        let kinds = |m: &Model| m.state().in_use().collect::<Vec<_>>();
+        let mut m = Model::new();
+        post(&mut m, n("A", "a", ""));
+        assert!(set(&mut m, &[used(Kind::Sidecar, Way::Wifi, false)], 10).is_empty());
+        let s = m.state();
+        assert_eq!((s.list.len(), s.count(), s.popups.len()), (2, 1, 2));
+        let id = s.list[0].id;
+        assert_eq!(s.list[0].in_use(), Some(Kind::Sidecar));
+
+        // Another way to it: the same entry, no toast, nothing kept of the old text.
+        m.command(Command::DismissPopup(s.list[0].app.key.clone()), 0);
+        set(&mut m, &[used(Kind::Sidecar, Way::Cable, false)], 20);
+        let s = m.state();
+        assert_eq!((s.list[0].id, s.list[0].received_at, s.list.len(), s.popups.len()), (id, 10, 2, 1));
+        assert_eq!(s.list[0].body, "S22 · Cable");
+
+        // What comes is under it, and none of these takes it.
+        for i in 0..HISTORY_CAP {
+            post(&mut m, n("B", &i.to_string(), ""));
+        }
+        assert_eq!((m.state().list[0].id, m.state().list.len()), (id, HISTORY_CAP));
+        let key = m.state().list[0].app.key.clone();
+        for c in [Command::Dismiss(id), Command::DismissGroup(key), Command::Activate(id), Command::ClearAll] {
+            assert!(m.command(c.clone(), 0).iter().all(|e| !matches!(e, Effect::Closed { id: x, .. } if *x as Id == id)), "{c:?}");
+            assert_eq!(kinds(&m), [Kind::Sidecar], "{c:?}");
+        }
+        assert_eq!((m.state().list.len(), m.state().count()), (1, 0));
+        // Nor does a program, by its number.
+        assert!(m.close(id as u32, CLOSED).is_empty());
+        let (other, _) = m.notify(n("C", "c", ""), id as u32, 30, &[], "");
+        assert_ne!(other as Id, id);
+
+        // Its button is not told on the bus.
+        assert_eq!(m.command(Command::InvokeAction(id, "turn-off".into()), 0), [Effect::Own(Own::InUse(Kind::Sidecar))]);
+        assert_eq!(kinds(&m), [Kind::Sidecar], "until it is over");
+        set(&mut m, &[], 40);
+        let s = m.state();
+        assert_eq!((s.list.len(), s.count()), (1, 1), "and then nothing is left of it");
+        assert!(!m.is_live(id as u32));
+
+        // One that was here a moment ago is in the list only.
+        m.command(Command::ClearAll, 0);
+        set(&mut m, &[used(Kind::Mirror, Way::Wifi, true)], 50);
+        assert!(m.state().popups.is_empty());
+        assert_eq!(kinds(&m), [Kind::Mirror]);
+    }
+
+    #[test]
+    fn what_was_turned_off_is_turned_on_from_the_list() {
+        use crate::notifications::in_use::{Device, Ended};
+        let device = Device { id: "RXCT".into(), name: "S22".into(), ..Device::default() };
+        let off = Ended::Off(Kind::Universal, vec![device.clone()]).notification().unwrap();
+        let mut m = Model::new();
+        let (id, _) = post(&mut m, off.clone());
+        assert_eq!((m.state().count(), m.state().in_use().count()), (1, 0));
+        assert_eq!(m.command(Command::InvokeAction(id as Id, "turn-on".into()), 0)[0], Effect::Own(Own::TurnedOff(vec!["RXCT".into()])));
+        assert!(m.state().list.is_empty());
+        // Turned on elsewhere, it goes too.
+        post(&mut m, off.clone());
+        m.set_in_use(&[InUse { kind: Kind::Universal, devices: vec![device], quiet: false, ending: false }], 0, &[], "");
+        assert_eq!((m.state().list.len(), m.state().count()), (1, 0));
+        // And it can be cleared.
+        post(&mut m, off);
+        m.command(Command::ClearAll, 0);
+        assert_eq!(m.state().count(), 0);
     }
 
     #[test]

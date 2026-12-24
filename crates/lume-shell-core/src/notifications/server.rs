@@ -17,7 +17,7 @@ use zbus::zvariant::{OwnedValue, Value};
 use crate::hypr::publish;
 
 use super::model::{CLOSED, Effect, Model};
-use super::{Command, Hint, Image, Notification, State, Urgency, activate, apps};
+use super::{Command, Hint, Image, Notification, State, Urgency, activate, apps, in_use};
 
 const PATH: &str = "/org/freedesktop/Notifications";
 
@@ -67,7 +67,9 @@ pub fn start(opts: Options) -> Handle {
     let (tx, mut inner) = watch::channel(State::default());
     let (out, state) = watch::channel(State::default());
     let (commands, cmd_rx) = mpsc::unbounded_channel();
-    let (shot_tx, shot_open) = mpsc::unbounded_channel();
+    let (shot, shot_open) = mpsc::unbounded_channel();
+    let (own, own_rx) = mpsc::unbounded_channel();
+    let outs = Outs { shot, own };
 
     let model = Arc::new(Mutex::new(Model::new()));
     let active_conn: Arc<Mutex<Option<zbus::Connection>>> = Arc::new(Mutex::new(None));
@@ -80,12 +82,13 @@ pub fn start(opts: Options) -> Handle {
     {
         let model = model.clone();
         let tx = tx.clone();
-        let shot_tx = shot_tx.clone();
+        let outs = outs.clone();
         let active_conn = active_conn.clone();
-        tasks.push(tokio::spawn(command_loop(cmd_rx, model, tx, shot_tx, active_conn)));
+        tasks.push(tokio::spawn(command_loop(cmd_rx, model, tx, outs, active_conn)));
     }
+    tasks.push(tokio::spawn(in_use_loop(model.clone(), tx.clone(), outs.clone(), own_rx, active_conn.clone())));
     let bus_name = opts.bus_name.clone();
-    tasks.push(tokio::spawn(dbus_loop(opts.bus_name, model, tx, shot_tx, active_conn.clone())));
+    tasks.push(tokio::spawn(dbus_loop(opts.bus_name, model, tx, outs, active_conn.clone())));
 
     // The bridge: copies the state out and, once nobody reads it, stops
     // everything and gives the name back at once (not when the bus notices
@@ -120,13 +123,20 @@ pub fn start(opts: Options) -> Handle {
     Handle { state, commands, shot_open, out }
 }
 
+/// Where the effects go that are not the bus's.
+#[derive(Clone)]
+struct Outs {
+    shot: mpsc::UnboundedSender<String>,
+    own: mpsc::UnboundedSender<in_use::Own>,
+}
+
 // ===== D-Bus interface =====
 
 struct NotificationServer {
     model: Arc<Mutex<Model>>,
     index: Arc<apps::Index>,
     tx: watch::Sender<State>,
-    shot_tx: mpsc::UnboundedSender<String>,
+    outs: Outs,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -162,7 +172,7 @@ impl NotificationServer {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             m.notify(n, replaces_id, now, &muted, &screen)
         };
-        run_effects(Some(conn), &self.shot_tx, fx).await;
+        run_effects(Some(conn), &self.outs, fx).await;
         publish_current(&self.model, &self.tx);
         id
     }
@@ -172,7 +182,7 @@ impl NotificationServer {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             m.close(id, CLOSED)
         };
-        run_effects(Some(conn), &self.shot_tx, fx).await;
+        run_effects(Some(conn), &self.outs, fx).await;
         publish_current(&self.model, &self.tx);
     }
 
@@ -189,7 +199,7 @@ async fn dbus_loop(
     bus_name: String,
     model: Arc<Mutex<Model>>,
     tx: watch::Sender<State>,
-    shot_tx: mpsc::UnboundedSender<String>,
+    outs: Outs,
     active_conn: Arc<Mutex<Option<zbus::Connection>>>,
 ) {
     let index = Arc::new(tokio::task::spawn_blocking(apps::Index::load).await.unwrap_or_default());
@@ -208,7 +218,7 @@ async fn dbus_loop(
             model: model.clone(),
             index: index.clone(),
             tx: tx.clone(),
-            shot_tx: shot_tx.clone(),
+            outs: outs.clone(),
         };
         // Serve the object BEFORE requesting the bus name so calls arriving
         // the moment ownership transfers never hit an empty object server.
@@ -289,7 +299,7 @@ async fn command_loop(
     mut rx: mpsc::UnboundedReceiver<Command>,
     model: Arc<Mutex<Model>>,
     tx: watch::Sender<State>,
-    shot_tx: mpsc::UnboundedSender<String>,
+    outs: Outs,
     active_conn: Arc<Mutex<Option<zbus::Connection>>>,
 ) {
     while let Some(cmd) = rx.recv().await {
@@ -299,8 +309,74 @@ async fn command_loop(
             m.command(cmd, now)
         };
         let conn = active_conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        run_effects(conn.as_ref(), &shot_tx, fx).await;
+        run_effects(conn.as_ref(), &outs, fx).await;
         publish_current(&model, &tx);
+    }
+}
+
+/// Keeps what is in use in the list (`in_use.rs`), and turns it off.
+async fn in_use_loop(
+    model: Arc<Mutex<Model>>,
+    tx: watch::Sender<State>,
+    outs: Outs,
+    mut asked: mpsc::UnboundedReceiver<in_use::Own>,
+    active_conn: Arc<Mutex<Option<zbus::Connection>>>,
+) {
+    let run = in_use::runtime_dir();
+    let (touch, mut touched) = mpsc::unbounded_channel::<()>();
+    for dir in in_use::folders(&run) {
+        // It ends with `touched`, when this does.
+        tokio::spawn(crate::file_watch::watch_dir_to_channel("in use", dir, touch.clone(), || ()));
+    }
+    let mut watch = in_use::Watch::default();
+    let mut last = Vec::new();
+    loop {
+        let ended = watch.see(&in_use::read(&run), std::time::Instant::now());
+        let shown = watch.shown();
+        if shown != last || !ended.is_empty() {
+            let (muted, screen, now) = (muted_apps(), focused_monitor().await, now_ms());
+            let fx = {
+                let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fx = m.set_in_use(&shown, now, &muted, &screen);
+                for n in ended.iter().filter_map(in_use::Ended::notification) {
+                    fx.extend(m.notify(n, 0, now, &muted, &screen).1);
+                }
+                fx
+            };
+            let conn = active_conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            run_effects(conn.as_ref(), &outs, fx).await;
+            publish_current(&model, &tx);
+            last = shown;
+        }
+        let next = watch.next(std::time::Instant::now());
+        let later = async {
+            match next {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            got = touched.recv() => {
+                if got.is_none() {
+                    return;
+                }
+                // A file written whole is a few of these.
+                while touched.try_recv().is_ok() {}
+            }
+            own = asked.recv() => match own {
+                Some(in_use::Own::InUse(kind)) => {
+                    if let Some(devices) = watch.end(kind, std::time::Instant::now()) {
+                        let run = run.clone();
+                        tokio::task::spawn_blocking(move || in_use::turn_off(&run, kind, &devices));
+                    }
+                }
+                Some(in_use::Own::TurnedOff(serials)) => {
+                    tokio::task::spawn_blocking(move || in_use::turn_on(&serials));
+                }
+                None => return,
+            },
+            () = later => {}
+        }
     }
 }
 
@@ -321,7 +397,7 @@ async fn emit_replied(conn: &zbus::Connection, id: u32, text: &str) {
 
 async fn run_effects(
     conn: Option<&zbus::Connection>,
-    shot_tx: &mpsc::UnboundedSender<String>,
+    outs: &Outs,
     fx: Vec<Effect>,
 ) {
     if fx.is_empty() {
@@ -360,8 +436,11 @@ async fn run_effects(
                     activate::focus(target).await;
                 });
             }
+            Effect::Own(own) => {
+                let _ = outs.own.send(own);
+            }
             Effect::ShotOpen(path) => {
-                let _ = shot_tx.send(path);
+                let _ = outs.shot.send(path);
             }
         }
     }
@@ -399,6 +478,8 @@ fn mirror_text(state: &State) -> String {
         apps: state
             .groups()
             .into_iter()
+            // The shell's own are no app to be muted.
+            .filter(|g| g.members.iter().any(|n| n.own.is_none()))
             .map(|g| MirrorApp { key: g.key, name: g.name, icon: g.icon })
             .collect(),
     };

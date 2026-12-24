@@ -2095,7 +2095,7 @@ impl Topbar {
                     return surfaces::trayflyout::toggle_task(self.tray_entries(s), seg.id());
                 }
                 let then = match seg {
-                    Seg::Bell => {
+                    Seg::Bell | Seg::InUse => {
                         let open = surfaces::Request::Toggle("notifications", Some(seg.id()));
                         self.forward = Some(Message::Surfaces(surfaces::Event::Request(open)));
                         return Task::none();
@@ -2952,6 +2952,7 @@ pub(crate) enum PresenceKey {
     LoadGpu,
     Fan,
     Cast,
+    InUse,
 }
 
 #[allow(dead_code)]
@@ -3031,6 +3032,7 @@ struct Presence {
     load_cpu: u8,
     load_gpu: u8,
     fan_level: String,
+    in_use: Vec<notifications::in_use::Kind>,
 }
 
 impl Presence {
@@ -3050,6 +3052,7 @@ impl Presence {
             load_cpu: 0,
             load_gpu: 0,
             fan_level: String::new(),
+            in_use: Vec::new(),
         }
     }
 
@@ -3118,6 +3121,9 @@ impl Presence {
         }
         if self.slot_settled_hidden(PresenceKey::Fan) {
             self.fan_level.clear();
+        }
+        if self.slot_settled_hidden(PresenceKey::InUse) {
+            self.in_use.clear();
         }
     }
 }
@@ -3235,6 +3241,14 @@ impl Topbar {
 
         p.update_slot(PresenceKey::Cast, s.sv.cast.casting, animations, now);
 
+        let in_use: Vec<_> = s.sv.notifications.in_use().collect();
+        p.update_slot(PresenceKey::InUse, !in_use.is_empty(), animations, now);
+        if !in_use.is_empty() {
+            p.in_use = in_use;
+            // In the bar as they are always, whichever came first.
+            p.in_use.sort_unstable();
+        }
+
         p.initialized = true;
         if !animations {
             p.prune_hidden_caches();
@@ -3268,6 +3282,7 @@ impl Topbar {
             Seg::Uplink => self.presence_is_present(PresenceKey::Uplink),
             Seg::Clipsync => self.presence_is_present(PresenceKey::Clipsync),
             Seg::Fan => self.presence_is_present(PresenceKey::Fan),
+            Seg::InUse => self.presence_is_present(PresenceKey::InUse),
             _ => true,
         }
     }
@@ -3422,6 +3437,12 @@ impl Topbar {
             return None;
         }
         Some((level, reveal, present))
+    }
+
+    pub(crate) fn presence_in_use(&self) -> Option<(Vec<notifications::in_use::Kind>, f32, bool)> {
+        let p = self.presence.borrow();
+        let (visible, reveal, present) = p.state(PresenceKey::InUse);
+        (visible && !p.in_use.is_empty()).then(|| (p.in_use.clone(), reveal, present))
     }
 
     pub(crate) fn presence_cast(&self) -> Option<(f32, bool)> {

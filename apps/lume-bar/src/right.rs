@@ -15,6 +15,7 @@ use cosmic::app::Task;
 use lume_ui::tokens;
 
 use crate::surfaces::kit;
+use crate::surfaces::notifications::pill::in_use_symbol;
 use crate::topbar::{Ctx, Dragged, Msg, Topbar, Measures, bar_hit, color_rgba8, is_svg, item_veil, lit, reveal_box};
 use crate::{F7_SCALE, Look, Message, PILL_H, Seg, glyph, glyphs, label, pill_class, run, symbols, trayglyphs};
 
@@ -224,6 +225,7 @@ impl Topbar {
         }
         out.push(self.load_pill(s));
         out.push(widget::Space::new().width(Measures::now().group_gap).into());
+        out.extend(self.in_use_pill(s));
         out.push(self.connections_pill(s));
         out.push(widget::Space::new().width(Measures::now().group_gap).into());
         out
@@ -642,6 +644,16 @@ impl Topbar {
         ))
     }
 
+    /// What is in use with a phone or a tablet, for as long as it is: the
+    /// signs of its notifications, which a click opens.
+    fn in_use_pill<'a>(&'a self, s: &Ctx<'a>) -> Option<Element<'a, Msg>> {
+        let (kinds, reveal, present) = self.presence_in_use()?;
+        let signs = kinds.into_iter().map(|kind| f7(in_use_symbol(kind), 16.0, s.mark)).collect();
+        let signs = row(signs).spacing(6).align_y(Alignment::Center);
+        let hit = segment(self, s, Seg::InUse, signs.into(), (6.0, 6.0), None, None);
+        Some(reveal_box(hit, reveal, 0.0, Measures::now().group_gap, present))
+    }
+
     /// Dictation between the recording and the text (VoicePill.qml's
     /// "transcribing" phase): no action, the card opens by itself.
     fn transcribing_pill<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
@@ -883,7 +895,7 @@ impl Topbar {
             })
             .collect();
         parts.push(row(time_cells).spacing(0).align_y(Alignment::Center).into());
-        let unread = s.sv.notifications.list.len();
+        let unread = s.sv.notifications.count();
         if s.sv.notifications.dnd {
             parts.push(glyph("bell_slash_fill", 13.0, if kit::nevoa() { look.fg } else { look.fg_subtle }));
         } else if unread > 0 {

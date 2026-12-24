@@ -28,7 +28,7 @@ use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Font, Length, Padding, Shadow, Vector};
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::icons;
-use lume_shell_core::notifications::{Image, Notification, Urgency, apps};
+use lume_shell_core::notifications::{Image, Notification, Urgency, apps, in_use};
 use lume_ui::palette::FrameColors;
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
@@ -1030,8 +1030,34 @@ fn round_style(bg: Color) -> cosmic::widget::button::Style {
 
 // ===== Zone 1: Left 34×34 Icon Slot =====
 
+/// The sign of what is in use, on its card and in the bar.
+pub fn in_use_symbol(kind: in_use::Kind) -> &'static str {
+    match kind {
+        in_use::Kind::Sidecar => "device_tablet_portrait",
+        in_use::Kind::Mirror => "device_phone_portrait",
+        in_use::Kind::Universal => "link",
+    }
+}
+
+/// The shell's own: on the accent while it is on.
+fn own_icon<'a, M: 'static>(own: &in_use::Own, look: &Look) -> Element<'a, M> {
+    let (kind, on) = match own {
+        in_use::Own::InUse(kind) => (*kind, true),
+        in_use::Own::TurnedOff(_) => (in_use::Kind::Universal, false),
+    };
+    let (fill, ink, radius) = match (on, kit::nevoa()) {
+        (true, true) => (look.accent, look.control.on_accent, icon_radius()),
+        (true, false) => (look.accent, look.fg_on_accent, ICON_RADIUS),
+        (false, true) => (look.control.fill_2, look.fg, icon_radius()),
+        (false, false) => (look.glyph_bg, look.fg, ICON_RADIUS),
+    };
+    nevoa::icon_plate(glyph(in_use_symbol(kind), ICON_INNER, ink), ICON_SIZE, fill, radius)
+}
+
 fn icon_slot<'a, M: 'static>(n: &'a Notification, look: &Look, t: &Tokens, bg: Color) -> Element<'a, M> {
-    if let Some(avatar) = avatar(n) {
+    if let Some(own) = &n.own {
+        own_icon(own, look)
+    } else if let Some(avatar) = avatar(n) {
         let badge = app_icon(&n.app.icon, 9.0, look.fg);
         let badge_bg = Color { a: 1.0, ..bg };
         let badge_edge = look.card.edge;
@@ -1606,6 +1632,13 @@ pub(crate) fn shot_file_path(n: &Notification) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_of_what_is_in_use_has_a_sign_of_its_own() {
+        let signs = in_use::Kind::ALL.map(in_use_symbol);
+        assert!(signs.iter().all(|name| symbols::bytes(name).is_some()), "{signs:?}");
+        assert!(signs[0] != signs[1] && signs[1] != signs[2] && signs[0] != signs[2]);
+    }
 
     #[test]
     fn rgb_and_hsl_match_qml() {
