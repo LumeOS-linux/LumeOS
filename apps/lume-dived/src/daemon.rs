@@ -3962,7 +3962,7 @@ pub(crate) async fn start_prompt_turn(
 ) -> DaemonReply {
     let entered = Instant::now();
     let asked = crate::accept::request();
-    let (turn, stops, was_asked, since) = {
+    let (turn, stops, was_asked, since, prompt, is_other) = {
         let mut st = shared.lock().await;
         let since = match &asked {
             Some(asked) => asked.at,
@@ -3979,6 +3979,9 @@ pub(crate) async fn start_prompt_turn(
             return DaemonReply::ok_status(st.status.clone());
         }
         let was_asked = st.confirm.is_open();
+        // "O menu", when the Dive had asked whether that or a file: it is the request of before, and no file.
+        let other = st.name_asked.other(&prompt, Instant::now());
+        let (prompt, is_other) = (other.clone().unwrap_or(prompt), other.is_some());
         // The one before, when it did not end.
         tell_times(&mut st, End::Replaced);
         let engine = st.config.engine.answering().0;
@@ -4021,7 +4024,7 @@ pub(crate) async fn start_prompt_turn(
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, st.stops, was_asked, since)
+        (st.turns, st.stops, was_asked, since, prompt, is_other)
     };
     open_comp_turn(shared, turn, since).await;
     {
@@ -4041,7 +4044,7 @@ pub(crate) async fn start_prompt_turn(
     };
     // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else. A search for what only
     // may be a name is over before the windows are read, and a stop in the middle of it is seen below.
-    let named = crate::named::asked(shared, &prompt).await;
+    let named = if is_other { None } else { crate::named::asked(shared, &prompt).await };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let mut focus_read = refresh_windows(shared).await;

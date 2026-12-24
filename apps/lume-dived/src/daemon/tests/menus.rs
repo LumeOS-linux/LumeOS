@@ -1259,6 +1259,43 @@ async fn an_open_menu_does_not_hide_what_was_done_before_it() {
     }
 }
 
+/// A file has the name of the menu: the Dive asks, and "o menu" is the request of before, for the model.
+#[tokio::test]
+async fn a_menu_and_a_file_of_one_name_are_asked_about() {
+    let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-either-{}", std::process::id()));
+    fs::create_dir_all(home.join("Documents")).unwrap();
+    fs::write(home.join("Documents/menu.txt"), "x").unwrap();
+    HOME.set(Some(home.clone()));
+    let (sock, seen) = fake_comp_showing("menu-or-file", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    a_picture();
+    describe_screen(Some(listed(vec![element("Negrito", 20.0, 80.0, false)])));
+    let cli = answers_in_order("menu-or-file", &[r#"{"say":"Não há menu.","done":false}"#]);
+    let asked = || fs::read_to_string(Path::new(&cli.bin).with_file_name("asked")).unwrap_or_default().trim().parse::<usize>().unwrap_or(0);
+    let mut events = {
+        let mut st = shared.lock().await;
+        st.config.claude_bin = Some(cli.bin.clone());
+        st.events_tx.subscribe()
+    };
+    // The search has 300 ms, and the machine of the tests may be busy.
+    let mut question = String::new();
+    for _ in 0..20 {
+        assert!(start_prompt_turn(&shared, "open the File menu".into(), None, Some(DiveEngine::Claude)).await.ok);
+        question = finished(&mut events).await.1;
+        if question.contains("Qual abro?") {
+            break;
+        }
+    }
+    assert!(question.contains("1) menu.txt em ~/Documents; 2) o menu ou programa"), "{question}");
+    let before = asked();
+    assert!(start_prompt_turn(&shared, "o menu".into(), None, Some(DiveEngine::Claude)).await.ok);
+    let (_, answer) = finished(&mut events).await;
+    assert_eq!((shared.lock().await.asked.as_str(), asked() > before, inputs(&seen)), ("open the File menu", true, 0), "{answer}");
+    HOME.set(None);
+    describe_screen(None);
+    let _ = fs::remove_dir_all(home);
+}
+
 /// L2: the menu of before is no answer once an app or a window was asked for.
 #[tokio::test]
 async fn a_menu_is_not_told_of_after_something_else_was_opened() {
