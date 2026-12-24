@@ -2478,12 +2478,12 @@ async fn type_into(
     loop {
         // An app may have taken away what was there: then the field holds the text and nothing else.
         let letters = |shown: &str| holds_text(shown, before.as_deref(), text, replace) || before.as_deref().is_some_and(|before| before != shown) && is_alone(shown, text);
-        let holds = |shown: &String| {
+        let is_all_there = |shown: &String| {
             let holds = letters(shown) && holds_signs(shown, before.as_deref(), text, replace);
             was_there.fetch_or(holds, Ordering::Relaxed);
             holds
         };
-        let field = watch_field(&read, &holds, &stopped, &patience, before.is_some(), text).await;
+        let field = watch_field(&read, &is_all_there, &stopped, &patience, before.is_some(), text).await;
         if field == Field::Stopped {
             return Err(STOPPED.into());
         }
@@ -4253,6 +4253,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     Keyboard::Untold | Keyboard::Unknown => continue,
                     Keyboard::Unlisted if unlisted => continue,
                     Keyboard::Elsewhere | Keyboard::Unlisted => return Err(NO_FIELD.into()),
+                    // The field that is named may be the one of before.
+                    other @ (Keyboard::Stale | Keyboard::Stayed) => return Err(other.why_not(NO_FIELD).into()),
                 };
                 if let (Some(kind), _) = decide(Press::Type, Some((field, field_in_page)), Link::Unknown, &around)? {
                     return Err(only_the_user(Verdict::Ask(kind)).unwrap_or_default());
