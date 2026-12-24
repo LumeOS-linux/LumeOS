@@ -8,7 +8,7 @@ use std::time::Duration;
 use cosmic::iced::advanced::clipboard::{Clipboard, Kind};
 use cosmic::iced::advanced::layout::{Layout, Limits, Node};
 use cosmic::iced::advanced::renderer::Headless;
-use cosmic::iced::advanced::widget::Tree;
+use cosmic::iced::advanced::widget::{Tree, operation};
 use cosmic::iced::advanced::{Shell, Widget};
 use cosmic::iced::keyboard::key::{Named, NativeCode, Physical};
 use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
@@ -165,7 +165,7 @@ fn a_paste_that_did_not_come_is_given_up_by_whoever_goes_on() {
     field.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
     field.stays("a press elsewhere");
     let mut field = waits();
-    field.state().unfocus();
+    operation::Focusable::unfocus(field.state());
     field.stays("the keyboard went to another");
     let mut field = waits();
     std::thread::sleep(Duration::from_millis(1100));
