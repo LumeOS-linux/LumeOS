@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A click that led somewhere else than it was meant to, and from which the model went back, is not done again at the same place
-//! of the same screen: the model hears so and has to find another way. The direct Dive clicked three times on one point once, and
-//! each time an advertisement opened.
+//! A click that led somewhere else than it was meant to, and from which the model went back, is not done again at once at the same
+//! place of the same screen: the model hears so first. The direct Dive clicked three times on one point once, and each time an
+//! advertisement opened. It hears it once: a click that it writes again after that is what the user wants, as when an app is to be
+//! opened and closed three times.
 //!
 //! What a click was meant for only the model knows, so it is taken from what it does next. Where it only goes back, the click was
 //! wrong. Where it does anything else, or nothing led elsewhere (a counter, the next page), it may be repeated. In doubt nothing is
@@ -9,14 +10,14 @@
 
 use std::sync::Arc;
 
-use lume_dive_core::protocol::DiveMouseButton;
-use lume_wm::WmState;
+use lume_wm::{DiveMouseButton, WmState};
 
 use crate::scene::Scene;
 
 /// It begins as every refusal does of something that surely was not done.
 const REFUSED: &str = "não foi feito: this same click led to another page or window before in this task, and you went back from there. \
-     It is not done again on the same screen: find another way, like scrolling, a shortcut or another element";
+     If it was the wrong thing, find another way, like scrolling, a shortcut or another element. If the task really wants this click, \
+     write it again and it goes out";
 /// Of a click on the same thing, in points of the screen.
 const NEAR: f64 = 12.0;
 /// The tabs, the buttons and the address of a browser are in this much of its top.
@@ -74,6 +75,14 @@ struct Click {
     name: Option<String>,
 }
 
+impl Click {
+    /// Whether it is on the same thing of the same screen.
+    fn is(&self, other: &Self) -> bool {
+        let differs = self.name.as_ref().zip(other.name.as_ref()).is_some_and(|(this, that)| this != that);
+        self.from == other.from && (self.at.0 - other.at.0).hypot(self.at.1 - other.at.1) <= NEAR && !differs
+    }
+}
+
 /// One request, from its first picture on.
 #[derive(Default)]
 pub(crate) struct Volta {
@@ -87,6 +96,8 @@ pub(crate) struct Volta {
     /// The click that led elsewhere, and whether the model is on its way back.
     away: Option<(Click, bool)>,
     wrong: Vec<Click>,
+    /// The ones that the model heard of.
+    told: Vec<Click>,
 }
 
 impl Volta {
@@ -110,6 +121,7 @@ impl Volta {
     fn comes_back(&mut self, now: &Place) {
         if let Some((click, back)) = self.away.take_if(|(click, _)| click.from == *now)
             && back
+            && !self.told.iter().any(|told| told.is(&click))
         {
             self.wrong.push(click);
         }
@@ -153,15 +165,13 @@ impl Volta {
             self.does(Did::Back);
             return Ok(());
         }
-        let same = |click: &&Click| {
-            let differs = click.name.as_ref().zip(name.as_ref()).is_some_and(|(then, now)| then != now);
-            click.from == now && (click.at.0 - at.0).hypot(click.at.1 - at.1) <= NEAR && !differs
-        };
-        if self.wrong.iter().any(|click| same(&click)) {
+        let click = Click { from: now, at, name };
+        if let Some(i) = self.wrong.iter().position(|wrong| wrong.is(&click)) {
+            self.told.push(self.wrong.swap_remove(i));
             return Err(REFUSED.into());
         }
         self.away = None;
-        self.led(Some(Click { from: now, at, name }));
+        self.led(Some(click));
         Ok(())
     }
 
@@ -216,11 +226,12 @@ mod tests {
             let why = volta.click(&page, (386.0, 739.0), LEFT).unwrap_err();
             assert!(why.starts_with("não foi feito") && why.contains("another way"), "{why}");
             volta.sees(&page, None);
-            assert!(volta.click(&page, AD, LEFT).is_err());
             // something else is free, and so is the same point on another page or for another button
             volta.click(&page, (600.0, 300.0), LEFT).unwrap();
             volta.click(&page, AD, DiveMouseButton::Right).unwrap();
             volta.click(&wm("1", "Outra"), AD, LEFT).unwrap();
+            // it heard so, and wants it all the same
+            volta.click(&page, AD, LEFT).unwrap();
         }
         // by a click among the tabs, too
         let (mut volta, page) = led_to("1", "Oferta");
@@ -256,6 +267,24 @@ mod tests {
         let (mut volta, page) = led_to("2", "Aviso");
         volta.sees(&page, None);
         volta.click(&page, AD, LEFT).unwrap();
+    }
+
+    /// «Abre a calculadora pela dock e fecha, três vezes.»
+    #[test]
+    fn what_is_to_be_opened_and_closed_three_times_is_with_one_word_about_it() {
+        let (mut volta, page, app) = (Volta::default(), wm("1", "Corrida"), wm("2", "Calculadora"));
+        let (mut opened, mut refused) = (0, 0);
+        while opened < 3 {
+            volta.sees(&page, None);
+            if volta.click(&page, AD, LEFT).is_err() {
+                refused += 1;
+                continue;
+            }
+            opened += 1;
+            volta.sees(&app, None);
+            volta.does(Did::system("fechar"));
+        }
+        assert_eq!(refused, 1);
     }
 
     #[test]
