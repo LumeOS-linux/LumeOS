@@ -9017,7 +9017,9 @@ pub(crate) mod tests {
                 // Each call of a tool is a file, and so is what came back.
                 let tool = |n: usize, tool: &str, arguments: Value| {
                     let call = json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
-                    format!("echo '{call}' > ask.new; mv ask.new ask.{n}; while [ ! -e back.{n} ]; do sleep 0.02; done; ")
+                    // The real one says each call and each answer as it goes, and one that says nothing for long is ended.
+                    let says = json!({ "type": "system" });
+                    format!("echo '{says}'; echo '{call}' > ask.new; mv ask.new ask.{n}; while [ ! -e back.{n} ]; do sleep 0.02; done; echo '{says}'; ")
                 };
                 let act = |n: usize, steps: &Value| tool(n, "dive_act_batch", json!({ "ops": steps }));
                 let script = format!(
