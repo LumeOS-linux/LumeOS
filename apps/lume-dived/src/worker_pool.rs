@@ -528,7 +528,8 @@ fn in_pixels(plan: &mut FastVisionPlan, frame: &CapturedFrame) {
         }
         for (side, most) in place {
             match op[side].as_f64().filter(|at| (0.0..=1000.0).contains(at)) {
-                Some(at) => op[side] = json!((at / 1000.0 * f64::from(most)).round()),
+                // 1000 is the far edge, and the last pixel is one before it.
+                Some(at) => op[side] = json!((at / 1000.0 * f64::from(most)).round().min(f64::from(most.saturating_sub(1)))),
                 None => sound = false,
             }
         }
@@ -796,6 +797,24 @@ mod tests {
         let plan = parse_fast_vision_plan(r#"{"say":"Oi.","ops":null,"guide":null,"continue_loop":null,"window":null}"#);
         assert!(!plan.broken && !plan.acts());
         assert_eq!(parse_fast_vision_plan("São 10 horas.").say.as_deref(), Some("São 10 horas."));
+    }
+
+    #[test]
+    fn places_of_gemini_become_pixels_inside_the_picture() {
+        let frame = CapturedFrame { width: 1920, height: 1080, ..CapturedFrame::default() };
+        let read = |ops: Value| {
+            let mut plan = FastVisionPlan { ops: ops.as_array().unwrap().clone(), ..Default::default() };
+            in_pixels(&mut plan, &frame);
+            plan
+        };
+        let plan = read(json!([{"op":"click","x":0,"y":0}, {"op":"click","x":500,"y":250.0}, {"op":"click","x":1000,"y":1000}, {"op":"text","text":"oi"}]));
+        let places: Vec<_> = plan.ops.iter().map(|op| (op["x"].as_f64(), op["y"].as_f64())).collect();
+        assert_eq!(places, [(Some(0.0), Some(0.0)), (Some(960.0), Some(270.0)), (Some(1919.0), Some(1079.0)), (None, None)]);
+        assert!(!plan.broken);
+        for bad in [json!({"x":1001,"y":1}), json!({"x":-1,"y":1}), json!({"x":"5","y":1}), json!({"x":5})] {
+            let plan = read(json!([bad]));
+            assert!(plan.broken && plan.ops.is_empty(), "{bad}");
+        }
     }
 
     #[test]
