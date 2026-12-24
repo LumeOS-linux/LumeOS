@@ -1549,7 +1549,7 @@ printf "%s\\n" "${{@: -1}}"
     assert got == 70, f"script written over: the session ended with {got}"
 
     # What it is given: its own pid for the script, and INT and QUIT not ignored.
-    ex_comp(f'printf "%s\\n" "$$" "$@" > "{ex_rec}/args"; while read -r k v; do [[ $k == SigIgn: ]] && echo "$v"; done < /proc/$$/status > "{ex_rec}/ign"')
+    ex_comp(f'printf "%s\\n" "$$" "$@" > "{ex_rec}/args"; while read -r k v; do [[ $k != SigIgn: ]] || echo "$v"; done < /proc/$$/status > "{ex_rec}/ign"')
     subprocess.run([str(script)], env=ex_env, capture_output=True, check=True, preexec_fn=reset_signals)
     ex_args = (ex_rec / "args").read_text().splitlines()
     assert f"_LUME_COMP_PID={ex_args[0]}" in ex_args[1:], f"not lume-comp's own pid: {ex_args}"
