@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
-use lume_wm::drag::Hold;
+use lume_wm::drag::{Hold, Pace};
 use lume_wm::{DiveInputOp, DiveMouseButton, WmState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -100,6 +100,13 @@ const THINKS: &str = ".config/lumeos/dive-direto-pensar";
 pub(crate) fn thinks() -> crate::worker_pool::Thinks {
     let word = Allowed::here().and_then(|_| std::fs::read_to_string(daemon::home().join(THINKS)).ok());
     crate::worker_pool::Thinks::read(word.as_deref().unwrap_or_default())
+}
+
+/// How the hands drag, by the words of a file (see [`Pace::read`]), to measure it where the direct Dive runs. Without it, as always.
+const HANDS: &str = ".config/lumeos/dive-direto-maos";
+
+pub(crate) fn pace() -> Pace {
+    Allowed::here().and_then(|_| std::fs::read_to_string(daemon::home().join(HANDS)).ok()).map_or(Pace::SURE, |words| Pace::read(&words))
 }
 
 // ---- what the model may ask for ----

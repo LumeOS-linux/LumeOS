@@ -4831,7 +4831,7 @@ pub(crate) async fn drag_direct(
         Err(err) => return (Err(err.to_string()), false),
     };
     let sent_at = Instant::now();
-    let went = lume_wm::drag::drag(lease, id, points, hold, halted(shared, epoch)).await;
+    let went = lume_wm::drag::drag(lease, id, points, hold, crate::direct::pace(), halted(shared, epoch)).await;
     if went.is_ok() {
         times::mine(shared).await.acted(sent_at);
     }
