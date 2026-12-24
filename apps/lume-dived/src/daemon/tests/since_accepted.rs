@@ -459,6 +459,94 @@ async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
     assert_eq!(shared.lock().await.stops, before);
 }
 
+/// R-G4, A3: whichever way the user stops, a question about a name is not answered by what is said after it.
+#[tokio::test]
+async fn a_stop_takes_back_the_question_about_a_name() {
+    let (shared, _, _) = strict("stop-and-name").await;
+    let turn = shared.lock().await.turns;
+    for (how, of_turn, forgets) in [("escape", 0, true), ("off", 0, true), ("cancel", 0, true), ("button", turn, true), ("button", turn + 1, false)] {
+        {
+            let mut st = shared.lock().await;
+            st.name_asked.ask(Instant::now());
+            match how {
+                "escape" => st.user_stopped(DiveAbortReason::DoubleEscape),
+                "off" => st.go_dark(),
+                "cancel" => st.cancel_turn_and_drop_lease(DivePhase::Idle, None),
+                _ => {}
+            }
+        }
+        if how == "button" {
+            // the turn is over, and its question is still on the screen
+            let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+            let line = Beside { asked_ms: None, of_turn: Some(of_turn) }.line(&ClientRequest::Stop).unwrap() + "\n";
+            write.write_all(line.as_bytes()).await.unwrap();
+            assert!(serde_json::from_str::<DaemonReply>(&answer(&mut lines).await).unwrap().ok);
+        }
+        assert_eq!(shared.lock().await.name_asked.take(Instant::now()).is_none(), forgets, "{how} {of_turn}");
+    }
+}
+
+/// The request is over once it asks "Qual abro?", and lume-comp tells of Esc only for a turn: it goes on listening for as long as the
+/// question stands, and the next request is not touched.
+#[tokio::test]
+async fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
+    let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-esc-name-{}", std::process::id()));
+    for folder in ["a", "b"] {
+        fs::create_dir_all(home.join("Documents").join(folder)).unwrap();
+        fs::write(home.join("Documents").join(folder).join("ata.pdf"), "%PDF").unwrap();
+    }
+    HOME.set(Some(home.clone()));
+    let (shared, _, _) = strict("esc-and-name").await;
+    let mut events = shared.lock().await.events_tx.subscribe();
+    let mut ends = async |prompt: &str| {
+        let taken = asked(Accepted::now(), shared.lock().await.stops, Beside::default());
+        assert!(REQUEST.scope(Arc::clone(&taken), start_prompt_turn(&shared, prompt.into(), None, None)).await.ok);
+        (taken.turn().unwrap(), finished(&mut events).await.1)
+    };
+    // The search has 300 ms, and the machine of the tests may be busy.
+    let mut said = (0, String::new());
+    for _ in 0..20 {
+        said = ends("abre ata.pdf").await;
+        if said.1.contains("Qual abro?") {
+            break;
+        }
+    }
+    assert!(said.1.contains("Qual abro?"), "{said:?}");
+    let heard = async || shared.lock().await.ear.as_ref().map(|ear| ear.turn.number);
+    assert_eq!((heard().await, shared.lock().await.turn_open), (Some(said.0), false), "somebody listens");
+    on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, Some(said.0));
+    assert!(shared.lock().await.name_asked.take(Instant::now()).is_none());
+    assert_eq!(heard().await, None);
+    // and without a question nobody does
+    assert!(ends("abre nada.pdf").await.1.contains("nada.pdf"));
+    assert_eq!(heard().await, None);
+    HOME.set(None);
+    let _ = fs::remove_dir_all(home);
+}
+
+/// lume-comp may tell of Esc for the turn that ended with a question when the next request has begun. That one goes on.
+#[tokio::test]
+async fn esc_twice_on_a_question_does_not_stop_the_request_after_it() {
+    let (shared, _, _) = strict("esc-late-name").await;
+    let old = begins(&shared).await;
+    {
+        let mut st = shared.lock().await;
+        st.name_asked.ask(Instant::now());
+        end_turn(&mut st, old, false, "Qual abro?");
+        assert_eq!(st.ear.as_ref().map(|ear| ear.turn.number), Some(old), "it is listened for");
+    }
+    let new = begins(&shared).await;
+    let mut st = shared.lock().await;
+    let (stops, epoch) = (st.stops, st.turn_gen);
+    assert_eq!((new > old, st.comp_turn.as_ref().map(|turn| turn.number)), (true, Some(new)));
+    on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, Some(old));
+    assert!(st.turn_open && st.active_cancel.is_some() && st.stopped_by.is_none() && st.may_act(epoch));
+    assert_eq!((st.stops, st.turns, st.comp_turn.as_ref().map(|turn| turn.number)), (stops, new, Some(new)), "lume-comp still listens for it");
+    // and its own stops it
+    on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, Some(new));
+    assert!(st.active_cancel.is_none() && st.stops > stops && !st.may_act(epoch));
+}
+
 /// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.
 #[tokio::test]
 async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {

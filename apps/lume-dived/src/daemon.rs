@@ -956,8 +956,16 @@ impl SharedState {
     fn let_go_of_turn(&mut self) {
         let acted = self.outside_acted();
         self.turn_of_outside = None;
-        if let Some(turn) = self.comp_turn.take().filter(|_| acted && self.outside_may_act && !self.status.outside_shut && self.config.enabled) {
+        let Some(turn) = self.comp_turn.take().filter(|_| self.config.enabled) else { return };
+        if acted && self.outside_may_act && !self.status.outside_shut {
             self.hear_outside(turn);
+        } else if let Some(until) = self.name_asked.until().filter(|until| *until > Instant::now()) {
+            // The request ended with a question: Esc twice takes that back too, and only a turn has lume-comp say so.
+            let until = self.ear.as_ref().map_or(until, |ear| ear.until.max(until));
+            self.ear = Some(Ear { turn, until });
+            if let Some(ear) = &self.ear {
+                ear.turn.wake.notify_one();
+            }
         }
     }
 
@@ -986,6 +994,7 @@ impl SharedState {
             // revokes it while nothing runs: what moves stops, without a word.
             self.halt_motion();
             self.stops += 1;
+            self.name_asked = Default::default();
             self.lease = None;
             self.set_lease_active(false);
             if self.status.phase == DivePhase::Acting {
@@ -1164,6 +1173,8 @@ impl SharedState {
     pub(crate) fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
         self.halt_motion();
         self.stops += 1;
+        // What the Dive had asked is over too: "o menu" said after a stop is no answer.
+        self.name_asked = Default::default();
         if let Some(cancel) = self.active_cancel.take() {
             let _ = cancel.send(true);
         }
@@ -2843,7 +2854,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let asked = crate::accept::request();
             match asked.as_ref().and_then(|asked| asked.beside.of_turn) {
                 // Of a turn that is over, or that another one took the place of.
-                Some(turn) if turn != st.turns || !st.turn_open => return DaemonReply::ok_status(st.status.clone()),
+                Some(turn) if turn != st.turns || !st.turn_open => {
+                    // The question that it ended with stands until the next one.
+                    if turn == st.turns {
+                        st.name_asked = Default::default();
+                    }
+                    return DaemonReply::ok_status(st.status.clone());
+                }
                 // That one again, and nothing that was asked for since.
                 Some(_) => {}
                 None => st.stop_pressed = st.stop_pressed.max(Some(asked.map_or_else(Accepted::now, |asked| asked.at))),
