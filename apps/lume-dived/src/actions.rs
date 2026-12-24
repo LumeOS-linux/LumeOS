@@ -1309,17 +1309,20 @@ pub(crate) const MENU_ELSEWHERE: &str = "no window has the keyboard, as while a 
      nothing was clicked. Tell the user: \"Não consigo escolher neste menu. Escolha você, e eu continuo.\"";
 
 pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+    match kept_scene(shared, wm).await {
+        Some(scene) => scene,
+        None => refresh_scene(shared, "lookup").await,
+    }
+}
+
+/// The last list of the window in front, while it is new enough to look something up in.
+async fn kept_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Option<Arc<Scene>> {
     let (client, built_at) = {
         let st = shared.lock().await;
         (st.scene_client.clone(), st.scene_built_at)
     };
-    if let Some(scene) = client.latest().await
-        && built_at.is_some_and(|t| t.elapsed() < SCENE_FRESH)
-        && focused_window(wm).is_some_and(|w| scene.is_of(w))
-    {
-        return scene;
-    }
-    refresh_scene(shared, "lookup").await
+    let fresh = built_at.is_some_and(|t| t.elapsed() < SCENE_FRESH);
+    client.latest().await.filter(|scene| fresh && focused_window(wm).is_some_and(|w| scene.is_of(w)))
 }
 
 fn pinned(wm: &WmState, id: &str) -> Result<Pinned, String> {
@@ -1623,10 +1626,18 @@ async fn resolve_inner(
         }
     }
     if let Some(text) = &target.text {
-        let mut scene = scene_for_lookup(shared, wm).await;
+        let kept = kept_scene(shared, wm).await;
+        let was_kept = kept.is_some();
+        let mut scene = match kept {
+            Some(scene) => scene,
+            None => refresh_scene(shared, "lookup").await,
+        };
         if scene.menu_open() {
             // It may have closed since.
             scene = Box::pin(scene_now(shared)).await;
+        } else if was_kept && scene.find_by_name(text).is_none() {
+            // It may have come up since, and another look at the list costs far less than a picture and a model.
+            scene = refresh_scene(shared, "missing").await;
         }
         // What is behind an open menu may have the name of an entry, and takes no click while it is open.
         let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
