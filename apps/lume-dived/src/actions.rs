@@ -9460,6 +9460,29 @@ pub(crate) mod tests {
                 });
             }
 
+            /// The rules of what erases ask about it too, and that is the same question: the yes to it does it.
+            #[test]
+            fn what_was_described_is_erased_by_one_yes() {
+                let target = risk::Target { name: "Excluir", role: "button", ..Default::default() };
+                let around = Around { asked: "exclui o do banco", near: &["Itaú fatura"], twins: 2, ..Default::default() };
+                assert_eq!(risk::judge(Press::Click, Some(&target), &around), Verdict::Ask(Kind::Erase), "the test needs one that they ask about");
+                let mut desk = Desk::new(None, vec![widget("Excluir", BUTTON, ""), widget("Excluir", BUTTON, "")]);
+                desk.rooms = &["Itaú fatura", "Ana oi"];
+                on("asked::what_was_described_is_erased_by_one_yes", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    new_request(&shared).await;
+                    shared.lock().await.asked = "exclui o do banco".into();
+                    let ids: Vec<u32> = scene_now(&shared).await.elements.iter().filter(|e| e.name == "Excluir").map(|e| e.id).collect();
+                    let steps = [json!({ "type": "click", "element": ids[0] })];
+                    let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(true, nothing())]));
+                    assert!(asked[0].line().contains("Excluir") && asked[0].line().contains("Itaú fatura"), "{}", asked[0].line());
+                    assert_eq!(report.error, None);
+                    assert!(hud.none_came(), "they said yes to this very one");
+                    let desk = desk.lock().unwrap();
+                    assert_eq!((desk.acted.clone(), desk.focus), (vec!["clicked Excluir".to_string()], Some(0)));
+                });
+            }
+
             /// "Todas as fotos", and nothing there says what is one: a yes that tells how many, which is for those and for no other.
             #[test]
             fn all_of_a_kind_that_is_not_written_there_go_with_one_yes() {
