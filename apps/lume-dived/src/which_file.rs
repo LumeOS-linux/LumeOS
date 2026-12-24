@@ -201,6 +201,9 @@ struct Part {
     files: Vec<(Role, File)>,
     /// Where the names of them are in the request.
     names: Vec<Range<usize>>,
+    /// It goes to, opens or looks for something that nobody here knows for a part of the text in front or of the program: maybe a
+    /// file. See [`Reader::goes_elsewhere`].
+    strays: Option<Verb>,
 }
 
 impl Part {
@@ -242,10 +245,17 @@ const KINDS: [&str; 4] = ["arquivo", "file", "documento", "document"];
 /// The same, but these are words of a text as well.
 const ALSO_KINDS: [&str; 3] = ["nota", "note", "planilha"];
 const TABS: [&str; 3] = ["aba", "tab", "guia"];
-const OTHERS: [&str; 24] = [
+const OTHERS: [&str; 28] = [
     "outro", "outra", "other", "another", "seguinte", "proxima", "proximo", "next", "anterior", "previous", "segunda", "second", "terceira", "third", "primeira", "first", "ultima", "last", "lado", "beside", "direita",
-    "right", "esquerda", "left",
+    "right", "esquerda", "left", "primeiro", "segundo", "terceiro", "ultimo",
 ];
+/// What only a text has, besides [`PIECES`] and [`OF_THE_PROGRAM`]: who goes there, or looks for it, stays in the file in front.
+const PLACES: [&str; 41] = [
+    "fim", "final", "end", "comeco", "inicio", "start", "beginning", "topo", "top", "meio", "middle", "rodape", "cabecalho", "header", "conteudo", "content", "corpo", "body", "letra", "letras", "letter", "caractere", "cursor", "selecao",
+    "selection", "secao", "section", "capitulo", "chapter", "item", "parte", "part", "resto", "rest", "linhas", "lines", "paragrafos", "paragraphs", "frases", "ponto", "virgula",
+];
+/// These are of the program in [`OF_THE_PROGRAM`], and what is there is not the text in front.
+const BEYOND: [&str; 12] = ["pasta", "folder", "site", "link", "navegador", "browser", "calculadora", "arquivos", "app", "aplicativo", "programa", "program"];
 const NEWS: [&str; 3] = ["novo", "nova", "new"];
 const HERE: [&str; 16] = ["neste", "nesse", "nesta", "nessa", "deste", "desse", "desta", "dessa", "aqui", "here", "this", "atual", "current", "aberto", "aberta", "frente"];
 /// The words that no name begins or goes on with.
@@ -399,6 +409,8 @@ struct Reader<'a> {
     part: Range<usize>,
     /// The part that is written, after "escreve:".
     written: Range<usize>,
+    /// Something is written, erased, saved or closed in the request: what it looks for and ends as a file is then one.
+    loses: bool,
 }
 
 impl Reader<'_> {
@@ -417,6 +429,7 @@ impl Reader<'_> {
     fn is_cited(&self, n: usize, end: usize, cited: bool) -> Option<Role> {
         let verb = self.verb_before(n).map(|(_, verb)| verb);
         let named = |verb: Option<Verb>| match verb {
+            Some(Verb::Look) if self.loses && self.words[n..end].iter().any(|word| !word.quoted && ends_as_a_file(&word.text)) => Some(Role::At),
             Some(Verb::Write | Verb::Change | Verb::Look) => cited.then_some(Role::At),
             // "Apaga dados.csv da lista": that is a word of a list.
             Some(Verb::Erase) => {
@@ -523,7 +536,11 @@ impl Reader<'_> {
             let (name, to) = name_from(words, n + 1, end);
             let last = name.last().is_some_and(|last| SPOKEN.contains(last));
             let first = name.first()?;
-            let told = (n + 1..to).any(|n| ends_as_a_file(&words[n].text) || words[n].is(&WITHOUT_END) || words[n].is(&KINDS) || words[n].is(&ALSO_KINDS) || words[n].quoted || words[n].is(&PIECES) || words[n].is(&NEWS));
+            // "Abre um novo", "abre o último".
+            if let ([_], Some(one)) = (name.as_slice(), words.get(to - 1).filter(|word| word.is(&NEWS) || word.is(&OTHERS))) {
+                return Some((if one.is(&NEWS) { File::New } else { File::Other }, Some(Role::At), n + 1..to));
+            }
+            let told = (n + 1..to).any(|n| words[n].is(&TABS) || ends_as_a_file(&words[n].text) || words[n].is(&WITHOUT_END) || words[n].is(&KINDS) || words[n].is(&ALSO_KINDS) || words[n].quoted || words[n].is(&PIECES) || words[n].is(&NEWS));
             if last || told || OF_THE_PROGRAM.contains(first) || PIECES.contains(first) || crate::open::is_an_app(&name.join(" ")) {
                 return None;
             }
@@ -532,9 +549,37 @@ impl Reader<'_> {
         None
     }
 
-    /// Where the words before a name begin, when they only say that it is a file: "o arquivo dados.csv".
+    /// Whether the verb at `n` goes to, opens or looks for what is not known for a part of the text in front or of the program. No list
+    /// of verbs or of names of files has an end, so what is known is what stays: the rest is asked before a text is lost by it.
+    fn goes_elsewhere(&self, n: usize, verb: Verb) -> bool {
+        if !matches!(verb, Verb::Open | Verb::Go | Verb::Back | Verb::Look) || self.words[n].cut {
+            return false;
+        }
+        let ends = (n + 1..self.part.end).find(|at| verb_at(self.words, *at).is_some() || self.words[*at].is(&CONJUNCTIONS) || *at > n + 1 && self.words[at - 1].cut);
+        let said = &self.words[n + 1..ends.unwrap_or(self.part.end)];
+        let known = |word: &Token| (word.is(&OF_THE_PROGRAM) && !word.is(&BEYOND)) || word.is(&PLACES) || word.is(&PIECES);
+        if said.iter().any(|word| word.is(&HERE) || !word.quoted && word.text.contains("edit")) {
+            return false;
+        }
+        let small = |word: &Token| word.is(&ARTICLES) || word.is(&TO) || word.is(&AT) || word.is(&FROM) || word.is(&NEWS) || word.is(&OTHERS);
+        let Some(at) = said.iter().position(|word| !small(word)) else { return said.iter().any(|word| word.is(&OTHERS)) };
+        let word = &said[at];
+        let is_a_kind = word.is(&KINDS) || word.is(&ALSO_KINDS);
+        match verb {
+            // "Abre meu texto", "vai para o texto da reunião", and not "o texto da nota".
+            _ if word.is(&PIECES[6..8]) => verb == Verb::Open || said.get(at + 1).is_some_and(|of| of.is(&FROM)) && said.get(at + 2).is_some_and(|of| !known(of) && !of.is(&KINDS) && !of.is(&ALSO_KINDS)),
+            Verb::Look if word.quoted || word.is(&NO_NAME) || is_a_kind && self.words[n].text.starts_with("sele") => false,
+            Verb::Open if word.is(&NO_NAME) => word.is(&["isso", "isto", "ele", "ela", "it", "that"]),
+            // "Procura erro", "vai logo": with nothing before it, a word is no thing that they have.
+            Verb::Look | Verb::Go | Verb::Back if at == 0 && !is_a_kind && !word.quoted => false,
+            _ => !(known(word) || word.is(&NO_NAME) || word.text.chars().all(|c| c.is_ascii_digit())),
+        }
+    }
+
+    /// Where the words before a name begin, when they only say that it is a file: "o arquivo dados.csv", "o texto dados.csv".
     fn from_kind(&self, n: usize) -> usize {
-        let kind = |word: &Token| word.is(&KINDS) || word.is(&ALSO_KINDS) || word.is(&TABS) || word.is(&["chamado", "chamada", "called", "named"]);
+        let is_a_text = |word: &Token| word.is(&PIECES[6..8]) && !self.words[n].quoted;
+        let kind = |word: &Token| is_a_text(word) || word.is(&KINDS) || word.is(&ALSO_KINDS) || word.is(&TABS) || word.is(&["chamado", "chamada", "called", "named"]);
         let mut from = n;
         while let Some(before) = self.before(from).filter(|n| kind(&self.words[*n])) {
             from = before;
@@ -551,7 +596,9 @@ impl Reader<'_> {
         let last = n.checked_sub(1).filter(|n| *n >= self.part.start).map(|n| &words[n]);
         let verb = self.verb_before(n);
         let moves = verb.is_some_and(|(_, verb)| matches!(verb, Verb::Open | Verb::Go | Verb::Back | Verb::Create));
-        let is_text = word.is(&PIECES);
+        // "Abre o texto da reunião".
+        let opened = verb.is_some_and(|(at, verb)| verb == Verb::Open && words[at + 1..n].iter().all(|word| word.is(&ARTICLES) || word.is(&OTHERS) || word.is(&NEWS)));
+        let is_text = word.is(&PIECES) && !opened;
         let one = last.is_some_and(|last| last.is(&["um", "uma", "a", "an"])) && !(last.is_some_and(|last| last.text == "a") && word.is(&["aba", "nota", "guia", "planilha"]));
         let is_new = last.is_some_and(|last| last.is(&NEWS)) || next(n + 1).is_some_and(|next| next.is(&NEWS));
         let made = one && verb.is_some_and(|(_, verb)| verb == Verb::Create);
@@ -601,21 +648,27 @@ impl Request {
     pub(crate) fn read(asked: &str) -> Self {
         let words = tokens(asked);
         let ranges = parts_of(&words);
+        let changes = |n: usize, verb: Verb| match verb {
+            // "Procura dados.csv e troca por contas.csv" is about two words of the text.
+            Verb::Change => words[n..].iter().any(|word| word.is(&["tudo", "todo", "all", "everything"])),
+            _ => verb.acts().iter().any(|act| !matches!(act, Act::Copy | Act::Undo)),
+        };
+        let loses = (0..words.len()).any(|n| verb_at(&words, n).is_some_and(|verb| changes(n, verb)) && !is_denied(&words, n, &DENIES));
         let mut now = Self { parts: Vec::new(), here: false, moves: false, saves: false, called: Vec::new() };
         for (n, range) in ranges.iter().enumerate() {
             let from = if n == 0 { 0 } else { words[range.start].at.start };
             let to = ranges.get(n + 1).map_or(asked.len(), |next| words[next.start].at.start);
-            let part = now.part(&words, range.clone(), from..to);
+            let part = now.part(&words, range.clone(), from..to, loses);
             now.parts.push(part);
         }
         now
     }
 
-    fn part(&mut self, words: &[Token], range: Range<usize>, at: Range<usize>) -> Part {
-        let mut part = Part { at, acts: Vec::new(), files: Vec::new(), names: Vec::new() };
+    fn part(&mut self, words: &[Token], range: Range<usize>, at: Range<usize>, loses: bool) -> Part {
+        let mut part = Part { at, acts: Vec::new(), files: Vec::new(), names: Vec::new(), strays: None };
         // What is after "escreve:" is only written.
         let written = range.clone().find(|n| words[*n].colon && verb_at(words, *n) == Some(Verb::Write)).map_or(range.end, |n| n + 1);
-        let reader = Reader { words, part: range.start..written, written: written..range.end };
+        let reader = Reader { words, part: range.start..written, written: written..range.end, loses };
         let mut n = range.start;
         let mut denied = false;
         while n < reader.written.start {
@@ -640,6 +693,8 @@ impl Request {
                     match (file, role) {
                         (File::Named(names), None) if is_a_name => self.called.extend(names),
                         (file, Some(role)) if !denied => {
+                            // Which file it is that they go to is known: that one has to be in front.
+                            part.strays = None;
                             // "Cria o arquivo compras": it is new, and this is its name.
                             let made = reader.verb_before(n).is_some_and(|(_, verb)| verb == Verb::Create) || part.files.iter().any(|(_, file)| *file == File::New);
                             match file {
@@ -668,6 +723,10 @@ impl Request {
     }
 
     fn verb(&mut self, reader: &Reader, n: usize, verb: Verb, part: &mut Part) {
+        // "Neste arquivo, procura a lista": what is there is of the one in front. And who goes back, goes to where they were.
+        if !self.here && !(verb == Verb::Back && self.has_files()) && reader.goes_elsewhere(n, verb) {
+            (part.strays, self.moves) = (Some(verb), true);
+        }
         part.acts.extend(verb.acts().iter().filter(|act| !part.acts.contains(act)).copied().collect::<Vec<_>>());
         let next = (n + 1..reader.part.end).find(|n| !reader.words[*n].is(&ARTICLES)).map(|n| &reader.words[n]);
         match verb {
@@ -707,6 +766,15 @@ impl Request {
     /// Whether it asks for the title to change, without the name of what comes.
     pub(crate) fn moves(&self) -> bool {
         self.moves
+    }
+
+    /// Whether what `act` would lose may be of another file than the one in front, which the request never names so that anyone here
+    /// knows it: "vai para a lista de compras e apaga tudo". What comes after `act` says nothing of it.
+    pub(crate) fn may_be_elsewhere(&self, act: Act) -> bool {
+        // "Procura o erro, corrige e salva": what is looked for and changed is in the text.
+        let changes = act == Act::Save && self.parts.iter().any(|part| [Act::Write, Act::Erase].iter().all(|act| part.acts.contains(act)));
+        let last = self.parts.iter().rposition(|part| part.acts.contains(&act)).map_or(self.parts.len(), |last| last + 1);
+        self.parts[..last].iter().filter_map(|part| part.strays).any(|verb| !(changes && verb == Verb::Look))
     }
 
     pub(crate) fn saves(&self) -> bool {
