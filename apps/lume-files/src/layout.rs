@@ -88,6 +88,9 @@ pub struct Layout {
     pub section_headers: bool,
     /// The view a new tab opens with.
     pub default_view: View,
+    /// A search's rows have the folder under the name: there is no room for
+    /// its column.
+    pub folder_under: bool,
 }
 
 impl Layout {
@@ -100,6 +103,7 @@ impl Layout {
         grid_icon_draw: 96.0,
         section_headers: false,
         default_view: View::List,
+        folder_under: false,
     };
 
     pub const FINDER: Layout = Layout {
@@ -111,6 +115,7 @@ impl Layout {
         grid_icon_draw: 64.0,
         section_headers: true,
         default_view: View::Grid,
+        folder_under: false,
     };
 
     pub fn from_name(name: &str) -> Option<Layout> {

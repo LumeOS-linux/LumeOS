@@ -3673,13 +3673,17 @@ impl App {
     /// depends on icon sizes or row heights reads this.
     fn effective_layout(&self) -> Layout {
         let target = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
-        match &self.zoom_from {
+        let mut layout = match &self.zoom_from {
             Some((from, start)) => {
                 let p = anim::Tween::at(*start, 0.0, 1.0, anim::BASE, anim::ease::out_cubic).value(self.clock);
                 target.zooming_from(from, p)
             }
             None => target,
-        }
+        };
+        let tab = self.tab();
+        layout.folder_under = tab.showing_search()
+            && self.columns_for(tab).folder_goes(view::columns_room(tab, &layout, self.content_w()));
+        layout
     }
 
     /// The columns `tab` shows: its folder's own, or the defaults (with

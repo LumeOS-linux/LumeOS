@@ -292,13 +292,24 @@ fn location_cell<'a>(item: &Item, base: &Location, w: f32) -> Element<'a, Messag
 }
 
 /// Starred has each item's folder under its name; a search has the Location
-/// column for it.
-fn folder_under_name(tab: &Tab) -> bool {
-    tab.is_starred() && !tab.showing_search()
+/// column for it, and the same where there is no room for that.
+fn folder_under_name(tab: &Tab, layout: &Layout) -> bool {
+    if tab.showing_search() { layout.folder_under } else { tab.is_starred() }
 }
 
+/// Over and under the two lines of a search's row.
+const TWO_LINES_PAD: f32 = 6.0;
+
 fn list_row_h(tab: &Tab, layout: &Layout) -> f32 {
-    if folder_under_name(tab) { layout.row_h.max(46.0) } else { layout.row_h }
+    use lume_ui::text::Style::{Body, Subheadline};
+    if !folder_under_name(tab, layout) {
+        layout.row_h
+    } else if tab.showing_search() {
+        let lines = Body.line_height() + Subheadline.line_height();
+        layout.row_h.max(lines + 2.0 * TWO_LINES_PAD + layout.row_gap)
+    } else {
+        layout.row_h.max(46.0)
+    }
 }
 
 /// The star column (its star 20 px before the row's end).
@@ -1157,7 +1168,7 @@ fn list<'a>(
         let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
         let name: Element<'a, Message> = if let Some(rename) = renaming {
             rename_input(rename)
-        } else if folder_under_name(tab) {
+        } else if folder_under_name(tab, layout) {
             let mut col = widget::column::with_capacity(2)
                 .push(Item::list_display_name(item.display_name.as_str()))
                 .width(Length::Fill);
@@ -2428,11 +2439,11 @@ mod tests {
         assert_eq!(list_row_h(&tab, &layout), layout.row_h);
         assert!(tab.start_search("b".into(), cosmic_files::config::IconSizes::default()));
         assert!(tab.showing_search() && Columns::default().shown(place_of(&tab)).contains(&Column::Location));
-        assert!(!folder_under_name(&tab));
+        assert!(!folder_under_name(&tab, &layout));
         assert_eq!(list_row_h(&tab, &layout), layout.row_h);
         let starred = Tab::new_starred(2, View::List);
         assert!(!Columns::default().shown(place_of(&starred)).contains(&Column::Location));
-        assert!(folder_under_name(&starred));
+        assert!(folder_under_name(&starred, &layout));
     }
 
     #[test]

@@ -1201,6 +1201,64 @@ fn the_folder_is_read_under_the_list() {
     lume_ui::text::set_scale(was);
 }
 
+/// Where a search has no room for the folders' column, each row has its own
+/// under the name, all of them as tall; where there is, there is just that.
+#[test]
+fn a_search_says_where_with_no_room_for_the_column() {
+    use lume_ui::text::Style::{Body, Subheadline};
+    if !crate::test_home::alone("tab_scroll_tests::a_search_says_where_with_no_room_for_the_column") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let tab = sim.app.tab_mut();
+    tab.location = Location::Path(PathBuf::from("/tmp/some"));
+    assert!(tab.start_search("item".into(), cosmic_files::config::IconSizes::default()));
+    let large = large_file();
+    let items = (0..30).map(|i| {
+        let name = format!("Item {i:04}.txt");
+        let mut item = tab::tests::fake_item(&format!("/tmp/some/Plans {i}/{name}"), &name, false, 1, "text/plain");
+        item.metadata = large.clone();
+        (item, String::new())
+    });
+    let (scan_gen, items) = (tab.scan_gen, items.collect());
+    tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
+    let was = lume_ui::text::scale();
+    let (mut under, mut column) = (0, 0);
+    for size in [12.5_f32, 18.0, 24.0] {
+        lume_ui::text::set_scale(size / 13.0);
+        for w in (520..=1000).step_by(20).map(|w| w as f32) {
+            let what = format!("letters of {size}, {w} wide");
+            let words = words(&mut sim, w);
+            let at = |text: &str| words.iter().filter(|(t, _)| t == text).map(|(_, at)| *at).collect::<Vec<_>>();
+            let titled = !at("Location").is_empty();
+            let layout = sim.app.effective_layout();
+            let pitch = layout.row_h.max(Body.line_height() + Subheadline.line_height() + 12.0 + layout.row_gap);
+            let mut last = None;
+            for i in 0..30 {
+                let (names, folders) = (at(&format!("Item {i:04}.txt")), at(&format!("Plans {i}")));
+                assert_eq!((names.len(), folders.len()), (1, 1), "{what}: the item {i}");
+                let (name, folder) = (names[0], folders[0]);
+                if titled {
+                    assert!(folder.x >= name.x + name.width, "{what}: {folder:?} is not beside {name:?}");
+                } else {
+                    assert!((folder.x - name.x).abs() < 0.5 && folder.y >= name.y + name.height - 0.5, "{what}: {folder:?} is not under {name:?}");
+                    let row = view::rows(sim.app.tab(), &layout, sim.app.content_w());
+                    assert!((row.top(1) - row.top(0) - pitch).abs() < 0.01, "{what}: the rows are {}", row.top(1) - row.top(0));
+                    assert!(folder.y + folder.height - name.y <= pitch - layout.row_gap - 12.0 + 0.5, "{what}: they do not fit in the row");
+                    if let Some(last) = last {
+                        assert!((name.y - last - pitch).abs() < 0.5, "{what}: the item {i} is {} after the other", name.y - last);
+                    }
+                }
+                last = Some(name.y);
+            }
+            assert!(size > 13.0 || titled, "{what}: there is room for the column");
+            if titled { column += 1 } else { under += 1 }
+        }
+    }
+    assert!(under > 0 && column > 0, "{under} under, {column} beside");
+    lume_ui::text::set_scale(was);
+}
+
 /// A column that is dragged stops where the names would have less than theirs,
 /// and none goes or comes back until it is let go.
 #[test]
