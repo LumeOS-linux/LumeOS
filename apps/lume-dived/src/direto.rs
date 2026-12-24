@@ -52,6 +52,16 @@ const FAILED: usize = 3;
 const COMES_UP_IN: Duration = Duration::from_secs(3);
 /// The model says nothing for this long: it hangs.
 const SILENT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// Without a sign of the model for this long the user reads that it is slow.
+const SLOW: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(5) };
+/// And after this long the question goes to another process, once, as long as nothing of the answer went out. The first word took
+/// between 0.9 and 2 s in the test machine.
+const MUTE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(10) };
+/// The other one gets longer: after it there is nobody else to ask.
+const MUTE_AGAIN: Duration = MUTE.saturating_mul(2);
+/// One that said that it thinks may do so without another sign.
+const THINKS: Duration = if cfg!(test) { Duration::from_millis(2500) } else { Duration::from_secs(25) };
+const ASKS_AGAIN: &str = "A IA não respondeu, tentando de novo";
 /// The whole conversation goes along with each question, so after this many pictures another process goes on.
 const PICTURES: u32 = 12;
 /// Lines of before that another process is told of.
@@ -165,6 +175,37 @@ struct Talk {
     waited: Duration,
 }
 
+/// What comes from the model while it answers.
+enum Sign {
+    Text(String),
+    /// It thinks, and may be quiet meanwhile.
+    Thinks,
+    /// Anything else that is of the model, and not only of the process or the connection.
+    Lives,
+}
+
+/// The longest time without a sign. What the hands took between two of them does not count.
+struct Quiet {
+    /// `None` while the hands work.
+    since: Option<Instant>,
+    most: Duration,
+}
+
+impl Quiet {
+    fn ends(&mut self) {
+        if let Some(since) = self.since.take() {
+            self.most = self.most.max(since.elapsed());
+        }
+    }
+
+    fn begins(&mut self) {
+        self.ends();
+        self.since = Some(Instant::now());
+    }
+}
+
+type SharedQuiet = Arc<std::sync::Mutex<Quiet>>;
+
 /// One that was asked nothing yet.
 static SPARE: Mutex<Option<Talk>> = Mutex::const_new(None);
 
@@ -204,7 +245,7 @@ impl Talk {
     /// Asks, and hands on what the model writes as it comes. `Ok` when it ended, and whether by itself: at
     /// the limit of its length the last line may be a half of one. Dropped half way it is of no use any
     /// more, for the rest of the answer is still to come.
-    async fn ask(&mut self, text: &str, picture: Option<&CapturedFrame>, out: UnboundedSender<String>, spent: &mut Spent) -> Result<bool, String> {
+    async fn ask(&mut self, text: &str, picture: Option<&CapturedFrame>, out: UnboundedSender<Sign>, quiet: SharedQuiet, again: bool, spent: &mut Spent) -> Result<bool, String> {
         let bytes = picture.map_or(0, |frame| frame.base64.len());
         let fresh = self.pictures == 0;
         self.pictures += u32::from(picture.is_some());
@@ -212,9 +253,10 @@ impl Talk {
         let mut trip = Trip {
             asked: Instant::now(),
             waited: std::mem::take(&mut self.waited),
+            quiet,
             told: json!({
                 "path": "direct", "worker": if !fresh { "same" } else if self.started.elapsed() < COMES_UP_IN { "coming up" } else { "new" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
-                "picture_bytes": bytes, "pictures": self.pictures, "all_pictures_bytes": self.picture_bytes, "end": "dropped",
+                "picture_bytes": bytes, "pictures": self.pictures, "all_pictures_bytes": self.picture_bytes, "again": again, "end": "dropped",
             }),
         };
         let image = picture.map(|frame| json!({ "type": "image", "source": { "type": "base64", "media_type": frame.mime_type, "data": frame.base64 } }));
@@ -225,7 +267,7 @@ impl Talk {
         answer
     }
 
-    async fn exchange(&mut self, line: &str, out: &UnboundedSender<String>, spent: &mut Spent, trip: &mut Trip) -> Result<bool, String> {
+    async fn exchange(&mut self, line: &str, out: &UnboundedSender<Sign>, spent: &mut Spent, trip: &mut Trip) -> Result<bool, String> {
         self.stdin.write_all(line.as_bytes()).await.map_err(|err| format!("warm Claude stdin write failed: {err}"))?;
         let _ = self.stdin.flush().await;
         spent.sent();
@@ -246,14 +288,18 @@ impl Talk {
                     if let Some(piece) = said["event"]["delta"]["text"].as_str().filter(|_| said["event"]["type"] == "content_block_delta") {
                         trip.first_byte();
                         wrote = true;
-                        let _ = out.send(piece.into());
+                        let _ = out.send(Sign::Text(piece.into()));
+                    } else if said["event"]["content_block"]["type"].as_str().is_some_and(|kind| kind.contains("thinking")) {
+                        let _ = out.send(Sign::Thinks);
+                    } else if said["event"]["type"] != "ping" {
+                        let _ = out.send(Sign::Lives);
                     }
                 }
                 // Whole, for one that does not send the parts.
                 Some("assistant") if !wrote => {
                     trip.first_byte();
                     for text in said["message"]["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()) {
-                        let _ = out.send(text.into());
+                        let _ = out.send(Sign::Text(text.into()));
                     }
                 }
                 Some("result") => {
@@ -277,6 +323,7 @@ struct Trip {
     asked: Instant,
     /// Before the question went out, for a process that takes it.
     waited: Duration,
+    quiet: SharedQuiet,
     told: Value,
 }
 
@@ -298,6 +345,10 @@ impl Trip {
 impl Drop for Trip {
     fn drop(&mut self) {
         self.told["total_ms"] = json!(self.asked.elapsed().as_millis() as u64);
+        let mut quiet = self.quiet.lock().unwrap();
+        quiet.ends();
+        self.told["quiet_ms"] = json!(quiet.most.as_millis() as u64);
+        drop(quiet);
         trace::emit("model.trip", self.told.take());
     }
 }
@@ -578,6 +629,8 @@ struct Round {
     /// What the system said of its own acts.
     of_the_system: Vec<String>,
     first_act: Option<Duration>,
+    /// The line that failed may have gone out all the same, whole or in part.
+    in_doubt: bool,
 }
 
 impl Round {
@@ -615,6 +668,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
     let mut undone: Option<Undone> = None;
+    // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
+    let mut in_doubt = false;
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -648,35 +703,56 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
             },
         };
-        let picture = if is_new {
-            format!("IMAGE={}x{}, the screen as it is now.\n", look.frame.width, look.frame.height)
-        } else {
-            format!("IMAGE={}x{} as before: the screen did not change since the last picture.\n", look.frame.width, look.frame.height)
+        // For the process that gets it: another one saw nothing yet.
+        let question = |fresh: bool| {
+            let (width, height) = (look.frame.width, look.frame.height);
+            let picture = if is_new || fresh {
+                format!("IMAGE={width}x{height}, the screen as it is now.\n")
+            } else {
+                format!("IMAGE={width}x{height} as before: the screen did not change since the last picture.\n")
+            };
+            let before = if !fresh || history.is_empty() {
+                String::new()
+            } else {
+                format!("Commands of this task that ran already, the latest last:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
+            };
+            format!("{picture}Windows:\n{}{}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
-        let before = if now.pictures > 0 || history.is_empty() {
-            String::new()
-        } else {
-            format!("Commands of this task that ran already, the latest last:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
-        };
-        let text = format!("{picture}Windows:\n{}{}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale));
-        let mut reader = Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height));
-        reader.items(look.scene.as_deref().into_iter().flat_map(listed).map(|e| (i64::from(e.id), true)));
-
+        let mut again = false;
         let mut this = Round::default();
         let mut spent = Spent::default();
-        let answer = {
+        let answer = loop {
+            let fresh = now.pictures == 0;
+            let text = question(fresh);
+            let mut reader = Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height));
+            reader.items(look.scene.as_deref().into_iter().flat_map(listed).map(|e| (i64::from(e.id), true)));
+            let quiet: SharedQuiet = Arc::new(std::sync::Mutex::new(Quiet { since: Some(Instant::now()), most: Duration::ZERO }));
             let (out, mut pieces) = unbounded_channel();
-            let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new), out, &mut spent));
+            let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new || fresh), out, Arc::clone(&quiet), again, &mut spent));
             let mut answer: Option<Result<bool, String>> = None;
             let mut model = Some(times::part(shared, Part::Model).await);
+            let (mut heard, mut thinks, mut is_slow, mut is_mute) = (Instant::now(), false, false, false);
             loop {
                 let due = hands.due();
+                // Nothing of this answer was tried, nothing is held, and all that this request did is known.
+                let untouched = this.first_act.is_none() && this.broken.is_none() && this.done.is_none() && !hands.holds() && !in_doubt;
+                let limit = if thinks { THINKS } else if again { MUTE_AGAIN } else { MUTE };
+                let tires = if !is_slow { Some(heard + SLOW) } else { Some(heard + limit).filter(|_| untouched) };
                 let reads = tokio::select! {
                     biased;
                     // It ends with the answer, which holds the other end.
-                    piece = pieces.recv() => match piece {
-                        Some(piece) => reader.feed(&piece),
-                        None => break,
+                    sign = pieces.recv() => {
+                        let Some(sign) = sign else { break };
+                        quiet.lock().unwrap().begins();
+                        heard = Instant::now();
+                        if std::mem::take(&mut is_slow) {
+                            doing::waits(shared, doing::FOR_THE_MODEL).await;
+                        }
+                        thinks = matches!(sign, Sign::Thinks) || thinks && matches!(sign, Sign::Lives);
+                        match sign {
+                            Sign::Text(piece) => reader.feed(&piece),
+                            Sign::Thinks | Sign::Lives => continue,
+                        }
                     },
                     said = &mut ask, if answer.is_none() => {
                         answer = Some(said);
@@ -686,16 +762,29 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                         this.let_go = hands.let_go(shared).await.or(this.let_go.take());
                         continue;
                     }
+                    () = async { tokio::time::sleep_until(tires.unwrap_or_else(Instant::now).into()).await }, if tires.is_some() && answer.is_none() => {
+                        if !is_slow {
+                            is_slow = true;
+                            let stops = daemon::how_to_stop(shared).await;
+                            doing::waits(shared, &format!("A IA está demorando; {stops}")).await;
+                            continue;
+                        }
+                        is_mute = true;
+                        break;
+                    }
                 };
                 if reads.is_empty() {
                     continue;
                 }
                 drop(model.take());
+                quiet.lock().unwrap().ends();
                 let _time = times::part(shared, Part::Hands).await;
                 for read in reads {
                     carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), epoch, asked).await;
                 }
                 drop(_time);
+                quiet.lock().unwrap().begins();
+                heard = Instant::now();
                 if undone.is_none() && this.is_over() {
                     // Nothing that comes after it counts.
                     break;
@@ -703,6 +792,23 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 model = Some(times::part(shared, Part::Model).await);
             }
             drop(model);
+            if is_mute {
+                // With it goes all that it may still say: its lines were read here and nowhere else.
+                drop(ask);
+                drop(pieces);
+                trace::emit("direct.mute", json!({ "round": round, "again": again, "ms": heard.elapsed().as_millis() as u64 }));
+                if again {
+                    break Some(Err(NO_ANSWER.into()));
+                }
+                again = true;
+                this = Round::default();
+                doing::waits(shared, ASKS_AGAIN).await;
+                now = match Talk::take(config).await {
+                    Ok(talk) => talk,
+                    Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
+                };
+                continue;
+            }
             // Of an answer that broke off the last line may be a half of one.
             let whole = matches!(answer, Some(Ok(true)));
             for read in reader.end(if whole { Ending::Whole } else { Ending::Cut }) {
@@ -711,8 +817,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), epoch, asked).await;
                 }
             }
-            answer
+            break answer;
         };
+        in_doubt |= this.in_doubt;
         // Whatever way it ended: nothing is held while the model thinks.
         this.let_go = hands.let_go(shared).await.or(this.let_go.take());
         shared.lock().await.times.model(epoch, spent);
@@ -835,8 +942,16 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     hands.since = Some(Instant::now());
     match went {
         Ok(()) => this.ran.push(line.said),
-        Err(why) => this.broken = Some(format!("{:?} failed: {why}", line.said)),
+        Err(why) => {
+            this.in_doubt = !surely_nothing(&why);
+            this.broken = Some(format!("{:?} failed: {why}", line.said));
+        }
     }
+}
+
+/// Whether a line that failed for `why` did nothing at all. Anything else than these is a doubt.
+fn surely_nothing(why: &str) -> bool {
+    why.starts_with("não foi feito") || why == direct::NOBODY_THERE || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
 }
 
 /// What the user reads while the line runs. Never a text that is typed.
@@ -1041,5 +1156,103 @@ mod tests {
         }
         assert_eq!(shown(&Act::Press { keys: vec!["h".into()] }, None).unwrap(), "Apertando uma tecla");
         assert_eq!(shown(&Act::Press { keys: vec!["ctrl".into(), "v".into()] }, None).unwrap(), "Apertando ctrl+v");
+    }
+
+    /// A `claude` of which the first process does `first` and all the others answer with `then`. Each question is written to a file.
+    fn mute_at_first(name: &str, first: &str, then: &str) -> (crate::model_cli::tests::FakeCli, direct::Mind, std::path::PathBuf) {
+        let at = std::env::temp_dir().join(format!("lume-dived-mute-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        let text = |text: &str| json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } } });
+        let (late, then) = (text("click 7 7\n"), text(then));
+        let script = format!(
+            "read -r l\nif mkdir '{0}/first' 2>/dev/null; then\n{first}\nsleep 2\nprintf '%s\\n' '{late}'\nexec sleep 60\nfi\n\
+             printf '%s\\n' \"$l\" >> '{0}/asked'\nprintf '%s\\n' '{then}' '{{\"type\":\"result\",\"result\":\"\"}}'\nexec sleep 60\n",
+            at.display()
+        );
+        let cli = crate::model_cli::tests::FakeCli::saying(name, &script);
+        let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        (cli, direct::Mind::Lines { config }, at)
+    }
+
+    /// What the user read, and how it ended.
+    async fn ends(shared: &Arc<Mutex<SharedState>>, task: tokio::task::JoinHandle<()>) -> (Vec<String>, bool, String) {
+        use lume_dive_core::protocol::DaemonEvent;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(30), task).await.expect("it ends").unwrap();
+        let (mut read, mut end) = (Vec::new(), (false, String::new()));
+        while let Ok(event) = events.try_recv() {
+            match event {
+                DaemonEvent::StepLog { step } => read.push(step.detail),
+                DaemonEvent::TurnFinished { ok, summary } => end = (ok, summary),
+                _ => {}
+            }
+        }
+        (read, end.0, end.1)
+    }
+
+    fn event(event: Value) -> String {
+        format!("printf '%s\\n' '{}'", json!({ "type": "stream_event", "event": event }))
+    }
+
+    #[tokio::test]
+    async fn a_model_that_is_mute_is_asked_once_more_and_what_it_says_late_counts_for_nothing() {
+        // nothing at all; it began a line and never ended it; only the connection lives
+        let half = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 5" } }));
+        let pings = format!("for i in 1 2 3 4 5 6 7 8; do {}; sleep 0.2; done", event(json!({ "type": "ping" })));
+        for (name, first) in [("mute", ":"), ("mute-half", &half), ("mute-pings", &pings)] {
+            let (_cli, mind, at) = mute_at_first(name, first, "sys nada\ndone \"Pronto.\"\n");
+            let (shared, seen, task) = direct::tests::turn_of(name, "desenha", mind).await;
+            let (read, _, _) = ends(&shared, task).await;
+            assert!(read.iter().any(|line| line.starts_with("A IA está demorando; Esc")), "{name}: {read:?}");
+            assert_eq!(read.iter().filter(|line| *line == ASKS_AGAIN).count(), 1, "{name}: {read:?}");
+            let asked = std::fs::read_to_string(at.join("asked")).unwrap();
+            assert!(asked.lines().next().unwrap().contains("the screen as it is now") && asked.contains("desenha"), "{name}: it gets the picture and the whole task");
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let clicks = seen.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("click")).count();
+            assert_eq!(clicks, 0, "{name}: the late line of the first one");
+            let _ = std::fs::remove_dir_all(at);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_that_did_something_or_thinks_is_not_asked_again() {
+        let acts = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 9 9\nclick 5" } }));
+        let holds = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "hold ctrl\nclick 5" } }));
+        let thinks = event(json!({ "type": "content_block_start", "content_block": { "type": "thinking" } }));
+        for (name, first) in [("acts-mute", acts), ("holds-mute", holds), ("thinks-mute", thinks)] {
+            let (_cli, mind, at) = mute_at_first(name, &first, "done \"Pronto.\"\n");
+            let (shared, _seen, task) = direct::tests::turn_of(name, "desenha", mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            // longer than a mute one gets, and shorter than one that thinks
+            tokio::time::sleep(MUTE + Duration::from_millis(500)).await;
+            shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("a stop ends it").unwrap();
+            let read: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).map(|event| format!("{event:?}")).collect();
+            assert!(read.iter().any(|line| line.contains("A IA está demorando")), "{name}: {read:?}");
+            assert!(!read.iter().any(|line| line.contains(ASKS_AGAIN)) && !at.join("asked").exists(), "{name}: {read:?}");
+            let _ = std::fs::remove_dir_all(at);
+        }
+    }
+
+    #[tokio::test]
+    async fn when_the_other_is_mute_too_the_user_reads_why() {
+        let cli = crate::model_cli::tests::FakeCli::saying("mute-both", "exec sleep 60");
+        let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let (shared, seen, task) = direct::tests::turn_of("mute-both", "desenha", direct::Mind::Lines { config }).await;
+        let (read, ok, summary) = ends(&shared, task).await;
+        assert!(!ok && summary.contains("demorou demais"), "{summary}");
+        assert_eq!(read.iter().filter(|line| *line == ASKS_AGAIN).count(), 1);
+        assert_eq!(daemon::tests::inputs(&seen), 0);
+    }
+
+    #[test]
+    fn only_what_surely_did_nothing_is_no_doubt() {
+        for why in ["não foi feito: não achei a janela", direct::NOBODY_THERE, "5 900 is outside of the picture", "#7 is not in the list of this turn"] {
+            assert!(surely_nothing(why), "{why}");
+        }
+        for why in ["refused: the app did not confirm the input in time", "it broke off half way", "lume-comp closed", ""] {
+            assert!(!surely_nothing(why), "{why}");
+        }
     }
 }

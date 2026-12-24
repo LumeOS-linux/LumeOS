@@ -33,7 +33,7 @@ const RHYTHM: Duration = Duration::from_micros(12_500);
 const READS: Duration = Duration::from_millis(300);
 /// Rounds in a row in which no act went out: it is stuck.
 const STUCK: usize = 5;
-const NOBODY_THERE: &str = "no window is there: only windows can be reached, not the bar, the launcher or the empty desktop";
+pub(crate) const NOBODY_THERE: &str = "no window is there: only windows can be reached, not the bar, the launcher or the empty desktop";
 /// Whether a word that a race keeps in its field is taken back and typed again. Off, the model gets to see it at once.
 const TAKES_BACK: bool = true;
 /// Letters that are taken back together: a stop counts between two of these.
@@ -986,7 +986,7 @@ pub(crate) mod tests {
         Mind::Script(std::sync::Mutex::new(answers.into_iter().map(Ok).collect()))
     }
 
-    async fn turn_of(name: &str, request: &str, mind: Mind) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn turn_of(name: &str, request: &str, mind: Mind) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, tokio::task::JoinHandle<()>) {
         STANDS_IN.set(true);
         let picture = CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..CapturedFrame::default() };
         crate::capture::PICTURE.set(Some(picture));
