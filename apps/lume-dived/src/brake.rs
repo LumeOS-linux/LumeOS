@@ -25,7 +25,7 @@ use crate::accept::{NOT_HEARD, TOO_LATE};
 use crate::actions::{MENU_OPEN, MENU_STAYED, Seen, lists_a_menu, only_moves};
 use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::daemon::{
-    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, MENU_IN_DOUBT, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -225,7 +225,11 @@ pub(crate) fn has_its_menu_open(wm: &WmState, id: &str) -> bool {
 }
 
 /// Why what is for the window `id` stays in while a menu has the keyboard.
-pub(crate) fn held_by_a_menu(st: &mut SharedState, id: Option<&str>) -> Option<&'static str> {
+pub(crate) fn held_by_a_menu(st: &mut SharedState, id: Option<&str>, epoch: u64) -> Option<&'static str> {
+    // First: to look again, or to close the menu, does not help the model there.
+    if id.is_some_and(|id| st.menu_in_doubt(id, epoch)) {
+        return Some(MENU_IN_DOUBT);
+    }
     let owner = menu_owner(&st.wm_state)?.id.clone();
     Some(match st.escaped {
         _ if Some(owner.as_str()) != id => st.meets_menu_of(&owner),
@@ -302,6 +306,7 @@ impl Brake {
             if st.escaped != Escaped::No
                 && let Some((ops, only)) = batch_of(action)
                 && !escapes(ops)
+                && !st.menu_in_doubt(&only.id, epoch)
                 && may_go(&st, epoch).is_ok()
             {
                 // Only as lume-comp tells it. One that does not tell, and the menus of Chrome, are left to the list of
@@ -381,7 +386,13 @@ impl Brake {
     fn decide(&self, st: &mut SharedState, action: &Action<'_>, looked: &[terminals::Looked]) -> Result<Admitted, String> {
         // 1 and 2: the Dive is on, it may act, nobody stopped the task, and Esc twice would be heard.
         may_go(st, self.epoch)?;
-        // 3. The window and its program.
+        // 3. The window and its program. First whether a menu may be anywhere: where it is matters to every other rule.
+        if let Some((id, false)) = acts_on(action)
+            && st.menu_in_doubt(id, self.epoch)
+            && !batch_of(action).is_some_and(|(ops, _)| escapes(ops))
+        {
+            return Err(MENU_IN_DOUBT.into());
+        }
         let (mut ops, programs) = window_of(st, action)?;
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
@@ -713,6 +724,11 @@ impl HeldLease {
             }
             () = self.brake.pulled() => Err(stopped()),
         }
+    }
+
+    /// Whether the program confirmed the last batch. It means something after a scroll only.
+    pub(crate) const fn settled(&self) -> Option<bool> {
+        self.client.settled()
     }
 
     /// The lease goes back where it came from: call it with the state locked.

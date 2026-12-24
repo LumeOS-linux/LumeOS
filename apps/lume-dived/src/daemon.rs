@@ -216,6 +216,9 @@ pub(crate) struct SharedState {
     sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
+    /// The windows that got a right click which nobody knows the end of, and the generation of the request it was for:
+    /// see [`Self::menu_in_doubt`].
+    menus_in_doubt: Vec<(u64, String)>,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     unsettled: Option<(String, Instant)>,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
@@ -404,6 +407,7 @@ impl SharedState {
             texts: Vec::new(),
             sends: false,
             unsure_text: false,
+            menus_in_doubt: Vec::new(),
             unsettled: None,
             given: None,
             agent_guard: TurnGuard::for_agent(),
@@ -1092,6 +1096,28 @@ impl SharedState {
     /// Whether the last text of the turn may not be whole where it went.
     pub(crate) fn text_is_unsure(&mut self, unsure: bool) {
         self.unsure_text = unsure && self.turn_open;
+    }
+
+    /// Whether the request of `epoch` sent the window `id` a right click that the app did not confirm, or that lume-comp
+    /// never answered to. Its menu may open
+    /// at any time, and where the mouse of the user is by then, so nobody knows what a click or a key would choose. It
+    /// holds to the end of the request, whatever is on the screen: a menu that is not there may still come.
+    pub(crate) fn menu_in_doubt(&self, id: &str, epoch: u64) -> bool {
+        self.menus_in_doubt.iter().any(|(of, window)| *of == epoch && window == id)
+    }
+
+    /// Of a request that is over already nothing is kept, and what works for none is over with its answer.
+    fn doubts_the_menu_of(&mut self, id: &str) {
+        let now = self.halt.load(Ordering::Acquire);
+        self.menus_in_doubt.retain(|(of, _)| *of == now);
+        if own_task() == Some(now) && !self.menu_in_doubt(id, now) {
+            self.menus_in_doubt.push((now, id.into()));
+        }
+    }
+
+    /// The answer came. A window in doubt gets no other right click, so what goes away here is of this one.
+    fn knows_the_menu_of(&mut self, id: &str) {
+        self.menus_in_doubt.retain(|(of, window)| own_task() != Some(*of) || window != id);
     }
 
     pub(crate) fn holds_enter(&self) -> bool {
@@ -3994,6 +4020,7 @@ pub(crate) async fn start_prompt_turn(
         st.asked_in = None;
         st.asked_among.clear();
         st.asked_with.clear();
+        st.menus_in_doubt.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -4490,6 +4517,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp refused the scroll: refused: stopped by the user", INTERRUPTED),
     ("lume-comp refused ", "o sistema recusou o controle da tela"),
     (UNCONFIRMED, APP_IS_SLOW),
+    (MENU_IN_DOUBT, "o programa demorou a responder ao clique direito, e o menu pode abrir em outro lugar da tela; confira na tela"),
     (TAKEN_UNCONFIRMED, INTERRUPTED),
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
@@ -5775,13 +5803,19 @@ impl TurnLog {
         if let Some(said) = &but {
             out = format!("{said}.");
         }
+        // Whoever has no account asks again later, and may ask for all of it.
+        let rest = but.is_some() || error.starts_with(NO_ACCOUNT) && !self.done.is_empty();
+        if rest && out.ends_with(LOOK_AT_IT) {
+            // It is said once, at the end.
+            out.truncate(out.len() - LOOK_AT_IT.len());
+        }
         if !self.done.is_empty() {
             out.push_str(&format!(" O que já fiz: {}.", self.did()));
         }
         if self.left.len() > 1 {
             out.push_str(&format!(" O que ficou depois disso: {}.", self.left[1..].join("; ")));
         }
-        out + if but.is_some() { ONLY_THE_REST } else { "" }
+        out + if rest { ONLY_THE_REST } else { "" }
     }
 
     fn looks_done(&self) -> String {
@@ -5851,6 +5885,8 @@ impl TurnLog {
 }
 
 const ONLY_THE_REST: &str = " Confira na tela e peça só o que falta.";
+/// How [`Proof::in_doubt`] ends.
+const LOOK_AT_IT: &str = " Confira na tela.";
 
 /// What a failure of the way to Claude says, without telling the user to ask again: that is for a request of which nothing
 /// went out. `None` for any other.
@@ -6982,11 +7018,6 @@ async fn run_claude_skydive_loop(
             log_without_words(&kind.map_or("plan".into(), |kind| format!("{kind:?} step")), error);
         }
         match result {
-            Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
-                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
-                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
-                break;
-            }
             Err(Halted::Said { error, user }) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, user));
@@ -7818,6 +7849,10 @@ async fn dispatch_once(
     };
     let looked = seen.looked;
     let task = task_gen(shared).await;
+    let right = |op: &DiveInputOp| {
+        matches!(op, DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Right, .. } | DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Right, .. })
+    };
+    let opens_a_menu = ops.iter().any(right);
     let press_before = {
         let mut st = shared.lock().await;
         let before = st.last_press;
@@ -7825,6 +7860,10 @@ async fn dispatch_once(
         st.turn_guard.told.extend(seen.told.iter().cloned());
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(&ops)));
+        }
+        if opens_a_menu {
+            // Until the answer says otherwise: none may come, and whoever waits for it may be gone by then.
+            st.doubts_the_menu_of(&only.id);
         }
         // Before it goes out: what may have been written counts as written.
         if let Some(front) = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state)).cloned() {
@@ -7855,6 +7894,11 @@ async fn dispatch_once(
     drop(on_its_way);
     if !nothing {
         shared.lock().await.escaped = if closes_menu { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
+    }
+    // Also with a number: where it is no proof, the click may have gone out and its menu may come.
+    let unknown = refused.map_or(result.is_err(), |r| !counts(r));
+    if opens_a_menu && (nothing || !unknown) {
+        shared.lock().await.knows_the_menu_of(&only.id);
     }
     if result.is_ok() {
         marks.acted(sent_at);
@@ -7897,6 +7941,10 @@ pub(crate) const UNCONFIRMED: &str = "the app did not confirm this step in time,
      again, tell the user to look at the screen";
 pub(crate) const TAKEN_UNCONFIRMED: &str = "the user took the pointer before the app confirmed this step, and it may have happened: do NOT do it \
      again unless they ask";
+/// What everything else gets that is for a window with a right click that was not confirmed.
+pub(crate) const MENU_IN_DOUBT: &str = "refused: the app did not confirm your right click in this window, and its menu may be open, or open \
+     later, where the user's mouse is. No click, key or text but Escape goes to this window until the user asks again: stop here, and tell the user to look at \
+     the screen";
 const APP_IS_SLOW: &str = "o programa demorou a responder, e não sei se o passo aconteceu";
 
 /// No answer came to a batch that was sent.
@@ -8562,6 +8610,8 @@ pub(crate) mod tests {
 
     mod hidden_menu;
 
+    mod menu_in_doubt;
+
     mod at_the_start;
 
     mod accessibility;
@@ -8721,6 +8771,10 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "slips-late" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("scroll")).count() > 3 => {
                                 json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
                             }
+                            // F88: only the right button waits for the app, and this one is slow
+                            Some("dive_input") if req["target_window_id"] == "slow-menu" && req["ops"].to_string().contains(r#""button":"right""#) => {
+                                json!({ "ok": false, "error": "refused: the app did not confirm the input in time", "reason": "not_confirmed", "ops_done": 1, "typed": 0 })
+                            }
                             // it went out, and the app said nothing: once it is to scroll, or at once
                             Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("unsure")) && req["ops"].to_string().contains(if req["target_window_id"].as_str().unwrap().contains("scroll") { "scroll" } else { "" }) => {
                                 let id = req["target_window_id"].as_str().unwrap();
@@ -8731,6 +8785,10 @@ pub(crate) mod tests {
                                 };
                                 json!({ "ok": false, "error": error, "reason": reason, "ops_done": u8::from(!id.contains("zero") && !id.ends_with("new")), "typed": 0 })
                             }
+                            // it went out whole, and the program did or did not say that it read it
+                            Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("settled-")) => {
+                                json!({ "ok": true, "settled": req["target_window_id"] == "settled-yes" })
+                            }
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
                             }
@@ -8738,7 +8796,12 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "no-menu" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
                             }
+                            // a reason that this version does not know, and a number that proves nothing
+                            Some("dive_input") if req["target_window_id"] == "from-the-future" => {
+                                json!({ "ok": false, "error": "refused: the pen is down", "reason": "one_from_the_future", "ops_done": 1, "typed": 0 })
+                            }
                             Some("dive_input") if req["target_window_id"] == "hangs-up" => return,
+                            Some("dive_input") if req["target_window_id"] == "silent" => std::future::pending().await,
                             // it never answers
                             Some("dive_input") if req["ops"].to_string().contains("mute") => std::future::pending().await,
                             // the user held a key all along
@@ -12374,6 +12437,20 @@ pub(crate) mod tests {
             let mut st = shared.lock().await;
             assert!(st.sent() > 0 && st.guard(Actor::Agent).was_not_turned_down(), "{id}");
         }
+        // the right button too: its menu may open late, and where the mouse of the user is by then, so nothing is chosen in it
+        for (id, why) in [("unsure", UNCONFIRMED), ("unsure-zero", UNCONFIRMED), ("unsure-hand", TAKEN_UNCONFIRMED)] {
+            let nexts = [json!({ "type": "click", "x": 110, "y": 120 }), json!({ "type": "key", "key": "Down" }), json!({ "type": "key", "key": "Return" })];
+            for (i, next) in nexts.into_iter().enumerate() {
+                let (sock, seen) = fake_comp_showing(&format!("{id}-right-{i}"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+                let shared = acting(&sock);
+                shared.lock().await.looked = Some(id.into());
+                let right = json!({ "type": "click", "x": 100, "y": 100, "button": "right" });
+                let report = as_task(&shared, crate::actions::run_steps(&shared, &[right, next], None, Some("global"), Actor::Agent, None)).await;
+                assert_eq!((report.error.as_deref(), &report.fates[..], inputs(&seen)), (Some(why), &[Fate::Unknown][..], 1), "{id}, {i}: {report:?}");
+                assert_eq!(sent(&seen)[0]["ops"][0]["button"], "right", "{id}, {i}");
+                assert!(report.done.is_empty(), "{id}, {i}");
+            }
+        }
         // the lease is good for what comes next
         for (id, why) in [("unsure", UNCONFIRMED), ("unsure-new", NEW)] {
             let (sock, seen) = fake_comp_showing(&format!("{id}-lease"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
@@ -12391,6 +12468,36 @@ pub(crate) mod tests {
             assert!(said.starts_with("scrolled down ") && said.ends_with(ends), "{id}: {said}");
             assert_eq!((in_plain_words(&said), proof::fate_of_failure(&said, true), inputs(&seen)), (words, Fate::Unknown, 2), "{id}");
         }
+    }
+
+    /// F88: a program of X11 is not asked, so its scroll comes back as not confirmed. A click does too, always, and
+    /// that says nothing.
+    #[tokio::test]
+    async fn a_scroll_that_nobody_measured_or_confirmed_is_told_so_and_a_click_is_not() {
+        for (id, line) in [
+            ("not-said", "scrolled down some way".to_string()),
+            ("settled-yes", "scrolled down some way".to_string()),
+            ("settled-no", format!("scrolled down some way, {}", crate::glide::NOT_CONFIRMED_AT_ALL)),
+        ] {
+            let (sock, seen) = fake_comp_showing(&format!("{id}-scroll"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            let reach = crate::glide::Reach::By { dx: 0.0, dy: 120.0 };
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), &Pinned::anywhere(id), reach, crate::glide::Pace::default()).await;
+            assert_eq!(said, Ok(line.clone()), "{id}");
+            assert!(inputs(&seen) > 1, "{id}");
+            assert_eq!(super::told(&line, true, ""), "rolei para baixo, mas não deu para medir se a página andou", "{id}");
+        }
+        let mut clicks = Vec::new();
+        for id in ["not-said", "settled-no"] {
+            let (sock, _seen) = fake_comp_showing(&format!("{id}-click"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.looked = Some(id.into());
+            let click = json!({ "type": "click", "x": 100, "y": 100 });
+            let report = as_task(&shared, crate::actions::run_steps(&shared, &[click], None, Some("global"), Actor::Agent, None)).await;
+            clicks.push((report.error, report.done, report.fates));
+        }
+        assert_eq!(clicks[0], clicks[1]);
+        assert!(clicks[0].0.is_none(), "{clicks:?}");
     }
 
     #[tokio::test]
@@ -18560,6 +18667,16 @@ sys.stdin.read()
             assert_eq!((turn.ok, turn.asked.len()), (true, 3), "{}", turn.answer);
         }
 
+        /// The model without tools gets no other turn after a right click that the app did not confirm.
+        #[tokio::test]
+        async fn a_right_click_in_doubt_ends_the_request() {
+            let right = r#"{"ops":[{"type":"click","x":5,"y":5,"button":"right"}],"continue_loop":true}"#;
+            let entry = r#"{"ops":[{"type":"click","x":9,"y":9}]}"#;
+            let doubt = Report { fates: vec![Fate::Unknown], ..failed(UNCONFIRMED) };
+            let turn = run("right-doubt", &[right, entry, entry], vec![doubt]).await;
+            assert_eq!((turn.ok, turn.asked.len(), turn.inputs), (false, 1, 0), "{}", turn.answer);
+        }
+
         #[tokio::test]
         async fn nothing_done_is_never_ok() {
             // R-D7 B5
@@ -18674,6 +18791,19 @@ sys.stdin.read()
             let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 1));
             assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
+            // a click of the same plan went out before it: what was done is told, and not done again
+            let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","target":"o botão Enviar"}]}"#;
+            let half = Report { done: vec!["clicked \"Abrir\"".into()], fates: vec![Fate::Ran, Fate::Refused], ..failed(&refused(limit)) };
+            let turn = run("aim-after-click", &[two; 3], vec![half]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h. O que já fiz: cliquei"), "{}", turn.answer);
+            assert!(turn.answer.ends_with(". Confira na tela e peça só o que falta."), "{}", turn.answer);
+            // nobody knows whether that click arrived: to look at the screen is said once all the same
+            let half = Report { done: vec!["clicked \"Abrir\"".into()], fates: vec![Fate::Unknown, Fate::Refused], ..failed(&refused(limit)) };
+            let turn = run("aim-after-doubt", &[two; 3], vec![half]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui confirmar isto: ") && turn.answer.ends_with(". Confira na tela e peça só o que falta."), "{}", turn.answer);
+            assert_eq!(turn.answer.matches("Confira na tela").count(), 1, "{}", turn.answer);
         }
 
         /// Something went out already: asked for again from the start, it would go out twice.

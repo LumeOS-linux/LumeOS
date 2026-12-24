@@ -3991,7 +3991,7 @@ async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, esca
             return Ok(Pinned::anywhere(&owner.id));
         }
         if Instant::now() >= deadline {
-            return Err(held_by_a_menu(&mut *shared.lock().await, Some(&kept.window.id)).unwrap_or(FRONT_CHANGED).into());
+            return Err(held_by_a_menu(&mut *shared.lock().await, Some(&kept.window.id), epoch).unwrap_or(FRONT_CHANGED).into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -4190,6 +4190,7 @@ async fn steps_now(
     // leaves the keyboard where it was, so the step after it is for the window that was seen as well.
     let gives_the_keyboard = |step: &&Step| matches!(step, Step::Click { .. }) || matches!(step, Step::Type { at, .. } if !at.is_empty());
     if began.is_none() && steps.iter().take_while(|step| !gives_the_keyboard(step)).any(names_no_place) {
+        let epoch = task_gen(shared).await;
         let mut st = shared.lock().await;
         // The windows of the screen that goes with the answer.
         let front = focused_window(&wm).map(Pinned::at);
@@ -4200,7 +4201,7 @@ async fn steps_now(
         } else if front.is_none() || front.as_ref().is_some_and(|w| Some(&w.id) != st.looked.as_ref()) {
             // It gets the screen of now with the answer.
             let seen = st.last_seen().map(String::from);
-            let why = if front.is_none() { held_by_a_menu(&mut st, seen.as_deref()) } else { None };
+            let why = if front.is_none() { held_by_a_menu(&mut st, seen.as_deref(), epoch) } else { None };
             let why = why.filter(|why| *why != FRONT_CHANGED).unwrap_or(LOOK_AGAIN);
             st.shows(Some(before.window_id.clone()));
             // Turned down is a try as well: a model that asks for the same for ever has an end here too.
@@ -4815,7 +4816,8 @@ async fn run_step(
                 // A menu has the keyboard, or nobody has it: as with a key, the model looks again.
                 // Where a click may have opened a window, `want` names none, and a menu of the one it was in is still its own.
                 let of = after.as_ref().map(|after| after.window.id.as_str()).or(want.as_ref().map(|w| w.id.as_str()));
-                let why = held_by_a_menu(&mut *shared.lock().await, of);
+                let epoch = task_gen(shared).await;
+                let why = held_by_a_menu(&mut *shared.lock().await, of, epoch);
                 return Err(why.unwrap_or(if after.is_some() { FRONT_CHANGED } else { NO_FRONT }).into());
             };
             if want.is_some_and(|want| want.id != window.id) {

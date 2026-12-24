@@ -156,6 +156,8 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
         // nobody waits for nothing
         ("no-menu", vec![none()], vec![escape(), a_click()], vec![true, true], 2),
         ("untold", vec![Some(with_popup(None))], vec![escape(), a_click()], vec![true, true], 2),
+        // a menu that leaves the keyboard to its window (Chrome): what comes next goes there as ever
+        ("keeps-the-keyboard", vec![Some(WmState { popup_window: Some(Some("1".into())), ..with_popup(Some(None)) })], vec![escape(), press(&["Down"])], vec![true, true], 2),
         ("no-escape", vec![open()], vec![vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }], a_click()], vec![true, true], 2),
         // the menu that opens after an Escape that found none is not one that it did not close
         ("opened-later", vec![none(), open()], vec![escape(), a_click()], vec![true, true], 2),

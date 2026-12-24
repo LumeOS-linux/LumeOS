@@ -316,6 +316,9 @@ pub(crate) mod tests {
         for var in &call.env {
             let name = var.split('=').next().unwrap();
             assert!(name == MARK || OURS.contains(&name) || ENVIRONMENT.contains(&name), "the model got {name}");
+            // Nothing of `every_model_uses_keyper_whatever_the_session_says`, also if that list grows.
+            assert!(!var.contains("invented") || name == "ANTHROPIC_AUTH_TOKEN", "the model got {name} of the session");
+            assert!(!var.contains("10.0.0.1"), "the model got {name} of the session");
         }
     }
 
