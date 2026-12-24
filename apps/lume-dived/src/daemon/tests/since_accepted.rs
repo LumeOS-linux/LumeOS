@@ -483,6 +483,44 @@ async fn a_stop_takes_back_the_question_about_a_name() {
     }
 }
 
+/// The request is over once it asks "Qual abro?", and lume-comp tells of Esc only for a turn: it goes on listening for as long as the
+/// question stands, and the next request is not touched.
+#[tokio::test]
+async fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
+    let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-esc-name-{}", std::process::id()));
+    for folder in ["a", "b"] {
+        fs::create_dir_all(home.join("Documents").join(folder)).unwrap();
+        fs::write(home.join("Documents").join(folder).join("ata.pdf"), "%PDF").unwrap();
+    }
+    HOME.set(Some(home.clone()));
+    let (shared, _, _) = strict("esc-and-name").await;
+    let mut events = shared.lock().await.events_tx.subscribe();
+    let mut ends = async |prompt: &str| {
+        let taken = asked(Accepted::now(), shared.lock().await.stops, Beside::default());
+        assert!(REQUEST.scope(Arc::clone(&taken), start_prompt_turn(&shared, prompt.into(), None, None)).await.ok);
+        (taken.turn().unwrap(), finished(&mut events).await.1)
+    };
+    // The search has 300 ms, and the machine of the tests may be busy.
+    let mut said = (0, String::new());
+    for _ in 0..20 {
+        said = ends("abre ata.pdf").await;
+        if said.1.contains("Qual abro?") {
+            break;
+        }
+    }
+    assert!(said.1.contains("Qual abro?"), "{said:?}");
+    let heard = async || shared.lock().await.ear.as_ref().map(|ear| ear.turn.number);
+    assert_eq!((heard().await, shared.lock().await.turn_open), (Some(said.0), false), "somebody listens");
+    on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, Some(said.0));
+    assert!(shared.lock().await.name_asked.take(Instant::now()).is_none());
+    assert_eq!(heard().await, None);
+    // and without a question nobody does
+    assert!(ends("abre nada.pdf").await.1.contains("nada.pdf"));
+    assert_eq!(heard().await, None);
+    HOME.set(None);
+    let _ = fs::remove_dir_all(home);
+}
+
 /// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.
 #[tokio::test]
 async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {

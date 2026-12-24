@@ -284,6 +284,11 @@ impl NameAsked {
         *self = Self(Some((now, Waiting(shown))), Some(other));
     }
 
+    /// How long the user may still answer.
+    pub(crate) fn until(&self) -> Option<Instant> {
+        self.0.as_ref().map(|(at, _)| *at + Self::LASTS)
+    }
+
     /// The request of before, when `said` answers that it was for the menu or the program, and for no file, see [`picked`].
     pub(crate) fn other(&mut self, said: &str, now: Instant) -> Option<String> {
         let Other(request, last) = self.1.take()?;
