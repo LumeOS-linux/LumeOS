@@ -394,6 +394,16 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .into()
     };
 
+    // The new look's card under the pointer, where it has buttons on it.
+    let buttons = color.is_some() || is_shot || !btn_actions.is_empty();
+    let hot = o.hovered && o.hover_veil;
+    let (hot_card, keys) = if kit::nevoa() && hot && buttons {
+        let (card, keys) = nevoa::pointed_with_buttons(look);
+        (Some(card), keys)
+    } else {
+        (None, *look)
+    };
+
     // ===== ZONE 4: Optional compact bottom action strip =====
     let footer_el: Option<Element<'a, M>> = if let Some((hex, (r, g, b))) = color {
         let rgb = color_rgb(r, g, b);
@@ -401,19 +411,19 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let btns = vec![
             footer_pill_button(
                 if o.color_copied == Some("HEX") { "Copied ✓" } else { "HEX" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("HEX") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HEX", hex)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("RGB") { "Copied ✓" } else { "RGB" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("RGB") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("RGB", rgb)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("HSL") { "Copied ✓" } else { "HSL" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("HSL") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HSL", hsl)),
             ),
@@ -422,20 +432,20 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     } else if is_shot {
         let mut btns: Vec<Element<'a, M>> = vec![footer_pill_button(
             "Open".to_string(),
-            look,
+            &keys,
             ActionTone::Primary,
             m.shot.as_deref().map(|f| f("open")),
         )];
         if n.shot_saved() {
             btns.push(footer_pill_button(
                 "Folder".to_string(),
-                look,
+                &keys,
                 ActionTone::Neutral,
                 m.shot.as_deref().map(|f| f("folder")),
             ));
             btns.push(footer_pill_button(
                 "Trash".to_string(),
-                look,
+                &keys,
                 ActionTone::Danger,
                 m.shot.as_deref().map(|f| f("trash")),
             ));
@@ -458,7 +468,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
                 let label = if kit::nevoa() { nevoa::short(label, o.card_w, shown) } else { (*label).to_string() };
                 footer_pill_button(
                     label,
-                    look,
+                    &keys,
                     tone,
                     m.invoke.as_deref().map(|f| f((*key).to_string())),
                 )
@@ -476,11 +486,12 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     if kit::nevoa() {
         let press = if slot_count { m.slot.unwrap_or(m.activate) } else { m.activate };
-        let hot = o.hovered && o.hover_veil;
+        // One that is `hot` already is drawn as it is.
+        let (sheet, hot) = hot_card.as_ref().map_or((look, hot), |card| (card, false));
         let card = if o.loose {
-            nevoa::loose(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+            nevoa::loose(sheet, card_body, nevoa::card_radius(), Length::Fill, hot)
         } else {
-            nevoa::card(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+            nevoa::card(sheet, card_body, nevoa::card_radius(), Length::Fill, hot)
         };
         return with_close(card, look, o.hovered, press, m.dismiss, m.enter, m.exit);
     }
