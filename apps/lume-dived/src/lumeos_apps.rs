@@ -478,6 +478,8 @@ struct Opens {
     settles: bool,
     /// The last click of the Dive there was the one on that file.
     clicked: bool,
+    /// Nobody said that it is a file: neither the user, nor its ending, nor the word itself. A click in the text ends the wait.
+    unsure: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -875,6 +877,12 @@ impl Typed {
         self.back.as_ref().is_some_and(|back| back.of == name_of(title) && !(back.saves && is_unsaved(title)))
     }
 
+    /// Whether `op` clicks in the text, by the words of the model, where the file that is waited for may be none.
+    fn lets_go(&self, op: &DiveInputOp) -> bool {
+        let clicks = matches!(op, DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. }) && is_a_place_of_the_text(&self.said);
+        clicks && self.opens.as_ref().is_some_and(|opens| opens.unsure)
+    }
+
     /// What `op` is to bring to the front of the editor, pressed where the keyboard is `at`, and maybe `in_a_list` of files.
     fn awaits(&self, op: &DiveInputOp, at: Keyboard, title: &str, in_a_list: bool) -> Option<Awaited> {
         let (said, was) = (&self.said, name_of(title));
@@ -922,6 +930,7 @@ impl Typed {
         ops.iter().all(|op| {
             // The words that find the file in the list of the recent ones.
             let looks = keyboard == Keyboard::Recent && (matches!(op, DiveInputOp::TypeText { .. }) || Combo::of(op).is_some_and(|c| c.plain()));
+            waits &= !self.lets_go(op);
             let fine = !waits || looks || !touches(op, &self.said);
             waits |= self.awaits(op, keyboard, title, false).is_some_and(|what| what != Awaited::Maybe);
             keyboard = keyboard.after(op, &self.said);
@@ -962,7 +971,7 @@ impl Typed {
             return self;
         }
         let what = Awaited::Named(if new { vec!["Untitled".into()] } else { names });
-        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false, clicked: false };
+        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false, clicked: false, unsure: false };
         let same = !new && there.iter().any(|title| opens.is_there(title));
         self.opens = Some(Opens { doubt: same && !reads, settles: same && reads, ..opens });
         self
@@ -1053,16 +1062,17 @@ impl Typed {
         // What was to come is there: from here on the user, or the request, may go to another.
         let mut opens = self.opens.clone().filter(|opens| opens.doubt || opens.what == Awaited::Maybe || !opens.is_there(&front.title) || opens.settling(&front.title).is_some());
         for (n, op) in ops.iter().enumerate() {
-            if clicks(op) && let Some(opens) = &mut opens {
-                opens.clicked = false;
-            }
+            opens = opens.filter(|_| !self.lets_go(op)).map(|opens| Opens { clicked: opens.clicked && !clicks(op), ..opens });
             if let Some(what) = self.awaits(op, at(from, &ops[..n]), &front.title, is_in_the_sidebar(front, &ops[..=n])) {
                 // A click on that same name proves nothing more.
                 let doubted = opens.as_ref().is_some_and(|opens| opens.doubt && opens.is_there(&front.title));
-                let settles = opens.is_some_and(|opens| opens.settling(&front.title).is_some());
-                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false, clicked: false };
+                let settles = opens.as_ref().is_some_and(|opens| opens.settling(&front.title).is_some());
+                // One that is sure and did not come is still waited for after a click on another that is not.
+                let sure = opens.is_some_and(|opens| !opens.unsure && opens.what != Awaited::Maybe && !opens.is_there(&front.title));
+                let unsure = matches!(what, Awaited::Said(_)) && !sure && !says_a_file(&self.said) && !is_a_file_of_the_request(&self.asked, &self.said);
+                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false, clicked: false, unsure: false };
                 let same = now.is_there(&front.title);
-                opens = Some(Opens { doubt: doubted && same, settles: settles && same, clicked: clicks(op), ..now });
+                opens = Some(Opens { doubt: doubted && same, settles: settles && same, clicked: clicks(op), unsure, ..now });
             }
         }
         // Nothing that began or ended in a field is a piece of the text.
@@ -2450,6 +2460,15 @@ mod tests {
         for (there, clicks) in lists {
             let then = |title: &str| run_for("abre o leia-me e escreve oi", &[clicks, &[(title, "", &oi[..])]].concat());
             assert_eq!((then(NOTES), then(there)), (Err(NOT_OPEN), Ok(())), "{there}: {}", clicks.last().unwrap().1);
+        }
+        // A click in the text ends the wait for one that nobody called a file, and no other.
+        for (said, goes) in [("README", Ok(())), ("README na lateral", Ok(())), ("dados.csv", Err(NOT_OPEN)), ("o arquivo dados", Err(NOT_OPEN)), ("leia-me", Err(NOT_OPEN))] {
+            let run = |batches: &[(&str, &str, &[DiveInputOp])]| run_for("abre o leia-me e escreve oi", batches);
+            for text in ["o texto", "a palavra erro", "o final do texto", "a área vazia"] {
+                assert_eq!(run(&[(NOTES, said, &side), (NOTES, text, &page), (NOTES, "", &oi)]), goes, "{said}, {text}");
+                assert_eq!(run(&[(NOTES, said, &side), (NOTES, text, &[page[0].clone(), oi[0].clone()])]), goes, "{said}, {text}: in one batch");
+            }
+            assert_eq!(run(&[(NOTES, "dados.csv", &side), (NOTES, said, &side), (NOTES, "o texto", &page), (NOTES, "", &oi)]), Err(NOT_OPEN), "{said}: the first one did not come either");
         }
         // With another click in between nobody knows where the keyboard is, and a button that is not known brings no file.
         assert_eq!(run_for("escreve oi", &[(NOTES, "README", &side), ("README", "três pontos", &page), ("README", "", &oi)]), Err(WHICH_FIELD));
