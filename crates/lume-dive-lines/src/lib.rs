@@ -14,6 +14,7 @@ pub mod mapping;
 pub mod pyclass;
 mod reader;
 mod scan;
+pub mod scene;
 pub mod text;
 
 pub use reader::{Act, Bad, Button, Ending, Line, Read, Reader};
