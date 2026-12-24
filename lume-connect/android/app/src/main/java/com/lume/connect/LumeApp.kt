@@ -8,6 +8,7 @@ import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
 import com.lume.connect.inuse.InUse
+import com.lume.connect.inuse.Use
 import com.lume.connect.pair.PairFormat
 import com.lume.connect.pair.PairRecord
 import com.lume.connect.remote.UniversalLink
@@ -19,11 +20,14 @@ import com.lume.connect.widget.LumeConnectWidgets
 import com.lume.routines.PrivilegedShell
 import com.lume.routines.RoutinesHost
 import com.lume.routines.RoutinesRuntime
+import com.lume.routines.automation.Holder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class LumeApp : Application(), RoutinesHost {
@@ -74,7 +78,10 @@ class LumeApp : Application(), RoutinesHost {
         universal = UniversalLink(this, settings, shizukuManager)
         connectionManager = LumeConnectionManager(this, settings, shizukuManager, universal)
         inUse = InUse(this).also { it.start(appScope, universal, connectionManager) }
-        routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
+        routines = RoutinesRuntime(
+            this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell,
+            inUse.now.map { uses -> uses.map(::holder).toSet() }.stateIn(appScope, SharingStarted.Eagerly, emptySet()),
+        )
         routinesWire = RoutinesWire(
             routines.board, System.currentTimeMillis(),
             hasKey = { PairRecord.of(this).forUse(PairFormat.Use.EXEC) != null },
@@ -130,6 +137,12 @@ class LumeApp : Application(), RoutinesHost {
         const val CHANNEL_IN_USE = "lume_in_use"
         const val CHANNEL_ASK = "lume_ask"
     }
+}
+
+private fun holder(use: Use): Holder = when (use) {
+    Use.UNIVERSAL -> Holder.UNIVERSAL
+    Use.SIDECAR -> Holder.SIDECAR
+    Use.MIRROR -> Holder.MIRROR
 }
 
 private class ShizukuShell(private val shizuku: ShizukuManager) : PrivilegedShell {
