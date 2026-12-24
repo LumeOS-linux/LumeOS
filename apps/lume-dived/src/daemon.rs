@@ -10781,6 +10781,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_session_is_not_ended_by_the_model_nor_by_a_shortcut() {
+        let leave = lume_wm::WmAction::EndSession;
+        for (name, action) in [("window", Action::Window(&leave)), ("shortcut", Action::Shortcut(&leave))] {
+            let (sock, seen) = fake_comp(&format!("act-leaves-{name}"), "ok");
+            let shared = acting(&sock);
+            let said = Brake::admit(&shared, &action).await.unwrap_err();
+            assert!(said.contains("the Dive only focuses"), "{name}: {said}");
+            let acted = asked_to_act(&seen);
+            assert!(acted.is_empty() && shared.lock().await.lease.is_none(), "{name}: not even the controls: {acted:?}");
+            // The same door lets through what a shortcut may do.
+            let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+            assert!(Brake::admit(&shared, &Action::Shortcut(&close)).await.is_ok(), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_off_dive_does_nothing_whatever_the_way() {
         use lume_wm::WmAction as A;
         let (sock, seen) = fake_comp("all-off", "ok");
@@ -15705,6 +15721,10 @@ sys.stdin.read()
         assert!(!is_allowed_window_action(&exec));
         assert!(!is_allowed_window_action(&A::SetBlur { enabled: true }));
         assert!(!is_allowed_window_action(&A::SetOutputs { outputs: vec![] }));
+        // Everything that is not saved goes with the session.
+        let leave: A = serde_json::from_value(json!({ "type": "end_session" })).unwrap();
+        assert_eq!(leave, A::EndSession);
+        assert!(!is_allowed_window_action(&leave));
         for ok in [
             A::FocusWindow { id: "1".into() },
             A::CloseWindow { id: "1".into() },
