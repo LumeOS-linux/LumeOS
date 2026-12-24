@@ -5925,6 +5925,8 @@ pub(crate) mod tests {
             Failed,
             /// It never answers.
             Nothing,
+            /// It did not go out after all: only the pointer came.
+            Refused,
         }
 
         struct Desk {
@@ -6151,9 +6153,15 @@ pub(crate) mod tests {
                                 Some("dive_input") => {
                                     let mut desk = desk.lock().unwrap();
                                     let ops = req["ops"].as_array().unwrap();
-                                    ops.iter().for_each(|op| desk.take(op));
                                     let presses = ops.iter().any(|op| op["type"] == "pointer_click" || op["keys"] == json!(["Return"]));
+                                    let turned_down = presses && desk.tells == Tells::Refused;
+                                    if turned_down {
+                                        desk.sent.extend(ops.iter().cloned());
+                                    } else {
+                                        ops.iter().for_each(|op| desk.take(op));
+                                    }
                                     match desk.refuses {
+                                        None if turned_down => json!({ "ok": false, "error": "refused: not now", "ops_done": 0, "typed": 0 }),
                                         None if presses && desk.tells == Tells::Nothing => continue,
                                         None if presses && desk.tells == Tells::Failed => json!({ "ok": false, "error": "something went wrong" }),
                                         Some(why) => json!({ "ok": false, "error": why, "ops_done": 0, "typed": 0 }),
@@ -9476,16 +9484,25 @@ pub(crate) mod tests {
                 });
             }
 
-            /// The order to send comes back with what lume-comp turned down: the same step goes out later, and nobody is asked.
+            /// The order to send comes back with the click that lume-comp turned down. The pointer had gone there, so the same step on
+            /// the same screen is held back all the same; once the screen is another one it goes, and nobody is asked.
             #[test]
             fn a_quick_order_to_send_is_there_again_when_nothing_went_out() {
                 on("asked::a_quick_order_to_send_is_there_again_when_nothing_went_out", chat(1, "oi"), async |shared, desk| {
                     let mut hud = hud(&shared).await;
                     shared.lock().await.asked = "manda oi no chat".into();
-                    desk.lock().unwrap().refuses = Some("refused: not now");
-                    assert!(clicks(&shared, "Enviar").await.error.is_some_and(|error| error.contains("not now")));
-                    desk.lock().unwrap().refuses = None;
+                    desk.lock().unwrap().tells = Tells::Refused;
+                    let error = clicks(&shared, "Enviar").await.error.unwrap();
+                    assert!(error.contains("refused: not now"), "{error}");
+                    let kinds: Vec<Value> = desk.lock().unwrap().sent.iter().map(|op| op["type"].clone()).collect();
+                    assert_eq!(kinds, ["pointer_move_abs", "pointer_click"], "it was the click that was turned down");
+                    assert_eq!(shared.lock().await.turn_guard.told, Vec::<String>::new(), "the order is there again");
+                    desk.lock().unwrap().tells = Tells::Done;
                     later(&shared).await;
+                    let again = clicks(&shared, "Enviar").await.error.unwrap();
+                    assert!(again.starts_with(FAILED_BEFORE), "{again}");
+                    desk.lock().unwrap().widgets.push(widget("Ajuda", BUTTON, ""));
+                    scene_now(&shared).await;
                     assert_eq!(clicks(&shared, "Enviar").await.error, None);
                     assert_eq!(desk.lock().unwrap().acted, ["clicked Enviar"]);
                     assert!(hud.none_came(), "nobody was asked");
