@@ -139,8 +139,13 @@ pub(crate) async fn neon_login(spent: Option<&str>) -> Result<crate::neon::Login
     }
     #[cfg(not(test))]
     {
-        let file = lume_dive_core::paths::config_path().with_file_name("dive-neon-login.json");
-        crate::neon::login(crate::keyper::ADDRESS, keyper_key().map_err(|why| why.error().to_string()), &file, spent).await
+        let dir = lume_dive_core::paths::config_path().with_file_name("dive-neon");
+        let key = match keyper_key() {
+            Ok(key) => Some(key),
+            Err(NoKey::Missing) => None,
+            Err(why) => return Err(why.error().into()),
+        };
+        crate::neon::login(crate::keyper::ADDRESS, key, &dir, spent).await
     }
 }
 

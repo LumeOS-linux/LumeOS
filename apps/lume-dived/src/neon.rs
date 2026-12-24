@@ -44,6 +44,7 @@ pub const NO_ROOM: &str = "no account of Google has room now";
 pub const NO_LEASE: &str = "Keyper gave no account of Google";
 pub const NO_FILE: &str = "Keyper lends no account of Google, and there is no login in its place";
 pub const UNSAFE_FILE: &str = "the login of Google is not in a file that only the user can reach";
+pub const IN_USE: &str = "another process has the login of Google";
 pub const BAD_LOGIN: &str = "Google did not take the account";
 pub const BROKE: &str = "Neon ended before its answer";
 pub const TURNED_DOWN: &str = "Neon turned the question down";
@@ -51,7 +52,7 @@ pub const OTHER_MODEL: &str = "only models of Gemini run here";
 
 /// The same for the user. None of what the program wrote is repeated.
 pub fn in_words(error: &str) -> Option<&'static str> {
-    const SAID: [(&str, &str); 13] = [
+    const SAID: [(&str, &str); 14] = [
         (NOT_CHOSEN, "o Gemini Neon está desligado nos ajustes"),
         (NOT_HERE, "o Gemini Neon não ligou: por enquanto ele só roda numa máquina virtual de teste"),
         (NO_BOX, "o Gemini Neon não ligou: a caixa que o prende não subiu"),
@@ -61,6 +62,7 @@ pub fn in_words(error: &str) -> Option<&'static str> {
         (NO_LEASE, "o Keyper não emprestou uma conta do Google"),
         (NO_FILE, "o Keyper não emprestou uma conta do Google, e não há um login posto no lugar"),
         (UNSAFE_FILE, "o login do Google não serve: o arquivo tem de ser só seu, com permissão 0600"),
+        (IN_USE, "outro programa está usando o login do Google agora. Tente de novo"),
         (BAD_LOGIN, "o Google recusou a conta emprestada pelo Keyper"),
         (BROKE, "o Gemini Neon parou antes de responder. Peça de novo"),
         (TURNED_DOWN, "o Gemini Neon não conseguiu responder"),
@@ -69,11 +71,13 @@ pub fn in_words(error: &str) -> Option<&'static str> {
     SAID.iter().find(|(said, _)| *said == error).map(|(_, words)| *words)
 }
 
-/// Whether this is a machine that is thrown away: by its name, and by a file that the Dive never writes.
+/// Whether this is a machine that is thrown away: by its name, and by a file that the Dive never writes. One of them has a name of
+/// its own, and is known by that whole name.
 pub fn place(mark: &Path, machine: &str) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let is_ours = std::fs::symlink_metadata(mark).is_ok_and(|m| m.is_file() && [0, crate::daemon::current_uid()].contains(&m.uid()) && m.mode() & 0o022 == 0);
-    if is_ours && machine.trim().starts_with("lumeos-") { Ok(()) } else { Err(NOT_HERE.into()) }
+    let machine = machine.trim();
+    if is_ours && (machine.starts_with("lumeos-") || machine == "dive-brincar") { Ok(()) } else { Err(NOT_HERE.into()) }
 }
 
 /// Everything that has to be so before a process, a key or a login is touched.
@@ -87,11 +91,12 @@ fn may_run(config: &DiveConfig, model: &str) -> Result<(), String> {
     crate::session::neon_place()
 }
 
-/// An account that was lent. Printed, it says only that it is there.
-#[derive(Clone)]
+/// An account that was lent, or put here. Printed, it says only that it is there.
 pub struct Login {
     id: String,
     text: String,
+    /// Where it goes back to when `agy` renews it.
+    kept: Option<Kept>,
 }
 
 impl fmt::Debug for Login {
@@ -120,51 +125,112 @@ pub async fn lease(address: &str, key: &Key, spent: Option<&str>) -> Result<Logi
         return Err(NO_ROOM.into());
     }
     let word = |name: &str| lent["account"][name].as_str().filter(|text| !text.is_empty() && text.len() < 65_536).map(String::from);
-    word("id").zip(word("tokenJson")).map(|(id, text)| Login { id, text }).ok_or_else(|| NO_LEASE.into())
+    word("id").zip(word("tokenJson")).map(|(id, text)| Login { id, text, kept: None }).ok_or_else(|| NO_LEASE.into())
 }
 
 /// The account of a login that was put here by hand.
 const BY_HAND: &str = "by hand";
 
-/// The login that was put in a file by hand: what `agy` writes in its own, as it is. The same rules as for the key of Keyper,
-/// and nothing of it is ever told.
-pub fn kept(path: &Path) -> Result<Login, String> {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-    let found = std::fs::symlink_metadata(path).map_err(|_| NO_FILE)?;
-    // Looked at before it is opened: a pipe would keep the Dive waiting.
-    if !found.is_file() {
-        return Err(UNSAFE_FILE.into());
-    }
-    let file = std::fs::File::open(path).map_err(|_| UNSAFE_FILE)?;
-    let open = file.metadata().map_err(|_| UNSAFE_FILE)?;
-    let same = (open.dev(), open.ino()) == (found.dev(), found.ino());
-    if !same || open.mode() & 0o7777 != 0o600 || open.uid() != crate::daemon::current_uid() {
-        return Err(UNSAFE_FILE.into());
+/// The name that `agy` gives to its login.
+const LOGIN_FILE: &str = "antigravity-oauth-token";
+const LONGEST_LOGIN: usize = 65_536;
+
+/// The text of a file of the user in this very folder. No link is followed, of the folder either: a box may have written there.
+fn text_in(dir: &Path, name: &str, private: bool) -> Result<String, &'static str> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_arch = "aarch64")]
+    const FLAGS: (i32, i32) = (0o140_000, 0o104_000);
+    // O_DIRECTORY and O_NOFOLLOW; O_NOFOLLOW and O_NONBLOCK, for a pipe would keep the Dive waiting.
+    #[cfg(not(target_arch = "aarch64"))]
+    const FLAGS: (i32, i32) = (0o600_000, 0o404_000);
+    let why = |err: std::io::Error| if err.kind() == ErrorKind::NotFound { NO_FILE } else { UNSAFE_FILE };
+    let folder = std::fs::OpenOptions::new().read(true).custom_flags(FLAGS.0).open(dir).map_err(why)?;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(FLAGS.1).open(format!("/proc/self/fd/{}/{name}", folder.as_raw_fd())).map_err(why)?;
+    let us = crate::daemon::current_uid();
+    let (about, around) = (file.metadata().map_err(why)?, folder.metadata().map_err(why)?);
+    let ours = about.is_file() && about.uid() == us && about.nlink() == 1;
+    if !ours || private && (about.mode() & 0o7777 != 0o600 || around.uid() != us || around.mode() & 0o022 != 0) {
+        return Err(UNSAFE_FILE);
     }
     let mut text = String::new();
-    file.take(65_536).read_to_string(&mut text).map_err(|_| BAD_LOGIN)?;
-    let sound = text.len() < 65_536 && serde_json::from_str::<serde_json::Map<String, Value>>(&text).is_ok_and(|login| !login.is_empty());
-    if sound { Ok(Login { id: BY_HAND.into(), text }) } else { Err(BAD_LOGIN.into()) }
+    file.take(LONGEST_LOGIN as u64).read_to_string(&mut text).map_err(|_| BAD_LOGIN)?;
+    let sound = text.len() < LONGEST_LOGIN && serde_json::from_str::<serde_json::Map<String, Value>>(&text).is_ok_and(|login| !login.is_empty());
+    if sound { Ok(text) } else { Err(BAD_LOGIN) }
 }
 
-/// An account that Keyper lends, and only when it lends none the one of the file. One without room is not that: then it does lend.
-pub async fn login(address: &str, key: Result<Key, String>, file: &Path, spent: Option<&str>) -> Result<Login, String> {
-    let lent = match key {
-        Ok(key) => lease(address, &key, spent.filter(|id| *id != BY_HAND)).await,
-        Err(_) => Err(NO_LEASE.into()),
-    };
-    match lent {
-        Err(err) if [SHARING_OFF, NO_LEASE].contains(&err.as_str()) => kept(file),
-        lent => lent,
+/// Where a login put by hand is. While this is held no other process takes it.
+struct Kept {
+    dir: PathBuf,
+    /// What is in the file, as far as this process knows.
+    text: std::sync::Mutex<String>,
+    _lock: std::fs::File,
+}
+
+impl Kept {
+    /// Puts back what `agy` renewed in `home`. Anything that is not a login leaves the old one, and so does a new one that somebody
+    /// put there meanwhile.
+    fn renew(&self, home: &Path) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut had = self.text.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(new) = text_in(&home.join("antigravity-cli"), LOGIN_FILE, false) else { return };
+        if new == *had || text_in(&self.dir, LOGIN_FILE, true).as_deref() != Ok(had.as_str()) {
+            return;
+        }
+        let beside = self.dir.join(".new");
+        let _ = std::fs::remove_file(&beside);
+        let put = || -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside)?;
+            file.write_all(new.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&beside, self.dir.join(LOGIN_FILE))
+        };
+        if put().is_ok() {
+            *had = new;
+        } else {
+            let _ = std::fs::remove_file(&beside);
+            log::warn!("lume-dived: the login of Neon was renewed and could not be put back");
+        }
     }
+}
+
+/// The login that was put in a folder by hand, in the file that `agy` writes. Nothing of it is ever told.
+fn kept(dir: &Path) -> Result<Login, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Read first: no lock is written where there is no login, nor beside one that others may reach.
+    text_in(dir, LOGIN_FILE, true)?;
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(dir.join("lock")).map_err(|_| UNSAFE_FILE)?;
+    lock.try_lock().map_err(|_| IN_USE)?;
+    // Whoever had it may have renewed it.
+    let text = text_in(dir, LOGIN_FILE, true)?;
+    Ok(Login { id: BY_HAND.into(), text: text.clone(), kept: Some(Kept { dir: dir.into(), text: text.into(), _lock: lock }) })
+}
+
+/// An account that Keyper lends. Only when it lends to nobody, or there is no key for it, the one of the folder is looked at.
+pub async fn login(address: &str, key: Option<Key>, dir: &Path, spent: Option<&str>) -> Result<Login, String> {
+    if let Some(key) = key {
+        let lent = lease(address, &key, spent.filter(|id| *id != BY_HAND)).await;
+        if lent.as_ref().err().is_none_or(|err| err != SHARING_OFF) {
+            return lent;
+        }
+    }
+    // The one before may still be ending.
+    for _ in 0..10 {
+        match kept(dir) {
+            Err(err) if err == IN_USE => tokio::time::sleep(Duration::from_millis(100)).await,
+            done => return done,
+        }
+    }
+    Err(IN_USE.into())
 }
 
 /// The home of one box, in memory. It goes away with it.
-struct Home(PathBuf);
+struct Home(PathBuf, Option<Kept>);
 
 impl Home {
-    fn new(login: &Login) -> Result<Self, String> {
+    fn new(login: Login) -> Result<Self, String> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -176,20 +242,27 @@ impl Home {
                 let _ = std::fs::remove_dir_all(old.path());
             }
         }
-        let home = Self(all.join(format!("{ours}{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
+        let home = Self(all.join(format!("{ours}{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))), login.kept);
         let write = |place: &str, text: &str| -> std::io::Result<()> {
             let file = home.0.join(place);
             std::fs::create_dir_all(file.parent().unwrap_or(&home.0))?;
             std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file)?.write_all(text.as_bytes())
         };
-        let made = write("antigravity-cli/antigravity-oauth-token", &login.text).and_then(|()| write("work/.agents/agents/dive.md", AGENT));
+        let made = write(&format!("antigravity-cli/{LOGIN_FILE}"), &login.text).and_then(|()| write("work/.agents/agents/dive.md", AGENT));
         made.map_err(|_| NO_BOX)?;
         Ok(home)
+    }
+
+    fn renew(&self) {
+        if let Some(kept) = &self.1 {
+            kept.renew(&self.0);
+        }
     }
 }
 
 impl Drop for Home {
     fn drop(&mut self) {
+        self.renew();
         // What was in the box was told to end a moment ago, and may still write.
         for _ in 0..5 {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -221,7 +294,7 @@ struct Live {
     bin: String,
     account: String,
     _door: Door,
-    _home: Home,
+    home: Home,
 }
 
 impl Live {
@@ -229,12 +302,13 @@ impl Live {
         may_run(config, model)?;
         let bin = crate::model_cli::neon_bin(config);
         let login = crate::session::neon_login(spent).await?;
-        let home = Home::new(&login)?;
+        let account = login.id.clone();
+        let home = Home::new(login)?;
         let door = Door::open(&home.0).map_err(|_| NO_BOX)?;
         let mut child = crate::model_cli::neon(&bin, &home.0)?.spawn().map_err(|_| NO_BOX)?;
         let stdin = child.stdin.take().ok_or(NO_BOX)?;
         let stdout = child.stdout.take().ok_or(NO_BOX)?;
-        let mut live = Self { child, stdin, lines: BufReader::new(stdout).lines(), asked: 0, session: None, bin, account: login.id, _door: door, _home: home };
+        let mut live = Self { child, stdin, lines: BufReader::new(stdout).lines(), asked: 0, session: None, bin, account, _door: door, home };
         let ready = async {
             let hello = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } });
             // One that says nothing at all never came up.
@@ -304,6 +378,7 @@ impl Live {
         };
         let ends = self.call("session/prompt", json!({ "sessionId": id, "prompt": prompt }), &mut hears).await?;
         spent.read(&json!({ "type": "result" }));
+        self.home.renew();
         if ends["stopReason"] != "end_turn" || answer.trim().is_empty() {
             return Err(TURNED_DOWN.into());
         }
@@ -456,7 +531,7 @@ impl Neon {
             Err(err) => {
                 drop(slot);
                 // Not where the next one would end the same way.
-                if ![NOT_HERE, NO_BOX, SHARING_OFF, NO_LEASE, NO_FILE, UNSAFE_FILE, BAD_LOGIN, NO_ROOM].contains(&err.as_str()) {
+                if ![NOT_HERE, NO_BOX, SHARING_OFF, NO_LEASE, NO_FILE, UNSAFE_FILE, IN_USE, BAD_LOGIN, NO_ROOM].contains(&err.as_str()) {
                     self.warm(config);
                 }
                 Err(err)
@@ -476,7 +551,7 @@ pub(crate) mod tests {
 
     impl Login {
         pub(crate) fn invented() -> Self {
-            Self { id: "conta-1".into(), text: LOGIN.into() }
+            Self { id: "conta-1".into(), text: LOGIN.into(), kept: None }
         }
     }
 
@@ -613,6 +688,10 @@ pub(crate) mod tests {
         assert!(place(&mark, "lumeos-t3").is_err());
         std::fs::write(&mark, "").unwrap();
         std::fs::set_permissions(&mark, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(place(&mark, "dive-brincar\n").is_ok());
+        for other in ["dive-brincar2", "x-dive-brincar", "dive", "lumeos", "my-lumeos-t3"] {
+            assert!(place(&mark, other).is_err(), "{other}");
+        }
         assert!(place(&mark, "lumeos-t3\n").is_ok() && place(&mark, "gr08").is_err() && place(&mark, "").is_err());
         std::os::unix::fs::symlink(&mark, &link).unwrap();
         assert!(place(&link, "lumeos-t3").is_err() && place(&dir, "lumeos-t3").is_err());
@@ -680,43 +759,120 @@ pub(crate) mod tests {
         assert!(lease("http://127.0.0.1:1", &key, None).await.is_err_and(|err| err == NO_LEASE));
     }
 
-    #[test]
-    fn a_login_put_by_hand_is_taken_only_from_a_file_of_the_user_alone() {
-        let dir = std::env::temp_dir().join(format!("lume-dived-neon-kept-{}", std::process::id()));
+    /// A folder with an invented login in it.
+    fn folder(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lume-dived-neon-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (file, link) = (dir.join("login"), dir.join("link"));
-        let text = format!("{{\"token\":\"{LOGIN}\"}}\n");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        put(&dir, text);
+        dir
+    }
+
+    fn put(dir: &Path, text: &str) {
+        std::fs::write(dir.join(LOGIN_FILE), text).unwrap();
+        std::fs::set_permissions(dir.join(LOGIN_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// It, once it is let go of: a process that another test starts at that moment has the lock too, until it runs its program.
+    fn free(dir: &Path) -> Login {
+        for _ in 0..20 {
+            if let Ok(login) = kept(dir) {
+                return login;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("it stays taken");
+    }
+
+    fn token(n: usize) -> String {
+        format!("{{\"token\":\"{LOGIN}-{n}\"}}\n")
+    }
+
+    #[test]
+    fn a_login_put_by_hand_is_taken_only_from_a_file_of_the_user_alone() {
+        let dir = folder("kept", &token(1));
+        let (file, link) = (dir.join(LOGIN_FILE), dir.with_extension("link"));
         let said = |path: &Path| kept(path).map(|_| ()).unwrap_err();
-        let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(said(&file), NO_FILE);
-        std::fs::write(&file, &text).unwrap();
         for open in [0o644, 0o640, 0o660, 0o400, 0o700, 0o604] {
-            mode(open);
-            assert_eq!(said(&file), UNSAFE_FILE, "{open:o}");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(open)).unwrap();
+            assert_eq!(said(&dir), UNSAFE_FILE, "{open:o}");
         }
-        mode(0o600);
-        let login = kept(&file).unwrap();
-        assert_eq!((login.text.as_str(), format!("{login:?}").as_str()), (text.as_str(), "Login"), "as it is, and never told");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert_eq!((said(&link).as_str(), said(&dir).as_str()), (UNSAFE_FILE, UNSAFE_FILE));
-        // The file of another user: nobody but the system can make one here.
-        assert_ne!(kept(Path::new("/etc/passwd")).map(|_| ()), Ok(()));
-        for bad in ["", "{}", "[1]", LOGIN] {
-            std::fs::write(&file, bad).unwrap();
-            assert_eq!(said(&file), BAD_LOGIN);
+        assert!(!dir.join("lock").exists());
+        put(&dir, &token(1));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(said(&dir), UNSAFE_FILE, "others may put one there");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let login = kept(&dir).unwrap();
+        assert_eq!((login.text.clone(), format!("{login:?}")), (token(1), "Login".to_string()), "as it is, and never told");
+        assert_eq!(said(&dir), IN_USE, "one at a time");
+        drop(login);
+        drop(free(&dir));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(said(&link), UNSAFE_FILE);
+        for bad in ["", "{}", "[1]", LOGIN, &format!("{{\"token\":\"{}\"}}", "x".repeat(LONGEST_LOGIN))] {
+            put(&dir, bad);
+            assert_eq!(said(&dir), BAD_LOGIN);
         }
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(said(&dir), NO_FILE);
+        std::os::unix::fs::symlink("/etc/passwd", &file).unwrap();
+        assert_eq!(said(&dir), UNSAFE_FILE);
+        let _ = (std::fs::remove_dir_all(dir), std::fs::remove_file(link));
+    }
+
+    #[test]
+    fn only_a_sound_renewed_login_goes_back() {
+        let dir = folder("back", &token(1));
+        let at = dir.join(LOGIN_FILE);
+        let read = || std::fs::read_to_string(&at).unwrap();
+        let home = Home::new(free(&dir)).unwrap();
+        let inside = home.0.join("antigravity-cli");
+        for bad in ["", "{", "[]", "{}", "words"] {
+            std::fs::write(inside.join(LOGIN_FILE), bad).unwrap();
+            home.renew();
+            assert_eq!(read(), token(1), "{bad}");
+        }
+        // One that is written by its name again, and not in place.
+        std::fs::remove_file(inside.join(LOGIN_FILE)).unwrap();
+        home.renew();
+        assert_eq!(read(), token(1));
+        std::fs::write(inside.join(LOGIN_FILE), token(2)).unwrap();
+        home.renew();
+        assert_eq!((read(), std::fs::metadata(&at).unwrap().permissions().mode() & 0o7777), (token(2), 0o600));
+        // A link of the box leads to nothing out here, be it the file or its folder.
+        let other = folder("other", &token(9));
+        std::fs::remove_file(inside.join(LOGIN_FILE)).unwrap();
+        std::os::unix::fs::symlink(other.join(LOGIN_FILE), inside.join(LOGIN_FILE)).unwrap();
+        home.renew();
+        std::fs::remove_dir_all(&inside).unwrap();
+        std::os::unix::fs::symlink(&other, &inside).unwrap();
+        home.renew();
+        assert_eq!(read(), token(2));
+        // The last one goes back when the box ends, and nothing else is left there.
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(inside.join(LOGIN_FILE), token(3)).unwrap();
+        drop(home);
+        assert_eq!(read(), token(3));
+        // One that was put there meanwhile stays.
+        let home = Home::new(free(&dir)).unwrap();
+        put(&dir, &token(7));
+        std::fs::write(home.0.join("antigravity-cli").join(LOGIN_FILE), token(4)).unwrap();
+        drop(home);
+        assert_eq!(read(), token(7));
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [LOGIN_FILE, "lock"]);
+        let _ = (std::fs::remove_dir_all(dir), std::fs::remove_dir_all(other));
     }
 
     #[tokio::test]
     async fn the_file_is_only_for_when_keyper_lends_nothing() {
         use tokio::io::AsyncReadExt;
-        let file = std::env::temp_dir().join(format!("lume-dived-neon-instead-{}", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        std::fs::write(&file, format!("{{\"token\":\"{LOGIN}\"}}")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let key = || Ok(Key::invented("invented-key-0123456789"));
+        let dir = folder("instead", &token(1));
+        let key = || Some(Key::invented("invented-key-0123456789"));
         for (answer, want) in [
             (r#"{"enabled":true,"account":{"id":"a","name":"n","tokenJson":"x"}}"#, Ok("a")),
             (r#"{"enabled":true,"account":null}"#, Err(NO_ROOM)),
@@ -736,14 +892,17 @@ pub(crate) mod tests {
                 assert!(!asked.contains(BY_HAND), "Keyper does not know that one");
                 call.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes()).await.unwrap();
             };
-            let (got, ()) = tokio::join!(login(&address, key(), &file, Some(BY_HAND)), serve);
+            let (got, ()) = tokio::join!(login(&address, key(), &dir, Some(BY_HAND)), serve);
             assert_eq!(got.map(|login| login.id), want.map(String::from).map_err(String::from));
         }
         let nobody = "http://127.0.0.1:1";
-        assert_eq!(login(nobody, key(), &file, None).await.unwrap().id, BY_HAND);
-        assert_eq!(login(nobody, Err(String::new()), &file, None).await.unwrap().id, BY_HAND);
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(login(nobody, key(), &file, None).await.map(|_| ()), Err(NO_FILE.to_string()));
+        assert_eq!(login(nobody, key(), &dir, None).await.map(|_| ()), Err(NO_LEASE.to_string()), "nobody said that it lends none");
+        assert_eq!(login(nobody, None, &dir, None).await.unwrap().id, BY_HAND);
+        let has = login(nobody, None, &dir, None).await.unwrap();
+        assert_eq!(login(nobody, None, &dir, None).await.map(|_| ()), Err(IN_USE.to_string()));
+        drop(has);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(login(nobody, None, &dir, None).await.map(|_| ()), Err(NO_FILE.to_string()));
     }
 
     /// Run by hand where there is a `bwrap`: `--ignored`. What is inside looks for all that must not be there.
@@ -783,7 +942,7 @@ echo "$(ls -A $HOME | tr '\n' ' ')/$found/ $HOME cards=$(grep -c : /proc/net/dev
 exec sleep 15
 "#;
         script_at(&agy.dir.join("agy"), &looks.replace("RUNTIME", &format!("{0}/lume-dive.sock {0}/secret", runtime.display())));
-        let home = Home::new(&Login::invented()).unwrap();
+        let home = Home::new(Login::invented()).unwrap();
         let _door = Door::open(&home.0).unwrap();
         crate::session::NEON_BOX.with(|at| *at.borrow_mut() = if boxed { "/usr/bin/bwrap".into() } else { agy.dir.join("bwrap").display().to_string() });
         let mut command = crate::model_cli::neon(&crate::model_cli::neon_bin(&agy.config), &home.0).unwrap();
