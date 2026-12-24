@@ -88,7 +88,8 @@ impl Click {
 pub(crate) struct Volta {
     place: Place,
     scene: Option<Arc<Scene>>,
-    /// The name of what the next click is for, when the page was scrolled to show it: the list has something else at that point.
+    /// The name of what the next click is for, when the page was scrolled to show it: the list has something else at that point. It
+    /// may be empty.
     shown: Option<String>,
     /// How many acts since the last picture but one may lead somewhere, and the last of them when it is a click.
     leads: usize,
@@ -154,7 +155,7 @@ impl Volta {
     /// else now. Unlike a scroll that the model asks for, it does not tell that the model means to stay or looks for something else.
     pub(crate) fn rolled(&mut self, name: &str) {
         self.scene = None;
-        self.shown = Some(crate::router::normalize_pt(name)).filter(|name| !name.trim().is_empty());
+        self.shown = Some(crate::router::normalize_pt(name));
     }
 
     fn led(&mut self, click: Option<Click>) {
@@ -173,18 +174,20 @@ impl Volta {
         }
         let now = Place::of(wm);
         self.comes_back(&now);
-        let name = shown.or_else(|| self.name(at));
+        // Everything that is brought into view comes to about the same point, so one without a name there may be anything.
+        let is_any = shown.as_deref() == Some("");
+        let name = shown.or_else(|| self.name(at)).filter(|name| !name.is_empty());
         if goes_back(wm, at, name.as_deref()) {
             self.does(Did::Back);
             return Ok(());
         }
         let click = Click { from: now, at, name };
-        if let Some(i) = self.wrong.iter().position(|wrong| wrong.is(&click)) {
+        if let Some(i) = self.wrong.iter().position(|wrong| !is_any && wrong.is(&click)) {
             self.told.push(self.wrong.swap_remove(i));
             return Err(REFUSED.into());
         }
         self.away = None;
-        self.led(Some(click));
+        self.led(Some(click).filter(|_| !is_any));
         Ok(())
     }
 
@@ -372,6 +375,7 @@ mod tests {
         volta.click(&offer, (400.0, 500.0), LEFT).unwrap();
         volta.sees(&page, None);
         goes(&mut volta, "Praticar").unwrap();
+        goes(&mut volta, " ").unwrap();
         assert!(goes(&mut volta, "Patrocinado").is_err());
         goes(&mut volta, "Patrocinado").unwrap();
     }
