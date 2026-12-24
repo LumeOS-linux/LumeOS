@@ -53,8 +53,6 @@ type Tabs = segmented_button::Model<segmented_button::SingleSelect>;
 
 /// The sessions' side, and the status bar.
 const SIDE_W: f32 = 220.0;
-/// The title beside the sessions, from where the page begins.
-const TITLE_IN: f32 = 14.0;
 /// The word over the sessions, from the window's edge and from the page.
 const HEAD_IN: f32 = 17.0;
 const STATUS_H: f32 = 28.0;
@@ -294,9 +292,7 @@ fn sessions_head<'a, M: 'a>(count: usize, p: &Palette) -> Element<'a, M> {
 
 /// `bar` with `head` over the sessions, and the title where the page begins.
 fn beside_sessions<'a, M: Clone + 'static>(bar: window::Bar<'a, M>, head: Element<'a, M>, title: String) -> window::Bar<'a, M> {
-    let t = &tokens::now().window;
-    let before = widget::Space::new().width((TITLE_IN - t.pad_x - t.gap).max(0.0));
-    bar.side(head).start(before).title(title)
+    bar.side(head).title(title)
 }
 
 impl App {
@@ -377,7 +373,8 @@ impl App {
         } else {
             // In the middle of the window: the four buttons are at its right.
             let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
-            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 4.0 * set.button + 2.0 * set.gap, ..Padding::ZERO }))
+            let room = window::title_room();
+            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 4.0 * set.button + 2.0 * set.gap + room.right, ..room }))
         };
         let more = window::control(icons::more(), "Terminal Menu", self.menu_active(), *p, Message::MenuToggle);
         bar.end(crate::pressed_at_once(more, Message::MenuToggle, self.menu_prewarms())).view()

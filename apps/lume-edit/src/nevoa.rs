@@ -427,7 +427,7 @@ pub enum Entry<'a> {
 /// the `toggle` and then the document's name.
 fn named<'a, M: Clone + 'static>(bar: window::Bar<'a, M>, head: Element<'a, M>, toggle: Element<'a, M>, name: Element<'a, M>) -> window::Bar<'a, M> {
     // The bar's title is of one line: this goes where the tabs would.
-    bar.side(head).nav(toggle).tabs(container(name).width(Length::Fill))
+    bar.side(head).nav(toggle).tabs(container(name).padding(window::title_room()).width(Length::Fill))
 }
 
 /// A title's from the list's edge.
@@ -496,6 +496,30 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 mod tests {
     use super::*;
 
+    /// One too long is cut, 12 px from what is after it.
+    #[test]
+    fn a_long_name_ends_before_the_tools() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        let p = Palette::new(true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+        let id = cosmic::iced::window::Id::unique();
+        let _alone = DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        lume_ui::sidebar::declare_bar(id, true);
+        let name = "a very long name of a document ".repeat(12);
+        let bar = window::bar(lume_ui::lights::State::default(), p, |_| ());
+        let toggle = widget::Space::new().width(30).height(30);
+        let bar = named(bar, widget::Space::new().into(), toggle.into(), one_line(name.as_str(), Style::Body, true).into());
+        let bar = bar.end(text::text("End", Style::Body));
+        let words = window::words(bar.view(), cosmic::iced::Size::new(700.0, 600.0));
+        let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1;
+        let (name, end) = (at(&name), at("End"));
+        assert!((name.x + name.width - (end.x - 12.0)).abs() < 1.0, "{name:?} {end:?}");
+    }
+
+    /// Held by each test that declares a sidebar.
+    static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// With the sidebar open or not the toggle is 11 px into the page and the
     /// name 47: the sidebar is counted once.
     #[test]
@@ -505,6 +529,7 @@ mod tests {
         }
         let p = Palette::new(true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
         let id = cosmic::iced::window::Id::unique();
+        let _alone = DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for beside in [0.0, 90.0, sidebar::WIDTH] {
             lume_ui::sidebar::declare(id, beside, true);
             let side = tokens::now().control.height;
@@ -514,7 +539,9 @@ mod tests {
             let bar = named(bar, head.into(), toggle.into(), text::text("Name", Style::Body).into());
             let words = window::words(bar.view(), cosmic::iced::Size::new(900.0, 600.0));
             let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1.x;
-            assert_eq!((at("Project"), at("T"), at("Name")), (0.0, beside + 11.0, beside + 47.0));
+            assert_eq!((at("T"), at("Name")), (beside + 11.0, beside + 47.0));
+            // Closed, there is nothing over it.
+            assert!(beside == 0.0 || at("Project") == 0.0, "{words:?}");
         }
         lume_ui::sidebar::declare_bar(id, true);
     }

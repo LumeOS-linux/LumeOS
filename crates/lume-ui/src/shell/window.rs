@@ -102,6 +102,13 @@ pub fn title_at(arrows_w: f32) -> f32 {
     lead_at() + arrows_w + tokens::now().window.lead_gap
 }
 
+/// What a title is to have after it besides the bar's own gap, so that one too
+/// long is cut `title_end` from what follows: for one given by [`Bar::tabs`].
+pub fn title_room() -> Padding {
+    let t = &tokens::now().window;
+    Padding { right: (t.title_end - t.gap).max(0.0), ..Padding::ZERO }
+}
+
 /// Where something `width` wide begins in the `room` a bar leaves it, to be in
 /// the middle of the window and not of that room: `aside` is what the bar has
 /// before it and after it. It goes to a side only as far as it has to.
@@ -231,7 +238,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(ink)))
-                .padding(Padding { right: t.title_end - t.gap, ..Padding::ZERO })
+                .padding(Padding { left: if self.nav.is_none() && items.is_empty() { t.title_x - t.pad_x } else { 0.0 }, ..title_room() })
                 .into(),
             (None, None) => widget::Space::new().into(),
         };
@@ -792,6 +799,26 @@ mod tests {
         }
     }
 
+    /// With a control there or with none, and with a sidebar or without one.
+    #[test]
+    fn the_title_is_as_far_into_the_page_as_the_tokens_say() {
+        let set = tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = cosmic::iced::window::Id::unique();
+        let (t, p) = (&set.window, Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false));
+        for beside in [0.0, 220.0] {
+            sidebar::declare(id, beside, true);
+            let bar = || super::bar(lights::State::default(), p, |e| e).title("A window");
+            let at = |bar: Bar<'static, Event>| words(bar.view(), Size::new(900.0, 600.0))[0].1.x;
+            assert_eq!(at(bar()), beside + t.title_x);
+            assert_eq!(at(bar().nav(widget::Space::new().width(62).height(30))), beside + t.lead_x + 62.0 + t.lead_gap);
+        }
+        sidebar::declare_bar(id, true);
+    }
+
     /// Nothing is left where the menu's button was: the page's side of the bar
     /// begins with its own control, and the title is by it.
     #[test]
@@ -814,7 +841,9 @@ mod tests {
         assert_eq!(at(t.lead_x + 1.0), [Event::Zoom]);
         assert_eq!(at(t.lead_x + 61.0), [Event::Zoom]);
         for bare in [2.0, t.lead_x - 1.0, 300.0] {
-            assert_eq!(at(bare), [Event::Drag], "{bare}");
+            let (from, to) = (Point::new(bare, t.bar_h / 2.0), Point::new(bare + 20.0, t.bar_h / 2.0));
+            let moved = cosmic::iced::Event::Mouse(mouse::Event::CursorMoved { position: to });
+            assert_eq!(says(bar(), &[(from, down.clone()), (to, moved)]).concat(), [Event::Drag], "{bare}");
         }
     }
 

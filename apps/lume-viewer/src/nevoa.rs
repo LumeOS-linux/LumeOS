@@ -179,7 +179,7 @@ fn bar(app: &App) -> Element<'_, Message> {
     let mut bar = window::bar(app.lights, app.look, framed)
         .maximized(app.core.window.is_maximized)
         .nav(turn)
-        .tabs(title(app.title(), place, ink, p));
+        .tabs(widget::container(title(app.title(), place, ink, p)).padding(window::title_room()));
     if shows(app.window.width, ZOOM_FROM) {
         let percent = text::text(format!("{:.0}%", app.percent()), Style::Callout).font(text::tabular(Style::Callout.font()));
         bar = bar.end(widget::row::with_children(vec![
@@ -381,7 +381,7 @@ mod tests {
         let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
         let fixed = |w: f32| {
             let zoom = if shows(w, ZOOM_FROM) { 2.0 * ITEM + ZOOM_W + t.gap } else { 0.0 };
-            t.lead_x + 2.0 * ITEM + 2.0 + t.lead_gap + zoom + 2.0 * ITEM + 2.0 * t.gap + 3.0 * t.button + t.pad_x
+            t.lead_x + 2.0 * ITEM + 2.0 + t.lead_gap + zoom + 2.0 * ITEM + t.gap + t.title_end + 3.0 * t.button + t.pad_x
         };
         for w in [crate::view::MIN_WIDTH, COUNT_FROM - 1.0, COUNT_FROM, ZOOM_FROM - 1.0, ZOOM_FROM, 1100.0] {
             let left = w - fixed(w);
