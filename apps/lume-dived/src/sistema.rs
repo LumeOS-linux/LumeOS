@@ -1687,20 +1687,27 @@ mod tests {
     async fn a_program_ends_with_all_that_it_started() {
         let dir = system("ends", &[("slow", "sleep 60 & echo $! > child; echo $$ > own; wait")]);
         let gone = async |what: &str| {
+            let began = Instant::now();
             for file in ["own", "child"] {
                 let pid = std::fs::read_to_string(dir.join(file)).unwrap().trim().parse::<i32>().unwrap();
-                // A zombie of somebody else counts as gone.
-                let is_there = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or_default().trim().starts_with('Z'));
-                // Twice in a row: a process on its way out was once told as gone and then as there, in the sandbox of a Colab.
-                let mut times_gone = 0;
-                for _ in 0..100 {
-                    times_gone = if is_there() { 0 } else { times_gone + 1 };
-                    if times_gone == 2 {
-                        break;
+                // As the kernel tells it. "Z" has ended and waits for whoever takes note of that, and "X" is what it is for a moment
+                // after: neither runs. `None`: there is no such process any more.
+                let state = || std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|stat| stat.rsplit(')').next()?.trim().chars().next());
+                let mut states = Vec::new();
+                let ended = loop {
+                    let now = state();
+                    if states.last() != Some(&now) {
+                        states.push(now);
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                assert_eq!(times_gone, 2, "{what}: {file} is still there");
+                    if matches!(now, None | Some('Z' | 'X' | 'x')) {
+                        break true;
+                    }
+                    if began.elapsed() > Duration::from_secs(2) {
+                        break false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                assert!(ended, "{what}: {file} is still there: {states:?}");
                 std::fs::remove_file(dir.join(file)).unwrap();
             }
         };
