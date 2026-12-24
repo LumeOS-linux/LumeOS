@@ -343,6 +343,8 @@ impl WarmWorkerPool {
     /// Ends the warm workers: the Dive was turned off.
     pub(crate) async fn rest(&self) {
         crate::direto::rest().await;
+        // The request that is dropped now tells nobody that it is over.
+        self.busy.store(false, Ordering::Release);
         let all: Vec<_> = self.inner.lock().await.all().collect();
         for worker in all {
             worker.kill().await;
@@ -1192,6 +1194,13 @@ mod tests {
         // what was asked for late brings no second one back
         pool.keep_ready(&config);
         tokio::time::sleep(Duration::from_millis(50)).await;
+        two(1).await;
+        // turned off in the middle of a request, and on again
+        pool.begins(&config);
+        two(2).await;
+        pool.rest().await;
+        pool.keep_ready(&config);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         two(1).await;
         pool.rest().await;
         assert!(cli.all_gone().await);
