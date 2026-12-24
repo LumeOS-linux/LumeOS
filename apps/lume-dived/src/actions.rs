@@ -2754,8 +2754,9 @@ fn is_no_place_for_text(element: &Element) -> bool {
 /// Where the keyboard is, after giving a click or a key the time to move it: maybe to a text field, by the label of
 /// one or a point the visual specialist found.
 /// With the window that was in front then. When `want` is the only one it may be, others are given the time to
-/// make room for it.
-async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>) -> (Option<Pinned>, Keyboard) {
+/// make room for it. A field that is listed at the point `clicked` is given the time to get the keyboard as well: until then a
+/// slow app still names the one that had it before.
+async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>, clicked: Option<(f64, f64)>) -> (Option<Pinned>, Keyboard) {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     loop {
         let wm = fresh_wm(shared).await;
@@ -2771,7 +2772,8 @@ async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>)
             }
             continue;
         }
-        if let Some(field) = scene.focused_field().filter(|_| right(&window)) {
+        let comes = |field: &Element| clicked.is_some_and(|(x, y)| !field.rect.contains(x, y) && scene.field_at((x, y)).is_some());
+        if let Some(field) = scene.focused_field().filter(|field| right(&window) && !comes(field)) {
             return (window, Keyboard::Field(field.clone()));
         }
         if Instant::now() >= deadline {
@@ -4930,9 +4932,14 @@ async fn run_step(
                 (None, None) => Some(Pinned::anywhere(&focused_window(&fresh_wm(shared).await).ok_or(NO_FRONT)?.id)),
             };
             let clicked = after.as_ref().and_then(|after| Some((after.window.clone(), after.click.clone()??)));
+            // Where the click was, when only the keyboard tells which field the text goes to.
+            let mut spot = None;
             let (window, field) = match clicked.filter(|(_, field)| field.is_editable()) {
                 Some((window, field)) => (Some(window), Keyboard::Field(field)),
-                None => field_after_click(shared, want.as_ref().map(|w| w.id.as_str())).await,
+                None => {
+                    spot = after.as_ref().filter(|after| after.click.is_some()).and(hand.last_click.as_ref()).map(|aimed| aimed.point);
+                    field_after_click(shared, want.as_ref().map(|w| w.id.as_str()), spot).await
+                }
             };
             if own.is_some() && window.as_ref().map(|w| &w.id) != own.as_ref().map(|w| &w.id) {
                 return Err(CLICK_OPENED.into());
@@ -4995,8 +5002,12 @@ async fn run_step(
                     let scene = { shared.lock().await.scene_client.clone() }.latest().await;
                     #[cfg(test)]
                     let scene = tests::described().or(scene);
-                    let among = scene.filter(|scene| scene.window_id == window.id).and_then(|scene| scene.among(element.role, &element.name, element.rect.center()));
-                    hand.saw.typed_in = Some((element.name.clone(), among));
+                    let scene = scene.filter(|scene| scene.window_id == window.id);
+                    let missed = spot.is_some_and(|(x, y)| !element.rect.contains(x, y) && scene.as_ref().is_some_and(|scene| scene.field_at((x, y)).is_some()));
+                    let among = scene.and_then(|scene| scene.among(element.role, &element.name, element.rect.center()));
+                    // The field that was clicked never showed the keyboard. Then nobody knows which one gets the text, and the same
+                    // text does not go out again for another one.
+                    hand.saw.typed_in = (!missed).then(|| (element.name.clone(), among));
                     ensure_focus(shared, &window, &element).await.map_err(said)?;
                     let work = async {
                         // Before anything is typed or erased: a refusal leaves nothing half done.
@@ -5115,7 +5126,8 @@ async fn run_step(
             hand.known = windows_now(shared).await;
             let mut meant = Meant::default();
             if enters {
-                let (front, keyboard) = field_after_click(shared, Some(&window.id)).await;
+                let spot = before.as_ref().filter(|before| before.click.is_some()).and(hand.last_click.as_ref()).map(|aimed| aimed.point);
+                let (front, keyboard) = field_after_click(shared, Some(&window.id), spot).await;
                 if front.is_none_or(|front| front.id != window.id) {
                     return Err(left(FRONT_CHANGED.into()));
                 }

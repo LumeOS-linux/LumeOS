@@ -622,6 +622,12 @@ impl Scene {
         Some((same.iter().position(|e| e.rect.contains(at.0, at.1))?, same.len()))
     }
 
+    /// The field at a point, when nothing smaller lies over it.
+    pub fn field_at(&self, (x, y): (f64, f64)) -> Option<&Element> {
+        let hit = self.elements.iter().filter(|e| !e.offscreen && !e.menu && e.rect.contains(x, y));
+        hit.min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h))).filter(|e| e.is_editable())
+    }
+
     /// The field that has the keyboard, if the app says so.
     pub fn focused_field(&self) -> Option<&Element> {
         self.elements.iter().find(|e| e.has(STATE_FOCUSED) && e.is_editable())
