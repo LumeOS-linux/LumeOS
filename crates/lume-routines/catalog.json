@@ -1,0 +1,77 @@
+{
+  "v": 1,
+  "groups": [
+    { "id": "ask", "name": { "en": "Ask", "pt": "Perguntar" } },
+    { "id": "screen", "name": { "en": "Screen", "pt": "Tela" } },
+    { "id": "sound", "name": { "en": "Sound", "pt": "Som" } },
+    { "id": "apps", "name": { "en": "Apps", "pt": "Apps" } },
+    { "id": "flow", "name": { "en": "Steps", "pt": "Passos" } }
+  ],
+  "triggers": [
+    {
+      "id": "app.front", "since": 1, "group": "apps", "icon": "app-window", "on": ["pc"], "mode": "while",
+      "name": { "en": "An app is in front", "pt": "Um app na frente" },
+      "phrase": { "en": "{app} is in front", "pt": "{app} estiver na frente" },
+      "end_phrase": { "en": "when it leaves", "pt": "ao sair" },
+      "params": [ { "id": "app", "type": "app", "required": true } ],
+      "end_after_ms": 1000
+    }
+  ],
+  "actions": [
+    {
+      "id": "ask", "since": 1, "group": "ask", "icon": "question", "on": ["pc"], "where": ["routine"],
+      "name": { "en": "Ask me something", "pt": "Perguntar" },
+      "phrase": { "en": "ask {text}", "pt": "perguntar {text}" },
+      "params": [
+        { "id": "text", "type": "text", "max": 120, "required": true, "default": { "en": "Why are you opening it?", "pt": "Por que está abrindo?" } },
+        { "id": "answers", "type": "answers", "min": 1, "max": 3, "required": true },
+        { "id": "again_after_ms", "type": "duration", "min": 0, "max": 86400000, "default": 300000 },
+        { "id": "no_answer_after_ms", "type": "duration", "min": 10000, "max": 600000, "default": 60000 }
+      ],
+      "undo": "none", "resource": null, "risk": "free"
+    },
+    {
+      "id": "screen.gray", "since": 1, "group": "screen", "icon": "contrast", "on": ["pc"], "where": ["routine", "answer"],
+      "name": { "en": "Screen gray", "pt": "Tela cinza" },
+      "phrase": { "en": "turn the screen gray", "pt": "deixar a tela cinza" },
+      "params": [ { "id": "on", "type": "bool", "default": true } ],
+      "undo": "restore", "resource": "screen.filter", "risk": "free"
+    },
+    {
+      "id": "screen.brightness", "since": 1, "group": "screen", "icon": "brightness", "on": ["pc"], "where": ["routine", "answer"],
+      "name": { "en": "Brightness", "pt": "Brilho" },
+      "phrase": { "en": "set the brightness of {display} to {level}", "pt": "pôr o brilho de {display} em {level}" },
+      "params": [
+        { "id": "display", "type": "display", "default": "all" },
+        { "id": "level", "type": "percent", "min": 0, "max": 100, "step": 5, "default": 30 }
+      ],
+      "undo": "restore", "resource": "screen.brightness", "resource_by": "display", "risk": "free"
+    },
+    {
+      "id": "sound.volume", "since": 1, "group": "sound", "icon": "speaker", "on": ["pc"], "where": ["routine", "answer"],
+      "name": { "en": "Volume", "pt": "Volume" },
+      "phrase": { "en": "set the volume to {level}", "pt": "pôr o volume em {level}" },
+      "params": [ { "id": "level", "type": "percent", "min": 0, "max": 100, "step": 5, "default": 40 } ],
+      "undo": "restore", "resource": "sound.volume", "risk": "free"
+    },
+    {
+      "id": "app.leave", "since": 1, "group": "apps", "icon": "leave", "on": ["pc"], "where": ["answer"],
+      "name": { "en": "Leave the app", "pt": "Sair do app" },
+      "phrase": { "en": "leave the app", "pt": "sair do app" },
+      "params": [], "undo": "none", "resource": null, "risk": "free"
+    },
+    {
+      "id": "wait", "since": 1, "group": "flow", "icon": "clock", "on": ["pc"], "where": ["answer"],
+      "name": { "en": "Wait", "pt": "Esperar" },
+      "phrase": { "en": "wait {for_ms}", "pt": "esperar {for_ms}" },
+      "params": [ { "id": "for_ms", "type": "duration", "min": 1000, "max": 7200000, "default": 300000 } ],
+      "undo": "none", "resource": null, "risk": "free"
+    },
+    {
+      "id": "ask.again", "since": 1, "group": "ask", "icon": "question", "on": ["pc"], "where": ["answer"],
+      "name": { "en": "Ask again", "pt": "Perguntar de novo" },
+      "phrase": { "en": "ask again", "pt": "perguntar de novo" },
+      "params": [], "undo": "none", "resource": null, "risk": "free"
+    }
+  ]
+}

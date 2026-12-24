@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "paused": false,
+  "routines": [
+    {
+      "id": "r-7f3a90c2", "rev": 4, "name": "YouTube with a purpose", "enabled": true, "on": ["pc"],
+      "when": { "id": "app.front", "params": { "app": { "kind": "site", "name": "YouTube", "title": "YouTube" } } },
+      "do": [
+        { "id": "ask", "params": {
+          "text": "Why are you opening it?",
+          "answers": [
+            { "text": "Work video", "do": [] },
+            { "text": "5 minutes", "do": [ { "id": "wait", "params": { "for_ms": 300000 } }, { "id": "ask.again", "params": {} } ] },
+            { "text": "Nothing, leave", "do": [ { "id": "app.leave", "params": {} } ] }
+          ],
+          "again_after_ms": 300000, "no_answer_after_ms": 60000 } },
+        { "id": "screen.gray", "params": { "on": true } }
+      ],
+      "end": { "restore": true, "after_ms": 1000 }
+    }
+  ]
+}
