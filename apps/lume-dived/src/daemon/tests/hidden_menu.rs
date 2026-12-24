@@ -129,6 +129,13 @@ async fn whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_
         let all: &[&str] = if now.is_none() { &["snapshot", "snapshot", "snapshot", "dive_input"] } else { &["snapshot"] };
         assert_eq!(asked, all, "{name}");
     }
+    // the menu comes up on the way: it is the last look that decides
+    let (none, open) = (|| Some(with_popup(Some(None))), Some(with_popup(Some(Some("1")))));
+    let (sock, seen) = fake_comp_showing("hidden-news-last", "ok", vec![none(), none(), open]);
+    let shared = acting(&sock);
+    shared.lock().await.popup_rule = true;
+    assert!(dispatch_to(&shared, &click, &pin(&click)).await.is_err());
+    assert_eq!((snapshots(&seen), inputs(&seen)), (3, 0));
 }
 
 #[test]
@@ -600,8 +607,11 @@ async fn after_three_times_turned_down_an_escape_still_closes_the_menu() {
     assert!(dispatch_request(act(vec![key("Down")]), &shared).await.error.is_some_and(|why| why.starts_with("stopped: ")));
     after_inputs(&sock, 2, with_popup(Some(None)));
     assert!(dispatch_request(act(vec![key("Escape")]), &shared).await.ok);
+    // a key goes out only where it is known that no control has the keyboard
+    describe_screen(Some(screen(vec![element("Ver detalhes", 20.0, 80.0, false)])));
     let reply = dispatch_request(act(vec![key("Down")]), &shared).await;
     assert!(reply.ok && batches(&seen).len() == 3, "{:?}", reply.error);
+    describe_screen(None);
 }
 
 /// N2: whoever reads a menu of another app for a while does not lose the request, and nobody waits the first time.

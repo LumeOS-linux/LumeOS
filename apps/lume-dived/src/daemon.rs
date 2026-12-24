@@ -15683,15 +15683,13 @@ pub(crate) mod tests {
         APP.get_or_init(start).id()
     }
 
-    /// A program that does nothing, of the test itself: no other one is started by a test (`session::program`). A link and
-    /// not a copy, so nobody has it open for writing.
+    /// A program that does nothing, of the test itself: no other one is started by a test (`session::program`).
     fn own_true(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("lume-dived-true-{}-{name}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let link = dir.join("true");
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink("/usr/bin/true", &link).unwrap();
-        link.to_str().unwrap().into()
+        let own = dir.join("true");
+        crate::model_cli::tests::program_at(&own, "/usr/bin/true");
+        own.to_str().unwrap().into()
     }
 
     pub(crate) fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
