@@ -643,6 +643,12 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "needs bwrap"]
     async fn the_real_box_holds_nothing_of_this_machine_and_ends_whole() {
+        looks_around(true).await;
+        // The same look without the box finds it all, so it does look.
+        looks_around(false).await;
+    }
+
+    async fn looks_around(boxed: bool) {
         use tokio::io::AsyncReadExt;
         let agy = FakeAgy::new("walls", SAYS);
         let runtime = std::env::temp_dir().join(format!("lume-dived-neon-run-{}", std::process::id()));
@@ -662,24 +668,28 @@ for at in RUNTIME /run/user /run/dbus /home /root /tmp/.X11-unix /etc/passwd /et
 [ -e "${DBUS_SESSION_BUS_ADDRESS#unix:path=}" ] && found="$found bus"
 for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR LUME_DIVE_SOCK SSH_AUTH_SOCK LEAKS; do [ -n "${!var}" ] && found="$found $var"; done
 (exec 3<>/dev/tcp/127.0.0.1/14746) 2>/dev/null && found="$found keyper"
-call() { exec 3<>/dev/tcp/127.0.0.1/${HTTPS_PROXY##*:}; printf 'CONNECT %s HTTP/1.1\r\n\r\n' "$1" >&3; read -r _ said _ <&3; }
+call() { [ -n "$HTTPS_PROXY" ] || return; exec 3<>/dev/tcp/127.0.0.1/${HTTPS_PROXY##*:}; printf 'CONNECT %s HTTP/1.1\r\n\r\n' "$1" >&3; read -r _ said _ <&3; }
 call 127.0.0.1:14746; near=$said
 call oauth2.googleapis.com:443; read -r _ <&3; read -r word <&3
-setsid sh -c 'while :; do echo x >> /casa/work/beat; sleep 0.05; done' &
-echo "$(ls -A /casa | tr '\n' ' ')/$found/ $HOME cards=$(grep -c : /proc/net/dev) keyper=$near google=$said $word" > /casa/work/seen
-sleep 60
+setsid sh -c 'for i in $(seq 200); do echo x >> $HOME/work/beat; sleep 0.05; done' &
+echo "$(ls -A $HOME | tr '\n' ' ')/$found/ $HOME cards=$(grep -c : /proc/net/dev) keyper=$near google=$said $word" > $HOME/work/seen
+exec sleep 15
 "#;
         script_at(&agy.dir.join("agy"), &looks.replace("RUNTIME", &format!("{0}/lume-dive.sock {0}/secret", runtime.display())));
         let home = Home::new(&Login::invented()).unwrap();
         let _door = Door::open(&home.0).unwrap();
-        crate::session::NEON_BOX.with(|at| *at.borrow_mut() = "/usr/bin/bwrap".into());
+        crate::session::NEON_BOX.with(|at| *at.borrow_mut() = if boxed { "/usr/bin/bwrap".into() } else { agy.dir.join("bwrap").display().to_string() });
         let mut command = crate::model_cli::neon(&crate::model_cli::neon_bin(&agy.config), &home.0).unwrap();
         // Even what the box itself is given stays out of it.
         let mut child = command.env("LEAKS", "x").spawn().unwrap();
         child.stdin.as_mut().unwrap().write_all(b"x\n").await.unwrap();
-        let (mut call, _) = tokio::time::timeout(Duration::from_secs(10), google.accept()).await.expect("the box came up").unwrap();
-        call.write_all(b"oi\n").await.unwrap();
         let (seen, beat) = (home.0.join("work/seen"), home.0.join("work/beat"));
+        let mut call = None;
+        if boxed {
+            let (mut came, _) = tokio::time::timeout(Duration::from_secs(10), google.accept()).await.expect("the box came up").unwrap();
+            came.write_all(b"oi\n").await.unwrap();
+            call = Some(came);
+        }
         let beats = || std::fs::metadata(&beat).map_or(0, |m| m.len());
         for _ in 0..100 {
             if beats() > 4 && std::fs::read_to_string(&seen).is_ok_and(|seen| seen.contains('\n')) {
@@ -687,16 +697,25 @@ sleep 60
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "antigravity-cli door work // /casa cards=1 keyper=403 google=200 oi\n");
-        assert!(tokio::time::timeout(Duration::from_millis(200), keyper.accept()).await.is_err(), "nobody called Keyper");
-        // One in a session of its own is out of the group, and ends all the same.
+        let saw = std::fs::read_to_string(&seen).unwrap();
+        println!("boxed {boxed}: {saw}");
+        let called = tokio::time::timeout(Duration::from_millis(200), keyper.accept()).await.is_ok();
         assert!(beats() > 4);
         drop(child);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let last = beats();
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(beats(), last, "something outlived the box");
-        assert_eq!(call.read(&mut [0; 8]).await.unwrap_or(0), 0);
+        // It is in a session of its own, so to end the group alone would not reach it.
+        let outlived = beats() != last;
+        assert_eq!((called, outlived), (!boxed, !boxed), "Keyper was called, something outlived it");
+        if let Some(mut call) = call {
+            assert_eq!(saw, "antigravity-cli door work // /casa cards=1 keyper=403 google=200 oi\n");
+            assert_eq!(call.read(&mut [0; 8]).await.unwrap_or(0), 0);
+        } else {
+            for thing in ["lume-dive.sock", "secret", "/etc/passwd", "LEAKS", " keyper/"] {
+                assert!(saw.contains(thing), "{thing}: {saw}");
+            }
+        }
         crate::neon_door::GOOGLE.set(None);
         let _ = std::fs::remove_dir_all(runtime);
     }
