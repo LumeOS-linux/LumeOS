@@ -125,7 +125,7 @@ class LumeConnectionManager(
         send = { to, payload ->
             sendRaw(JSONObject().put("t", "bus").put("to", to).put("topic", SealedRequests.TOPIC).put("payload", payload).toString())
         },
-        run = sealedExec::run,
+        run = { asked -> (context.applicationContext as LumeApp).routinesWire.answer(asked) ?: sealedExec.run(asked) },
     )
 
     private val pendingHeadset = ConcurrentHashMap<String, CompletableDeferred<String>>()

@@ -10,6 +10,7 @@ import com.lume.connect.health.SystemHealthChecker
 import com.lume.connect.inuse.InUse
 import com.lume.connect.pair.PairRecord
 import com.lume.connect.remote.UniversalLink
+import com.lume.connect.routines.RoutinesWire
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.sidecar.SidecarAsk
 import com.lume.connect.shizuku.ShizukuStatus
@@ -20,6 +21,7 @@ import com.lume.routines.RoutinesRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class LumeApp : Application(), RoutinesHost {
@@ -47,6 +49,9 @@ class LumeApp : Application(), RoutinesHost {
     override lateinit var routines: RoutinesRuntime
         private set
 
+    lateinit var routinesWire: RoutinesWire
+        private set
+
     /** False in a side-by-side dev build: the installed app's routines are the ones that run. */
     val runsRoutines: Boolean = BuildConfig.APPLICATION_ID == "com.lume.connect"
 
@@ -68,12 +73,23 @@ class LumeApp : Application(), RoutinesHost {
         connectionManager = LumeConnectionManager(this, settings, shizukuManager, universal)
         inUse = InUse(this).also { it.start(appScope, universal, connectionManager) }
         routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
+        routinesWire = RoutinesWire(routines.board, System.currentTimeMillis()) {
+            routines.moment.shell.value = routines.controller.isReady()
+        }
         healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager, routines.handover)
 
         if (!isSidecarStandalone) {
             appScope.launch {
                 connectionManager.connectionState.collect {
                     LumeConnectWidgets.refreshAll(this@LumeApp)
+                }
+            }
+            appScope.launch {
+                val computers = connectionManager.connectionState.map { st ->
+                    if (st.connected) st.onlineDevices.filter { it.role == "desktop" }.map { it.deviceId }.toSet() else emptySet()
+                }
+                routinesWire.publish(routines.board.changes(routines.handover.state), computers) { to, body ->
+                    connectionManager.publishBus(to, RoutinesWire.TOPIC, body.toString())
                 }
             }
         }
