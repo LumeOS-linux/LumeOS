@@ -6013,6 +6013,8 @@ pub(crate) mod tests {
             app: &'static str,
             /// Fields that the app only finds when it is asked who has the keyboard: too small to list.
             unlisted: Option<usize>,
+            /// The screen can be photographed, whichever thread does it: see `crate::capture::PICTURE`.
+            pictures: bool,
             /// Where each widget stands, when not in its own row.
             rows: Vec<usize>,
             /// What was pressed or sent with the keyboard.
@@ -6058,6 +6060,7 @@ pub(crate) mod tests {
                     width: 200,
                     app: "org.example.form",
                     unlisted: None,
+                    pictures: false,
                     rows: Vec::new(),
                     acted: Vec::new(),
                     sent: Vec::new(),
@@ -6460,7 +6463,9 @@ pub(crate) mod tests {
         /// Runs `test` in a process of its own, on a desktop with `desk` on it.
         fn on<F: Future<Output = ()>>(name: &str, desk: Desk, test: impl FnOnce(Arc<Mutex<SharedState>>, Shared) -> F) {
             let Some(dir) = std::env::var_os(FAKE_BUS).map(PathBuf::from) else {
-                let dir = std::env::temp_dir().join(format!("lume-desk-{}-{name}", std::process::id()));
+                // By a number, and not by the name of the test: a socket in it may have 107 letters, all of its path counted.
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let dir = std::env::temp_dir().join(format!("lume-desk-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
                 std::fs::create_dir_all(&dir).unwrap();
                 let module = module_path!().split_once("::").unwrap().1;
                 // One that hangs would keep the machine from everyone else.
@@ -6482,7 +6487,13 @@ pub(crate) mod tests {
                 said.lines().filter(|line| line.starts_with("SIDE BY SIDE")).for_each(|line| println!("{line}"));
                 return;
             };
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let pictures = desk.pictures;
+            let gives_one = move || {
+                if pictures {
+                    crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }));
+                }
+            };
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).on_thread_start(gives_one).enable_all().build().unwrap();
             runtime.block_on(async {
                 let desk = Arc::new(Shut::new(desk));
                 bus(dir.join("bus"), Arc::clone(&desk)).await;
@@ -7413,7 +7424,9 @@ pub(crate) mod tests {
         /// Triagem of 2026-12-24, G4. In Files the same keys make a folder, by its own rule.
         #[test]
         fn a_private_window_is_asked_for_only_in_a_browser_that_is_known() {
-            on("a_private_window_is_asked_for_only_in_a_browser_that_is_known", Desk::new(None, page()), async |shared, desk| {
+            // The browser answers that nothing in it is hidden. One that does not answer gets none of these keys.
+            let desk = Desk { unlisted: Some(usize::MAX), ..Desk::new(None, page()) };
+            on("a_private_window_is_asked_for_only_in_a_browser_that_is_known", desk, async |shared, desk| {
                 let (n, p) = (["ctrl", "shift", "n"], ["ctrl", "shift", "p"]);
                 for (app, front, keys, goes) in [
                     ("google-chrome", "1", n, true), ("Google-chrome", "1", n, true), ("google-chrome-beta", "1", n, true), ("chromium", "1", n, true),
@@ -8008,7 +8021,6 @@ pub(crate) mod tests {
                     ("lume-files", "Downloads", "ctrl+v"),
                     ("lume-files", "Downloads", "ctrl+alt+v"),
                     ("lume-files", "Downloads", "ctrl+w"),
-                    ("lume-edit", "notas.txt", "ctrl+x"),
                     ("lume-edit", "notas.txt", "ctrl+v"),
                     ("lume-edit", "notas.txt", "ctrl+w"),
                     ("lume-edit", "notas.txt", "ctrl+s"),
@@ -8036,6 +8048,16 @@ pub(crate) mod tests {
                     drop(hud);
                     let _ = (app.kill(), app.wait());
                 }
+                // The editor has no rule for cutting: it is turned down, and nobody is asked, also with a HUD there.
+                let mut editor = open("lume-edit", "notas.txt", "arruma isso").await;
+                {
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    assert!(refused(&[combo("ctrl+x")]).await.starts_with("refused"));
+                    let step = json!({ "type": "key", "keys": ["ctrl", "x"] });
+                    assert!(run(&shared, &[step]).await.error.is_some());
+                    assert!(sent() == 0 && hud.none_came());
+                }
+                let _ = (editor.kill(), editor.wait());
                 let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
                 let _ = (editor.kill(), editor.wait());
@@ -9015,7 +9037,9 @@ pub(crate) mod tests {
                 // Each call of a tool is a file, and so is what came back.
                 let tool = |n: usize, tool: &str, arguments: Value| {
                     let call = json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
-                    format!("echo '{call}' > ask.new; mv ask.new ask.{n}; while [ ! -e back.{n} ]; do sleep 0.02; done; ")
+                    // The real one says each call and each answer as it goes, and one that says nothing for long is ended.
+                    let says = json!({ "type": "system" });
+                    format!("echo '{says}'; echo '{call}' > ask.new; mv ask.new ask.{n}; while [ ! -e back.{n} ]; do sleep 0.02; done; echo '{says}'; ")
                 };
                 let act = |n: usize, steps: &Value| tool(n, "dive_act_batch", json!({ "ops": steps }));
                 let script = format!(
@@ -9238,7 +9262,7 @@ pub(crate) mod tests {
             /// The quick model does the same by plans of its own, which are turned down when they press something again.
             #[test]
             fn a_quick_request_may_press_what_opened_the_field_once_more_to_send() {
-                let desk = Desk::new(None, vec![widget("Chat da Ana", PARAGRAPH, "Chat da Ana"), widget("Comentar", BUTTON, "")]);
+                let desk = Desk { pictures: true, ..Desk::new(None, vec![widget("Chat da Ana", PARAGRAPH, "Chat da Ana"), widget("Comentar", BUTTON, "")]) };
                 on("asked::a_quick_request_may_press_what_opened_the_field_once_more_to_send", desk, async |shared, desk| {
                     let dir = std::env::temp_dir().join(format!("lume-dived-quick-{}", std::process::id()));
                     let _ = std::fs::remove_dir_all(&dir);
