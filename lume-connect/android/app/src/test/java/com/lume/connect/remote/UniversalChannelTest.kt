@@ -17,7 +17,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class UniversalChannelTest {
-    private val token = "lume-test-token"
+    private val key = ByteArray(32) { it.toByte() }
 
     private fun reader(key: ByteArray, bytes: ByteArray) =
         UniversalChannel.Reader(key, DataInputStream(ByteArrayInputStream(bytes)))
@@ -26,17 +26,17 @@ class UniversalChannelTest {
     @Test
     fun proofsKeysAndRecordsAreTheDesktops() {
         val t = UniversalChannel.transcript(ByteArray(97) { 0x11 }, ByteArray(120) { 0x22 })
-        val keys = UniversalChannel.derive(token, t, ByteArray(32) { 0x33 })
+        val keys = UniversalChannel.derive(key, t, ByteArray(32) { 0x33 })
         val s = UniversalChannel.Sealer(keys.desktop)
         val ping = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN).put(9).putInt(7).array()
         val rec = s.seal(byteArrayOf(4) + "olá".toByteArray()) + s.seal(ping)
-        assertEquals("a9b9c41d4b22283fed61d7516cf803dcded98b3082370ab5b6ce6cd311004def", hex(t))
-        assertEquals("2fbc35ea96f819233f2caa1705dd945cb66a421ff4e3ba68ad2ae10311d50023", hex(UniversalChannel.proof("device", token, t)))
-        assertEquals("f19c5a0ab7f1f51846e4a1248be3de9117149f2a80cd1cd86ba3e16727bcb41e", hex(UniversalChannel.proof("desktop", token, t)))
-        assertEquals("8512783b124fb05363e0b3e540aaee343013465494b650ca6a260a2e05030c8f", hex(keys.device))
-        assertEquals("45e389e91418a79d6dd5ba1fa8b83afdc58ee05da134e68e6b57804eb630f24f", hex(keys.desktop))
+        assertEquals("37d2d0ad79c54292731edaacaa0a710290847997b93d7654a80dbfc8a3d22b51", hex(t))
+        assertEquals("2cb5987a31532958524683ce433dc6b2606a22d231c7ec931d5091d92b4d3677", hex(UniversalChannel.proof("device", key, t)))
+        assertEquals("137a31bb90b39af5c233e2510b8b967cc168e31ba59cd56f98ece0f93a30bc37", hex(UniversalChannel.proof("desktop", key, t)))
+        assertEquals("92ce601f0620ceddbe4638527dd571864ddd7a8fb930b8cdd1608a3df0ab4e52", hex(keys.device))
+        assertEquals("e476014df67465ef4792d8a7d97a6a37d300c74696e32d48ed1c57a34a287524", hex(keys.desktop))
         assertEquals(
-            "0015e6fb7c54384c4a51af9e438570e4b3730271f19fea00157569ec7fb49bce2c3eda656409d1c4811a0b4d2007", hex(rec)
+            "0015d43f8a950b4b671da7ebd478622b6b57cbaf5a53a100153a14a796745eca7007da74712339497c9021fd0a44", hex(rec)
         )
         val r = reader(keys.desktop, rec)
         assertEquals(FromDesktop.Text("olá"), FromDesktop.decode(r.next()))
@@ -58,9 +58,9 @@ class UniversalChannelTest {
         assertThrows(IOException::class.java) { reader(k, byteArrayOf(0, 20) + ByteArray(20)).next() }
     }
 
-    /** Someone at the desktop's address who does not know the token. */
+    /** Someone at the desktop's address who does not know the key. */
     @Test
-    fun aListenerThatDoesNotKnowTheTokenIsRefusedAndLearnsNothing() {
+    fun aListenerThatDoesNotKnowTheKeyIsRefusedAndLearnsNothing() {
         ServerSocket(0).use { srv ->
             val heard = java.io.ByteArrayOutputStream()
             val t = Thread {
@@ -76,11 +76,11 @@ class UniversalChannelTest {
             }.apply { start() }
             Socket("127.0.0.1", srv.localPort).use { c ->
                 assertThrows(UniversalChannel.Refused::class.java) {
-                    UniversalChannel.dial(DataInputStream(c.getInputStream()), c.getOutputStream(), token, "phone", "S22")
+                    UniversalChannel.dial(DataInputStream(c.getInputStream()), c.getOutputStream(), key, "phone", "S22")
                 }
             }
             t.join()
-            assertTrue(heard.size() > 0 && !heard.toString("ISO-8859-1").contains(token))
+            assertTrue(heard.size() > 0 && !heard.toString("ISO-8859-1").contains(String(key, Charsets.ISO_8859_1)))
         }
     }
 
@@ -99,21 +99,19 @@ class UniversalChannelTest {
 
     @Test
     fun anAnnouncementNamesAddressesOrNone() {
-        val h = UniversalHosts.parse("""{"host_ips":["192.168.0.102","evil.example"],"port":4786,"protocol":1}""")
+        val h = UniversalHosts.parse("""{"host_ips":["192.168.0.102","evil.example"],"port":4786,"protocol":2}""")
         assertEquals(UniversalHosts.Hosts(listOf(at("192.168.0.102")), 4786), h)
-        assertEquals(0, UniversalHosts.parse("""{"host_ips":[],"port":4786,"protocol":1}""")!!.hosts.size)
-        assertNull(UniversalHosts.parse("""{"host_ips":["192.168.0.102"],"port":4786,"protocol":2}"""))
+        assertEquals(0, UniversalHosts.parse("""{"host_ips":[],"port":4786,"protocol":2}""")!!.hosts.size)
+        assertNull(UniversalHosts.parse("""{"host_ips":["192.168.0.102"],"port":4786,"protocol":1}"""))
         assertNull(UniversalHosts.parse("x"))
     }
 
     @Test
     fun nothingIsDialledWithoutAKeyOfThePair() {
         // What a relay taken over can say: all of it well formed.
-        val said = """{"host_ips":["192.168.0.102"],"port":4786,"protocol":1}"""
-        assertNull(PairKey.load())
-        assertNull(UniversalHosts.Target.of(said, PairKey.load()))
-        assertNull(UniversalHosts.Target.of(said, ""))
-        assertEquals(listOf(at("192.168.0.102")), UniversalHosts.Target.of(said, "k")!!.hosts)
+        val said = """{"host_ips":["192.168.0.102"],"port":4786,"protocol":2}"""
+        assertNull(UniversalHosts.Target.of(said, null))
+        assertEquals(listOf(at("192.168.0.102")), UniversalHosts.Target.of(said, key)!!.hosts)
     }
 
     private fun at(v4: String) = java.net.InetAddress.getByAddress(ByteArray(4) { v4.split('.')[it].toInt().toByte() })
@@ -135,7 +133,7 @@ class UniversalChannelTest {
         assertEquals("100.85.137.118", HomeAddress.of("100.85.137.118", tailnet = true)?.hostAddress)
         for (a in listOf("100.63.0.1", "100.128.0.1", "100.64.0.0", "100.127.255.255", "8.8.8.8"))
             assertNull(a, HomeAddress.of(a, tailnet = true))
-        val mixed = """{"host_ips":["203.0.113.7","100.64.0.1","fd00::1","010.0.0.1"],"port":4786,"protocol":1}"""
-        assertNull(UniversalHosts.Target.of(mixed, "k"))
+        val mixed = """{"host_ips":["203.0.113.7","100.64.0.1","fd00::1","010.0.0.1"],"port":4786,"protocol":2}"""
+        assertNull(UniversalHosts.Target.of(mixed, key))
     }
 }

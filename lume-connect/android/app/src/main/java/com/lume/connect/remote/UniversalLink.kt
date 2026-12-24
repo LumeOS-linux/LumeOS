@@ -17,6 +17,8 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Display
 import com.lume.connect.connection.LumeSettings
+import com.lume.connect.pair.PairFormat
+import com.lume.connect.pair.PairRecord
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.shizuku.ShizukuStatus
 import kotlinx.coroutines.CoroutineScope
@@ -39,7 +41,7 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
 data class UniversalState(
-    /** There is a key to do it with ([PairKey]). Without it, the cable only. */
+    /** There is a key to do it with ([PairRecord]). Without it, the cable only. */
     val possible: Boolean = false,
     /** The desktop waits for this device: it sits beyond an edge there. */
     val wanted: Boolean = false,
@@ -118,6 +120,8 @@ class UniversalLink(
                 changed()
             }
         }
+        // Another key, or none: the session of the last one ends now.
+        PairRecord.of(context).onChange = ::restart
         job = scope.launch { dialForever() }
     }
 
@@ -135,13 +139,15 @@ class UniversalLink(
         session?.close()
     }
 
+    private fun key() = PairRecord.of(context).forUse(PairFormat.Use.UNIVERSAL)
+
     private fun displays() = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
     private fun networks() = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     /** What the desktop said on [UniversalHosts.TOPIC]. */
     fun announced(payload: String) {
-        if (PairKey.load() == null) return
+        if (key() == null) return
         val hosts = UniversalHosts.parse(payload) ?: return
         UniversalHosts.keep(context, payload)
         if (hosts.hosts.isEmpty()) session?.close()
@@ -169,8 +175,7 @@ class UniversalLink(
     private suspend fun dialForever() {
         val redial = Redial()
         while (currentCoroutineContext().isActive) {
-            val key = PairKey.load()
-            if (key == null) UniversalHosts.forget(context)
+            val key = key()
             val target = UniversalHosts.target(context, key)
             val cfg = settings.load()
             _state.value = _state.value.copy(possible = key != null, wanted = target != null)
@@ -212,7 +217,7 @@ class UniversalLink(
         var upSince = 0L
             private set
 
-        fun run(key: String, id: String, name: String) {
+        fun run(key: ByteArray, id: String, name: String) {
             val before = Process.getThreadPriority(Process.myTid())
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
             try {
@@ -231,8 +236,8 @@ class UniversalLink(
                 wasUp = true
                 upSince = SystemClock.elapsedRealtime()
                 session = this
-                // Stopped meanwhile: nobody would close it.
-                if (job == null) return
+                // Stopped meanwhile, or the key went: nobody would close it.
+                if (job == null || key()?.contentEquals(key) != true) return
                 _state.value = _state.value.copy(connected = true)
                 Log.i(TAG, "sealed channel to ${host.hostAddress}")
                 tellStatus()

@@ -78,6 +78,14 @@ class PairRecord internal constructor(
     @Synchronized
     fun forUse(use: PairFormat.Use): ByteArray? = current()?.key?.forUse(use)
 
+    /** There is a record, and the Keystore did not open it now: closed, but it may have a key. */
+    @Synchronized
+    internal fun unread(): Boolean = current() == null && file.exists() && !runCatching { mark.exists() }.getOrDefault(false)
+
+    /** Told after what this device takes changed: a key came, or it closed. */
+    @Volatile
+    var onChange: () -> Unit = {}
+
     /** The pair's [key], agreed as [device]. Throws when it was not kept, and then nothing changed. */
     @Synchronized
     internal fun keep(device: String, key: PairFormat.PairKey) {
@@ -90,6 +98,7 @@ class PairRecord internal constructor(
         val next = Kept(now.id, digest(now.token), key)
         write(next)
         kept = next
+        onChange()
     }
 
     /** Closes at once, its key with it. A missing record is a closed one. */
@@ -101,6 +110,7 @@ class PairRecord internal constructor(
             runCatching { FileOutputStream(file).use { it.fd.sync() } }.onFailure { tell("the record is still there") }
         }
         syncFolder()
+        onChange()
     }
 
     private fun current(): Kept? {

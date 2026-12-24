@@ -53,21 +53,23 @@ class PairExchangeTest {
 
     private class Plain : PairRecord.Mark {
         var there = false
-        override fun exists() = there
+        var lying = false
+        override fun exists() = there && !lying
         override fun create() { there = true }
         override fun seal(plain: ByteArray) = plain
-        override fun open(sealed: ByteArray) = sealed
+        override fun open(sealed: ByteArray) = if (lying) throw java.io.IOException("no answer") else sealed
     }
 
     private var now = 1_000_000L
     private var unlocked = true
     private lateinit var record: PairRecord
+    private lateinit var mark: Plain
     private lateinit var x: PairExchange
 
     @Before
     fun start() {
         tmp.root.listFiles()!!.forEach { it.delete() }
-        val mark = Plain()
+        mark = Plain()
         record = PairRecord(File(tmp.root, "pair"), mark, {}) { PairRecord.Facts("s22", "tok", true) }
         x = PairExchange(record, { now }, { unlocked })
         assertEquals(Standing.OLD, record.standing())
@@ -127,7 +129,7 @@ class PairExchangeTest {
     fun aProofIsForOneChallengeAndItsOwnSide() {
         val pc = compared()
         x.confirm(pc.code)
-        assertEquals("the device's own does not come back as the computer's", "other_key", pc.prove(side = PairFormat.Side.DEVICE)["r"])
+        assertEquals("the device's own does not come back as the computer's", "bad_proof", pc.prove(side = PairFormat.Side.DEVICE)["r"])
         assertEquals("none", x.prove("gr08", "s22", ByteArray(32), ByteArray(32))["r"])
         assertEquals("ok", x.challenge()["r"])
         now += PairExchange.CHALLENGE_LASTS
@@ -178,6 +180,20 @@ class PairExchangeTest {
         assertEquals("595", Pc().begin()["seconds"])
         now += PairExchange.LONG_WAIT
         paired()
+    }
+
+    @Test
+    fun aKeyThatDoesNotOpenNowIsNotSaidToBeNone() {
+        val pc = paired()
+        // Started again, with a Keystore that does not answer.
+        record = PairRecord(File(tmp.root, "pair"), mark, {}) { PairRecord.Facts("s22", "tok", true) }
+        x = PairExchange(record, { now }, { unlocked })
+        mark.lying = true
+        assertEquals("not_now", pc.prove()["r"])
+        mark.lying = false
+        assertEquals("ok", pc.prove()["r"])
+        record.close()
+        assertEquals("no_key", pc.prove()["r"])
     }
 
     @Test

@@ -148,7 +148,10 @@ class PairExchange internal constructor(
     @Synchronized
     internal fun challenge(): Map<String, String> {
         expire()
-        if (phase != Phase.CONFIRMED && record.standing() != Standing.KEYED) return no("no_key")
+        if (phase != Phase.CONFIRMED && record.standing() != Standing.KEYED) {
+            // Without one for sure the computer forgets its own.
+            return no(if (record.unread()) "not_now" else "no_key")
+        }
         val c = random()
         challenge = c to clock() + CHALLENGE_LASTS
         return OK + ("challenge" to hex(c))
@@ -167,10 +170,10 @@ class PairExchange internal constructor(
         val prove = r?.agreed?.key?.forUse(PairFormat.Use.PROVE) ?: record.forUse(PairFormat.Use.PROVE) ?: return no("no_key")
         val ends = PairFormat.Ends(pc, device)
         if (!PairFormat.verifyProof(prove, PairFormat.Side.PC, ends, mine, theirs, proof)) {
-            if (r == null) {
-                foreign = true
-                show()
-            }
+            // Of what is being agreed: it went wrong, and is nobody else's key.
+            if (r != null) return no("bad_proof")
+            foreign = true
+            show()
             return no("other_key")
         }
         if (r != null) {
