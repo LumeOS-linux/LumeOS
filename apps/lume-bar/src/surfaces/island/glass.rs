@@ -718,10 +718,12 @@ pub(crate) fn ink_part(share: f32) -> f32 {
 ///
 /// Both whole, the soft edges of the letters would add up: they looked bold
 /// until the island was gone, and then not, from one frame to the next. So this
-/// one goes as the bar's comes through its card, for an edge, `EDGE` of ink, to
-/// be as dark all along. The heart of a stroke is a little lighter halfway.
+/// one goes as the bar's comes through its card, for a point with `EDGE` of ink
+/// to be as dark all along: with soft edges and hearts together, the name and
+/// the artist weigh within 5 % of themselves. The heart of a stroke is a ninth
+/// lighter halfway.
 pub(crate) fn ink_part_over(a: f32, share: f32) -> f32 {
-    const EDGE: f32 = 0.6;
+    const EDGE: f32 = 0.75;
     let under = (1.0 - part(a, share)) * ink_part(1.0 - share);
     (1.0 - under) / (1.0 - under * EDGE)
 }
@@ -1198,8 +1200,8 @@ mod tests {
                 let mut last = [0.5, 1.0];
                 for n in 0..=60 {
                     let [edge, heart] = [0.5, 1.0].map(|ink| seen(ink, n));
-                    assert!((0.49..0.535).contains(&edge), "an edge {edge} on {a}, {n}, {late}");
-                    assert!(heart > 0.83, "a heart {heart} on {a}, {n}, {late}");
+                    assert!((0.49..0.57).contains(&edge), "an edge {edge} on {a}, {n}, {late}");
+                    assert!(heart > 0.87, "a heart {heart} on {a}, {n}, {late}");
                     assert!((edge - last[0]).abs() < 0.02 && (heart - last[1]).abs() < 0.035, "{last:?} to {edge} {heart} on {a}, {n}, {late}");
                     last = [edge, heart];
                 }
