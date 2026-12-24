@@ -32,6 +32,9 @@ const TOGETHER: usize = 2;
 const RHYTHM: Duration = Duration::from_micros(12_500);
 /// What the window says in its own words may take this long, counted from when the picture was asked for.
 const READS: Duration = Duration::from_millis(300);
+/// Whether a word that stays in the field of a race is erased and typed again. Off until it is sure of what it erases: the typing
+/// stops there, and the model decides.
+const TAKES_WORDS_BACK: bool = false;
 /// Rounds in a row in which no act went out: it is stuck.
 const STUCK: usize = 5;
 const NOBODY_THERE: &str = "no window is there: only windows can be reached, not the bar, the launcher or the empty desktop";
@@ -701,6 +704,9 @@ impl Race {
         const MISREAD: &str = "a word was turned down twice, so the text was misread there: look at it again and type what is left";
         self.held = None;
         self.reads = None;
+        if !TAKES_WORDS_BACK {
+            return Err("a word stays in the field, so the typing stopped there and nothing was taken back: look at the field and go on from it".into());
+        }
         let (client, element) = self.field.clone().ok_or(MISREAD)?;
         let read = || async { tokio::time::timeout(Duration::from_millis(300), client.read_text(&element)).await.ok().flatten() };
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1165,7 +1171,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_race_goes_on_after_a_letter_that_got_lost() {
+    async fn a_race_stops_at_a_word_that_stays_and_erases_nothing() {
         const TEXT: &str = "the quick brown fox jumps over the lazy dog and then it sleeps for a while";
         let words: Vec<&'static str> = TEXT.split(' ').collect();
         let (sock, seen) = daemon::tests::fake_comp("direct-race", "ok");
@@ -1178,8 +1184,15 @@ mod tests {
         let (all, now) = (words.clone(), Arc::clone(&seen));
         crate::scene::tests::FIELD.set(Some(Box::new(move || Some(race_shows(&now, &all, 13).0))));
         let went = tokio::time::timeout(Duration::from_secs(20), daemon::as_task(&shared, write(&shared, TEXT, Some(400)))).await.unwrap();
-        assert_eq!(went, Ok(()));
-        assert_eq!(race_shows(&seen, &words, 13), (String::new(), words.len()), "every word went through");
+        if TAKES_WORDS_BACK {
+            assert_eq!(went, Ok(()));
+            assert_eq!(race_shows(&seen, &words, 13), (String::new(), words.len()), "every word went through");
+            return;
+        }
+        assert!(went.unwrap_err().contains("a word stays in the field"));
+        let sent = sent(&seen);
+        assert!(sent.iter().all(|op| op["type"] != "key_combo"), "nothing is erased");
+        assert!(sent.len() < TEXT.len(), "and the rest is not typed");
     }
 
     /// A browser draws about a hundred letters a second: what was sent and is not drawn yet comes after a stop.
