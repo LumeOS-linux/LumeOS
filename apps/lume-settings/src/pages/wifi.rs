@@ -1570,18 +1570,24 @@ fn signal_icon_path(signal: u8) -> &'static str {
 
 fn mono_value_row<'a>(title: &'a str, value: &'a str, look: &Look) -> Element<'a, Msg> {
     let size = widgets::code_px(12.0);
+    let write = |s: &'a str| {
+        widget::text(s)
+            .size(size)
+            .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(size).into()))
+            .font(Font::MONOSPACE)
+            .class(cosmic::style::Text::Color(look.fg))
+            .align_x(cosmic::iced::alignment::Horizontal::Right)
+    };
+    let value: Element<'a, Msg> = if widgets::nevoa() {
+        // All on one line, or each on its own.
+        let each = value.split(" | ").map(|s| write(s).into());
+        crate::names::line_or_many(write(value).wrapping(Wrapping::None), widget::column::with_children(each).align_x(Alignment::End))
+    } else {
+        write(value).into()
+    };
     widget::row::with_children(vec![
         text::<Msg>(title, 12.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
-        widget::container(
-            widget::text(value)
-                .size(size)
-                .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(size).into()))
-                .font(Font::MONOSPACE)
-                .class(cosmic::style::Text::Color(look.fg))
-                .align_x(cosmic::iced::alignment::Horizontal::Right),
-        )
-        .align_right(Length::Fill)
-        .into(),
+        widget::container(value).align_right(Length::Fill).into(),
     ])
     .spacing(12)
     .align_y(Alignment::Center)

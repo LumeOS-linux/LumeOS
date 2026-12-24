@@ -160,6 +160,64 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Names<'_, M> {
     }
 }
 
+/// `line` where all of it fits, else `many`. For what is only seen.
+pub fn line_or_many<'a, M: 'a>(line: impl Into<Element<'a, M>>, many: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    Element::new(LineOrMany([line.into(), many.into()]))
+}
+
+struct LineOrMany<'a, M>([Element<'a, M>; 2]);
+
+#[derive(Clone, Copy, Default)]
+struct Many(usize);
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for LineOrMany<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Many>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Many::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.0.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.0);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let line = self.0[0].as_widget_mut().layout(&mut tree.children[0], renderer, &layout::Limits::new(Size::ZERO, Size::INFINITE));
+        let many = cut(limits.max().width, line.size().width);
+        tree.state.downcast_mut::<Many>().0 = usize::from(many);
+        if many { self.0[1].as_widget_mut().layout(&mut tree.children[1], renderer, limits) } else { line }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let i = tree.state.downcast_ref::<Many>().0;
+        self.0[i].as_widget().draw(&tree.children[i], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        let i = tree.state.downcast_ref::<Many>().0;
+        self.0[i].as_widget_mut().operate(&mut tree.children[i], layout, renderer, operation);
+    }
+}
+
 /// What is in a libcosmic button of no padding, for a tip in it to be by its
 /// words: the button counts its own place twice in what it says to an overlay.
 pub fn in_a_button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
@@ -278,5 +336,19 @@ mod tests {
         assert_eq!(shown([LONG, "Connected"], 120.0), 2);
         assert_eq!(shown(["Speakers", LONG], 120.0), 4, "of the second line, where that is the one cut");
         assert!(!cut(80.0, 80.4), "less than half a pixel is of the shaping");
+    }
+
+    #[test]
+    fn addresses_are_on_one_line_or_each_on_its_own() {
+        let all = ["198.51.100.153", "203.0.113.153", "192.0.2.1"];
+        let of = || {
+            let write = |s: String| widget::text(s).size(14.0);
+            let many = widget::column::with_children(all.map(|s| write(s.into()).into()));
+            LineOrMany::<()>([write(all.join(" | ")).wrapping(Wrapping::None).into(), many.into()])
+        };
+        let (one, line) = laid::<Many>(of(), 600.0, |m| m.0);
+        let (many, tall) = laid::<Many>(of(), 200.0, |m| m.0);
+        assert_eq!((one, many), (0, 1));
+        assert!((tall - 3.0 * line).abs() < 1.0, "{tall} of {line}");
     }
 }
