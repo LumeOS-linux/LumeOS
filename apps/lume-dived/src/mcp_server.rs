@@ -114,7 +114,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "dive_see",
-            "description": "Capture the focused monitor or a specific window as a compact JPEG image with logical coordinate metadata so you can inspect visual UI state.",
+            "description": "Capture the focused monitor or a specific window as a compact JPEG image with logical coordinate metadata so you can inspect visual UI state. The dark floating pill with a line of text under it, at the top unless the user moved it, is the Dive's own: ignore it and never click on it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -165,7 +165,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "reason": {
                         "type": "string",
-                        "description": "Short human-readable label displayed next to the agent cursor (e.g. 'Clicking search box', 'Scrolling down')."
+                        "description": "ALWAYS give it: the user reads it while the steps run. Up to 8 words in the user's language on what these steps are for (e.g. 'Abrindo o menu de formas'). Never what is typed, never that something is done."
                     },
                     "coord_space": {
                         "type": "string",

@@ -148,7 +148,7 @@ pub(crate) struct SharedState {
     /// The generation the turn began with, for what its model asks through the socket.
     turn_gen: u64,
     /// The end of the turn was not said yet.
-    turn_open: bool,
+    pub(crate) turn_open: bool,
     /// Where the time of a typed request goes.
     pub(crate) times: Times,
     /// The events of the ones that ended.
@@ -224,6 +224,8 @@ pub(crate) struct SharedState {
     menus_in_doubt: Vec<(u64, String)>,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     pub(crate) unsettled: Option<(String, Instant)>,
+    /// What the tools of a request did, for its last word.
+    deeds: crate::doing::Deeds,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
     pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
@@ -435,6 +437,7 @@ impl SharedState {
             unsure_text: false,
             menus_in_doubt: Vec::new(),
             unsettled: None,
+            deeds: crate::doing::Deeds::default(),
             given: None,
             agent_guard: TurnGuard::for_agent(),
             confirm: crate::confirm::Desk::default(),
@@ -2018,7 +2021,7 @@ pub(crate) fn ask_what_opened(shared: &Arc<Mutex<SharedState>>, st: &mut SharedS
 }
 
 /// The host of an address.
-fn host_of(url: &str) -> String {
+pub(crate) fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase()
 }
@@ -2822,7 +2825,7 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
 /// is read for it, and is not kept for later.
 async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     if !switch::needs_dive_on(&req) {
-        return carry_out(req, shared).await;
+        return carry_out_in_sight(req, shared).await;
     }
     let why = switch::refusal(&req);
     let on = {
@@ -2835,7 +2838,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
     };
     let Some(on) = on else { return DaemonReply::err(why) };
     let work = async {
-        if awake(shared, &req, WAKES_IN).await { carry_out(req, shared).await } else { DaemonReply::err(WAKING) }
+        if awake(shared, &req, WAKES_IN).await { carry_out_in_sight(req, shared).await } else { DaemonReply::err(WAKING) }
     };
     if let Some(reply) = on.while_on(Box::pin(work)).await {
         return reply;
@@ -2846,6 +2849,43 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         st.go_dark();
     }
     DaemonReply::err(why)
+}
+
+/// [`carry_out`], and the pill says what a tool of the slower model does, and that the model thinks once it has the answer.
+async fn carry_out_in_sight(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
+    let steps = if let ClientRequest::McpSteps { steps, .. } = &req { Some(steps.clone()) } else { None };
+    let tool = crate::doing::of_a_tool(&req);
+    let turn = { let st = shared.lock().await; st.turn_open.then_some(st.turns) };
+    if turn.is_none() || steps.is_none() && tool.is_none() {
+        return Box::pin(carry_out(req, shared)).await;
+    }
+    let act = match (tool, steps) {
+        (Some((now, act)), _) => {
+            crate::doing::now(shared, now).await;
+            act.into_iter().collect()
+        }
+        (None, steps) => {
+            let scene = { shared.lock().await.scene_client.clone() }.latest().await;
+            let scene = scene.unwrap_or_else(|| Arc::new(Scene::empty(0, None, "")));
+            let steps: Vec<Step> = steps.into_iter().flatten().filter_map(|raw| parse_step(&raw).ok()).collect();
+            let typed = steps.iter().filter_map(|step| if let Step::Type { text, .. } = step { Some(text.clone()) } else { None });
+            shared.lock().await.deeds.typed.extend(typed);
+            steps.iter().map(|step| crate::doing::of(step, &scene, crate::doing::As::Act)).collect::<Vec<_>>()
+        }
+    };
+    let reply = Box::pin(carry_out(req, shared)).await;
+    let ran = match reply.payload.as_ref().and_then(|payload| payload["done"].as_array()) {
+        _ if reply.ok => usize::MAX,
+        done => done.map_or(0, Vec::len),
+    };
+    let mut st = shared.lock().await;
+    if !st.turn_open || Some(st.turns) != turn {
+        return reply;
+    }
+    st.deeds.batch(act, ran);
+    drop(st);
+    crate::doing::waits(shared, crate::doing::FOR_THE_MODEL).await;
+    reply
 }
 
 async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
@@ -4045,6 +4085,11 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
     st.halt_motion();
+    // For whoever looks for what went wrong: what the user read, by the rule of every text of the trace.
+    let mut typed = std::mem::take(&mut st.deeds.typed);
+    typed.extend(st.ran_once.iter().filter_map(|once| if let Once::Text { text, .. } = once { Some(text.clone()) } else { None }));
+    let secret = in_front(&st.wm_state).map_or_else(|| crate::risk::tells_of_a_password(&st.asked, "", ""), |w| crate::risk::tells_of_a_password(&st.asked, &w.app_id, &w.title));
+    trace::emit("turn.answer", json!({ "ok": ok, "text": trace::told(summary, &typed, secret) }));
     st.ran_once.clear();
     st.unsure_text = false;
     st.active_cancel = None;
@@ -4215,6 +4260,7 @@ pub(crate) async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::from(st.sent());
+        st.deeds = crate::doing::Deeds::default();
         st.given = None;
         st.ran_once.clear();
         st.sends = asks_for_a_deed(&prompt);
@@ -4566,6 +4612,7 @@ pub(crate) async fn start_prompt_turn(
         }
 
         // Deep: the model works through Dive's MCP tools.
+        crate::doing::waits(&shared_clone, crate::doing::FOR_THE_MODEL).await;
         let times = { shared_clone.lock().await.times.clone() };
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
@@ -4604,7 +4651,9 @@ pub(crate) async fn start_prompt_turn(
                     } else {
                         not_done(STOPPED, None)
                     };
-                    if end_turn(&mut st, turn, ok, &summary) == Some(true) {
+                    // The model may tell a part of it, or that all is done: under its words is what the Dive knows.
+                    let written = st.deeds.line().map_or_else(|| summary.clone(), |line| format!("{summary}\n{line}"));
+                    if end_turn(&mut st, turn, ok, &written) == Some(true) {
                         speak(&mut st, &summary);
                     }
                     break;
@@ -4997,7 +5046,7 @@ fn quoted(name: &str) -> String {
     if short.len() < flat.len() { format!("\"{short}…\"") } else { format!("\"{short}\"") }
 }
 
-fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
+pub(crate) fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
     at.element.and_then(|id| scene.find(id)).or_else(|| scene.find_by_name(at.text.as_deref()?))
 }
 
@@ -5078,7 +5127,7 @@ fn with_the_text(said: String, step: &Step, saw: Option<&Saw>, prompt: &str, app
 }
 
 /// The keys, when all of them are known: the model may write anything there.
-fn key_words(keys: &[String]) -> Option<String> {
+pub(crate) fn key_words(keys: &[String]) -> Option<String> {
     const KNOWN: [&str; 29] = [
         "ctrl", "control", "shift", "alt", "super", "meta", "enter", "return", "tab", "esc", "escape", "space", "backspace",
         "delete", "home", "end", "pageup", "pagedown", "up", "down", "left", "right", "insert", "f1", "f2", "f3", "f5", "f11", "f12",
@@ -5212,7 +5261,7 @@ fn long_failure(error: &str, sent: bool) -> String {
 }
 
 /// Failed steps the Fast loop goes on after: in one request, and one after the other. Every look at
-/// the screen counts towards [`MAX_LOOKS`], whatever it is for.
+/// the screen counts towards [`MAX_LOOKS`], whatever it is for. A request with several parts gets more, see [`TurnLog::looks`].
 const MAX_RETRIES: usize = 3;
 const MAX_RETRIES_IN_A_ROW: usize = 2;
 const MAX_LOOKS: usize = 5;
@@ -5907,6 +5956,10 @@ struct TurnLog {
     doubt: bool,
     /// The doubt is only of the last press, and the plan had nothing after it.
     only_last: bool,
+    /// What the request orders. With several things the first effect is not the end of it.
+    orders: proof::Orders,
+    /// The model was asked once whether nothing is left, with fewer steps done than there were orders.
+    asked_for_the_rest: bool,
     /// What the next prompt says about all this.
     note: String,
 }
@@ -5964,7 +6017,7 @@ impl TurnLog {
             self.retries += 1;
             self.in_a_row += 1;
         }
-        let goes_on = self.retries <= MAX_RETRIES && self.in_a_row <= MAX_RETRIES_IN_A_ROW;
+        let goes_on = self.retries <= self.tries() && self.in_a_row <= MAX_RETRIES_IN_A_ROW;
         trace::emit("turn.trouble", json!({ "why": self.trouble, "retry": goes_on, "done": self.done.len() }));
         self.tell(
             json!({ "error": clip(error), "not_done": left.iter().take(8).map(clip_step).collect::<Vec<_>>(), "changed": changed.map(clip) }),
@@ -5975,16 +6028,56 @@ impl TurnLog {
         goes_on
     }
 
-    /// The batch ended and the model asked for another look.
+    /// How often the screen is looked at for this request.
+    fn looks(&self) -> usize {
+        const MOST: usize = 20;
+        if self.orders.are_several() { (MAX_LOOKS + 3 * (self.orders.acts + self.orders.tells)).min(MOST) } else { MAX_LOOKS }
+    }
+
+    /// How many plans of this request may break off. A long one meets more that is in the way.
+    fn tries(&self) -> usize {
+        if self.orders.are_several() { MAX_RETRIES + self.orders.acts.min(4) } else { MAX_RETRIES }
+    }
+
+    /// The batch ended, and the model asked for another look or the request has more parts.
     fn goes_on(&mut self, changed: Option<&str>) {
         self.in_a_row = 0;
         self.trouble = None;
         self.left.clear();
+        if self.orders.are_several() {
+            return self.tell(
+                json!({ "changed": changed.map(clip) }),
+                "The request has several parts. Go through them one by one, in the words of the USER, against `done` and the image, and \
+                 plan only what is left. It is over when ALL of them are: only then answer without actions, with \"done\": true and the \
+                 outcome in `say`. If a part cannot be done, answer \"done\": false and name that part in `say`, with the reason.",
+            );
+        }
         self.tell(
             json!({ "changed": changed.map(clip) }),
             "Plan only what is left. If nothing is, answer without actions: \"done\": true only if the image shows the \
              request carried out, and `say` with the outcome.",
         );
+    }
+
+    /// Whether the model says that all is done with fewer steps than there were orders. One step may be two of them, so it is asked
+    /// once, and what it answers then counts.
+    fn asks_for_the_rest(&mut self, deeds: usize) -> bool {
+        if !self.orders.are_several() || deeds >= self.orders.acts || std::mem::replace(&mut self.asked_for_the_rest, true) {
+            return false;
+        }
+        self.tell(
+            json!({ "steps_that_ran": deeds, "orders_of_the_user": self.orders.acts }),
+            "You said that it is over, and fewer steps ran than the USER gave orders. Read the request again, part by part, and look at \
+             the image. Plan what is left. Only if the image shows ALL of it done, answer \"done\": true. If a part cannot be done, \
+             answer \"done\": false and name that part in `say`, with the reason.",
+        );
+        true
+    }
+
+    /// The model gave up on the rest of a request with several parts, and says which.
+    fn in_part(&self, say: &str) -> String {
+        let rest = if say.is_empty() { "O modelo não disse o que faltou." } else { say };
+        format!("Fiz só uma parte: {}. {rest}", self.did())
     }
 
     /// The steps ran and nothing shows that they worked.
@@ -6074,7 +6167,7 @@ impl TurnLog {
     fn looks_done(&self) -> String {
         let mut out = first_up(&self.did());
         // It says already that nobody could look.
-        out.push_str(if out.ends_with(BLIND) { "." } else { ". Pela imagem parece feito, mas não consegui confirmar." });
+        out.push_str(if out.ends_with(BLIND) { "." } else { ". Parece feito; não consegui conferir." });
         out
     }
 
@@ -6966,7 +7059,8 @@ async fn run_claude_skydive_loop(
     turn: u64,
     cancel_rx: watch::Receiver<bool>,
 ) -> Option<Climb> {
-    let mut log = TurnLog { note: unsettled(&shared).await, ..TurnLog::default() };
+    let mut log = TurnLog { note: unsettled(&shared).await, orders: proof::Orders::of(prompt), ..TurnLog::default() };
+    let (several, looks) = (log.orders.are_several(), log.looks());
     // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
@@ -6975,6 +7069,8 @@ async fn run_claude_skydive_loop(
     let mut quiet: Option<&str> = None;
     // The screen before a press whose effect was not seen yet.
     let mut waiting: Option<Waiting> = None;
+    // The same for the verdict: before the last press, also when something went out after it.
+    let mut unseen_since: Option<Arc<Scene>> = None;
     let mut stopped = false;
     let mut end: Option<(bool, String)> = None;
     let epoch = task_gen(&shared).await;
@@ -6984,13 +7080,14 @@ async fn run_claude_skydive_loop(
 
     // The last click had no picture to go by.
     let mut aims_again = false;
-    for step_idx in 0..MAX_LOOKS {
+    for step_idx in 0..looks {
         // A stop during the last batch or before a new try: the model is not even asked.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
             break;
         }
 
+        crate::doing::now(&shared, crate::doing::LOOKS.into()).await;
         // What was not seen yet may be there by now, and then no picture is needed.
         let mut looked: Option<Arc<Scene>> = None;
         if waiting.is_some() {
@@ -7004,7 +7101,9 @@ async fn run_claude_skydive_loop(
                 stopped = true;
                 break;
             }
-            if showed {
+            if showed && several {
+                log.goes_on(None);
+            } else if showed {
                 // It worked, only later than the look after it. That was the whole plan: nobody has to be asked.
                 end = Some((true, log.finished()));
                 break;
@@ -7070,6 +7169,7 @@ async fn run_claude_skydive_loop(
             }
         };
 
+        crate::doing::waits(&shared, crate::doing::FOR_THE_MODEL).await;
         let time = times::part(&shared, Part::Model).await;
         let mut spent = Spent::default();
         let answer = worker_pool.run_claude_inline_vision_step(
@@ -7174,18 +7274,35 @@ async fn run_claude_skydive_loop(
 
         if !acts {
             if mode == DiveMode::Act && plan.continue_loop {
-                if step_idx + 1 == MAX_LOOKS {
+                if step_idx + 1 == looks {
                     log.trouble = Some(if log.done.is_empty() { in_plain_words(OUT_OF_LOOKS) } else { TOO_MANY_LOOKS });
                     gave_up = true;
                 }
                 tokio::time::sleep(Duration::from_millis(280)).await;
                 continue;
             }
+            if mode == DiveMode::Act && plan.done != Some(false) && !log.done.is_empty() && step_idx + 1 < looks {
+                let deeds = shared.lock().await.proof.deeds();
+                if log.asks_for_the_rest(deeds) {
+                    continue;
+                }
+            }
             // It would be told as not confirmed: one more look first, and only then.
             if plan.done != Some(false) && waiting.is_some() {
                 let now = refresh_scene(&shared, "claude_fast_last").await;
                 if settle(&shared, &mut waiting, &now).await {
                     log.showed();
+                }
+            }
+            // Something may have come later than the look after the press, or after another step since.
+            if plan.done != Some(false)
+                && let Some(before) = &unseen_since
+                && shared.lock().await.proof.may_have_gone_on()
+            {
+                let now = refresh_scene(&shared, "claude_fast_verdict").await;
+                if now.went_on_since(before) {
+                    trace::emit("turn.settled", json!({ "by": "the window went on" }));
+                    shared.lock().await.proof.went_on();
                 }
             }
             // It may have closed while the model thought.
@@ -7206,6 +7323,7 @@ async fn run_claude_skydive_loop(
                     let (sure, fact) = log.with_menu(open, proof);
                     (sure && verdict != Some(false), format!("{fact}{said}"))
                 }
+                Some(false) if several && standing == Fate::Seen && !log.done.is_empty() && log.trouble.is_none() => (false, log.in_part(&say)),
                 Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed(proof))),
                 // Nothing ran: whatever the model says it did, it did not.
                 _ if log.done.is_empty() => (false, log.unconfirmed(proof)),
@@ -7218,11 +7336,12 @@ async fn run_claude_skydive_loop(
                 Some(true) | None if unread_only && !crate::proof::asks_to_act(prompt) => (true, with_acts(say)),
                 Some(true) | None if unread_only => (false, log.unconfirmed(proof)),
                 Some(true) if standing == Fate::Seen => (true, log.finished()),
-                // Only the model saw it, in the picture. It ends here, and it is not told as done.
-                Some(true) if standing == Fate::Ran => {
+                // Only the model saw it, in the picture. It ends here, told as what it is: no error, and nothing that was checked.
+                // A text that left its field may have gone to somebody, and the user has to look.
+                Some(true) if standing == Fate::Ran && !proof.has_lost_sight() => {
                     trace::emit("turn.unconfirmed", json!({ "why": "only the picture shows it", "done": log.done.len() }));
                     let said = if say.is_empty() { String::new() } else { format!(" O modelo respondeu: {say}") };
-                    (false, format!("{}{said}", log.looks_done()))
+                    (true, format!("{}{said}", log.looks_done()))
                 }
                 // It forgot the verdict. What was seen stands, when nothing is in doubt.
                 None if standing == Fate::Seen && !log.doubt && log.trouble.is_none() => (true, if say.is_empty() { log.finished() } else { with_acts(say) }),
@@ -7237,6 +7356,13 @@ async fn run_claude_skydive_loop(
         let front = in_front(if frame.sight.is_some() { &sight.windows } else { &wm_state });
         let began = front.map(|w| Pinned { seen: Some(Arc::clone(&sight)), ..Pinned::at(w) });
         let acts_before = shared.lock().await.proof.acts().len();
+        let steps: Vec<Step> = plan.ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
+        crate::doing::says(&shared, plan.doing.as_ref().and_then(|words| words.as_str()), &steps).await;
+        if let Some(open) = &plan.open {
+            crate::doing::now(&shared, crate::doing::opens(open.app.as_deref(), open.url.as_deref()).0).await;
+        } else if plan.window.is_some() {
+            crate::doing::now(&shared, "Mexendo na janela".into()).await;
+        }
         let result = run_plan(&shared, &plan, &scene, prompt, turn, began, &mut log).await;
         screen_cache.invalidate().await;
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -7261,6 +7387,12 @@ async fn run_claude_skydive_loop(
         };
         let still = changed.is_none_or(|changed| proof::fate_of_change(changed) != Fate::Seen);
         let awaited = shared.lock().await.proof.awaited().filter(|_| still);
+        {
+            let st = shared.lock().await;
+            if st.proof.acts().iter().skip(acts_before).any(|act| act.kind.presses() && act.fate != Some(Fate::Nothing)) {
+                unseen_since = Some(Arc::clone(&scene));
+            }
+        }
         waiting = awaited.map(|kind| {
             let open = plan.open.as_ref().filter(|_| kind == Kind::Open);
             let launch = open.and_then(|o| crate::open::plan(o.app.as_deref(), o.url.as_deref(), &[], config, &command_exists).ok());
@@ -7285,7 +7417,7 @@ async fn run_claude_skydive_loop(
             }
             Err(Halted::Retry { error, left, changed }) => {
                 aims_again = error == PICTURE_OLD;
-                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
+                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == looks {
                     gave_up = ![REPEATED, REPEATED_LATER, BROKEN_PLAN].contains(&error.as_str());
                     break;
                 }
@@ -7296,9 +7428,11 @@ async fn run_claude_skydive_loop(
                     log.effect = words;
                 }
                 log.goes_on(changed.as_deref());
-                if let Some(open) = log.menu_unused().filter(|_| !plan.continue_loop) {
+                // The first effect of a request with several parts is not the last.
+                let more = plan.continue_loop || several;
+                if let Some(open) = log.menu_unused().filter(|_| !more) {
                     // One more look, and then what is on the screen is told.
-                    if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == MAX_LOOKS {
+                    if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == looks {
                         end = Some(log.with_menu(open, &shared.lock().await.proof));
                         break;
                     }
@@ -7308,7 +7442,7 @@ async fn run_claude_skydive_loop(
                     } else {
                         log.shows_the_menu();
                     }
-                } else if !plan.continue_loop {
+                } else if !more {
                     if seen && !log.doubt {
                         end = Some((true, log.still_open(log.finished())));
                         break;
@@ -7319,9 +7453,11 @@ async fn run_claude_skydive_loop(
                         }
                         log.looks_closer(changed.as_deref());
                     }
-                } else if step_idx + 1 == MAX_LOOKS {
+                } else if step_idx + 1 == looks {
                     log.trouble = Some(TOO_MANY_LOOKS);
                     gave_up = true;
+                } else if !seen && !plan.continue_loop && !log.looked {
+                    log.looks_closer(changed.as_deref());
                 } else if !seen {
                     // The model wants more, and what it says later is no proof of this one.
                     log.doubt = true;
@@ -9257,8 +9393,11 @@ pub(crate) mod tests {
         });
     }
 
+    const MAY_DO: &str = "escreve no firefox, no lume-edit ou no leitor, manda a mensagem e aperta enter";
+
     pub(crate) fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
-        let (events_tx, _) = broadcast::channel(16);
+        // as much as the daemon has
+        let (events_tx, _) = broadcast::channel(256);
         let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, events_tx);
         st.comp = LumeCompBackend::with_socket(socket);
         st.status.mode = DiveMode::Act;
@@ -9266,7 +9405,7 @@ pub(crate) mod tests {
         st.looked = Some("1".into());
         // the app says nothing of itself: the user agreed to type there, and wants its Enter
         st.turn_guard.told = agreed();
-        st.asked = "escreve no firefox, no lume-edit ou no leitor, manda a mensagem e aperta enter".into();
+        st.asked = MAY_DO.into();
         // a focused window, which keys need (R2-B6b)
         st.wm_state = WmState {
             windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
@@ -17252,19 +17391,19 @@ sys.stdin.read()
         let failed = |said: &str| json!({ "type": "result", "is_error": true, "result": said });
         let cut = "A ligação com o Claude caiu no meio. Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
         for (at, said) in ["API Error: Connection closed mid-response.", "Unable to connect to API (ConnectionRefused)"].into_iter().enumerate() {
-            for (used, acts) in [("click", click()), ("none", vec![])] {
-                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), acts, &[failed(said)]).await, (1, false, cut.into()), "{said}");
+            for (used, acts, did) in [("click", click(), "\nFiz: clicar na tela."), ("none", vec![], "")] {
+                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), acts, &[failed(said)]).await, (1, false, format!("{cut}{did}")), "{said}");
             }
         }
         let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
         let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
         let part = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
         assert_eq!(long_request_that_ends("long-room", vec![], &[tool, failed(no_room)]).await, (1, false, told.into()), "it only looked");
-        assert_eq!(long_request_that_ends("long-room-click", click(), &[failed(no_room)]).await, (1, false, format!("{told} {part}")));
+        assert_eq!(long_request_that_ends("long-room-click", click(), &[failed(no_room)]).await, (1, false, format!("{told} {part}\nFiz: clicar na tela.")));
         // words that nobody here knows, as another version of `claude` may use
         let (asked, ok, summary) = long_request_that_ends("long-unknown-click", click(), &[failed("Zebra: the quasar left the building")]).await;
         assert_eq!((asked, ok), (1, false));
-        assert!(summary.ends_with(part) && !summary.contains("Zebra"), "{summary}");
+        assert!(summary.ends_with(&format!("{part}\nFiz: clicar na tela.")) && !summary.contains("Zebra"), "{summary}");
     }
 
     #[tokio::test]
@@ -17274,6 +17413,7 @@ sys.stdin.read()
             let shared = acting(&sock);
             let mut st = shared.lock().await;
             st.proof = Proof::from(st.sent());
+        st.deeds = crate::doing::Deeds::default();
             (st.turn_open, st.stopped_by) = (true, Some(LOST));
             if sent {
                 st.went_out();
@@ -18988,6 +19128,8 @@ sys.stdin.read()
             inputs: usize,
             /// What the HUD showed before the end, and what was said out loud.
             shown: Vec<String>,
+            /// The line of the pill, in order, with its kind.
+            going: Vec<(String, String)>,
             spoken: Vec<String>,
         }
 
@@ -19006,10 +19148,12 @@ sys.stdin.read()
             let mut events = shared.lock().await.events_tx.subscribe();
             let (_keep, cancel) = watch::channel(false);
             turn_on(&shared, &script, staged, cancel).await;
-            let mut shown = Vec::new();
+            let (mut shown, mut going) = (Vec::new(), Vec::new());
             while let Ok(event) = events.try_recv() {
                 match event {
                     DaemonEvent::AssistantDelta { text } => shown.push(text),
+                    // What goes on is shown as it goes on, see `doing.rs`.
+                    DaemonEvent::StepLog { step } if ["doing", "wait", "phrase", "next"].contains(&step.kind.as_str()) => going.push((step.kind, step.detail)),
                     DaemonEvent::StepLog { step } => shown.push(step.detail),
                     DaemonEvent::OverlayUpdated { items } => shown.push(serde_json::to_string(&items).unwrap()),
                     _ => {}
@@ -19023,6 +19167,7 @@ sys.stdin.read()
                 asked: script.asked(),
                 inputs: inputs(&seen),
                 shown,
+                going,
                 spoken: HEARD.with(|h| h.borrow().clone()),
             }
         }
@@ -19033,7 +19178,8 @@ sys.stdin.read()
             let (config, turn, asked) = {
                 let mut st = shared.lock().await;
                 st.turn_open = true;
-                let asked = Some(st.asked.clone()).filter(|asked| !asked.is_empty()).unwrap_or_else(|| "salva o rascunho".into());
+                // What `acting` lets the Dive do is several orders, and a request with several goes on: these tests are of one.
+                let asked = Some(st.asked.clone()).filter(|asked| !asked.is_empty() && asked != MAY_DO).unwrap_or_else(|| "manda a mensagem".into());
                 st.wm_state.windows.iter_mut().filter(|w| w.title.is_empty()).for_each(|w| w.title = "Início".into());
                 st.config.claude_bin = Some(script.0.join("cli").to_string_lossy().into_owned());
                 (st.config.clone(), st.turns, asked)
@@ -19121,6 +19267,21 @@ sys.stdin.read()
                 assert!(!turn.ok && turn.answer.starts_with("Não consegui: ") && turn.answer.contains("clicar num ponto da tela"), "{}", turn.answer);
                 assert!(!turn.answer.contains(error) && !turn.answer.contains("Salvando"), "{}", turn.answer);
             }
+        }
+
+        #[tokio::test]
+        async fn the_pill_says_what_goes_on_all_along() {
+            let types = r#"{"say":null,"doing":"Escrevendo o nome","ops":[{"type":"type_text","text":"hunter2"},{"type":"key","key":"Tab"}]}"#;
+            let turn = run_with("pill", &[types, GIVES_UP], vec![], in_a_game).await;
+            let lines: Vec<(&str, &str)> = turn.going.iter().map(|(kind, line)| (kind.as_str(), line.as_str())).collect();
+            for line in [("doing", "Olhando a tela"), ("wait", "Esperando a IA"), ("phrase", "Escrevendo o nome"), ("doing", "Digitando…"), ("next", "apertar Tab")] {
+                assert!(lines.contains(&line), "{line:?}: {lines:?}");
+            }
+            assert!(lines.iter().position(|l| l.1 == "Esperando a IA") < lines.iter().position(|l| l.1 == "Digitando…"), "{lines:?}");
+            assert!(!format!("{lines:?}").contains("hunter2"), "{lines:?}");
+            // a phrase of another kind is no reason to turn the plan down
+            let turn = run("pill-odd", &[r#"{"doing":7,"ops":[{"type":"click","x":5,"y":5}]}"#], vec![worked("clicked \"A\"", "the page changed from \"A\" to \"B\"", "B")]).await;
+            assert!(turn.ok, "{}", turn.answer);
         }
 
         #[tokio::test]
@@ -19502,13 +19663,58 @@ sys.stdin.read()
             crate::actions::tests::describe_screen(None);
         }
 
+        /// How the user asks: more than one thing in a sentence. The first effect is not the end of it.
+        #[tokio::test]
+        async fn a_request_with_several_parts_goes_on_until_the_last() {
+            let step = |x: usize| format!(r#"{{"ops":[{{"type":"click","x":{x},"y":5}}]}}"#);
+            let page = |to: &str| worked("clicked \"Seguir\"", &format!("the page changed from \"antes\" to \"{to}\""), to);
+            let done = r#"{"say":"Pronto, terminei.","done":true}"#;
+            let asks = |what: &'static str| move |st: &mut SharedState| st.asked = what.into();
+            // the model forgets `continue_loop` every time
+            for (i, asked) in ["abre o site, inicia uma corrida e termina", "entra na loja, procura um tênis preto e coloca no carrinho", "abre o jogo depois começa uma partida e ganha"].into_iter().enumerate() {
+                let turn = run_with(&format!("parts{i}"), &[&step(5), &step(200), &step(400), done], vec![page("1"), page("2"), page("3")], asks(asked)).await;
+                assert_eq!((turn.ok, turn.asked.len()), (true, 4), "{asked}: {}", turn.answer);
+                assert!(turn.answer.starts_with("Pronto, terminei."), "{}", turn.answer);
+                assert!(turn.asked[1..].iter().all(|note| note.contains("The request has several parts")), "{asked}");
+            }
+            // it says that all is done after the first of three: it is asked once, and goes on
+            let turn = run_with("parts-early", &[&step(5), done, &step(200), &step(400), done], vec![page("1"), page("2"), page("3")], asks("abre o site, inicia uma corrida e termina")).await;
+            assert_eq!((turn.ok, turn.asked.len()), (true, 5), "{}", turn.answer);
+            assert!(turn.asked[2].contains("fewer steps ran"), "{}", turn.asked[2]);
+            // one step may be two of the orders: it is not asked twice
+            let turn = run_with("parts-once", &[&step(5), done, done], vec![page("1")], asks("abre o site e entra na conta")).await;
+            assert_eq!((turn.ok, turn.asked.len()), (true, 3), "{}", turn.answer);
+            // what could not be done is told, and what was done before it
+            let gives_up = r#"{"say":"Não achei como terminar a corrida.","done":false}"#;
+            let turn = run_with("parts-half", &[&step(5), &step(200), gives_up], vec![page("1"), page("2")], asks("abre o site, inicia uma corrida e termina")).await;
+            assert!(!turn.ok && turn.answer.starts_with("Fiz só uma parte: ") && turn.answer.ends_with("Não achei como terminar a corrida."), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_request_of_one_thing_takes_one_question() {
+            for (i, asked) in ["salva o rascunho", "abre o site da prefeitura", "clica em seguir"].into_iter().enumerate() {
+                let turn = run_with(&format!("single{i}"), &[CLICK, GIVES_UP], vec![worked("clicked \"Seguir\"", "the page changed from \"antes\" to \"1\"", "1")], |st| st.asked = asked.into()).await;
+                assert_eq!((turn.ok, turn.asked.len()), (true, 1), "{asked}: {}", turn.answer);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_long_request_has_an_end_too() {
+            let more = |x: usize| format!(r#"{{"ops":[{{"type":"hover","x":{x},"y":5}}]}}"#);
+            let plans: Vec<String> = (0..30).map(more).collect();
+            let plans: Vec<&str> = plans.iter().map(String::as_str).collect();
+            let turn = run_with("parts-limit", &plans, (0..30).map(|_| worked("pointed at \"A\"", NOTHING, "")).collect(), |st| st.asked = "abre o site, inicia uma corrida e termina".into()).await;
+            assert_eq!(turn.asked.len(), 14);
+            assert!(!turn.ok && turn.answer.contains("mais passos"), "{}", turn.answer);
+        }
+
         #[tokio::test]
         async fn a_click_without_an_effect_is_not_reported_as_done() {
             let page = || worked("clicked \"Salvar rascunho\"", NOTHING, "Editor");
-            // the model saw the page: that is an answer
+            // the model saw the page: that is an answer, and no error, though nobody checked it
             let turn = run("seen", &[CLICK, r#"{"say":"O rascunho está salvo.","done":true}"#], vec![page()]).await;
-            let looks = "Cliquei em um item da tela. Pela imagem parece feito, mas não consegui confirmar. O modelo respondeu: O rascunho está salvo.";
-            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (false, looks, 2));
+            let looks = "Cliquei em um item da tela. Parece feito; não consegui conferir. O modelo respondeu: O rascunho está salvo.";
+            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, looks, 2));
             // it says so without having looked for it, or saw that it did not work
             for (i, verdict) in [r#"{"say":"Salvei o rascunho."}"#, r#"{"say":"O aviso cobre o botão.","done":false}"#, "Salvei o rascunho."].iter().enumerate() {
                 let turn = run(&format!("unseen{i}"), &[CLICK, verdict], vec![page()]).await;
@@ -19553,7 +19759,7 @@ sys.stdin.read()
             };
             assert_eq!(slow(true).await, (true, "O rascunho está salvo.\nFiz: clicar num ponto da tela.".into(), 2));
             let (ok, answer, asked) = slow(false).await;
-            assert!(!ok && asked == 2 && answer.contains("não consegui confirmar"), "{answer}");
+            assert!(ok && asked == 2 && answer.contains("Parece feito; não consegui conferir."), "{answer}");
             // what the last look adds to the end of the turn, and only where it would say that it does not know
             let (sock, _) = fake_comp("fast-late-cost", "ok");
             let shared = acting(&sock);
@@ -19698,10 +19904,12 @@ sys.stdin.read()
         async fn a_click_nobody_saw_work_is_not_done_because_the_model_goes_on() {
             // R-VISTO B2: it wanted more, and then forgot to say `done`
             let more = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
-            for (i, last) in [r#"{"say":"Pronto."}"#, r#"{"say":"Pronto.","done":true}"#].iter().enumerate() {
-                let turn = run(&format!("more{i}"), &[more, last], vec![worked("clicked \"Enviar\"", NOTHING, "")]).await;
-                assert!(!turn.ok && turn.spoken.is_empty(), "{last}: {}", turn.answer);
-            }
+            let turn = run("more0", &[more, r#"{"say":"Pronto."}"#], vec![worked("clicked \"Enviar\"", NOTHING, "")]).await;
+            assert!(!turn.ok && turn.spoken.is_empty(), "{}", turn.answer);
+            // it says that the picture shows it: no error, and not told as done either
+            let turn = run("more1", &[more, r#"{"say":"Pronto.","done":true}"#], vec![worked("clicked \"Enviar\"", NOTHING, "")]).await;
+            assert_eq!((turn.ok, turn.answer.as_str()), (true, "Cliquei em um item da tela. Parece feito; não consegui conferir. O modelo respondeu: Pronto."));
+            assert!(turn.spoken.iter().all(|said| said.contains("não consegui conferir")), "{:?}", turn.spoken);
         }
 
         #[tokio::test]
