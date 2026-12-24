@@ -1225,9 +1225,9 @@ fn asks_to_move(asked: &str) -> bool {
     orders(asked, &MOVES)
 }
 
-/// Whether one of these verbs is in the request, and none of them after a "não".
+/// Whether one of these verbs is in the request, and none of them after a "não". The end of a line parts two words, as a space.
 fn orders(asked: &str, verbs: &[&str]) -> bool {
-    let asked = low(asked);
+    let asked = low(&asked.replace(char::is_control, " "));
     let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"].contains(w));
     let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at])).collect();
@@ -1978,7 +1978,16 @@ mod tests {
         for more in [press(LEFT, 1), keys("ctrl+s"), keys("ctrl+w")] {
             assert_eq!(on("não quero mas apagar tudo", &[keys("ctrl+a"), text("oi"), more]), Say::Never(KEEPS_THE_TEXT));
         }
-        // To save is as it was.
+        // The end of a line parts two words, and takes no "não" away.
+        for (asked, saves) in [
+            ("escreve oi\nnão salva", false), ("escreve oi\r\nnão salva", false), ("escreve oi\tnão salva", false), ("escreve oi\n\nnão\nsalva", false), ("escreve oi\nsem salvar", false),
+            ("write hi\ndon't save", false), ("escreve oi\nsalva", true), ("salva\nescreve oi", true),
+        ] {
+            assert_eq!(asks_to_save(asked), saves, "{asked:?}");
+            assert_eq!(on(asked, &[keys("ctrl+s")]) == Say::Go, saves, "{asked:?}");
+        }
+        assert!(!asks_to_move("seleciona oi\nnão move") && !asks_to_rename("escreve oi\nnão renomeia"));
+        // Else, to save is as it was.
         for asked in ["não quero, mas salvar", "não quero mas salvar", "não apaga, mas salva"] {
             assert!(!asks_to_save(asked), "{asked}");
         }
