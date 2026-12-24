@@ -285,15 +285,33 @@ fn out_of_reach(pid: Pid) -> bool {
     matches!(test_kill_process(pid), Err(rustix::io::Errno::PERM))
 }
 
+/// What Esc leaves of a program, when that is more than nothing.
+#[derive(Debug, Clone, Copy)]
+enum After<'a> {
+    /// The program itself, once it runs as root: "a instalação de gimp".
+    Whole(&'a str),
+    /// What it asked a service or another device for, and those do by themselves: "a instalação de Foto pode terminar sozinha".
+    MayEnd(&'a str),
+}
+
 /// What was started for a request and is not to be stopped halfway, if there is such a thing now.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct GoesOn(Option<(Pid, String)>);
+pub(crate) struct GoesOn(Option<(Option<Pid>, String)>);
 
 impl GoesOn {
+    /// Has `st` tell of this from now on, unless another request took over since `turn`: what is left of the one before is not its own.
+    fn is_left(self, st: &mut SharedState, turn: u64) {
+        if st.turns == turn {
+            st.goes_on = self;
+        }
+    }
+
     /// What the user reads when the request is stopped meanwhile: nothing of the Dive goes on, and this does.
     pub(crate) fn told(&self) -> Option<String> {
-        let (_, what) = self.0.as_ref().filter(|(pid, _)| out_of_reach(*pid))?;
-        Some(format!("Parei o pedido, mas {what} continua: não dá para parar no meio."))
+        match self.0.as_ref()? {
+            (Some(pid), what) => out_of_reach(*pid).then(|| format!("Parei o pedido, mas {what} continua: não dá para parar no meio.")),
+            (None, what) => Some(format!("Parei o pedido, mas {what}.")),
+        }
     }
 }
 
@@ -326,8 +344,8 @@ impl Hands<'_> {
         self.run_as(bin, args, limit, None).await
     }
 
-    /// The same. `what` it does, "a instalação de gimp", when it is not to be stopped halfway.
-    async fn run_as(self, bin: &str, args: &[&str], limit: Duration, what: Option<&str>) -> Result<Ran, String> {
+    /// The same, with what is left `after` it was stopped.
+    async fn run_as(self, bin: &str, args: &[&str], limit: Duration, after: Option<After<'_>>) -> Result<Ran, String> {
         let known = place().programs.map_or_else(|| bin.to_string(), |dir| dir.join(bin).to_string_lossy().into_owned());
         if !(if known.contains('/') { Path::new(&known).is_file() } else { daemon::command_exists(&known) }) {
             return Err(format!("o programa «{bin}» não está instalado"));
@@ -343,6 +361,7 @@ impl Hands<'_> {
             .stderr(Stdio::piped())
             // Its end is for `Family`, which has all of them.
             .process_group(0);
+        let turn = self.shared.lock().await.turns;
         let admitted = Brake::admit(self.shared, &Action::Program).await?;
         let mut child = admitted.clear().await?.start(&mut cmd)?;
         let mut family = Family(child.id().and_then(|pid| Pid::from_raw(pid as i32)));
@@ -354,9 +373,14 @@ impl Hands<'_> {
         {
             let mut st = self.shared.lock().await;
             st.went_out();
-            st.goes_on = GoesOn(family.0.zip(what.map(str::to_string)));
+            // Not before: a program that never started left nothing.
+            let left = after.and_then(|after| match after {
+                After::Whole(what) => Some((Some(family.0?), what.to_string())),
+                After::MayEnd(what) => Some((None, what.to_string())),
+            });
+            GoesOn(left).is_left(&mut st, turn);
         }
-        let status = {
+        let ended = {
             let ends = async {
                 let status = child.wait().await;
                 // Something that it left running may hold them open for good.
@@ -371,14 +395,22 @@ impl Hands<'_> {
             tokio::select! {
                 biased;
                 () = halted(self.shared, self.epoch) => return Err(STOPPED.into()),
-                ended = tokio::time::timeout(limit, ends) => ended.map_err(|_| match (what, family.0) {
-                    (Some(what), Some(pid)) if out_of_reach(pid) => format!("{what} ainda não terminou, e continua: não dá para parar no meio"),
-                    _ => format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()),
-                })?,
+                ended = tokio::time::timeout(limit, ends) => ended,
             }
         };
+        let Ok(status) = ended else {
+            if let (Some(After::Whole(what)), Some(pid)) = (after, family.0)
+                && out_of_reach(pid)
+            {
+                return Err(format!("{what} ainda não terminou, e continua: não dá para parar no meio"));
+            }
+            // First of all, whoever has the state. And what the user stops from here on is something else.
+            drop(family);
+            GoesOn::default().is_left(&mut *self.shared.lock().await, turn);
+            return Err(format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()));
+        };
         family.0 = None;
-        self.shared.lock().await.goes_on = GoesOn::default();
+        GoesOn::default().is_left(&mut *self.shared.lock().await, turn);
         let status = status.map_err(|err| err.to_string())?;
         let text = |bytes: Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
         Ok(Ran { ok: status.success(), said: text(said), complained: text(complained) })
@@ -539,8 +571,8 @@ impl Hands<'_> {
         self.does_as(bin, args, limit, None).await
     }
 
-    async fn does_as(self, bin: &str, args: &[&str], limit: Duration, what: Option<&str>) -> Result<String, String> {
-        let ran = self.run_as(bin, args, limit, what).await?;
+    async fn does_as(self, bin: &str, args: &[&str], limit: Duration, after: Option<After<'_>>) -> Result<String, String> {
+        let ran = self.run_as(bin, args, limit, after).await?;
         if ran.ok { Ok(ran.said) } else { Err(complaint(&ran).unwrap_or_else(|| format!("«{}» falhou sem dizer por quê", short(bin)))) }
     }
 
@@ -603,9 +635,9 @@ impl Hands<'_> {
         if now.trim() == name { Ok(format!("o som agora sai por {shown}")) } else { Err(format!("pedi {shown}, e o som continua em {}", all.iter().find(|(name, _)| *name == now.trim()).map_or(now.trim(), |(_, shown)| *shown))) }
     }
 
-    /// Asks the other devices of the user, through lumed.
-    async fn ctl(self, args: &[&str], limit: Duration) -> Result<Value, String> {
-        let ran = self.run("lume-ctl", args, limit).await?;
+    /// Asks the other devices of the user, through lumed, which goes on with it by itself.
+    async fn ctl(self, args: &[&str], limit: Duration, after: Option<After<'_>>) -> Result<Value, String> {
+        let ran = self.run_as("lume-ctl", args, limit, after).await?;
         let answer: Value = serde_json::from_str(&ran.said).unwrap_or_default();
         // It says of a headset that did not go that it asked for it.
         match [&answer["error"], &answer["data"]["error"]].into_iter().find_map(Value::as_str) {
@@ -622,7 +654,7 @@ impl Hands<'_> {
             "tablet" => ("tablet", "o tablet"),
             _ => return Err(format!("não conheço o aparelho «{said}»: há pc, celular e tablet")),
         };
-        let now = self.ctl(&["fone", to], Duration::from_secs(60)).await?;
+        let now = self.ctl(&["fone", to], Duration::from_secs(60), Some(After::MayEnd(&format!("o fone ainda pode passar para {name}")))).await?;
         let with = now["with"].as_str().unwrap_or_default();
         let battery = now["battery"].as_i64().filter(|left| *left >= 0).map(|left| format!(", com {left}% de bateria")).unwrap_or_default();
         match with {
@@ -634,10 +666,10 @@ impl Hands<'_> {
 
     async fn phone(self, ato: &Ato) -> Result<String, String> {
         let limit = Duration::from_secs(12);
-        let status = async || self.ctl(&["phone-status", "phone"], limit).await.map(|data| data["status"].clone());
+        let status = async || self.ctl(&["phone-status", "phone"], limit, None).await.map(|data| data["status"].clone());
         let (what, value) = (normalize_pt(&ato.alvo), ato.valor.as_str());
         if COPY.contains(&what.as_str()) {
-            self.ctl(&["clip", "--to", "phone", "--", value], limit).await?;
+            self.ctl(&["clip", "--to", "phone", "--", value], limit, Some(After::MayEnd("o texto ainda pode chegar ao celular"))).await?;
             return Ok("mandei o texto para a área de transferência do celular; ele não confirma que recebeu".into());
         }
         let radio = match what.as_str() {
@@ -649,7 +681,7 @@ impl Hands<'_> {
         let shows = |on: bool| if on { "ligado" } else { "desligado" };
         if let Some((radio, at, name)) = radio.filter(|_| !value.is_empty()) {
             let on = on_or_off(value).ok_or_else(|| format!("não entendi «{value}»: ligar ou desligar"))?;
-            self.ctl(&["phone-status", "phone", "--set", radio, "--state", if on { "on" } else { "off" }], limit).await?;
+            self.ctl(&["phone-status", "phone", "--set", radio, "--state", if on { "on" } else { "off" }], limit, Some(After::MayEnd(&format!("{name} ainda pode ficar {}", shows(on))))).await?;
             // Without that radio the phone may be out of reach from now on.
             return match status().await.ok().and_then(|now| now.pointer(at)?.as_bool()) {
                 Some(now) if now == on => Ok(format!("{name}: {}", shows(now))),
@@ -681,7 +713,7 @@ impl Hands<'_> {
         let wanted = normalize_pt(said);
         let net = saved.iter().find(|net| normalize_pt(net) == wanted).or_else(|| saved.iter().find(|net| has_words(&normalize_pt(net), &wanted)));
         let Some(net) = net else { return Err(format!("a rede «{said}» não está salva; entre nela uma vez pelos Ajustes. Salvas: {}", saved.join("; "))) };
-        self.does("nmcli", &["-w", "20", "connection", "up", "id", net], Duration::from_secs(25)).await?;
+        self.does_as("nmcli", &["-w", "20", "connection", "up", "id", net], Duration::from_secs(25), Some(After::MayEnd(&format!("a conexão à rede {net} pode terminar sozinha")))).await?;
         let on = self.does("nmcli", &["-t", "-f", "NAME", "connection", "show", "--active"], QUICK).await?;
         if on.lines().any(|line| line.replace("\\:", ":") == *net) { Ok(format!("Wi-Fi conectado em {net}")) } else { Err(format!("não entrou em {net}")) }
     }
@@ -699,7 +731,8 @@ impl Hands<'_> {
         let Some((mac, name)) = paired.iter().find(|(_, name)| has_words(&normalize_pt(name), &wanted)) else {
             return Err(format!("não achei o aparelho «{}». Pareados: {}", ato.alvo, paired.iter().map(|(_, name)| *name).collect::<Vec<_>>().join("; ")));
         };
-        let did = self.does("bluetoothctl", &[if on { "connect" } else { "disconnect" }, mac], Duration::from_secs(20)).await;
+        let connects = format!("a conexão com {name} pode terminar sozinha");
+        let did = self.does_as("bluetoothctl", &[if on { "connect" } else { "disconnect" }, mac], Duration::from_secs(20), on.then_some(After::MayEnd(&connects))).await;
         let now = self.does("bluetoothctl", &["info", mac], QUICK).await?.contains("Connected: yes");
         if now == on { Ok(format!("{name} {}", if now { "conectado" } else { "desconectado" })) } else { Err(format!("{name} continua {}{}", if now { "conectado" } else { "desconectado" }, because(did.err()))) }
     }
@@ -720,7 +753,7 @@ impl Hands<'_> {
         // The service of the Dive does not look there by itself.
         let own = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/toggle-theme")).filter(|own| own.is_file() && place().programs.is_none());
         let tool = own.map_or_else(|| "toggle-theme".into(), |own| own.to_string_lossy().into_owned());
-        let did = self.does(&tool, &[mode, "-q", "--no-notify"], Duration::from_secs(10)).await;
+        let did = self.does_as(&tool, &[mode, "-q", "--no-notify"], Duration::from_secs(10), Some(After::MayEnd("a troca do tema pode ter ficado pela metade, ou terminar sozinha"))).await;
         let now = self.does(&tool, &["status"], QUICK).await?;
         if now.trim() == mode { Ok(format!("tema {name}")) } else { Err(format!("o tema não mudou{}", because(did.err()))) }
     }
@@ -747,7 +780,7 @@ impl Hands<'_> {
                 return Ok(format!("{package} já estava instalado"));
             }
             if self.run("pacman", &["-Si", &package], Duration::from_secs(5)).await.is_ok_and(|ran| ran.ok) {
-                let did = self.does_as("pkexec", &["pacman", "-S", "--needed", "--noconfirm", &package], LONG, Some(&format!("a instalação de {package}"))).await;
+                let did = self.does_as("pkexec", &["pacman", "-S", "--needed", "--noconfirm", &package], LONG, Some(After::Whole(&format!("a instalação de {package}")))).await;
                 let there = self.run("pacman", &["-Q", &package], QUICK).await?;
                 return if there.ok { Ok(format!("instalou {}", there.said.trim())) } else { Err(format!("{package} não foi instalado{}", because(did.err()))) };
             }
@@ -764,7 +797,7 @@ impl Hands<'_> {
                 return Err(format!("há mais de um «{said}», e não escolhi: {}", some.join("; ")));
             }
         };
-        let did = self.does("flatpak", &["install", "-y", "--noninteractive", id], LONG).await;
+        let did = self.does_as("flatpak", &["install", "-y", "--noninteractive", id], LONG, Some(After::MayEnd(&format!("a instalação de {shown} pode terminar sozinha")))).await;
         if self.run("flatpak", &["info", id], QUICK).await?.ok { Ok(format!("instalou {shown} ({id})")) } else { Err(format!("{shown} não foi instalado{}", because(did.err()))) }
     }
 
@@ -782,7 +815,7 @@ impl Hands<'_> {
         let file = app.file.to_string_lossy().into_owned();
         if file.contains("/flatpak/") {
             let id = app.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let did = self.does("flatpak", &["uninstall", "-y", "--noninteractive", &id], LONG).await;
+            let did = self.does_as("flatpak", &["uninstall", "-y", "--noninteractive", &id], LONG, Some(After::MayEnd(&format!("a remoção de {} pode terminar sozinha", app.name)))).await;
             return if self.run("flatpak", &["info", &id], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {}", app.name)) };
         }
         let owner = self.run("pacman", &["-Qoq", &file], QUICK).await?;
@@ -797,7 +830,7 @@ impl Hands<'_> {
         let files = self.run("pacman", &["-Qlq", &package], QUICK).await?.said;
         let with_it: Vec<String> = all_apps().await.into_iter().filter(|other| other.file != app.file && files.lines().any(|file| Path::new(file) == other.file)).map(|other| other.name).collect();
         let with_it = if with_it.is_empty() { String::new() } else { format!("; saíram junto: {}", with_it.join("; ")) };
-        let did = self.does_as("pkexec", &["pacman", "-R", "--noconfirm", &package], LONG, Some(&format!("a remoção de {package}"))).await;
+        let did = self.does_as("pkexec", &["pacman", "-R", "--noconfirm", &package], LONG, Some(After::Whole(&format!("a remoção de {package}")))).await;
         if self.run("pacman", &["-Q", &package], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {} (pacote {package}){with_it}", app.name)) }
     }
 
@@ -2035,7 +2068,7 @@ mod tests {
             st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
             st.status.last_message.clone()
         };
-        let (ended, told) = tokio::join!(in_task(epoch, by.run_as("pkexec", &[], Duration::from_secs(60), Some("a instalação de gimp"))), stops);
+        let (ended, told) = tokio::join!(in_task(epoch, by.run_as("pkexec", &[], Duration::from_secs(60), Some(After::Whole("a instalação de gimp")))), stops);
         assert_eq!(ended.unwrap_err(), STOPPED);
         assert_eq!(told.as_deref(), Some("Parei o pedido, mas a instalação de gimp continua: não dá para parar no meio."));
         std::fs::write(dir.join("go"), "").unwrap();
@@ -2046,6 +2079,104 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(dir.join("whole").exists(), "it died halfway");
+    }
+
+    /// What a service does by itself is told only while the program that asked for it runs: not before, and not once it ended.
+    #[tokio::test]
+    async fn what_may_end_by_itself_is_told_only_of_what_was_started() {
+        const NET: &str = "case \"$*\" in *NAME,TYPE*) echo 'Casa 5G:802-11-wireless';; *up*) echo > began; sleep 60;; 'radio wifi off') echo > began; sleep 60;; esac";
+        const BLUE: &str = "case $1 in devices) echo 'Device AA:BB JBL Flip 5';; connect|disconnect) echo > began; sleep 60;; esac";
+        const FLAT: &str = "case $1 in search) printf 'org.a.Foto\\tFoto\\n';; install|uninstall) echo > began; sleep 60;; esac";
+        const WAITS: &str = "echo > began; sleep 60";
+        for (n, (programs, of, told)) in [
+            (&[("nmcli", NET)][..], &["wifi", "casa"][..], Some("a conexão à rede Casa 5G pode terminar sozinha")),
+            (&[("nmcli", NET)], &["wifi", "desligar"], None),
+            (&[("bluetoothctl", BLUE)], &["bluetooth", "JBL", "ligar"], Some("a conexão com JBL Flip 5 pode terminar sozinha")),
+            (&[("bluetoothctl", BLUE)], &["bluetooth", "JBL", "desligar"], None),
+            (&[("pacman", "exit 1"), ("flatpak", FLAT)], &["instalar", "Foto"], Some("a instalação de Foto pode terminar sozinha")),
+            (&[("flatpak", FLAT)], &["desinstalar", "Foto"], Some("a remoção de Foto pode terminar sozinha")),
+            (&[("lume-ctl", WAITS)], &["fone", "celular"], Some("o fone ainda pode passar para o celular")),
+            (&[("lume-ctl", WAITS)], &["celular", "copiar", "x"], Some("o texto ainda pode chegar ao celular")),
+            (&[("lume-ctl", WAITS)], &["celular", "wifi", "desligar"], Some("o Wi-Fi do celular ainda pode ficar desligado")),
+            (&[("lume-ctl", WAITS)], &["celular", "bateria"], None),
+            (&[("toggle-theme", WAITS)], &["tema", "escuro"], Some("a troca do tema pode ter ficado pela metade, ou terminar sozinha")),
+            (&[("powerprofilesctl", WAITS)], &["energia", "economia"], None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = system(&format!("may-end-{n}"), programs);
+            let flat = dir.join("flatpak/exports/share/applications");
+            std::fs::create_dir_all(&flat).unwrap();
+            if of[0] == "desinstalar" {
+                std::fs::write(flat.join("org.a.Foto.desktop"), "[Desktop Entry]\nType=Application\nName=Foto\nExec=/bin/sh\n").unwrap();
+            }
+            PLACE.with_borrow_mut(|place| place.apps.push(flat));
+            let (sock, _) = fake_comp(&format!("sistema-may-end-{n}"), "ok");
+            let shared = acting(&sock);
+            shared.lock().await.asked = format!("{} o Foto", of[0]);
+            assert_eq!(shared.lock().await.goes_on.told(), None, "{of:?}");
+            let stops = async {
+                while !dir.join("began").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut st = shared.lock().await;
+                st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
+                st.status.last_message.clone()
+            };
+            let (ended, said) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(now(&shared, of), stops) }).await.unwrap_or_else(|_| panic!("{of:?} never began"));
+            assert!(ended.unwrap_err().contains(STOPPED), "{of:?}");
+            assert_eq!(said, Some(told.map_or_else(|| "Parei.".into(), |told| format!("Parei o pedido, mas {told}."))), "{of:?}");
+        }
+        // Over, by itself or because it took too long: the next stop is of something else.
+        system("may-end-over", &[("slow", "sleep 60"), ("quick", "exit 0")]);
+        let (sock, _) = fake_comp("sistema-may-end-over", "ok");
+        let shared = acting(&sock);
+        let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+        for bin in ["quick", "slow"] {
+            let _ = in_task(epoch, Hands { shared: &shared, epoch }.run_as(bin, &[], Duration::from_millis(300), Some(After::MayEnd("isso pode terminar sozinho")))).await;
+            assert_eq!(shared.lock().await.goes_on.told(), None, "{bin}");
+        }
+        // And a stop before it starts: nothing was begun.
+        shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(in_task(epoch, Hands { shared: &shared, epoch }.run_as("slow", &[], Duration::from_secs(5), Some(After::MayEnd("isso pode terminar sozinho")))).await.unwrap_err(), STOPPED);
+        assert_eq!(shared.lock().await.goes_on.told(), None);
+    }
+
+    /// Another request took over while flatpak ran: Esc in that one tells nothing of the one before.
+    #[tokio::test]
+    async fn what_is_left_of_a_request_is_not_told_of_the_next() {
+        let dir = system("left-over", &[("pacman", "exit 1"), ("flatpak", "case $1 in search) printf 'org.a.Foto\\tFoto\\n';; install) echo > began; sleep 60;; esac")]);
+        let (sock, _) = fake_comp("sistema-left-over", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.asked = "instala o Foto".into();
+        let next = async {
+            while !dir.join("began").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let before = shared.lock().await.turns;
+            assert!(shared.lock().await.goes_on.told().is_some_and(|told| told.contains("a instalação de Foto")));
+            daemon::start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await;
+            assert_eq!(shared.lock().await.turns, before + 1);
+        };
+        let (ended, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(now(&shared, &["instalar", "Foto"]), next) }).await.expect("it began and ended");
+        assert!(ended.unwrap_err().contains(STOPPED));
+        let mut st = shared.lock().await;
+        assert_eq!(st.goes_on.told(), None);
+        st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
+        assert_eq!(st.status.last_message.as_deref(), Some("Parei."));
+        // And whatever the one before is late with, to tell or to take back, is not of this one.
+        let of = |what: &str| GoesOn(Some((None, what.to_string())));
+        let turn = st.turns;
+        of("a de antes").is_left(&mut st, turn - 1);
+        assert_eq!(st.goes_on.told(), None);
+        of("a de agora").is_left(&mut st, turn);
+        GoesOn::default().is_left(&mut st, turn - 1);
+        assert_eq!(st.goes_on.told().as_deref(), Some("Parei o pedido, mas a de agora."));
+        GoesOn::default().is_left(&mut st, turn);
+        assert_eq!(st.goes_on.told(), None);
     }
 
     /// A name of signs alone is that name or none: never the window in front, and never all of them.

@@ -4295,6 +4295,7 @@ pub(crate) async fn start_prompt_turn(
         st.let_go_of_turn();
         st.front = Front::default();
         st.left = None;
+        st.goes_on = Default::default();
         (st.escaped, st.menu_met, st.menu_waited) = (crate::brake::Escaped::No, None, false);
         st.turn_of_outside = OUTSIDE.try_with(|_| ()).is_ok().then(|| st.sent());
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
