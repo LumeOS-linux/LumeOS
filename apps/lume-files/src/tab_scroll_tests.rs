@@ -811,3 +811,26 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
     }
     assert!(shown.is_empty(), "something shows over where the rows end:\n{}", shown.join("\n"));
 }
+
+/// The bar has room for all there is in it down to the smallest window, and
+/// gives way in order: the field, the title, the field for a button, the views.
+#[test]
+fn the_bar_gives_way_in_order() {
+    let (mut views, mut field) = (true, true);
+    for w in (520..=1200).rev().map(|w| w as f32) {
+        // The page's part of the bar, after back and forward and up to the
+        // window's buttons.
+        let room = w - (w * 0.22).clamp(180.0, 260.0) - 134.0 - 79.0 - TITLE_CLEAR;
+        let fit = BarFit::of(room, 300.0);
+        let title = room - fit.tools(fit.search.unwrap_or(BAR_GLYPH));
+        assert!(title >= if fit.views { TITLE_MIN_W } else { 44.0 }, "{w}: {title} for the title, {fit:?}");
+        assert!((views || !fit.views) && (field || fit.search.is_none()), "{w}: {fit:?} comes back");
+        assert!(fit.search.is_none() || fit.views, "{w}: the views went before the field, {fit:?}");
+        (views, field) = (fit.views, fit.search.is_some());
+        // A short one gives way to nothing.
+        let short = BarFit::of(room, 20.0);
+        assert!(room - short.tools(short.search.unwrap_or(BAR_GLYPH)) >= 20.0, "{w}: {short:?}");
+    }
+    assert!(!views && !field, "the smallest one has room for all");
+    assert_eq!(BarFit::of(1000.0, 60.0), BarFit { views: true, search: Some(SEARCH_W) });
+}
