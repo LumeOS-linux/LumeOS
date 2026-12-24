@@ -1457,7 +1457,7 @@ mod tests {
         for why in ["não foi feito: não achei a janela", direct::NOBODY_THERE, direct::NO_KEYBOARD, direct::NOT_FOR_DIVE, "5 900 is outside of the picture", "#7 is not in the list of this turn"] {
             assert!(surely_nothing(why), "{why}");
         }
-        for why in ["refused: the app did not confirm the input in time", "it broke off half way", "lume-comp closed", ""] {
+        for why in ["foi pedido, e não sei como ficou: não consegui ler o volume", "não ficou como pedido: pedi 90%, e o volume está em 70%", "refused: the app did not confirm the input in time", "it broke off half way", "lume-comp closed", ""] {
             assert!(!surely_nothing(why), "{why}");
         }
     }

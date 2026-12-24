@@ -6,6 +6,7 @@
 //! user, and where it cannot be read it says that. Every program has a time limit and goes with everything it started when the
 //! user presses Esc. Arguments are a list, never the text of a shell, and the environment of the daemon does not go along.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -111,14 +112,59 @@ impl Ato {
 const NO_MONITOR_YET: &str = "não foi feito: esta versão ainda não move entre monitores";
 /// How long a window has to come or to go before it is told how it stands.
 const WINDOW_WITHIN: Duration = Duration::from_millis(2500);
+/// And once another window came first.
+const OWN_WITHIN: Duration = Duration::from_millis(500);
 const TOGGLED_WITHIN: Duration = Duration::from_millis(1000);
 /// Of what a program writes, more than this is not kept.
 const MAX_OUTPUT: usize = 64 * 1024;
 
+/// What is known of an act that did not go well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Nothing is other than it was: it may be asked for again.
+    Same,
+    /// It was asked for, and nobody read what came of it.
+    Unread,
+    /// It was asked for, and it was read: neither as before nor as asked.
+    Other,
+    /// What was asked for may still go on, whatever was read since.
+    GoesOn,
+}
+
+tokio::task_local! {
+    static END: Cell<End>;
+}
+
+/// Notes how the act stands, and gives what it was before. What goes on stays so.
+fn ends(as_: End) -> End {
+    END.try_with(|end| if end.get() == End::GoesOn { End::GoesOn } else { end.replace(as_) }).unwrap_or(End::Same)
+}
+
+/// For an error that was read back: nothing changed.
+fn same(why: String) -> String {
+    ends(End::Same);
+    why
+}
+
+/// For an error that was read back: something else came of it.
+fn other(why: String) -> String {
+    ends(End::Other);
+    why
+}
+
 /// Does one act for the task of `epoch`. What it says is for the user and for the model: what changed, or why nothing did.
 pub(crate) async fn faz(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<String, String> {
     let began = Instant::now();
-    let done = in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| if why.starts_with("não foi feito") { why } else { format!("não foi feito: {why}") });
+    // Whoever hears "não foi feito" asks for it again: that is only said of what surely did nothing.
+    let done = END.scope(Cell::new(End::Same), async {
+        in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| match END.with(Cell::get) {
+            End::Same if why.starts_with("não foi feito") => why,
+            End::Same => format!("não foi feito: {why}"),
+            End::Other => format!("não ficou como pedido: {why}"),
+            End::Unread | End::GoesOn => format!("foi pedido, e não sei como ficou: {why}"),
+        })
+    });
+    let done = done.await;
     let (ok, disse) = (done.is_ok(), done.as_ref().unwrap_or_else(|why| why));
     // A text of the user may be a password: only how long it is.
     let valor = if copies(ato) { format!("({} letras)", ato.valor.chars().count()) } else { ato.valor.clone() };
@@ -285,9 +331,10 @@ fn out_of_reach(pid: Pid) -> bool {
     matches!(test_kill_process(pid), Err(rustix::io::Errno::PERM))
 }
 
-/// What Esc leaves of a program, when that is more than nothing.
+/// Of a program that changes something: what Esc leaves of it.
 #[derive(Debug, Clone, Copy)]
 enum After<'a> {
+    Nothing,
     /// The program itself, once it runs as root: "a instalação de gimp".
     Whole(&'a str),
     /// What it asked a service or another device for, and those do by themselves: "a instalação de Foto pode terminar sozinha".
@@ -344,7 +391,7 @@ impl Hands<'_> {
         self.run_as(bin, args, limit, None).await
     }
 
-    /// The same, with what is left `after` it was stopped.
+    /// The same, for one that changes something, with what is left `after` it was stopped.
     async fn run_as(self, bin: &str, args: &[&str], limit: Duration, after: Option<After<'_>>) -> Result<Ran, String> {
         let known = place().programs.map_or_else(|| bin.to_string(), |dir| dir.join(bin).to_string_lossy().into_owned());
         if !(if known.contains('/') { Path::new(&known).is_file() } else { daemon::command_exists(&known) }) {
@@ -364,6 +411,7 @@ impl Hands<'_> {
         let turn = self.shared.lock().await.turns;
         let admitted = Brake::admit(self.shared, &Action::Program).await?;
         let mut child = admitted.clear().await?.start(&mut cmd)?;
+        let before = if after.is_some() { ends(End::Unread) } else { End::Same };
         let mut family = Family(child.id().and_then(|pid| Pid::from_raw(pid as i32)));
         // Read to the end by themselves, whatever becomes of the request: a program that goes on would die of a pipe that nobody reads.
         let (said, complained) = (Arc::default(), Arc::default());
@@ -375,6 +423,7 @@ impl Hands<'_> {
             st.went_out();
             // Not before: a program that never started left nothing.
             let left = after.and_then(|after| match after {
+                After::Nothing => None,
                 After::Whole(what) => Some((Some(family.0?), what.to_string())),
                 After::MayEnd(what) => Some((None, what.to_string())),
             });
@@ -402,16 +451,24 @@ impl Hands<'_> {
             if let (Some(After::Whole(what)), Some(pid)) = (after, family.0)
                 && out_of_reach(pid)
             {
+                ends(End::GoesOn);
                 return Err(format!("{what} ainda não terminou, e continua: não dá para parar no meio"));
             }
             // First of all, whoever has the state. And what the user stops from here on is something else.
             drop(family);
+            if let Some(After::MayEnd(_)) = after {
+                ends(End::GoesOn);
+            }
             GoesOn::default().is_left(&mut *self.shared.lock().await, turn);
             return Err(format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()));
         };
         family.0 = None;
         GoesOn::default().is_left(&mut *self.shared.lock().await, turn);
         let status = status.map_err(|err| err.to_string())?;
+        if after.is_some() && !status.success() {
+            // It says so itself: it did not do it.
+            ends(before);
+        }
         let text = |bytes: Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
         Ok(Ran { ok: status.success(), said: text(said), complained: text(complained) })
     }
@@ -445,6 +502,7 @@ impl Hands<'_> {
         admitted.brake.check()?;
         self.shared.lock().await.went_out();
         daemon::delivered();
+        ends(End::Unread);
         daemon::send_admitted(self.shared, self.epoch, &admitted, &action).await
     }
 
@@ -476,7 +534,7 @@ impl Hands<'_> {
         }
         self.send(action(window.id.clone())).await?;
         let there = self.until(TOGGLED_WITHIN, |wm| wm.windows.iter().any(|w| w.id == window.id && is(w))).await?;
-        if there { Ok(format!("«{title}» agora está {state}")) } else { Err(format!("pedi, mas «{title}» não ficou {state}")) }
+        if there { Ok(format!("«{title}» agora está {state}")) } else { Err(other(format!("pedi, mas «{title}» não ficou {state}"))) }
     }
 
     async fn close(self, said: &str) -> Result<String, String> {
@@ -490,7 +548,7 @@ impl Hands<'_> {
         let now = self.windows().await?;
         let left: Vec<String> = found.iter().filter(|closed| !all && is_there(&now, closed)).map(title_of).collect();
         if !left.is_empty() {
-            return Err(format!("pedi para fechar, mas ainda está aberta, talvez perguntando se salva: {}", left.join("; ")));
+            return Err(other(format!("pedi para fechar, mas ainda está aberta, talvez perguntando se salva: {}", left.join("; "))));
         }
         let titles: Vec<String> = found.iter().map(title_of).collect();
         Ok(format!("fechou: {}", titles.join("; ")))
@@ -527,6 +585,7 @@ impl Hands<'_> {
         for signal in [Signal::TERM, Signal::KILL] {
             let clear = Brake::admit(self.shared, &Action::Program).await?.clear().await?;
             clear.touch(async { pids.iter().for_each(|&pid| { let _ = kill_process(pid, signal); }) }).await?;
+            ends(End::Unread);
             let end = Instant::now() + Duration::from_millis(1500);
             while Instant::now() < end {
                 if pids.iter().all(|&pid| matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))) {
@@ -536,7 +595,7 @@ impl Hands<'_> {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }
-        Err("mandei encerrar à força, e o programa ainda está rodando".into())
+        Err(other("mandei encerrar à força, e o programa ainda está rodando".into()))
     }
 
     async fn move_to(self, ato: &Ato) -> Result<String, String> {
@@ -555,19 +614,25 @@ impl Hands<'_> {
         }
         let action = WmAction::MoveWindowToOutput { id: window.id.clone(), output: output.clone() };
         let admitted = Brake::admit(self.shared, &Action::Direct(&action)).await?;
+        ends(End::Unread);
         match admitted.window_to_output(&window.id, &output).await {
             Ok(there) => {
                 daemon::delivered();
                 self.shared.lock().await.went_out();
-                if there == output { Ok(format!("«{title}» agora está em {there}")) } else { Err(format!("pedi {output}, mas «{title}» está em {there}")) }
+                if there == output { Ok(format!("«{title}» agora está em {there}")) } else { Err(other(format!("pedi {output}, mas «{title}» está em {there}"))) }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Err(NO_MONITOR_YET.into()),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Err(same(NO_MONITOR_YET.into())),
             Err(err) => Err(err.to_string()),
         }
     }
 
     /// Runs what changes something, and `Err` with what it complained of when it did not go well.
     async fn does(self, bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+        self.does_as(bin, args, limit, Some(After::Nothing)).await
+    }
+
+    /// What a program tells, and it changes nothing.
+    async fn reads(self, bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
         self.does_as(bin, args, limit, None).await
     }
 
@@ -587,9 +652,9 @@ impl Hands<'_> {
             () => return Err(format!("não conheço o modo de energia «{said}»: há desempenho, equilibrado e economia")),
         };
         let set = self.does("powerprofilesctl", &["set", mode.0], QUICK).await;
-        let now = self.does("powerprofilesctl", &["get"], QUICK).await?;
+        let now = self.reads("powerprofilesctl", &["get"], QUICK).await?;
         let shown = MODES.iter().find(|(id, _)| *id == now.trim()).map_or(now.trim(), |(_, name)| *name);
-        if now.trim() == mode.0 { Ok(format!("modo de energia agora: {shown}")) } else { Err(format!("o modo de energia continua em {shown}{}", because(set.err()))) }
+        if now.trim() == mode.0 { Ok(format!("modo de energia agora: {shown}")) } else { Err(same(format!("o modo de energia continua em {shown}{}", because(set.err())))) }
     }
 
     async fn sound(self, said: &str) -> Result<String, String> {
@@ -599,15 +664,15 @@ impl Hands<'_> {
             _ => on_or_off(said).map(|on| !on),
         };
         let read = async || -> Result<(Option<u32>, bool), String> {
-            let volume = self.does("pactl", &["get-sink-volume", HERE], QUICK).await?;
-            let muted = self.does("pactl", &["get-sink-mute", HERE], QUICK).await?;
+            let volume = self.reads("pactl", &["get-sink-volume", HERE], QUICK).await?;
+            let muted = self.reads("pactl", &["get-sink-mute", HERE], QUICK).await?;
             Ok((volume.split_whitespace().find_map(|word| word.strip_suffix('%')?.parse().ok()), muted.contains("yes")))
         };
         if let Some(mute) = mute {
             self.does("pactl", &["set-sink-mute", HERE, if mute { "1" } else { "0" }], QUICK).await?;
             return match read().await? {
-                (volume, now) if now == mute => Ok(if now { "o som está mudo".into() } else { format!("o som está ligado, em {}%", volume.unwrap_or_default()) }),
-                _ => Err("pedi, e o som não mudou".into()),
+                (volume, now) if now == mute => Ok(if now { "o som está mudo".into() } else { volume.map_or_else(|| "o som está ligado; não consegui ler o volume".into(), |volume| format!("o som está ligado, em {volume}%")) }),
+                _ => Err(same("pedi, e o som não mudou".into())),
             };
         }
         let wanted = Level::of(said).ok_or_else(|| format!("não entendi o volume «{said}»"))?;
@@ -617,12 +682,16 @@ impl Hands<'_> {
         self.does("pactl", &["set-sink-mute", HERE, "0"], QUICK).await?;
         match read().await? {
             (Some(now), false) if now.abs_diff(aim) <= 1 => Ok(format!("volume agora {now}% (era {before}%)")),
-            (now, muted) => Err(format!("pedi {aim}%, e o volume está em {}%{}", now.unwrap_or_default(), if muted { ", mudo" } else { "" })),
+            (Some(now), muted) => {
+                let why = format!("pedi {aim}%, e o volume está em {now}%{}", if muted { ", mudo" } else { "" });
+                Err(if now == before { same(why) } else { other(why) })
+            }
+            (None, _) => Err(format!("pedi {aim}%, e não consegui ler o volume")),
         }
     }
 
     async fn sink(self, said: &str) -> Result<String, String> {
-        let list = self.does("pactl", &["-f", "json", "list", "sinks"], QUICK).await?;
+        let list = self.reads("pactl", &["-f", "json", "list", "sinks"], QUICK).await?;
         let list: Value = serde_json::from_str(&list).map_err(|_| "não consegui ler as saídas de som")?;
         let all: Vec<(&str, &str)> = list.as_array().into_iter().flatten().filter_map(|sink| Some((sink["name"].as_str()?, sink["description"].as_str().or(sink["name"].as_str())?))).collect();
         let wanted = spoken(said);
@@ -631,19 +700,30 @@ impl Hands<'_> {
             return Err(format!("não achei a saída «{said}». Há: {}", all.iter().map(|(_, shown)| *shown).collect::<Vec<_>>().join("; ")));
         };
         self.does("pactl", &["set-default-sink", name], QUICK).await?;
-        let now = self.does("pactl", &["get-default-sink"], QUICK).await?;
-        if now.trim() == name { Ok(format!("o som agora sai por {shown}")) } else { Err(format!("pedi {shown}, e o som continua em {}", all.iter().find(|(name, _)| *name == now.trim()).map_or(now.trim(), |(_, shown)| *shown))) }
+        let now = self.reads("pactl", &["get-default-sink"], QUICK).await?;
+        if now.trim() == name { Ok(format!("o som agora sai por {shown}")) } else { Err(same(format!("pedi {shown}, e o som continua em {}", all.iter().find(|(name, _)| *name == now.trim()).map_or(now.trim(), |(_, shown)| *shown)))) }
     }
 
     /// Asks the other devices of the user, through lumed, which goes on with it by itself.
     async fn ctl(self, args: &[&str], limit: Duration, after: Option<After<'_>>) -> Result<Value, String> {
+        let before = END.try_with(Cell::get).unwrap_or(End::Same);
         let ran = self.run_as("lume-ctl", args, limit, after).await?;
+        // An answer that never came says nothing of what the other device did.
+        let unread = |why: String| {
+            ends(if after.is_some() { End::Unread } else { before });
+            why
+        };
         let answer: Value = serde_json::from_str(&ran.said).unwrap_or_default();
         // It says of a headset that did not go that it asked for it.
         match [&answer["error"], &answer["data"]["error"]].into_iter().find_map(Value::as_str) {
-            Some(why) => Err(why.chars().take(160).collect()),
+            Some(why) => {
+                let short: String = why.chars().take(160).collect();
+                let is_late = ["timeout", "timed out", "no answer", "no reply"].iter().any(|late| why.to_lowercase().contains(late));
+                ends(before);
+                Err(if is_late { unread(short) } else { short })
+            }
             None if ran.ok && answer["ok"] == true && answer["data"]["ok"] != false => Ok(answer["data"].clone()),
-            None => Err(complaint(&ran).unwrap_or_else(|| "o lumed não respondeu".into())),
+            None => Err(unread(complaint(&ran).unwrap_or_else(|| "o lumed não respondeu".into()))),
         }
     }
 
@@ -659,8 +739,9 @@ impl Hands<'_> {
         let battery = now["battery"].as_i64().filter(|left| *left >= 0).map(|left| format!(", com {left}% de bateria")).unwrap_or_default();
         match with {
             "" => Ok(format!("mandei o fone para {name}, mas o sistema não disse com quem ele ficou")),
+            "none" => Err(other(format!("mandei o fone para {name}, mas ele não está com nenhum aparelho"))),
             with if with == to || to == "pc" && !matches!(with, "phone" | "tablet") => Ok(format!("o fone agora está com {name}{battery}")),
-            with => Err(format!("o fone está com {with}")),
+            with => Err(other(format!("o fone está com {}", match with { "pc" => "o PC", "phone" => "o celular", "tablet" => "o tablet", with => with }))),
         }
     }
 
@@ -685,7 +766,7 @@ impl Hands<'_> {
             // Without that radio the phone may be out of reach from now on.
             return match status().await.ok().and_then(|now| now.pointer(at)?.as_bool()) {
                 Some(now) if now == on => Ok(format!("{name}: {}", shows(now))),
-                Some(now) => Err(format!("{name} continua {}", shows(now))),
+                Some(now) => Err(same(format!("{name} continua {}", shows(now)))),
                 None => Ok(format!("pedi {name} {}, mas não consegui ler como ficou", shows(on))),
             };
         }
@@ -705,27 +786,27 @@ impl Hands<'_> {
     async fn wifi(self, said: &str) -> Result<String, String> {
         if let Some(on) = on_or_off(said) {
             self.does("nmcli", &["radio", "wifi", if on { "on" } else { "off" }], QUICK).await?;
-            let now = self.does("nmcli", &["-t", "-f", "WIFI", "radio"], QUICK).await?.trim() == "enabled";
-            return if now == on { Ok(format!("Wi-Fi {}", if now { "ligado" } else { "desligado" })) } else { Err("pedi, e o Wi-Fi não mudou".into()) };
+            let now = self.reads("nmcli", &["-t", "-f", "WIFI", "radio"], QUICK).await?.trim() == "enabled";
+            return if now == on { Ok(format!("Wi-Fi {}", if now { "ligado" } else { "desligado" })) } else { Err(same("pedi, e o Wi-Fi não mudou".into())) };
         }
-        let saved = self.does("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"], QUICK).await?;
+        let saved = self.reads("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"], QUICK).await?;
         let saved: Vec<String> = saved.lines().filter_map(|line| line.strip_suffix(":802-11-wireless")).map(|name| name.replace("\\:", ":").replace("\\\\", "\\")).collect();
         let wanted = normalize_pt(said);
         let net = saved.iter().find(|net| normalize_pt(net) == wanted).or_else(|| saved.iter().find(|net| has_words(&normalize_pt(net), &wanted)));
         let Some(net) = net else { return Err(format!("a rede «{said}» não está salva; entre nela uma vez pelos Ajustes. Salvas: {}", saved.join("; "))) };
         self.does_as("nmcli", &["-w", "20", "connection", "up", "id", net], Duration::from_secs(25), Some(After::MayEnd(&format!("a conexão à rede {net} pode terminar sozinha")))).await?;
-        let on = self.does("nmcli", &["-t", "-f", "NAME", "connection", "show", "--active"], QUICK).await?;
-        if on.lines().any(|line| line.replace("\\:", ":") == *net) { Ok(format!("Wi-Fi conectado em {net}")) } else { Err(format!("não entrou em {net}")) }
+        let on = self.reads("nmcli", &["-t", "-f", "NAME", "connection", "show", "--active"], QUICK).await?;
+        if on.lines().any(|line| line.replace("\\:", ":") == *net) { Ok(format!("Wi-Fi conectado em {net}")) } else { Err(other(format!("não entrou em {net}"))) }
     }
 
     async fn bluetooth(self, ato: &Ato) -> Result<String, String> {
         if let Some(on) = on_or_off(&ato.alvo) {
             self.does("bluetoothctl", &["power", if on { "on" } else { "off" }], Duration::from_secs(6)).await?;
-            let now = self.does("bluetoothctl", &["show"], QUICK).await?.contains("Powered: yes");
-            return if now == on { Ok(format!("Bluetooth {}", if now { "ligado" } else { "desligado" })) } else { Err("pedi, e o Bluetooth não mudou".into()) };
+            let now = self.reads("bluetoothctl", &["show"], QUICK).await?.contains("Powered: yes");
+            return if now == on { Ok(format!("Bluetooth {}", if now { "ligado" } else { "desligado" })) } else { Err(same("pedi, e o Bluetooth não mudou".into())) };
         }
         let on = if ato.valor.is_empty() { true } else { on_or_off(&ato.valor).ok_or_else(|| format!("não entendi «{}»: ligar ou desligar", ato.valor))? };
-        let paired = self.does("bluetoothctl", &["devices"], QUICK).await?;
+        let paired = self.reads("bluetoothctl", &["devices"], QUICK).await?;
         let paired: Vec<(&str, &str)> = paired.lines().filter_map(|line| line.strip_prefix("Device ")?.split_once(' ')).collect();
         let wanted = spoken(&ato.alvo);
         let Some((mac, name)) = paired.iter().find(|(_, name)| has_words(&normalize_pt(name), &wanted)) else {
@@ -733,8 +814,8 @@ impl Hands<'_> {
         };
         let connects = format!("a conexão com {name} pode terminar sozinha");
         let did = self.does_as("bluetoothctl", &[if on { "connect" } else { "disconnect" }, mac], Duration::from_secs(20), on.then_some(After::MayEnd(&connects))).await;
-        let now = self.does("bluetoothctl", &["info", mac], QUICK).await?.contains("Connected: yes");
-        if now == on { Ok(format!("{name} {}", if now { "conectado" } else { "desconectado" })) } else { Err(format!("{name} continua {}{}", if now { "conectado" } else { "desconectado" }, because(did.err()))) }
+        let now = self.reads("bluetoothctl", &["info", mac], QUICK).await?.contains("Connected: yes");
+        if now == on { Ok(format!("{name} {}", if now { "conectado" } else { "desconectado" })) } else { Err(same(format!("{name} continua {}{}", if now { "conectado" } else { "desconectado" }, because(did.err())))) }
     }
 
     async fn quiet(self, said: &str) -> Result<String, String> {
@@ -754,8 +835,8 @@ impl Hands<'_> {
         let own = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/toggle-theme")).filter(|own| own.is_file() && place().programs.is_none());
         let tool = own.map_or_else(|| "toggle-theme".into(), |own| own.to_string_lossy().into_owned());
         let did = self.does_as(&tool, &[mode, "-q", "--no-notify"], Duration::from_secs(10), Some(After::MayEnd("a troca do tema pode ter ficado pela metade, ou terminar sozinha"))).await;
-        let now = self.does(&tool, &["status"], QUICK).await?;
-        if now.trim() == mode { Ok(format!("tema {name}")) } else { Err(format!("o tema não mudou{}", because(did.err()))) }
+        let now = self.reads(&tool, &["status"], QUICK).await?;
+        if now.trim() == mode { Ok(format!("tema {name}")) } else { Err(same(format!("o tema não mudou{}", because(did.err())))) }
     }
 
     async fn install(self, said: &str) -> Result<String, String> {
@@ -782,10 +863,10 @@ impl Hands<'_> {
             if self.run("pacman", &["-Si", &package], Duration::from_secs(5)).await.is_ok_and(|ran| ran.ok) {
                 let did = self.does_as("pkexec", &["pacman", "-S", "--needed", "--noconfirm", &package], LONG, Some(After::Whole(&format!("a instalação de {package}")))).await;
                 let there = self.run("pacman", &["-Q", &package], QUICK).await?;
-                return if there.ok { Ok(format!("instalou {}", there.said.trim())) } else { Err(format!("{package} não foi instalado{}", because(did.err()))) };
+                return if there.ok { Ok(format!("instalou {}", there.said.trim())) } else { Err(not_there(&package, did.err())) };
             }
         }
-        let found = self.does("flatpak", &["search", "--columns=application,name", name], Duration::from_secs(30)).await.unwrap_or_default();
+        let found = self.reads("flatpak", &["search", "--columns=application,name", name], Duration::from_secs(30)).await.unwrap_or_default();
         let found: Vec<(&str, &str)> = found.lines().filter_map(|line| line.split_once('\t')).map(|(id, name)| (id.trim(), name.trim())).filter(|(id, _)| id.contains('.') && is_a_package(id)).collect();
         let exact: Vec<&(&str, &str)> = found.iter().filter(|(id, shown)| normalize_pt(shown) == plain || id.eq_ignore_ascii_case(name)).collect();
         let (id, shown) = match (&exact[..], &found[..]) {
@@ -798,7 +879,7 @@ impl Hands<'_> {
             }
         };
         let did = self.does_as("flatpak", &["install", "-y", "--noninteractive", id], LONG, Some(After::MayEnd(&format!("a instalação de {shown} pode terminar sozinha")))).await;
-        if self.run("flatpak", &["info", id], QUICK).await?.ok { Ok(format!("instalou {shown} ({id})")) } else { Err(format!("{shown} não foi instalado{}", because(did.err()))) }
+        if self.run("flatpak", &["info", id], QUICK).await?.ok { Ok(format!("instalou {shown} ({id})")) } else { Err(not_there(shown, did.err())) }
     }
 
     async fn uninstall(self, said: &str) -> Result<String, String> {
@@ -816,7 +897,7 @@ impl Hands<'_> {
         if file.contains("/flatpak/") {
             let id = app.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let did = self.does_as("flatpak", &["uninstall", "-y", "--noninteractive", &id], LONG, Some(After::MayEnd(&format!("a remoção de {} pode terminar sozinha", app.name)))).await;
-            return if self.run("flatpak", &["info", &id], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {}", app.name)) };
+            return if self.run("flatpak", &["info", &id], QUICK).await?.ok { Err(same(format!("{} continua instalado{}", app.name, because(did.err())))) } else { Ok(format!("desinstalou {}", app.name)) };
         }
         let owner = self.run("pacman", &["-Qoq", &file], QUICK).await?;
         let package = owner.said.trim().to_string();
@@ -831,22 +912,22 @@ impl Hands<'_> {
         let with_it: Vec<String> = all_apps().await.into_iter().filter(|other| other.file != app.file && files.lines().any(|file| Path::new(file) == other.file)).map(|other| other.name).collect();
         let with_it = if with_it.is_empty() { String::new() } else { format!("; saíram junto: {}", with_it.join("; ")) };
         let did = self.does_as("pkexec", &["pacman", "-R", "--noconfirm", &package], LONG, Some(After::Whole(&format!("a remoção de {package}")))).await;
-        if self.run("pacman", &["-Q", &package], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {} (pacote {package}){with_it}", app.name)) }
+        if self.run("pacman", &["-Q", &package], QUICK).await?.ok { Err(same(format!("{} continua instalado{}", app.name, because(did.err())))) } else { Ok(format!("desinstalou {} (pacote {package}){with_it}", app.name)) }
     }
 
     async fn open(self, ato: &Ato) -> Result<String, String> {
         let (said, mut with) = (ato.alvo.as_str(), ato.valor.as_str());
-        let (bin, args, name, also) = if let Some(address) = [said, with].into_iter().find(|text| is_address(text)).filter(|_| said.is_empty() || is_address(said)) {
+        let (bin, args, name, also, of) = if let Some(address) = [said, with].into_iter().find(|text| is_address(text)).filter(|_| said.is_empty() || is_address(said)) {
             with = address;
             let address = file_or_site(address)?;
-            ("xdg-open".to_string(), vec![address.clone()], address, Vec::new())
+            ("xdg-open".to_string(), vec![address.clone()], address, Vec::new(), None)
         } else {
             let with = if with.is_empty() { None } else { Some(file_or_site(with)?) };
             let config = self.shared.lock().await.config.clone();
             // What the user wrote for it comes before any name of the system.
             if config.resolve_alias(said).is_some() {
                 let chosen = crate::open::plan(Some(said), None, &[], &config, &daemon::command_exists)?;
-                (chosen.bin, chosen.args, said.to_string(), Vec::new())
+                (chosen.bin, chosen.args, said.to_string(), Vec::new(), None)
             } else {
                 let mut found = best(said, all_apps().await)?;
                 let app = found.remove(0);
@@ -854,17 +935,23 @@ impl Hands<'_> {
                 if app.terminal {
                     line.splice(0..0, ["lume-term".to_string(), "-e".to_string()]);
                 }
-                (line.remove(0), line, app.name, found.into_iter().map(|app| app.name).collect())
+                (line.remove(0), line, app.name.clone(), found.into_iter().map(|app| app.name).collect(), Some(app).filter(|app| !app.terminal))
             }
         };
         let before: HashSet<String> = self.windows().await?.windows.into_iter().map(|w| w.id).collect();
         let site = Some(with).filter(|with| with.starts_with("http"));
         daemon::launch(self.shared, self.epoch, (&bin, site), &args, (None, None), || Ok(())).await?;
+        ends(End::Unread);
         let also = if also.is_empty() { String::new() } else { format!(". Parecidos: {}", also.join("; ")) };
-        let is_new = |wm: &WmState| wm.windows.iter().any(|w| !before.contains(&w.id) && !is_the_dive(w));
-        if self.until(WINDOW_WITHIN, is_new).await? {
-            let new = called(self.windows().await?, &all_apps().await).windows.iter().find(|w| !before.contains(&w.id) && !is_the_dive(w)).map(title_of).unwrap_or_default();
-            return Ok(format!("abriu {name}; janela nova: «{new}»{also}"));
+        let is_new = |w: &WmWindow| !before.contains(&w.id) && !is_the_dive(w);
+        // Of an address nobody knows whose window it opens in.
+        let is_its = |w: &WmWindow| is_new(w) && of.as_ref().is_none_or(|app| app.may_be_of(w));
+        if self.until(WINDOW_WITHIN, |wm| wm.windows.iter().any(is_new)).await? {
+            // The one that came may be of something else, and its own a moment behind.
+            let own = self.until(OWN_WITHIN, |wm| wm.windows.iter().any(is_its)).await?;
+            let now = called(self.windows().await?, &all_apps().await);
+            let new = now.windows.iter().find(|w| is_its(w)).or_else(|| now.windows.iter().find(|w| is_new(w))).map(title_of).unwrap_or_default();
+            return Ok(if own { format!("abriu {name}; janela nova: «{new}»{also}") } else { format!("mandei abrir {name}; a janela que apareceu pode ser de outro programa: «{new}»{also}") });
         }
         // It may go on in a window that it had already.
         Ok(format!("mandei abrir {name}; nenhuma janela nova apareceu ainda{also}"))
@@ -879,20 +966,23 @@ impl Hands<'_> {
         let is_own = |name: &str| ["edp", "lvds", "dsi", "interno", "notebook", "laptop", "embutid"].iter().any(|own| normalize_pt(name).contains(own));
         let panel = panel_in(&place().backlight);
         let external = if said.is_empty() { !here.is_empty() && !is_own(&here) } else { !is_own(&said) };
+        // Another screen than the one that the user is at: they have to read so.
+        let mut instead = "";
         if external {
             match self.monitor(&ato.monitor, &here).await {
                 Ok((bus, name)) => return self.set_monitor(&bus, &name, wanted).await,
                 Err(why) if why == STOPPED => return Err(why),
                 Err(_) if panel.is_none() && !is_here("ddcutil") => return Err(NO_BRIGHTNESS.into()),
                 Err(why) if !said.is_empty() || panel.is_none() => return Err(why),
-                Err(_) => {}
+                Err(_) => instead = "não consegui mudar o monitor em que você está, e mudei a tela do notebook: ",
             }
         }
         let panel = panel.ok_or(NO_BRIGHTNESS)?;
         let before = level_of(&panel).ok_or("não consegui ler o brilho da tela")?;
         let aim = wanted.from(before);
-        let ran = self.run("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2)).await?;
-        told(before, aim, level_of(&panel), &ran, "")
+        let ran = self.run_as("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2), Some(After::Nothing)).await?;
+        let told = told(before, aim, level_of(&panel), &ran, "");
+        told.map(|told| format!("{instead}{told}")).map_err(|why| if instead.is_empty() { why } else { format!("não consegui mudar o monitor em que você está; na tela do notebook, {why}") })
     }
 
     /// The bus and the name of the monitor that is meant.
@@ -914,7 +1004,7 @@ impl Hands<'_> {
         let read = async || self.run("ddcutil", &["getvcp", "10", "--bus", bus, "--brief"], Duration::from_secs(3)).await.map(|ran| vcp_in(&ran.said));
         let before = read().await?.ok_or_else(|| format!("não consegui ler o brilho de {name}"))?;
         let aim = wanted.from(before);
-        let ran = self.run("ddcutil", &["setvcp", "10", &aim.to_string(), "--bus", bus], Duration::from_secs(3)).await?;
+        let ran = self.run_as("ddcutil", &["setvcp", "10", &aim.to_string(), "--bus", bus], Duration::from_secs(3), Some(After::Nothing)).await?;
         told(before, aim, read().await?, &ran, &format!(" em {name}"))
     }
 }
@@ -953,6 +1043,12 @@ fn complaint(ran: &Ran) -> Option<String> {
     Some(line.chars().take(160).collect())
 }
 
+/// Of an app that was to be installed and is not there: it may still come, when what brings it was not over.
+fn not_there(name: &str, why: Option<String>) -> String {
+    let is_over = ends(End::Same) != End::GoesOn;
+    format!("{name} {}{}", if is_over { "não foi instalado" } else { "ainda não aparece instalado" }, because(why))
+}
+
 fn because(why: Option<String>) -> String {
     why.map(|why| format!(" ({why})")).unwrap_or_default()
 }
@@ -982,9 +1078,12 @@ fn told(before: u32, aim: u32, now: Option<u32>, ran: &Ran, at: &str) -> Result<
     let why = ran.complained.lines().next().map(|line| format!(" ({})", line.chars().take(120).collect::<String>())).unwrap_or_default();
     match now {
         Some(now) if now.abs_diff(aim) <= 2 => Ok(format!("brilho agora {now}%{at} (era {before}%)")),
-        Some(now) => Err(format!("pedi {aim}%, e o brilho{at} está em {now}%{why}")),
+        Some(now) => {
+            let why = format!("pedi {aim}%, e o brilho{at} está em {now}%{why}");
+            Err(if now == before { same(why) } else { other(why) })
+        }
         None if ran.ok => Ok(format!("pedi brilho {aim}%{at}, mas não consegui ler como ficou")),
-        None => Err(format!("o brilho{at} não mudou{why}")),
+        None => Err(same(format!("o brilho{at} não mudou{why}"))),
     }
 }
 
@@ -1268,6 +1367,15 @@ impl App {
     fn is_of(&self, w: &WmWindow) -> bool {
         let id = w.app_id.to_lowercase();
         !id.is_empty() && (self.id == id || self.class == id)
+    }
+
+    /// The same, for a window that calls itself otherwise than the file says: a word of its name or of its program will do.
+    fn may_be_of(&self, w: &WmWindow) -> bool {
+        const OF_ALL: &[&str] = &["org", "com", "net", "app", "apps", "desktop", "lumeos", "lume", "gnome", "kde", "github", "linux", "client", "browser", "the"];
+        let plain = |text: &str| normalize_pt(text).split(' ').filter(|word| word.len() > 2 && !OF_ALL.contains(word)).map(str::to_string).collect::<Vec<_>>();
+        let program = words_of(&self.exec).ok().and_then(|line| line.first().map(|bin| short(bin).to_string())).unwrap_or_default();
+        let own: Vec<String> = [&self.id, &self.class, &self.name, &program].into_iter().flat_map(|text| plain(text)).collect();
+        self.is_of(w) || plain(&w.app_id).iter().any(|word| own.iter().any(|own| own.starts_with(word.as_str()) || word.starts_with(own.as_str())))
     }
 
     /// How well `said`, as [`spoken`] gives it, names this app. 0: not at all.
@@ -2177,6 +2285,102 @@ mod tests {
         assert_eq!(st.goes_on.told().as_deref(), Some("Parei o pedido, mas a de agora."));
         GoesOn::default().is_left(&mut st, turn);
         assert_eq!(st.goes_on.told(), None);
+    }
+
+    /// "Não foi feito" has whoever hears it ask again: only what surely did nothing is told so.
+    #[tokio::test]
+    async fn what_went_out_is_not_told_as_not_done() {
+        // The volume is read until `gone` is there.
+        let sound = |set: &str| format!("case $1 in set-sink-volume) {set};; get-sink-volume) [ -e gone ] && echo no server >&2 && exit 1; echo \"Volume: front-left: 1 /  $(cat v 2>/dev/null || echo 50%) / 0 dB\";; get-sink-mute) echo Mute: no;; esac");
+        let volume = async |name: &str, set: &str, ask: &str| on(name, &[("pactl", sound(set).as_str())], &["som", ask]).await.0.unwrap_err();
+        assert_eq!(volume("sound-lost", "echo > gone", "+10").await, "foi pedido, e não sei como ficou: no server");
+        assert_eq!(volume("sound-fails", "echo busy >&2; exit 1", "+10").await, "não foi feito: busy");
+        assert_eq!(volume("sound-stays", ":", "+10").await, "não foi feito: pedi 60%, e o volume está em 50%");
+        // Asked for once more, "+40" would go by 40 from there.
+        assert_eq!(volume("sound-half", "echo 70% > v", "+40").await, "não ficou como pedido: pedi 90%, e o volume está em 70%");
+        // The second of two things failed, and the first is done.
+        let two = "case $1 in set-sink-mute) echo busy >&2; exit 1;; get-sink-volume) echo \"Volume: 1 / 50% / 0 dB\";; get-sink-mute) echo Mute: no;; esac";
+        assert_eq!(on("sound-two", &[("pactl", two)], &["som", "60"]).await.0.unwrap_err(), "foi pedido, e não sei como ficou: busy");
+        assert_eq!(on("wifi-lost", &[("nmcli", "case $2 in wifi) ;; *) echo gone >&2; exit 1;; esac")], &["wifi", "desligar"]).await.0.unwrap_err(), "foi pedido, e não sei como ficou: gone");
+        // The other device may have done it, when its answer never came.
+        assert_eq!(on("phone-mute", &[("lume-ctl", "exit 1")], &["celular", "copiar", "x"]).await.0.unwrap_err(), "foi pedido, e não sei como ficou: o lumed não respondeu");
+        let late = r#"echo '{"ok":false,"error":"request timed out"}'"#;
+        assert_eq!(on("phone-late", &[("lume-ctl", late)], &["celular", "copiar", "x"]).await.0.unwrap_err(), "foi pedido, e não sei como ficou: request timed out");
+        // To only ask how it is changes nothing.
+        assert_eq!(on("phone-asks", &[("lume-ctl", late)], &["celular", "bateria"]).await.0.unwrap_err(), "não foi feito: request timed out");
+        // A window that did not follow, and one that nobody has.
+        let (sock, _) = fake_comp_showing("sistema-stays-back", "ok", vec![showing(vec![titled("1", "firefox", "Loja", true), titled("2", "x", "Notas", false)])]);
+        let shared = acting(&sock);
+        assert_eq!(now(&shared, &["focar", "Notas"]).await.unwrap_err(), "não ficou como pedido: pedi, mas «Notas» não ficou em frente");
+        assert!(now(&shared, &["focar", "Fotos"]).await.unwrap_err().starts_with("não foi feito: "));
+    }
+
+    /// What goes on by itself is not over because the app is not there yet.
+    #[tokio::test]
+    async fn what_still_goes_on_is_not_told_as_not_installed() {
+        system("goes-late", &[("slow", "sleep 60"), ("fails", "echo no >&2; exit 1")]);
+        let (sock, _) = fake_comp("sistema-goes-late", "ok");
+        let shared = acting(&sock);
+        let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+        let by = Hands { shared: &shared, epoch };
+        for (bin, after, says, end) in [
+            ("slow", After::MayEnd("a instalação de Foto pode terminar sozinha"), "Foto ainda não aparece instalado", End::GoesOn),
+            ("slow", After::Nothing, "Foto não foi instalado", End::Same),
+            ("fails", After::MayEnd("a instalação de Foto pode terminar sozinha"), "Foto não foi instalado", End::Same),
+        ] {
+            let told = END.scope(Cell::new(End::Same), async {
+                let did = in_task(epoch, by.does_as(bin, &[], Duration::from_millis(300), Some(after))).await;
+                (not_there("Foto", did.err()), END.with(Cell::get))
+            });
+            let (told, ended) = told.await;
+            assert!(told.starts_with(says), "{bin}, {after:?}: {told}");
+            assert_eq!(ended, end, "{bin}, {after:?}");
+        }
+    }
+
+    /// What is told is what was read, and of the thing that it was read of.
+    #[tokio::test]
+    async fn the_end_tells_no_more_than_was_read() {
+        let holds = |who: &str| format!(r#"echo '{{"ok":true,"data":{{"ok":true,"with":"{who}","battery":-1}}}}'"#);
+        assert_eq!(on("fone-none", &[("lume-ctl", holds("none").as_str())], &["fone", "pc"]).await.0.unwrap_err(), "não ficou como pedido: mandei o fone para o PC, mas ele não está com nenhum aparelho");
+        assert_eq!(on("fone-pc", &[("lume-ctl", holds("pc").as_str())], &["fone", "pc"]).await.0, ok("o fone agora está com o PC"));
+        assert_eq!(on("fone-other", &[("lume-ctl", holds("phone").as_str())], &["fone", "pc"]).await.0.unwrap_err(), "não ficou como pedido: o fone está com o celular");
+        let mute = "case $1 in get-sink-volume) echo what;; get-sink-mute) echo Mute: no;; esac";
+        assert_eq!(on("unmute", &[("pactl", mute)], &["som", "ligado"]).await.0, ok("o som está ligado; não consegui ler o volume"));
+        // At a monitor outside that takes no orders: it is the screen of the notebook that changed.
+        for (name, does, says) in [
+            ("light-instead", "echo 80 > light/panel/brightness", Ok("não consegui mudar o monitor em que você está, e mudei a tela do notebook: brilho agora 40% (era 80%)".into())),
+            ("light-neither", "echo no permission >&2; exit 1", Err("não foi feito: não consegui mudar o monitor em que você está; na tela do notebook, pedi 40%, e o brilho está em 80% (no permission)".into())),
+        ] {
+            let dir = system(name, &[("brightnessctl", does), ("ddcutil", "exit 1")]);
+            panel(&dir, 160);
+            let at = WmState { outputs: vec![lume_wm::WmOutput { name: "DP-1".into(), focused: true, ..Default::default() }], focused_output: "DP-1".into(), ..WmState::default() };
+            let (sock, _) = fake_comp_showing(&format!("sistema-{name}"), "ok", vec![Some(at)]);
+            assert_eq!(now(&acting(&sock), &["brilho", "40"]).await, says, "{name}");
+        }
+    }
+
+    /// A window that comes by chance is not the one of the app that was opened.
+    #[tokio::test]
+    async fn an_app_is_not_told_as_open_by_the_window_of_another() {
+        let first = || titled("1", "firefox", "Loja", true);
+        let news = || titled("2", "org.lumeos.Updates", "Atualizações", false);
+        for (name, then, says) in [
+            ("opens-other", vec![showing(vec![first(), news()])], "mandei abrir Telegram; a janela que apareceu pode ser de outro programa: «Atualizações»"),
+            // Its own comes a moment after.
+            ("opens-late", vec![showing(vec![first(), news()]), showing(vec![first(), news(), titled("3", "org.telegram.desktop", "Ana", true)])], "abriu Telegram; janela nova: «Ana»"),
+            ("opens", vec![showing(vec![first(), titled("3", "TelegramDesktop", "Ana", true)])], "abriu Telegram; janela nova: «Ana»"),
+        ] {
+            let dir = system(name, &[("telegram-desktop", "exit 0")]);
+            std::fs::write(dir.join("apps/telegram.desktop"), format!("[Desktop Entry]\nType=Application\nName=Telegram\nExec={}/bin/telegram-desktop\n", dir.display())).unwrap();
+            // Until it was started, the windows of before.
+            let (sock, _) = fake_comp_showing(&format!("sistema-{name}"), "ok", [vec![showing(vec![first()]); 2], then].concat());
+            assert_eq!(now(&acting(&sock), &["abrir", "Telegram"]).await, ok(says), "{name}");
+        }
+        let telegram = app("org.telegram.desktop", "Telegram", "/usr/bin/Telegram -- %u");
+        for (id, may) in [("org.telegram.desktop", true), ("TelegramDesktop", true), ("telegram", true), ("org.lumeos.Updates", false), ("org.kde.desktop", false), ("", false)] {
+            assert_eq!(telegram.may_be_of(&titled("1", id, "x", true)), may, "{id}");
+        }
     }
 
     /// A name of signs alone is that name or none: never the window in front, and never all of them.
