@@ -4488,7 +4488,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (lumeos_apps::KEEPS_THE_TEXT, "não seleciono o texto inteiro do editor sem você pedir para trocar, apagar ou copiar tudo"),
     // By how it begins: it is on two lines there, and a test reads only the first.
     ("refused: after that click nobody knows whether the keyboard", "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
-    (lumeos_apps::NOT_OPEN, "o arquivo não apareceu no Editor, então não mexi no texto que está na frente"),
+    (lumeos_apps::NOT_OPEN, "o arquivo pedido não apareceu no Editor, então não mexi no texto que está na frente. Veja se o Editor mostra um aviso, abra o arquivo nele e peça de novo"),
     ("refused: Enter there would replace", "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
     (lumeos_apps::TRASH_ALONE, "a foto só é apagada num passo sozinho, e nada foi enviado"),
     (lumeos_apps::WALLPAPER, "o Dive não usa o menu do Viewer. Abra o menu ⋯ e clique em Set as Wallpaper"),
@@ -18231,7 +18231,7 @@ sys.stdin.read()
         for (error, reads) in [
             (lumeos_apps::WHICH_FIELD, "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
             (lumeos_apps::REPLACES, "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
-            (lumeos_apps::NOT_OPEN, "o arquivo não apareceu no Editor, então não mexi no texto que está na frente"),
+            (lumeos_apps::NOT_OPEN, "o arquivo pedido não apareceu no Editor, então não mexi no texto que está na frente. Veja se o Editor mostra um aviso, abra o arquivo nele e peça de novo"),
         ] {
             assert_eq!(in_plain_words(error), reads);
             for (ran, in_doubt) in [(false, false), (true, false), (false, true), (true, true)] {

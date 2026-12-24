@@ -296,6 +296,52 @@ fn has_word(said: &str, list: &[&str]) -> bool {
     low(said).split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word))
 }
 
+const SIDEBAR: [&str; 9] = [
+    "sidebar", "toggle sidebar", "show sidebar", "hide sidebar", "barra lateral", "lateral", "mostrar barra lateral", "esconder barra lateral", "abrir barra lateral",
+];
+/// These give the keyboard to the text.
+const BACK: [&str; 41] = [
+    "novo", "nova", "new", "novo arquivo", "new file", "novo documento", "new document", "novo texto", "nova nota", "done", "concluir", "concluido", "pronto", "cancel",
+    "cancelar", "ok", "reload", "recarregar", "ignore", "ignorar", "save anyway", "salvar mesmo assim", "discard", "descartar", "nao salvar", "don t save", "dont save",
+    "discard copy", "open copy", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "copy", "copiar", "paste", "colar", "select all", "selecionar tudo",
+];
+/// And these do not, or the Dive does not know: the rest of what the editor has, and of the window that chooses a file.
+const OTHERS: [&str; 78] = [
+    "save", "salvar", "open", "abrir", "abrir copia", "open recent", "abrir recente", "abrir recentes", "browse", "browse files", "procurar arquivos", "new tab", "nova aba", "save as", "salvar como", "more", "more options",
+    "mais", "mais opcoes", "opcoes", "options", "menu", "aa", "match case", "case sensitive", "diferenciar maiusculas", "maiusculas", "regex", "expressao regular", "next", "proximo", "proxima", "previous",
+    "anterior", "all", "todos", "zoom", "zoom in", "zoom out", "reset zoom", "aumentar zoom", "diminuir zoom", "aumentar", "diminuir", "plus", "minus", "wrap text", "quebrar texto", "quebra linha",
+    "show line numbers", "line numbers", "mostrar numeros linha", "numeros linha", "highlight current line", "destacar linha atual", "minimize", "minimizar", "maximize", "maximizar", "restaurar", "restore",
+    "quit", "quit now", "sair", "sair agora", "sair sem salvar", "footer", "rodape", "utf 8", "select", "selecionar", "choose", "escolher", "confirm", "confirmar", "utf8", "nome", "name",
+];
+/// Where a file is listed, which is no part of its name.
+const LISTED: [&str; 21] = [
+    "lateral", "barra", "sidebar", "side", "bar", "lista", "list", "recente", "recentes", "recent", "recents", "em", "dos", "das", "nos", "nas", "on", "from", "aba", "tab", "guia",
+];
+/// A tab by where it is, and not by its name.
+const TAB_PLACES: [&str; 22] = [
+    "ao lado", "outra", "other", "seguinte", "proxima", "next", "anterior", "previous", "primeira", "first", "segunda", "second", "terceira", "third", "ultima", "last", "esquerda", "left", "direita", "right",
+    "meio", "outro",
+];
+
+/// Whether it is a tab that the model tells by its place.
+fn is_a_tab_beside(said: &str) -> bool {
+    const TABS: [&str; 3] = ["aba", "tab", "guia"];
+    let words: Vec<String> = words_of_button(said).into_iter().filter(|word| !TABS.contains(&word.as_str())).collect();
+    has_word(said, &TABS) && TAB_PLACES.contains(&words.join(" ").as_str())
+}
+
+/// Whether this is known in the editor and is no file: its text, a field, a folder or a button. Whatever else is clicked on may
+/// be a file that says nothing of it, as "README": a refusal more is a click, and a wrong file is lost.
+fn is_no_file(said: &str) -> bool {
+    let words = words_of_button(said);
+    let name = words.join(" ");
+    let left: Vec<&str> = words.iter().map(String::as_str).filter(|word| !LISTED.contains(word)).collect();
+    let known = |name: &str| SIDEBAR.contains(&name) || BACK.contains(&name) || OTHERS.contains(&name);
+    left.is_empty() || left.iter().all(|word| word.chars().all(|c| c.is_ascii_digit())) || known(&name) || saves(said) || is_a_tab_beside(said) || search_field(said).is_some()
+        || left.iter().all(|word| OF_THE_TEXT.contains(word))
+        || has_word(said, &["pasta", "folder", "titulo", "title"])
+}
+
 /// The button that saves, and not one that asks for a name first.
 fn saves(said: &str) -> bool {
     const SAVES: [&str; 8] = ["save", "save file", "save document", "salvar", "salva", "salvar arquivo", "salvar documento", "gravar"];
@@ -322,14 +368,6 @@ fn words_of_button(said: &str) -> Vec<String> {
 /// ([`Keyboard::Back`]), since the editor of 24/12/2026: before that they left it nowhere, and what was typed was lost. Those
 /// of the search and those that open something keep it, or give it back to a field, and are not told of here.
 fn after_button(said: &str) -> Option<Keyboard> {
-    const SIDEBAR: [&str; 9] = [
-        "sidebar", "toggle sidebar", "show sidebar", "hide sidebar", "barra lateral", "lateral", "mostrar barra lateral", "esconder barra lateral", "abrir barra lateral",
-    ];
-    const BACK: [&str; 41] = [
-        "novo", "nova", "new", "novo arquivo", "new file", "novo documento", "new document", "novo texto", "nova nota", "done", "concluir", "concluido", "pronto", "cancel",
-        "cancelar", "ok", "reload", "recarregar", "ignore", "ignorar", "save anyway", "salvar mesmo assim", "discard", "descartar", "nao salvar", "don t save", "dont save",
-        "discard copy", "open copy", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "copy", "copiar", "paste", "colar", "select all", "selecionar tudo",
-    ];
     let plain = low(said);
     let closes = has_word(said, &["fechar", "fecha", "close", "x"]) || plain.contains('\u{d7}');
     if has_word(said, &["aba", "tab", "guia"]) {
@@ -341,13 +379,12 @@ fn after_button(said: &str) -> Option<Keyboard> {
         return Some(Keyboard::NewTab);
     }
     // A file of the sidebar or of the recent ones opens, or is there already.
-    // Whether it did is told by the title, see [`Opens`].
-    let file = names_a_file(said);
     let name = words.join(" ");
     if saves(said) || SIDEBAR.contains(&name.as_str()) {
         return Some(Keyboard::Back);
     }
-    (file || BACK.contains(&name.as_str())).then_some(Keyboard::Text)
+    // Whether it did is told by the title, see [`Opens`].
+    (BACK.contains(&name.as_str()) || names_a_file(said)).then_some(Keyboard::Text)
 }
 
 /// The field of the editor that the model says it clicks in.
@@ -364,6 +401,12 @@ fn search_field(said: &str) -> Option<Keyboard> {
         searches.then_some(Keyboard::Search)
     }
 }
+
+/// What is said of the text itself, and of a place in it.
+const OF_THE_TEXT: [&str; 34] = [
+    "texto", "text", "linha", "line", "area", "editor", "edicao", "editing", "corpo", "body", "conteudo", "content", "pagina", "page", "cursor", "documento", "document", "janela", "campo", "field",
+    "palavra", "word", "paragrafo", "paragraph", "primeira", "segunda", "ultima", "fim", "inicio", "comeco", "meio", "principal", "main", "folha",
+];
 
 /// Whether the model calls what it clicks on the page of the editor, where the text is.
 fn is_the_page(said: &str) -> bool {
@@ -460,8 +503,14 @@ fn around_files(said: &str) -> String {
 }
 
 /// Whether what the model clicks on is a file: one of the sidebar, of the recent ones or a tab. Not the × of one, nor its name
-/// at the top.
+/// at the top. Whatever is not known counts as one.
 fn names_a_file(said: &str) -> bool {
+    let closes = has_word(&around_files(said), &["fechar", "fecha", "close", "x"]) || said.contains('\u{d7}');
+    says_a_file(said) || !closes && !is_no_file(said)
+}
+
+/// The same, by an ending or by the word itself.
+fn says_a_file(said: &str) -> bool {
     let around = around_files(said);
     let closes = has_word(&around, &["fechar", "fecha", "close", "x"]) || said.contains('\u{d7}');
     let words = words_of_button(said);
@@ -511,7 +560,7 @@ fn touches(op: &DiveInputOp, said: &str) -> bool {
     const WITH_CTRL: [&str; 16] = ["a", "c", "f", "g", "h", "i", "l", "n", "o", "t", "0", "plus", "minus", "equal", "Page_Up", "Page_Down"];
     match op {
         DiveInputOp::TypeText { text } => !text.is_empty(),
-        DiveInputOp::PointerClick { .. } => !names_a_file(said) && (has_word(said, &PRESSED) || said.contains('\u{d7}')),
+        DiveInputOp::PointerClick { .. } => !says_a_file(said) && (has_word(said, &PRESSED) || said.contains('\u{d7}')),
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => Combo::of(op).is_none_or(|c| {
             let moves = c.moves() && c.key != "Tab" || c.goes_in_text() || c.key.is_empty() || c.plain() && c.key.len() > 1 && c.key.starts_with('F');
             let goes = c.ctrl && !c.alt && !c.superkey && (WITH_CTRL.contains(&c.key) || c.key == "Tab") || c.brings_the_tab_of_a_number();
@@ -713,6 +762,9 @@ impl Typed {
                 if names_a_file(said) {
                     // A click in its text opens nothing.
                     return (!(means_the_text(said) && says_the_file(said, was))).then(|| Awaited::Said(said.clone()));
+                }
+                if is_a_tab_beside(said) {
+                    return (!waits).then(|| Awaited::Other(was.into()));
                 }
                 match words_of_button(said).join(" ").as_str() {
                     "open copy" | "abrir copia" => Some(Awaited::Named(vec!["Untitled".into()])),
@@ -2205,6 +2257,20 @@ mod tests {
             // The user may want the one of before, by its name.
             assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "notas.txt", &on), (NOTES, "", &[text("oi")])]), Ok(()), "{file}");
             assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", &[keys("ctrl+Tab")]), ("contas.txt", "", &[text("oi")])]), Err(NOT_OPEN), "{file}: another tab is not that file");
+        }
+        // A file that says nothing of it: whatever is no part of the editor that is known.
+        for file in ["README", "Makefile", "o item README", "README da barra lateral", "LICENSE dos recentes", "a aba README", "plano de aula", "o botão README"] {
+            let there = ["README", "Makefile", "LICENSE", "plano de aula"].into_iter().find(|name| file.contains(name)).unwrap();
+            for change in changes() {
+                let change = std::slice::from_ref(&change);
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: {change:?}");
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "o texto", &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: a click in the other text, {change:?}");
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (there, "", change)]), Ok(()), "{file}: {change:?}");
+            }
+        }
+        for tab in ["a aba ao lado", "a outra aba", "a próxima aba", "a aba da direita"] {
+            assert_eq!(run(&fresh(), &[(NOTES, tab, &on), (NOTES, "", &[text("oi")])]), Err(NOT_OPEN), "{tab}");
+            assert_eq!(run(&fresh(), &[(NOTES, tab, &on), ("contas.txt", "", &[text("oi")])]), Ok(()), "{tab}");
         }
         // Of another request, or of a name that only ends in the same.
         let asked = step(fresh(), NOTES, "dados.csv", &on).unwrap();
