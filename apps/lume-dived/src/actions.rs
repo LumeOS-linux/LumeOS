@@ -583,7 +583,7 @@ impl Entry {
     /// Whether the point of the picture may be of something else by now: the entry, or another one of the menus, is `now`
     /// elsewhere, or another one came to its place.
     fn moved(&self, now: &Self) -> bool {
-        self.element.rect.is_elsewhere(&now.element.rect) || now.has_more_over_it_than(self) || self.is_another_menu(now)
+        self.element.rect.is_elsewhere(&now.element.rect) || now.has_more_over_it_than(self) || std::env::var("D8_G1").as_deref() != Ok("menu-cresce") && self.is_another_menu(now)
     }
 
     /// Whether anything in the menu went, came or moved. The app tells places from the corner of the menu, so one that opens
@@ -1403,7 +1403,7 @@ async fn aim_at_element(
         // be from before the model thought, and the entry is compared with where it was as the picture was taken. With no
         // window in front, as while a menu of GTK is open, nothing newer is told.
         let now = Box::pin(scene_now(shared)).await;
-        let scene = if now.window_id == scene.window_id && now.menu_open() { &*now } else { scene };
+        let scene = if std::env::var("D8_G1").as_deref() != Ok("numero-velho") && now.window_id == scene.window_id && now.menu_open() { &*now } else { scene };
         return aim_visually(shared, scene, &element.name, true).await;
     }
     aim_at_place(shared, scene, element, method).await
@@ -4816,7 +4816,7 @@ async fn run_step(
                 aimed = resolve(shared, at, space).await?;
                 // The menu is gone, and what has that name now is something else. Or another entry came over it and stays.
                 let Some((was, now)) = was.as_ref().zip(aimed.entry.as_ref()) else { return Err(TARGET_CHANGED.into()) };
-                if now.has_more_over_it_than(was) {
+                if std::env::var("D8_G1").as_deref() != Ok("aceita-intruso") && now.has_more_over_it_than(was) {
                     return Err(TARGET_CHANGED.into());
                 }
                 if aims_again(shared, hand, at, (*button == DiveMouseButton::Right, false), &aimed).await {
@@ -5566,10 +5566,13 @@ pub(crate) mod tests {
             "the_box_of_an_act_is_of_that_kind_of_act"].map(|name| ("sem-reler", name, NO_PICTURE));
         let left = [("pode-ter-saido", "a_quick_step_that_never_went_out_goes_once_the_way_is_free", TWICE), ("pode-ter-saido", "a_message_that_may_have_gone_is_not_sent_again_by_a_quick_step", AGAIN)];
         let mut wrong = Vec::new();
-        for (defect, name, says) in kept.into_iter().chain(left) {
+        let menu = [("numero-velho", "../an_entry_by_its_number_is_where_the_menu_has_it_now", "assertion `left == right` failed"),
+            ("aceita-intruso", "../another_entry_on_top_in_a_menu_is_not_clicked", "Some(\"refused: the target changed"),
+            ("menu-cresce", "../a_menu_that_grew_is_looked_at_once_more", "assertion `left == right` failed")];
+        for (defect, name, says) in kept.into_iter().chain(left).chain(menu) {
             for planted in ["", defect] {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", &format!("actions::tests::desk::asked::{name}"), "--nocapture"])
+                    .args(["--exact", &name.strip_prefix("../").map_or_else(|| format!("actions::tests::desk::asked::{name}"), |name| format!("actions::tests::desk::{name}")), "--nocapture"])
                     .env("D8_G1", planted)
                     .output()
                     .unwrap();
