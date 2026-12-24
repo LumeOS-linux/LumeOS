@@ -7642,7 +7642,7 @@ pub(crate) mod tests {
                 {
                     let desk = desk.lock().unwrap();
                     let last: Vec<String> = desk.sent[desk.sent.len() - 3..].iter().map(|op| format!("{op:?}")).collect();
-                    assert!(last[0].contains("ctrl") && last[1].contains("Escape") && last[2].contains("Delete"), "{last:?}");
+                    assert!(last[0].contains("Control_L") && last[1].contains("Escape") && last[2].contains("Delete"), "{last:?}");
                 }
                 assert!(refused(&[combo("ctrl+a"), text("oi")]).await.contains("did not ask to replace"));
                 // A word that the Dive selected goes when the user asked for that.
