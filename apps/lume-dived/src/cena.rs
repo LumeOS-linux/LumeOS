@@ -166,7 +166,7 @@ impl Cena {
     /// would cover that.
     pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>, now: &CapturedFrame, scene: Option<Arc<Scene>>) -> Option<Self> {
         let hand = Hand::sees(shared, scene).await?;
-        let area = hand.area(shared).await;
+        let area = under_the_pill(hand.area(shared).await, f64::from(now.logical_y));
         if area.w <= 0.0 || area.h <= 0.0 {
             return None;
         }
@@ -497,6 +497,14 @@ impl Cena {
         }
         (true, done)
     }
+}
+
+/// What the pill of Dive leaves of `area`, on a screen that begins at `top`. A window that fills the screen has its board under it.
+fn under_the_pill(area: Area, top: f64) -> Area {
+    /// Its lower edge and some room, from the top of the screen.
+    const PILL: f64 = 92.0;
+    let y = area.y.max(top + PILL);
+    Area { y, h: area.y + area.h - y, ..area }
 }
 
 fn width_of(part: &Part) -> f64 {
@@ -853,7 +861,7 @@ pub(crate) mod tests {
         pub(crate) static DREW: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    const AREA: Area = Area { x: 100.0, y: 50.0, w: 600.0, h: 450.0 };
+    const AREA: Area = Area { x: 100.0, y: 100.0, w: 600.0, h: 450.0 };
 
     /// Hands with a paper of their own, which is what a picture of the screen shows.
     pub(crate) struct Fake {
@@ -1009,6 +1017,14 @@ pub(crate) mod tests {
         assert_eq!(of(&hidden, &clean, &photo_of(&hidden)), [Sight::Unknown, Sight::Right]);
         let dark = Photo { pixels: RgbImage::from_pixel(800, 600, image::Rgb([18; 3])), x: 0.0, y: 0.0, scale: 1.0 };
         assert_eq!(of(one, &dark, &dark), [Sight::Unknown]);
+    }
+
+    #[test]
+    fn the_board_begins_under_the_pill() {
+        let of = |y, top| under_the_pill(Area { y, h: 900.0, ..AREA }, top);
+        assert_eq!((of(76.0, 0.0).y, of(76.0, 0.0).h), (92.0, 884.0), "all of the screen");
+        assert_eq!((of(160.0, 0.0).y, of(160.0, 0.0).h), (160.0, 900.0), "a window with a bar of its own");
+        assert_eq!(of(1156.0, 1080.0).y, 1172.0, "a screen under another");
     }
 
     #[test]
