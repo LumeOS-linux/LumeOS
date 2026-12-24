@@ -5187,7 +5187,9 @@ impl Application for App {
             own_drag: false,
             focused: false,
             path_edit: None,
-            search_id: widget::Id::unique(),
+            // By name, what is typed there and where goes with it to another
+            // place in the bar (`BarFit`).
+            search_id: widget::Id::new("search"),
             pending_mount: None,
             placeholder_tab: !is_chooser && flags.paths.is_empty(),
             properties_after_scan: None,

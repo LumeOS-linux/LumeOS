@@ -1016,6 +1016,28 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
         assert_eq!(words.count(), 0, "{typed:?}: under the field there is {:?}", open.0);
         assert!(sim.app.bar_title().is_empty());
     }
+    // Made larger while one types, and smaller again: one goes on typing there.
+    let field = sim.app.search_id.clone();
+    sim.done(cosmic::widget::text_input::move_cursor_to_front(field));
+    let mut typed = "a name longer than what there is for it".to_string();
+    for (w, letter) in [(1000.0, 'z'), (520.0, 'y'), (640.0, 'x')] {
+        let was = sim.app.window_w;
+        bar(&mut sim, was);
+        sim.app.window_w = w;
+        let key = Key::Character(letter.to_string().into());
+        sim.event(Event::Keyboard(KeyEvent::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: cosmic::iced::keyboard::key::Physical::Code(cosmic::iced::keyboard::key::Code::KeyZ),
+            location: cosmic::iced::keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some(letter.to_string().into()),
+            repeat: false,
+        }));
+        typed.insert(['z', 'y', 'x'].iter().position(|&l| l == letter).unwrap(), letter);
+        assert_eq!(sim.app.tab().search_query(), Some(typed.as_str()), "{w}: what is typed");
+    }
+    sim.app.window_w = 520.0;
     sim.send(Message::SearchToggle);
     assert_eq!(bar(&mut sim, 520.0).0, closed.0, "closed, it is as it was");
     // Where there is room, all of it stays.
