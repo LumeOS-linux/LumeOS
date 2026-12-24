@@ -8,6 +8,10 @@ pub const MAX_CLIP_CHARS: usize = 1_000_000;
 /// (`{"host_ips": [..], "port": .., "protocol": ..}`); lumed hands the last one to every device
 /// that comes online.
 pub const SIDECAR_HOSTS_TOPIC: &str = "sidecar_hosts";
+
+/// The `bus` topic of the requests sealed with a device's own key. Between `lumed` and the app
+/// only: nobody else publishes on it, nor hears it.
+pub const EXEC_SEAL_TOPIC: &str = "exec_seal";
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// The most pixels an image from another device may claim: a phone's 50 MP photo fits.
 pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
@@ -505,6 +509,10 @@ pub enum LocalRequest {
         command: String,
         #[serde(default = "default_shell_timeout")]
         timeout_ms: u64,
+        /// Never in the open, not even to a device from before the keys. A `lumed` whose status
+        /// has no `exec_seal` does not know this, and would send it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_key: bool,
     },
     /// Agrees over the USB cable on the device's own key.
     PairStart {
@@ -591,15 +599,25 @@ pub struct LocalResponse {
     /// What kind of refusal it is, where the one who asked can do something about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// Of an `exec` that failed: whether the command went out. Then it may have run, and asking
+    /// again may run it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<bool>,
 }
 
 impl LocalResponse {
+    pub fn sent(mut self, sent: bool) -> Self {
+        self.sent = Some(sent);
+        self
+    }
+
     pub fn ok(data: Value) -> Self {
         Self {
             ok: true,
             data: Some(data),
             error: None,
             code: None,
+            sent: None,
         }
     }
 
@@ -616,6 +634,7 @@ impl LocalResponse {
             data: None,
             error: Some(msg.into()),
             code: None,
+            sent: None,
         }
     }
 }

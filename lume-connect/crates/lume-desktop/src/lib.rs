@@ -2,6 +2,7 @@ pub mod clipboard;
 mod image_head;
 pub mod pair_keys;
 mod pairing;
+mod sealed;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,9 +17,10 @@ use lume_protocol::{
     BtOp, ClipKind, DeviceRole, LocalRequest, LocalResponse, Message, PeerInfo, content_hash,
     parse_error,
 };
+use lume_secure::pair::{Ends, Use};
 use pair_keys::{PairKeys, Standing};
-use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::time::interval;
@@ -27,6 +29,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const PING_INTERVAL_SECS: u64 = 25;
+/// Of one line on the local socket.
+const MAX_LOCAL_LINE: u64 = 1024 * 1024;
+/// For one command, whatever was asked for.
+const MAX_EXEC_MS: u64 = 10 * 60 * 1000;
 
 /// Why a secret clip goes nowhere: neither link proves who is at the other end. The relay reads
 /// what it carries, and a direct peer only shows the token, which the relay has too.
@@ -70,6 +76,14 @@ pub struct DaemonState {
     hosts: Arc<RwLock<HashMap<(String, Option<String>), Message>>>,
     keys: Arc<PairKeys>,
     pairing: pairing::Pairing,
+    sealed: sealed::Sealed,
+}
+
+/// How a command may go.
+enum Way {
+    /// As it always went, for anyone on the way to read and change.
+    Open,
+    Sealed(pair_keys::KeyId, [u8; 32]),
 }
 
 impl DaemonState {
@@ -92,6 +106,7 @@ impl DaemonState {
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
             hosts: Arc::new(RwLock::new(HashMap::new())),
             pairing: pairing::Pairing::new(&pc, keys.clone()),
+            sealed: sealed::Sealed::default(),
             keys,
         }
     }
@@ -202,9 +217,14 @@ impl DaemonState {
     }
 
     pub async fn rpc_call(&self, msg: Message, timeout: Duration) -> Result<Message, String> {
+        self.rpc(msg, timeout).await.map_err(|(_, why)| why)
+    }
+
+    /// Of a failure, whether `msg` went out first.
+    async fn rpc(&self, msg: Message, timeout: Duration) -> Result<Message, (bool, String)> {
         let rid = msg
             .request_id()
-            .ok_or_else(|| "message has no rid".to_string())?
+            .ok_or_else(|| (false, "message has no rid".to_string()))?
             .to_string();
         let (tx, rx) = oneshot::channel();
         {
@@ -213,15 +233,15 @@ impl DaemonState {
 
         if let Err(e) = self.send_message(msg).await {
             self.pending_rpc.write().await.remove(&rid);
-            return Err(e);
+            return Err((false, e));
         }
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(_)) => Err("rpc channel cancelled".into()),
+            Ok(Err(_)) => Err((true, "rpc channel cancelled".into())),
             Err(_) => {
                 self.pending_rpc.write().await.remove(&rid);
-                Err(format!("rpc timeout after {}ms", timeout.as_millis()))
+                Err((true, format!("rpc timeout after {}ms", timeout.as_millis())))
             }
         }
     }
@@ -334,6 +354,10 @@ impl DaemonState {
                     let _ = state.send_message(res).await;
                     debug!(%from, %target, "handled headset switch request");
                 });
+            }
+            // Before what writes down every other one.
+            Message::Bus { topic, payload, .. } if topic == lume_protocol::EXEC_SEAL_TOPIC => {
+                self.sealed.heard(payload);
             }
             Message::Bus {
                 from,
@@ -482,22 +506,78 @@ impl DaemonState {
         self.keys.standings().into_iter().map(of).collect::<serde_json::Map<_, _>>().into()
     }
 
-    /// Whether a command may go to `device` as it always went, for anyone on the way to read and
-    /// change.
-    fn may_exec(&self, device: &str) -> Result<(), LocalResponse> {
+    /// How a command may go to `device`. A refusal says that none did.
+    fn exec_way(&self, device: &str, require_key: bool) -> Result<Way, LocalResponse> {
+        let no = |why: String| Err(LocalResponse::refuse("no_pair_key", why).sent(false));
         if self.pairing.running(device) {
-            return Err(LocalResponse::refuse("no_pair_key", format!("'{device}' is agreeing on its key")));
+            return no(format!("'{device}' is agreeing on its key"));
         }
         match self.keys.standing(device) {
-            Standing::Old => Ok(()),
-            Standing::Keyed => Err(LocalResponse::refuse(
-                "seal_failed",
-                format!("'{device}' only takes sealed commands, and this lumed seals none yet"),
-            )),
-            Standing::Closed => Err(LocalResponse::refuse(
-                "no_pair_key",
-                format!("'{device}' has no key: connect the cable once"),
-            )),
+            Standing::Old if !require_key => Ok(Way::Open),
+            Standing::Keyed if let Some((id, key)) = self.keys.for_use(device, Use::Exec) => Ok(Way::Sealed(id, key)),
+            _ => no(format!("'{device}' has no key: connect the cable once")),
+        }
+    }
+
+    async fn exec(&self, device: String, command: String, timeout_ms: u64, require_key: bool) -> LocalResponse {
+        let (id, key) = match self.exec_way(&device, require_key) {
+            Ok(Way::Open) => return self.exec_open(device, command, timeout_ms).await,
+            Ok(Way::Sealed(id, key)) => (id, key),
+            Err(refused) => return refused,
+        };
+        if command.len() > sealed::MAX_TEXT {
+            return LocalResponse::err(format!("a command has at most {} bytes", sealed::MAX_TEXT)).sent(false);
+        }
+        let ends = Ends {
+            pc: &self.cfg.device_id,
+            device: &device,
+        };
+        let send = |payload: Value| {
+            self.send_message(Message::Bus {
+                from: self.cfg.device_id.clone(),
+                to: Some(device.clone()),
+                topic: lume_protocol::EXEC_SEAL_TOPIC.into(),
+                payload,
+            })
+        };
+        let still = || !self.pairing.running(&device) && self.keys.is_current(&device, &id);
+        let ms = timeout_ms.min(MAX_EXEC_MS);
+        let request = json!({ "type": "exec", "command": command, "timeout_ms": ms });
+        match self.sealed.ask(ends, key, still, send, &request, Duration::from_millis(ms)).await {
+            Ok(mut said) if said.is_object() => {
+                said["sealed"] = json!(true);
+                LocalResponse::ok(said)
+            }
+            Ok(_) => LocalResponse::refuse("seal_failed", "the device answered something else").sent(true),
+            Err(e) => LocalResponse::refuse("seal_failed", e.why).sent(e.sent),
+        }
+    }
+
+    /// To a device from before the keys.
+    async fn exec_open(&self, device: String, command: String, timeout_ms: u64) -> LocalResponse {
+        let msg = Message::ShellReq {
+            rid: Uuid::new_v4().to_string(),
+            from: self.cfg.device_id.clone(),
+            to: device,
+            command,
+            timeout_ms,
+        };
+        match self.rpc(msg, Duration::from_millis(timeout_ms.saturating_add(3000))).await {
+            Ok(Message::ShellRes {
+                ok,
+                exit_code,
+                stdout,
+                ms,
+                ..
+            }) => LocalResponse::ok(json!({
+                "ok": ok,
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "ms": ms,
+                "sealed": false,
+            })),
+            Ok(other) => LocalResponse::err(format!("unexpected reply: {other:?}")).sent(true),
+            Err((sent, e)) => LocalResponse::err(e).sent(sent),
         }
     }
 
@@ -508,6 +588,7 @@ impl DaemonState {
                 "relay_connected": self.relay_tx.read().await.is_some(),
                 "online": self.online_devices().await,
                 "keys": self.keys_status(),
+                "exec_seal": 1,
             })),
             LocalRequest::Devices => LocalResponse::ok(json!({
                 "online": self.online_devices().await,
@@ -520,36 +601,9 @@ impl DaemonState {
                 device,
                 command,
                 timeout_ms,
+                require_key,
             } => {
-                if let Err(refused) = self.may_exec(&device) {
-                    return refused;
-                }
-                let msg = Message::ShellReq {
-                    rid: Uuid::new_v4().to_string(),
-                    from: self.cfg.device_id.clone(),
-                    to: device,
-                    command,
-                    timeout_ms,
-                };
-                match self
-                    .rpc_call(msg, Duration::from_millis(timeout_ms + 3000))
-                    .await
-                {
-                    Ok(Message::ShellRes {
-                        ok,
-                        exit_code,
-                        stdout,
-                        ms,
-                        ..
-                    }) => LocalResponse::ok(json!({
-                        "ok": ok,
-                        "exit_code": exit_code,
-                        "stdout": stdout,
-                        "ms": ms,
-                    })),
-                    Ok(other) => LocalResponse::err(format!("unexpected reply: {other:?}")),
-                    Err(e) => LocalResponse::err(e),
-                }
+                self.exec(device, command, timeout_ms, require_key).await
             }
             LocalRequest::PhoneStatus { device } => {
                 let msg = Message::PhoneStatusReq {
@@ -650,6 +704,9 @@ impl DaemonState {
                     Ok(()) => LocalResponse::ok(json!({ "sent": true, "hash": hash })),
                     Err(e) => LocalResponse::err(e),
                 }
+            }
+            LocalRequest::BusPublish { topic, .. } if topic == lume_protocol::EXEC_SEAL_TOPIC => {
+                LocalResponse::err("that topic is not for programs")
             }
             LocalRequest::BusPublish { topic, payload, to } => {
                 let msg = Message::Bus {
@@ -1012,9 +1069,10 @@ async fn run_unix_ipc(socket_path: &Path, state: DaemonState) -> std::io::Result
 
 async fn handle_unix_client(stream: UnixStream, state: DaemonState) -> std::io::Result<()> {
     let (r, mut w) = stream.into_split();
-    let mut reader = BufReader::new(r);
+    let mut reader = BufReader::new(r.take(MAX_LOCAL_LINE + 1));
     let mut line = String::new();
-    if reader.read_line(&mut line).await? == 0 {
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 || n as u64 > MAX_LOCAL_LINE {
         return Ok(());
     }
     let resp = match serde_json::from_str::<LocalRequest>(line.trim()) {
@@ -1147,6 +1205,7 @@ mod tests {
                 device: "phone".into(),
                 command: "whoami".into(),
                 timeout_ms: 5000,
+                require_key: false,
             },
         )
         .await
@@ -1162,6 +1221,7 @@ mod tests {
             device: device.into(),
             command: "whoami".into(),
             timeout_ms: 5000,
+            require_key: false,
         };
         let res = send_local_request(&sock, &exec("other")).await.unwrap();
         assert_eq!((res.ok, res.code.as_deref()), (false, Some("no_pair_key")));
@@ -1253,7 +1313,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_device_with_a_key_is_never_sent_a_command_in_the_open() {
         let dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1273,26 +1333,57 @@ mod tests {
             enable_clipboard_watcher: false,
             came_online: Arc::default(),
         });
-        let refused = async || {
-            let exec = LocalRequest::Exec {
-                device: "phone".into(),
-                command: "whoami".into(),
-                timeout_ms: 100,
-            };
-            let res = state.handle_local_request(exec).await;
-            assert!(!res.ok);
+        let exec = |require_key| LocalRequest::Exec {
+            device: "phone".into(),
+            command: "whoami".into(),
+            timeout_ms: 100,
+            require_key,
+        };
+        let refused = async |require_key| {
+            let res = state.handle_local_request(exec(require_key)).await;
+            assert_eq!((res.ok, res.sent), (false, Some(false)));
             res.code
         };
-        // As it always was: only that nobody is there.
-        assert_eq!(refused().await, None);
+        // As it always was: only that nobody is there. Unless who asks wants a key.
+        assert_eq!(refused(false).await, None);
+        assert_eq!(refused(true).await.as_deref(), Some("no_pair_key"));
+        // Somebody there, who takes everything down and never answers.
+        let (tx, mut wire) = mpsc::unbounded_channel();
+        let info = PeerInfo {
+            device_id: "phone".into(),
+            name: "Phone".into(),
+            role: DeviceRole::Android,
+            capabilities: Vec::new(),
+            paused: false,
+        };
+        state.direct_peers.write().await.insert("phone".into(), DirectPeer { conn_id: 1, info, tx });
+        let res = state.handle_local_request(exec(false)).await;
+        assert_eq!((res.ok, res.sent), (false, Some(true)));
+        assert!(wire.recv().await.unwrap().to_string().contains("whoami"));
+
         let id = [7; 8];
         let key = lume_secure::pair::PairKey::from_bytes([7; 32]);
         state.keys.agree("phone", pair_keys::Keyed { id, key }).unwrap();
-        assert_eq!(refused().await.as_deref(), Some("no_pair_key"));
+        for require_key in [false, true] {
+            assert_eq!(refused(require_key).await.as_deref(), Some("no_pair_key"));
+        }
+        assert!(wire.try_recv().is_err());
         state.keys.promote("phone", &id).unwrap();
-        assert_eq!(refused().await.as_deref(), Some("seal_failed"));
+        for require_key in [false, true] {
+            assert_eq!(refused(require_key).await.as_deref(), Some("seal_failed"));
+            let went = wire.recv().await.unwrap().to_string();
+            assert!(went.contains("exec_seal") && went.contains("open") && !went.contains("whoami"));
+        }
+        assert!(wire.try_recv().is_err());
+        let publish = LocalRequest::BusPublish {
+            topic: "exec_seal".into(),
+            payload: json!({}),
+            to: None,
+        };
+        assert!(!state.handle_local_request(publish).await.ok && wire.try_recv().is_err());
         let status = state.handle_local_request(LocalRequest::Status).await.data.unwrap();
         assert_eq!(status["keys"]["phone"], json!({ "state": "keyed", "pending": false }));
+        assert_eq!(status["exec_seal"], 1);
         assert!(!status.to_string().contains(&"07".repeat(8)));
         let _ = std::fs::remove_dir_all(&dir);
     }
