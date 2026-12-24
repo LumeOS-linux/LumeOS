@@ -347,6 +347,7 @@ impl SharedState {
             active_window_title: None,
             last_message: None,
             off_notice: None,
+            coming_on: false,
             outside_shut: false,
             accessibility: None,
             turn: 0,
