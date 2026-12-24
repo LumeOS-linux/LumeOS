@@ -36,6 +36,8 @@ impl Hold {
 pub enum Broke {
     /// The points are so close to each other that it would be a click. Nothing was pressed.
     Nowhere,
+    /// Turned down at the press: nothing of it went out.
+    NotBegun(io::Error),
     Stopped,
     /// It took longer than [`MOST`].
     TooLong,
@@ -73,7 +75,7 @@ pub async fn drag(
             if at > 0 {
                 tokio::time::sleep(if at == 1 || at == last { SETTLES } else { EVERY }).await;
             }
-            lease.send_input_to(part, window).await.map_err(Broke::Failed)?;
+            lease.send_input_to(part, window).await.map_err(if at == 0 { Broke::NotBegun } else { Broke::Failed })?;
         }
         Ok(())
     };

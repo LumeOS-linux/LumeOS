@@ -28,6 +28,9 @@ const BETWEEN: Duration = Duration::from_millis(60);
 /// Letters that go out together, and the time to the next ones.
 const TOGETHER: usize = 12;
 const RHYTHM: Duration = Duration::from_millis(25);
+/// Rounds in a row in which no act went out: it is stuck.
+const STUCK: usize = 5;
+const NOBODY_THERE: &str = "no window is there: only windows can be reached, not the bar, the launcher or the empty desktop";
 const LONGEST_WAIT: u64 = 10_000;
 /// Answers in a row that nobody can read, or that neither act nor end.
 const EMPTY_HANDED: usize = 3;
@@ -321,7 +324,7 @@ pub(crate) struct Ended {
 /// drops this future then, and with it goes the question to the model and the lease with all that it holds.
 pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: &str, epoch: u64, _: Allowed) -> Ended {
     let mut so_far: Vec<String> = Vec::new();
-    let mut empty = 0;
+    let (mut empty, mut stuck) = (0, 0);
     for round in 1.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -406,6 +409,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
         }
         empty = 0;
         so_far.push(told(round, &answer, &ran));
+        stuck = if ran.done == 0 { stuck + 1 } else { 0 };
+        if let Some(why) = ran.failed.as_deref().filter(|_| stuck >= STUCK) {
+            let why = if why == NOBODY_THERE { "só alcanço janelas, e não a barra nem a área vazia".into() } else { daemon::not_done(why, None) };
+            return Ended { ok: false, say: format!("Parei: não consegui fazer nada na tela em {STUCK} tentativas. {why}") };
+        }
         tokio::time::sleep(SHOWS).await;
     }
     unreachable!("the rounds have no last one")
@@ -566,7 +574,7 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Optio
     let began = Instant::now();
     refresh_windows(shared).await;
     let windows = aims(&shared.lock().await.wm_state, at);
-    let mut went = Err("no window is there".to_string());
+    let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
         let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id).await;
         went = sent;
@@ -584,7 +592,7 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Optio
 async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], hold: Option<Hold>, from: (f64, f64)) -> Result<(), String> {
     refresh_windows(shared).await;
     let windows = aims(&shared.lock().await.wm_state, Some(from));
-    let mut went = Err("no window is there".to_string());
+    let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
         let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id).await;
         went = sent;

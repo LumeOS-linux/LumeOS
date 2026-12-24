@@ -4726,6 +4726,11 @@ pub(crate) fn direct_turn(
             ended = Box::pin(crate::direct::run(&shared, &mind, &prompt, epoch, allowed)) => ended,
         };
         let mut st = shared.lock().await;
+        if st.turns == turn && st.lease.is_none() {
+            // Dropped in the middle of an act, that act told nobody that its lease is gone.
+            st.lent_to = None;
+            st.set_lease_active(false);
+        }
         if end_turn(&mut st, turn, ended.ok, &ended.say) == Some(true) {
             speak(&mut st, &ended.say);
         }
@@ -4748,7 +4753,7 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
 }
 
 /// The same for a drag, which has the lease for itself while it lasts. One that breaks off ends its lease, and the next act takes
-/// another: lume-comp watches the turn for Esc in between.
+/// another: lume-comp watches the turn for Esc in between. The flag is as above, and only for a drag that did not press anything.
 pub(crate) async fn drag_direct(
     shared: &Arc<Mutex<SharedState>>,
     points: &[(f64, f64)],
@@ -4770,12 +4775,13 @@ pub(crate) async fn drag_direct(
         Ok(client) => (Some(client).filter(|_| st.may_act(epoch)), Ok(()), false),
         Err(broke) => {
             st.leased_turn = None;
-            let elsewhere = matches!(&broke, Broke::Failed(err) if InputRefused::reason_of(err) == Some(DiveReason::PointerElsewhere));
+            let elsewhere = matches!(&broke, Broke::NotBegun(err) if InputRefused::reason_of(err) == Some(DiveReason::PointerElsewhere));
             let why = match broke {
                 Broke::Nowhere => "the points are too close to each other for a drag".into(),
                 Broke::Stopped => STOPPED.into(),
                 Broke::TooLong => "the drag took too long and was let go".into(),
-                Broke::Failed(err) => err.to_string(),
+                Broke::NotBegun(err) => err.to_string(),
+                Broke::Failed(err) => format!("it broke off half way, and what moved until then stays: {err}"),
             };
             (None, Err(why), elsewhere)
         }
@@ -5130,7 +5136,7 @@ fn is_for_the_user(error: &str) -> bool {
 }
 
 /// What the user reads when `what` was not done.
-fn not_done(error: &str, what: Option<&str>) -> String {
+pub(crate) fn not_done(error: &str, what: Option<&str>) -> String {
     // What is left for the user is so at the second try too.
     let error = first_reason(error).filter(|first| in_plain_words(first) != NO_WORDS).unwrap_or(error);
     if let Some(said) = error.strip_prefix(NO_ACCOUNT) {
