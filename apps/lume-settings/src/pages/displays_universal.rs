@@ -21,7 +21,8 @@
 //!
 //! Devices come from the file, the USB cable (`adb devices`) and the paired Lume Connect
 //! peers (`lume-devices.json`). Off the cable, one that is linked goes on over
-//! Wi-Fi, through the Lume app (`link` in the state file). A device in the file is matched to its peer
+//! Wi-Fi, or over Bluetooth if the person turned that on, through the Lume app (`link` in the
+//! state file). A device in the file is matched to its peer
 //! by the peer's id (`peer`, written the first time cable and pairing meet, or
 //! found by `lumed`, which says it in its state),
 //! then by serial, and by name only as a last resort. The state of each
@@ -169,6 +170,8 @@ pub enum Msg {
     Undo,
     UndoGone(u64),
     Enabled(String, bool),
+    /// The paired devices may come by Bluetooth when no network joins the two.
+    Bluetooth(bool),
     /// How a paired device (its pairing id) comes in as a Sidecar display.
     Transport(String, Transport),
     /// The scene's width, when the tray's rows (so its height) change with it.
@@ -212,7 +215,7 @@ pub struct Tile {
     /// lume-universal's word on it.
     state: Option<UniState>,
     detail: String,
-    /// The way `lumed` has to it: `usb`, `wifi` or empty.
+    /// The way `lumed` has to it: `usb`, `wifi`, `bluetooth` or empty.
     via: String,
 }
 
@@ -282,8 +285,9 @@ impl Tile {
                 Tone::Subtle,
             );
         }
-        if !self.on_cable && self.via == "wifi" {
-            let on = |text: &str, tone| s(format!("Wi-Fi · {text}"), "Wi-Fi", Glyph::Wifi, tone);
+        if !self.on_cable && (self.via == "wifi" || self.via == "bluetooth") {
+            let way = if self.via == "wifi" { "Wi-Fi" } else { "Bluetooth" };
+            let on = |text: &str, tone| s(format!("{way} · {text}"), way, Glyph::Wifi, tone);
             return match (self.state, self.detail.as_str()) {
                 (Some(UniState::Active), "touch only") => Status {
                     limits: Some(tr(
@@ -368,6 +372,9 @@ pub struct Devices {
     /// What the last Sidecar choice did, when it did not go through.
     sidecar_note: Option<String>,
 }
+
+/// In `universal.json`, `lume-universal`'s `Config::bluetooth`.
+const BLUETOOTH: &str = "bluetooth";
 
 /// A device's name in a message: its serial when it has none.
 fn shown(d: &Device) -> &str {
@@ -940,6 +947,10 @@ impl Devices {
         }
     }
 
+    fn bluetooth(&self) -> bool {
+        self.cfg.rest.get(BLUETOOTH).and_then(serde_json::Value::as_bool).unwrap_or(false)
+    }
+
     /// Checks, writes and tells `lumed`. A refused change writes nothing.
     fn commit(
         &mut self,
@@ -1200,6 +1211,20 @@ impl Devices {
                     self.undo = None;
                 }
             }
+            Msg::Bluetooth(on) => {
+                let mut next = self.cfg.clone();
+                if on {
+                    next.rest.insert(BLUETOOTH.into(), true.into());
+                } else {
+                    next.rest.remove(BLUETOOTH);
+                }
+                let what = if on {
+                    tr("Controle por Bluetooth ligado.", "Control over Bluetooth on.")
+                } else {
+                    tr("Controle por Bluetooth desligado.", "Control over Bluetooth off.")
+                };
+                self.commit(next, what.into(), "", monitors);
+            }
             Msg::Enabled(serial, on) => {
                 let mut next = self.cfg.clone();
                 if let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) {
@@ -1268,6 +1293,7 @@ impl Devices {
         .spacing(2);
 
         let sidecar = self.sidecar_group(&tiles, look);
+        let tiles_paired = !self.cfg.devices.is_empty() && tiles.iter().any(|t| t.paired && t.serial.is_some());
         let mut rows: Vec<Element<'a, Msg>> = Vec::new();
         for t in tiles {
             let st = t.status();
@@ -1329,6 +1355,21 @@ impl Devices {
                     .into(),
                 ),
                 widget::Space::new().width(Length::Shrink),
+                look,
+            ));
+        }
+        // Beside the devices it is for: without one placed there is no file to keep it in.
+        if tiles_paired {
+            rows.push(row(
+                tr("Também por Bluetooth", "Also over Bluetooth"),
+                Some(
+                    tr(
+                        "Quando não há rede entre os dois. Usa o Bluetooth já pareado e pede a permissão no app Lume; pode falhar o som do fone.",
+                        "When no network joins the two. Uses the Bluetooth pairing already made and asks for permission in the Lume app; headphone sound may skip.",
+                    )
+                    .into(),
+                ),
+                switch(self.bluetooth(), Msg::Bluetooth, look),
                 look,
             ));
         }
@@ -3170,6 +3211,8 @@ mod tests {
         let st = look("active", "wifi", "touch only");
         assert!(st.text.starts_with("Wi-Fi · ") && st.limits.is_some());
         assert_eq!(look("idle", "wifi", "not allowed in the app").tone, Tone::Warn);
+        let st = look("active", "bluetooth", "touch only");
+        assert!(st.text.starts_with("Bluetooth · ") && st.short == "Bluetooth" && st.limits.is_some());
         assert_ne!(look("idle", "", "not reachable").text, tr("Fora do cabo", "Not on the cable"));
         assert_eq!(look("idle", "", "not on the cable").text, tr("Fora do cabo", "Not on the cable"));
     }
