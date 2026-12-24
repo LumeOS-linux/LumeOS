@@ -596,6 +596,13 @@ impl Morph {
         }
     }
 
+    /// The pill it goes back to is `dx` right of the middle now.
+    pub(super) fn back_to_place(&mut self, dx: f32) {
+        if matches!(self.stage, Stage::Closing(_)) && (self.dx.s.target - dx).abs() > 0.5 {
+            self.dx.head(dx);
+        }
+    }
+
     /// Back in the pill, that is `w` wide now. Another second of a clock is a
     /// pixel or two more or less, and it goes along; past [`ANOTHER`] what is in
     /// the pill is another thing: `false`.
@@ -792,6 +799,33 @@ mod tests {
         }
         assert!(!morph.stays_the_pill(PILL.w + 40.0));
         assert_eq!(morph.shape(CONTENT).w, PILL.w - 3.0);
+    }
+
+    /// Out of the empty handle, or with another song since: it folds back into
+    /// the pill as it is now, wherever that is, though it changes on the way.
+    #[test]
+    fn it_folds_back_into_the_pill_as_it_is_now() {
+        for from in [PILL, Pill::DORMANT] {
+            for changes_at in [0, 5] {
+                let mut morph = Morph::open(from, 468.0, 5.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+                let mut now = Instant::now();
+                run(&mut morph, &mut now, 60.0);
+                morph.close(Pill { h: 30.0, y: 4.0, ..PILL });
+                let mut frames = 0;
+                while morph.is_moving() {
+                    if frames >= changes_at {
+                        morph.back_to_width(131.0);
+                        morph.back_to_place(-20.0);
+                    }
+                    now += Duration::from_millis(16);
+                    morph.advance(now, CONTENT);
+                    frames += 1;
+                    assert!(frames < 600, "never at rest");
+                }
+                let shape = morph.shape(CONTENT);
+                assert_eq!((shape.w, shape.h, shape.dx), (131.0, 30.0, -20.0));
+            }
+        }
     }
 
     /// The frames to rest at `hz`, each `(now, shape, told)`.

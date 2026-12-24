@@ -514,6 +514,21 @@ pub(crate) fn bar_pill_w() -> Option<f32> {
     BAR_PILL_W.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static BAR_PILL_DX: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bar's pill is `dx` right of the middle of its window: what came beside it
+/// or left moves it, under the open island too.
+pub(crate) fn bar_pill_at(dx: f32) {
+    BAR_PILL_DX.with(|b| b.set(Some(dx)));
+}
+
+/// Where the bar said last ([`bar_pill_at`]).
+pub(crate) fn bar_pill_dx() -> Option<f32> {
+    BAR_PILL_DX.with(std::cell::Cell::get)
+}
+
 /// How far into the fade the bar is, `since` its first frame of it, that was at
 /// `was`.
 fn faded(since: Instant, now: Instant, was: f32) -> f32 {

@@ -275,8 +275,14 @@ impl Island {
         } else if self.pill.h >= 16.0 && !self.opened_from_idle_hover {
             self.pill
         } else {
-            // It was empty when the island came out of it.
-            Pill::live(notch)
+            // It was empty when the island came out of it: how wide it is now,
+            // and where, the bar tells on the way (`MorphClip`).
+            let live = Pill::live(notch);
+            if !kit::nevoa() {
+                return live;
+            }
+            let h = said::pill_h(shared.config.island_style);
+            Pill { h, r: if notch { live.r } else { h / 2.0 }, y: if notch { 0.0 } else { (crate::BAR_H - h) / 2.0 }, ..live }
         }
     }
 
@@ -1485,9 +1491,16 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let open = layout.bounds();
         let mut morph = self.morph.get();
         let frame = if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let pill_w = glass::bar_pill_w().filter(|_| self.coat.live);
+            // As the bar has it now or, when it lays none out, as wide as this
+            // one, that says the same.
+            let new_look = kit::nevoa();
+            let own = || layout.children().nth(1).map(|pill| pill.bounds().width).filter(|w| new_look && *w >= 40.0);
+            let pill_w = glass::bar_pill_w().or_else(own).filter(|_| self.coat.live);
             if let Some(w) = pill_w {
                 morph.back_to_width(w);
+            }
+            if let Some(dx) = glass::bar_pill_dx().filter(|_| new_look && self.coat.live) {
+                morph.back_to_place(dx.clamp(-160.0, 160.0));
             }
             let told = morph.advance(*now, open.height);
             self.morph.set(morph);
@@ -1934,7 +1947,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ScrubBar {
 impl Island {
     /// The bar's pill as it is drawn there, for the capsule to leave from and
     /// come back to.
-    fn compact_preview<'a>(&self, shared: &Shared<'a>) -> Element<'a, Msg> {
+    pub(crate) fn compact_preview<'a>(&self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let obsidian = shared.config.island_skin == IslandSkin::Obsidian;
         let dark = obsidian || shared.look.dark;
         let fg = if dark {
@@ -1995,11 +2008,7 @@ impl Island {
             widget::Space::new().width(0).height(0).into()
         };
 
-        let (pad_l, pad_r) = match shared.config.island_style {
-            IslandStyle::Notch => (13.0, 14.0),
-            IslandStyle::Compact => (8.0, 9.0),
-            _ => (9.0, 11.0),
-        };
+        let (pad_l, pad_r) = said::pads(shared.config.island_style);
         container(inner)
             .padding(Padding { top: 0.0, right: pad_r, bottom: 0.0, left: pad_l })
             .align_x(Alignment::Center)
@@ -4238,6 +4247,83 @@ mod tests {
         assert!(st.pomo_running);
         assert_eq!(st.pomo_secs, 900);
         assert_eq!(st.activity.as_ref().unwrap().title, "Build");
+    }
+
+    /// The whole pill, as the bar draws it and as the island does while it opens
+    /// and folds back, is as wide whatever it says: one drawn anew on one side
+    /// only would jump as it takes the other's place (seen by the owner, 23/12).
+    #[test]
+    fn the_island_s_pill_is_as_wide_as_the_bar_s_whatever_it_says() {
+        use cosmic::iced::core::renderer::Headless;
+        use lume_shell_core::media::{Player, State};
+
+        fn laid<M>(mut e: Element<'_, M>, renderer: &cosmic::Renderer) -> f32 {
+            let mut tree = Tree::new(&e);
+            let limits = layout::Limits::new(Size::ZERO, Size::new(1280.0, PILL_CONTENT_H));
+            e.as_widget_mut().layout(&mut tree, renderer, &limits).size().width
+        }
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let look = Look::new(true, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+        // No second of it goes by in the middle of the test.
+        let later = chrono::Utc::now().timestamp() + 3600;
+        let song = |title: &str, artist: &str| Player { title: title.into(), artist: artist.into(), stopped: false, ..Player::default() };
+        let live = |badge: &str| LiveActivity { title: "Build".into(), subtitle: String::new(), badge: badge.into() };
+
+        type Set = fn(&mut Island, &mut crate::services::Services, i64);
+        let nothing: Set = |_, _, _| {};
+        let focus: Set = |island, _, _| island.pomo_running = true;
+        let cases: Vec<(&str, Set, Option<Player>, Option<LiveActivity>, Option<&'static str>)> = vec![
+            ("screen", |_, sv, since| sv.sys.screenrec = Some(since), None, None, None),
+            ("voice", |_, sv, since| sv.sys.voice = Some(since), None, None, None),
+            ("transcribing", |_, sv, _| sv.sys.transcribing = true, None, None, None),
+            ("activity", nothing, None, Some(live("")), None),
+            ("activity, badge", nothing, None, Some(live("3 of 9")), None),
+            ("song", nothing, Some(song("Ravel", "Argerich")), None, None),
+            ("long song", focus, Some(song("Gaspard de la nuit, Scarbo", "Martha Argerich")), None, None),
+            ("no artist", nothing, Some(song("Ravel", "")), None, None),
+            ("focus", focus, None, None, None),
+            ("wheel, focus", nothing, Some(song("Ravel", "Argerich")), None, Some("focus")),
+            ("wheel, shelf", nothing, None, None, Some("shelf")),
+            ("wheel, mirror", nothing, None, None, Some("mirror")),
+            ("wheel, live", nothing, None, None, Some("live")),
+        ];
+        for style in [IslandStyle::default(), IslandStyle::Compact, IslandStyle::Notch] {
+            for (name, set, player, activity, wheel) in &cases {
+                let mut island = Island { shelf: Vec::new(), activity: activity.clone(), ..Island::default() };
+                let mut sv = crate::services::Services::default();
+                set(&mut island, &mut sv, later);
+                let media = State { players: player.iter().cloned().collect(), active: player.as_ref().map(|_| 0) };
+                let config = crate::topbar::TopbarConfig { island_enabled: true, island_style: style, ..Default::default() };
+                let bar = crate::topbar::Topbar::scrolled_to(*wheel);
+                let ctx = crate::topbar::Ctx {
+                    sv: &sv,
+                    media: &media,
+                    island: island.pill_state(),
+                    island_open: false,
+                    applet_open: false,
+                    open: Vec::new(),
+                    island_morph: None,
+                    look,
+                    off: look.fg_subtle,
+                    mark: look.accent,
+                    least: 0.0,
+                    base_look: look,
+                    config,
+                    now: chrono::Local::now(),
+                };
+                glass::bar_pill_is(None);
+                laid(bar.dynamic_island(&ctx), &renderer);
+                let there = glass::bar_pill_w().unwrap_or_else(|| panic!("{name}, {style:?}: no pill in the bar"));
+                let shared = Shared { look, animations: false, config, sv: &sv, media: &media };
+                let here = laid(island.compact_preview(&shared), &renderer);
+                assert!((there - here).abs() < 0.01, "{name}, {style:?}: {there} in the bar, {here} in the island");
+            }
+        }
+        // As it was, for the test after this one.
+        said::bar_has(None, 1.0);
+        glass::bar_pill_is(None);
     }
 
     #[test]

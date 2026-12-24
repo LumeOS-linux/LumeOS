@@ -14,7 +14,7 @@ use lume_shell_core::media::Player;
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use super::glass::IslandGlass;
-use super::{LiveActivity, fmt_mmss, truncate_chars};
+use super::{IslandStyle, LiveActivity, fmt_mmss, truncate_chars};
 use crate::{Look, glyphs};
 use crate::surfaces::kit;
 
@@ -142,6 +142,24 @@ pub(crate) fn bar_has(chosen: Option<&'static str>, recording_dot: f32) {
 /// What the bar said last ([`bar_has`]).
 pub(crate) fn of_the_bar() -> (Option<&'static str>, f32) {
     BARS.with(Cell::get)
+}
+
+/// How tall the pill is at rest.
+pub(crate) fn pill_h(style: IslandStyle) -> f32 {
+    match style {
+        IslandStyle::Notch => 32.0,
+        IslandStyle::Compact => 26.0,
+        _ => crate::PILL_H + 2.0,
+    }
+}
+
+/// What it leaves to the left and to the right of what it says.
+pub(crate) fn pads(style: IslandStyle) -> (f32, f32) {
+    match style {
+        IslandStyle::Notch => (13.0, 14.0),
+        IslandStyle::Compact => (8.0, 9.0),
+        _ => (9.0, 11.0),
+    }
 }
 
 /// A number that changes in place, on the pill or on the island: in the new

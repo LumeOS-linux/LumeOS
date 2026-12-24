@@ -886,6 +886,12 @@ impl Topbar {
         token == self.hover_switch_gen && self.hover == Some(seg) && self.drag.is_none()
     }
 
+    /// With the wheel's tab over the island's pill on `view`.
+    #[cfg(test)]
+    pub(crate) fn scrolled_to(view: Option<&'static str>) -> Topbar {
+        Topbar { island_view: view, ..Topbar::new(Look::new(true, Color::WHITE, 0.85)) }
+    }
+
     pub fn new(look: Look) -> Topbar {
         let mut t = Topbar {
             hover: None,
@@ -1061,10 +1067,12 @@ impl Topbar {
     /// to 4 simultaneous draggable side orbs (`media`, `focus`, `shelf`, `buds`).
     /// Hides cleanly when disabled (`island_enabled = false`) or while the
     /// unified expanded island surface is open (`s.island_open`).
-    fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
+    pub(crate) fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         use lume_ui::text::{self as ui_text, Style as TextStyle};
 
         if !s.config.island_enabled {
+            surfaces::island::said::bar_has(None, 1.0);
+            surfaces::island::glass::bar_pill_is(None);
             return widget::Space::new().width(0).height(0).into();
         }
         if s.island_open {
@@ -1282,22 +1290,10 @@ impl Topbar {
             })
             .unwrap_or(0.0);
 
-        let base_pill_h = if is_notch {
-            32.0
-        } else if is_compact {
-            26.0
-        } else {
-            ISLAND_H
-        };
-        let pill_h = (base_pill_h + 2.2 * absorb_swell).clamp(8.0, 34.0);
+        let pill_h = (surfaces::island::said::pill_h(style) + 2.2 * absorb_swell).clamp(8.0, 34.0);
         let extra_pad = (7.5 * absorb_swell).max(0.0);
-        let pad_x = if is_compact {
-            (8.0 + extra_pad, 9.0 + extra_pad)
-        } else if is_notch {
-            (13.0 + extra_pad, 14.0 + extra_pad)
-        } else {
-            (9.0 + extra_pad, 11.0 + extra_pad)
-        };
+        let pads = surfaces::island::said::pads(style);
+        let pad_x = (pads.0 + extra_pad, pads.1 + extra_pad);
 
         let pill_edge = if absorb_swell > 0.02 {
             let boost = 0.16 * absorb_swell;
@@ -3669,7 +3665,7 @@ mod tests {
     #[test]
     fn the_island_s_pill_takes_nothing_of_the_bar_s_look() {
         let code = include_str!("topbar.rs");
-        let pill = code.split("\n    fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
+        let pill = code.split("\n    pub(crate) fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
         assert!(pill.contains("let pill_look = s.base_look;"));
         for of_the_bar in ["s.look", "s.off", "s.mark", "s.least"] {
             assert!(!pill.contains(of_the_bar), "{of_the_bar}");
