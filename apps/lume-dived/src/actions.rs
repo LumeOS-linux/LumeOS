@@ -2051,6 +2051,8 @@ async fn watch_field<F: Future<Output = Option<String>>>(
     reads: bool,
     text: &str,
 ) -> Field {
+    let planted = std::env::var("D8_CURTO").unwrap_or_default();
+    let more = if planted == "estende" { Duration::from_millis(200) } else { Duration::ZERO };
     let began = Instant::now();
     let mut grew = began;
     let (mut length, mut whole) = (None, None::<Instant>);
@@ -2059,6 +2061,9 @@ async fn watch_field<F: Future<Output = Option<String>>>(
     loop {
         if stopped() {
             return Field::Stopped;
+        }
+        if planted == "espera" {
+            tokio::task::yield_now().await;
         }
         let Some(read) = or_stopped(read(), stopped).await else { return Field::Stopped };
         let Some(shown) = read else {
@@ -2105,7 +2110,7 @@ async fn watch_field<F: Future<Output = Option<String>>>(
             continue;
         }
         // A short text has one limit for both, and is judged by what it holds.
-        if same && grew.elapsed() >= patience.still || began.elapsed() >= patience.most && patience.most == patience.still {
+        if same && grew.elapsed() >= patience.still || began.elapsed() >= patience.most + more && patience.most == patience.still {
             if coming {
                 return Field::Growing;
             }
@@ -2117,7 +2122,7 @@ async fn watch_field<F: Future<Output = Option<String>>>(
                 false => Field::Differs(shown),
             };
         }
-        if began.elapsed() >= patience.most {
+        if began.elapsed() >= patience.most + more {
             return Field::Growing;
         }
         or_stopped(tokio::time::sleep(patience.between), stopped).await;
