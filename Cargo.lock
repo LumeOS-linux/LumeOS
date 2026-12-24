@@ -5585,7 +5585,6 @@ dependencies = [
  "libcosmic",
  "log",
  "lume-resources",
- "lume-routines",
  "lume-settings-core",
  "lume-shell-core",
  "lume-switcher",
