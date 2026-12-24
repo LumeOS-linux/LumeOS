@@ -140,13 +140,18 @@ impl Volta {
             }
         }
         if did == Did::Scroll {
-            // What it listed is somewhere else now, so it gives no point its name.
-            self.scene = None;
+            self.rolled();
         }
         if matches!(did, Did::Scroll | Did::Work | Did::Leads) {
             // Another thing may be there now.
             self.wrong.retain(|click| click.from != self.place);
         }
+    }
+
+    /// The page was scrolled, which may be by the Dive itself, to show a button. What it listed is somewhere else now, so it gives no
+    /// point its name. Only a scroll that the model asks for tells that it means to stay there, or that it looks for something else.
+    pub(crate) fn rolled(&mut self) {
+        self.scene = None;
     }
 
     fn led(&mut self, click: Option<Click>) {
@@ -345,5 +350,22 @@ mod tests {
         volta.does(Did::Back);
         volta.sees(&page, None);
         assert!(volta.click(&page, AD, LEFT).is_err(), "it was a click like any other");
+    }
+
+    /// The button is covered each time, so the Dive scrolls before the click each time, also on its way back.
+    #[test]
+    fn a_wrong_click_is_known_again_after_the_dive_scrolled_for_it() {
+        let (mut volta, page, offer) = (Volta::default(), wm("1", "Corrida"), wm("1", "Oferta"));
+        volta.sees(&page, None);
+        volta.rolled();
+        volta.click(&page, AD, LEFT).unwrap();
+        volta.sees(&offer, None);
+        volta.does(Did::Back);
+        volta.rolled();
+        volta.sees(&page, None);
+        volta.rolled();
+        assert!(volta.click(&page, AD, LEFT).is_err());
+        volta.rolled();
+        volta.click(&page, AD, LEFT).unwrap();
     }
 }

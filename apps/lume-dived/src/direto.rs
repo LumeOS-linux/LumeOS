@@ -1258,8 +1258,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
             if scrolled {
                 this.scrolled = true;
-                // By the Dive and not by the model, but what was at a point is not there any more all the same.
-                hands.volta.does(Did::Scroll);
+                hands.volta.rolled();
             }
             hands.click(shared, at, DiveMouseButton::Left, 1).await
         }
@@ -1278,8 +1277,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
             if scrolled {
                 this.scrolled = true;
-                // By the Dive and not by the model, but what was at a point is not there any more all the same.
-                hands.volta.does(Did::Scroll);
+                hands.volta.rolled();
             }
             hands.click(shared, at, DiveMouseButton::Left, 1).await.inspect_err(|why| this.untouched = surely_nothing(why))?;
             tokio::time::sleep(Duration::from_millis(80)).await;
