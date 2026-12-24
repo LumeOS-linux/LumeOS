@@ -950,9 +950,20 @@ fn untouched(said: &str, request: &str) -> String {
     }
 }
 
+/// Whether `said` is itself the word that an act of the system was not done, and names what it is about: «Não há brilho ajustável nesta
+/// máquina.» Only for one that surely did nothing.
+fn tells_why_not(said: &str, undone: &[Undone]) -> bool {
+    let plain = normalize_pt(said);
+    let names = |ours: &str| normalize_pt(ours).split(' ').any(|word| word.len() >= 6 && plain.split(' ').any(|other| other == word));
+    plain.starts_with("nao ") && undone.iter().all(|undone| undone.why.starts_with("não foi feito") && undone.of_the_system().is_some_and(|ours| names(&ours)))
+}
+
 /// What the user reads when the model ends with `said` and a line that failed was not made good. A bare «Pronto.» would tell them
 /// that all is there; a reason or a question is for them to read, whole.
 fn not_ended(said: &str, undone: &[Undone]) -> String {
+    if tells_why_not(said, undone) {
+        return said.trim().into();
+    }
     let failed = if undone.iter().all(|undone| undone.since == Since::Other) { "Não terminei: um passo falhou e não foi refeito." } else { "Não terminei: o último passo falhou." };
     if is_bare(said) { failed.into() } else { format!("{failed} {}", said.trim()) }
 }
@@ -1894,6 +1905,26 @@ mod tests {
             ("obrigado", "De nada.", "De nada."),
         ] {
             assert_eq!(untouched(said, request), reads, "{request} / {said}");
+        }
+    }
+
+    /// The model says why the brightness did not change, and nothing about a step stands before it.
+    #[test]
+    fn a_reason_in_the_words_of_the_model_stands_alone_when_the_system_did_nothing() {
+        let failed = |step: Act, why: &str| Undone { step: Step::Did(step), why: why.into(), in_doubt: true, since: Since::Nothing };
+        let bright = || Act::Sys { name: "brilho".into(), fields: vec!["30%".into()] };
+        let none = "não foi feito: não há brilho para ajustar nesta máquina";
+        let reason = "Não há brilho ajustável nesta máquina agora.";
+        assert_eq!(not_ended(reason, &[failed(bright(), none)]), reason);
+        for (said, undone) in [
+            ("Pronto.", vec![failed(bright(), none)]),
+            ("Mudei o brilho.", vec![failed(bright(), none)]),
+            ("Não há mais nada a fazer.", vec![failed(bright(), none)]),
+            // nobody knows whether this one was done, and of the click the reason says nothing
+            (reason, vec![failed(bright(), "não sei como ficou")]),
+            (reason, vec![failed(bright(), none), failed(Act::Type { text: "oi".into(), wpm: None }, "refused")]),
+        ] {
+            assert!(not_ended(said, &undone).starts_with("Não terminei: "), "{said}");
         }
     }
 
