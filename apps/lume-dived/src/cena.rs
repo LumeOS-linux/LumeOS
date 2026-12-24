@@ -5,6 +5,7 @@
 //! The picture proves that a shape is there, and not that the drawing is good. What it cannot tell is never taken for right.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use image::RgbImage;
 use lume_dive_lines::figuras;
@@ -360,7 +361,14 @@ impl Cena {
 
     /// Takes a picture and holds the plan against it.
     async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
+        let began = Instant::now();
         let photo = photo(shared).await;
+        let shot = began.elapsed();
+        self.judges(photo);
+        trace::emit("direct.scene.look", json!({ "shot_ms": shot.as_millis() as u64, "judge_ms": (began.elapsed() - shot).as_millis() as u64, "shapes": self.plan.len() }));
+    }
+
+    fn judges(&mut self, photo: Option<Photo>) {
         self.came_odd = false;
         let (Some(before), Some(now)) = (&self.before, &photo) else {
             for planned in &mut self.plan {
@@ -559,6 +567,9 @@ fn seen(shape: Shape) -> Shape {
 /// How wide a letter is, in parts of its height.
 const WIDTH_OF_LETTER: f64 = 0.55;
 
+/// The head of an arrow goes so far from its tip.
+const HEAD: f64 = 14.0;
+
 fn on_screen(shape: &Shape, area: &Area) -> Shape {
     let place = |at: &Rect| {
         let ((x, y), (right, low)) = (area.screen((at.x, at.y)), area.screen((at.x + at.w, at.y + at.h)));
@@ -601,7 +612,7 @@ fn depth(shape: &Shape, at: Point, letter: &impl Fn(Size) -> f64) -> f64 {
         Shape::Line { points, .. } => -along(points),
         Shape::Arrow { from, to, .. } => {
             // Its head is wider than its line.
-            let head = 14.0 - (at.0 - to.0).hypot(at.1 - to.1);
+            let head = HEAD - (at.0 - to.0).hypot(at.1 - to.1);
             head.max(-along(&[*from, *to]))
         }
         Shape::Text { at: middle, text, size, .. } => {
@@ -662,8 +673,12 @@ fn around(shape: &Shape, letter: &impl Fn(Size) -> f64) -> Rect {
 
 /// Whether two shapes may be on each other. By their boxes, so rather once too often.
 fn touches(one: &Shape, other: &Shape, letter: &impl Fn(Size) -> f64) -> bool {
-    let (a, b) = (around(one, letter), around(other, letter));
-    a.x < b.x + b.w + EDGE && b.x < a.x + a.w + EDGE && a.y < b.y + b.h + EDGE && b.y < a.y + a.h + EDGE
+    meet(&around(one, letter), &around(other, letter), EDGE)
+}
+
+/// Whether two boxes are less than `off` from each other.
+fn meet(a: &Rect, b: &Rect, off: f64) -> bool {
+    a.x < b.x + b.w + off && b.x < a.x + a.w + off && a.y < b.y + b.h + off && b.y < a.y + a.h + off
 }
 
 fn far(a: [u8; 3], b: [u8; 3]) -> f64 {
@@ -677,8 +692,12 @@ fn sight(plan: &[Shape], at: usize, before: &Photo, now: &Photo, letter: &impl F
     if !before.is_on_white(shape, letter) {
         return Sight::Unknown;
     }
-    let is_free = |point: Point, off: f64| !plan[at + 1..].iter().any(|later| depth(later, point, letter) > -off);
-    let is_alone = |point: Point, off: f64| !plan.iter().enumerate().any(|(i, other)| i != at && depth(other, point, letter) > -off);
+    // Most shapes are far from this one, and only the others are worth to be gone along.
+    let (here, boxes): (Rect, Vec<Rect>) = (around(shape, letter), plan.iter().map(|other| around(other, letter)).collect());
+    let close: Vec<usize> = (0..plan.len()).filter(|i| *i != at && meet(&here, &boxes[*i], 5.0 * EDGE + HEAD)).collect();
+    let covers = |i: usize, point: Point, off: f64| meet(&Rect { x: point.0, y: point.1, w: 0.0, h: 0.0 }, &boxes[i], off + HEAD) && depth(&plan[i], point, letter) > -off;
+    let is_free = |point: Point, off: f64| !close.iter().any(|i| *i > at && covers(*i, point, off));
+    let is_alone = |point: Point, off: f64| !close.iter().any(|i| covers(*i, point, off));
     // `None` where the colour was there already, or the picture does not reach.
     let shows = |point: Point, color: Color, near: i32| {
         let was = before.near(point, color.rgb(), near)?;
@@ -962,7 +981,11 @@ pub(crate) mod tests {
 
     /// `shape` as an app would show it.
     pub(crate) fn paint(paper: &mut RgbImage, shape: &Shape) {
+        let near = around(shape, &letter);
         for (x, y, pixel) in paper.enumerate_pixels_mut() {
+            if !meet(&Rect { x: f64::from(x), y: f64::from(y), w: 0.0, h: 0.0 }, &near, HEAD + 2.0) {
+                continue;
+            }
             let depth = depth(shape, (f64::from(x), f64::from(y)), &letter);
             let color = match shape {
                 Shape::Ellipse { paint, .. } | Shape::Rectangle { paint, .. } | Shape::Polygon { paint, .. } if depth > -1.0 => if depth < 1.0 { paint.line } else { paint.fill },
