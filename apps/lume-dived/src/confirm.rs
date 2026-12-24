@@ -1034,8 +1034,9 @@ async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Op
     }
     let focus = WmAction::FocusWindow { id: asked.window.clone() };
     let comp = shared.lock().await.comp.clone();
-    let done = Brake::admit(shared, &Action::Window(&focus, None)).await?.brake.window(&comp, focus.clone()).await;
-    trace::emit("confirm.window_back", json!({ "error": done.err() }));
+    let admitted = Brake::admit(shared, &Action::Window(&focus, None)).await?;
+    let done = admitted.brake.window(&comp, focus.clone(), admitted.turn).await;
+    trace::emit("confirm.window_back", json!({ "error": done.err().map(|err| err.to_string()) }));
     for _ in 0..WINDOW_COMES_BACK {
         if there().await? == Some(true) {
             return Ok(());

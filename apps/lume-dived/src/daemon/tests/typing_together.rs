@@ -761,6 +761,40 @@ async fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {
     }
 }
 
+/// The user drags the window as the Enter comes. It goes once the window is let go, and only while the field still shows what was
+/// read back: a text that changed meanwhile, or that nobody can read, is not sent.
+#[tokio::test]
+async fn an_enter_that_waited_for_the_window_goes_only_after_the_same_text() {
+    const TEXT: &str = "bom dia a todos";
+    for (name, meanwhile, enters) in [("same", Some(TEXT), 4), ("more", Some("bom dia a todos e a mais alguém"), 1), ("empty", Some(""), 1), ("unread", None, 1)] {
+        for apart in [false, true] {
+            let name = format!("in-hand-{name}-{apart}");
+            let typing = Typing::into_an(SLOW, &name);
+            DRAGGED_AT_ENTER.lock().unwrap().push(typing.sock.clone());
+            let sent = Arc::clone(&typing.seen);
+            FIELD.set(Some(Box::new(move || match self::enters(&sent) {
+                0 => Some(typed(&sent).concat()),
+                1..4 => meanwhile.map(String::from),
+                _ => Some(String::new()),
+            })));
+            let mut steps = vec![json!({ "type": "type_text", "text": TEXT, "submit": !apart })];
+            if apart {
+                steps.push(json!({ "type": "key", "key": "Return" }));
+            }
+            let reply = typing.does(steps).await;
+            assert_eq!((typed(&typing.seen).len(), typing.enters()), (1, enters), "{name}: {:?}", reply.error);
+            let left = reply.error.as_deref().is_some_and(|said| said.contains(crate::actions::CHANGED_IN_HAND));
+            assert_eq!(left, enters == 1, "{name}: {:?}", reply.error);
+        }
+    }
+    // an Enter alone: nobody knows what it would send
+    let typing = Typing::into_an(SLOW, "in-hand-alone");
+    DRAGGED_AT_ENTER.lock().unwrap().push(typing.sock.clone());
+    let reply = typing.does(vec![json!({ "type": "key", "key": "Return" })]).await;
+    assert!(!reply.ok && typing.enters() == 1, "{:?}", reply.error);
+    assert!(in_plain_words(crate::actions::CHANGED_IN_HAND).starts_with("não apertei Enter"));
+}
+
 /// What is left is the first box of a code, a mask, or a word that the text also begins with.
 #[tokio::test]
 async fn what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again() {

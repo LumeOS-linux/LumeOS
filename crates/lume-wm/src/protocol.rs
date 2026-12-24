@@ -17,7 +17,13 @@ use serde::{Deserialize, Serialize};
 pub enum WmRequest {
     Snapshot,
     Subscribe,
-    Action { action: WmAction },
+    Action {
+        action: WmAction,
+        /// The turn (`DiveTurn`) it is of: refused, with nothing done, once the user stopped that one or it is over. Only the
+        /// Dive says one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<u64>,
+    },
     /// Where the layer surface of `namespace` is: `{"ok":true,"layer":<WmLayerGeometry>}`.
     LayerGeometry { namespace: String },
     /// The glass every popup on the screen is made of now: `{"ok":true,"tones":[<PopupTone>...]}`.
@@ -65,6 +71,8 @@ pub enum DiveReason {
     PointerElsewhere,
     /// The user, or a menu, holds the pointer.
     PointerGrabbed,
+    /// The user drags the window: it takes no key and no text until it is let go. Nothing of the batch went out.
+    WindowDragged,
     LeaseLost,
     SessionLocked,
     /// The batch before is still going out.
@@ -889,6 +897,7 @@ mod tests {
                 namespace: "lume_plume".into(),
                 keep: Some(WmLayerKeep { x: 211, y: 10, width: 478, height: 40 }),
             },
+            turn: None,
         };
         assert_eq!(
             serde_json::to_string(&mv).unwrap(),

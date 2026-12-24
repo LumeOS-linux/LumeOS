@@ -123,7 +123,7 @@ async fn carry(
         let Some(barrier) = want.borrow_and_update().clone() else {
             return Some(through);
         };
-        let Ok(mut line) = serde_json::to_string(&WmRequest::Action { action: barrier.action() }) else {
+        let Ok(mut line) = serde_json::to_string(&WmRequest::Action { action: barrier.action(), turn: None }) else {
             return None;
         };
         line.push('\n');
@@ -162,7 +162,8 @@ mod tests {
     async fn next_request(lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>) -> WmAction {
         let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.unwrap().unwrap().unwrap();
         match serde_json::from_str::<WmRequest>(&line).unwrap() {
-            WmRequest::Action { action } => action,
+            // Only the Dive says a turn.
+            WmRequest::Action { action, turn: None } => action,
             other => panic!("not an action: {other:?}"),
         }
     }

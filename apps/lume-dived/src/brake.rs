@@ -122,6 +122,8 @@ pub(crate) struct Admitted {
     pub(crate) ops: Vec<DiveInputOp>,
     /// It is an Escape for an open menu.
     pub(crate) closes_menu: bool,
+    /// The turn it is of, as it was let through: never one that began since.
+    pub(crate) turn: Option<u64>,
 }
 
 /// The window whose menu has the keyboard. No window has it then, so only `popup_window` says where a key goes; a
@@ -366,7 +368,7 @@ impl Brake {
             Action::Open(..) => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
         let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
-        Ok(Admitted { brake: self.clone(), ops, closes_menu })
+        Ok(Admitted { brake: self.clone(), ops, closes_menu, turn: st.lease_turn() })
     }
 
     /// Call it right before the action, with nothing to wait for in between.
@@ -381,10 +383,11 @@ impl Brake {
         }
     }
 
-    /// Asks the compositor for a window action.
-    pub(crate) async fn window(&self, comp: &LumeCompBackend, action: WmAction) -> Result<(), String> {
-        self.check()?;
-        comp.send_action(action).await.map_err(|err| format!("lume-comp window action failed: {err}"))
+    /// Asks the compositor for a window action of `turn`. It hears of Esc twice before the Dive does, and turns down what comes
+    /// after it by that turn.
+    pub(crate) async fn window(&self, comp: &LumeCompBackend, action: WmAction, turn: Option<u64>) -> std::io::Result<()> {
+        self.check().map_err(std::io::Error::other)?;
+        comp.send_action_of_turn(action, turn).await
     }
 
     /// Starts an app.

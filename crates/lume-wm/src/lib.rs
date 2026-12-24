@@ -75,6 +75,7 @@ mod tests {
 
         let act_req = WmRequest::Action {
             action: WmAction::SetTheme { dark: true, accent: "#3b82f6".into() },
+            turn: None,
         };
         let act_json = serde_json::to_string(&act_req).unwrap();
         assert_eq!(
@@ -82,6 +83,12 @@ mod tests {
             r##"{"op":"action","action":{"type":"set_theme","dark":true,"accent":"#3b82f6"}}"##
         );
         assert_eq!(serde_json::from_str::<WmRequest>(&act_json).unwrap(), act_req);
+
+        // Of a turn of the Dive: beside the action, and never in it
+        let of_turn = WmRequest::Action { action: WmAction::CloseWindow { id: "w1".into() }, turn: Some(7) };
+        let json = serde_json::to_string(&of_turn).unwrap();
+        assert_eq!(json, r#"{"op":"action","action":{"type":"close_window","id":"w1"},"turn":7}"#);
+        assert_eq!(serde_json::from_str::<WmRequest>(&json).unwrap(), of_turn);
 
         // All WmAction variants
         let actions = vec![

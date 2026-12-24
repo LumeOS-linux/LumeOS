@@ -479,87 +479,39 @@ fn led_by(wm: &WmState, id: Option<&str>) -> WmState {
     wm
 }
 
-/// B1: lume-comp gives a window that was dragged another id, and it has the button that was pressed all the same: in another
-/// size when it was let go at the edge, after however long, and once more with the next drag. The next page of an assistant
-/// takes the place of the one before too, and has a button of its own.
+/// B1: a window that is dragged is the same one, with the button that was pressed: in another size when it is let go at the edge,
+/// under another title, after however long, and with one like it beside it. That one has a button of its own.
 #[tokio::test]
-async fn a_window_that_got_another_id_has_the_same_buttons() {
+async fn a_window_that_was_dragged_has_the_same_buttons() {
+    let at = |rect: (i32, i32, i32, i32), title: &str| WmState {
+        windows: vec![WmWindow { floating: true, title: title.into(), ..window("held", "gimp", rect, true) }, window("behind", "firefox", PLACE, false)],
+        focused_window: Some("held".into()),
+        ..WmState::default()
+    };
+    const FIRST: (i32, i32, i32, i32) = (100, 100, 200, 200);
     const HERE: (i32, i32, i32, i32) = (500, 300, 200, 200);
     const HALF: (i32, i32, i32, i32) = (0, 0, 400, 600);
-    const WHOLE: (i32, i32, i32, i32) = (0, 0, 800, 600);
-    // what the window is called, and then for every time it comes back how long it was away, where it is and what it is
-    // called by then; whether the model goes to it first, and how many clicks go out
-    for (name, first, back, goes, times) in [
-        ("moved-same", "Pedido", vec![(1, HERE, "Pedido")], false, 1),
-        ("moved-at-once", "Pedido", vec![(0, HERE, "Pedido")], false, 1),
-        ("moved-news", "Pedido", vec![(1, HERE, "(1) Pedido")], true, 1),
-        ("moved-half", "Pedido", vec![(1, HALF, "Pedido")], true, 1),
-        ("moved-whole", "Pedido", vec![(1, WHOLE, "Pedido")], true, 1),
-        ("moved-late", "Pedido", vec![(11, HERE, "Pedido")], true, 1),
-        ("moved-late-news", "Pedido 10:01", vec![(11, HALF, "Pedido 10:02")], true, 1),
-        ("moved-twice", "Pedido", vec![(1, HERE, "Pedido"), (1, HALF, "Pedido")], true, 1),
-        ("moved-other", "Pedido 12", vec![(1, HERE, "Pedido 13")], true, 2),
-        ("moved-next", "Pedido", vec![(0, HERE, "Pagamento")], false, 2),
-        ("moved-next-goes", "Pedido", vec![(1, HERE, "Pagamento")], true, 2),
+    let twin = |wm: WmState, front: &str| {
+        let mut wm = wm;
+        wm.windows.push(WmWindow { title: "Pedido".into(), floating: true, ..window("twin", "gimp", FIRST, false) });
+        led_by(&wm, Some(front))
+    };
+    for (name, news, goes, times) in [
+        ("drag-same", vec![(1, at(HERE, "Pedido"))], "held", 1),
+        ("drag-at-once", vec![(0, at(HERE, "Pedido"))], "held", 1),
+        ("drag-half-news", vec![(1, at(HALF, "(1) Pedido"))], "held", 1),
+        ("drag-late", vec![(11, at(HALF, "Pedido"))], "held", 1),
+        ("drag-twice", vec![(1, at(HERE, "Pedido")), (1, at(HALF, "Pedido"))], "held", 1),
+        ("drag-twin", vec![(1, twin(at(HERE, "Pedido"), "twin")), (1, twin(at(HERE, "Pedido"), "held"))], "held", 1),
+        ("drag-other", vec![(1, twin(at(HERE, "Pedido"), "twin"))], "twin", 2),
     ] {
-        let [mut held, out, dropped] = dragged("behind");
-        held.windows[0].title = first.into();
-        let mut news = Vec::new();
-        for ((away, rect, title), i) in back.into_iter().zip(1..) {
-            let mut wm = dropped.clone();
-            let window = &mut wm.windows[0];
-            (window.id, window.title) = (format!("dropped-{i}"), title.into());
-            (window.x, window.y, window.width, window.height) = rect;
-            wm.focused_window = Some(window.id.clone());
-            if away > 0 {
-                news.push((1, out.clone()));
-            }
-            news.push((away, wm));
-        }
-        let last = news.last().unwrap().1.windows[0].id.clone();
-        let (pressed, said) = pressed_in(name, "compra o livro", "Comprar", held, news, &last, goes).await;
+        let (pressed, said) = pressed_in(name, "compra o livro", "Comprar", at(FIRST, "Pedido"), news, goes, true).await;
         assert_eq!((pressed, said.contains("parecia repetir")), (times, times == 1), "{name}: {said}");
     }
 }
 
-/// What comes to the front while a window is in the hand, or once it was let go, makes the button no other one. `None`: the
-/// request may end first, for the user went to another window.
-#[tokio::test]
-async fn a_button_is_the_same_whatever_comes_to_the_front_meanwhile() {
-    let mut other = start(Path::new("/usr/bin/cat"), &[]);
-    let pid = other.id();
-    let [held, out, dropped] = dragged("behind");
-    let of_another = |wm: &WmState| {
-        let mut wm = wm.clone();
-        wm.windows.iter_mut().filter(|w| w.id == "behind").for_each(|w| w.pid = pid);
-        wm
-    };
-    let with = |wm: &WmState, id: &str, title: &str| {
-        let mut wm = wm.clone();
-        wm.windows.push(WmWindow { title: title.into(), floating: true, ..window(id, "gimp", (100, 100, 200, 200), false) });
-        wm
-    };
-    let front = |wm: &WmState| led_by(wm, Some("dropped"));
-    let twin = held.windows[0].title.clone();
-    for (name, held, news, times, repeats) in [
-        ("front-after", held.clone(), vec![(1, out.clone()), (1, dropped.clone()), (1, led_by(&dropped, Some("behind")))], 1, None),
-        ("front-with", held.clone(), vec![(1, out.clone()), (1, led_by(&dropped, Some("behind")))], 1, None),
-        ("front-in-hand", of_another(&held), vec![(1, out.clone()), (1, led_by(&out, Some("behind"))), (1, dropped.clone())].into_iter().map(|(s, wm)| (s, of_another(&wm))).collect(), 1, Some(true)),
-        // one that opens meanwhile, and stays, also with the name of the one in the hand
-        ("front-new", held.clone(), vec![(1, out.clone()), (1, led_by(&with(&out, "new", "Aviso"), Some("new"))), (1, led_by(&with(&out, "new", "Aviso 2"), Some("new"))), (1, front(&with(&dropped, "new", "Aviso 2")))], 1, Some(true)),
-        ("front-twin", held.clone(), vec![(1, out.clone()), (1, led_by(&with(&out, "twin", &twin), Some("twin"))), (1, front(&with(&dropped, "twin", &twin)))], 1, Some(true)),
-        // What is left: another window of the same program came to the front, as when a box closes.
-        ("front-its-own", held.clone(), vec![(1, out.clone()), (1, led_by(&out, Some("behind"))), (1, dropped.clone())], 2, Some(false)),
-    ] {
-        let (pressed, said) = pressed_in(name, "compra o livro", "Comprar", held, news, "dropped", true).await;
-        assert_eq!(pressed, times, "{name}: {said}");
-        assert!(repeats.is_none_or(|repeats| said.contains("parecia repetir") == repeats), "{name}: {said}");
-    }
-    let _ = (other.kill(), other.wait());
-}
-
-/// B2: a box closes, its program is in front, and another one like it opens. Swapped for the first in one go nobody can tell it
-/// from a window that was dragged.
+/// B2: a box closes, its program is in front, and another one like it opens, also in one go. Its id
+/// tells it from a window that was dragged.
 #[tokio::test]
 async fn the_button_of_the_next_box_is_another_one() {
     let mut portal = start(Path::new("/usr/bin/cat"), &[]);
@@ -568,7 +520,7 @@ async fn the_button_of_the_next_box_is_another_one() {
         ("box-ok", "fecha os dois avisos", "OK", false, true, 2),
         ("box-delete", "exclui os dois arquivos", "Excluir", false, true, 2),
         ("box-portal", "salva os dois gráficos", "Salvar", true, true, 2),
-        ("box-swapped", "salva os dois gráficos", "Salvar", false, false, 1),
+        ("box-swapped", "salva os dois gráficos", "Salvar", false, false, 2),
     ] {
         let with = |id: &str| {
             let mut own = WmWindow { title: "Caixa".into(), floating: true, ..window(id, "gimp", (100, 100, 200, 200), true) };

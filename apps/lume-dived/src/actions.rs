@@ -661,6 +661,8 @@ struct Hand {
     kept: Option<Kept>,
     /// What came right before is a text, without its Enter.
     typed: bool,
+    /// The field of that text and what it showed, where that could be read.
+    wrote: Option<Shown>,
     /// The windows that were there before the last click or key, and their processes.
     known: Vec<(String, u32)>,
     /// This step ended with an Enter whose field says what became of the text.
@@ -704,8 +706,14 @@ async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: T
             // A window that came up while the text was typed is not of this Enter.
             fresh_wm(shared).await;
             hand.known = windows_now(shared).await;
-            try_send(shared, &[enter], window).await.map_err(|err| match err.why.as_str() {
+            let sent = send_enter(shared, enter, window, hand.wrote.as_ref()).await;
+            if sent.as_ref().is_err_and(|err| err.why == CHANGED_IN_HAND) {
+                hand.unsure_text = true;
+                shared.lock().await.text_is_unsure(true);
+            }
+            sent.map_err(|err| match err.why.as_str() {
                 FRONT_CHANGED => left_written(err.why),
+                CHANGED_IN_HAND => err.why,
                 _ => enter_failed(&err),
             })
         }
@@ -1258,6 +1266,12 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
 
 pub(crate) const BUTTON_HELD: &str = "refused: the user kept a button of the mouse down, or a menu of another window is open, so nothing was sent";
 
+/// The same for a window that the user has in the hand, which takes no key and no text.
+pub(crate) const WINDOW_HELD: &str = "refused: the user kept dragging the window of this step, so nothing was typed or pressed";
+
+/// The Enter waited for a window in the hand of the user, and what it would send is not known to be the same any more.
+pub(crate) const CHANGED_IN_HAND: &str = "the user dragged the window before the Enter, and what the Enter would send changed meanwhile or cannot be read, so Enter was not pressed";
+
 /// lume-comp looks where the pointer really is right before it presses or scrolls.
 pub(crate) const POINTER_ELSEWHERE: &str = "the pointer was over something else than the window of this step, so nothing was pressed or \
      scrolled: look at the screen, and plan it again by what is there now";
@@ -1705,7 +1719,52 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinn
 }
 
 /// [`send`], and how much of it went out when it fails.
+///
+/// lume-comp gives no key and no text to a window that the user drags, and turns the whole batch down. It does not tell when
+/// the window is let go, so the same batch is asked for again. Each try is checked anew: a stop ends the wait, and a user who
+/// is somewhere else by then is not followed.
 async fn try_send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned) -> Result<(), NotSent> {
+    send_again(shared, ops, only, None).await
+}
+
+/// A field, and what it showed when its text was read back.
+type Shown = (Element, String);
+
+/// [`try_send`] of an Enter, which sends what `wrote` shows. That was read before the wait: with the window in the hand of the user
+/// for a while the field may hold another text, so it is read again before each new try. One that changed, or that nobody can
+/// read, is left for the user.
+async fn send_enter(shared: &Arc<Mutex<SharedState>>, enter: DiveInputOp, only: &Pinned, wrote: Option<&Shown>) -> Result<(), NotSent> {
+    send_again(shared, &[enter], only, Some(wrote)).await
+}
+
+async fn send_again(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned, enter: Option<Option<&Shown>>) -> Result<(), NotSent> {
+    const DRAGGED_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(10) };
+    let by = Instant::now() + DRAGGED_WITHIN;
+    loop {
+        match send_once(shared, ops, only).await {
+            Err(err) if err.surely_nothing && err.reason == Some(DiveReason::WindowDragged) => {
+                if Instant::now() >= by {
+                    return Err(NotSent { said: WINDOW_HELD.into(), why: WINDOW_HELD.into(), ..err });
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if let Some(wrote) = enter
+                    && !still_shows(shared, wrote).await
+                {
+                    return Err(NotSent { said: CHANGED_IN_HAND.into(), why: CHANGED_IN_HAND.into(), ..err });
+                }
+            }
+            sent => return sent,
+        }
+    }
+}
+
+async fn still_shows(shared: &Arc<Mutex<SharedState>>, wrote: Option<&Shown>) -> bool {
+    let Some((field, shown)) = wrote else { return false };
+    let client = { shared.lock().await.scene_client.clone() };
+    client.read_text(field).await.is_some_and(|now| now == *shown)
+}
+
+async fn send_once(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned) -> Result<(), NotSent> {
     let started = Instant::now();
     let outcome = dispatch(shared, ops, only).await;
     trace::emit(
@@ -2453,7 +2512,7 @@ fn has_lines(text: &str) -> bool {
 /// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
 /// have been an Enter.
 fn only_enter_is_missing(err: &str, text: &str) -> bool {
-    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
+    let left = [CHECK_BEFORE_ENTER, CHANGED_IN_HAND, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
     left && !has_lines(text)
 }
 
@@ -4465,6 +4524,7 @@ async fn run_step(
             glide::scroll(shared, (x, y), &window, *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
+            hand.wrote = None;
             // Of a step that says where, the text goes there. Without one, to the window that is in front now.
             let mut own = None;
             let mut cut = false;
@@ -4606,6 +4666,7 @@ async fn run_step(
                         // Nobody asked for an Enter: that it was not pressed is no news.
                         let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
                         hand.saw.read = shown.is_some();
+                        hand.wrote = shown.clone().map(|shown| (element.clone(), shown));
                         let alone = shown.is_some_and(|shown| takes_one_line(&element) || is_alone(&shown, text));
                         let typed = Typed { read: hand.saw.read, alone, ruled: false, letters };
                         let whole = typed.read && !text.trim().is_empty();
@@ -4681,7 +4742,19 @@ async fn run_step(
             if let Some(why) = folder.as_ref().and_then(crate::named::NewFolder::is_taken) {
                 return Err(left(why));
             }
-            meaning(meant, send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window)).await.map_err(left)?;
+            let key = DiveInputOp::KeyCombo { keys: keys.clone() };
+            let sent = if enters {
+                let wrote = hand.wrote.as_ref().filter(|_| after_text);
+                let sent = meaning(meant, send_enter(shared, key, &window, wrote)).await;
+                if after_text && sent.as_ref().is_err_and(|err| err.why == CHANGED_IN_HAND) {
+                    hand.unsure_text = true;
+                    shared.lock().await.text_is_unsure(true);
+                }
+                sent.map_err(|err| err.said)
+            } else {
+                meaning(meant, send(shared, &[key], &window)).await
+            };
+            sent.map_err(left)?;
             let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
             hand.kept = Some(Kept { comes_by, ..Kept::at(&window, may_open_a_window(keys)) });
             let made = match &folder {
