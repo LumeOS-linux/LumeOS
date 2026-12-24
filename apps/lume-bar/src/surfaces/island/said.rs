@@ -35,6 +35,18 @@ pub(crate) enum Said<'a> {
     Quiet,
 }
 
+impl Said<'_> {
+    /// Ended, with nothing else to say, the pill goes back into the handle with
+    /// it. A tab chosen by the wheel does not end: it was only looked at.
+    pub(crate) fn goes_back(&self) -> bool {
+        match self {
+            Said::Recording { .. } | Said::Transcribing | Said::Activity(_) | Said::Playing(_) => true,
+            Said::Focus { chosen, .. } => !chosen,
+            Said::Shelf(_) | Said::Mirror | Said::Quiet => false,
+        }
+    }
+}
+
 /// All there is to say.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Has<'a> {
@@ -48,13 +60,15 @@ pub(crate) struct Has<'a> {
     pub pomo_secs: u32,
     /// The tab chosen by the wheel over the pill.
     pub chosen: Option<&'static str>,
+    /// The moment it was so, when it no longer is (unix).
+    pub at: Option<i64>,
 }
 
 impl<'a> Has<'a> {
     pub(crate) fn said(&self) -> Option<Said<'a>> {
         let focus = |chosen| Said::Focus { secs: self.pomo_secs, chosen };
         if let Some((screen, since)) = self.recording {
-            let secs = (chrono::Utc::now().timestamp() - since).max(0) as u32;
+            let secs = (self.at.unwrap_or_else(|| chrono::Utc::now().timestamp()) - since).max(0) as u32;
             return Some(Said::Recording { screen, secs });
         }
         if self.transcribing {
@@ -89,6 +103,8 @@ pub(crate) struct Held {
     /// The earbuds are there, and how full they are, left and right.
     pub buds: Option<(i32, i32)>,
     pub chosen: Option<&'static str>,
+    /// Kept as it was at this moment (unix): its clocks stand still.
+    pub at: Option<i64>,
 }
 
 thread_local! {
@@ -106,7 +122,13 @@ impl Held {
             media: media.current().cloned(),
             buds: sv.buds.connected.then_some((sv.buds.left, sv.buds.right)),
             chosen,
+            at: None,
         }
+    }
+
+    /// The same, to be shown when it is over.
+    pub(crate) fn as_of_now(&self) -> Self {
+        Held { at: Some(chrono::Utc::now().timestamp()), ..self.clone() }
     }
 
     pub(crate) fn has(&self) -> Has<'_> {
@@ -119,6 +141,7 @@ impl Held {
             pomo_running: self.pill.pomo_running,
             pomo_secs: self.pill.pomo_secs,
             chosen: self.chosen,
+            at: self.at,
         }
     }
 
@@ -411,5 +434,27 @@ mod tests {
         has.recording = Some((false, 0));
         assert!(matches!(has.said(), Some(Said::Recording { screen: false, .. })));
         assert!(Has::default().said().is_none());
+    }
+
+    /// What the pill goes back with stands still, however long it takes.
+    #[test]
+    fn the_clock_of_what_ended_stands_still() {
+        let at = chrono::Utc::now().timestamp();
+        let recording = Held { recording: Some((true, at - 100)), at: Some(at - 60), ..Held::default() };
+        assert!(matches!(recording.has().said(), Some(Said::Recording { secs: 40, .. })));
+        assert!(Held::default().as_of_now().at.is_some_and(|now| now >= at));
+    }
+
+    #[test]
+    fn what_ends_goes_back_and_a_tab_looked_at_does_not() {
+        let activity = LiveActivity { title: "Build".into(), subtitle: String::new(), badge: String::new() };
+        let player = Player::default();
+        let focus = |chosen| Said::Focus { secs: 0, chosen };
+        for ends in [Said::Recording { screen: true, secs: 3 }, Said::Transcribing, Said::Activity(&activity), Said::Playing(&player), focus(false)] {
+            assert!(ends.goes_back(), "{ends:?}");
+        }
+        for tab in [Said::Shelf(2), Said::Mirror, Said::Quiet, focus(true)] {
+            assert!(!tab.goes_back(), "{tab:?}");
+        }
     }
 }
