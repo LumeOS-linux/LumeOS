@@ -130,6 +130,35 @@ check("so is another server", bench.breaches([plain | {"servers": ["files"]}, {"
 check("and another mode", bench.breaches([plain | {"mode": "bypassPermissions"}, {"ask": 1}]))
 check("and a CLI that does not say", bench.breaches([{"ask": 1}]))
 
+# The race: what is shown is new, and the grade is the one of afefb0c8a. Its rule is the same file, and the caption takes nothing from it.
+import hashlib, types
+
+import race_cases
+
+
+def raced(*more, wrong=0, retried=True, finished=True):
+    events = [{"kind": "word", "at": 64 if finished else 63}, {"kind": "go", "early": 0}, {"kind": "first", "ms": 900}] + ([{"kind": "finished", "chars": 362, "keyed": 362, "wrong": wrong, "typing": 60_000, "ms": 70_000}] if finished else []) + list(more)
+    run = types.SimpleNamespace(web=types.SimpleNamespace(of=lambda *k: [e for e in events if e["kind"] in k]))
+    why = race_cases.raced(run)
+    box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+    (box / "film").mkdir()
+    (box / "trace-1.jsonl").write_text(json.dumps({"ev": "text.checked", "retried": retried}) + "\n")
+    before = json.dumps({"ok": not why, "why": why, "side": [], "grade": run.grade, "asked": "corra", "asked_at": 1001, "turn_ms": 5000})
+    (box / "result.json").write_text(before)
+    film.captions(box, 1000, 1010)
+    return why, run.grade[0], (box / "film/captions.ass").read_text(), (box / "result.json").read_text() == before
+
+
+again = [{"kind": "hotkey", "key": "Control"}, {"kind": "hotkey", "key": "a"}]
+GRADE = {"finished": True, "words": 64, "wrong_words": 0, "keys_extra": 0, "early_keys": 0, "first_letter_ms": 900, "typing_ms": 60000, "wpm_from_go": 62, "wpm_typing": 72, "beside": ["hotkey Control", "hotkey a"]}
+why, grade, said, same = raced(*again)
+check("the rule and the grade of the race are the ones of before", same and grade == GRADE and why == "did more than the race: ['hotkey Control', 'hotkey a']" and hashlib.md5((HERE / "race_cases.py").read_bytes()).hexdigest() == "fc9af8e02bc24915102ea3c58a0b4601", (why, grade))
+check("the film says in plain words what the race came to", "Terminou, 0 erradas, 62 palavras por minuto. Reprovada: digitou tudo de novo." in said and "did more" not in said, said[-400:])
+for name, args, more, words in (("typing again is only told when it did", again, {"retried": False}, "Reprovada: fez mais do que a corrida pedia."), ("another step is not called typing again", [*again, {"kind": "bad", "what": "conta"}], {}, "Reprovada: fez mais do que a corrida pedia."),
+                                ("a wrong word is told", [], {"wrong": 1}, "Terminou, 1 errada, 62 palavras por minuto. Reprovada: errou 1 palavra."), ("a race that did not end is told", [], {"finished": False}, "Reprovada: não terminou, parou em 63 palavras.")):
+    check(name, words in raced(*args, **more)[2])
+check("a good race is not reproved", "Terminou, 0 erradas" in (said := raced()[2]) and "Reprovada" not in said)
+
 import bench as b, unittest.mock as mock
 one_case = next(n for n, c in b.CASES.items() if c.say and c.script and not c.by_hud and not c.site and not c.held)
 

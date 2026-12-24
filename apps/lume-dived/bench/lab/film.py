@@ -100,6 +100,25 @@ KIND = {"ai": "erro da IA", "hand": "erro da mão", "question": "pergunta à toa
 LIMITS = {"time": "10 minutos", "tokens": "tokens", "requests": "pedidos", "tokens of the round": "tokens da rodada", "requests to the model": "idas ao modelo"}
 
 
+def race_told(box, r):
+    """The end of a typing race in plain words, out of the grade it already has: nothing is judged here. Nothing, when it is no race or
+    ended in some other way."""
+    g, why = (r["grade"][0] if isinstance(r.get("grade"), list) and r["grade"] else {}), r.get("why") or ""
+    if not isinstance(g, dict) or "wrong_words" not in g or not (r.get("ok") or why.startswith(("did more than the race", "did not finish")) or why.endswith(" wrong words")):
+        return ""
+    if not g["finished"]:
+        return f"Reprovada: não terminou, parou em {g['words']} palavras."
+    wrong = g["wrong_words"]
+    told = f"Terminou, {wrong} {'errada' if wrong == 1 else 'erradas'}, {g['wpm_from_go']} palavras por minuto."
+    if not g["beside"]:
+        return told + (f" Reprovada: errou {wrong} {'palavra' if wrong == 1 else 'palavras'}." if wrong else "")
+    # The keys alone do not tell why. The trace does: it read the field, did not find its text, and typed again.
+    lines = [json.loads(l) for f in box.glob("trace-*.jsonl") for l in open(f) if l.endswith("\n")]
+    if set(g["beside"]) == {"hotkey Control", "hotkey a"} and any(e.get("ev") == "text.checked" and e.get("retried") for e in lines):
+        return told + " Reprovada: digitou tudo de novo."
+    return told + " Reprovada: fez mais do que a corrida pedia."
+
+
 def captions(box, began, end, short=""):
     read = lambda name: json.loads((box / name).read_text()) if (box / name).exists() else {}
     r, g, v = read("result.json"), read("game.json"), read("versions.json")
@@ -116,6 +135,7 @@ def captions(box, began, end, short=""):
         over = "Fim: fez o que foi pedido" if not g else "Fim: parou no limite de " + LIMITS.get(g["why_it_ended"].split(":")[0], g["why_it_ended"])
     else:
         over = "FALHOU: " + (r.get("why") or "; ".join(r.get("side") or []) or "a bancada não registrou o fim")
+    over = race_told(box, r) or over
     if r.get("asked") and not r.get("asked_at"):  # it never got to the request
         r |= {"asked_at": began, "total_ms": 0, "reply": "(não se sabe: a volta não chegou ao fim)" if "interrompida" in r.get("why", "") else "(o pedido não chegou a ser feito)"}
     turns = g.get("turns") or ([{"n": 1, "say": r["asked"], "at": r["asked_at"], "until": r["asked_at"] + (r.get("turn_ms") or r.get("total_ms") or 0) / 1000, "reply": r.get("reply") or "", "tokens": max(sum((r.get("tokens") or {}).values()), r.get("spent") or 0)}] if r.get("asked_at") else [])
