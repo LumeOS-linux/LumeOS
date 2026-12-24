@@ -491,5 +491,5 @@ pub(crate) mod tests {
         assert_eq!(d, VECTOR);
     }
 
-    const VECTOR: &str = "000000000000000137fdbdbbe4ebc16c33de724ed7ccbdc452024bc97ca3dcb4c37d57c293c1c7311fb4eb3683b893f743a0080cce1bd8a5f1cbf7c6115d64ddec84d2f6809c6c8734aa63b6";
+    const VECTOR: &str = "000000000000000137fdbdbbe4ebc16c33de724ed7ccbdc452024bc97ca3d9afc26157c393c0c71c1e98eac87cb993f743a008f3311bd8a2f1adc6cb6ed38f2c043757857201c2a58f5f846b530937ef";
 }

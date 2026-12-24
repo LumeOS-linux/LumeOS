@@ -14,7 +14,7 @@ class UniversalMotionTest {
     private val keys = UniversalChannel.Keys(ByteArray(32) { 1 }, ByteArray(32) { 2 }, ByteArray(32) { 3 }, ByteArray(32) { 4 })
     private val got = mutableListOf<String>()
     private var now = 0L
-    private val app = UniversalMotion(keys, { now }, ::take, ::take)
+    private val app = UniversalMotion(keys, { now }, ::way, ::take, ::take)
 
     private fun take(m: FromDesktop) {
         got += when (m) {
@@ -23,11 +23,15 @@ class UniversalMotionTest {
         }
     }
 
+    private fun way(dx: Int, dy: Int, wheel: Int, pan: Int, ms: Int, buttons: Int) {
+        got += "$dx $dy $wheel $pan in $ms, $buttons"
+    }
+
     private fun taken() = got.toList().also { got.clear() }
 
-    private fun place(kind: Int, buttons: Int, a: Int, b: Int, wheel: Int = 0, pan: Int = 0): ByteArray =
-        ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).put(kind.toByte()).put(buttons.toByte())
-            .putInt(a).putInt(b).putInt(wheel).putInt(pan).array()
+    private fun place(kind: Int, buttons: Int, a: Int, b: Int, wheel: Int = 0, pan: Int = 0, ms: Int = 0): ByteArray =
+        ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).put(kind.toByte()).put(buttons.toByte())
+            .putInt(a).putInt(b).putInt(wheel).putInt(pan).putShort(ms.toShort()).array()
 
     private fun int(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
 
@@ -48,10 +52,10 @@ class UniversalMotionTest {
     /** `motion.rs` made it. */
     @Test
     fun aDatagramOfTheDesktopsIsReadAndAnswered() {
-        val d = ("000000000000000137fdbdbbe4ebc16c33de724ed7ccbdc452024bc97ca3dcb4c37d57c293c1c7311fb4eb3683b893f743a0080c" +
-            "ce1bd8a5f1cbf7c6115d64ddec84d2f6809c6c8734aa63b6").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val d = ("000000000000000137fdbdbbe4ebc16c33de724ed7ccbdc452024bc97ca3d9afc26157c393c0c71c1e98eac87cb993f743a008f3" +
+            "311bd8a2f1adc6cb6ed38f2c043757857201c2a58f5f846b530937ef").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val a = app.datagrams(listOf(d))
-        assertEquals(listOf("[0,44,1,254,255,255,0]", "b1", "[1,1,0,1,0,0,2]"), taken())
+        assertEquals(listOf("300 -2 -1 0 in 4, 0", "b1", "1 1 0 2 in 0, 1"), taken())
         assertEquals(1, app.buttons)
         val p = ByteBuffer.wrap(crypt(Cipher.DECRYPT_MODE, keys.motionDevice, 1, a!!.copyOfRange(8, a.size)))
         assertEquals(1, p.order(ByteOrder.LITTLE_ENDIAN).int)
@@ -62,16 +66,16 @@ class UniversalMotionTest {
 
     @Test
     fun ofSeveralAtOnceTheNewestSaysAllAndALateOneNothing() {
-        val all = (1..5).map { datagram(it.toLong(), 0, place(1, 0, it * 10, 0)) }
+        val all = (1..5).map { datagram(it.toLong(), 0, place(1, 0, it * 10, 0, ms = 65530 + it * 8)) }
         assertNotNull(app.datagrams(listOf(all[1], all[3], all[2])))
-        assertEquals(listOf("[0,40,0,0,0,0,0]"), taken())
+        assertEquals(listOf("40 0 0 0 in 26, 0"), taken())
         assertNull(app.datagrams(listOf(all[0])))
         val bad = all[4].copyOf().also { it[12] = (it[12].toInt() xor 1).toByte() }
         assertNull(app.datagrams(listOf(bad)))
         assertEquals(emptyList<String>(), taken())
         now = 10
         assertNull("not that often", app.datagrams(listOf(all[4])))
-        assertEquals(listOf("[0,10,0,0,0,0,0]"), taken())
+        assertEquals(listOf("10 0 0 0 in 8, 0"), taken())
     }
 
     @Test
@@ -81,14 +85,14 @@ class UniversalMotionTest {
         app.datagrams(listOf(datagram(1, 1, place(1, 1, 107, 0))))
         assertEquals(emptyList<String>(), taken())
         app.datagrams(listOf(datagram(2, 1, place(1, 1, 107, 0), press)))
-        assertEquals(listOf("[0,100,0,0,0,0,0]", "press", "[1,7,0,0,0,0,0]"), taken())
+        assertEquals(listOf("100 0 0 0 in 0, 0", "press", "7 0 0 0 in 0, 1"), taken())
         app.byChannel(ByteBuffer.wrap(press))
         assertEquals(emptyList<String>(), taken())
         // By the channel, older than what the datagrams said.
         app.placeByChannel(ByteBuffer.wrap(long(1) + int(1) + place(1, 1, 50, 0)))
         assertEquals(emptyList<String>(), taken())
         app.placeByChannel(ByteBuffer.wrap(long(3) + int(1) + place(1, 1, 108, 0, wheel = -200)))
-        assertEquals(listOf("[1,1,0,0,0,129,0]", "[1,0,0,0,0,183,0]"), taken())
+        assertEquals(listOf("1 0 -200 0 in 0, 1"), taken())
     }
 
     @Test
