@@ -17,6 +17,12 @@ struct Fake {
     writes: Vec<(Key, Value)>,
     /// Reads fail while this is on (the compositor not there).
     blind: bool,
+    /// The next write is done, but its answer is lost, and nothing reads until `blind` is off.
+    lost: bool,
+    /// Writes are refused and change nothing.
+    stuck: bool,
+    /// The steps a brightness has.
+    step: Option<u64>,
     displays: Vec<String>,
 }
 
@@ -41,13 +47,21 @@ impl Hands for Fake {
         }
         self.values.get(key).cloned().ok_or_else(|| "none".into())
     }
-    fn write(&mut self, key: &Key, value: &Value) -> Result<(), String> {
-        if self.blind {
+    fn write(&mut self, key: &Key, value: &Value) -> Result<Value, String> {
+        if self.blind || self.stuck {
             return Err("no compositor".into());
         }
-        self.values.insert(key.clone(), value.clone());
-        self.writes.push((key.clone(), value.clone()));
-        Ok(())
+        let there = match self.step.filter(|_| key.resource == BRIGHTNESS) {
+            Some(s) => json!(value.as_u64().unwrap().div_ceil(s) * s),
+            None => value.clone(),
+        };
+        self.values.insert(key.clone(), there.clone());
+        self.writes.push((key.clone(), there.clone()));
+        if std::mem::take(&mut self.lost) {
+            self.blind = true;
+            return Err("the answer was lost".into());
+        }
+        Ok(there)
     }
     fn displays(&mut self) -> Vec<String> {
         self.displays.clone()
@@ -61,13 +75,18 @@ struct Disk {
     routines: Option<Routines>,
     records: Vec<Record>,
     /// Every owed.json written, in order.
-    owed_writes: usize,
+    owed_writes: Vec<Owed>,
+    /// Nothing more is written.
+    full: bool,
 }
 
 impl Store for Disk {
     fn save_owed(&mut self, owed: &Owed) -> std::io::Result<()> {
+        if self.full {
+            return Err(std::io::Error::other("full"));
+        }
         self.owed = owed.clone();
-        self.owed_writes += 1;
+        self.owed_writes.push(owed.clone());
         Ok(())
     }
     fn save_routines(&mut self, r: &Routines) -> std::io::Result<()> {
@@ -451,4 +470,152 @@ fn the_history_keeps_no_title_name_or_question() {
         assert!(!all.contains(secret), "{secret} in the history");
     }
     assert!(t.e.store().records.iter().any(|r| r.what == "back"));
+}
+
+// ---- a gray must never be left behind ----
+
+fn on_firefox(id: &str, step: &str, params: Value) -> Routine {
+    let mut r = youtube();
+    r.id = id.into();
+    r.when.params.insert("app".into(), json!({"kind": "app", "app_id": "firefox", "name": "Firefox"}));
+    r.steps = vec![lume_routines::routine::Step::new(step, params)];
+    r.end.after_ms = Some(0);
+    r
+}
+
+#[test]
+fn a_gray_whose_answer_was_lost_is_still_owed_and_goes_back() {
+    let mut t = T::new(Fake::with_filter("none"), vec![youtube()]);
+    t.go(S);
+    t.e.hands().lost = true;
+    t.front(yt());
+    assert_eq!(t.filter(), "greyscale", "it was done");
+    assert_eq!(t.e.store().owed.owed.len(), 1, "owed on disk though the write said it failed");
+    t.e.hands().blind = false;
+    t.go(RETRY + S);
+    assert_eq!(t.filter(), "none", "given back");
+    assert!(t.e.store().owed.owed.is_empty());
+}
+
+#[test]
+fn a_write_that_did_nothing_is_not_owed() {
+    let mut t = T::new(Fake::with_filter("none"), vec![youtube()]);
+    t.go(S);
+    t.e.hands().stuck = true;
+    t.front(yt());
+    assert_eq!(t.filter(), "none");
+    assert!(t.e.store().owed.owed.is_empty());
+    assert_eq!(t.e.state(t.now, 1, 1)["routines"][0]["error"], "failed");
+}
+
+#[test]
+fn a_debt_that_cannot_be_written_changes_nothing() {
+    let mut t = T::new(Fake::with_filter("none"), vec![youtube()]);
+    t.go(S);
+    t.e.store().full = true;
+    t.front(yt());
+    assert_eq!(t.filter(), "none", "no gray without a debt on disk");
+    assert!(t.e.hands().writes.is_empty());
+}
+
+#[test]
+fn a_crash_between_two_routines_values_gives_back_from_any_point() {
+    let gray = on_firefox("gray", "screen.gray", json!({"on": true}));
+    let clear = on_firefox("clear", "screen.gray", json!({"on": false}));
+    let mut t = T::new(Fake::with_filter("none"), vec![gray.clone()]);
+    t.go(S);
+    t.front(yt());
+    // A new one, moved above it, wants no filter: the gray is replaced.
+    let new = t.e.save(t.now, Routine { id: String::new(), ..clear }, 0).unwrap();
+    t.e.move_to(t.now, &new.id, 0).unwrap();
+    assert_eq!(t.filter(), "none");
+    let writes = t.e.store().owed_writes.clone();
+    assert!(writes.iter().any(|o| o.owed.iter().any(|d| d.was == Some(json!("greyscale")))), "the old value is on disk before the change");
+    assert!(t.e.owed().owed.iter().all(|d| d.was.is_none()), "and forgotten once it is done");
+    // Down after each write of owed.json, with the gray on.
+    for owed in writes.into_iter().filter(|o| o.owed.iter().any(|d| d.was.is_some())) {
+        let disk = Disk { owed, ..Disk::default() };
+        let mut t2 = T::with(Fake::with_filter("greyscale"), disk, Some(list(vec![])));
+        assert_eq!(t2.filter(), "none");
+        assert!(t2.e.store().owed.owed.is_empty());
+    }
+}
+
+#[test]
+fn a_replacement_that_fails_leaves_the_first_ones_debt_and_it_is_paid() {
+    let mut r = youtube();
+    r.end.after_ms = Some(0);
+    r.steps = vec![
+        lume_routines::routine::Step::new("screen.gray", json!({"on": true})),
+        lume_routines::routine::Step::new("screen.gray", json!({"on": false})),
+    ];
+    let mut t = T::new(Fake::with_filter("none"), vec![]);
+    t.go(S);
+    t.front(yt());
+    // The first step goes, the second does not.
+    r.id = String::new();
+    let only = Routine { steps: r.steps[..1].to_vec(), ..r.clone() };
+    let saved = t.e.save(t.now, only, 0).unwrap();
+    assert_eq!(t.filter(), "greyscale");
+    t.e.hands().stuck = true;
+    let step = r.steps[1].clone();
+    t.e.act(t.now, &saved.id, &step);
+    assert_eq!(t.filter(), "greyscale", "stuck");
+    assert_eq!(t.e.owed().owed.len(), 1, "still owed");
+    t.e.hands().stuck = false;
+    t.go(RETRY + S);
+    assert_eq!(t.filter(), "none", "nobody holds it: given back");
+    assert!(t.e.owed().owed.is_empty());
+}
+
+#[test]
+fn keeping_at_the_end_is_only_for_an_end_by_itself() {
+    let mut r = youtube();
+    r.end.restore = false;
+    let run = || {
+        let mut t = T::new(Fake::with_filter("none"), vec![r.clone()]);
+        t.go(S);
+        t.front(yt());
+        assert_eq!(t.filter(), "greyscale");
+        t
+    };
+    let mut t = run();
+    t.front(term());
+    t.go(Duration::from_secs(2));
+    assert_eq!((t.filter().as_str(), t.e.owed().owed.len()), ("greyscale", 0), "kept, as he asked");
+
+    let mut t = run();
+    t.e.set(t.now, &r.id, false).unwrap();
+    assert_eq!(t.filter(), "none", "turned off");
+    let mut t = run();
+    t.e.stop_all(t.now).unwrap();
+    assert_eq!(t.filter(), "none", "stop all");
+    let mut t = run();
+    t.e.delete(t.now, &r.id, r.rev).unwrap();
+    assert_eq!(t.filter(), "none", "deleted");
+    let mut t = run();
+    t.e.quit(t.now);
+    assert_eq!(t.filter(), "none", "on leaving");
+
+    let mut t = T::new(Fake::with_filter("none"), vec![]);
+    t.go(S);
+    t.e.try_it(t.now, r.clone()).unwrap();
+    assert_eq!(t.filter(), "greyscale");
+    t.go(TRY_FOR + S);
+    assert_eq!(t.filter(), "none", "a try always gives back");
+}
+
+#[test]
+fn a_brightness_that_lands_near_what_was_asked_still_goes_back() {
+    let r = on_firefox("dim", "screen.brightness", json!({"display": "internal", "level": 30}));
+    let mut hands = Fake::with_filter("none");
+    hands.step = Some(16);
+    let mut t = T::new(hands, vec![r]);
+    t.go(S);
+    let k = Key::by(BRIGHTNESS, "internal");
+    t.front(yt());
+    assert_eq!(t.e.hands().values[&k], json!(32));
+    t.front(term());
+    assert_eq!(t.e.hands().values[&k], json!(80));
+    assert!(t.e.owed().owed.is_empty());
 }

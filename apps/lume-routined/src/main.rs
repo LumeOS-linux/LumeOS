@@ -47,9 +47,29 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio")
 }
 
+/// The lock of the only one that pays and changes, held until it is dropped.
+fn alone(paths: &Paths) -> Option<std::fs::File> {
+    match store::alone(&paths.lock) {
+        Ok(Some(f)) => Some(f),
+        Ok(None) => {
+            log::error!("another lume-routined runs: it keeps the debts");
+            None
+        }
+        Err(e) => {
+            log::error!("{}: {e}", paths.lock.display());
+            None
+        }
+    }
+}
+
 fn run() -> ExitCode {
-    let rt = runtime();
     let paths = Paths::of_session();
+    let Some(_alone) = alone(&paths) else { return ExitCode::FAILURE };
+    // 0700 before the watch makes it with the usual mode.
+    if let Some(Err(e)) = paths.routines.parent().map(store::make_dir) {
+        log::warn!("the settings folder: {e}");
+    }
+    let rt = runtime();
     let (tx, rx) = std::sync::mpsc::channel::<Input>();
     let (fx_tx, fx_rx) = tokio::sync::mpsc::unbounded_channel();
     rt.spawn(daemon::serve(paths.socket.clone(), tx.clone()));
@@ -82,8 +102,9 @@ fn run() -> ExitCode {
 
 /// Pays what `owed.json` says, without looking at any routine.
 fn pay() -> ExitCode {
-    let rt = runtime();
     let paths = Paths::of_session();
+    let Some(_alone) = alone(&paths) else { return ExitCode::FAILURE };
+    let rt = runtime();
     let owed = store::load_owed(&paths.owed);
     if owed.owed.is_empty() {
         return ExitCode::SUCCESS;

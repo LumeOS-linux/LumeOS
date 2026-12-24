@@ -60,8 +60,9 @@ pub const GRAY: &str = "greyscale";
 /// Reads and sets what routines change.
 pub trait Hands {
     fn read(&mut self, key: &Key) -> Result<Value, String>;
-    /// Sets it and comes back once it is so.
-    fn write(&mut self, key: &Key, value: &Value) -> Result<(), String>;
+    /// Sets it and comes back once it is so, with what is there now (a backlight of few
+    /// steps lands near what was asked).
+    fn write(&mut self, key: &Key, value: &Value) -> Result<Value, String>;
     /// The displays `all` means, by the id a brightness takes.
     fn displays(&mut self) -> Vec<String>;
 }
@@ -89,6 +90,10 @@ pub struct Debt {
     pub action: String,
     pub before: Value,
     pub set: Value,
+    /// While one routine's value replaces another's: the one that was there. A crash between
+    /// the disk and the change leaves this one on, and it is ours to give back too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<Value>,
     pub routine: String,
     pub at_ms: u64,
 }
@@ -96,6 +101,11 @@ pub struct Debt {
 impl Debt {
     fn key(&self) -> Key {
         Key { resource: self.resource.clone(), by: self.by.clone() }
+    }
+
+    /// What is there is what a routine set, not a change from outside.
+    fn ours(&self, cur: &Value) -> bool {
+        same(cur, &self.set) || self.was.as_ref().is_some_and(|w| same(cur, w))
     }
 }
 
@@ -319,6 +329,20 @@ impl<H: Hands, S: Store> Engine<H, S> {
         if self.retry_at.is_some_and(|t| t <= now.at) {
             self.retry_at = None;
             self.pay_all(now);
+            // And what a claim could not put in place.
+            let late: Vec<Key> = self
+                .owed
+                .owed
+                .iter()
+                .filter(|d| {
+                    let top = self.claims.get(&d.key()).and_then(|c| c.first());
+                    top.is_some_and(|t| d.was.is_some() || !same(&d.set, &t.value))
+                })
+                .map(Debt::key)
+                .collect();
+            for k in late {
+                self.settle(now, &k);
+            }
         }
         if self.paying_until.is_some_and(|t| t <= now.at) {
             self.paying_until = None;
@@ -334,7 +358,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             if let Phase::Leaving { until } = run.phase
                 && until <= now.at
             {
-                self.finish(now, &id, "end");
+                self.finish(now, &id, true);
                 continue;
             }
             let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut run.waits).into_iter().partition(|(at, _)| *at <= now.at);
@@ -372,7 +396,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
         let ids: Vec<String> = self.runs.keys().cloned().collect();
         for id in ids {
             if self.running(&id) {
-                self.finish(now, &id, "end");
+                self.finish(now, &id, false);
             }
         }
         for id in self.trials.keys().cloned().collect::<Vec<_>>() {
@@ -395,7 +419,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             run.starts.clear();
         }
         if !on && self.running(id) {
-            self.finish(now, id, "end");
+            self.finish(now, id, false);
         }
         self.save_routines()?;
         self.look(now);
@@ -408,7 +432,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             return Err(Refusal::new("unknown_routine", id));
         }
         if self.running(id) {
-            self.finish(now, id, "end");
+            self.finish(now, id, false);
             self.runs.get_mut(id).unwrap().phase = Phase::Held;
             self.out.push(Out::State);
         }
@@ -467,7 +491,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             r.rev = had.rev + 1;
             // What it does now may be other: what the old one holds goes back first.
             if self.running(&r.id) {
-                self.finish(now, &r.id, "end");
+                self.finish(now, &r.id, false);
             }
             if let Some(run) = self.runs.get_mut(&r.id) {
                 run.error = None;
@@ -509,7 +533,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             return Err(Refusal::new("stale", "changed somewhere else"));
         }
         if self.running(id) {
-            self.finish(now, id, "end");
+            self.finish(now, id, false);
         }
         self.runs.remove(id);
         self.routines.routines.remove(at);
@@ -527,6 +551,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
         self.trial_seq += 1;
         r.id = format!("try-{}", self.trial_seq);
         r.enabled = true;
+        r.end.restore = true; // A try always gives back.
         r.on = vec!["pc".into()];
         if let Err(f) = self.catalog.check(&r) {
             return Err(Refusal { code: f.code, why: f.why, at: Some(f.at) });
@@ -540,7 +565,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
     pub fn untry(&mut self, now: Now, id: &str) {
         if self.trials.contains_key(id) {
             if self.running(id) {
-                self.finish(now, id, "end");
+                self.finish(now, id, false);
             }
             self.trials.remove(id);
             self.runs.remove(id);
@@ -563,7 +588,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             let same = old.routines.iter().find(|r| r.id == id) == self.routines.routines.iter().find(|r| r.id == id);
             if !same {
                 if self.running(&id) {
-                    self.finish(now, &id, "end");
+                    self.finish(now, &id, false);
                 }
                 self.runs.remove(&id);
             }
@@ -664,14 +689,14 @@ impl<H: Hands, S: Store> Engine<H, S> {
                     run.phase = Phase::Active;
                     run.window = window;
                 }
-                (Phase::Active, false) if !can => self.finish(now, &id, "end"),
+                (Phase::Active, false) if !can => self.finish(now, &id, false),
                 (Phase::Active, false) => {
                     run.phase = Phase::Leaving { until: now.at + Duration::from_millis(after) };
                     if after == 0 {
-                        self.finish(now, &id, "end");
+                        self.finish(now, &id, true);
                     }
                 }
-                (Phase::Leaving { .. }, false) if !can => self.finish(now, &id, "end"),
+                (Phase::Leaving { .. }, false) if !can => self.finish(now, &id, false),
                 (Phase::Held, false) => run.phase = Phase::Idle,
                 _ => {}
             }
@@ -717,7 +742,9 @@ impl<H: Hands, S: Store> Engine<H, S> {
     }
 
     /// Ends a run: closes its question, drops its waits, gives back what it holds.
-    fn finish(&mut self, now: Now, id: &str, what: &str) {
+    /// `end.restore` false keeps what it set only when the trigger ended by itself
+    /// (`by_itself`): turned off, stopped, deleted or on leaving, everything goes back.
+    fn finish(&mut self, now: Now, id: &str, by_itself: bool) {
         let Some(run) = self.runs.get_mut(id) else { return };
         run.phase = Phase::Idle;
         run.left_at = Some(now.at);
@@ -726,7 +753,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
         if let Some(key) = run.ask.take() {
             self.out.push(Out::CloseAsk { key });
         }
-        let restore = self.routine(id).is_none_or(|r| r.end.restore);
+        let restore = !by_itself || self.routine(id).is_none_or(|r| r.end.restore);
         let keys: Vec<Key> =
             self.claims.iter().filter(|(_, c)| c.iter().any(|c| c.routine == id)).map(|(k, _)| k.clone()).collect();
         for k in keys {
@@ -739,7 +766,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             }
             self.settle(now, &k);
         }
-        self.store.record(&Record::bare(now, id, what));
+        self.store.record(&Record::bare(now, id, "end"));
         self.out.push(Out::State);
     }
 
@@ -823,7 +850,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
         // over the old routines, and this one, starting again, begins from what is there now.
         if let Some(d) = self.owed.owed.iter().find(|d| d.key() == key).cloned() {
             match self.read(now, id, action, &key) {
-                Some(cur) if same(&cur, &d.set) => {}
+                Some(cur) if d.ours(&cur) => {}
                 Some(_) => self.drop_debt(now, &key, "kept"),
                 None => return,
             }
@@ -868,6 +895,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                     action: top.action.clone(),
                     before: cur.clone(),
                     set: top.value.clone(),
+                    was: None,
                     routine: top.routine.clone(),
                     at_ms: now.ms,
                 });
@@ -880,11 +908,14 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 self.change(now, &top, key, cur);
             }
             (Some(top), Some(d)) => {
-                if same(&d.set, &top.value) {
+                if d.was.is_none() && same(&d.set, &top.value) {
                     return;
                 }
-                let Some(cur) = self.read(now, &top.routine, &top.action, key) else { return };
-                if !same(&cur, &d.set) {
+                let Some(cur) = self.read(now, &top.routine, &top.action, key) else {
+                    self.again_soon(now);
+                    return;
+                };
+                if !d.ours(&cur) {
                     // Changed from outside while owed: his change stays; the claims start from it.
                     self.drop_debt(now, key, "kept");
                     self.settle(now, key);
@@ -892,10 +923,12 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 }
                 let at = self.owed.owed.iter().position(|x| &x.key() == key).unwrap();
                 self.owed.owed[at].set = top.value.clone();
+                self.owed.owed[at].was = Some(cur.clone());
                 self.owed.owed[at].routine = top.routine.clone();
                 self.owed.owed[at].action = top.action.clone();
                 if !self.save_owed(now) {
-                    self.owed.owed[at].set = d.set.clone();
+                    self.owed.owed[at] = d;
+                    self.again_soon(now);
                     return;
                 }
                 self.change(now, &top, key, cur);
@@ -904,29 +937,60 @@ impl<H: Hands, S: Store> Engine<H, S> {
     }
 
     fn change(&mut self, now: Now, top: &Claim, key: &Key, from: Value) {
-        match self.hands.write(key, &top.value) {
-            Ok(()) => self.store.record(&Record {
-                action: Some(top.action.clone()),
-                by: key.by.clone(),
-                from: Some(from),
-                to: Some(top.value.clone()),
-                ..Record::bare(now, &top.routine, "set")
-            }),
+        let there = match self.hands.write(key, &top.value) {
+            Ok(there) => there,
             Err(why) => {
-                // Not changed: nothing is owed for it. A debt for the value before stays only
-                // if another routine's value is still there.
-                if let Some(at) = self.owed.owed.iter().position(|d| &d.key() == key) {
-                    if same(&self.owed.owed[at].before, &from) {
-                        self.owed.owed.remove(at);
-                    } else {
-                        self.owed.owed[at].set = from.clone();
+                // A write that failed may have been done all the same (the answer got lost).
+                // Only what is read now says, and the debt goes only when it was not done.
+                let cur = self.hands.read(key).ok();
+                match cur {
+                    Some(cur) if same(&cur, &top.value) => cur,
+                    cur => {
+                        if cur.is_some_and(|c| same(&c, &from)) {
+                            self.not_changed(now, key, from);
+                        }
+                        self.refuse(now, &top.routine, &top.action, key, "failed", why);
+                        self.unclaim(key, &top.routine);
+                        if self.owed.owed.iter().any(|d| &d.key() == key) {
+                            self.again_soon(now);
+                        }
+                        return;
                     }
-                    self.save_owed(now);
                 }
-                self.refuse(now, &top.routine, &top.action, key, "failed", why);
-                self.unclaim(key, &top.routine);
             }
+        };
+        if let Some(d) = self.owed.owed.iter_mut().find(|d| &d.key() == key)
+            && (d.was.is_some() || !same(&d.set, &there))
+        {
+            d.was = None;
+            d.set = there.clone();
+            self.save_owed(now);
         }
+        self.store.record(&Record {
+            action: Some(top.action.clone()),
+            by: key.by.clone(),
+            from: Some(from),
+            to: Some(there),
+            ..Record::bare(now, &top.routine, "set")
+        });
+    }
+
+    /// The change was not done: nothing is owed for it. A debt stays only for what another
+    /// routine had set before it.
+    fn not_changed(&mut self, now: Now, key: &Key, from: Value) {
+        let Some(at) = self.owed.owed.iter().position(|d| &d.key() == key) else { return };
+        if same(&self.owed.owed[at].before, &from) {
+            self.owed.owed.remove(at);
+        } else {
+            self.owed.owed[at].set = from;
+            self.owed.owed[at].was = None;
+        }
+        self.save_owed(now);
+    }
+
+    fn again_soon(&mut self, now: Now) {
+        let at = now.at + RETRY;
+        self.retry_at = Some(self.retry_at.map_or(at, |t| t.min(at)));
     }
 
     /// Gives a debt back, if what is there is still what we set.
@@ -935,11 +999,11 @@ impl<H: Hands, S: Store> Engine<H, S> {
         match self.hands.read(&key) {
             Err(why) => {
                 log::warn!("{}: could not read it to give back: {why}", key.resource);
-                self.retry_at = Some(self.retry_at.map_or(now.at + RETRY, |t| t.min(now.at + RETRY)));
+                self.again_soon(now);
             }
-            Ok(cur) if !same(&cur, &d.set) => self.drop_debt(now, &key, "kept"),
+            Ok(cur) if !d.ours(&cur) => self.drop_debt(now, &key, "kept"),
             Ok(cur) => match self.hands.write(&key, &d.before) {
-                Ok(()) => {
+                Ok(_) => {
                     self.owed.owed.retain(|x| x.key() != key);
                     self.save_owed(now);
                     self.store.record(&Record {
@@ -952,7 +1016,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 }
                 Err(why) => {
                     log::warn!("{}: could not give back: {why}", key.resource);
-                    self.retry_at = Some(self.retry_at.map_or(now.at + RETRY, |t| t.min(now.at + RETRY)));
+                    self.again_soon(now);
                 }
             },
         }

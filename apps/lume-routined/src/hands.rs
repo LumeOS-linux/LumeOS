@@ -38,14 +38,17 @@ impl Hands for RealHands {
         }
     }
 
-    fn write(&mut self, key: &Key, value: &Value) -> Result<(), String> {
+    fn write(&mut self, key: &Key, value: &Value) -> Result<Value, String> {
         match key.resource.as_str() {
-            FILTER => self.filter.write(value.as_str().ok_or("a filter is a name")?),
+            FILTER => {
+                self.filter.write(value.as_str().ok_or("a filter is a name")?)?;
+                Ok(value.clone())
+            }
             VOLUME => {
                 let to = value.as_f64().ok_or("a volume is a number")?.round().clamp(0.0, 150.0) as u64;
                 pactl(&["set-sink-volume", "@DEFAULT_SINK@", &format!("{to}%")])?;
                 match volume()? {
-                    v if v.abs_diff(to) <= 1 => Ok(()),
+                    v if v.abs_diff(to) <= 1 => Ok(json!(v)),
                     v => Err(format!("the volume stayed at {v}%")),
                 }
             }
@@ -54,8 +57,9 @@ impl Hands for RealHands {
                 let to = value.as_f64().ok_or("a brightness is a number")?.clamp(0.0, 100.0) as f32 / 100.0;
                 let outputs = self.rt.block_on(brightness::outputs());
                 let o = outputs.iter().find(|o| o.id == id).ok_or_else(|| format!("no display {id}"))?;
-                self.rt.block_on(brightness::set(o, to));
-                Ok(())
+                // Waits for the write: `pay` leaves right after it.
+                let there = self.rt.block_on(brightness::set_now(o, to)).ok_or("the brightness was not set")?;
+                Ok(json!((there * 100.0).round() as u64))
             }
             other => Err(format!("cannot set {other}")),
         }
