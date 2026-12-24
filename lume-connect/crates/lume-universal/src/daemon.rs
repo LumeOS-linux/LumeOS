@@ -821,7 +821,7 @@ impl Daemon {
                         None if via == "wifi" && net.is_some_and(|n| n.status.is_none_or(|s| s.inject == Inject::None)) => {
                             ("idle", "not allowed in the app".to_string())
                         }
-                        None if via.is_empty() && peer.is_some() && self.opts.net.pair_key.is_some() => {
+                        None if via.is_empty() && peer.as_ref().is_some_and(|p| self.has_key(p)) => {
                             ("idle", "not reachable".to_string())
                         }
                         None if via.is_empty() => ("idle", "not on the cable".to_string()),
@@ -1066,12 +1066,17 @@ impl Daemon {
         Ok(cfg)
     }
 
+    /// Whether that device can come without the cable at all.
+    fn has_key(&self, peer: &str) -> bool {
+        self.opts.net.keys.as_ref().is_some_and(|k| k.key(peer).is_some())
+    }
+
     /// Whether some device in use has no pairing id: then who it is is asked,
     /// now and, while nobody answers, [`ASK_TIMES`] in all.
     fn look_for_peers(&mut self) {
         self.ask_wait = ASK_PEERS;
         self.ask_left = ASK_TIMES;
-        self.ask_peers = (self.opts.net.pair_key.is_some() && !self.nameless().is_empty()).then(Instant::now);
+        self.ask_peers = (self.opts.net.keys.is_some() && !self.nameless().is_empty()).then(Instant::now);
     }
 
     fn nameless(&self) -> Vec<String> {
@@ -2980,7 +2985,9 @@ mod tests {
         d.devices_changed(Vec::new()).await;
         // No key shared with it: the cable is the only way there is.
         assert_eq!(state_of(&mut d), ("idle".into(), "".into(), "not on the cable".into()));
-        d.opts.net.pair_key = Some("k".into());
+        d.opts.net.keys = Some(net::tests::Ring::new(&[("tab", 1)]));
+        assert_eq!(state_of(&mut d), ("idle".into(), "".into(), "not on the cable".into()), "another's key");
+        d.opts.net.keys = Some(net::tests::Ring::new(&[("s22", 1)]));
         assert_eq!(state_of(&mut d), ("idle".into(), "".into(), "not reachable".into()));
         let mut phone = phone_up(&mut d, 1, Inject::None).await;
         assert_eq!(state_of(&mut d), ("idle".into(), "wifi".into(), "not allowed in the app".into()));
@@ -3246,7 +3253,7 @@ mod tests {
     async fn who_a_device_is_is_not_asked_forever() {
         let cfg = r#"{"devices":[{"serial":"RXCT","output":"DP-1","edge":"right"}]}"#;
         let (mut d, _path, _rx) = unit_daemon("asking", cfg);
-        d.opts.net.pair_key = Some("k".into());
+        d.opts.net.keys = Some(net::tests::Ring::new(&[("s22", 1)]));
         d.look_for_peers();
         let mut n = 0;
         while d.ask_peers.is_some() {
