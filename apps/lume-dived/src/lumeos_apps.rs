@@ -613,7 +613,8 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
             return Say::Never(KEEPS_THE_TEXT);
         }
     }
-    if app == App::Editor && !changes_all(asked) {
+    // Also when all of a text may be changed: here nobody knows which one that would be, nor what is selected.
+    if app == App::Editor {
         let asks = before.leaves.as_deref() == Some(title);
         let mut keyboard = before.keyboard();
         for op in ops {
@@ -1607,16 +1608,16 @@ mod tests {
     #[test]
     fn after_a_plus_a_text_goes_only_in_a_tab_with_nothing_in_it() {
         // Each batch with the title of the window when it is looked at.
-        let run = |batches: &[(&str, &str, &[DiveInputOp])]| {
+        let run_for = |asked: &str, batches: &[(&str, &str, &[DiveInputOp])]| {
             let mut before = Typed { window: "1".into(), ..Typed::default() };
             let mut sent = String::new();
             for (title, said, ops) in batches {
                 let front = WmWindow { id: "1".into(), title: (*title).into(), ..WmWindow::default() };
                 before = before.during(7).pointing_at(said);
-                if let Say::Never(why) = super::judge(App::Editor, title, "abre uma aba e escreve oi", said, &before, ops) {
+                if let Say::Never(why) = super::judge(App::Editor, title, asked, said, &before, ops) {
                     return Err(why);
                 }
-                let kept = keeps(title, true, ops.to_vec(), "abre uma aba e escreve oi", &before);
+                let kept = keeps(title, true, ops.to_vec(), asked, &before);
                 before = before.in_the_editor(&front, &kept, 7);
                 sent.extend(kept.iter().map(|op| match op {
                     DiveInputOp::PointerClick { .. } => 'c',
@@ -1626,7 +1627,16 @@ mod tests {
             }
             Ok(sent)
         };
+        let run = |batches: &[(&str, &str, &[DiveInputOp])]| run_for("abre uma aba e escreve oi", batches);
         let (on, oi) = ([press(LEFT, 1)], [text("oi")]);
+        // Nor when the request is for a whole text: the one of the other file is still selected.
+        let copy = [keys("ctrl+a")];
+        for asked in ["copia tudo, abre uma aba nova e traduz o texto", "apaga tudo"] {
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "+", &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{asked}");
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "mais opções", &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{asked}");
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "+", &on), ("Untitled", "", &oi)]).unwrap(), "xcx", "{asked}");
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "", &oi)]).unwrap(), "xx", "{asked}");
+        }
         for plus in ["+", "o botão +", "ícone de +", "plus"] {
             assert_eq!(run(&[(NOTES, plus, &on), ("Untitled", "", &oi)]).unwrap(), "c-x", "{plus}");
             // What is written after that is in the text, whatever the mark says by then.
