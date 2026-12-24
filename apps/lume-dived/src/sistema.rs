@@ -45,6 +45,8 @@ pub(crate) const ATOS: &[(&str, &str)] = &[
     (r#"sys bluetooth "JBL" ligar"#, "conecta ou desconecta um aparelho pareado; sem o nome, liga ou desliga o Bluetooth: sys bluetooth ligar"),
     ("sys naoperturbe ligar", "liga ou desliga o não perturbe"),
     ("sys tema escuro", "tema escuro ou claro"),
+    (r#"sys instalar "GIMP""#, "instala um app; a senha, se precisar, o usuário digita na janela do sistema, e nunca você"),
+    (r#"sys desinstalar "GIMP""#, "tira um app instalado"),
     ("sys brilho 40", "brilho em %, ou +10 e -10 a partir do que está; com mais um campo, só nesse monitor: sys brilho 40 DP-1"),
 ];
 
@@ -91,7 +93,7 @@ impl Ato {
         let (most, ato) = match nome.as_str() {
             "abrir" | "mover" => (2, Self { alvo: first, valor: second, ..Self::default() }),
             "energia" | "som" | "naoperturbe" | "tema" => (1, Self { valor: first, ..Self::default() }),
-            "saida" | "fone" | "wifi" => (1, Self { alvo: first, ..Self::default() }),
+            "saida" | "fone" | "wifi" | "instalar" | "desinstalar" => (1, Self { alvo: first, ..Self::default() }),
             "celular" | "bluetooth" => (2, Self { alvo: first, valor: second, ..Self::default() }),
             "monitor" => (2, Self { alvo: first, monitor: second, ..Self::default() }),
             "brilho" => (2, Self { valor: first, monitor: second, ..Self::default() }),
@@ -175,6 +177,8 @@ fn is_of_the_system(part: &str, wm: &WmState, apps: &[App]) -> bool {
         () if has(&["wifi", "bluetooth", "perturbe"]) => flips() && !has(&["celular", "tablet"]) && rest.split(' ').count() <= 4,
         () if has(&["tema", "modo"]) && has(&["escuro", "claro"]) => !has(&["site", "app", "pagina"]) && rest.split(' ').count() <= 5,
         () if has(&["fone", "fones", "headset"]) => begins(&["mov", "mand", "pass", "lev", "troc", "conect", "bot", "coloc"]) && has(&["celular", "pc", "computador", "tablet", "notebook"]),
+        () if begins(&["instal"]) => (1..=3).contains(&spoken(rest).split(' ').count()) && !rest.is_empty(),
+        () if begins(&["desinstal"]) => is_an_app(rest),
         () if begins(&["abr", "inici"]) => is_an_app(rest),
         () if begins(&["fech", "encerr", "minimiz", "restaur", "mat"]) => is_a_window(rest),
         () if begins(&["forc"]) => has(&["fechamento", "fechar", "encerrar"]),
@@ -208,6 +212,8 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "bluetooth" => by.bluetooth(ato).await,
         "naoperturbe" => by.quiet(&ato.valor).await,
         "tema" => by.theme(&ato.valor).await,
+        "instalar" => by.install(&ato.alvo).await,
+        "desinstalar" => by.uninstall(&ato.alvo).await,
         "brilho" => by.brightness(ato).await,
         _ => Err(format!("não conheço o ato «{}»", ato.nome)),
     }
@@ -263,9 +269,31 @@ struct Family(Option<Pid>);
 
 impl Drop for Family {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
+        if let Some(pid) = self.0.filter(|pid| !out_of_reach(*pid)) {
             let _ = kill_process_group(pid, Signal::KILL);
         }
+    }
+}
+
+/// Whether a signal of the Dive does nothing to this process: it runs as root by now, as pacman does once the password was
+/// typed. Before that the window that asks for it goes with the program.
+fn out_of_reach(pid: Pid) -> bool {
+    #[cfg(test)]
+    if tests::AS_ROOT.lock().unwrap().contains(&pid.as_raw_nonzero().get()) {
+        return true;
+    }
+    matches!(test_kill_process(pid), Err(rustix::io::Errno::PERM))
+}
+
+/// What was started for a request and is not to be stopped halfway, if there is such a thing now.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GoesOn(Option<(Pid, String)>);
+
+impl GoesOn {
+    /// What the user reads when the request is stopped meanwhile: nothing of the Dive goes on, and this does.
+    pub(crate) fn told(&self) -> Option<String> {
+        let (_, what) = self.0.as_ref().filter(|(pid, _)| out_of_reach(*pid))?;
+        Some(format!("Parei o pedido, mas {what} continua: não dá para parar no meio."))
     }
 }
 
@@ -295,6 +323,11 @@ struct Hands<'a> {
 impl Hands<'_> {
     /// Runs a program to its end, for no longer than `limit`.
     async fn run(self, bin: &str, args: &[&str], limit: Duration) -> Result<Ran, String> {
+        self.run_as(bin, args, limit, None).await
+    }
+
+    /// The same. `what` it does, "a instalação de gimp", when it is not to be stopped halfway.
+    async fn run_as(self, bin: &str, args: &[&str], limit: Duration, what: Option<&str>) -> Result<Ran, String> {
         let known = place().programs.map_or_else(|| bin.to_string(), |dir| dir.join(bin).to_string_lossy().into_owned());
         if !(if known.contains('/') { Path::new(&known).is_file() } else { daemon::command_exists(&known) }) {
             return Err(format!("o programa «{bin}» não está instalado"));
@@ -308,42 +341,44 @@ impl Hands<'_> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+            // Its end is for `Family`, which has all of them.
+            .process_group(0);
         let admitted = Brake::admit(self.shared, &Action::Program).await?;
         let mut child = admitted.clear().await?.start(&mut cmd)?;
         let mut family = Family(child.id().and_then(|pid| Pid::from_raw(pid as i32)));
-        daemon::delivered();
-        self.shared.lock().await.went_out();
+        // Read to the end by themselves, whatever becomes of the request: a program that goes on would die of a pipe that nobody reads.
         let (said, complained) = (Arc::default(), Arc::default());
-        let out = child.stdout.take().map(|out| read_into(out, Arc::clone(&said)));
-        let err = child.stderr.take().map(|err| read_into(err, Arc::clone(&complained)));
+        let out = child.stdout.take().map(|out| tokio::spawn(read_into(out, Arc::clone(&said))));
+        let err = child.stderr.take().map(|err| tokio::spawn(read_into(err, Arc::clone(&complained))));
+        daemon::delivered();
+        {
+            let mut st = self.shared.lock().await;
+            st.went_out();
+            st.goes_on = GoesOn(family.0.zip(what.map(str::to_string)));
+        }
         let status = {
-            let reads = async {
-                tokio::join!(async { if let Some(out) = out { out.await } }, async { if let Some(err) = err { err.await } });
-            };
-            tokio::pin!(reads);
             let ends = async {
-                let mut read = false;
-                let status = loop {
-                    tokio::select! {
-                        status = child.wait() => break status,
-                        () = &mut reads, if !read => read = true,
+                let status = child.wait().await;
+                // Something that it left running may hold them open for good.
+                let reads = async {
+                    for read in [out, err].into_iter().flatten() {
+                        let _ = read.await;
                     }
                 };
-                if !read {
-                    // Something that it left running may hold them open for good.
-                    let _ = tokio::time::timeout(Duration::from_millis(200), &mut reads).await;
-                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), reads).await;
                 status
             };
             tokio::select! {
                 biased;
                 () = halted(self.shared, self.epoch) => return Err(STOPPED.into()),
-                ended = tokio::time::timeout(limit, ends) => ended.map_err(|_| format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()))?,
+                ended = tokio::time::timeout(limit, ends) => ended.map_err(|_| match (what, family.0) {
+                    (Some(what), Some(pid)) if out_of_reach(pid) => format!("{what} ainda não terminou, e continua: não dá para parar no meio"),
+                    _ => format!("«{}» não terminou em {} s, e foi encerrado", short(bin), limit.as_secs_f32().ceil()),
+                })?,
             }
         };
         family.0 = None;
+        self.shared.lock().await.goes_on = GoesOn::default();
         let status = status.map_err(|err| err.to_string())?;
         let text = |bytes: Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
         Ok(Ran { ok: status.success(), said: text(said), complained: text(complained) })
@@ -501,7 +536,11 @@ impl Hands<'_> {
 
     /// Runs what changes something, and `Err` with what it complained of when it did not go well.
     async fn does(self, bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
-        let ran = self.run(bin, args, limit).await?;
+        self.does_as(bin, args, limit, None).await
+    }
+
+    async fn does_as(self, bin: &str, args: &[&str], limit: Duration, what: Option<&str>) -> Result<String, String> {
+        let ran = self.run_as(bin, args, limit, what).await?;
         if ran.ok { Ok(ran.said) } else { Err(complaint(&ran).unwrap_or_else(|| format!("«{}» falhou sem dizer por quê", short(bin)))) }
     }
 
@@ -686,6 +725,79 @@ impl Hands<'_> {
         if now.trim() == mode { Ok(format!("tema {name}")) } else { Err(format!("o tema não mudou{}", because(did.err()))) }
     }
 
+    async fn install(self, said: &str) -> Result<String, String> {
+        let name = said.trim();
+        if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
+            return Err("faltou dizer o que instalar".into());
+        }
+        // A page may tell the model to.
+        if !begins_a_word(&self.shared.lock().await.asked, &["instal", "baix", "download"]) {
+            return Err("só instalo um app quando você pede para instalar".into());
+        }
+        // "GIMP" is "gimp" there, and "Visual Studio" may be "visual-studio".
+        let plain = normalize_pt(name);
+        for package in [name.to_lowercase(), plain.replace(' ', "-"), plain.replace(' ', "")] {
+            if !is_a_package(&package) {
+                continue;
+            }
+            if self.run("pacman", &["-Q", &package], QUICK).await.is_ok_and(|ran| ran.ok) {
+                return Ok(format!("{package} já estava instalado"));
+            }
+            if self.run("pacman", &["-Si", &package], Duration::from_secs(5)).await.is_ok_and(|ran| ran.ok) {
+                let did = self.does_as("pkexec", &["pacman", "-S", "--needed", "--noconfirm", &package], LONG, Some(&format!("a instalação de {package}"))).await;
+                let there = self.run("pacman", &["-Q", &package], QUICK).await?;
+                return if there.ok { Ok(format!("instalou {}", there.said.trim())) } else { Err(format!("{package} não foi instalado{}", because(did.err()))) };
+            }
+        }
+        let found = self.does("flatpak", &["search", "--columns=application,name", name], Duration::from_secs(30)).await.unwrap_or_default();
+        let found: Vec<(&str, &str)> = found.lines().filter_map(|line| line.split_once('\t')).map(|(id, name)| (id.trim(), name.trim())).filter(|(id, _)| id.contains('.') && is_a_package(id)).collect();
+        let exact: Vec<&(&str, &str)> = found.iter().filter(|(id, shown)| normalize_pt(shown) == plain || id.eq_ignore_ascii_case(name)).collect();
+        let (id, shown) = match (&exact[..], &found[..]) {
+            ([one], _) => **one,
+            ([], [one]) => *one,
+            (_, []) => return Err(format!("não achei «{said}» para instalar, nem no pacman nem no flatpak")),
+            (exact, all) => {
+                let some: Vec<String> = if exact.is_empty() { all.iter().collect() } else { exact.to_vec() }.iter().take(5).map(|(id, shown)| format!("{shown} ({id})")).collect();
+                return Err(format!("há mais de um «{said}», e não escolhi: {}", some.join("; ")));
+            }
+        };
+        let did = self.does("flatpak", &["install", "-y", "--noninteractive", id], LONG).await;
+        if self.run("flatpak", &["info", id], QUICK).await?.ok { Ok(format!("instalou {shown} ({id})")) } else { Err(format!("{shown} não foi instalado{}", because(did.err()))) }
+    }
+
+    async fn uninstall(self, said: &str) -> Result<String, String> {
+        let mut found = best(said, all_apps().await)?;
+        let app = found.remove(0);
+        // Taken away is more than opened: only the one that is meant for sure.
+        if app.fits(&spoken(said)) < IN_THE_NAME || !found.is_empty() {
+            let some: Vec<String> = std::iter::once(app).chain(found).map(|app| app.name).collect();
+            return Err(format!("não tenho certeza de qual é «{said}», e não tirei nada. Pode ser: {}", some.join("; ")));
+        }
+        if !names_to_remove(&self.shared.lock().await.asked, &app) {
+            return Err(format!("o seu pedido não diz para desinstalar {}, e não tirei nada", app.name));
+        }
+        let file = app.file.to_string_lossy().into_owned();
+        if file.contains("/flatpak/") {
+            let id = app.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let did = self.does("flatpak", &["uninstall", "-y", "--noninteractive", &id], LONG).await;
+            return if self.run("flatpak", &["info", &id], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {}", app.name)) };
+        }
+        let owner = self.run("pacman", &["-Qoq", &file], QUICK).await?;
+        let package = owner.said.trim().to_string();
+        if !owner.ok || !is_a_package(&package) {
+            return Err(format!("{} não veio do pacman nem do flatpak, e não sei como tirar", app.name));
+        }
+        if package.starts_with("lumeos") {
+            return Err(format!("{} faz parte do LumeOS: tirar o pacote {package} levaria o resto junto", app.name));
+        }
+        // One package may have many apps: whoever takes Writer away takes all of LibreOffice.
+        let files = self.run("pacman", &["-Qlq", &package], QUICK).await?.said;
+        let with_it: Vec<String> = all_apps().await.into_iter().filter(|other| other.file != app.file && files.lines().any(|file| Path::new(file) == other.file)).map(|other| other.name).collect();
+        let with_it = if with_it.is_empty() { String::new() } else { format!("; saíram junto: {}", with_it.join("; ")) };
+        let did = self.does_as("pkexec", &["pacman", "-R", "--noconfirm", &package], LONG, Some(&format!("a remoção de {package}"))).await;
+        if self.run("pacman", &["-Q", &package], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {} (pacote {package}){with_it}", app.name)) }
+    }
+
     async fn open(self, ato: &Ato) -> Result<String, String> {
         let (said, mut with) = (ato.alvo.as_str(), ato.valor.as_str());
         let (bin, args, name, also) = if let Some(address) = [said, with].into_iter().find(|text| is_address(text)).filter(|_| said.is_empty() || is_address(said)) {
@@ -794,6 +906,9 @@ fn output_of(wm: &WmState, window: &WmWindow, said: &str) -> Result<String, Stri
 
 /// For what only reads or flips something.
 const QUICK: Duration = Duration::from_secs(4);
+/// For a download, and for the password that the user types in the window of the system.
+const LONG: Duration = Duration::from_secs(15 * 60);
+
 /// The last thing that a program wrote of what went wrong.
 fn complaint(ran: &Ran) -> Option<String> {
     let line = [&ran.complained, &ran.said].into_iter().find_map(|text| text.lines().rev().map(str::trim).find(|line| !line.is_empty()))?;
@@ -810,6 +925,11 @@ fn on_or_off(said: &str) -> Option<bool> {
         "desligar" | "desliga" | "desligue" | "desligado" | "desligados" | "desativar" | "desativado" | "desconectar" | "desconecta" | "off" | "nao" | "false" => Some(false),
         _ => None,
     }
+}
+
+/// Whether `name` can be one of pacman, and nothing that it would read as an option or a file.
+fn is_a_package(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@'))
 }
 
 /// What the user reads of a brightness, `now` as it was read after the act.
@@ -935,6 +1055,18 @@ fn asks_to_kill(asked: &str) -> bool {
     says(&["mata", "mate", "matar", "kill"]) || begins(&["forc"]) && begins(&["fech", "encerr", "finaliz"])
 }
 
+fn begins_a_word(asked: &str, with: &[&str]) -> bool {
+    normalize_pt(asked).split(' ').any(|word| with.iter().any(|begins| word.starts_with(begins)))
+}
+
+/// Whether the user asked, in their own words, that this app is taken away.
+fn names_to_remove(asked: &str, app: &App) -> bool {
+    let plain = normalize_pt(asked);
+    let words: Vec<&str> = plain.split(' ').collect();
+    let named = (1..=4).flat_map(|n| words.windows(n)).map(|some| some.join(" ")).any(|some| some.len() > 2 && app.fits(&some) >= IN_THE_NAME);
+    named && !spares_one(asked) && begins_a_word(asked, &["desinstal", "remov", "tir", "apag", "exclu", "delet", "uninstall"])
+}
+
 /// "Mata tudo menos o Firefox": what is to stay could be read as what is to go.
 fn spares_one(asked: &str) -> bool {
     normalize_pt(asked).split(' ').any(|word| matches!(word, "menos" | "exceto" | "sem" | "nao" | "fora" | "salvo" | "tirando" | "except" | "not" | "but"))
@@ -1058,6 +1190,7 @@ struct App {
     keywords: Vec<String>,
     exec: String,
     terminal: bool,
+    file: PathBuf,
 }
 
 impl App {
@@ -1141,7 +1274,7 @@ fn apps_in(folders: &[PathBuf], is_there: &dyn Fn(&str) -> bool) -> Vec<App> {
                     if seen.insert(id.clone())
                         && let Ok(text) = std::fs::read_to_string(&path)
                     {
-                        found.extend(app_in(id, &text, is_there));
+                        found.extend(app_in(id, &text, is_there).map(|app| App { file: path, ..app }));
                     }
                 }
             }
@@ -1178,6 +1311,7 @@ fn app_in(id: String, text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<App
         keywords: plain(said("Keywords").into_iter().flat_map(|all| all.split(';')).collect()),
         exec: exec.to_string(),
         terminal: is("Terminal"),
+        file: PathBuf::new(),
         id,
     })
 }
@@ -1252,6 +1386,10 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// The processes that count as those of root: no test has one.
+    pub(super) static AS_ROOT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
     use crate::daemon::tests::{acting, asked_to_act, fake_comp, fake_comp_showing, window};
 
     fn app(id: &str, name: &str, exec: &str) -> App {
@@ -1418,10 +1556,12 @@ mod tests {
             "aumenta o volume",
             "desliga o wifi",
             "ativa o modo escuro",
+            "instala o GIMP",
+            "desinstala o Telegram",
         ] {
             assert!(serves(yes), "{yes}");
         }
-        for no in ["abre o Telegram e manda oi pra Ana", "abre o email da Ana", "fecha a aba do YouTube", "clica em Fechar", "abre o primeiro link", "desenha uma casa", "move o quadrado para a direita", "mostra o que tem no Telegram", "manda a foto para a Ana", "aumenta o volume do video", "liga para a Ana", ""] {
+        for no in ["abre o Telegram e manda oi pra Ana", "abre o email da Ana", "fecha a aba do YouTube", "clica em Fechar", "abre o primeiro link", "desenha uma casa", "move o quadrado para a direita", "mostra o que tem no Telegram", "manda a foto para a Ana", "aumenta o volume do video", "desinstala o plugin", "instala", "liga para a Ana", ""] {
             assert!(!serves(no), "{no}");
         }
         assert_eq!(in_one_line(&["brilho agora 40%".into(), "«Ana» fechou".into()]), "Brilho agora 40%. «Ana» fechou");
@@ -1721,6 +1861,9 @@ mod tests {
         let dir = system(name, &logged.iter().map(|(bin, does)| (*bin, does.as_str())).collect::<Vec<_>>());
         let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
         let shared = acting(&sock);
+        if let ["instalar", what] = of {
+            shared.lock().await.asked = format!("instala o {what}");
+        }
         let done = now(&shared, of).await;
         (done, std::fs::read_to_string(dir.join("asked")).unwrap_or_default())
     }
@@ -1773,5 +1916,77 @@ mod tests {
         let theme = "case $1 in status) cat t;; *) echo $1 > t;; esac";
         assert_eq!(on("theme", &[("toggle-theme", theme)], &["tema", "escuro"]).await.0, ok("tema escuro"));
         assert_eq!(on("dnd", &[("lume-bar", "")], &["naoperturbe", "ligar"]).await, (ok("mandei ligar o não perturbe; a barra não diz como ficou"), "lume-bar msg dnd true\n".into()));
+    }
+
+    #[tokio::test]
+    async fn an_app_comes_and_goes_and_is_looked_for_again() {
+        let pacman = "case $1 in -Q) [ \"$(cat has 2>/dev/null)\" = $2 ] && echo $2 1.0;; -Si) [ $2 = gimp ];; -Qoq) [ -e mine ] && cat mine;; -Qlq) echo $PWD/apps/gimp.desktop; echo $PWD/apps/draw.desktop;; esac";
+        let root = "case $2 in -S) echo $5 > has;; -R) rm has;; esac";
+        let flat = "case $1 in search) printf 'org.a.Foto\\tFoto\\norg.b.Foto\\tFoto Pro\\norg.c.Nota\\tFoto Nota\\n';; install) echo $4 > flat;; info) [ \"$(cat flat 2>/dev/null)\" = $2 ];; esac";
+        let (done, asked) = on("install", &[("pacman", pacman), ("pkexec", root)], &["instalar", "GIMP"]).await;
+        assert_eq!(done, ok("instalou gimp 1.0"));
+        assert!(asked.contains("pkexec pacman -S --needed --noconfirm gimp\n"), "{asked}");
+        assert_eq!(on("install-flat", &[("pacman", pacman), ("flatpak", flat)], &["instalar", "foto"]).await.0, ok("instalou Foto (org.a.Foto)"));
+        let (many, asked) = on("install-many", &[("pacman", pacman), ("flatpak", flat)], &["instalar", "fotos"]).await;
+        assert!(many.unwrap_err().contains("não escolhi: Foto (org.a.Foto); Foto Pro") && !asked.contains("flatpak install"), "{asked}");
+        // The user closed the window that asks for the password.
+        let closed = "echo 'Error executing command as another user: Request dismissed' >&2; exit 126";
+        assert_eq!(on("install-no", &[("pacman", pacman), ("pkexec", closed)], &["instalar", "gimp"]).await.0, no("gimp não foi instalado (Error executing command as another user: Request dismissed)"));
+        assert!(on("install-option", &[("pacman", pacman)], &["instalar", "--root=/x"]).await.0.is_err());
+
+        for (name, package, says) in [("remove", "gimp", ok("desinstalou GIMP (pacote gimp); saíram junto: Desenho")), ("remove-ours", "lumeos-desktop", no("GIMP faz parte do LumeOS: tirar o pacote lumeos-desktop levaria o resto junto"))] {
+            let dir = system(name, &[("pacman", pacman), ("pkexec", root)]);
+            std::fs::write(dir.join("mine"), package).unwrap();
+            std::fs::write(dir.join("has"), package).unwrap();
+            // A path that this fake finds: what is there is asked for by the whole of it.
+            std::fs::write(dir.join("apps/gimp.desktop"), "[Desktop Entry]\nType=Application\nName=GIMP\nExec=/bin/sh\n").unwrap();
+            std::fs::write(dir.join("apps/draw.desktop"), "[Desktop Entry]\nType=Application\nName=Desenho\nExec=/bin/sh\n").unwrap();
+            let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
+            let shared = acting(&sock);
+            for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP"] {
+                shared.lock().await.asked = asked.into();
+                assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, no("o seu pedido não diz para desinstalar GIMP, e não tirei nada"), "{asked}");
+                assert!(now(&shared, &["instalar", "gimp"]).await.is_err(), "{asked}");
+            }
+            assert!(!std::fs::read_to_string(dir.join("asked")).unwrap_or_default().contains("pkexec"));
+            shared.lock().await.asked = "desinstala o Gimp, por favor".into();
+            assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, says);
+        }
+    }
+
+    /// Esc does not reach what runs as root. It goes on to its end, whatever it writes, and the user reads that.
+    #[tokio::test]
+    async fn what_cannot_be_stopped_halfway_is_not_told_as_stopped() {
+        // More than a pipe holds, once the request is over.
+        let dir = system("goes-on", &[("pkexec", "echo $$ > own; while [ ! -e go ]; do sleep 0.02; done; i=0; while [ $i -lt 9000 ]; do echo 0123456789012345 || exit 1; i=$((i+1)); done; echo > whole")]);
+        let (sock, _) = fake_comp("sistema-goes-on", "ok");
+        let shared = acting(&sock);
+        let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+        let by = Hands { shared: &shared, epoch };
+        let stops = async {
+            let pid = loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if let Some(pid) = std::fs::read_to_string(dir.join("own")).ok().and_then(|pid| pid.trim().parse::<i32>().ok()) {
+                    break pid;
+                }
+            };
+            // The window that asks for the password is still there: that one goes, and nothing goes on.
+            assert_eq!(shared.lock().await.goes_on.told(), None);
+            AS_ROOT.lock().unwrap().push(pid);
+            let mut st = shared.lock().await;
+            st.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, Some("Parei.".into()));
+            st.status.last_message.clone()
+        };
+        let (ended, told) = tokio::join!(in_task(epoch, by.run_as("pkexec", &[], Duration::from_secs(60), Some("a instalação de gimp"))), stops);
+        assert_eq!(ended.unwrap_err(), STOPPED);
+        assert_eq!(told.as_deref(), Some("Parei o pedido, mas a instalação de gimp continua: não dá para parar no meio."));
+        std::fs::write(dir.join("go"), "").unwrap();
+        for _ in 0..500 {
+            if dir.join("whole").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dir.join("whole").exists(), "it died halfway");
     }
 }
