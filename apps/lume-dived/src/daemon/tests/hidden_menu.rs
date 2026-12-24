@@ -159,34 +159,43 @@ fn a_click() -> Vec<DiveInputOp> {
 async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
     let (open, none) = (|| Some(with_popup(Some(Some("1")))), || Some(with_popup(Some(None))));
     let escape = || press(&["Escape"]);
-    // the screen at each question, what goes out, how each ends, and how often lume-comp is asked
-    for (name, screens, steps, ends, asked) in [
-        ("closes", vec![open(), open(), open(), none()], vec![escape(), a_click()], vec![true, true], 4),
-        ("text", vec![open(), open(), none()], vec![escape(), vec![DiveInputOp::TypeText { text: "oi".into() }]], vec![true, true], 3),
-        ("over-another", vec![open(), Some(with_popup(Some(Some("2")))), none()], vec![escape(), a_click()], vec![true, true], 3),
-        ("hover", vec![open(), open(), none()], vec![escape(), vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }]], vec![true, true], 3),
+    let hover = || vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }];
+    let text = || vec![DiveInputOp::TypeText { text: "oi".into() }];
+    // Each input looks before the controls are taken, for what is under it, and right before it goes out; a mere move has nothing under
+    // it, and looks twice. While the menu is there the first look is repeated.
+    let first = |of: fn() -> Option<WmState>, then: Vec<Option<WmState>>| [vec![of(), of(), of()], then].concat();
+    // the screen at each question, and the last one from there on; what goes out, and how often lume-comp is asked
+    for (name, screens, steps, asked) in [
+        ("closes", first(open, vec![open(), open(), none()]), vec![escape(), a_click()], 3 + 2 + 3),
+        ("text", first(open, vec![open(), none()]), vec![escape(), text()], 3 + 1 + 3),
+        ("over-another", first(open, vec![Some(with_popup(Some(Some("2")))), none()]), vec![escape(), a_click()], 3 + 1 + 3),
+        ("hover", first(open, vec![open(), none()]), vec![escape(), hover()], 3 + 1 + 2),
         // nobody waits for nothing
-        ("no-menu", vec![none()], vec![escape(), a_click()], vec![true, true], 2),
-        ("untold", vec![Some(with_popup(None))], vec![escape(), a_click()], vec![true, true], 2),
+        ("no-menu", vec![none()], vec![escape(), a_click()], 3 + 3),
+        ("untold", vec![Some(with_popup(None))], vec![escape(), a_click()], 3 + 3),
         // a menu that leaves the keyboard to its window (Chrome): what comes next goes there as ever
-        ("keeps-the-keyboard", vec![Some(WmState { popup_window: Some(Some("1".into())), ..with_popup(Some(None)) })], vec![escape(), press(&["Down"])], vec![true, true], 2),
-        ("no-escape", vec![open()], vec![vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }], a_click()], vec![true, true], 2),
+        ("keeps-the-keyboard", vec![Some(WmState { popup_window: Some(Some("1".into())), ..with_popup(Some(None)) })], vec![escape(), press(&["Down"])], 3 + 3),
+        ("no-escape", vec![open()], vec![hover(), a_click()], 2 + 3),
         // the menu that opens after an Escape that found none is not one that it did not close
-        ("opened-later", vec![none(), open()], vec![escape(), a_click()], vec![true, true], 2),
+        ("opened-later", first(none, vec![open()]), vec![escape(), a_click()], 3 + 3),
         // the text has nowhere to go until the window has the keyboard back
-        ("between", vec![open(), open(), Some(between()), none()], vec![escape(), vec![DiveInputOp::TypeText { text: "oi".into() }]], vec![true, true], 4),
-        ("escape-again", vec![open()], vec![escape(), escape()], vec![true, true], 2),
+        ("between", first(open, vec![open(), Some(between()), none()]), vec![escape(), text()], 3 + 2 + 3),
+        ("escape-again", vec![open()], vec![escape(), escape()], 3 + 3),
         // once it is gone, the menu that a click opens is another one
-        ("another-menu", vec![open(), none(), open()], vec![escape(), a_click(), a_click()], vec![true, true, true], 3),
+        ("another-menu", first(open, vec![none(), none(), none(), open()]), vec![escape(), a_click(), a_click()], 3 + 3 + 3),
     ] {
         let (sock, seen) = fake_comp_showing(&format!("escape-{name}"), "ok", screens);
         let shared = acting(&sock);
         let mut ended = Vec::new();
         for step in &steps {
-            ended.push(soon(dispatch_to(&shared, step, &pin(step))).await.is_ok());
+            // a key goes out only where it is known that no control has the keyboard
+            let key = matches!(step[..], [DiveInputOp::KeyCombo { .. }]);
+            describe_screen(key.then(|| screen(vec![element("Ver detalhes", 20.0, 80.0, false)])));
+            ended.push(soon(dispatch_to(&shared, step, &pin(step))).await);
         }
-        assert_eq!((ended, snapshots(&seen)), (ends, asked), "{name}");
-        assert_eq!(inputs(&seen), steps.len(), "{name}");
+        describe_screen(None);
+        assert!(ended.iter().all(Result::is_ok), "{name}: {ended:?}");
+        assert_eq!((snapshots(&seen), inputs(&seen)), (asked, steps.len()), "{name}");
     }
 }
 
