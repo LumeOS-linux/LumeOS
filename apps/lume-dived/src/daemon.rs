@@ -125,7 +125,7 @@ pub(crate) struct SharedState {
     pub(crate) a11y_asked: Option<crate::a11y::Asked>,
     /// Since when it is on, in ticks of the machine.
     pub(crate) a11y_since: Option<u64>,
-    /// See `a11y::came_too_early`.
+    /// See `a11y::finds_blind`.
     pub(crate) a11y_blind: crate::a11y::Blinds,
     /// Where it stands that the user stopped the programs outside: see `shut_outside`.
     esc_mark: PathBuf,

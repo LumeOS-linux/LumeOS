@@ -214,7 +214,8 @@ pub fn own_exe() -> Option<PathBuf> {
     exe_of(std::process::id())
 }
 
-fn exe_of(pid: u32) -> Option<PathBuf> {
+/// The program that a process runs, also after an update replaced it on disk.
+pub fn exe_of(pid: u32) -> Option<PathBuf> {
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let path = exe.to_str()?;
     Some(Path::new(path.strip_suffix(" (deleted)").unwrap_or(path)).to_path_buf())
