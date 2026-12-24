@@ -9,7 +9,7 @@ Exits 1 when one of them is back.
 """
 import argparse, http.server, json, pathlib, shutil, subprocess, sys, threading, time
 
-import places, run as lab
+import out_of_use, places, run as lab
 
 PAGES = {
     "/": """<title>Start</title><a href="/slow">Catalogo</a><br><br>
@@ -68,6 +68,7 @@ def inside(comp, dived):
 
 
 def main():
+    out_of_use.refuse("steps.py", "client", "off", "place")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--comp", default=str(lab.HOME / ".local/bin/lume-comp"))
     ap.add_argument("--dived", default=str(lab.HOME / ".local/bin/lume-dived"))

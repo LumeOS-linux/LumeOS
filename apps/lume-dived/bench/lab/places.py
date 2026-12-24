@@ -10,7 +10,7 @@ no paid API. Exits 1 when anything lands in the wrong place.
 """
 import argparse, concurrent.futures as cf, json, pathlib, shutil, socket, subprocess, sys, time
 
-import run as lab
+import out_of_use, run as lab
 
 DESKTOPS = [f"{b}@{s}" for b in ("firefox", "chrome", "electron") for s in ("1.0", "1.5")]
 STEPS = [
@@ -72,6 +72,7 @@ def outside(name, comp, dived):
 
 
 def main():
+    out_of_use.refuse("places.py", "client", "off", "place")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("desktops", nargs="*", metavar="browser@scale", help=", ".join(DESKTOPS))
     ap.add_argument("--comp", default=str(lab.HOME / ".local/bin/lume-comp"))

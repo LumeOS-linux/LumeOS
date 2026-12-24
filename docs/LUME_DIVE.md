@@ -202,7 +202,7 @@ The loop:
 1. **Measure:** `lume-dived --stats 7` (latency percentiles, cost per day, aims by method and app, complaints) and `--trace 3` (step by step).
 2. **Judge:** `lume-dived --review 10` asks what the user meant, whether it was met, the ideal path and the root cause, then ranks the causes.
 3. **Change one thing**, starting with the most frequent cause.
-4. **Gate:** `run.py`, `steps.py`, `places.py` and `scroll.py` in `apps/lume-dived/bench/lab` must pass. A failure seen in real use becomes a new case.
+4. **Gate:** `bench.py` in `apps/lume-dived/bench/lab` must pass. `run.py`, `steps.py`, `places.py` and `scroll.py` were the gate before; they do not fit the Dive of now, refuse to run and say why (`out_of_use.py`). A failure seen in real use becomes a new case.
 
 `lume-dived --scene --check` shows what Dive can click in the focused window without sending input.
 

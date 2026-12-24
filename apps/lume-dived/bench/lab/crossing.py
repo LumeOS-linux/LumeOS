@@ -17,6 +17,7 @@ import argparse, json, os, pathlib, random, shutil, socket, statistics, subproce
 
 import arena as lab
 import jail
+import out_of_use
 import physical
 from cases import LETTERS
 
@@ -178,6 +179,7 @@ def shoot(room, kind, number, wanted, lag, presses):
 
 
 def main():
+    out_of_use.refuse("crossing.py", "client", "place")
     ap = argparse.ArgumentParser()
     ap.add_argument("dived")
     ap.add_argument("--plan", required=True)

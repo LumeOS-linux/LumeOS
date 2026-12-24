@@ -9,7 +9,7 @@ biggest jump between two frames. No voice and no paid API. Exits 1 when a check 
 """
 import argparse, concurrent.futures as cf, json, re, shutil, subprocess, sys, threading, time
 
-import run as lab
+import out_of_use, run as lab
 from places import ask
 
 DESKTOPS = ["firefox@1.5", "chrome@1.5", "electron@1.5"]
@@ -65,6 +65,7 @@ def outside(name, comp, dived):
 
 
 def main():
+    out_of_use.refuse("scroll.py", "client", "off", "place")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("desktops", nargs="*", metavar="browser@scale", help=", ".join(DESKTOPS))
     ap.add_argument("--comp", default=str(lab.HOME / ".local/bin/lume-comp"))

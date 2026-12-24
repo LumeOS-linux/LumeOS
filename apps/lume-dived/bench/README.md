@@ -16,6 +16,9 @@ Gates that run without touching the user's session. Run them before shipping a c
 | Does it cross from one monitor to the other? | `lab/monitors.py` | ~15 s |
 | Which model can point at things? (a study from 2026-12-19, not a gate) | `aim.py capture`, then `aim.py coords elements haiku terra` | ~1 min |
 
+`run.py`, `steps.py`, `places.py`, `scroll.py`, `physical.py` and `crossing.py` refuse to run for now: the Dive takes orders only from its own window, has no voice yet, and has to
+run from where it is installed. `out_of_use.py` says which of these holds for each. What is written of them below is how they worked.
+
 `run.py` calls Eleven Realtime and the Claude CLI with the keys Dive already uses. Keys are read from
 their files and never printed or stored. `aim.py` still needs an OpenAI key, which Dive itself no
 longer uses.

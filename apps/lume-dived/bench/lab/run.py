@@ -20,7 +20,7 @@ Exits 1 when a case misses its effect or a latency budget. Every result is appen
 import argparse, collections, concurrent.futures as cf, contextlib, glob, json, os, pathlib, re, shutil
 import signal, socket, subprocess, sys, tempfile, time, urllib.request
 
-import room
+import out_of_use, room
 
 HERE = pathlib.Path(__file__).resolve().parent
 HOME = pathlib.Path.home()
@@ -383,6 +383,7 @@ def outside(name, comp, dived):
 
 
 def main():
+    out_of_use.refuse("run.py", "voice", "off", "place")
     if not os.uname().nodename.startswith("lumeos-"):
         sys.exit("refused: only on a test VM")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

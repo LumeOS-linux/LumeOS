@@ -12,6 +12,7 @@ import argparse, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, t
 import arena as lab
 import jail
 import bench
+import out_of_use
 from cases import CASES, Case, PAGES, click, stopped, type_
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -186,6 +187,7 @@ def once(name, dived):
 
 
 def main():
+    out_of_use.refuse("physical.py", "client", "place")
     global a
     ap = argparse.ArgumentParser()
     ap.add_argument("dived")
