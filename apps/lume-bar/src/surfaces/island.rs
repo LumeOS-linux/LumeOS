@@ -1495,8 +1495,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             if let Some(w) = pill_w {
                 morph.back_to_width(w);
             }
-            if let Some(dx) = glass::bar_pill_dx().filter(|_| self.coat.live) {
-                morph.back_to_place(dx.clamp(-160.0, 160.0));
+            let pill_dx = glass::bar_pill_dx().filter(|_| self.coat.live).map(|dx| dx.clamp(-160.0, 160.0));
+            if let Some(dx) = pill_dx {
+                morph.back_to_place(dx);
             }
             let told = morph.advance(*now, open.height);
             self.morph.set(morph);
@@ -1528,6 +1529,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             // it is the bar's.
             if self.coat.glass && morph.is_closed() {
                 let same = if self.coat.live { pill_w.is_none_or(|w| morph.stays_the_pill(w)) } else { morph.shape(open.height).h < 16.0 };
+                if let Some(dx) = pill_dx.filter(|_| same) {
+                    morph.stays_in_place(dx);
+                }
                 self.morph.set(morph);
                 if !same {
                     glass::opened();
@@ -1609,10 +1613,10 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let bounds = self.capsule(open, &shape);
         // What of the pill is still this window's, once back in it.
         let share = if self.coat.glass && morph.is_closed() { glass::island_share() } else { 1.0 };
-        // On its way back it says what the bar's pill does, or nothing: a tab
-        // the wheel chose or an activity is the bar's to say, and two texts are
-        // not to be read one over the other. The same clock a second behind is
-        // no other text: gone for a frame, it would blink.
+        // On its way back it says what the bar's pill does, or nothing: for a
+        // frame one of the two may not have heard yet of another song, and two
+        // texts are not to be read one over the other. The same clock a second
+        // behind is no other text: gone for a frame, it would blink.
         let said_w = layout.children().nth(1).map_or(0.0, |pill| pill.bounds().width);
         let another = !morph.is_open() && self.coat.live && glass::bar_pill_w().is_some_and(|w| (w - said_w).abs() > morph::ANOTHER);
         let pill_shown = if another { 0.0 } else { pill_shown * glass::ink_part_over(self.coat.bg.a, share) };

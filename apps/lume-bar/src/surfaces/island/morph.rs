@@ -615,6 +615,13 @@ impl Morph {
         same
     }
 
+    /// Back in the pill, that is `dx` right of the middle now: while the bar's
+    /// takes its place, one is over the other.
+    pub(super) fn stays_in_place(&mut self, dx: f32) {
+        self.dx.head(dx);
+        self.dx.land();
+    }
+
     /// Open or on its way there, not back.
     pub(super) fn is_open(&self) -> bool {
         self.stage == Stage::Open
@@ -712,6 +719,7 @@ impl Morph {
         near(&self.w, 0.6)
             && near(&self.h, 0.5)
             && near(&self.y, 0.5)
+            && near(&self.dx, 0.5)
             && self.w.s.vel.abs() < 5.0
             && self.h.s.vel.abs() < 5.0
             && self.p.val() < 0.02
@@ -826,6 +834,40 @@ mod tests {
                 assert_eq!((shape.w, shape.h, shape.dx), (131.0, 30.0, -20.0));
             }
         }
+    }
+
+    /// Something comes beside the pill as the island is all but back in it, or
+    /// once it is: it is where the bar's is on every frame it is told to be back.
+    #[test]
+    fn it_ends_where_the_pill_is_though_it_moves_at_the_last() {
+        let mut morph = Morph::open(PILL, 468.0, 5.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        let mut now = Instant::now();
+        run(&mut morph, &mut now, 60.0);
+        // How long it takes with nothing of the kind.
+        let mut plain = morph;
+        plain.close(PILL);
+        let frames = run(&mut plain, &mut now.clone(), 60.0).len();
+        morph.close(PILL);
+        let mut last = morph.shape(CONTENT).dx;
+        for n in 0.. {
+            assert!(n < 600, "never at rest");
+            if n >= frames - 2 {
+                morph.back_to_place(-20.0);
+            }
+            now += Duration::from_secs_f64(1.0 / 60.0);
+            let told = morph.advance(now, CONTENT);
+            let dx = morph.shape(CONTENT).dx;
+            if told == Some(Told::Collapsed) {
+                assert_eq!(dx, -20.0);
+                assert!((dx - last).abs() < 1.0, "it jumps there from {last}");
+                break;
+            }
+            last = dx;
+        }
+        assert!(morph.is_closed());
+        morph.stays_in_place(14.0);
+        assert!(morph.is_closed() && !morph.is_moving());
+        assert_eq!(morph.shape(CONTENT).dx, 14.0);
     }
 
     /// The frames to rest at `hz`, each `(now, shape, told)`.
