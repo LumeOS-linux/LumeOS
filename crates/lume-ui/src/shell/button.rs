@@ -598,8 +598,8 @@ mod tests {
         let want = [
             (Kind::Neutral, true, ["FFFFFF/0.08", "FFFFFF/0.08", "FFFFFF/0.13", "FFFFFF/0.19", "F4F4F2/1.00"]),
             (Kind::Neutral, false, ["14161E/0.06", "14161E/0.06", "14161E/0.10", "14161E/0.15", "1A1B1E/1.00"]),
-            (Kind::Primary, true, ["ABB1FF/1.00", "ABB1FF/1.00", "B8BDFF/1.00", "ABB1FF/1.00", "14163A/1.00"]),
-            (Kind::Primary, false, ["4149BE/1.00", "4149BE/1.00", "5159C8/1.00", "4149BE/1.00", "FFFFFF/1.00"]),
+            (Kind::Primary, true, ["ABB1FF/1.00", "ABB1FF/1.00", "B2B7FF/1.00", "BABFFF/1.00", "14163A/1.00"]),
+            (Kind::Primary, false, ["4149BE/1.00", "4149BE/1.00", "5159C8/1.00", "353C9C/1.00", "FFFFFF/1.00"]),
             (Kind::Danger, true, ["A8201A/1.00", "A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]),
             (Kind::Danger, false, ["A8201A/1.00", "A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]),
         ];

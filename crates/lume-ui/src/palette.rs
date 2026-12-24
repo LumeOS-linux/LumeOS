@@ -503,6 +503,9 @@ impl Palette {
         };
         // LumeOS's own accent has a pair drawn for it.
         let own = accent == plain(values.accent.get(dark));
+        // What is written on it is read under the pointer and pressed too.
+        let on_accent = written_on(accent, paint(values.control.on_accent));
+        let shade = |strength: f32, drawn: Pair<Paint>| if strength > 0.0 { away_from(on_accent, paint(drawn), strength) } else { paint(drawn) };
         Palette {
             dark,
             accent,
@@ -570,13 +573,13 @@ impl Palette {
                 shadow: paint(values.control.shadow),
                 contact: paint(values.control.contact),
                 accent_top: paint(if own { values.control.own_top } else { values.control.accent_top }),
-                accent_hover: paint(if own { values.control.own_hover } else { values.control.accent_hover }),
-                accent_pressed: paint(values.control.accent_pressed),
+                accent_hover: if own { paint(values.control.own_hover) } else { shade(set.control.accent_lit, values.control.accent_hover) },
+                accent_pressed: shade(set.control.accent_held, values.control.accent_pressed),
                 knob_top: paint(values.control.knob_top),
                 knob_base: paint(values.control.knob_base),
                 line: paint(values.control.line),
                 off_line: paint(values.control.off_line),
-                on_accent: written_on(accent, paint(values.control.on_accent)),
+                on_accent,
                 chosen: paint(values.control.chosen),
                 chosen_line: paint(values.control.chosen_line),
                 danger_solid: paint(values.control.danger_solid),
@@ -1226,6 +1229,13 @@ pub fn on_accent(accent: Color) -> Color {
 /// else what [`on_accent`] says of an accent the user picked.
 fn written_on(accent: Color, ink: Color) -> Color {
     if contrast(ink, accent) >= 4.5 { ink } else { on_accent(accent) }
+}
+
+/// An `accent` fill gone `strength` of the way from the `ink` on it, to black or
+/// to white: that ink reads on it no worse.
+fn away_from(ink: Color, accent: Color, strength: f32) -> Color {
+    let [black, white] = [0.0, 1.0].map(as_light);
+    over(accent, if contrast(ink, black) >= contrast(ink, white) { black } else { white }, strength)
 }
 
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
@@ -1966,6 +1976,40 @@ mod popup_material {
                 }
             }
         }
+    }
+
+    /// In every accent Settings offers, the owner's, the factory's and the ends
+    /// of what may be typed: what is written on it is read under the pointer and
+    /// pressed as it is at rest, and each is told from the one before.
+    #[test]
+    fn in_nevoa_an_accent_fill_goes_away_from_its_ink() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let of = |h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8);
+        let near = |a: Color, b: Color| (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs()) <= 1.01 / 255.0;
+        let picked = [
+            0x0088FF, 0x3E86BE, 0x009688, 0x4CAF50, 0xFF7043, 0xE53935, 0xE91E63, 0x7E57C2, 0x607D8B, 0x006ECE, 0x0000FF, 0x001040, 0xFFD60A,
+            0xF0E0A0, 0x808080, 0xFFFFFF, 0x000000_u32,
+        ];
+        for dark in [false, true] {
+            let own = plain(set.palette.accent.get(dark));
+            for accent in [own].into_iter().chain(picked.map(of)) {
+                let c = Palette::of(&set, dark, accent, 1.0, false).control;
+                let [rest, lit, held] = [accent, c.accent_hover, c.accent_pressed].map(|fill| contrast(c.on_accent, fill));
+                let at = format!("dark {dark}, {accent:?}: {rest:.2}, {lit:.2}, {held:.2}");
+                println!("{at}");
+                // The light theme's own is a tone drawn for it, lighter.
+                let drawn = accent == own && !dark;
+                assert!(if drawn { lit >= READS } else { lit >= rest.min(READS) && lit + 1e-6 >= rest }, "{at}");
+                assert!(held + 1e-6 >= rest, "{at}");
+                // At the very end there is nowhere to go.
+                let end = [Color::BLACK, Color::WHITE].contains(&accent);
+                assert!(end || (lit != rest && held != lit && !near(c.accent_hover, accent) && !near(c.accent_pressed, c.accent_hover)), "{at}");
+            }
+            let c = Palette::of(&set, dark, of(0x006ECE), 1.0, false).control;
+            assert!(near(c.accent_hover, of(0x0065BE)) && near(c.accent_pressed, of(0x005AA9)), "{:?} {:?}", c.accent_hover, c.accent_pressed);
+        }
+        let c = Palette::of(&set, true, plain(set.palette.accent.dark), 1.0, false).control;
+        assert!(near(c.accent_hover, of(0xB2B7FF)) && near(c.accent_pressed, of(0xBABFFF)), "{:?} {:?}", c.accent_hover, c.accent_pressed);
     }
 
     /// In every accent Settings offers, the factory's, the owner's and the ends

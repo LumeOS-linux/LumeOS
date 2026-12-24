@@ -20,6 +20,13 @@ impl Look {
         // No glass here (these windows are the toolkits', and only the
         // compositor may blur): a card lies on a solid page.
         let page = paint(p.window.page);
+        let on_accent = on_accent(set, accent, paint(c.on_accent));
+        // As `lume_ui::palette::away_from`.
+        let shade = |strength: f32, drawn: Pair<Paint>| {
+            let [black, white] = [0.0, 1.0].map(|v| Color::new(v, v, v, 1.0));
+            let end = if contrast(on_accent, black) >= contrast(on_accent, white) { black } else { white };
+            if strength > 0.0 { mix(paint(drawn), end, strength) } else { paint(drawn) }
+        };
         let mut colors = vec![
             ("page", page),
             ("card", atop(paint(p.sheet.card_solid), page)),
@@ -30,9 +37,9 @@ impl Look {
             ("accent", accent),
             ("accent-text", to_read(accent, page, dark)),
             ("accent-top", paint(if own_accent { c.own_top } else { c.accent_top })),
-            ("accent-hover", paint(if own_accent { c.own_hover } else { c.accent_hover })),
-            ("accent-pressed", paint(c.accent_pressed)),
-            ("on-accent", on_accent(set, accent, paint(c.on_accent))),
+            ("accent-hover", if own_accent { paint(c.own_hover) } else { shade(set.control.accent_lit, c.accent_hover) }),
+            ("accent-pressed", shade(set.control.accent_held, c.accent_pressed)),
+            ("on-accent", on_accent),
             ("chosen", paint(c.chosen)),
             ("chosen-line", paint(c.chosen_line)),
             ("top", paint(c.top)),
