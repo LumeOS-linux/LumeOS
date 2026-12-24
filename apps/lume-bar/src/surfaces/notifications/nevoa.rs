@@ -4,6 +4,8 @@
 //! What they say and do is `pill.rs`'s and `notifications.rs`'s, in both
 //! looks, which ask there which of the two to draw.
 
+use std::cell::Cell;
+
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::core::widget::Tree;
@@ -85,7 +87,24 @@ fn most(fits: impl Fn(f32) -> bool) -> f32 {
 /// there. The card's veil and a button's plate add up: where the whole ink does
 /// not read on the two, both are weaker, by as much. Where a button is not told
 /// from its card then, the card gives way to it, and at last the letter does.
+///
+/// Every card with buttons asks it in every draw, all with one look: the last
+/// answer is kept.
 pub fn pointed_with_buttons(look: &Look) -> (Look, Look) {
+    thread_local! {
+        static LAST: Cell<Option<(Look, (Look, Look))>> = const { Cell::new(None) };
+    }
+    match LAST.get() {
+        Some((of, answer)) if of == *look => answer,
+        _ => {
+            let answer = work_out_buttons(look);
+            LAST.set(Some((*look, answer)));
+            answer
+        }
+    }
+}
+
+fn work_out_buttons(look: &Look) -> (Look, Look) {
     /// How far a plain button at rest is from its card.
     const TOLD: f32 = 6.0 / 255.0;
     let c = look.control;
