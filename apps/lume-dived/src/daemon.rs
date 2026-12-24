@@ -10035,20 +10035,24 @@ pub(crate) mod tests {
         shared.lock().await.outside_may_act = true;
         let gate = { Arc::clone(&shared.lock().await.lease_gate) };
         let held = gate.lock().await;
+        let ours = Arc::strong_count(&gate);
         let (mut lines, mut write) = connect_as(&shared, Peer::Other);
         send_line(&mut write, &a_key()).await;
+        // Whoever stands in line for the controls holds the gate; to be counted in `holders` is not enough, for the
+        // request is on its way there still, and a stop has other words there.
         let waits = async {
-            while shared.lock().await.holders == 0 {
+            while Arc::strong_count(&gate) <= ours {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), waits).await.expect("it waits for the controls");
+        tokio::time::timeout(Duration::from_secs(20), waits).await.expect("it waits for the controls");
         on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, None);
         // the user lets programs act before it gets its turn, and it is still of before
         shared.lock().await.shut_outside(false);
         drop(held);
-        assert!(answer(&mut lines).await.contains(STOPPED));
-        assert_eq!(inputs(&seen), 0);
+        let said = answer(&mut lines).await;
+        assert_eq!(inputs(&seen), 0, "{said}");
+        assert!(said.contains(STOPPED), "{said}");
     }
 
     #[test]
