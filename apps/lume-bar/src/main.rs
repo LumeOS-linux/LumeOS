@@ -115,6 +115,8 @@ pub enum Seg {
     Battery,
     ControlCenter,
     Bell,
+    /// Sidecar, Phone Mirroring or Universal Control is on.
+    InUse,
     Wifi,
     Uplink,
     Vpn,
@@ -202,6 +204,7 @@ impl Seg {
             Seg::Battery => "seg-battery",
             Seg::ControlCenter => "seg-cc",
             Seg::Bell => "seg-bell",
+            Seg::InUse => "seg-in-use",
             Seg::Wifi => "seg-wifi",
             Seg::Uplink => "seg-uplink",
             Seg::Vpn => "seg-vpn",

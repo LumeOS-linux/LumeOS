@@ -2486,7 +2486,7 @@ impl Island {
             } else {
                 "Wi-Fi Off".to_string()
             };
-            let unread = shared.notifications.list.len();
+            let unread = shared.notifications.count();
             let notif_txt = if shared.notifications.dnd {
                 "DND On".to_string()
             } else if unread == 0 {

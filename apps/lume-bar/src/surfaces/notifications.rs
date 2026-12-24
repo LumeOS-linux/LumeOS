@@ -185,7 +185,10 @@ impl Surface for NotificationCenter {
             }
             Msg::InvokeAction(id, action) => {
                 notifications::send(Command::InvokeAction(id, action));
-                cx.close();
+                // What comes of the shell's own is seen here.
+                if !cx.shared.sv.notifications.list.iter().any(|n| n.id == id && n.own.is_some()) {
+                    cx.close();
+                }
             }
             Msg::Dismiss(id) => {
                 if self.color_copied.is_some_and(|(cid, _)| cid == id) {
@@ -450,7 +453,7 @@ impl Surface for NotificationCenter {
         };
 
         let mut right_ctrls: Vec<Element<'a, Msg>> = vec![focus_btn];
-        if !state.list.is_empty() {
+        if state.count() > 0 {
             let clear_btn = widget::button::custom(container(pill::glyph("xmark", 10.5, ctrl_fg)).center(24))
                 .padding(0)
                 .width(24)
@@ -681,6 +684,8 @@ impl NotificationCenter {
         };
         let dismiss = if count > 1 { Msg::DismissGroup(n.app.key.clone()) } else { Msg::Dismiss(n.id) };
         let id = n.id;
+        // Neither a × on it nor a place to go: only its button.
+        let fixed = n.in_use().is_some();
         let color_copied = self.color_copied.and_then(|(cid, fmt)| (cid == id).then_some(fmt));
         pill::pill(
             n,
@@ -693,13 +698,13 @@ impl NotificationCenter {
                 expanded,
                 can_expand,
                 bg: t.toast_bg,
-                hovered: allow_hover && self.hovered == Some(id),
+                hovered: allow_hover && !fixed && self.hovered == Some(id),
                 hover_veil: true,
                 color_copied,
                 stack_hint,
             },
             Msgs {
-                activate: Msg::Activate(id),
+                activate: if fixed { Msg::Hover(Some(id)) } else { Msg::Activate(id) },
                 dismiss,
                 slot,
                 enter: Msg::Hover(Some(id)),

@@ -33,9 +33,15 @@ const TILE_SYMBOL: f32 = 18.0 / F7_SCALE;
 const LONE_SYMBOL: f32 = 22.0 / F7_SCALE;
 const CHIP_SYMBOL: f32 = 14.0 / F7_SCALE;
 
-/// The corners of a tile, of what is on it and of a row as tall.
+/// The corners of a tile: those of the cards under the tiles.
 fn tile_radius() -> f32 {
-    tokens::now().menu.card_radius
+    tokens::now().sheet.card_radius
+}
+
+/// What the tiles, the music, Display and Sound are on: one card, for none of
+/// them to have a fill or a line of its own.
+fn on_card<'a>(look: &Look, content: impl Into<Element<'a, Msg>>) -> sheet::Card<'a, Msg> {
+    sheet::card(*look, |_| content)
 }
 
 fn control_radius() -> f32 {
@@ -64,8 +70,6 @@ pub(in crate::surfaces) struct Plate {
     hover: Color,
     pressed: Color,
     pub(in crate::surfaces) ink: Color,
-    /// Around it; none if clear.
-    line: Color,
 }
 
 /// What a tile takes over its plate under the pointer, and pressed. On the dark
@@ -82,30 +86,31 @@ fn tile_ground(look: &Look) -> Color {
 impl Plate {
     pub(in crate::surfaces) fn button(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: c.top, hover: c.hover, pressed: c.pressed, ink: look.fg, line: Color::TRANSPARENT }
+        Plate { rest: c.top, hover: c.hover, pressed: c.pressed, ink: look.fg }
     }
 
-    /// A tile's, with the plate and the line of the cards under the tiles.
+    /// What a tile is with the card it is on ([`on_card`]), to tell what reads
+    /// on it.
     fn tile(look: &Look) -> Plate {
         let rest = tile_ground(look);
         let [hover, pressed] = tile_veils(look).map(|veil| atop(veil, rest));
-        Plate { rest, hover, pressed, ink: look.fg, line: look.sheet.line }
+        Plate { rest, hover, pressed, ink: look.fg }
     }
 
     /// The row in use.
     fn chosen(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: c.row_on, hover: c.row_on_hover, pressed: c.row_on_pressed, ink: look.fg, line: Color::TRANSPARENT }
+        Plate { rest: c.row_on, hover: c.row_on_hover, pressed: c.row_on_pressed, ink: look.fg }
     }
 
     /// A row not in use, a veil under the pointer alone.
     fn row(look: &Look) -> Plate {
-        Plate { rest: Color::TRANSPARENT, hover: look.card.row_hover, pressed: look.card.row_pressed, ink: look.fg, line: Color::TRANSPARENT }
+        Plate { rest: Color::TRANSPARENT, hover: look.card.row_hover, pressed: look.card.row_pressed, ink: look.fg }
     }
 
     fn accent(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: look.accent, hover: c.accent_hover, pressed: c.accent_pressed, ink: c.on_accent, line: Color::TRANSPARENT }
+        Plate { rest: look.accent, hover: c.accent_hover, pressed: c.accent_pressed, ink: c.on_accent }
     }
 
     /// Over `ground`, for what hangs out of its card: nothing under it shows.
@@ -113,23 +118,16 @@ impl Plate {
         Plate { rest: atop(self.rest, ground), hover: atop(self.hover, ground), pressed: atop(self.pressed, ground), ..self }
     }
 
-    /// Its border on `bg`: a border is drawn in place of what is under it.
-    fn border(self, bg: Color, radius: f32) -> Border {
-        let width = if self.line.a > 0.0 { 1.0 } else { 0.0 };
-        Border { radius: radius.into(), width, color: atop(self.line, bg) }
-    }
-
     /// All in one colour: a small tile that is on.
     fn flat(look: &Look, color: Color, ink: Color) -> Plate {
-        Plate { rest: color, hover: atop(look.control.fill, color), pressed: color, ink, line: Color::TRANSPARENT }
+        Plate { rest: color, hover: atop(look.control.fill, color), pressed: color, ink }
     }
 
     fn class(self, radius: f32, ring: Color) -> cosmic::style::Button {
         let style = move |bg: Color, focused: bool| {
             let mut s = widget::button::Style::new();
             s.background = Some(bg.into());
-            let border = self.border(bg, radius);
-            (s.border_radius, s.border_width, s.border_color) = (border.radius, border.width, border.color);
+            s.border_radius = radius.into();
             s.text_color = Some(self.ink);
             s.icon_color = Some(self.ink);
             if focused { ringed(s, ring) } else { s }
@@ -140,15 +138,6 @@ impl Plate {
             hovered: Box::new(move |focused, _| style(self.hover, focused)),
             pressed: Box::new(move |focused, _| style(self.pressed, focused)),
         }
-    }
-
-    /// The same where nothing is pressed.
-    fn style(self, radius: f32) -> cosmic::style::Container<'static> {
-        cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(self.rest.into()),
-            border: self.border(self.rest, radius),
-            ..Default::default()
-        }))
     }
 }
 
@@ -258,17 +247,17 @@ fn labels<'a>(shared: &Shared<'a>, id: TileId) -> Element<'a, Msg> {
     .into()
 }
 
-/// What is on a tile, and the plate under it.
-fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
+/// What is on a tile, and the plate under a small one that is on; the others
+/// are on a card.
+fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Option<Plate>) {
     let look = &shared.look;
     if slot.span == 1 {
-        let plate = if tile_toggled(slot.id, shared) {
+        let plate = tile_toggled(slot.id, shared).then(|| {
             let (fill, ink) = lit(slot.id, look);
             Plate::flat(look, fill, ink)
-        } else {
-            Plate::tile(look)
-        };
-        return (square(tile_icon(slot.id, shared, LONE_SYMBOL, plate.ink), TILE_COL_W, tile_h()).into(), plate);
+        });
+        let ink = plate.map_or(look.fg, |p| p.ink);
+        return (square(tile_icon(slot.id, shared, LONE_SYMBOL, ink), TILE_COL_W, tile_h()).into(), plate);
     }
     let (symbol, fill, _) = disc(shared, slot.id);
     let radius = control_radius();
@@ -283,19 +272,26 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
         .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET });
-    (face.into(), Plate::tile(look))
+    (face.into(), None)
+}
+
+/// A tile that is pressed whole.
+fn pressed_whole<'a>(shared: &Shared<'a>, slot: TileSlot, msg: Msg) -> Element<'a, Msg> {
+    let (look, radius) = (&shared.look, tile_radius());
+    match face(shared, slot) {
+        (face, Some(plate)) => pressable(look, face, plate, radius, msg),
+        (face, None) => on_card(look, veiled_by(look, face, None, tile_veils(look), look.fg, [radius; 4], msg)).into(),
+    }
 }
 
 pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> {
     let look = &shared.look;
     let radius = tile_radius();
     if slot.id != TileId::Wifi {
-        let (face, plate) = face(shared, slot);
-        return pressable(look, face, plate, radius, Msg::Activate(slot.id));
+        return pressed_whole(shared, slot, Msg::Activate(slot.id));
     }
     if slot.span == 1 {
-        let (face, plate) = face(shared, slot);
-        return pressable(look, face, plate, radius, Msg::OpenWifi);
+        return pressed_whole(shared, slot, Msg::OpenWifi);
     }
     // The disc turns the Wi-Fi on and off; the rest opens its networks.
     let (symbol, fill, ink) = disc(shared, slot.id);
@@ -305,11 +301,10 @@ pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> 
         .height(tile_h())
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: 9.0 });
-    let plate = Plate::tile(look);
     let rest = veiled_by(look, rest, None, tile_veils(look), look.fg, [0.0, radius, radius, 0.0], Msg::OpenWifi).width(Length::Fill);
     let row = widget::row::with_children(vec![widget::Space::new().width(DISC_INSET).into(), disc.into(), rest.into()])
         .align_y(Alignment::Center);
-    container(row).width(slot_width(slot.span)).height(tile_h()).class(plate.style(radius)).into()
+    on_card(look, container(row).width(slot_width(slot.span)).height(tile_h())).into()
 }
 
 /// A tile while the controls are edited: its grip at the right, its badge
@@ -328,15 +323,8 @@ fn edited<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bool, grip_hot: bo
     let radius = tile_radius();
     let w = slot_width(slot.span);
     let (face, plate) = face(shared, slot);
-    let plate = match (held, hot) {
-        (true, _) => Plate { rest: plate.pressed, ..plate },
-        (_, true) => Plate { rest: plate.hover, ..plate },
-        _ => plate,
-    };
-    let plate = if over { Plate { rest: lume_ui::palette::over(look.sheet.solid, plate.rest, plate.rest.a), ..plate } } else { plate };
-    let lone_on = slot.span == 1 && tile_toggled(slot.id, shared);
-    let grip = match (lone_on, grip_hot) {
-        (true, _) => plate.ink,
+    let grip = match (plate, grip_hot) {
+        (Some(plate), _) => plate.ink,
         (_, true) => look.fg,
         _ => look.control.ink_3,
     };
@@ -349,7 +337,29 @@ fn edited<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bool, grip_hot: bo
         .align_x(Alignment::End)
         .align_y(Alignment::Center)
         .padding(Padding { right: 4.0, ..Padding::ZERO });
-    let tile = container(stack![face, grip].width(w).height(tile_h())).width(w).height(tile_h()).class(plate.style(radius));
+    let tile = container(stack![face, grip].width(w).height(tile_h())).width(w).height(tile_h());
+    // Its own plate, or the veil over the card's.
+    let fill = |[rest, hover, pressed]: [Color; 3]| match (held, hot) {
+        (true, _) => pressed,
+        (_, true) => hover,
+        _ => rest,
+    };
+    let filled = |color: Color| {
+        cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(color.into()),
+            border: Border { radius: radius.into(), ..Default::default() },
+            ..Default::default()
+        }))
+    };
+    let tile: Element<'a, Msg> = match plate {
+        Some(plate) => tile.class(filled(fill([plate.rest, plate.hover, plate.pressed]))).into(),
+        None => {
+            let [hover, pressed] = tile_veils(look);
+            on_card(look, tile.class(filled(fill([Color::TRANSPARENT, hover, pressed])))).into()
+        }
+    };
+    let tile = container(tile);
+    let tile = if over { tile.class(filled(look.sheet.solid)) } else { tile };
     let (outer_w, outer_h) = (w + 2.0 * BADGE_BLEED, tile_h() + 2.0 * BADGE_BLEED);
     let at = BADGE_BLEED - BADGE_OFFSET;
     stack![
@@ -411,7 +421,7 @@ pub(super) fn add_chip<'a>(shared: &Shared<'a>, key: &'static str) -> Element<'a
 
 /// Display's and Sound's card.
 pub(super) fn module<'a>(look: &Look, heading: Element<'a, Msg>, body: Element<'a, Msg>) -> Element<'a, Msg> {
-    sheet::card(*look, |_| widget::column::with_children(vec![heading, body]).spacing(6)).padding([11, 14]).width(Length::Fill).into()
+    on_card(look, widget::column::with_children(vec![heading, body]).spacing(6)).padding([11, 14]).width(Length::Fill).into()
 }
 
 /// What plays, and the buttons for it.
@@ -454,7 +464,7 @@ pub(super) fn media<'a>(look: &Look, title: &'a str, artist: &'a str, playing: b
     let row = widget::row::with_children(vec![container(what).width(Length::Fill).into(), buttons.into()])
         .spacing(10)
         .align_y(Alignment::Center);
-    let card = sheet::card(*look, |_| row).padding(Padding { top: 10.0, right: 4.0, bottom: 10.0, left: 12.0 }).width(Length::Fill);
+    let card = on_card(look, row).padding(Padding { top: 10.0, right: 4.0, bottom: 10.0, left: 12.0 }).width(Length::Fill);
     container(card).padding([0.0, BADGE_BLEED]).width(Length::Fill).into()
 }
 
@@ -508,6 +518,54 @@ mod tests {
         }
     }
 
+    /// Edge for edge what a card is: the Wi-Fi's, one pressed whole, and a
+    /// small one that is off, on both themes.
+    #[test]
+    fn a_tile_is_edged_as_the_cards_under_it() {
+        use cosmic::iced::core::renderer::{Headless, Style};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Font, Pixels, Size};
+        if !kit::nevoa() {
+            return;
+        }
+        const OUT: usize = 12;
+        for dark in [false, true] {
+            let look = Look::new_with_blur(dark, lume_ui::theme::accent(None, dark), 1.0, true)
+                .with_popup_material(Some(0.72))
+                .popup_look(if dark { 1.0 } else { 0.0 })
+                .on_sheet();
+            let (sv, media) = (crate::services::Services::default(), Default::default());
+            let shared = Shared { look, animations: false, config: Default::default(), sv: &sv, media: &media };
+            let shown = |what: Element<'_, Msg>, (w, h): (usize, usize)| -> Vec<u8> {
+                let size = Size::new((w + 2 * OUT) as f32, (h + 2 * OUT) as f32);
+                let new = <cosmic::Renderer as Headless>::new(Font::DEFAULT, Pixels(14.0), Some("tiny-skia"));
+                let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+                let what: Element<'_, Msg> = container(what).padding(OUT as u16).into();
+                let mut ui = UserInterface::build(what, size, Cache::default(), &mut renderer);
+                ui.draw(&mut renderer, &cosmic::Theme::dark(), &Style { icon_color: look.fg, text_color: look.fg, scale_factor: 1.0 }, mouse::Cursor::Unavailable);
+                renderer.screenshot(Size::new(size.width as u32, size.height as u32), 1.0, look.sheet.solid)
+            };
+            for (id, span) in [(TileId::Wifi, 2), (TileId::PowerMode, 2), (TileId::PowerMode, 1)] {
+                let (w, h) = (slot_width(span) as usize, tile_h() as usize);
+                let slot = TileSlot { id, row: 0, col: 0, span };
+                let tile = shown(tile(&shared, slot), (w, h));
+                let card = shown(on_card(&look, widget::Space::new().width(w as f32).height(h as f32)).into(), (w, h));
+                // To 3 px in, short of what is on it.
+                let (all, inner) = ((w + 2 * OUT, h + 2 * OUT), (OUT + 3)..);
+                let mut edges = 0;
+                for (x, y) in (0..all.1).flat_map(|y| (0..all.0).map(move |x| (x, y))) {
+                    if inner.contains(&x) && inner.contains(&y) && x < all.0 - OUT - 3 && y < all.1 - OUT - 3 {
+                        continue;
+                    }
+                    let at = 4 * (y * all.0 + x);
+                    assert_eq!(tile[at..at + 4], card[at..at + 4], "{id:?}, {span} wide, dark {dark}, at {x}, {y}");
+                    edges += usize::from(card[at..at + 4] != card[..4]);
+                }
+                assert!(edges > 2 * w, "the card is seen: {edges}");
+            }
+        }
+    }
+
     /// Both lines of a tile, at rest, under the pointer and pressed, over black
     /// and over white: at 4.5, or in the whole ink where not even that reads.
     /// How opaque the shell is has no part in it. On what is solid the second
@@ -526,7 +584,7 @@ mod tests {
                 let [look, clearer] = [1.0, 0.92].map(|shell| of(shell).with_popup_material(Some(opacity)).popup_look(if dark { 1.0 } else { 0.0 }).on_sheet());
                 let plate = Plate::tile(&look);
                 let other = Plate::tile(&clearer);
-                assert_eq!((plate.rest, plate.line), (look.sheet.card, look.sheet.line), "of the cards under the tiles");
+                assert_eq!(plate.rest, look.sheet.card, "of the cards under the tiles");
                 assert_eq!(
                     (look.card.bg, look.fg, sub_on_plate(&look), plate.rest, plate.hover, plate.pressed),
                     (clearer.card.bg, clearer.fg, sub_on_plate(&clearer), other.rest, other.hover, other.pressed),

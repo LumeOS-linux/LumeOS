@@ -4734,7 +4734,8 @@ mod popover_tests {
         reg.press.down = true;
         let made = made_at_once(reg.open("battery", None, None, false, &b.shared(), b.env()));
         assert_eq!(reg.press.waiting, vec!["notifications"], "it waits for the release");
-        assert!(made.iter().any(|n| n == "lume_battery_popover"), "{made:?}");
+        let layer = if kit::nevoa() { plate::NAMESPACE } else { "lume_battery_popover" };
+        assert!(made.iter().any(|n| n == layer), "{made:?}");
         assert!(made.iter().any(|n| n == "lume_popup_scrim"), "{made:?}");
     }
 
