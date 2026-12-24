@@ -122,7 +122,7 @@ pub fn lease_survives(err: &io::Error) -> bool {
     use DiveReason as R;
     if let Some(reason) = InputRefused::reason_of(err) {
         return match reason {
-            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld | R::NotConfirmed => true,
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::WindowDragged | R::BatchRunning | R::KeyHeld | R::NotConfirmed => true,
             R::TargetNotPinned | R::LeaseLost | R::SessionLocked => false,
             R::Unknown => InputRefused::of(err).is_some_and(|refused| !refused.error.to_ascii_lowercase().contains("lease")),
         };
@@ -175,6 +175,12 @@ impl LumeCompBackend {
     /// Sends a [`WmAction`] asynchronously and verifies the compositor's acknowledgement.
     pub async fn send_action(&self, action: WmAction) -> io::Result<()> {
         send_action_at(&self.socket, action).await
+    }
+
+    /// The same for the Dive, which says the turn that `action` is of, if one is open: `lume-comp` turns it down once the user
+    /// stopped that one.
+    pub async fn send_action_of_turn(&self, action: WmAction, turn: Option<u64>) -> io::Result<()> {
+        send_action_of_turn_at(&self.socket, action, turn).await
     }
 
     /// Sends a [`WmAction`] synchronously (for non-async callers).
@@ -313,7 +319,7 @@ fn read_exec_reply(stream: StdUnixStream) -> ExecOutcome {
 
 fn exec_payload(cmd: &str) -> Option<String> {
     if cmd.trim().is_empty() { return None; }
-    let mut s = serde_json::to_string(&WmRequest::Action { action: WmAction::Exec { cmd: cmd.to_string() } }).ok()?;
+    let mut s = serde_json::to_string(&WmRequest::Action { action: WmAction::Exec { cmd: cmd.to_string() }, turn: None }).ok()?;
     s.push('\n');
     Some(s)
 }
@@ -401,7 +407,12 @@ pub async fn send_action(action: WmAction) -> io::Result<()> {
 
 /// Sends a [`WmAction`] to `path`.
 pub async fn send_action_at(path: &Path, action: WmAction) -> io::Result<()> {
-    let resp = send_request_at(path, &WmRequest::Action { action }).await?;
+    send_action_of_turn_at(path, action, None).await
+}
+
+/// The same for the turn of the Dive that it is of, if there is one: see [`WmRequest::Action`].
+async fn send_action_of_turn_at(path: &Path, action: WmAction, turn: Option<u64>) -> io::Result<()> {
+    let resp = send_request_at(path, &WmRequest::Action { action, turn }).await?;
     if resp.ok {
         Ok(())
     } else {
@@ -416,7 +427,7 @@ pub fn send_action_blocking(action: WmAction) -> io::Result<()> {
 
 /// Synchronous [`WmAction`] send to `path`.
 pub fn send_action_blocking_at(path: &Path, action: WmAction) -> io::Result<()> {
-    let resp = send_request_blocking_at(path, &WmRequest::Action { action })?;
+    let resp = send_request_blocking_at(path, &WmRequest::Action { action, turn: None })?;
     if resp.ok {
         Ok(())
     } else {
@@ -659,7 +670,7 @@ impl Connection {
 
     /// Sends a [`WmAction`] and checks the acknowledgement.
     pub async fn send_action(&mut self, action: WmAction) -> io::Result<()> {
-        let line = self.request_line(&WmRequest::Action { action }).await?;
+        let line = self.request_line(&WmRequest::Action { action, turn: None }).await?;
         let resp: WmResponse = serde_json::from_str(line.trim())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))?;
         if resp.ok {
@@ -857,9 +868,10 @@ impl DiveLeaseClient {
 }
 
 /// What `lume-comp` must be able to do before the Dive acts through it, as its answer to `dive_acquire`
-/// names it: the input stays on the window it is for, Esc twice counts from the request on, and a click lands
-/// where the pointer is seen to be, also right after a menu closed.
-pub const NEEDED: [&str; 3] = ["pinned_target", "dive_turn", "pointer_confirmed"];
+/// names it: the input stays on the window it is for, Esc twice counts from the request on, a click lands
+/// where the pointer is seen to be, also right after a menu closed, a window keeps its id for as long as it is open,
+/// also while the user drags it, and Esc twice turns down a window action that comes after it.
+pub const NEEDED: [&str; 5] = ["pinned_target", "dive_turn", "pointer_confirmed", "window_id_lives", "action_turn"];
 
 /// Whether `answer`, which gave a lease, names all of [`NEEDED`]. Only the process that runs can tell: a
 /// newer one on disk starts at the next login.
@@ -1175,6 +1187,7 @@ mod tests {
             ("focus_elsewhere", true),
             ("pointer_elsewhere", true),
             ("pointer_grabbed", true),
+            ("window_dragged", true),
             ("batch_running", true),
             ("key_held", true),
             ("target_not_pinned", false),
@@ -1304,7 +1317,7 @@ mod tests {
                     WmRequest::LayerGeometry { namespace } => format!(
                         r#"{{"ok":true,"layer":{{"namespace":"{namespace}","output":"V-2","x":164,"y":202,"width":900,"height":824,"scale":1.5}}}}"#
                     ),
-                    WmRequest::Action { action: WmAction::SetLayerCaptureHidden { hidden: false, .. } } => {
+                    WmRequest::Action { action: WmAction::SetLayerCaptureHidden { hidden: false, .. }, .. } => {
                         r#"{"ok":false,"error":"refused: test"}"#.to_string()
                     }
                     _ => r#"{"ok":true}"#.to_string(),
@@ -1353,7 +1366,7 @@ mod tests {
                             state: Some(sample_state(2, Some("win-1"))),
                             ..WmResponse::default()
                         },
-                        WmRequest::Action { action } => {
+                        WmRequest::Action { action, .. } => {
                             let ok = !matches!(&action, WmAction::CloseWindow { id } if id == "missing");
                             actions_srv.lock().await.push(action);
                             if ok {
@@ -1851,7 +1864,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_lume_comp_can_do_is_asked_with_a_lease_that_only_looks() {
-        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed"]}"#;
+        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn"]}"#;
         let (sock, asked) = comp_answering("can-act", all);
         assert!(DiveLeaseClient::can_act_at(&sock).await.unwrap());
         for _ in 0..200 {
@@ -1887,7 +1900,7 @@ mod tests {
     /// "Turn on" waits for it: 2 s for the way there, 2 s for the answer and 2 s for the way back were 6 s of nothing.
     #[tokio::test]
     async fn what_lume_comp_can_do_is_known_within_the_time_of_one_request() {
-        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed"]}"#;
+        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn"]}"#;
         // it says all that it can and never answers to the release, or it says nothing at all
         for (name, first, can, most) in [("mute-release", Some(all), Some(true), IO_TIMEOUT / 2), ("mute", None, None, IO_TIMEOUT * 3 / 2)] {
             let sock = temp_sock(&format!("can-act-{name}"));
@@ -1921,11 +1934,16 @@ mod tests {
             r#"{"ok":true,"lease_id":7,"features":"pinned_target dive_turn"}"#,
             r#"{"ok":true,"lease_id":7,"features":["dive_turn"]}"#,
             r#"{"ok":true,"lease_id":7,"features":["pinned_target"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["Pinned_Target","dive_turn2","pointer_confirmed"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["Pinned_Target","dive_turn2","pointer_confirmed","window_id_lives","action_turn"]}"#,
             // comp26
             r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["pinned_target","pointer_confirmed"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["dive_turn","pointer_confirmed"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","window_id_lives","action_turn"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","pointer_confirmed","window_id_lives","action_turn"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["dive_turn","pointer_confirmed","window_id_lives","action_turn"]}"#,
+            // it gives a window that was dragged another id
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","action_turn"]}"#,
+            // it does a window action that comes after Esc twice
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives"]}"#,
         ];
         for (i, answer) in lacking.into_iter().enumerate() {
             let (sock, asked) = comp_answering(&format!("lacking{i}"), answer);
@@ -1944,7 +1962,7 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
         }
         // one name more does no harm
-        let answer = r#"{"ok":true,"lease_id":7,"features":["of_the_future","pointer_confirmed","dive_turn","pinned_target"]}"#;
+        let answer = r#"{"ok":true,"lease_id":7,"features":["of_the_future","action_turn","window_id_lives","pointer_confirmed","dive_turn","pinned_target"]}"#;
         let (sock, _) = comp_answering("all", answer);
         assert_eq!(DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.unwrap().lease_id(), 7);
         // and a refusal stays one, whatever is missing beside it

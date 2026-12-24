@@ -3,7 +3,7 @@
 //! the window is the one of something else (F89: "Reload" at 24,88, wrong 10 times out of 10).
 
 use super::*;
-use crate::actions::{BUTTON_HELD, MENU_OF_ANOTHER, MENU_OPEN, MENU_OPENED};
+use crate::actions::{BUTTON_HELD, WINDOW_HELD, MENU_OF_ANOTHER, MENU_OPEN, MENU_OPENED};
 use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
 use crate::scene::tests::{element, entry};
 use crate::scene::{About, Element, Rect, Scene, WindowMapping};
@@ -358,6 +358,48 @@ async fn a_button_that_the_user_holds_is_waited_for() {
     assert!((600..2500).contains(&began.elapsed().as_millis()) && targets(&seen).len() > 1, "{:?}", began.elapsed());
     assert_eq!(proof::fate_of_failure(BUTTON_HELD, false), Fate::Refused);
     assert!(in_plain_words(BUTTON_HELD).contains("usando o mouse ou há um menu aberto em outra janela"));
+}
+
+/// A window that the user drags takes no key. The same one goes once it is let go; it is never let go of, or another window has
+/// the keyboard by then, and nobody insists.
+#[tokio::test]
+async fn a_window_that_the_user_drags_is_waited_for() {
+    let ask = || ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None };
+    let sent = |seen: &std::sync::Mutex<Vec<Value>>| seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["ops"].to_string()).collect::<Vec<_>>();
+    for (id, tries) in [("dropped-here", Some((true, 4))), ("dropped-behind", Some((false, 4))), ("in-hand", None)] {
+        let (sock, seen) = fake_comp_showing(&format!("drags-{id}"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+        let shared = acting(&sock);
+        let (before, began) = (shared.lock().await.sent(), Instant::now());
+        let reply = dispatch_request(ask(), &shared).await;
+        let all = sent(&seen);
+        assert!(all.len() > 1 && all.iter().all(|ops| *ops == all[0]), "{id}: the same one each time, {all:?}");
+        if let Some(tries) = tries {
+            assert_eq!((reply.ok, all.len()), tries, "{id}: {reply:?}");
+        } else {
+            assert_eq!(reply.error.as_deref(), Some(WINDOW_HELD), "{id}");
+            assert!((600..2500).contains(&began.elapsed().as_millis()), "{id}: {:?}", began.elapsed());
+        }
+        assert_eq!(shared.lock().await.sent() > before, reply.ok, "{id}: whether anything went out");
+    }
+    assert_eq!(proof::fate_of_failure(WINDOW_HELD, false), Fate::Refused);
+    for said in [WINDOW_HELD, "lume-comp input batch rejected: refused: the user is dragging the target window"] {
+        assert!(in_plain_words(said).contains("arrastando a janela"), "{said}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_a_window_in_the_hand() {
+    let (sock, seen) = fake_comp_showing("drags-stop", "ok", vec![Some(alone("in-hand", "firefox", PLACE))]);
+    let shared = acting(&sock);
+    let stop = async {
+        until_sent(&seen, 2).await;
+        shared.lock().await.halt_motion();
+        inputs(&seen)
+    };
+    let request = ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None };
+    let (reply, by_then) = tokio::join!(dispatch_request(request, &shared), stop);
+    assert_eq!(reply.error.as_deref(), Some(STOPPED));
+    assert!(inputs(&seen) <= by_then + 1, "{} after {by_then}", inputs(&seen));
 }
 
 #[tokio::test]

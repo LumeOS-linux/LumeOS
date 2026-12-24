@@ -192,10 +192,6 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
-    /// The windows that went away in this request and may come back.
-    gone: Vec<Gone>,
-    /// Those that came back with another id, and that id, as it came.
-    other_ids: Vec<(String, String)>,
     /// The user asked for something that is not undone: see [`asks_for_a_deed`].
     sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
@@ -342,8 +338,6 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
-            gone: Vec::new(),
-            other_ids: Vec::new(),
             sends: false,
             unsure_text: false,
             unsettled: None,
@@ -752,35 +746,6 @@ impl SharedState {
         Some(left.max(Duration::from_millis(10)))
     }
 
-    /// lume-comp forgets a window while it is dragged, and where it is let go it has another id: with the buttons that were
-    /// pressed in it, whatever its size there and however long it took. This only keeps a click from going out twice. Whether
-    /// the Dive may act there is for [`Front::left`] to say. The next page of an assistant has another title, and buttons of
-    /// its own.
-    ///
-    /// Once its program shows a window in front that was there before, it did close: one like it that opens later is another, as
-    /// the second "Salvar como" of a request. Another program may come to the front with the window still in the hand.
-    fn finds_again(&mut self, wm: &WmState) {
-        let new_in = |wm: &WmState, other: &WmState| -> Vec<lume_wm::WmWindow> {
-            wm.windows.iter().filter(|w| !other.windows.iter().any(|o| o.id == w.id)).cloned().collect()
-        };
-        let same_program = |a: &lume_wm::WmWindow, b: &lume_wm::WmWindow| if a.pid == 0 { b.pid == 0 && a.app_id == b.app_id } else { a.pid == b.pid };
-        let new = new_in(wm, &self.wm_state);
-        let others: HashSet<String> = wm.windows.iter().filter(|w| !new.iter().any(|n| n.id == w.id)).map(|w| w.id.clone()).collect();
-        self.gone.extend(new_in(&self.wm_state, wm).into_iter().map(|window| Gone { portal: is_portal(&window), window, others: others.clone() }));
-        for now in &new {
-            let same = |old: &&Gone| same_program(&old.window, now) && same_title(&old.window.title, &now.title, false);
-            self.other_ids.extend(self.gone.iter().filter(same).map(|old| (old.window.id.clone(), now.id.clone())));
-        }
-        // What runs now is kept later, with the id that the window had as it was clicked.
-        for once in &mut self.ran_once {
-            once.is_in_these_too(&self.other_ids);
-        }
-        if let Some(front) = in_front(wm) {
-            // A box of the portal is of a process of its own.
-            self.gone.retain(|old| !(old.others.contains(&front.id) && (old.portal || same_program(&old.window, front))));
-        }
-    }
-
     /// Ends the request once the window in front of `wm` is another one because the user went there.
     fn follow_the_front(&mut self, wm: &WmState) {
         if let Some(front) = in_front(wm) {
@@ -791,7 +756,6 @@ impl SharedState {
             return;
         }
         let busy = self.lent().is_some();
-        self.finds_again(wm);
         if let Some(why) = self.front.left(&self.wm_state, wm, busy) {
             self.leave(why);
         }
@@ -836,9 +800,9 @@ impl SharedState {
         }
     }
 
-    /// The turn that a lease is asked for. Outside a turn it is the one that listens after the last act of a program
+    /// The turn that a lease and a window action are asked for. Outside a turn it is the one that listens after the last act of a program
     /// outside: lume-comp itself then turns down the next, however late the daemon hears of Esc.
-    fn lease_turn(&self) -> Option<u64> {
+    pub(crate) fn lease_turn(&self) -> Option<u64> {
         let ear = self.ear.as_ref().filter(|_| !self.turn_open).map(|ear| &ear.turn);
         self.comp_turn.as_ref().or(ear).map(|turn| turn.number)
     }
@@ -1550,15 +1514,8 @@ struct Doubt {
     dialog: Option<bool>,
 }
 
-/// A window that is no longer listed, and those that were as it went away.
-#[derive(Debug)]
-struct Gone {
-    window: lume_wm::WmWindow,
-    others: HashSet<String>,
-    portal: bool,
-}
-
-/// Whether `now` is the window `held`, let go somewhere else.
+/// Whether `now` is the window `held`, let go somewhere else. From before lume-comp kept the id of a window that is dragged, as
+/// are [`Front::held`] and [`Front::DRAGGED`]: they go in a change of their own, once that is proven in a VM.
 fn is_the_same(held: &lume_wm::WmWindow, now: &lume_wm::WmWindow) -> bool {
     let of = |w: &lume_wm::WmWindow| (w.pid, w.app_id.clone(), w.title.clone(), w.width, w.height, w.floating);
     held.floating && held.pid != 0 && of(held) == of(now)
@@ -2791,7 +2748,14 @@ async fn window_action(
     shared.lock().await.went_out();
     delivered();
     let sent_at = Instant::now();
-    admitted.brake.window(comp, action.clone()).await?;
+    if let Err(err) = admitted.brake.window(comp, action.clone(), admitted.turn).await {
+        let mut st = shared.lock().await;
+        // By its turn: nothing was done, and nothing more of the request goes out. The daemon may have heard of it meanwhile.
+        if admitted.turn.is_some() && (!st.may_act(epoch) || st.turned_away(&err)) {
+            return Err(STOPPED.into());
+        }
+        return Err(format!("lume-comp window action failed: {err}"));
+    }
     marks.acted(sent_at);
     Ok(())
 }
@@ -3503,8 +3467,6 @@ async fn start_prompt_turn(
         st.proof = Proof::from(st.sent());
         st.given = None;
         st.ran_once.clear();
-        st.gone.clear();
-        st.other_ids.clear();
         st.sends = asks_for_a_deed(&prompt);
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
@@ -3903,6 +3865,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
+    (crate::actions::CHANGED_IN_HAND, DRAGGED_BEFORE),
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (GO_FIRST, "o próximo passo seria em outra janela"),
@@ -3910,6 +3873,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (crate::actions::POINTER_ELSEWHERE, "o ponteiro caiu sobre outra coisa, então o Dive não clicou nem rolou ali"),
     (crate::actions::POINTER_LEFT, "parte do passo saiu e o resto não, porque o ponteiro caiu sobre outra coisa"),
     (crate::actions::BUTTON_HELD, "você está usando o mouse ou há um menu aberto em outra janela"),
+    (crate::actions::WINDOW_HELD, "você ainda estava arrastando a janela"),
     (crate::actions::MENU_OF_ANOTHER, "há um menu aberto em outra janela; feche-o e peça de novo"),
     (crate::actions::MENU_STAYED, "um menu ou uma lista continua aberta na tela, e o Esc não fechou"),
     (crate::actions::MENU_OPEN, "um menu ou uma lista está aberta na tela; o Esc fecha"),
@@ -3984,6 +3948,7 @@ const NO_WORDS: &str = "algo não saiu como o esperado";
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
+const DRAGGED_BEFORE: &str = "não apertei Enter, porque você arrastou a janela e o texto mudou, ou não deu para ler o campo";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 /// What is told of a step that another one of the request may have done already.
 const LIKE_BEFORE: &str = "o passo seguinte parecia repetir o que já foi feito; se é outro, peça só ele";
@@ -4040,6 +4005,8 @@ fn in_plain_words(error: &str) -> &'static str {
         "o Dive não muda as próprias configurações: só você, na janela dele"
     } else if error == crate::engine::NO_ANSWER {
         "o Claude demorou demais para responder"
+    } else if error.starts_with("lume-comp ") && error.contains("the user is dragging the target window") {
+        "você ainda estava arrastando a janela"
     } else if error.starts_with("lume-comp ") && error.contains("text_not_typeable") {
         "esse app erraria parte dos caracteres, então o Dive não digitou"
     } else if error.starts_with("scrolled ") && error.ends_with(crate::glide::APP_DID_NOT_CONFIRM) {
@@ -4113,7 +4080,7 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
     }
-    if [LEFT_WRITTEN, NOT_WHOLE].contains(&why) {
+    if [LEFT_WRITTEN, NOT_WHOLE, DRAGGED_BEFORE].contains(&why) {
         // It is the user's now: nothing presses Enter on it later.
         return format!("{}. Confira e envie você mesmo.", first_up(why));
     }
@@ -4406,8 +4373,6 @@ struct Page {
     /// The window and its title, empty when nobody knows.
     window: String,
     title: String,
-    /// The ids that the window got since.
-    later: Vec<String>,
     /// What the tree says that is there, which a model may call otherwise.
     presses: Option<Presses>,
     /// The window says nothing of what it shows.
@@ -4432,7 +4397,7 @@ struct Page {
 impl Page {
     /// Whether `window` is another one. One that nobody knows may be any.
     fn is_not_in(&self, window: &str) -> bool {
-        !self.window.is_empty() && !window.is_empty() && self.window != window && !self.later.iter().any(|id| id == window)
+        !self.window.is_empty() && !window.is_empty() && self.window != window
     }
 
     /// Whether the same text belongs here too: on another site, or in another field of the same name beside this one. Another
@@ -4568,18 +4533,6 @@ impl Once {
         let among = field.and_then(|e| scene.among(e.role, &e.name, e.rect.center()));
         let on = Page { window: scene.window_id.clone(), title: scene.title.clone(), among, ..Page::default() };
         Self::Text { text: text.into(), field: field.map(|e| known_as(&e.name)), sent, on }
-    }
-
-    /// A window that was dragged comes back with another id, and once more with the next drag. One like it that opened
-    /// meanwhile may be it as well as the one that is let go.
-    fn is_in_these_too(&mut self, other_ids: &[(String, String)]) {
-        if let Self::Click { on, .. } = self {
-            for (old, new) in other_ids {
-                if (on.window == *old || on.later.contains(old)) && !on.later.contains(new) {
-                    on.later.push(new.clone());
-                }
-            }
-        }
     }
 
     /// A click or another text of the same batch gives the keyboard to `field` first, whatever had it before. For a text one that
@@ -5660,7 +5613,6 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     for mut once in ran {
-        once.is_in_these_too(&st.other_ids);
         if let Once::Click { unsure, .. } = &mut once {
             *unsure = doubtful;
         }
@@ -5673,7 +5625,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
                     on.reopened |= on.menu && !here.menu && !on.is_not_in(&here.window);
                 }
                 if let Once::Click { on, .. } = old
-                    && (on.window == here.window || on.later.contains(&here.window))
+                    && on.window == here.window
                     && !on.title.is_empty()
                     && !here.title.is_empty()
                 {
@@ -7048,7 +7000,7 @@ pub(crate) async fn dispatch(
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let before = shared.lock().await.last_act();
-    let Admitted { brake, ops, closes_menu } = Brake::admit(shared, &Action::Input { ops, only }).await?;
+    let Admitted { brake, ops, closes_menu, .. } = Brake::admit(shared, &Action::Input { ops, only }).await?;
     // Nothing waits between taking the lease and giving it back but the send itself.
     let marks = times::mine(shared).await;
     let sent = shared.lock().await.way_out();
@@ -7782,6 +7734,9 @@ pub(crate) mod tests {
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+    /// The sockets of compositors where the user drags the window as its Enter comes, and lets go of it by the fourth.
+    static DRAGGED_AT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
     /// The sockets of compositors whose screen is locked: no turn begins there.
     static LOCKED_SCREENS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -7943,6 +7898,18 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "lets-go" && inputs(&log) < 4 => {
                                 json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
                             }
+                            Some("dive_input") if enter() && DRAGGED_AT_ENTER.lock().unwrap().contains(&socket)
+                                && log.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"].to_string().contains("Return")).count() < 4 =>
+                            {
+                                json!({ "ok": false, "error": "refused: the user is dragging the target window", "reason": "window_dragged", "ops_done": 0, "typed": 0 })
+                            }
+                            // the user drags the window, and lets go of it by the fourth: into the same place, or for another window
+                            Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id == "in-hand" || id.starts_with("dropped-") && inputs(&log) < 4) => {
+                                json!({ "ok": false, "error": "refused: the user is dragging the target window", "reason": "window_dragged", "ops_done": 0, "typed": 0 })
+                            }
+                            Some("dive_input") if req["target_window_id"] == "dropped-behind" => {
+                                json!({ "ok": false, "error": "refused: the target window has no keyboard focus", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
                                 json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
                             }
@@ -7962,6 +7929,13 @@ pub(crate) mod tests {
                             // the window "hangs" is never answered for
                             _ if req.to_string().contains("\"hangs\"") => std::future::pending().await,
                             // the window "bad" takes nothing
+                            // by its turn: one that says none goes on
+                            Some("action") if req["turn"].is_u64() && log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice") => {
+                                json!({ "ok": false, "error": STOPPED })
+                            }
+                            Some("action") if req["turn"].is_u64() && log.lock().unwrap().iter().any(|r| r["op"] == "forgets_turns") => {
+                                json!({ "ok": false, "error": "refused: the turn is over" })
+                            }
                             _ if req.to_string().contains("\"bad\"") => json!({ "ok": false, "error": "turned down" }),
                             Some("dive_input") if req["ops"].to_string().contains("dies") => break,
                             _ if req.to_string().contains("turned-down") => json!({ "ok": false, "error": "no such window" }),
@@ -10924,7 +10898,7 @@ pub(crate) mod tests {
         // the stop comes while the step reads the screen, looks for its target or waits for the page
         shared.lock().await.halt_motion();
         let focus = || lume_wm::WmAction::FocusWindow { id: "10".into() };
-        assert_eq!(brake.window(&comp, focus()).await, Err(STOPPED.into()));
+        assert_eq!(brake.window(&comp, focus(), None).await.unwrap_err().to_string(), STOPPED);
         assert_eq!(window_action(&shared, epoch, &comp, Action::Window(&focus())).await, Err(STOPPED.into()));
         assert_eq!(in_task(epoch, execute_window_action(&shared, focus())).await.error.as_deref(), Some(STOPPED));
         assert_eq!(lease.send(key(), &Pinned::anywhere("1")).await.unwrap_err().to_string(), STOPPED);
@@ -13664,6 +13638,74 @@ pub(crate) mod tests {
         let mut st = shared.lock().await;
         aborted(&mut st, 0, DiveAbortReason::DoubleEscape);
         assert!(st.active_cancel.is_none() && st.comp_turn.is_none());
+    }
+
+    /// Every window action that reached lume-comp.
+    fn window_acts(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "action").cloned().collect()
+    }
+
+    /// The controls are there already, so nothing else asks lume-comp whether the turn goes on. The daemon did not hear of Esc.
+    #[tokio::test]
+    async fn a_window_action_right_after_esc_is_turned_down_by_its_turn() {
+        for (name, what, shortcut, why) in [
+            ("turn-act-esc", "esc_twice", false, ESCAPED),
+            ("turn-act-esc-key", "esc_twice", true, ESCAPED),
+            ("turn-act-over", "forgets_turns", false, LOST),
+        ] {
+            let (sock, seen) = fake_comp(name, "ok");
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let (turn, epoch, comp) = {
+                let st = shared.lock().await;
+                (st.turns, st.turn_gen, st.comp.clone())
+            };
+            let focus = lume_wm::WmAction::FocusWindow { id: "1".into() };
+            let act = || async {
+                let action = if shortcut { Action::Shortcut(&focus) } else { Action::Window(&focus) };
+                in_task(epoch, window_action(&shared, epoch, &comp, action)).await
+            };
+            assert_eq!(act().await, Ok(()), "{name}: while the turn goes on");
+            seen.lock().unwrap().push(json!({ "op": what }));
+            assert_eq!(act().await, Err(STOPPED.into()), "{name}");
+            assert_eq!(window_acts(&seen).iter().map(|r| r["turn"].as_u64()).collect::<Vec<_>>(), [Some(turn); 2], "{name}");
+            {
+                let st = shared.lock().await;
+                assert_eq!((st.stopped_by, st.active_cancel.is_none()), (Some(why), true), "{name}: the request ends");
+            }
+            assert_eq!(act().await, Err(STOPPED.into()), "{name}");
+            assert_eq!(window_acts(&seen).len(), 2, "{name}: and nothing is asked again");
+        }
+    }
+
+    /// Without a turn there is nothing to say, as with a lume-comp that knows none; what it turns down for another reason ends
+    /// no request.
+    #[tokio::test]
+    async fn a_window_action_says_a_turn_only_where_one_is_open() {
+        for (name, in_turn, says) in [("turn-act-none", false, false), ("act-old-comp", true, false), ("turn-act-open", true, true)] {
+            let (sock, seen) = fake_comp(name, "ok");
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            if in_turn {
+                turn_that_waits(&shared).await;
+            }
+            let (turn, epoch, comp) = {
+                let st = shared.lock().await;
+                (st.turns, task_or_turn(&st, in_turn), st.comp.clone())
+            };
+            let act = |id: &str| lume_wm::WmAction::FocusWindow { id: id.into() };
+            let (good, bad) = (act("1"), act("turned-down"));
+            assert_eq!(in_task(epoch, window_action(&shared, epoch, &comp, Action::Window(&good))).await, Ok(()), "{name}");
+            assert_eq!(window_acts(&seen)[0].get("turn").cloned(), says.then(|| json!(turn)), "{name}");
+            let said = in_task(epoch, window_action(&shared, epoch, &comp, Action::Shortcut(&bad))).await.unwrap_err();
+            assert!(said.starts_with("lume-comp window action failed: "), "{name}: {said}");
+            assert_eq!(shared.lock().await.active_cancel.is_some(), in_turn, "{name}");
+        }
+    }
+
+    fn task_or_turn(st: &SharedState, in_turn: bool) -> u64 {
+        if in_turn { st.turn_gen } else { st.halt.load(Ordering::Acquire) }
     }
 
     /// Waits until the compositor of `seen` was told that the lease `id` is over.
