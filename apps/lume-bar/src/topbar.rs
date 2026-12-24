@@ -1087,6 +1087,7 @@ impl Topbar {
         let held = Held::of(s.sv, s.media, s.island.clone(), scrolled_view).shown_in_the_bar();
         let scrolled_view = held.chosen;
         if s.island_open {
+            surfaces::island::glass::pill_rests();
             // The island is the pill now; when it is gone, the pill is as it is.
             *self.pill_shift.borrow_mut() = PillShift::default();
             if s.config.island_max_orbs == 0 {
@@ -1263,6 +1264,9 @@ impl Topbar {
         };
 
         let is_idle = primary == Primary::Idle;
+        if is_idle {
+            surfaces::island::glass::pill_rests();
+        }
         let shrinking = media_now.is_none() && leaving.is_some() && primary == Primary::Media;
         let grow_at = self.pill_shift.borrow_mut().shown(is_idle, primary == Primary::Media, media_now.is_some(), Instant::now());
         if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {

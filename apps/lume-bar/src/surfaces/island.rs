@@ -4305,6 +4305,7 @@ mod tests {
                 set(&mut island, &mut sv, later);
                 let media = State { players: player.iter().cloned().collect(), active: player.as_ref().map(|_| 0) };
                 let config = crate::topbar::TopbarConfig { island_enabled: true, island_style: style, ..Default::default() };
+                sv.buds.connected = *name == "focus";
                 let bar = crate::topbar::Topbar::scrolled_to(*wheel);
                 let ctx = crate::topbar::Ctx {
                     sv: &sv,
@@ -4330,6 +4331,32 @@ mod tests {
                 assert!((there - here).abs() < 0.01, "{name}, {style:?}: {there} in the bar, {here} in the island");
             }
         }
+        // What it said was over as it slid: what stays beside the handle does
+        // not stay off its place, and a pill to come does not slide from there.
+        glass::edges_are_off((12.0, 12.0));
+        glass::slides_from(12.0, 240.0);
+        glass::pill_slides();
+        let mut sv = crate::services::Services::default();
+        sv.buds.connected = true;
+        let config = crate::topbar::TopbarConfig { island_enabled: true, ..Default::default() };
+        let ctx = crate::topbar::Ctx {
+            sv: &sv,
+            media: &State::default(),
+            island: PillState::default(),
+            island_open: false,
+            applet_open: false,
+            open: Vec::new(),
+            island_morph: None,
+            look,
+            off: look.fg_subtle,
+            mark: look.accent,
+            least: 0.0,
+            base_look: look,
+            config,
+            now: chrono::Local::now(),
+        };
+        laid(crate::topbar::Topbar::scrolled_to(None).dynamic_island(&ctx), &renderer);
+        assert_eq!((glass::edges_off(), glass::slides_from(0.0, 200.0)), ((0.0, 0.0), None));
         // As it was, for the test after this one.
         said::bar_has(None, 1.0);
         glass::bar_pill_is(None);

@@ -559,6 +559,13 @@ pub(crate) fn edges_are_off(off: (f32, f32)) {
     EDGES_OFF.with(|e| e.set(off));
 }
 
+/// There is no such pill in the bar now, or the island is over it: what was to
+/// slide does not, and what is beside it is where it is laid out.
+pub(crate) fn pill_rests() {
+    SLIDES.with(|s| s.set(false));
+    edges_are_off((0.0, 0.0));
+}
+
 pub(crate) fn edges_off() -> (f32, f32) {
     EDGES_OFF.with(std::cell::Cell::get)
 }
