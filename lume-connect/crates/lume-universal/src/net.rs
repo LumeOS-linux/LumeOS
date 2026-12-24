@@ -1480,8 +1480,8 @@ pub(crate) mod tests {
                     way += dx;
                     old.push(ms() - way);
                 }
-                Some(ToDevice::HidLine { lines, .. }) => {
-                    let v: Value = serde_json::from_str(lines.trim()).unwrap();
+                Some(ToDevice::HidLine { line, .. }) => {
+                    let v: Value = serde_json::from_str(line.trim()).unwrap();
                     let b = |i: usize| v["report"][i].as_u64().unwrap() as u8;
                     way += i32::from(i16::from_le_bytes([b(1), b(2)]));
                     old.push(ms() - way);
