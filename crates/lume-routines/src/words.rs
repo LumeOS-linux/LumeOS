@@ -52,8 +52,6 @@ pub fn name(r: &Routine, short: bool, pt: bool) -> String {
 pub enum Asked {
     Going,
     Failed,
-    /// Its device was never paired by the cable.
-    Unpaired,
 }
 
 /// The ink of what is said.
@@ -93,17 +91,12 @@ pub fn is_shown(d: &Device) -> bool {
 pub fn said(d: &Device, r: &Routine, asked: Option<Asked>, short: bool, pt: bool) -> Said {
     let t = |en: &'static str, br: &'static str| if pt { br } else { en };
     let away = |words, press| Said { words, tone: Tone::Plain, lit: false, press };
-    let unpaired = away(t("Connect the cable once", "Ligue o cabo uma vez"), Press::Pair);
-    if d.why == Some(Why::NoPairKey) {
-        return unpaired;
-    }
     if !d.reachable {
         return away(t("Out of reach", "Fora de alcance"), Press::Nothing);
     }
-    if asked == Some(Asked::Unpaired) {
-        return unpaired;
-    }
     match d.why {
+        Some(Why::NoPairKey) if short => return away(t("Connect cable", "Ligue o cabo"), Press::Pair),
+        Some(Why::NoPairKey) => return away(t("Connect the cable once", "Ligue o cabo uma vez"), Press::Pair),
         Some(Why::NoShizuku) => return away(t("Shizuku is off", "Shizuku desligado"), Press::Nothing),
         Some(Why::NotOurs) => return away(t("Update Lume Routines", "Atualize o Lume Routines"), Press::Nothing),
         Some(_) => return away(t("Not available", "Indisponível"), Press::Nothing),
@@ -129,7 +122,7 @@ pub fn said(d: &Device, r: &Routine, asked: Option<Asked>, short: bool, pt: bool
     match asked {
         Some(Asked::Going) => Said { words: t("Changing…", "Mudando…"), tone: Tone::Plain, press: Press::Nothing, ..now },
         Some(Asked::Failed) => Said { words: t("Didn\u{2019}t change", "Não mudou"), tone: Tone::Plain, ..now },
-        Some(Asked::Unpaired) | None => now,
+        None => now,
     }
 }
 
@@ -164,13 +157,23 @@ mod tests {
     }
 
     #[test]
+    fn one_never_paired_asks_for_the_cable_and_nothing_of_the_phone() {
+        let d = parse("s22", include_str!("../tests/state-s22-no-key.json")).unwrap();
+        for r in &d.routines {
+            for (short, words) in [(false, "Connect the cable once"), (true, "Connect cable")] {
+                assert_eq!(said(&d, r, None, short, false), Said { words, tone: Tone::Plain, lit: false, press: Press::Pair });
+            }
+        }
+        let away = Device { reachable: false, ..d };
+        assert_eq!(said(&away, &away.routines[0], None, false, false).words, "Out of reach");
+    }
+
+    #[test]
     fn while_it_is_asked_it_stays_as_it_was() {
         let d = s22();
         let s = said(&d, &d.routines[1], Some(Asked::Going), true, false);
         assert_eq!((s.words, s.lit, s.press), ("Changing…", true, Press::Nothing));
         let s = said(&d, &d.routines[1], Some(Asked::Failed), true, false);
         assert_eq!((s.lit, s.press), (true, Press::Set(false)));
-        let s = said(&d, &d.routines[1], Some(Asked::Unpaired), true, false);
-        assert_eq!((s.words, s.lit, s.press), ("Connect the cable once", false, Press::Pair));
     }
 }
