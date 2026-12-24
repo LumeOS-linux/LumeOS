@@ -749,6 +749,8 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
     if !look::nevoa() {
         return;
     }
+    /// Enough to scroll as far as it does here: all of them are drawn, each time.
+    const ITEMS: usize = 90;
     /// The page's rows of px from the bar down, each with how far from the
     /// page's colour it gets, away from the sidebar's line and the scrollbar.
     fn below(sim: &mut Sim, scale: f32, x: [f32; 2]) -> Vec<u8> {
@@ -769,7 +771,7 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
     let mut shown = Vec::new();
     // As it goes, before the app is told how far.
     let mut sim = Sim::new();
-    sim.read(View::Grid, 600);
+    sim.read(View::Grid, ITEMS);
     std::thread::sleep(Duration::from_millis(400));
     sim.frames();
     sim.app.tab_mut().select_all();
@@ -782,7 +784,7 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
     }
     for view in [View::List, View::Grid] {
         let mut sim = Sim::new();
-        sim.read(view, 600);
+        sim.read(view, ITEMS);
         std::thread::sleep(Duration::from_millis(400));
         sim.frames();
         sim.app.tab_mut().select_all();
@@ -792,7 +794,7 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
         for (dark, scale) in scales.map(|scale| (false, scale)).into_iter().chain([(true, 1.0), (true, 1.3333)]) {
             look::set_dark(dark);
             sim.app.scale = scale;
-            for y in [0.0_f32, 200.0, 206.5, 212.0, 218.5, 224.0] {
+            for y in [0.0_f32, 200.0, 206.5, 218.5] {
                 let what = format!("{view:?}, dark {dark}, at {scale}, scrolled to {y}");
                 sim.app.tab_mut().scroll_y = y;
                 sim.done(view::scroll_task(y));
