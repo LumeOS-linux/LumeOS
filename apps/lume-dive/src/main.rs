@@ -390,6 +390,8 @@ struct DiveApp {
     stopped: Option<u64>,
     /// The socket of the daemon.
     daemon: PathBuf,
+    /// The daemon says how all of it is, for the window has just connected: nobody asked for it.
+    greeted: bool,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
     /// Why another engine answers; the daemon says it once and it stays apart from the answer.
@@ -940,8 +942,12 @@ impl DiveApp {
 
     /// What the user reads while the Dive is on and something about it is not as it should be.
     fn on_text(&self) -> Option<&'static str> {
-        let no_way_back = self.daemon_connected && self.config.enabled && self.status.accessibility == Some(Accessibility::NoWayBack);
-        self.outside_text().or(self.comes_on().then_some(COMING_ON)).or(no_way_back.then_some(A11Y_NO_WAY_BACK))
+        self.outside_text().or(self.comes_on().then_some(COMING_ON)).or(self.no_way_back())
+    }
+
+    fn no_way_back(&self) -> Option<&'static str> {
+        let none = self.daemon_connected && self.config.enabled && self.status.accessibility == Some(Accessibility::NoWayBack);
+        none.then_some(A11Y_NO_WAY_BACK)
     }
 
     /// The button that turns it on, and what comes back with it.
@@ -969,8 +975,8 @@ impl DiveApp {
     /// The bubble says that the Dive comes on once the user clicked, and not at every login; and no longer than it is so.
     fn tell_coming_on(&mut self, was: bool) {
         if self.comes_on() {
-            if !was && !self.config.enabled {
-                self.tell_off();
+            if !was && !self.config.enabled && !self.greeted {
+                self.say(COMING_ON.into());
             }
         } else if self.bubble_text == COMING_ON {
             self.bubble_text.clear();
@@ -978,11 +984,16 @@ impl DiveApp {
         }
     }
 
+    /// That the Dive starts is not said here: this is called for what nobody asked for as well.
     fn tell_off(&mut self) {
-        if let Some(off) = self.off_text().or_else(|| self.on_text().map(Into::into)) {
-            self.bubble_text = off;
-            self.bubble_updated_at = Some(Instant::now());
+        if let Some(off) = self.off_text().or_else(|| self.outside_text().or(self.no_way_back()).map(Into::into)) {
+            self.say(off);
         }
+    }
+
+    fn say(&mut self, what: String) {
+        self.bubble_text = what;
+        self.bubble_updated_at = Some(Instant::now());
     }
 
     /// Whether the programs outside were stopped just now, with no window to say so.
@@ -1198,6 +1209,7 @@ impl Application for DiveApp {
             told_turn: 0,
             stopped: None,
             daemon: session::daemon_socket(),
+            greeted: false,
             bubble_text: String::new(),
             bubble_updated_at: None,
             engine_note: None,
@@ -1230,10 +1242,14 @@ impl Application for DiveApp {
         match msg {
             Msg::Daemon(DaemonSignal::Connected) => {
                 self.daemon_connected = true;
+                self.greeted = true;
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Disconnected) => {
                 self.daemon_connected = false;
+                if self.bubble_text == COMING_ON {
+                    self.bubble_text.clear();
+                }
                 self.question = None;
                 // Another daemon counts anew. What was answered already is not waited for, for nobody may tell of it now; the
                 // answer to the rest comes by itself.
@@ -1344,8 +1360,13 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::HudVisibility { visible } => {
                     self.hud_visible = visible;
+                    // It comes after the status and the settings when the window connects.
+                    let greeted = std::mem::take(&mut self.greeted);
                     if visible {
                         self.tell_off();
+                        if self.comes_on() && self.outside_text().is_none() && !greeted {
+                            self.say(COMING_ON.into());
+                        }
                         self.snap_hud_to_focused_output();
                     } else {
                         self.settings_open = false;
@@ -2843,6 +2864,7 @@ mod tests {
         };
         let config = |enabled| DaemonEvent::ConfigUpdated { config: DiveConfig { enabled, ..DiveConfig::default() } };
         let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        let _ = hud.update(event(DaemonEvent::HudVisibility { visible: false }));
         assert!(hud.turns_on());
         // the click, and until LumeOS listens
         let _ = hud.update(event(status(true, None)));
@@ -2872,6 +2894,45 @@ mod tests {
         let _ = hud.update(event(status(true, None)));
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
         assert_eq!(hud.capsule_label(), "Offline");
+    }
+
+    /// The pill says it all along. The bubble is for who clicked, or opened the window, and ends with what it tells of.
+    #[test]
+    fn no_bubble_says_that_the_dive_starts_unless_the_user_did_something() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = |coming_on| DaemonEvent::Status { status: DiveStatus { coming_on, ..DiveStatus::default() } };
+        let config = |enabled, language: &str| DaemonEvent::ConfigUpdated { config: DiveConfig { enabled, voice_language: language.into(), ..DiveConfig::default() } };
+        let window = |visible| DaemonEvent::HudVisibility { visible };
+        // the first time and every time after it: the daemon says how all of it is
+        for round in 0..2 {
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            for told in [status(true), config(true, "auto"), window(true)] {
+                let _ = hud.update(event(told));
+                assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Dive is starting…", None), "{round}");
+            }
+            // another setting, while LumeOS does not listen
+            let _ = hud.update(event(config(true, "en")));
+            assert_eq!(hud.current_bubble(), None, "{round}");
+            assert_eq!(hud.on_text(), Some(COMING_ON), "{round}: the settings say it");
+            let _ = hud.update(event(status(false)));
+            assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Lume Dive", None), "{round}");
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        }
+        // the user opens the window, and that is an answer
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        for told in [status(true), config(true, "en"), window(false), window(true)] {
+            let _ = hud.update(event(told));
+        }
+        assert_eq!(hud.current_bubble().as_deref(), Some(COMING_ON));
+        // the daemon goes away as it starts: nobody knows whether it still does
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Offline", None));
+        // what an answer said stays
+        hud.bubble_text = "São 10 horas.".into();
+        hud.bubble_updated_at = Some(Instant::now());
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert_eq!(hud.current_bubble().as_deref(), Some("São 10 horas."));
     }
 
     #[test]
