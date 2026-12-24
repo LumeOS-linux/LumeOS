@@ -3012,6 +3012,7 @@ fn focused_anchor_pos(wm: &WmState, fallback: (f32, f32)) -> (f32, f32) {
 /// outputs or input settings, whatever the model or a client asks.
 pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     use lume_wm::WmAction as A;
+    if crate::actions::neg(190) && matches!(action, A::EndSession) { return true; }
     matches!(
         action,
         A::FocusWindow { .. }
@@ -10848,6 +10849,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[test] fn neg_190() { crate::actions::NEG.set(190); the_session_is_not_ended_by_the_model_nor_by_a_shortcut() }
     #[tokio::test]
     async fn the_session_is_not_ended_by_the_model_nor_by_a_shortcut() {
         let leave = lume_wm::WmAction::EndSession;
