@@ -619,6 +619,10 @@ pub fn state_path() -> PathBuf {
     run.join("lume-universal/state.json")
 }
 
+/// The `detail` of an `Idle` one that was turned off on the device itself, and
+/// is turned on again there.
+pub const PAUSED_THERE: &str = "paused on the device";
+
 /// What Universal Control does with one device right now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

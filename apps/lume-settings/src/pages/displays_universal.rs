@@ -282,6 +282,18 @@ impl Tile {
                 Tone::Subtle,
             );
         }
+        if self.state == Some(UniState::Idle) && self.detail == uni::PAUSED_THERE {
+            return s(
+                tr(
+                    "Pausado no aparelho: religue por lá",
+                    "Paused on the device: turn it on there",
+                )
+                .into(),
+                tr("Pausado no aparelho", "Paused on the device"),
+                Glyph::Pause,
+                Tone::Warn,
+            );
+        }
         if !self.on_cable && self.via == "wifi" {
             let on = |text: &str, tone| s(format!("Wi-Fi · {text}"), "Wi-Fi", Glyph::Wifi, tone);
             return match (self.state, self.detail.as_str()) {
@@ -3246,6 +3258,10 @@ mod tests {
         let st = look("active", "wifi", "touch only");
         assert!(st.text.starts_with("Wi-Fi · ") && st.limits.is_some());
         assert_eq!(look("idle", "wifi", "not allowed in the app").tone, Tone::Warn);
+        for link in ["wifi", ""] {
+            let st = look("idle", link, "paused on the device");
+            assert_eq!(st.short, tr("Pausado no aparelho", "Paused on the device"), "{link}");
+        }
         assert_ne!(look("idle", "", "not reachable").text, tr("Fora do cabo", "Not on the cable"));
         assert_eq!(look("idle", "", "not on the cable").text, tr("Fora do cabo", "Not on the cable"));
     }
