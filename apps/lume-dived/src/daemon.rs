@@ -4583,7 +4583,12 @@ pub(crate) async fn start_prompt_turn(
         let switch = shared_clone.lock().await.switch.clone();
         let before = shared_clone.lock().await.before.tells();
         let prompt = format!("{before}{}{prompt}", unsettled(&shared_clone).await);
-        let screen = screen_for_a_long_request(&shared_clone).await;
+        let mut stopped = cancel_rx.clone();
+        let screen = tokio::select! {
+            screen = screen_for_a_long_request(Arc::clone(&shared_clone)) => screen,
+            // It is told as a stop below.
+            _ = stopped.wait_for(|stop| *stop) => Screen::default(),
+        };
         let deep = shared_clone.lock().await.warm_deep.clone();
         tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, screen, deep, cancel_rx.clone(), epoch, tx)));
 
@@ -4632,12 +4637,15 @@ pub(crate) async fn start_prompt_turn(
 }
 
 /// What the tools of a model tell of the screen, before it asks: the same calls, and so the same checks.
-async fn screen_for_a_long_request(shared: &Arc<Mutex<SharedState>>) -> Screen {
-    let told = Box::pin(dispatch_request(ClientRequest::McpContext { include_a11y: true }, shared)).await;
-    let seen = Box::pin(dispatch_request(ClientRequest::McpCapture { window_id: None, max_dim: None }, shared)).await;
-    let list = told.payload.as_ref().and_then(|told| told["a11y"]["text"].as_str()).unwrap_or_default().to_string();
-    let picture = seen.payload.filter(|_| seen.ok).and_then(|seen| Some((seen["mime_type"].as_str()?.to_string(), seen["base64"].as_str().filter(|data| !data.is_empty())?.to_string())));
-    Screen { list, picture }
+/// Boxed by its name, for those calls lead to `start_prompt_turn`, which is where this is asked for.
+fn screen_for_a_long_request(shared: Arc<Mutex<SharedState>>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Screen> + Send>> {
+    Box::pin(async move {
+        let told = dispatch_request(ClientRequest::McpContext { include_a11y: true }, &shared).await;
+        let seen = dispatch_request(ClientRequest::McpCapture { window_id: None, max_dim: None }, &shared).await;
+        let list = told.payload.as_ref().and_then(|told| told["a11y"]["text"].as_str()).unwrap_or_default().to_string();
+        let picture = seen.payload.filter(|_| seen.ok).and_then(|seen| Some((seen["mime_type"].as_str()?.to_string(), seen["base64"].as_str().filter(|data| !data.is_empty())?.to_string())));
+        Screen { list, picture }
+    })
 }
 
 /// A request the model carries out with Dive's tools. The tunnel is waited for before it, and never after: a tool
