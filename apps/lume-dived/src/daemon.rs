@@ -3301,11 +3301,10 @@ pub(crate) async fn launch(
                 delivered();
                 st.went_out();
                 st.opened_as(child.id());
-                // With no file it opens a new text where the editor is open already, and else the ones of before.
-                let names = in_the_editor.filter(|names| !names.is_empty() || st.wm_state.windows.iter().any(lumeos_apps::is_editor));
-                if let Some(names) = names {
-                    let names = if names.is_empty() { vec!["Untitled".into()] } else { names };
-                    st.typed = st.typed.clone().opening(epoch, names);
+                if let Some(names) = in_the_editor {
+                    let there: Vec<&str> = st.wm_state.windows.iter().filter(|w| lumeos_apps::is_editor(w)).map(|w| w.title.as_str()).collect();
+                    let typed = st.typed.clone().opening(epoch, names, &there);
+                    st.typed = typed;
                 }
             }
             Err(_) => {
@@ -4489,6 +4488,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     // By how it begins: it is on two lines there, and a test reads only the first.
     ("refused: after that click nobody knows whether the keyboard", "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
     (lumeos_apps::NOT_OPEN, "o arquivo pedido não apareceu no Editor, então não mexi no texto que está na frente. Veja se o Editor mostra um aviso, abra o arquivo nele e peça de novo"),
+    (lumeos_apps::SAME_NAME, "já havia no Editor um arquivo com esse nome, e não sei se é o mesmo, então não apaguei, não mudei nem salvei. Confira a pasta embaixo do nome e peça de novo, sem pedir para abrir"),
     ("refused: Enter there would replace", "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
     (lumeos_apps::TRASH_ALONE, "a foto só é apagada num passo sozinho, e nada foi enviado"),
     (lumeos_apps::WALLPAPER, "o Dive não usa o menu do Viewer. Abra o menu ⋯ e clique em Set as Wallpaper"),
@@ -4968,7 +4968,7 @@ const RAN: &str = "all the actions of your last reply ran";
 fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
     // These are fixed as well, and say how to go on: the user's words for them do not. The same at the second try.
     let first = first_reason(error).unwrap_or(error);
-    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES, lumeos_apps::NOT_OPEN].contains(&first) { first } else { in_plain_words(error) };
+    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES, lumeos_apps::NOT_OPEN, lumeos_apps::SAME_NAME].contains(&first) { first } else { in_plain_words(error) };
     let how = if in_doubt {
         let before = if ran { "the first actions of your last reply ran, and one after them is" } else { "an action of your last reply is" };
         return format!("{before} {}. Nothing after it was tried. Why: {}", proof::MAY_HAVE_HAPPENED, why);
@@ -16511,6 +16511,27 @@ sys.stdin.read()
         assert!(matches!(&st.front.acted, Some((_, Brings::Opened { bin, .. })) if *bin == program) && st.front.opening.is_some());
     }
 
+    /// Nothing changes a text of the editor until the file that opens there is in front: that begins here, in the one place
+    /// where a program starts.
+    #[tokio::test]
+    async fn a_file_that_a_program_opens_in_the_editor_is_waited_for_from_the_start() {
+        let (sock, _) = fake_comp("opens-in-the-editor", "ok");
+        let program = own_true("opens-in-the-editor");
+        let editor = std::path::Path::new(&program).with_file_name("lume-edit");
+        crate::model_cli::tests::program_at(&editor, "/usr/bin/true");
+        let (editor, file) = (editor.to_str().unwrap(), ["/x/dados.csv".to_string()]);
+        for (bin, waits) in [(editor, true), (program.as_str(), false)] {
+            let shared = acting(&sock);
+            let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+            let stopped = launch(&shared, epoch, (bin, None), &file, (None, None), || Err("the file changed".into())).await;
+            assert!(stopped.is_err() && shared.lock().await.typed_now(epoch).still_comes("notas.txt").is_none(), "{bin}: nothing opens");
+            assert_eq!(launch(&shared, epoch, (bin, None), &file, (None, None), || Ok(())).await, Ok(()), "{bin}");
+            let typed = shared.lock().await.typed_now(epoch);
+            assert_eq!((typed.still_comes("notas.txt").is_some(), typed.still_comes("dados.csv")), (waits, None), "{bin}");
+            assert!(shared.lock().await.typed_now(epoch + 1).still_comes("notas.txt").is_none(), "{bin}: another request");
+        }
+    }
+
     /// The whole way of "abre jogo.sh" from a model: nothing starts before the yes, nor after a no.
     #[tokio::test]
     async fn a_file_that_may_run_starts_only_after_the_yes_of_the_user() {
@@ -18232,6 +18253,7 @@ sys.stdin.read()
             (lumeos_apps::WHICH_FIELD, "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
             (lumeos_apps::REPLACES, "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
             (lumeos_apps::NOT_OPEN, "o arquivo pedido não apareceu no Editor, então não mexi no texto que está na frente. Veja se o Editor mostra um aviso, abra o arquivo nele e peça de novo"),
+            (lumeos_apps::SAME_NAME, "já havia no Editor um arquivo com esse nome, e não sei se é o mesmo, então não apaguei, não mudei nem salvei. Confira a pasta embaixo do nome e peça de novo, sem pedir para abrir"),
         ] {
             assert_eq!(in_plain_words(error), reads);
             for (ran, in_doubt) in [(false, false), (true, false), (false, true), (true, true)] {

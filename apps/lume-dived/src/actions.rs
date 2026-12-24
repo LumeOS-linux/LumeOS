@@ -8064,6 +8064,36 @@ pub(crate) mod tests {
                 }
                 let _ = (editor.kill(), editor.wait());
 
+                // A file that a program opens there: nothing goes out before its title comes, nor when the time for it is over.
+                let mut editor = open("lume-edit", "notas.txt", "abre dados.csv, apaga tudo, escreve oi e salva").await;
+                let opens = async || {
+                    let mut st = shared.lock().await;
+                    let task = st.halt.load(Ordering::Acquire);
+                    st.typed = crate::lumeos_apps::Typed::default().opening(task, vec!["dados.csv".into()], &["notas.txt"]);
+                };
+                let takes = crate::lumeos_apps::PROGRAM_OPENS;
+                opens().await;
+                let at = Instant::now();
+                assert!(refused(&[text("oi")]).await.contains(crate::lumeos_apps::NOT_OPEN));
+                assert!(at.elapsed() + Duration::from_millis(50) >= takes, "it waited {:?}", at.elapsed());
+                for op in [text("oi"), combo("Delete"), combo("ctrl+s")] {
+                    let at = Instant::now();
+                    assert!(refused(std::slice::from_ref(&op)).await.contains(crate::lumeos_apps::NOT_OPEN), "{op:?}");
+                    assert!(at.elapsed() < takes / 2, "it is over, and nobody waits again: {op:?}");
+                }
+                opens().await;
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let comes = async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    assert_eq!(sent(), 0, "it is not there yet");
+                    desk.lock().unwrap().title = "dados.csv";
+                };
+                let goes = [text("oi")];
+                let (done, ()) = tokio::join!(dispatch_ops(&shared, &goes), comes);
+                assert_eq!((done.err(), sent()), (None, 1));
+                shared.lock().await.typed = crate::lumeos_apps::Typed::default();
+                let _ = (editor.kill(), editor.wait());
+
                 // The question of the editor about what is not saved, whose buttons nobody sees.
                 let mut editor = open("lume-edit", "\u{2022} notas.txt", "").await;
                 for (asked, goes) in [("fecha a aba", false), ("fecha a ata.md sem salvar", false), ("fecha a aba, mas não fecha sem salvar", false), ("fecha a aba sem salvar", true)] {

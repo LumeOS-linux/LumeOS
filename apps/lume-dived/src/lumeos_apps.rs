@@ -106,6 +106,8 @@ pub(crate) const WHICH_FIELD: &str = "refused: after that click nobody knows whe
      Nothing was typed. Click in the text, or in the field, with a `name` that says which one it is, and then type";
 /// The file that was to come to the front of the editor is not there, as its title says.
 pub(crate) const NOT_OPEN: &str = "refused: the title of the editor is not the one of the file that was to open, and what is in front may be another text of the user. Nothing went there. A file that cannot be read never opens: look at the title again, and if it is still another, tell the user that the file did not open. If the file is in front already, click on it by its name";
+/// A file that another program opened, where a text of that name was in front before.
+pub(crate) const SAME_NAME: &str = "refused: a file of this same name was in front of the editor before the one that was asked for was opened, and nothing tells which of the two this is. It was not erased, changed or saved. Do not try it another way: ask the user to look at the folder under the name";
 /// Enter in the field that replaces.
 pub(crate) const REPLACES: &str = "refused: Enter there would replace what was found in the text, and the user did not ask for a change";
 
@@ -440,6 +442,8 @@ struct Opens {
     /// How long it may take to come.
     takes: std::time::Duration,
     what: Awaited,
+    /// The title cannot tell: it was the same before, and that may be a file of another folder.
+    doubt: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -454,9 +458,10 @@ enum Awaited {
     Maybe,
 }
 
-/// A file may take so long to show in the title of an editor that is open, and one that a program opens there.
+/// How long what would change a text waits for the title: for a file that is opened in the editor, and for one that a program
+/// opens there. Nobody measured these. When the time is over it is refused, and never goes on.
 const FILE_OPENS: std::time::Duration = std::time::Duration::from_secs(1);
-const PROGRAM_OPENS: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const PROGRAM_OPENS: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The names that the editor may show when `bin` opens with `args`, if that opens the editor: none when it gets no file.
 pub(crate) fn opened_in_the_editor(bin: &str, args: &[String]) -> Option<Vec<String>> {
@@ -548,6 +553,14 @@ fn says_the_file(said: &str, name: &str) -> bool {
     }
     let around = format!("{around} {rest}");
     found && (means_the_text(&said) || words_of_button(&around).iter().all(|word| AROUND.contains(&word.as_str())))
+}
+
+/// Whether `op` saves the text in front.
+fn writes_the_file(op: &DiveInputOp, said: &str) -> bool {
+    match op {
+        DiveInputOp::PointerClick { .. } => !says_a_file(said) && has_word(said, &["save", "salvar", "salva", "gravar"]),
+        _ => !goes_up(op) && Combo::of(op).is_some_and(|c| c.ctrl && c.key == "s"),
+    }
 }
 
 /// Whether `op` changes, saves or closes the text in front, when that may be another than the one that was asked for. What only
@@ -813,13 +826,26 @@ impl Typed {
         self.still_comes(&front.title)
     }
 
-    fn still_comes(&self, title: &str) -> Option<std::time::Duration> {
+    /// Whether what is in front may be of another folder than the file that was asked for.
+    fn doubts(&self, title: &str) -> bool {
+        self.opens.as_ref().is_some_and(|opens| opens.doubt && opens.is_there(title))
+    }
+
+    pub(crate) fn still_comes(&self, title: &str) -> Option<std::time::Duration> {
         self.opens.as_ref().filter(|opens| !opens.is_there(title))?.left()
     }
 
-    /// An app is about to open for `task`: when that is the editor, with the file `opens` or with a new text.
-    pub(crate) fn opening(mut self, task: u64, opens: Vec<String>) -> Self {
-        self.opens = Some(Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what: Awaited::Named(opens) });
+    /// A program opened a file in the editor for `task`, by one of these `names`. With none it opens a new text where the editor
+    /// is open already, and else the ones of before. `there` are the titles that the editor has now.
+    pub(crate) fn opening(mut self, task: u64, names: Vec<String>, there: &[&str]) -> Self {
+        let new = names.is_empty();
+        if new && there.is_empty() {
+            return self;
+        }
+        let what = Awaited::Named(if new { vec!["Untitled".into()] } else { names });
+        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false };
+        let doubt = !new && there.iter().any(|title| opens.is_there(title));
+        self.opens = Some(Opens { doubt, ..opens });
         self
     }
 
@@ -899,10 +925,13 @@ impl Typed {
         let at = |from: Keyboard, ops: &[DiveInputOp]| ops.iter().fold(from, |at, op| at.after(op, &self.said));
         let from = self.keyboard();
         // What was to come is there: from here on the user, or the request, may go to another.
-        let mut opens = self.opens.clone().filter(|opens| opens.what == Awaited::Maybe || !opens.is_there(&front.title));
+        let mut opens = self.opens.clone().filter(|opens| opens.doubt || opens.what == Awaited::Maybe || !opens.is_there(&front.title));
         for (n, op) in ops.iter().enumerate() {
             if let Some(what) = self.awaits(op, at(from, &ops[..n]), &front.title) {
-                opens = Some(Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what });
+                // A click on that same name proves nothing more.
+                let doubted = opens.is_some_and(|opens| opens.doubt && opens.is_there(&front.title));
+                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false };
+                opens = Some(Opens { doubt: doubted && now.is_there(&front.title), ..now });
             }
         }
         // Nothing that began or ended in a field is a piece of the text.
@@ -1039,6 +1068,9 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     }
     if app == App::Editor && !before.clone().pointing_at(said).may_change(title, ops) {
         return Say::Never(NOT_OPEN);
+    }
+    if app == App::Editor && before.doubts(title) && ops.iter().any(|op| writes_the_file(op, said) || wants != Wants::No && (selects_all(op) || touches(op, said))) {
+        return Say::Never(SAME_NAME);
     }
     if asks_first {
         return ask(Does::InApp(InApp::ChangeAll), name);
@@ -2311,7 +2343,7 @@ mod tests {
         for (bin, given) in [("lume-edit", args(&["/x/dados.csv"])), ("gio", args(&["launch", "/usr/share/applications/org.lumeos.Edit.desktop", "/x/dados.csv"]))] {
             let names = opened_in_the_editor(bin, &given).unwrap();
             assert_eq!(names, ["dados.csv"], "{bin}");
-            let opens = Typed { window: "9".into(), ..Typed::default() }.opening(7, names);
+            let opens = Typed { window: "9".into(), ..Typed::default() }.opening(7, names, &[NOTES]);
             assert!(opens.still_comes(NOTES).is_some_and(|left| left <= PROGRAM_OPENS) && opens.still_comes("dados.csv").is_none());
             for change in changes() {
                 let change = std::slice::from_ref(&change);
@@ -2319,6 +2351,25 @@ mod tests {
                 assert_eq!(run(&opens, &[("dados.csv", "", change)]), Ok(()), "{bin}: {change:?}");
             }
         }
+        // With that name in front before, the title does not tell whether it opened: the text may be of another folder.
+        for (there, doubt) in [(&["dados.csv"][..], true), (&["\u{2022} dados.csv"], true), (&[NOTES], false), (&[], false)] {
+            let opens = fresh().opening(7, vec!["dados.csv".into()], there);
+            for change in [keys("ctrl+a"), text("oi"), keys("Delete"), keys("ctrl+s")] {
+                let change = std::slice::from_ref(&change);
+                let goes = if doubt { Err(SAME_NAME) } else { Ok(()) };
+                assert_eq!(run(&opens, &[("dados.csv", "", change)]), goes, "{there:?}: {change:?}");
+                assert_eq!(run(&opens, &[("dados.csv", "", &[keys("Down")]), ("dados.csv", "dados.csv", &on), ("dados.csv", "", change)]), goes, "{there:?}, and a click on it: {change:?}");
+                assert_eq!(run(&opens, &[(NOTES, "", change)]), if change[0] == keys("ctrl+a") { Ok(()) } else { Err(NOT_OPEN) }, "{there:?}: {change:?}");
+            }
+            assert_eq!(run(&opens, &[("dados.csv", "Salvar", &on)]), if doubt { Err(SAME_NAME) } else { Ok(()) }, "{there:?}");
+            // What changes nothing that was there still goes.
+            let writes = |ops: &[DiveInputOp]| super::judge(App::Editor, "dados.csv", "abre dados.csv e escreve oi", "", &opens, ops);
+            assert_eq!(writes(&[text("oi")]), Say::Go, "{there:?}");
+        }
+        // The editor with no file: a new text where it is open, and the ones of before where it is not.
+        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES]), &[(NOTES, "", &[text("oi")])]), Err(NOT_OPEN));
+        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES]), &[("Untitled", "", &[text("oi")])]), Ok(()));
+        assert_eq!(run(&fresh().opening(7, vec![], &[]), &[(NOTES, "", &[text("oi")])]), Ok(()));
         assert_eq!(opened_in_the_editor("lume-edit", &[]), Some(vec![]));
         for (bin, given) in [("gio", args(&["launch", "/usr/share/applications/org.gnome.Loupe.desktop", "/x/a.png"])), ("lume-files", args(&["/x"])), ("firefox", vec![])] {
             assert_eq!(opened_in_the_editor(bin, &given), None, "{bin}");
