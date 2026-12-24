@@ -10074,7 +10074,7 @@ pub(crate) mod tests {
     }
 
     /// A model that gives one of `plans` to each question, whoever asks, and then the last one.
-    fn answers_in_order(name: &str, plans: &[&str]) -> FakeCli {
+    pub(crate) fn answers_in_order(name: &str, plans: &[&str]) -> FakeCli {
         let answers: String = plans
             .iter()
             .enumerate()
