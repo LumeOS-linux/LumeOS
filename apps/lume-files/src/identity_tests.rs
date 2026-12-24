@@ -1169,7 +1169,9 @@ fn a_click_on_the_way_chooses_what_was_seen_or_only_stops_it() {
             for after in (0..=520).step_by(52) {
                 let mut sim = Sim::new(view, false);
                 let (kept, at) = (sim.shown()[0].0.clone(), sim.middle().1);
-                sim.app.tab_mut().selected = [sim.pos(&kept)].into_iter().collect();
+                let pos = sim.pos(&kept);
+                sim.app.tab_mut().click(pos, false, false);
+                assert_eq!(sim.selected(), [kept.clone()]);
                 let mut list = Gliding::new(sim, Point::new(at.x, at.y + off));
                 list.frames(after);
                 let (seen, was, what) = (list.seen(), list.y(), format!("{view:?}, {off} px off, {after} ms after the wheel"));
