@@ -829,6 +829,8 @@ mod tests {
         let all = |events: &[(Point, cosmic::iced::Event)]| says(bar(), events).concat();
         // Told once, and lifted it presses nothing.
         assert_eq!(all(&[down(one, zoom), frame(600), frame(700), up(one, zoom)]), menu);
+        // One that never came up does not keep the next from it.
+        assert_eq!(all(&[down(one, zoom), frame(600), down(two, zoom), frame(700), frame(1300), up(two, zoom)]), [Event::Menu, Event::Menu]);
         // Lifted before, it is a press as it was.
         assert_eq!(all(&[down(one, zoom), frame(100), up(one, zoom), frame(600)]), maximize);
         // Gone from the button, or with another finger down, it is not held.
