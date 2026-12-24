@@ -19535,12 +19535,28 @@ sys.stdin.read()
                     all
                 }).unwrap()
             };
-            // Any one key: the lines above stand for what the steps did, and Files, which takes Ctrl+Shift+N, is not in front here.
-            let n = r#"{"type":"key","key":"Tab"}"#;
+            // Files as it runs: only with it in front does a plan hold these keys together, and they say where the folder begins.
+            let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-folder-{}", std::process::id()));
+            let files = home.join(".local/bin/lume-files");
+            fs::create_dir_all(files.parent().unwrap()).unwrap();
+            fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), &files).unwrap();
+            for path in files.ancestors().take(4) {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            HOME.set(Some(home.clone()));
+            let mut app = start(&files, &[]);
+            let pid = app.id();
+            let in_files = move |st: &mut SharedState| {
+                let front = &mut st.wm_state.windows[0];
+                (front.app_id, front.pid) = ("org.lumeos.Files".into(), pid);
+            };
+            let n = r#"{"type":"key","keys":["ctrl","shift","n"]}"#;
             let name = r#"{"type":"type_text","text":"Viagem"}"#;
             let enter = r#"{"type":"key","keys":["Return"]}"#;
             let plan = |steps: &[&str]| format!(r#"{{"ops":[{}]}}"#, steps.join(","));
-            let (whole, first, second, third) = (plan(&[n, name, enter]), plan(&[n]), plan(&[name]), plan(&[enter]));
+            // A step at a time, the model says that more of them come.
+            let more = |step: &str| format!(r#"{{"ops":[{step}],"continue_loop":true}}"#);
+            let (whole, first, second, third) = (plan(&[n, name, enter]), more(n), more(name), plan(&[enter]));
             let click = plan(&[r#"{"type":"click","x":5,"y":5}"#]);
             let typed = "typed the text";
             for (test, answers, staged, ok) in [
@@ -19552,12 +19568,15 @@ sys.stdin.read()
             ] {
                 let mut answers: Vec<&str> = answers.into_iter().map(String::as_str).collect();
                 answers.push(GIVES_UP);
-                let turn = run(test, &answers, staged).await;
+                let turn = run_with(test, &answers, staged, in_files).await;
                 assert_eq!(turn.ok, ok, "{test}: {}", turn.answer);
                 if ok {
                     assert!(turn.answer.contains("riei a pasta") && !turn.answer.contains("confer") && !turn.answer.contains("confirmar"), "{test}: {}", turn.answer);
                 }
             }
+            HOME.set(None);
+            let _ = (app.kill(), app.wait());
+            let _ = fs::remove_dir_all(&home);
         }
 
         #[tokio::test]
@@ -19785,15 +19804,24 @@ sys.stdin.read()
         async fn typing_does_not_press_its_target_again() {
             // R-VISTO B1, through the steps themselves: the click goes out, and then the field does not take the
             // keyboard, so the text may be tried again
+            // a button that sends nothing, for another one is not even pressed to type
+            let harmless = || screen(true).map(|mut screen| {
+                screen.elements[0].name = "Negrito".into();
+                screen
+            });
             for (i, types) in [
                 r#"{"ops":[{"type":"type_text","target":"Seguir","text":"Ana"}]}"#,
                 r#"{"ops":[{"type":"type_text","x":100,"y":50,"text":"Ana"}]}"#,
                 r#"{"ops":[{"type":"type_text","element":7,"target":"Seguir","text":"Ana"}]}"#,
             ].iter().enumerate() {
+                crate::actions::tests::describe_screen(harmless());
+                let on_it = types.replace("Seguir", "Negrito");
+                let turn = run(&format!("types{i}"), &[&on_it, &on_it, GIVES_UP], vec![]).await;
+                assert_eq!((turn.inputs, turn.asked.len(), turn.ok), (1, 3, false), "{on_it}: {}", turn.answer);
+                assert!(turn.asked[2].contains(REPEATED), "{on_it}: {}", turn.answer);
                 crate::actions::tests::describe_screen(screen(true));
-                let turn = run(&format!("types{i}"), &[types, types, GIVES_UP], vec![]).await;
-                assert_eq!((turn.inputs, turn.asked.len(), turn.ok), (1, 3, false), "{types}: {}", turn.answer);
-                assert!(turn.asked[2].contains(REPEATED), "{types}: {}", turn.answer);
+                let turn = run(&format!("refused{i}"), &[types, types, GIVES_UP], vec![]).await;
+                assert_eq!((turn.inputs, turn.ok), (0, false), "{types}: {}", turn.answer);
                 // it had been clicked for itself
                 let clicks = r#"{"ops":[{"type":"click","target":"Seguir"}],"continue_loop":true}"#;
                 let turn = run(&format!("clicks{i}"), &[clicks, types, GIVES_UP], vec![]).await;
