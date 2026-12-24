@@ -26,6 +26,8 @@ const SHOWS: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 600 })
 const FORM: Pace = Pace { before: Duration::from_millis(17), after: Duration::from_millis(17), every: Duration::from_millis(12), rests: Duration::from_millis(20), stride: f64::INFINITY };
 /// Clicks in one batch. A stop comes between two of them.
 const TOGETHER: usize = 4;
+/// What is smaller than this on the screen, both ways, is a dot.
+const DOT: f64 = 6.0;
 /// How far a corner may be from the way that is left without it, in pixels.
 const ASIDE: f64 = 1.5;
 
@@ -133,6 +135,23 @@ impl Lapis {
         self.board.letters[size as usize]
     }
 
+    /// Whether anything of the shape would be seen. A detail that does not fit is left out and counted by who draws the figure; the main
+    /// piece of one that does not fit is a figure that is missing.
+    pub(crate) fn fits(shape: &Shape, area: &Area) -> bool {
+        let ends: Vec<Point> = match shape {
+            Shape::Ellipse { at, .. } | Shape::Rectangle { at, .. } => vec![(at.x, at.y), (at.x + at.w, at.y + at.h)],
+            Shape::Polygon { points, .. } | Shape::Line { points, .. } => points.clone(),
+            Shape::Arrow { from, to, .. } => vec![*from, *to],
+            Shape::Text { .. } => return true,
+        };
+        let ends: Vec<_> = ends.into_iter().map(|point| area.screen(point)).collect();
+        let span = |of: fn(&(f64, f64)) -> f64| {
+            let (low, high) = ends.iter().map(of).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| (low.min(at), high.max(at)));
+            high - low
+        };
+        span(|at| at.0).max(span(|at| at.1)) >= DOT
+    }
+
     /// Draws one shape over all that is there. An `Ok` tells that the app had the tool and that all of it went out.
     pub(crate) async fn draw(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape, area: &Area) -> Result<(), Missed> {
         let began = Instant::now();
@@ -153,6 +172,9 @@ impl Lapis {
     }
 
     async fn draws(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape, area: &Area, ready: &mut Option<Instant>) -> Result<(), Missed> {
+        if !Self::fits(shape, area) {
+            return Err(before("the shape is too small to be seen"));
+        }
         let at = |points: &[Point]| points.iter().map(|point| area.screen(*point)).collect::<Vec<_>>();
         match shape {
             Shape::Ellipse { at: rect, paint } | Shape::Rectangle { at: rect, paint } => {
@@ -164,7 +186,7 @@ impl Lapis {
             }
             Shape::Polygon { points, paint } => {
                 let whole = at(points);
-                let corners = thin(&whole, self.board.one_place).filter(|corners| corners.len() > 2);
+                let corners = thin(&whole, self.board.one_place, true).filter(|corners| corners.len() > 2);
                 self.chooses(shared, if corners.is_some() { Tool::Line } else { Tool::Pencil }, Some(*paint), paint.line).await?;
                 *ready = Some(Instant::now());
                 match corners {
@@ -176,7 +198,7 @@ impl Lapis {
             Shape::Line { points, color, smooth } => {
                 let whole = at(points);
                 let long = whole.windows(2).map(|two| far(two[0], two[1])).sum::<f64>();
-                let corners = thin(&whole, self.board.one_place).filter(|_| !smooth && long >= self.board.shortest);
+                let corners = thin(&whole, self.board.one_place, false).filter(|_| !smooth && long >= self.board.shortest);
                 self.chooses(shared, if corners.is_some() { Tool::Line } else { Tool::Pencil }, None, *color).await?;
                 *ready = Some(Instant::now());
                 match corners {
@@ -379,31 +401,36 @@ fn far(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
-/// The way without the points that an app takes for the one before. `None` when it is not the same way any more.
-fn thin(points: &[(f64, f64)], one_place: f64) -> Option<Vec<(f64, f64)>> {
+/// The way without the points that an app takes for the one before. `None` when it is not the same way any more, or when a corner is
+/// so near the first one that the app would end the line there.
+fn thin(points: &[(f64, f64)], one_place: f64, is_closed: bool) -> Option<Vec<(f64, f64)>> {
     let mut left: Vec<(f64, f64)> = Vec::new();
     for point in points {
         if left.last().is_none_or(|last| far(*last, *point) >= one_place) {
             left.push(*point);
         }
     }
-    // Neither may the last one be on the first, which closes it, nor the end be cut off.
-    let last = *points.last()?;
-    if left.len() > 1 && left.last() != Some(&last) {
+    let first = *left.first()?;
+    if is_closed {
+        // The way back to the first one is the last click.
+        while left.len() > 1 && far(left[left.len() - 1], first) < one_place {
+            left.pop();
+        }
+    } else if left.len() > 1 && left.last() != points.last() {
         left.pop();
-        left.push(last);
+        left.extend(points.last());
     }
+    let ends: Vec<_> = left.iter().copied().zip(left.iter().copied().skip(1).chain(is_closed.then_some(first))).collect();
     let to_way = |p: (f64, f64)| {
-        let ends = left.iter().copied().zip(left.iter().copied().skip(1).chain(left.first().copied()));
-        ends.map(|(a, b)| {
+        let to_side = |&(a, b): &((f64, f64), (f64, f64))| {
             let size = far(a, b).powi(2);
             let part = if size == 0.0 { 0.0 } else { (((p.0 - a.0) * (b.0 - a.0) + (p.1 - a.1) * (b.1 - a.1)) / size).clamp(0.0, 1.0) };
             far(p, (a.0 + part * (b.0 - a.0), a.1 + part * (b.1 - a.1)))
-        })
-        .fold(f64::INFINITY, f64::min)
+        };
+        ends.iter().map(to_side).fold(f64::INFINITY, f64::min)
     };
-    let apart = left.windows(2).all(|two| far(two[0], two[1]) >= one_place);
-    (left.len() > 1 && apart && points.iter().all(|point| to_way(*point) <= ASIDE)).then_some(left)
+    let is_apart = left.windows(2).all(|two| far(two[0], two[1]) >= one_place) && left.iter().skip(1).all(|corner| far(*corner, first) >= one_place);
+    (left.len() > 1 && is_apart && points.iter().all(|point| to_way(*point) <= ASIDE)).then_some(left)
 }
 
 #[cfg(test)]
@@ -533,7 +560,7 @@ mod tests {
         let sent = told(&seen, from);
         assert_eq!(sent[sent.len() - 4..], ["click 400.0 300.0", "click 500.0 300.0", "click 450.0 380.0", "click 400.0 300.0"]);
         let from = ops(&seen).len();
-        let curve = (0..40).map(|i| f64::from(i) * std::f64::consts::TAU / 40.0).map(|a| (500.0 + 20.0 * a.cos(), 400.0 + 20.0 * a.sin())).collect();
+        let curve = (0..40).map(|i| f64::from(i) * std::f64::consts::TAU / 40.0).map(|a| (500.0 + 6.0 * a.cos(), 400.0 + 6.0 * a.sin())).collect();
         daemon::as_task(&shared, lapis.draw(&shared, &Shape::Polygon { points: curve, paint: BLUE }, &AREA)).await.unwrap();
         let sent = told(&seen, from);
         assert!(sent[0] == "p" && sent.iter().filter(|what| *what == "down").count() == 1 && !sent.iter().any(|what| what.starts_with("click")), "{sent:?}");
@@ -573,9 +600,20 @@ mod tests {
 
     #[test]
     fn points_that_are_one_place_for_the_app_are_left_out_only_when_the_way_stays() {
-        let line = |points: &[(f64, f64)]| thin(points, 9.0);
+        let line = |points: &[(f64, f64)]| thin(points, 9.0, false);
         assert_eq!(line(&[(0.0, 0.0), (4.0, 0.0), (50.0, 0.0)]), Some(vec![(0.0, 0.0), (50.0, 0.0)]));
         assert_eq!(line(&[(0.0, 0.0), (50.0, 0.0), (50.0, 5.0)]), None, "its corner would go");
         assert_eq!(line(&[(0.0, 0.0), (3.0, 3.0)]), None);
+        assert_eq!(line(&[(0.0, 0.0), (50.0, 0.0), (4.0, 1.0), (50.0, 50.0)]), None, "the app would end it at the third");
+        let round: Vec<_> = (0..40).map(|i| f64::from(i) * std::f64::consts::TAU / 40.0).map(|a| (60.0 * a.cos(), 60.0 * a.sin())).collect();
+        let corners = thin(&round, 10.0, true).expect("it is round still");
+        assert!(corners.len() < 40 && far(corners[0], corners[corners.len() - 1]) >= 10.0, "{corners:?}");
+    }
+
+    #[test]
+    fn a_dot_does_not_fit_and_a_long_thin_shape_does() {
+        let of = |w, h| Shape::Ellipse { at: Rect { x: 5.0, y: 5.0, w, h }, paint: BLUE };
+        assert!(!Lapis::fits(&of(5.0, 5.0), &AREA) && Lapis::fits(&of(40.0, 2.0), &AREA));
+        assert!(!Lapis::fits(&of(10.0, 10.0), &Area { w: 500.0, ..AREA }), "it is the screen that counts");
     }
 }
