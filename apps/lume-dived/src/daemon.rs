@@ -4384,8 +4384,12 @@ pub(crate) async fn start_prompt_turn(
             st.looked_under = st.looked.clone().or_else(|| crate::brake::menu_owner(&st.wm_state).map(|w| w.id.clone()));
         }
         let direct = direct.filter(|_| st.acts_on_windows());
-        if let Some(allowed) = direct {
+        let is_direct = direct.is_some();
+        if is_direct {
             st.direct = Some(turn);
+        }
+        // What answers a question of the Dive itself needs no model, which knows nothing of what was shown.
+        if let Some(allowed) = direct.filter(|_| answer.is_none()) {
             st.times.routed(epoch, TurnPath::Fast);
             let (cancel_tx, _) = watch::channel(false);
             st.active_cancel = Some(cancel_tx);
@@ -4399,7 +4403,7 @@ pub(crate) async fn start_prompt_turn(
             return DaemonReply::ok_status(status);
         }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
-        let reflex = matches!(route, RouteDecision::Reflex(_));
+        let reflex = !is_direct && matches!(route, RouteDecision::Reflex(_));
         if st.acts_on_windows()
             && let Some(request) = named.or_else(|| answer.filter(|_| !reflex))
         {
@@ -4887,9 +4891,22 @@ fn gets_ready(st: &SharedState) {
 }
 
 /// Opens an address or an app for the direct Dive.
-pub(crate) async fn open_direct(shared: &Arc<Mutex<SharedState>>, url: Option<String>, app: Option<String>) -> Result<(), String> {
+pub(crate) async fn open_direct(shared: &Arc<Mutex<SharedState>>, url: Option<String>, app: Option<String>) -> Result<(), NotOpened> {
     let opened = Box::pin(execute_mcp_open(shared, url, app, Vec::new())).await;
-    if opened.ok { Ok(()) } else { Err(opened.error.unwrap_or_else(|| "it did not open".into())) }
+    if opened.ok {
+        return Ok(());
+    }
+    let asks = opened.payload.as_ref().and_then(|p| p["for_user"].as_str()).map(String::from);
+    // What was not found has words for the user as well, and then the model may know another way. A question is for them alone.
+    let waits = shared.lock().await.name_asked.until().is_some();
+    Err(NotOpened { why: opened.error.unwrap_or_else(|| "it did not open".into()), asks: asks.filter(|_| waits) })
+}
+
+/// Why nothing opened: what the model hears, and what the user is asked when more than one has the name.
+#[derive(Debug)]
+pub(crate) struct NotOpened {
+    pub(crate) why: String,
+    pub(crate) asks: Option<String>,
 }
 
 /// What the direct Dive is about to type, which the trace keeps out of the last word.
@@ -9269,6 +9286,8 @@ pub(crate) mod tests {
     mod since_accepted;
 
     mod direct_ends;
+
+    mod which_one;
 
     mod outside;
 
