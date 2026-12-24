@@ -11,6 +11,7 @@ import androidx.core.content.ContextCompat
 import com.lume.routines.RoutinesRuntime
 import com.lume.routines.migration.HandoverState
 import com.lume.routines.widget.WidgetUpdater
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,8 +71,8 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
         val ours = runtime.handover.state.map { it != HandoverState.WAITING }.distinctUntilChanged()
         // Before the screen's: it goes off knowing who uses the device.
         moment.held.value = runtime.holders.value
-        s.launch { lingering(runtime.holders, HELD_AFTER_MS).collect { moment.held.value = it } }
-        s.launch { runScreen(ours, screenOn, { controller.onScreenOff(moment.held.value.isNotEmpty()) }, controller::onScreenOn) }
+        s.launch { lingering(runtime.holders, HELD_AFTER_MS, ::awake).collect { moment.held.value = it } }
+        s.launch { runScreen(ours, screenOn, { controller.onScreenOff { moment.held.value.isNotEmpty() } }, controller::onScreenOn) }
         s.launch { runHeld(ours, screenOn, moment.held, controller::airplane) }
         s.launch { screenOn.collect { if (it) moment.shell.value = controller.isReady() } }
         s.launch { runAutoAnimations(ours) }
@@ -92,6 +93,21 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
     /** The system went dark or light. */
     fun onNightMode(isDark: Boolean) {
         night.value = isDark
+    }
+
+    /**
+     * Waits [ms] with the processor kept awake: asleep, the time would stand still. It stays so
+     * for a little after, for what comes next to be done, and ends by itself whatever happens.
+     */
+    private suspend fun awake(ms: Long) {
+        val lock = context.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lume:routines")
+        lock.acquire(ms + 10_000)
+        try {
+            delay(ms)
+        } catch (e: CancellationException) {
+            if (lock.isHeld) lock.release()
+            throw e
+        }
     }
 
     /**
@@ -165,31 +181,26 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
         /** A minute after what used the device ended: it may be back at once. */
         const val HELD_AFTER_MS = 60_000L
 
-        /** [holders], and the last of them for [after] more. */
+        /** [holders], and the last of them for [after] more, waited by [pause]. */
         @OptIn(ExperimentalCoroutinesApi::class)
-        fun lingering(holders: Flow<Set<Holder>>, after: Long): Flow<Set<Holder>> {
+        fun lingering(holders: Flow<Set<Holder>>, after: Long, pause: suspend (Long) -> Unit = { delay(it) }): Flow<Set<Holder>> {
             var had = false
             return holders.distinctUntilChanged().transformLatest { now ->
-                if (now.isEmpty() && had) delay(after)
+                if (now.isEmpty() && had) pause(after)
                 had = now.isNotEmpty()
                 emit(now)
             }
         }
 
-        /** The airplane mode that waited: with the screen still off, once nobody uses the device. */
+        /** Calls [airplane] whenever the screen is off and nobody uses the device: whether one waited is for it to know. */
         suspend fun runHeld(
             ours: Flow<Boolean>,
             screenOn: StateFlow<Boolean>,
             held: StateFlow<Set<Holder>>,
             airplane: suspend (still: () -> Boolean) -> Unit,
         ) {
-            var waited = false
-            combine(ours, screenOn, held) { o, s, h -> if (o && !s) h.isNotEmpty() else null }.distinctUntilChanged().collectLatest {
-                when (it) {
-                    null -> waited = false
-                    true -> waited = true
-                    false -> if (waited) airplane { !screenOn.value && held.value.isEmpty() }
-                }
+            combine(ours, screenOn, held) { o, s, h -> o && !s && h.isEmpty() }.distinctUntilChanged().collectLatest {
+                if (it) airplane { !screenOn.value && held.value.isEmpty() }
             }
         }
 

@@ -18,26 +18,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** A phone whose airplane mode and power saving are what the commands made them. */
-private class FakePhone : PrivilegedShell {
+internal class FakePhone : PrivilegedShell {
     var airplane = "0"
     var power = "0"
     var broken = false
     var slow = 0L
+    /** These are done, and their answer is lost. */
+    var mute = emptySet<String>()
+    /** It reads, and changes nothing. */
+    var refuses = false
+    var airplaneOn: () -> Unit = {}
     override suspend fun isReady() = !broken
     override suspend fun exec(command: String): Result<String> {
         delay(slow)
         if (broken) return Result.failure(IllegalStateException("EXIT=1"))
-        return Result.success(
+        if (refuses && command.startsWith("cmd ")) return Result.failure(IllegalStateException("EXIT=255"))
+        val said = Result.success(
             when (command) {
                 "settings get global airplane_mode_on" -> airplane
                 "settings get global low_power" -> power
-                "cmd connectivity airplane-mode enable" -> "".also { airplane = "1" }
+                "cmd connectivity airplane-mode enable" -> "".also { airplane = "1"; airplaneOn() }
                 "cmd connectivity airplane-mode disable" -> "".also { airplane = "0" }
                 "cmd power set-mode 1" -> "".also { power = "1" }
                 "cmd power set-mode 0" -> "".also { power = "0" }
                 else -> error(command)
             }
         )
+        return if (command in mute) Result.failure(IllegalStateException("no answer")) else said
     }
 }
 
@@ -67,6 +74,23 @@ class ScreenTest {
     @Test fun `a read or a command that fails is not taken as done`() = runTest {
         phone.broken = true
         controller.onScreenOff()
+        assertFalse(store.appliedAirplaneByUs || store.appliedPowerSaveByUs)
+    }
+
+    @Test fun `a command that worked with its answer lost is undone all the same`() = runTest {
+        phone.mute = setOf("cmd connectivity airplane-mode enable", "cmd power set-mode 1")
+        controller.onScreenOff()
+        assertEquals("1" to "1", phone.airplane to phone.power)
+        assertTrue(store.appliedAirplaneByUs && store.appliedPowerSaveByUs)
+        assertTrue(controller.onScreenOn())
+        assertEquals("0" to "0", phone.airplane to phone.power)
+    }
+
+    @Test fun `a command that failed and changed nothing leaves nothing owed`() = runTest {
+        // Owed, it would end the airplane mode the user turns on later.
+        phone.refuses = true
+        controller.onScreenOff()
+        assertEquals("0" to "0", phone.airplane to phone.power)
         assertFalse(store.appliedAirplaneByUs || store.appliedPowerSaveByUs)
     }
 

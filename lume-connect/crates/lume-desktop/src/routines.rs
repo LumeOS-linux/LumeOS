@@ -29,7 +29,12 @@ pub type Refused = (&'static str, &'static str);
 /// The file's `why` while the device has no key in use, ahead of the device's own.
 const NO_KEY: &str = "no_pair_key";
 
+/// How far ahead of this computer's clock a device's may be for its word in the open to count.
+const AHEAD_MS: i64 = 5 * 60 * 1000;
+
 pub const TIMEOUT: Refused = ("timeout", "the device didn't answer in time: it may have changed");
+/// Before the request went: nothing changed.
+pub const SILENT: Refused = ("offline", "the device did not answer");
 
 /// A file's name, and what a routine goes by.
 fn plain(id: &str, upper: bool) -> bool {
@@ -97,9 +102,30 @@ pub fn answer(said: &Value) -> Result<(), Refused> {
     })
 }
 
+/// Which way it came.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// On the `bus`: a relay could have made it up, its age too.
+    Open,
+    /// The device's own answer, proven by its key.
+    Sealed,
+}
+
+/// What became of what was said.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Heard {
+    News,
+    /// Older than what is known, or not of this time: it is not shown.
+    Stale,
+    /// Not a list of routines, or of no device.
+    Nothing,
+}
+
 /// One device: what it said, whatever its key.
 struct Device {
     state: Map<String, Value>,
+    /// The age of its last sealed answer to this run: the only one nobody else could give.
+    proven: Option<(i64, i64)>,
     /// Whether it had a key when its file was written.
     keyed: bool,
 }
@@ -110,6 +136,8 @@ pub struct Book {
     /// Whether a device has a key in use now.
     has_key: Box<dyn Fn(&str) -> bool + Send + Sync>,
     devices: Mutex<HashMap<String, Device>>,
+    /// The devices being read sealed, and whether one is to be read once more.
+    reading: Mutex<HashMap<String, bool>>,
 }
 
 /// `state` as the programs are to see it.
@@ -128,7 +156,7 @@ fn shown(state: &Map<String, Value>, keyed: bool) -> Map<String, Value> {
 
 impl Book {
     pub fn new(runtime_dir: &Path, has_key: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
-        Self { dir: runtime_dir.join("lume-routines"), has_key: Box::new(has_key), devices: Mutex::default() }
+        Self { dir: runtime_dir.join("lume-routines"), has_key: Box::new(has_key), devices: Mutex::default(), reading: Mutex::default() }
     }
 
     /// What the last run left is what is known of each device, and none is within reach yet.
@@ -147,38 +175,72 @@ impl Book {
             }
             state.insert("reachable".into(), false.into());
             let keyed = self.write(id, &state);
-            devices.insert(id.to_string(), Device { state, keyed });
+            devices.insert(id.to_string(), Device { state, proven: None, keyed });
         }
     }
 
-    /// `said` by a device that is there. Whether it is news: of two, the later one counts,
-    /// whichever way it took.
-    pub fn heard(&self, id: &str, name: &str, said: &Value, now_ms: i64) -> bool {
+    /// `said` by a device that is there.
+    ///
+    /// A sealed answer always counts, but for one that a later one of the same run of the app
+    /// overtook. In the open the later one counts, and none from a time still to come, unless
+    /// that is the clock the device has proven. What is [`Heard::Stale`] in the open may be the
+    /// truth all the same, with a made up age before it: the device is to be read sealed.
+    pub fn heard(&self, id: &str, name: &str, said: &Value, way: Said, now_ms: i64) -> Heard {
         if !device(id) {
-            return false;
+            return Heard::Nothing;
         }
         let Some(mut state) = read(said) else {
             // Not what it says.
             warn!(device = id, "its routines are not as this lumed knows them");
-            return false;
+            return Heard::Nothing;
         };
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         let before = devices.get(id);
-        if before.is_some_and(|b| age(&state) < age(&b.state)) {
-            return false;
+        let mut proven = before.and_then(|b| b.proven);
+        let age = age(&state);
+        let stale = match way {
+            Said::Sealed => proven.is_some_and(|p| p.0 == age.0 && age.1 < p.1),
+            Said::Open => {
+                let ahead = age.0 > now_ms.saturating_add(AHEAD_MS) && proven.is_none_or(|p| p.0 != age.0);
+                ahead || before.is_some_and(|b| age < self::age(&b.state))
+            }
+        };
+        if stale {
+            return Heard::Stale;
+        }
+        if way == Said::Sealed {
+            proven = Some(age);
         }
         for (k, v) in [("device", json!(id)), ("name", json!(name)), ("reachable", json!(true)), ("seen_ms", json!(now_ms))] {
             state.insert(k.into(), v);
         }
         let keyed = self.write(id, &state);
-        devices.insert(id.to_string(), Device { state, keyed });
-        true
+        devices.insert(id.to_string(), Device { state, proven, keyed });
+        Heard::News
+    }
+
+    /// The device is to be read sealed. Whether the caller is the one to: if somebody is at it,
+    /// they do it once more.
+    pub fn read_begins(&self, id: &str) -> bool {
+        let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        reading.insert(id.to_string(), true).is_none()
+    }
+
+    /// Whether whoever reads it is to do it now; if not, they are done.
+    pub fn read_again(&self, id: &str) -> bool {
+        let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if reading.get(id) == Some(&true) {
+            reading.insert(id.to_string(), false);
+            return true;
+        }
+        reading.remove(id);
+        false
     }
 
     /// Who is there now, by id and name.
     pub fn reach(&self, online: &[(&str, &str)], now_ms: i64) {
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
-        for (id, Device { state, keyed }) in devices.iter_mut() {
+        for (id, Device { state, keyed, .. }) in devices.iter_mut() {
             let there = online.iter().find(|(o, _)| o == id);
             if state["reachable"] == there.is_some() {
                 continue;
@@ -195,7 +257,7 @@ impl Book {
     /// A key came or went.
     pub fn keys_changed(&self) {
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
-        for (id, Device { state, keyed }) in devices.iter_mut() {
+        for (id, Device { state, keyed, .. }) in devices.iter_mut() {
             if (self.has_key)(id) != *keyed {
                 *keyed = self.write(id, state);
             }
@@ -266,7 +328,7 @@ mod tests {
     fn a_file_is_as_the_contract_has_it() {
         let d = dir();
         let book = Book::new(&d.0, |_| true);
-        assert!(book.heard("s22", "S22 Ultra", &phone(1_798_140_000_000, 12, true), 1_798_146_120_000));
+        assert_eq!(Heard::News, book.heard("s22", "S22 Ultra", &phone(1_798_140_000_000, 12, true), Said::Open, 1_798_146_120_000));
         let got = file(&d, "s22");
         let routine = |id: &str, enabled: bool, active: bool, waiting: Value| {
             json!({ "id": id, "enabled": enabled, "active": active, "waiting": waiting, "since_ms": null, "error": null })
@@ -291,20 +353,87 @@ mod tests {
         let d = dir();
         let book = Book::new(&d.0, |_| true);
         let on = |b: &Book| b.of("s22").unwrap()["routines"][0]["enabled"].clone();
-        assert!(book.heard("s22", "S22", &phone(5, 9, true), 1));
-        assert!(!book.heard("s22", "S22", &phone(5, 8, false), 2), "it took the longer way");
+        assert_eq!(Heard::News, book.heard("s22", "S22", &phone(5, 9, true), Said::Open, 1));
+        assert_ne!(Heard::News, book.heard("s22", "S22", &phone(5, 8, false), Said::Open, 2), "it took the longer way");
         assert_eq!(on(&book), true);
-        assert!(book.heard("s22", "S22", &phone(6, 1, false), 3));
+        assert_eq!(Heard::News, book.heard("s22", "S22", &phone(6, 1, false), Said::Open, 3));
         assert_eq!(on(&book), false);
         // The answer to a request and what is published may be the same one.
-        assert!(book.heard("s22", "S22", &phone(6, 1, false), 4));
+        assert_eq!(Heard::News, book.heard("s22", "S22", &phone(6, 1, false), Said::Open, 4));
+    }
+
+    #[test]
+    fn a_made_up_age_never_outlives_a_sealed_answer() {
+        const NOW: i64 = 1_798_146_120_000;
+        let d = dir();
+        let book = Book::new(&d.0, |_| true);
+        let on = |b: &Book| b.of("s22").unwrap()["routines"][0]["enabled"].clone();
+        let hear = |b: &Book, e: i64, s: i64, on: bool, way: Said| b.heard("s22", "S22", &phone(e, s, on), way, NOW);
+        // From a time still to come: not even the first one.
+        assert_eq!(hear(&book, i64::MAX, 1, true, Said::Open), Heard::Stale);
+        assert_eq!(hear(&book, NOW + AHEAD_MS + 1, 1, true, Said::Open), Heard::Stale);
+        assert!(book.of("s22").is_none());
+        // Within reason it counts, and holds back what is older, but not what is proven.
+        assert_eq!(hear(&book, NOW + AHEAD_MS, i64::MAX, true, Said::Open), Heard::News);
+        assert_eq!(hear(&book, NOW, 3, false, Said::Open), Heard::Stale);
+        assert_eq!(hear(&book, NOW, 4, false, Said::Sealed), Heard::News);
+        assert_eq!(on(&book), false);
+        // Then it goes on from there, in the open too.
+        assert_eq!(hear(&book, NOW, 3, true, Said::Open), Heard::Stale);
+        assert_eq!(hear(&book, NOW, 5, true, Said::Open), Heard::News);
+        // The same run of the app, numbered beyond the real one by who sees its epoch go by.
+        assert_eq!(hear(&book, NOW, i64::MAX, false, Said::Open), Heard::News);
+        assert_eq!(hear(&book, NOW, 6, true, Said::Open), Heard::Stale);
+        assert_eq!(hear(&book, NOW, 7, true, Said::Sealed), Heard::News);
+        assert_eq!(on(&book), true);
+        // Of two sealed ones that cross, the later.
+        assert_eq!(hear(&book, NOW, 6, false, Said::Sealed), Heard::Stale);
+        assert_eq!(on(&book), true);
+
+        // The made up one is what the file has when the lumed begins again.
+        assert_eq!(hear(&book, NOW + 1, i64::MAX, false, Said::Open), Heard::News);
+        let next = Book::new(&d.0, |_| true);
+        next.open();
+        assert_eq!(hear(&next, NOW, 8, true, Said::Open), Heard::Stale);
+        assert_eq!(hear(&next, NOW, 9, true, Said::Sealed), Heard::News);
+        assert_eq!((on(&next), &file(&d, "s22")["seq"]), (json!(true), &json!(9)));
+    }
+
+    #[test]
+    fn a_device_whose_clock_is_ahead_is_believed_once_it_proves_it() {
+        const NOW: i64 = 1_798_146_120_000;
+        let d = dir();
+        let book = Book::new(&d.0, |_| true);
+        let hear = |b: &Book, e: i64, s: i64, way: Said| b.heard("s22", "S22", &phone(e, s, true), way, NOW);
+        let ahead = NOW + 24 * 3_600_000;
+        assert_eq!(hear(&book, ahead, 1, Said::Open), Heard::Stale);
+        assert_eq!(hear(&book, ahead, 2, Said::Sealed), Heard::News);
+        assert_eq!(hear(&book, ahead, 3, Said::Open), Heard::News);
+        assert_eq!(hear(&book, ahead + 1, 1, Said::Open), Heard::Stale);
+        // Its clock was put right, and the app began again: it says so sealed.
+        assert_eq!(hear(&book, NOW, 1, Said::Open), Heard::Stale);
+        assert_eq!(hear(&book, NOW, 2, Said::Sealed), Heard::News);
+        assert_eq!(hear(&book, NOW, 3, Said::Open), Heard::News);
+    }
+
+    #[test]
+    fn one_reads_a_device_and_once_more_if_it_was_wanted_meanwhile() {
+        let book = Book::new(Path::new("/nonexistent"), |_| true);
+        assert!(book.read_begins("s22"));
+        assert!(book.read_again("s22"));
+        assert!(!book.read_begins("s22"));
+        assert!(!book.read_begins("s22"));
+        assert!(book.read_begins("tab"));
+        assert!(book.read_again("s22"));
+        assert!(!book.read_again("s22"));
+        assert!(book.read_begins("s22"));
     }
 
     #[test]
     fn out_of_reach_it_stays_as_it_was_and_so_after_a_restart() {
         let d = dir();
         let book = Book::new(&d.0, |_| true);
-        book.heard("s22", "S22", &phone(5, 9, true), 10);
+        book.heard("s22", "S22", &phone(5, 9, true), Said::Open, 10);
         book.reach(&[("s22", "S22")], 20);
         assert_eq!(file(&d, "s22")["seen_ms"], 10, "nothing changed");
         book.reach(&[("tab", "Tab")], 30);
@@ -319,7 +448,7 @@ mod tests {
         assert_eq!(file(&d, "s22")["reachable"], false);
         assert_eq!(next.of("s22").unwrap()["seq"], 9);
         assert!(next.of("bad").is_none());
-        assert!(!next.heard("s22", "S22", &phone(5, 8, false), 50));
+        assert_ne!(Heard::News, next.heard("s22", "S22", &phone(5, 8, false), Said::Open, 50));
     }
 
     #[test]
@@ -332,7 +461,7 @@ mod tests {
         let book = Book::new(&d.0, move |_| has.load(Relaxed));
         book.keys_changed();
         assert!(!d.0.exists(), "it never said a thing");
-        book.heard("s22", "S22", &phone(5, 9, true), 10);
+        book.heard("s22", "S22", &phone(5, 9, true), Said::Open, 10);
         let without = file(&d, "s22");
         assert_eq!((&without["available"], &without["why"], &without["reachable"]), (&json!(false), &json!("no_pair_key"), &json!(true)));
         for r in without["routines"].as_array().unwrap() {
@@ -353,7 +482,7 @@ mod tests {
         let mut lost = phone(5, 10, true);
         lost["available"] = json!(false);
         lost["why"] = json!("no_pair_key");
-        assert!(book.heard("s22", "S22", &lost, 30));
+        assert_eq!(Heard::News, book.heard("s22", "S22", &lost, Said::Open, 30));
         assert_eq!(file(&d, "s22")["why"], "no_pair_key");
     }
 
@@ -376,14 +505,14 @@ mod tests {
             with(|v| v["routines"][1]["enabled"] = json!(1)),
             with(|v| v["routines"] = json!(vec![0; 65])),
         ] {
-            assert!(!book.heard("s22", "S22", &bad, 1), "{bad}");
+            assert_ne!(Heard::News, book.heard("s22", "S22", &bad, Said::Open, 1), "{bad}");
         }
         for id in ["", "pc", "../s22", ".s22", &"a".repeat(65)] {
-            assert!(!book.heard(id, "S22", &phone(5, 9, true), 1), "{id}");
+            assert_ne!(Heard::News, book.heard(id, "S22", &phone(5, 9, true), Said::Open, 1), "{id}");
         }
         assert!(!d.0.exists());
         // What a later app adds is not passed on.
-        assert!(book.heard("s22", "S22", &with(|v| v["routines"][0]["title"] = json!("x")), 1));
+        assert_eq!(Heard::News, book.heard("s22", "S22", &with(|v| v["routines"][0]["title"] = json!("x")), Said::Open, 1));
         assert!(!file(&d, "s22").to_string().contains("title"));
     }
 

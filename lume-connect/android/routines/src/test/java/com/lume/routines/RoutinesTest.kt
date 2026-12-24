@@ -1,5 +1,6 @@
 package com.lume.routines
 
+import android.content.ContextWrapper
 import com.lume.routines.automation.Holder
 import com.lume.routines.automation.Routine
 import com.lume.routines.automation.RoutineState
@@ -7,6 +8,7 @@ import com.lume.routines.automation.RoutinesBoard
 import com.lume.routines.automation.RoutinesEngine
 import com.lume.routines.automation.RoutinesMoment
 import com.lume.routines.automation.RoutinesStore
+import com.lume.routines.automation.SystemController
 import com.lume.routines.automation.Unavailable
 import com.lume.routines.migration.HandoverState
 import com.lume.routines.widget.WidgetUpdater
@@ -30,18 +32,26 @@ class RoutinesTest {
 
     private fun airplane() = board.now().routines.first { it.routine == Routine.AIRPLANE }
 
-    /** The airplane modes turned on, with the time of each, while [act] happens to the holders and the screen. */
-    private fun runs(act: suspend (holders: MutableStateFlow<Set<Holder>>, wait: (Long) -> Unit) -> Unit): List<Long> {
+    /** When the airplane mode was turned on, while [act] happens to the holders and the screen, as the engine has it. */
+    private fun runs(
+        first: Set<Holder> = setOf(Holder.MIRROR),
+        act: suspend (holders: MutableStateFlow<Set<Holder>>, wait: (Long) -> Unit) -> Unit,
+    ): List<Long> {
         val at = ArrayList<Long>()
         runTest {
-            val holders = MutableStateFlow(setOf(Holder.MIRROR))
+            val phone = FakePhone().apply { airplaneOn = { at += testScheduler.currentTime } }
+            val controller = SystemController(ContextWrapper(null), phone, store)
+            val ours = MutableStateFlow(true)
+            val holders = MutableStateFlow(first)
             moment.held.value = holders.value
             backgroundScope.launch { RoutinesEngine.lingering(holders, 60_000).collect { moment.held.value = it } }
             backgroundScope.launch {
-                RoutinesEngine.runHeld(MutableStateFlow(true), moment.screenOn, moment.held) { still -> if (still()) at += testScheduler.currentTime }
+                RoutinesEngine.runScreen(ours, moment.screenOn, { controller.onScreenOff { moment.held.value.isNotEmpty() } }, controller::onScreenOn)
             }
+            backgroundScope.launch { RoutinesEngine.runHeld(ours, moment.screenOn, moment.held, controller::airplane) }
             runCurrent()
             act(holders) { ms -> advanceTimeBy(ms); runCurrent() }
+            assertEquals(phone.airplane == "1", store.appliedAirplaneByUs)
         }
         return at
     }
@@ -57,13 +67,86 @@ class RoutinesTest {
             wait(59_000)
             assertEquals(setOf(Holder.UNIVERSAL), airplane().waiting)
             wait(300_000)
-            assertTrue(airplane().waiting.isEmpty())
+            assertTrue(airplane().waiting.isEmpty() && airplane().active)
         }
         assertEquals(listOf(361_000L), at)
     }
 
+    @Test fun `with nobody there it goes on at once, and once`() {
+        assertEquals(listOf(0L), runs(emptySet()) { holders, wait ->
+            moment.screenOn.value = false
+            wait(1_000)
+            // Somebody comes and goes with it on already.
+            holders.value = setOf(Holder.MIRROR)
+            wait(1_000)
+            holders.value = emptySet()
+            wait(300_000)
+        })
+    }
+
+    @Test fun `the use that ends as the screen goes off does not lose it the night`() {
+        for (screenFirst in listOf(true, false)) for (late in listOf(-1L, 0L, 1L)) {
+            moment.screenOn.value = true
+            store.appliedAirplaneByUs = false
+            val at = runs { holders, wait ->
+                holders.value = emptySet()
+                wait(59_999)
+                val off = { moment.screenOn.value = false }
+                if (late < 0) off()
+                if (late == 0L && screenFirst) off()
+                wait(1)
+                if (late == 0L && !screenFirst) off()
+                wait(1)
+                if (late > 0) off()
+                wait(10_000)
+            }
+            assertEquals("$late $screenFirst", 1, at.size)
+        }
+    }
+
+    @Test fun `whichever of the two comes first, it is turned on once`() = runTest {
+        for (heldFirst in listOf(true, false)) {
+            var times = 0
+            val phone = FakePhone().apply { airplaneOn = { times++ } }
+            val controller = SystemController(ContextWrapper(null), phone, store)
+            // The end of the use, seen before the screen's step or after it.
+            var held = true
+            if (heldFirst) {
+                held = false
+                controller.airplane { true }
+                assertEquals(0, times)
+            }
+            controller.onScreenOff { held }
+            held = false
+            controller.airplane { true }
+            controller.airplane { true }
+            assertEquals(1, times)
+            assertTrue(controller.onScreenOn())
+            // The screen on calls off what waited.
+            controller.onScreenOff { true }
+            controller.onScreenOn()
+            controller.airplane { true }
+            assertEquals(1, times)
+        }
+    }
+
+    @Test fun `the minute is waited as it is told to, and only after a use`() = runTest {
+        val waits = ArrayList<Long>()
+        val holders = MutableStateFlow(emptySet<Holder>())
+        val seen = ArrayList<Set<Holder>>()
+        backgroundScope.launch { RoutinesEngine.lingering(holders, 60_000) { waits += it }.collect { seen += it } }
+        runCurrent()
+        assertTrue(waits.isEmpty())
+        holders.value = setOf(Holder.MIRROR)
+        runCurrent()
+        holders.value = emptySet()
+        runCurrent()
+        assertEquals(listOf(60_000L), waits)
+        assertEquals(listOf(emptySet(), setOf(Holder.MIRROR), emptySet()), seen)
+    }
+
     @Test fun `a use that comes back or the screen coming on calls it off`() {
-        assertTrue(runs { holders, wait ->
+        assertEquals(listOf(661_000L), runs { holders, wait ->
             moment.screenOn.value = false
             wait(1_000)
             holders.value = emptySet()
@@ -74,10 +157,10 @@ class RoutinesTest {
             wait(30_000)
             moment.screenOn.value = true
             wait(300_000)
-            // Off again, nobody uses it: this one is for the screen going off to turn on.
+            // Off again and nobody uses it: at once.
             moment.screenOn.value = false
             wait(300_000)
-        }.isEmpty())
+        })
     }
 
     @Test fun `it waits only when it is on and the screen is off`() {
