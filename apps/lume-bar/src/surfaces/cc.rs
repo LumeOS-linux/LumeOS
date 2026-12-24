@@ -385,6 +385,23 @@ impl CcSettings {
         }
     }
 
+    /// Takes the places of `slots` as the saved ones. Night Light keeps its own
+    /// while it is not offered, unless another was put there.
+    fn settle(&mut self, slots: &[TileSlot], offered: Offered) {
+        let away = self.pos.get(&TileId::NightLight).copied().filter(|_| !offered.night_light);
+        self.pos.clear();
+        let mut occ = HashSet::new();
+        for sl in slots {
+            self.pos.insert(sl.id, (sl.row, sl.col));
+            mark(&mut occ, sl.row, sl.col, sl.span);
+        }
+        if let Some((row, col)) = away
+            && fits(&occ, row as isize, col as isize, self.span(TileId::NightLight))
+        {
+            self.pos.insert(TileId::NightLight, (row, col));
+        }
+    }
+
     /// Hidden controls offered by the "Add Controls" shelf (`ControlCenter.qml`: `hiddenControls`).
     fn hidden_controls(&self) -> Vec<&'static str> {
         self.hidden.iter().filter_map(|id| control_static_key(id)).collect()
@@ -550,10 +567,32 @@ fn row_count(slots: &[TileSlot]) -> usize {
     slots.iter().map(|s| s.row + 1).max().unwrap_or(0)
 }
 
+/// What is here to be controlled, of what may not be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Offered {
+    cast: bool,
+    night_light: bool,
+}
+
+impl Offered {
+    fn of(shared: &Shared<'_>) -> Self {
+        // Today's look shows it all the same, as it did.
+        Self { cast: shared.sv.cast.supported, night_light: !kit::nevoa() || shared.sv.bluelight.supported }
+    }
+
+    fn has(self, id: TileId) -> bool {
+        match id {
+            TileId::Cast => self.cast,
+            TileId::NightLight => self.night_light,
+            _ => true,
+        }
+    }
+}
+
 /// Computes the Control Center tile grid slots exactly as `ControlCenter.qml`'s
 /// `_layout()` / `_squeeze()` do: saved `(row, col)` first if valid and free,
 /// then first free slot in `tile_order`, then empty rows squeezed out.
-fn layout_tiles(settings: &CcSettings, cast_supported: bool) -> (usize, Vec<TileSlot>) {
+fn layout_tiles(settings: &CcSettings, offered: Offered) -> (usize, Vec<TileSlot>) {
     let mut occ: HashSet<(usize, usize)> = HashSet::new();
     let mut placed: Vec<TileSlot> = Vec::new();
     let mut later: Vec<TileId> = Vec::new();
@@ -562,7 +601,7 @@ fn layout_tiles(settings: &CcSettings, cast_supported: bool) -> (usize, Vec<Tile
         if settings.is_hidden(id.as_key()) {
             continue;
         }
-        if id == TileId::Cast && !cast_supported {
+        if !offered.has(id) {
             continue;
         }
         let span = settings.span(id);
@@ -846,10 +885,7 @@ impl ControlCenter {
             return Task::none();
         }
         let final_slots = apply_drag(&drag.base, drag.id, drag.cell);
-        self.settings.pos.clear();
-        for sl in &final_slots {
-            self.settings.pos.insert(sl.id, (sl.row, sl.col));
-        }
+        self.settings.settle(&final_slots, Offered::of(cx.shared));
         let mut new_order: Vec<TileId> = final_slots.iter().map(|s| s.id).collect();
         for id in self.settings.tile_order() {
             if !new_order.contains(&id) {
@@ -863,7 +899,7 @@ impl ControlCenter {
         self.persist_task()
     }
 
-    fn grid_interaction(&self, cast_supported: bool) -> mouse::Interaction {
+    fn grid_interaction(&self, offered: Offered) -> mouse::Interaction {
         if self.resize.is_some() {
             return mouse::Interaction::ResizingHorizontally;
         }
@@ -873,7 +909,7 @@ impl ControlCenter {
         let Some(p) = self.grid_cursor else {
             return mouse::Interaction::Idle;
         };
-        let (_, slots) = layout_tiles(&self.settings, cast_supported);
+        let (_, slots) = layout_tiles(&self.settings, offered);
         match hit_test_grid(p, &slots) {
             Some(GridHit::Badge(_)) => mouse::Interaction::Pointer,
             Some(GridHit::Resize(..)) => mouse::Interaction::ResizingHorizontally,
@@ -1131,7 +1167,7 @@ impl Surface for ControlCenter {
                 let Some(p) = self.grid_cursor else {
                     return Task::none();
                 };
-                let (_, slots) = layout_tiles(&self.settings, cx.shared.sv.cast.supported);
+                let (_, slots) = layout_tiles(&self.settings, Offered::of(cx.shared));
                 match hit_test_grid(p, &slots) {
                     Some(GridHit::Badge(id)) => {
                         return self.set_tile_hidden(id.as_key(), true, cx);
@@ -1293,7 +1329,7 @@ impl ControlCenter {
                 let s = apply_drag(&d.base, d.id, d.cell);
                 (row_count(&s), s)
             }
-            _ => layout_tiles(&self.settings, shared.sv.cast.supported),
+            _ => layout_tiles(&self.settings, Offered::of(shared)),
         };
 
         if num_rows > 0 {
@@ -1513,7 +1549,7 @@ impl ControlCenter {
         }
 
         mouse_area(stack(layers).width(grid_w).height(grid_h))
-            .interaction(self.grid_interaction(shared.sv.cast.supported))
+            .interaction(self.grid_interaction(Offered::of(shared)))
             .on_move(|p| Msg::GridMove(Point::new(p.x - BADGE_BLEED, p.y - BADGE_BLEED)))
             .on_press(Msg::GridPress)
             .on_release(Msg::GridRelease)
@@ -1656,7 +1692,9 @@ impl ControlCenter {
     /// "Add Controls" shelf below the capsule while editing (`ControlCenter.qml` lines 974-1043).
     fn add_controls_shelf<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
-        let hidden = self.settings.hidden_controls();
+        let mut hidden = self.settings.hidden_controls();
+        // It was taken out before, and cannot be put back while it does nothing.
+        hidden.retain(|&key| key != TileId::NightLight.as_key() || Offered::of(shared).night_light);
 
         let title: Element<'a, Msg> = nevoa::lined(text("Add Controls"), 16.0)
             .size(lume_ui::text::px(12.0))
@@ -2724,6 +2762,31 @@ mod tests {
         assert_eq!(squeeze(Vec::new()), Vec::new());
     }
 
+    const NO_CAST: Offered = Offered { cast: false, night_light: true };
+
+    #[test]
+    fn night_light_is_there_only_while_it_does_something_and_comes_back_to_its_place() {
+        let without = Offered { night_light: false, ..NO_CAST };
+        let mut s = CcSettings::default();
+        s.pos.insert(TileId::NightLight, (3, 2));
+        let (_, before) = layout_tiles(&s, NO_CAST);
+        let (_, away) = layout_tiles(&s, without);
+        assert!(before.iter().any(|sl| sl.id == TileId::NightLight));
+        assert!(!away.iter().any(|sl| sl.id == TileId::NightLight));
+        assert_eq!(away.len(), before.len() - 1, "only it is gone");
+        // The others are moved meanwhile: it keeps its place, and is not taken for one hidden by hand.
+        s.settle(&away, without);
+        assert_eq!(s.pos.get(&TileId::NightLight), Some(&(3, 2)));
+        assert!(!s.is_hidden("nlCard"));
+        assert!(layout_tiles(&s, NO_CAST).1.iter().any(|sl| sl.id == TileId::NightLight));
+        // Unless another was put there.
+        s.settle(&[slot(TileId::Dnd, 3, 2, 2)], without);
+        assert_eq!(s.pos.get(&TileId::NightLight), None);
+        s.pos.insert(TileId::NightLight, (3, 0));
+        s.settle(&[slot(TileId::Dnd, 0, 0, 2)], NO_CAST);
+        assert_eq!(s.pos.get(&TileId::NightLight), None, "offered and not in the grid, as any other");
+    }
+
     #[test]
     fn layout_tiles_saved_positions_fallback_and_visibility() {
         let mut s = CcSettings::default();
@@ -2737,8 +2800,8 @@ mod tests {
         s.spans.insert(TileId::Caffeine, 1);
         s.set_hidden("apCard", true);
 
-        let (rows, slots) = layout_tiles(&s, false);
-        // Cast is hidden by cast_supported = false, Airplane by cc_hidden_tiles.
+        let (rows, slots) = layout_tiles(&s, NO_CAST);
+        // Cast is not offered, Airplane by cc_hidden_tiles.
         assert!(!slots.iter().any(|sl| sl.id == TileId::Cast));
         assert!(!slots.iter().any(|sl| sl.id == TileId::Airplane));
         assert_eq!(slots.len(), 6);
@@ -2751,7 +2814,7 @@ mod tests {
 
         // When Dnd is placed ahead of PowerMode in tile_order, Dnd claims (0, 2) instead.
         s.order = vec![TileId::Dnd, TileId::Wifi, TileId::PowerMode];
-        let (_, reordered) = layout_tiles(&s, false);
+        let (_, reordered) = layout_tiles(&s, NO_CAST);
         assert_eq!(find_slot(&reordered, TileId::Dnd), slot(TileId::Dnd, 0, 2, 2));
         assert_eq!(find_slot(&reordered, TileId::PowerMode), slot(TileId::PowerMode, 0, 0, 2));
 
@@ -2759,10 +2822,10 @@ mod tests {
         let mut span_s = CcSettings::default();
         span_s.pos.insert(TileId::Wifi, (0, 3));
         span_s.set_span(TileId::Wifi, 1);
-        let (_, compact_slots) = layout_tiles(&span_s, false);
+        let (_, compact_slots) = layout_tiles(&span_s, NO_CAST);
         assert_eq!(find_slot(&compact_slots, TileId::Wifi), slot(TileId::Wifi, 0, 3, 1));
         span_s.set_span(TileId::Wifi, 2);
-        let (_, expanded_slots) = layout_tiles(&span_s, false);
+        let (_, expanded_slots) = layout_tiles(&span_s, NO_CAST);
         let wifi_wide = find_slot(&expanded_slots, TileId::Wifi);
         assert_eq!(wifi_wide.span, 2);
         assert!(wifi_wide.col <= 2);
