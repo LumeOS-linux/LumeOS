@@ -779,6 +779,8 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
     if drawn[0] > 3 {
         shown.push(format!("going, at {at}: {:?}", &drawn[..3]));
     }
+    // There is one at a time: the next waits for this one to be gone.
+    drop(sim);
     for view in [View::List, View::Grid] {
         let mut sim = Sim::new();
         sim.read(view, ITEMS);
