@@ -1852,7 +1852,7 @@ const OUTSIDE_MAY_ACT: bool = false;
 /// of theirs, and lume-comp hears nothing without a lease or a turn: pressed between two, it would stop neither.
 const HEARS_OUTSIDE_FOR: Duration = Duration::from_secs(60);
 
-/// The numbers of the turns that only listen, which no turn of the user reaches.
+/// The numbers of the turns that begin by only listening, which the count of the turns of the user never reaches.
 const EARS: u64 = 1 << 52;
 
 /// A turn that does nothing but have lume-comp listen. Each has a connection of its own, so a request of the user begins
@@ -1871,11 +1871,20 @@ impl Drop for CompTurn {
 /// Tells lume-comp that the turn began, so that Esc twice stops it from here on, and not only once it
 /// has a lease: the user presses it as soon as they see what they sent. Where lume-comp does not know
 /// `dive_turn` all goes on as before it.
-async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
+///
+/// `heard` is what was open for the request since it was taken: the turn has it from here on, and with it the word of
+/// lume-comp that the user stopped it, also when the daemon did not hear of that.
+async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, heard: Option<CompTurn>) {
     let socket = {
-        let st = shared.lock().await;
+        let mut st = shared.lock().await;
         if st.turns != turn || !st.acts_on_windows() {
             // It gets no lease.
+            return;
+        }
+        if let Some(heard) = heard.filter(|heard| !heard.held.is_finished()) {
+            if st.turn_open && st.stopped_by.is_none() {
+                st.comp_turn = Some(heard);
+            }
             return;
         }
         st.comp.socket_path().to_path_buf()
@@ -1897,6 +1906,33 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
             }
         }
         Err(_) => {}
+    }
+}
+
+/// What is known of a request from when it was taken. It may wait for the Dive to wake up before its turn begins, and
+/// the user may stop it meanwhile.
+struct Asked {
+    /// `stops` at that moment.
+    stops: u64,
+    /// What lume-comp has open for it: without a turn or a lease it does not listen for Esc.
+    heard: std::sync::Mutex<Option<CompTurn>>,
+}
+
+/// Has lume-comp listen for Esc twice while a prompt that may act has to wait. When that fails the turn tries again as it
+/// begins, and says why it could not.
+async fn hear_while_it_waits(shared: &Arc<Mutex<SharedState>>, req: &ClientRequest) {
+    let Ok(asked) = ASKED.try_with(Arc::clone) else { return };
+    let (socket, number) = {
+        let mut st = shared.lock().await;
+        let waits = st.deaf || !*st.awake.borrow();
+        if !waits || !matches!(req, ClientRequest::Prompt { .. }) || !begins_work(req, &st) {
+            return;
+        }
+        st.ears += 1;
+        (st.comp.socket_path().to_path_buf(), EARS + st.ears)
+    };
+    if let Ok(client) = DiveTurnClient::open_at(&socket, number).await {
+        *asked.heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold(shared, client, number));
     }
 }
 
@@ -1939,7 +1975,7 @@ fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u6
         if st.ear.as_ref().is_some_and(|ear| ear.turn.number == number) {
             st.shut_outside(true);
         }
-        if st.turns == number && st.turn_open && st.comp_turn.is_some() {
+        if st.turn_open && st.comp_turn.as_ref().is_some_and(|turn| turn.number == number) {
             st.lose_control();
         }
     });
@@ -2234,7 +2270,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
                 None => return Ok(()),
             }
         } else {
-            STOPS_WHEN_ASKED.scope(stops, work).await
+            ASKED.scope(Arc::new(Asked { stops, heard: std::sync::Mutex::new(None) }), work).await
         };
         send_reply(&mut write_half, &reply).await?;
     }
@@ -2355,7 +2391,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
     };
     let Some(on) = on else { return DaemonReply::err(why) };
     let work = async {
-        if awake(shared, &req, WAKES_IN).await { carry_out(req, shared).await } else { DaemonReply::err(WAKING) }
+        let (awake, ()) = tokio::join!(awake(shared, &req, WAKES_IN), hear_while_it_waits(shared, &req));
+        if awake { carry_out(req, shared).await } else { DaemonReply::err(WAKING) }
     };
     if let Some(reply) = on.while_on(Box::pin(work)).await {
         return reply;
@@ -3415,6 +3452,7 @@ async fn start_prompt_turn(
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
     let entered = Instant::now();
+    let asked = ASKED.try_with(Arc::clone).ok();
     let (turn, stops) = {
         let mut st = shared.lock().await;
         // The one before, when it did not end.
@@ -3445,9 +3483,10 @@ async fn start_prompt_turn(
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, STOPS_WHEN_ASKED.try_with(|stops| *stops).unwrap_or(st.stops))
+        (st.turns, asked.as_ref().map_or(st.stops, |asked| asked.stops))
     };
-    open_comp_turn(shared, turn).await;
+    let heard = asked.and_then(|asked| asked.heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+    open_comp_turn(shared, turn, heard).await;
     {
         let st = shared.lock().await;
         if st.turns == turn && (st.stops != stops || st.stopped_by.is_some()) {
@@ -6116,9 +6155,8 @@ tokio::task_local! {
     static LOOSE: ();
     /// Set in what a program outside the Dive asked for: whether something of it went out.
     static OUTSIDE: Arc<AtomicBool>;
-    /// `stops` when the request was taken. A prompt may wait for the Dive to wake up before its turn begins, and
-    /// the user may stop it meanwhile.
-    static STOPS_WHEN_ASKED: u64;
+    /// Set in what a client asks for that takes no controls by itself, a prompt first of all.
+    static ASKED: Arc<Asked>;
 }
 
 /// What this task sent out went out, whole or in part: when a program outside asked for it, Esc twice is listened for
