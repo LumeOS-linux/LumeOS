@@ -63,6 +63,8 @@ pub enum Why {
     Unproven,
     Failed,
     Stopped,
+    /// By who has the phone in hand, there.
+    TurnedOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +130,7 @@ impl Notice {
                 "Phone Disconnected",
                 match why {
                     Why::Away | Why::Stopped => format!("Connect the {phone} by cable."),
+                    Why::TurnedOff => format!("Turned off on your {phone}."),
                     Why::Shizuku => format!("Open Shizuku on your {phone} and start it."),
                     Why::NoKey => format!("Connect the {phone} by cable once to secure it."),
                     Why::Unproven => format!("Could not confirm this is your {phone}. Connect it by cable."),
@@ -160,9 +163,10 @@ impl Notice {
     pub fn buttons(self, who: Who) -> Vec<(String, bool, Press)> {
         let button = |label: &str, main, press| (label.to_string(), main, press);
         match self {
-            Notice::Off(_) => {
+            Notice::Off(why) => {
                 let other = if who.is_kept { ("Use Another Phone", Press::Other) } else { ("Device Settings", Press::Settings) };
-                vec![button(other.0, false, other.1), button("Connect", true, Press::Connect)]
+                let again = if why == Why::TurnedOff { "Reconnect" } else { "Connect" };
+                vec![button(other.0, false, other.1), button(again, true, Press::Connect)]
             }
             Notice::Choose => {
                 let others = who.others.iter().enumerate();
@@ -454,7 +458,7 @@ mod tests {
 
     #[test]
     fn every_notice_says_what_to_do_and_names_the_phone() {
-        let all = [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::Stopped].map(Notice::Off);
+        let all = [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::Stopped, Why::TurnedOff].map(Notice::Off);
         let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[], lock: Lock::default() };
         for notice in all.into_iter().chain([Notice::Choose, Notice::Connecting, Notice::Locked]) {
             let (title, text) = notice.words(who);

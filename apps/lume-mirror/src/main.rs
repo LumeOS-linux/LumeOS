@@ -723,7 +723,7 @@ impl App {
                 // The connection does not outlive a long sleep: once seen, it
                 // is there again.
                 let is_locked = self.phase == Phase::Notice(Notice::Locked);
-                if self.hidden && (self.phase == Phase::Live || is_locked) {
+                if self.hidden && (self.phase == Phase::Live || is_locked) && trouble != Trouble::TurnedOff {
                     self.session = None;
                     self.number += 1;
                     self.resume = true;
@@ -750,6 +750,7 @@ impl App {
                     Trouble::NoKey => Why::NoKey,
                     Trouble::Unproven => Why::Unproven,
                     Trouble::Stopped => Why::Stopped,
+                    Trouble::TurnedOff => Why::TurnedOff,
                     Trouble::Failed(_) => Why::Failed,
                 })
             }
@@ -1509,6 +1510,13 @@ mod tests {
         let mut app = locked();
         let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::NoKey)));
         assert_eq!(app.phase, Phase::Notice(Notice::Off(Why::NoKey)));
+        // Turned off there, it is not begun again: neither locked nor hidden.
+        for hidden in [false, true] {
+            let mut app = locked();
+            app.hidden = hidden;
+            let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::TurnedOff)));
+            assert_eq!((app.phase, app.resume), (Phase::Notice(Notice::Off(Why::TurnedOff)), false));
+        }
         // And one that was live says that it went, as ever.
         let mut app = locked();
         app.phase = Phase::Live;

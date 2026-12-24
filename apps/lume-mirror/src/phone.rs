@@ -43,6 +43,8 @@ pub enum Trouble {
     Choose(Vec<There>),
     /// Closed by the person, here.
     Stopped,
+    /// And there, on the phone.
+    TurnedOff,
     /// Anything else, for the log.
     Failed(String),
 }

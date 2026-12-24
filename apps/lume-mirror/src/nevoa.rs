@@ -397,7 +397,7 @@ mod tests {
             assert!(lines.len() <= 2, "{lines:?}");
             assert!(lines.last().unwrap().contains([' ', '\u{a0}']), "a word alone: {lines:?}");
         };
-        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
+        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::TurnedOff].map(Notice::Off).into_iter().chain([Notice::Locked]) {
             // As they are laid out: a line takes the words that fit.
             in_two_lines(notice, who);
         }

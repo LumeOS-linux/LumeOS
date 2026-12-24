@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use ring::digest;
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -171,6 +171,8 @@ pub enum Seen {
     Panel(Panel),
     /// It is as locked as before.
     StillLocked(Refusal),
+    /// Who has the phone turned this off there.
+    TurnedOff,
 }
 
 /// Why what was to unlock the phone did not.
@@ -236,6 +238,7 @@ fn parse(mut message: Vec<u8>) -> io::Result<Option<Seen>> {
             1 => Panel::Dark,
             _ => Panel::Kept,
         })),
+        Some(6) => Some(Seen::TurnedOff),
         Some(5) if word(0)? == 1 => Some(Seen::StillLocked(Refusal::Wrong)),
         Some(5) => Some(Seen::StillLocked(Refusal::NotAsked(name(&data[3..])))),
         _ => None,
@@ -365,8 +368,16 @@ fn send_command() -> String {
     )
 }
 
+/// This computer's name, for who has the phone in hand. In letters no shell reads.
+fn host() -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let name: String = name.trim().chars().take(64).collect();
+    if name.is_empty() { name } else { format!(" host={}", URL_SAFE_NO_PAD.encode(name)) }
+}
+
 fn start(phone: &Phone, offer: &Offer, how: &str, quality: Quality) -> Result<Started, Trouble> {
-    let command = start_command(&offer.public(), how, quality);
+    let how = format!("{how}{}", host());
+    let command = start_command(&offer.public(), &how, quality);
     let patience = START + Duration::from_secs(4);
     let mut said = phone.run(&command, patience)?;
     if said.contains("LUME_NEEDS") {
@@ -566,7 +577,7 @@ mod tests {
 
     /// With a phone, or an emulator: `LUME_PROOF_DEVICE` by Lume Connect, or
     /// `LUME_PROOF_SERIAL` by its cable. Says what comes and when, and does what
-    /// it reads: `unlock SECRET`, `end`. `LUME_PROOF_WAKES=0` does not light it.
+    /// it reads: `unlock SECRET`, `panel on`, `panel off`, `end`. `LUME_PROOF_WAKES=0` does not light it.
     #[test]
     #[ignore = "needs a phone"]
     fn what_a_phone_says_while_it_is_locked_and_after() {
@@ -613,6 +624,7 @@ mod tests {
             let message = match said.recv_timeout(Duration::from_secs(10)) {
                 Ok(line) => match line.split_once(' ') {
                     Some(("unlock", secret)) => Message::Unlock(Secret(secret.into())),
+                    Some(("panel", on)) => Message::Panel(on == "on"),
                     _ => break,
                 },
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Message::Ping,

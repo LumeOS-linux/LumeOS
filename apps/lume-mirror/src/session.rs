@@ -301,6 +301,8 @@ fn watch(
             Seen::StillLocked(why) => {
                 let _ = events.unbounded_send(Event::StillLocked(why));
             }
+            // Not to be begun again by itself: it is no connection that was cut.
+            Seen::TurnedOff => return Err(Trouble::TurnedOff),
             Seen::Codec(written) => codec = written,
             Seen::Config(config) => {
                 let mut decoder = shared.decoder();

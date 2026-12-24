@@ -1,5 +1,6 @@
 package com.lume.mirror;
 
+import android.content.AttributionSource;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -8,8 +9,12 @@ import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Parcel;
+import android.os.Process;
+import android.os.RemoteException;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -55,6 +60,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -73,7 +79,7 @@ import javax.net.ssl.SSLSocketFactory;
  * Runs as the shell user (Shizuku through Lume Connect, or adb):
  *   CLASSPATH=lume-mirror-server.dex app_process / com.lume.mirror.MirrorServer \
  *       key=&lt;the PC's public key&gt; listen=0 [from=adb] | relay=&lt;ws url&gt; session=&lt;id&gt; \
- *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000 [wake=0]
+ *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000 [wake=0] [host=&lt;base64&gt;]
  *
  * No secret is on that command line, nor on any other. Each side makes a P-256 key pair for the
  * session; ours is printed ("LUME_KEY="), and both public keys travel by the connection that
@@ -113,6 +119,8 @@ public final class MirrorServer {
     /** 1: it was typed and was not it. 2: it was not typed; the name of the window that is in the
      * way of it comes after, where there is one. */
     private static final int STATUS_STILL_LOCKED = 5;
+    /** Turned off on the phone: not to be begun again by itself. */
+    private static final int STATUS_TURNED_OFF = 6;
 
     /** How long the PC may take to connect. */
     private static final long CONNECT_MS = 15_000;
@@ -170,6 +178,7 @@ public final class MirrorServer {
         int maxFps = 60;
         int bitrate = 14_000_000;
         boolean wakes = true;
+        String host = "";
 
         for (String arg : args) {
             int eq = arg.indexOf('=');
@@ -185,6 +194,7 @@ public final class MirrorServer {
                 case "max_size": maxSize = Integer.parseInt(v); break;
                 case "max_fps": maxFps = Integer.parseInt(v); break;
                 case "bitrate": bitrate = Integer.parseInt(v); break;
+                case "host": host = new String(Base64.getUrlDecoder().decode(v), StandardCharsets.UTF_8); break;
                 case "wake": wakes = !"0".equals(v); break;
                 default: break;
             }
@@ -215,6 +225,7 @@ public final class MirrorServer {
             synchronized (sLock) {
                 if (sMaxSize == 0) sMaxSize = maxSize;
             }
+            App.tell(relayUrl != null ? "relay" : link.way, host);
             runVideo(link.video, maxFps, bitrate, relayUrl != null, wakes);
         } catch (Throwable t) {
             System.err.println("lume-mirror-server: " + t);
@@ -436,6 +447,9 @@ public final class MirrorServer {
         final VideoOut video;
         final ControlIn control;
 
+        /** How the PC came, in a word for the person. */
+        String way = "wifi";
+
         private Link(Keys keys, OutputStream out, InputStream in) throws GeneralSecurityException {
             Unlock.since = SystemClock.elapsedRealtime();
             video = new VideoOut(out, new Seal(keys, "video", Cipher.ENCRYPT_MODE));
@@ -485,7 +499,11 @@ public final class MirrorServer {
                     sock.close();
                 }
             }
-            return new Link(keys, video.getOutputStream(), control.getInputStream());
+            Link link = new Link(keys, video.getOutputStream(), control.getInputStream());
+            byte[] at = video.getLocalAddress().getAddress();
+            if (fromAdb) link.way = "cable";
+            else if (at.length == 4 && at[0] == 100 && (at[1] & 0xc0) == 64) link.way = "tailnet";
+            return link;
         }
 
         /** We may be there first: only the PC can open the session, for whoever has this key. */
@@ -771,6 +789,116 @@ public final class MirrorServer {
             } finally {
                 if (it != null) it.destroy();
             }
+        }
+    }
+
+    /**
+     * Lume's app on this phone, which says to who has it in hand that its screen is seen elsewhere.
+     * It is given a binder of ours: whatever ends us, the app hears of it from Android; and by it
+     * the app turns us off, with a network or without. An app that does not know of it is not told.
+     */
+    private static final class App {
+        private static final String PACKAGE = "com.lume.connect";
+        private static final String AUTHORITY = PACKAGE + ".mirror";
+        private static final String INTERFACE = "com.lume.mirror.IMirror";
+        private static final int OFF = IBinder.FIRST_CALL_TRANSACTION;
+        /** The app may be killed: it is told anew, but not for ever. */
+        private static final int TIMES = 3;
+        private static final long AGAIN_MS = 2_000;
+        /** The PC is told, if there is a network; and then it is over all the same. */
+        private static final long LAST_MS = 400;
+
+        /** The person turned it off. */
+        static volatile boolean isOff;
+
+        private static final Binder ours = new Binder() {
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                    throws RemoteException {
+                if (code != OFF) return super.onTransact(code, data, reply, flags);
+                data.enforceInterface(INTERFACE);
+                if (Binder.getCallingUid() != uid()) throw new SecurityException("not Lume's app");
+                new Thread(App::off, "lume-mirror-off").start();
+                return true;
+            }
+        };
+
+        private static void off() {
+            // Before anything that may take its time.
+            Panel.end();
+            synchronized (sLock) {
+                isOff = true;
+                sLock.notifyAll();
+            }
+            SystemClock.sleep(LAST_MS);
+            quit(0);
+        }
+
+        static void tell(String way, String host) {
+            Bundle said = new Bundle();
+            said.putInt("v", 1);
+            said.putBinder("binder", ours);
+            said.putString("way", way);
+            said.putString("host", host);
+            // The same each time it is told: by it the app knows a session it has heard of.
+            said.putLong("since", SystemClock.elapsedRealtime());
+            // The app may have to start first: the picture does not wait for it.
+            Thread it = new Thread(() -> {
+                try {
+                    for (int i = 0; i < TIMES; i++) {
+                        if (i > 0) Thread.sleep(AGAIN_MS);
+                        IBinder app = call(said);
+                        if (app == null) return;
+                        CountDownLatch gone = new CountDownLatch(1);
+                        try {
+                            app.linkToDeath(gone::countDown, 0);
+                            gone.await();
+                        } catch (RemoteException e) {
+                            // Already.
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    // Then it is not told again.
+                } catch (Throwable t) {
+                    System.err.println("lume-mirror-server: the app is not told: " + t);
+                }
+            }, "lume-mirror-app");
+            it.setDaemon(true);
+            it.start();
+        }
+
+        /** The app's own binder, or null when it knows nothing of this. */
+        private static IBinder call(Bundle said) throws Exception {
+            Object manager = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null);
+            Object holder = manager.getClass().getMethod("getContentProviderExternal",
+                    String.class, int.class, IBinder.class, String.class).invoke(manager, AUTHORITY, 0, ours, "*mirror*");
+            if (holder == null) return null;
+            try {
+                Object provider = holder.getClass().getField("provider").get(holder);
+                Bundle back = (Bundle) provider.getClass().getMethod("call", AttributionSource.class,
+                        String.class, String.class, String.class, Bundle.class).invoke(provider,
+                        new AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build(),
+                        AUTHORITY, "on", null, said);
+                return back != null && back.getBoolean("ok") ? back.getBinder("binder") : null;
+            } finally {
+                manager.getClass().getMethod("removeContentProviderExternalAsUser", String.class,
+                        IBinder.class, int.class).invoke(manager, AUTHORITY, ours, 0);
+            }
+        }
+
+        private static int uid() {
+            try {
+                Object packages = service("package", "android.content.pm.IPackageManager$Stub");
+                for (Method m : packages.getClass().getMethods()) {
+                    // The flags are a long since Android 13.
+                    if (!m.getName().equals("getPackageUid") || m.getParameterCount() != 3) continue;
+                    boolean isLong = m.getParameterTypes()[1] == long.class;
+                    return (Integer) m.invoke(packages, PACKAGE, isLong ? (Object) 0L : (Object) 0, 0);
+                }
+            } catch (Throwable t) {
+                System.err.println("lume-mirror-server: whose app it is: " + t);
+            }
+            return -2;
         }
     }
 
@@ -1120,7 +1248,7 @@ public final class MirrorServer {
     /** Waits until the PC wants to see something. False once it has gone. */
     private static boolean awaitWanted() throws InterruptedException {
         synchronized (sLock) {
-            while (isConnected() && !sStreaming) {
+            while (isConnected() && !sStreaming && !App.isOff) {
                 sLock.wait(SILENCE_MS);
             }
             return isConnected();
@@ -1136,10 +1264,14 @@ public final class MirrorServer {
             }
         }
         while (true) {
+            if (App.isOff) {
+                out.sendStatus(STATUS_TURNED_OFF);
+                return;
+            }
             // Nobody sees it there: the phone is as it always is.
             while (Panel.rest(out, false)) {
                 synchronized (sLock) {
-                    if (!isConnected() || sStreaming) break;
+                    if (!isConnected() || sStreaming || App.isOff) break;
                     sLock.wait(LOOK_MS);
                 }
             }
@@ -1149,6 +1281,7 @@ public final class MirrorServer {
             wakes = true;
             Boolean told = null;
             while (wanted()) {
+                if (App.isOff) break;
                 boolean locked = isLocked();
                 if (told == null || told != locked) {
                     out.sendStatus(STATUS_LOCKED, locked ? 1 : 0);
@@ -1257,7 +1390,7 @@ public final class MirrorServer {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long looked = SystemClock.elapsedRealtime();
             boolean seen = false;
-            while (wanted() && !isAgain()) {
+            while (wanted() && !isAgain() && !App.isOff) {
                 int index = codec.dequeueOutputBuffer(info, 50_000L);
                 if (index >= 0) {
                     try {
