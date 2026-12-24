@@ -2761,7 +2761,7 @@ async fn send_admitted(
     admitted: &Admitted,
     action: &lume_wm::WmAction,
 ) -> Result<(), String> {
-    let turn = if crate::actions::neg(191) { None } else if crate::actions::neg(192) { shared.lock().await.lease_turn() } else { admitted.turn };
+    let turn = if crate::actions::neg(191) { None } else if crate::actions::neg(192) { shared.lock().await.lease_turn() } else if crate::actions::neg(201) { Some(shared.lock().await.turns) } else { admitted.turn };
     let mut sent = admitted.brake.window(comp, action.clone(), turn).await;
     if crate::actions::neg(193) && sent.is_err() {
         sent = admitted.brake.window(comp, action.clone(), turn).await;
@@ -13730,6 +13730,7 @@ pub(crate) mod tests {
 
     #[test] fn neg_191() { crate::actions::NEG.set(191); a_window_action_right_after_esc_is_turned_down_by_its_turn() }
     #[test] fn neg_191b() { crate::actions::NEG.set(191); a_window_action_says_a_turn_only_where_one_is_open() }
+    #[test] fn neg_201() { crate::actions::NEG.set(201); a_window_action_right_after_esc_is_turned_down_by_its_turn() }
     #[test] fn neg_192() { crate::actions::NEG.set(192); a_window_action_says_the_turn_it_was_let_through_in() }
     #[test] fn neg_193() { crate::actions::NEG.set(193); a_window_action_right_after_esc_is_turned_down_by_its_turn() }
 
