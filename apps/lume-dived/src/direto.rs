@@ -1856,7 +1856,7 @@ mod tests {
             let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
             let (shared, seen, task) = direct::tests::turn_of(name, "escreve oi", direct::Mind::Lines { config }).await;
             shared.lock().await.wm_state =
-                WmState { windows: vec![daemon::tests::window("half", "org.lumeos.LumeText", (0, 0, 800, 600), true)], focused_window: Some("half".into()), ..WmState::default() };
+                WmState { windows: vec![daemon::tests::window("half-typed", "org.lumeos.LumeText", (0, 0, 800, 600), true)], focused_window: Some("half-typed".into()), ..WmState::default() };
             if then == "blind" {
                 crate::capture::AFTER_SHOT.set(Some(Box::new(|| crate::capture::PICTURE.set(None))));
             }

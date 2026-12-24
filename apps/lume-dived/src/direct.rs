@@ -1410,7 +1410,7 @@ pub(crate) mod tests {
         let text = |text: &str| json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } } });
         let cut = json!({ "type": "stream_event", "event": { "type": "message_delta", "delta": { "stop_reason": "max_tokens" } } });
         let end = "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'";
-        let (says, clicks, done) = (text("say \"O menu fica no alto\"\ncli"), text("click 100 50\n"), text("done \"Pronto.\""));
+        let (says, clicks, done) = (text("say \"O menu fica no alto\"\n"), text("click 100 50\n"), text("done \"Pronto.\""));
         let script = format!("read -r l\nprintf '%s\\n' '{says}'\nprintf '%s\\n' '{cut}'\n{end}\nread -r l\nprintf '%s\\n' '{clicks}'\n{end}\nread -r l\nprintf '%s\\n' '{done}'\n{end}\n");
         let cli = crate::model_cli::tests::FakeCli::saying("lines-cut-words", &script);
         let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
