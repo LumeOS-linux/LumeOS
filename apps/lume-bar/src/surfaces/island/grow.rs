@@ -149,7 +149,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let at = layout.bounds();
             let dx = at.center_x() - viewport.center_x();
-            super::glass::bar_pill_at(dx);
+            super::glass::bar_pill_at(dx, viewport.width);
             let from = super::glass::slides_from(dx, at.width).map(|(was, w)| Pill { w, dx: was - dx, ..self.rest(at.size()) });
             let rest = self.rest(at.size());
             let state = tree.state.downcast_mut::<Growing>();

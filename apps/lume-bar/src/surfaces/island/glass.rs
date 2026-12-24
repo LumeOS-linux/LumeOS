@@ -519,12 +519,25 @@ pub(crate) fn bar_pill_w() -> Option<f32> {
 
 thread_local! {
     static BAR_PILL_DX: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    static BAR_W: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The bar's pill is `dx` right of the middle of its window: what came beside it
-/// or left moves it, under the open island too.
-pub(crate) fn bar_pill_at(dx: f32) {
+/// The bar's pill is `dx` right of the middle of its window, `bar_w` wide: what
+/// came beside it or left moves it, under the open island too.
+pub(crate) fn bar_pill_at(dx: f32, bar_w: f32) {
     BAR_PILL_DX.with(|b| b.set(Some(dx)));
+    BAR_W.with(|b| b.set(Some(bar_w)));
+}
+
+/// How far to the right the island is drawn in its window, `width` wide, for its
+/// pill to fall on the very pixels of the bar's. Its window is in the middle of
+/// the bar's, at a whole logical pixel: at a fractional scale that is between two
+/// of the screen's, and lume-comp puts it on the nearest one. What is written
+/// twice while the one fades into the other was a third of a pixel apart.
+pub(crate) fn off_the_grid(width: f32, scale: f32) -> f32 {
+    let Some(bar_w) = BAR_W.with(std::cell::Cell::get).filter(|w| *w > width && scale > 0.0) else { return 0.0 };
+    let at = ((bar_w / 2.0).floor() - (width / 2.0).floor()) * scale;
+    (at - at.round()) / scale
 }
 
 /// Where the bar said last ([`bar_pill_at`]).
@@ -693,8 +706,8 @@ pub(crate) fn part_of(color: Color, share: f32) -> Color {
 }
 
 /// How far into the fade what is written on the bar's pill is whole, under the
-/// island's, which still is.
-const INK_IN: f32 = 0.125;
+/// island's, which goes meanwhile.
+const INK_IN: f32 = 0.5;
 
 /// How opaque what is written on the bar's `share` of the pill is.
 pub(crate) fn ink_part(share: f32) -> f32 {
@@ -702,13 +715,15 @@ pub(crate) fn ink_part(share: f32) -> f32 {
 }
 
 /// The same on the island's `share` of a card of opacity `a`, over the bar's.
-/// Its card hides what is written under it, so it is whole until the bar's is;
-/// and then as much of it as leaves the two together a shade of whole. Written
-/// twice, one very over the other, it only looks a little bolder.
+///
+/// Both whole, the soft edges of the letters would add up: they looked bold
+/// until the island was gone, and then not, from one frame to the next. So this
+/// one goes as the bar's comes through its card, for an edge, `EDGE` of ink, to
+/// be as dark all along. The heart of a stroke is a little lighter halfway.
 pub(crate) fn ink_part_over(a: f32, share: f32) -> f32 {
-    const LOST: f32 = 0.01;
-    // The bar's may be a frame behind.
-    if 1.0 - share <= INK_IN + 2.0 * FADE_STEP { 1.0 } else { (1.0 - LOST / part(a, share).max(1e-6)).clamp(0.0, 1.0) }
+    const EDGE: f32 = 0.6;
+    let under = (1.0 - part(a, share)) * ink_part(1.0 - share);
+    (1.0 - under) / (1.0 - under * EDGE)
 }
 
 #[cfg(test)]
@@ -1166,21 +1181,50 @@ mod tests {
         assert!(handed_over() && bar_share() == 1.0);
     }
 
-    /// What is written on the pill is whole all along, with either window a
-    /// frame late.
+    /// What is written on the pill weighs the same all along, with either window
+    /// a frame late: the edges of the letters do not add up, to be gone at once
+    /// with the island, and the heart of a stroke does not fade away.
     #[test]
-    fn what_is_written_is_whole_all_along() {
+    fn what_is_written_weighs_the_same_all_along() {
         for a in [0.2, 0.74, 0.86, 1.0] {
-            for n in 0..=60 {
-                for late in [-1.0, 0.0, 1.0] {
+            for late in [-1.0, 0.0, 1.0] {
+                let seen = |ink: f32, n: i32| {
                     let bar = n as f32 * FADE_STEP;
                     let island = 1.0 - (bar + late * FADE_STEP).clamp(0.0, 1.0);
-                    let over = if island > 0.0 { ink_part_over(a, island) } else { 0.0 };
-                    let whole = over + (1.0 - over) * (1.0 - part(a, island)) * ink_part(bar);
-                    assert!(whole > 0.985, "{whole} on {a}, the bar's {bar}, the island's {island}");
+                    let over = if island > 1e-6 { ink_part_over(a, island) } else { 0.0 };
+                    let under = (1.0 - part(a, island)) * ink_part(bar);
+                    1.0 - (1.0 - over * ink) * (1.0 - under * ink)
+                };
+                let mut last = [0.5, 1.0];
+                for n in 0..=60 {
+                    let [edge, heart] = [0.5, 1.0].map(|ink| seen(ink, n));
+                    assert!((0.49..0.535).contains(&edge), "an edge {edge} on {a}, {n}, {late}");
+                    assert!(heart > 0.83, "a heart {heart} on {a}, {n}, {late}");
+                    assert!((edge - last[0]).abs() < 0.02 && (heart - last[1]).abs() < 0.035, "{last:?} to {edge} {heart} on {a}, {n}, {late}");
+                    last = [edge, heart];
                 }
+                assert!((last[0] - 0.5).abs() < 0.02 && last[1] > 0.96, "{last:?} on {a}, {late}");
             }
         }
+    }
+
+    /// The island's window, in the middle of the bar's, is off the pixels of a
+    /// fractional scale: its pill makes up for it.
+    #[test]
+    fn the_island_s_pill_falls_on_the_pixels_of_the_bar_s() {
+        assert_eq!(off_the_grid(568.0, 4.0 / 3.0), 0.0, "no bar to match");
+        for (bar_w, scale) in [(1440.0, 4.0 / 3.0), (1536.0, 1.25), (1707.0, 1.5), (1920.0, 1.0), (1920.0, 1.6)] {
+            bar_pill_at(0.0, bar_w);
+            let by = off_the_grid(568.0, scale);
+            // Where lume-comp puts the window, and a pill at 100 of it, on screen.
+            let window = ((bar_w / 2.0_f32).floor() - 284.0) * scale;
+            assert!((window.round() + (100.0 + by) * scale - (window + 100.0 * scale)).abs() < 1e-3, "{bar_w} at {scale}: {by}");
+            assert!(by.abs() * scale <= 0.5 + 1e-3);
+            assert!(scale != 1.0 || by == 0.0, "nothing at a whole scale");
+            assert_eq!(off_the_grid(bar_w, scale), 0.0, "a window as wide as the bar's is where that is");
+        }
+        BAR_W.with(|b| b.set(None));
+        BAR_PILL_DX.with(|b| b.set(None));
     }
 
     /// Cut in two and laid one over the other, a card is as opaque as whole.
