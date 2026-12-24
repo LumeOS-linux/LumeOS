@@ -62,6 +62,9 @@ pub struct DiveStatus {
     /// The user pressed Esc twice: programs outside the Dive may not act until its window lets them.
     #[serde(default)]
     pub outside_shut: bool,
+    /// lume-comp said that one Esc stops the Dive (`one_escape`). Without that it takes two.
+    #[serde(default)]
+    pub one_escape: bool,
     /// What there is to say about the accessibility of the session, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessibility: Option<Accessibility>,

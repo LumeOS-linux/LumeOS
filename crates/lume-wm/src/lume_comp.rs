@@ -793,6 +793,7 @@ pub struct DiveLeaseClient {
     writer: tokio::net::unix::OwnedWriteHalf,
     lease_id: u64,
     mode: DiveMode,
+    one_escape: bool,
     settled: Option<bool>,
 }
 
@@ -816,7 +817,7 @@ impl DiveLeaseClient {
             // The connection closes here, and the lease goes with it before anything was sent.
             return Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old for Dive"));
         }
-        Ok(Self { reader, writer, lease_id, mode, settled: None })
+        Ok(Self { reader, writer, lease_id, mode, one_escape: names(&answer, "one_escape"), settled: None })
     }
 
     /// Asks for a lease and gives back the line that answers it, and its connection.
@@ -885,6 +886,11 @@ impl DiveLeaseClient {
         self.mode
     }
 
+    /// Whether one Esc stops a turn of this `lume-comp`. Without that it takes two.
+    pub const fn one_escape(&self) -> bool {
+        self.one_escape
+    }
+
     /// What the last batch that went out whole was answered about itself: see [`WmResponse::settled`].
     pub const fn settled(&self) -> Option<bool> {
         self.settled
@@ -949,9 +955,12 @@ fn names_any(answer: &str) -> bool {
 /// Whether `answer`, which gave a lease or says that the Dive is off, names all of [`NEEDED`]. Only the process that runs can tell: a
 /// newer one on disk starts at the next login.
 fn can_all(answer: &str) -> bool {
+    NEEDED.into_iter().all(|name| names(answer, name))
+}
+
+fn names(answer: &str, feature: &str) -> bool {
     let answer: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
-    let has = |name: &str| answer["features"].as_array().is_some_and(|all| all.iter().any(|f| f == name));
-    NEEDED.into_iter().all(has)
+    answer["features"].as_array().is_some_and(|all| all.iter().any(|f| f == feature))
 }
 
 async fn roundtrip_persistent(

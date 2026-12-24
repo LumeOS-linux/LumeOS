@@ -34,6 +34,15 @@ async fn over(seen: &std::sync::Mutex<Vec<Value>>, how: How) {
     assert!(ended.is_ok(), "{how:?}: {} of {} turns are over", count("turn_over"), count("dive_turn"));
 }
 
+async fn has_the_controls(shared: &Arc<Mutex<SharedState>>) {
+    let leased = async {
+        while shared.lock().await.lease.is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), leased).await.expect("it has the controls");
+}
+
 fn stands_in() {
     STANDS_IN.set(true);
     crate::capture::PICTURE.set(Some(crate::capture::CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..Default::default() }));
@@ -64,12 +73,7 @@ async fn however_a_direct_request_ends_the_next_esc_is_for_the_app() {
             st.comp_turn.as_ref().expect("lume-comp listens while it runs").number
         };
         if hangs {
-            let leased = async {
-                while shared.lock().await.lease.is_none() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(5), leased).await.expect("it has the controls");
+            has_the_controls(&shared).await;
             let mut st = shared.lock().await;
             let lease = st.lease.as_ref().unwrap().lease_id();
             match how {
@@ -105,4 +109,36 @@ async fn a_direct_request_that_breaks_off_ends_its_turn_too() {
     assert!(!finished(&mut events).await.0);
     over(&seen, How::Fails).await;
     assert!(shared.lock().await.comp_turn.is_none());
+}
+
+/// The user reads the Esc that lume-comp hears, for what is under way and once it stopped.
+#[tokio::test]
+async fn the_user_reads_how_many_escapes_it_takes() {
+    stands_in();
+    for (name, acquire, known, said, stops) in [
+        ("turn-direct-two", "ok", false, "Parei: você apertou Esc duas vezes.", "Esc duas vezes para"),
+        ("turn-direct-one", "one_escape", false, "Parei: você apertou Esc.", "Esc para"),
+        // what the request before knew does not count for this one
+        ("turn-direct-two-again", "ok", true, "Parei: você apertou Esc duas vezes.", "Esc duas vezes para"),
+    ] {
+        let (sock, _seen) = fake_comp(name, acquire);
+        let shared = acting(&sock);
+        let cli = writes(name, &[&[""]], true).0;
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.status.one_escape = known;
+            st.config.claude_bin = Some(cli.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "desenha uma caixa".into(), None, None).await.ok);
+        has_the_controls(&shared).await;
+        assert_eq!(how_to_stop(&shared).await, stops, "{name}");
+        {
+            let mut st = shared.lock().await;
+            assert_eq!(st.status.one_escape, acquire == "one_escape", "{name}: the pill is told");
+            let (lease, turn) = (st.lease.as_ref().unwrap().lease_id(), st.comp_turn.as_ref().unwrap().number);
+            on_aborted(&mut st, lease, DiveAbortReason::DoubleEscape, Some(turn));
+        }
+        assert_eq!(finished(&mut events).await, (false, said.to_string()), "{name}");
+    }
 }
