@@ -966,6 +966,65 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
     assert!(shown.is_empty(), "something shows over where the rows end:\n{}", shown.join("\n"));
 }
 
+/// In the smallest window an open search is over the title and the folder's
+/// menu, from where the title begins to the window's buttons, and has what is
+/// typed; closed, they are back where they were.
+#[test]
+fn a_search_opens_over_the_bar_of_a_small_window() {
+    /// What there is in the bar: the words, and the field.
+    #[derive(Default)]
+    struct Bar(Vec<(String, Rectangle)>, Option<Rectangle>);
+    impl Operation for Bar {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if bounds.y < 40.0 {
+                self.0.push((text.to_string(), bounds));
+            }
+        }
+
+        fn text_input(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::TextInput) {
+            self.1 = Some(bounds);
+        }
+    }
+    fn bar(sim: &mut Sim, w: f32) -> Bar {
+        let mut bar = Bar::default();
+        let size = Size::new(w, SIZE.height);
+        let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        ui.operate(&sim.renderer, &mut bar);
+        sim.cache = ui.into_cache();
+        bar
+    }
+    if !look::nevoa() {
+        return;
+    }
+    let mut sim = sim(View::List);
+    sim.app.tab_mut().title = "A folder".into();
+    sim.app.window_w = 520.0;
+    let closed = bar(&mut sim, 520.0);
+    assert!(closed.0.iter().any(|(text, _)| text == "A folder") && closed.1.is_none(), "{:?}", closed.0);
+    sim.send(Message::SearchToggle);
+    for typed in ["", "a name longer than what there is for it"] {
+        sim.send(Message::SearchInput(typed.into()));
+        let open = bar(&mut sim, 520.0);
+        let field = open.1.expect("the field");
+        let (from, to) = (lume_ui::shell::window::title_at(NAV_W), sim.app.window_buttons_x());
+        assert!((field.x - from).abs() < 1.0 && (field.x + field.width - to).abs() < 1.0, "{typed:?}: {field:?} is not from {from} to {to}");
+        let words = open.0.iter().filter(|(text, at)| text == "A folder" || at.x > from && at.x < to && !field.contains(at.center()));
+        assert_eq!(words.count(), 0, "{typed:?}: under the field there is {:?}", open.0);
+        assert!(sim.app.bar_title().is_empty());
+    }
+    sim.send(Message::SearchToggle);
+    assert_eq!(bar(&mut sim, 520.0).0, closed.0, "closed, it is as it was");
+    // Where there is room, all of it stays.
+    sim.app.window_w = 1000.0;
+    sim.send(Message::SearchToggle);
+    let wide = bar(&mut sim, 1000.0);
+    assert!(wide.0.iter().any(|(text, _)| text == "A folder") && sim.app.bar_fit().more, "{:?}", wide.0);
+}
+
 /// The bar has room for all there is in it down to the smallest window, and
 /// gives way in order: the field, the title, the field for a button, the views.
 #[test]
@@ -984,7 +1043,16 @@ fn the_bar_gives_way_in_order() {
         // A short one gives way to nothing.
         let short = BarFit::of(room, 20.0);
         assert!(room - short.tools(short.search.unwrap_or(BAR_GLYPH)) >= 20.0, "{w}: {short:?}");
+        // Open there is room to type, or all there is.
+        for (fit, title) in [(fit, 300.0), (short, 20.0)] {
+            let open = fit.open(room, title);
+            let field = open.search.expect("a field");
+            assert!(field >= SEARCH_OPEN_W || !open.title && !open.views && !open.more && field == room + TITLE_CLEAR, "{w}: {open:?}");
+            let left = room + TITLE_CLEAR - open.tools(field);
+            assert!(left >= if open.title { TITLE_CLEAR + title.min(TITLE_MIN_W) } else { 0.0 }, "{w}: {left} left, {open:?}");
+            assert!(fit.search.is_none_or(|w| w < SEARCH_OPEN_W) || open == fit, "{w}: {fit:?} becomes {open:?}");
+        }
     }
     assert!(!views && !field, "the smallest one has room for all");
-    assert_eq!(BarFit::of(1000.0, 60.0), BarFit { views: true, search: Some(SEARCH_W) });
+    assert_eq!(BarFit::of(1000.0, 60.0), BarFit::closed(true, Some(SEARCH_W)));
 }

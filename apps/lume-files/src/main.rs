@@ -4895,25 +4895,21 @@ impl App {
     }
 
     fn bar_fit(&self) -> BarFit {
-        BarFit::of(self.bar_room(), view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true))
+        let (room, title) = (self.bar_room(), view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true));
+        let fit = BarFit::of(room, title);
+        if self.tab().search_query().is_some() { fit.open(room, title) } else { fit }
     }
 
-    /// The search field's width, or its button's; open where there is only that,
-    /// it takes the title's place.
+    /// The search field's width, or its button's.
     fn search_w(&self) -> f32 {
-        let fit = self.bar_fit();
-        match fit.search {
-            Some(w) => w,
-            None if self.tab().search_query().is_some() => self.bar_room() - fit.tools(0.0),
-            None => BAR_GLYPH,
-        }
+        self.bar_fit().search.unwrap_or(BAR_GLYPH)
     }
 
     /// The title in the bar, where it fits: a file chooser's says the folder
     /// alone if it is too long with the rest, and a search open over it none.
     fn bar_title(&self) -> String {
         let fit = self.bar_fit();
-        if fit.search.is_none() && self.tab().search_query().is_some() {
+        if !fit.title {
             return String::new();
         }
         let title = self.toolbar_title();
@@ -4976,7 +4972,7 @@ impl App {
         };
         let tools = widget::row::with_capacity(3)
             .push_maybe(views)
-            .push(more)
+            .push_maybe(fit.more.then_some(more))
             .push(search)
             .spacing(TOOLBAR_GAP)
             .align_y(Alignment::Center);
@@ -4989,9 +4985,10 @@ impl App {
             frame::Event::Zoom => Message::ToggleMaximize,
         });
         // As far from a title that is cut as it is to be.
-        let clear = TITLE_CLEAR - lume_ui::tokens::now().window.gap;
+        let clear = if fit.more { TITLE_CLEAR - lume_ui::tokens::now().window.gap } else { 0.0 };
         let tools = widget::container(tools).padding([0.0, 0.0, 0.0, clear]);
-        bar.nav(nav).title(self.bar_title()).end(tools).view()
+        let bar = bar.nav(nav);
+        if fit.more { bar.title(self.bar_title()).end(tools).view() } else { bar.tabs(tools).view() }
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface
@@ -5035,33 +5032,64 @@ const SEARCH_MIN_W: f32 = 96.0;
 /// itself before that gives way.
 const TITLE_CLEAR: f32 = 12.0;
 const TITLE_MIN_W: f32 = 60.0;
+/// What an open field has at least, to read what is typed: for it the rest
+/// gives way.
+const SEARCH_OPEN_W: f32 = 160.0;
 
 /// What the new look's bar has after the title. It gives way in this order: the
 /// field narrows, the title shortens, the field is a button, and the views go
-/// into the folder's menu. That one, back and forward never do.
+/// into the folder's menu. That one never does but to an open search
+/// ([`BarFit::open`]), and back and forward to nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BarFit {
+    title: bool,
     views: bool,
+    /// The folder's menu.
+    more: bool,
     /// The field's width; None: only its button.
     search: Option<f32>,
 }
 
 impl BarFit {
     fn of(room: f32, title: f32) -> Self {
-        let left = |views, search: f32| room - Self { views, search: None }.tools(search);
+        let left = |views, search: f32| room - Self::closed(views, None).tools(search);
         let field = (left(true, 0.0) - title).clamp(SEARCH_MIN_W, SEARCH_W);
         let keeps = title.min(TITLE_MIN_W);
         if left(true, field) >= keeps {
-            Self { views: true, search: Some(field) }
+            Self::closed(true, Some(field))
         } else {
-            Self { views: left(true, BAR_GLYPH) >= keeps, search: None }
+            Self::closed(left(true, BAR_GLYPH) >= keeps, None)
         }
+    }
+
+    fn closed(views: bool, search: Option<f32>) -> Self {
+        Self { title: true, views, more: true, search }
+    }
+
+    /// The same with the search open. For it to be [`SEARCH_OPEN_W`] wide, in
+    /// this order: the title shortens, it goes over the title, and over all
+    /// there is up to the window's buttons.
+    fn open(self, room: f32, title: f32) -> Self {
+        if self.search.is_some_and(|w| w >= SEARCH_OPEN_W) {
+            return self;
+        }
+        let beside = Self { search: Some(SEARCH_OPEN_W), ..self };
+        if self.search.is_some() && room - beside.tools(SEARCH_OPEN_W) >= title.min(TITLE_MIN_W) {
+            return beside;
+        }
+        let over = room - self.tools(0.0);
+        if over >= SEARCH_OPEN_W {
+            return Self { title: false, search: Some(over), ..self };
+        }
+        // With no title there is nothing to be clear of.
+        Self { title: false, views: false, more: false, search: Some(room + TITLE_CLEAR) }
     }
 
     /// How wide all of it is, the search being `search`.
     fn tools(self, search: f32) -> f32 {
         let views = if self.views { VIEWS_W + TOOLBAR_GAP } else { 0.0 };
-        views + BAR_GLYPH + TOOLBAR_GAP + search
+        let more = if self.more { BAR_GLYPH + TOOLBAR_GAP } else { 0.0 };
+        views + more + search
     }
 }
 const TOOLBAR_END: f32 = 14.0;
