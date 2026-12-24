@@ -266,6 +266,22 @@ class PairRecordTest {
         r.onChange = { throw IllegalStateException("busy") }
         r.keep("s22", PairFormat.PairKey(ByteArray(32) { 7 }))
         assertStands(Standing.KEYED, r)
+        r.close()
+        assertStands(Standing.CLOSED, r)
+    }
+
+    @Test
+    fun aRecordFromBeforeTheDecisionWasWrittenOutlivesAKeyNotKept() {
+        val r = start()
+        r.keep("s22", key)
+        decided.delete()
+        val again = start()
+        assertEquals(Standing.KEYED, again.standing())
+        val inTheWay = File(tmp.root, "pair.tmp").also { it.mkdir() }
+        assertThrows(IOException::class.java) { again.keep("s22", PairFormat.PairKey(ByteArray(32) { 8 })) }
+        inTheWay.delete()
+        assertStands(Standing.KEYED, again)
+        assertArrayEquals(key.forUse(PairFormat.Use.EXEC), start().forUse(PairFormat.Use.EXEC))
     }
 
     @Test

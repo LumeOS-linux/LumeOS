@@ -95,9 +95,10 @@ class PairRecord internal constructor(
         if (!decided.exists()) {
             if (!runCatching { mark.exists() }.getOrDefault(false)) throw IOException("not decided yet")
             // Android may leave a mark behind when the app is uninstalled. With it this one is
-            // closed for good already, so that is what is written, and the mark is made anew.
+            // closed for good already, so that is what is written, and the mark is made anew:
+            // unless it sealed a record, which must still open if this key is not kept.
             sayDecided()
-            mark.create()
+            if (!file.exists()) mark.create()
         } else if (!mark.exists()) {
             // The one of before is gone: what it sealed does not open any more, and is written over.
             mark.create()
@@ -105,8 +106,7 @@ class PairRecord internal constructor(
         val next = Kept(now.id, digest(now.token), key)
         write(next)
         kept = next
-        // Kept already: who is told must not make it look as if it were not.
-        runCatching { onChange() }.onFailure { tell("the key is kept, and somebody was not told: $it") }
+        changed()
     }
 
     /** Closes at once, its key with it. A missing record is a closed one. */
@@ -118,7 +118,12 @@ class PairRecord internal constructor(
             runCatching { FileOutputStream(file).use { it.fd.sync() } }.onFailure { tell("the record is still there") }
         }
         syncFolder()
-        onChange()
+        changed()
+    }
+
+    /** It has changed already: who is told must not make it look as if it had not. */
+    private fun changed() {
+        runCatching { onChange() }.onFailure { tell("somebody was not told of the change: $it") }
     }
 
     private fun current(): Kept? {
