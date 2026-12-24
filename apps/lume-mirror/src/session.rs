@@ -19,7 +19,7 @@ use cosmic::iced::futures::channel::mpsc::UnboundedSender;
 
 use crate::decoder::{self, Decoder};
 use crate::input::Message;
-use crate::link::{self, Codec, Control, Hangup, Panel, Quality, Seen, Video};
+use crate::link::{self, Codec, Control, Hangup, Panel, Quality, Refusal, Seen, Video};
 use crate::phone::{self, Pick, Trouble, Wanted};
 use crate::screen::Screen;
 
@@ -39,6 +39,8 @@ pub enum Event {
     Showing,
     /// Of the phone itself.
     Panel(Panel),
+    /// What was to unlock it did not.
+    StillLocked(Refusal),
     Ended(Trouble),
 }
 
@@ -132,6 +134,15 @@ impl Shared {
     }
 }
 
+/// Who is asked for, and how.
+pub struct Ask {
+    pub wanted: Wanted,
+    pub how: Pick,
+    pub quality: Quality,
+    /// The phone is to light up.
+    pub wakes: bool,
+}
+
 /// Ends when it is dropped.
 pub struct Session {
     shared: Arc<Shared>,
@@ -152,12 +163,12 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub fn start(wanted: Wanted, how: Pick, quality: Quality, screen: Screen, events: UnboundedSender<Event>) -> Session {
+    pub fn start(ask: Ask, screen: Screen, events: UnboundedSender<Event>) -> Session {
         let (tell, told) = channel();
         let shared = Arc::new(Shared::new(tell));
         let (ours, on) = (shared.clone(), screen.clone());
         let started = std::thread::Builder::new().name("lume-mirror-link".into()).spawn(move || {
-            let trouble = run(&wanted, &how, quality, &on, &events, &ours, told).err().unwrap_or(Trouble::Away);
+            let trouble = run(&ask, &on, &events, &ours, told).err().unwrap_or(Trouble::Away);
             ours.hang_up();
             ours.decoder().take();
             log::info!("session over: {trouble:?}");
@@ -201,21 +212,19 @@ impl Session {
 }
 
 fn run(
-    wanted: &Wanted,
-    how: &Pick,
-    quality: Quality,
+    ask: &Ask,
     screen: &Screen,
     events: &UnboundedSender<Event>,
     shared: &Arc<Shared>,
     told: Receiver<Message>,
 ) -> Result<(), Trouble> {
     let stopped = || shared.leaving.load(Ordering::Relaxed);
-    let phone = phone::find(wanted, how)?;
+    let phone = phone::find(&ask.wanted, &ask.how)?;
     let _ = events.unbounded_send(Event::Found(phone.name.clone()));
     if stopped() {
         return Err(Trouble::Stopped);
     }
-    let link = link::connect(&phone, quality)?;
+    let link = link::connect(&phone, ask.quality, ask.wakes)?;
     *shared.hangup.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.hangup);
     if stopped() {
         return Err(Trouble::Stopped);
@@ -226,7 +235,7 @@ fn run(
         tell(control, &told, &ends);
         ends.hang_up();
     })?;
-    let ended = watch(link.video, quality.codec, screen, events, shared);
+    let ended = watch(link.video, ask.quality.codec, screen, events, shared);
     if stopped() {
         return Err(Trouble::Stopped);
     }
@@ -288,6 +297,9 @@ fn watch(
             }
             Seen::Panel(panel) => {
                 let _ = events.unbounded_send(Event::Panel(panel));
+            }
+            Seen::StillLocked(why) => {
+                let _ = events.unbounded_send(Event::StillLocked(why));
             }
             Seen::Codec(written) => codec = written,
             Seen::Config(config) => {

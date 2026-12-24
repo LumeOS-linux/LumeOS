@@ -14,6 +14,16 @@ pub enum Touch {
     Cancel = 3,
 }
 
+/// What unlocks the phone. Nothing that prints it says what it is.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
 /// See `MirrorServer` for how they are written.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -33,6 +43,8 @@ pub enum Message {
     Fine(u32),
     /// The phone's own panel, lit or dark. Dark, it is awake as ever.
     Panel(bool),
+    /// Typed on the phone's lock, and nowhere else, once.
+    Unlock(Secret),
     /// The last one: what was said before it is sent, and nothing after.
     Bye,
 }
@@ -59,6 +71,7 @@ impl Message {
             }
             Message::Stream(on) => vec![11, u8::from(*on)],
             Message::Panel(on) => vec![16, u8::from(*on)],
+            Message::Unlock(secret) => [&[17], secret.0.as_bytes()].concat(),
             Message::Rotate => vec![12],
             // It says nothing new to the phone.
             Message::Ping | Message::Bye => vec![13],
@@ -190,6 +203,12 @@ mod tests {
     }
 
     #[test]
+    fn what_unlocks_the_phone_is_not_in_what_is_printed() {
+        let message = Message::Unlock(Secret("2468".into()));
+        assert_eq!(format!("{message:?}"), "Unlock(Secret)");
+    }
+
+    #[test]
     fn messages_are_as_the_phone_reads_them() {
         let at = Point::new(1.0, 0.5);
         assert_eq!(Message::Touch { what: Touch::Move, id: 7, at }.bytes(), [2, 2, 7, 0xff, 0xff, 0x80, 0]);
@@ -197,6 +216,7 @@ mod tests {
         assert_eq!(Message::Scroll { at: Point::new(-3.0, 2.0), x: 0.0, y: 1.0 }.bytes().len(), 13);
         assert_eq!(Message::Text("é".into()).bytes(), [1, 0xc3, 0xa9]);
         assert_eq!(Message::Fine(2080).bytes(), [15, 0x08, 0x20]);
+        assert_eq!(Message::Unlock(Secret("24".into())).bytes(), [17, b'2', b'4']);
         assert_eq!(fraction(Point::new(182.0, 780.0), Size::new(364.0, 780.0)), Point::new(0.5, 1.0));
     }
 }

@@ -11,11 +11,11 @@ use lume_ui::palette::Palette;
 use lume_ui::shell::button::{Kind, Size as Tall, button};
 use lume_ui::shell::sheet::sheet;
 use lume_ui::shell::window::reach;
-use lume_ui::shell::{focus, stop};
+use lume_ui::shell::{field, focus, stop};
 use lume_ui::text::{self as ui_text, Style};
 use lume_ui::{appear, tokens};
 
-use crate::view::{self, ICON, Notice, Press, Tool, Who};
+use crate::view::{self, ICON, Notice, Press, Tool, Unlock, Who};
 
 /// Whether the new look is on. The one place that asks, and it goes with the
 /// old one.
@@ -33,6 +33,8 @@ const TEXT_H: f32 = 36.0;
 /// The longest name that leaves all of a text in them, in letters.
 const NAME_MOST: usize = 26;
 const BUTTONS_GAP: f32 = 20.0;
+/// Where the phone's PIN or password is typed.
+pub static SECRET: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(|| widget::Id::new("mirror-secret"));
 const BUTTON_GAP: f32 = 8.0;
 /// How much of the ring is seen under what is in it.
 const RING: f32 = 0.3;
@@ -50,7 +52,8 @@ pub fn notice<'a, M: Clone + 'static>(
     p: &Palette,
     alpha: f32,
     time: Duration,
-    on: impl Fn(Press) -> M,
+    on: impl Fn(Press) -> M + Copy + 'static,
+    typed: impl Fn(String) -> M + 'static,
 ) -> Element<'a, M> {
     let ring = || widget::motion(view::svg(view::icon!("ring"), ICON, p.fg_subtle, 0.0)).opacity(RING).into();
     let drawn = |bytes| view::svg(bytes, ICON, p.fg_subtle, 0.0);
@@ -80,8 +83,20 @@ pub fn notice<'a, M: Clone + 'static>(
         .class(cosmic::style::Text::Color(p.fg_subtle));
     let buttons = notice.buttons(who).into_iter().map(|(label, main, press)| {
         let kind = if main { Kind::Primary } else { Kind::Neutral };
-        button(label, *p).size(Tall::Large).kind(kind).width(Length::Fill).on_press(on(press)).view()
+        let can = press != Press::Unlock || who.lock.can_unlock();
+        button(label, *p).size(Tall::Large).kind(kind).width(Length::Fill).on_press_maybe(can.then(|| on(press))).view()
     });
+    let mut under: Vec<Element<'a, M>> = Vec::with_capacity(4);
+    if notice == Notice::Locked {
+        let input = widget::text_input("PIN or password", who.lock.typed)
+            .id(SECRET.clone())
+            .password()
+            .on_input(typed)
+            .on_submit(move |_| on(Press::Unlock))
+            .width(Length::Fill);
+        under.push(field::field(input, who.lock.unlock == Unlock::Wrong, *p).into());
+    }
+    under.extend(buttons);
     let block = widget::column::with_children(vec![
         container(icon).center_x(Length::Fill).into(),
         widget::Space::new().height(TITLE_GAP).into(),
@@ -89,7 +104,7 @@ pub fn notice<'a, M: Clone + 'static>(
         widget::Space::new().height(TEXT_GAP).into(),
         container(text).height(TEXT_H).into(),
         widget::Space::new().height(BUTTONS_GAP).into(),
-        widget::column::with_children(buttons).spacing(BUTTON_GAP).into(),
+        widget::column::with_children(under).spacing(BUTTON_GAP).into(),
     ])
     .max_width(BLOCK_W)
     .apply(container)
@@ -322,10 +337,9 @@ mod tests {
     fn a_long_name_leaves_the_rest_of_the_text_in_two_lines() {
         use crate::view::Why;
         let name = view::short("Marina and Teo's Holiday Phone in the Kitchen", NAME_MOST);
-        let who = Who { name: &name, is_kept: false, others: &[] };
-        let wide = |s: &str| ui_text::width(s, Style::Body.font(), Style::Body.size());
-        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
-            // As they are laid out: a line takes the words that fit.
+        let who = Who { name: &name, is_kept: false, others: &[], lock: view::Lock::default() };
+        let in_two_lines = |notice: Notice, who: Who| {
+            let wide = |s: &str| ui_text::width(s, Style::Body.font(), Style::Body.size());
             let text = last_two_together(notice.words(who).1);
             let mut lines = vec![String::new()];
             for word in text.split(' ') {
@@ -335,6 +349,13 @@ mod tests {
             }
             assert!(lines.len() <= 2, "{lines:?}");
             assert!(lines.last().unwrap().contains([' ', '\u{a0}']), "a word alone: {lines:?}");
+        };
+        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
+            // As they are laid out: a line takes the words that fit.
+            in_two_lines(notice, who);
+        }
+        for unlock in [Unlock::Tries, Unlock::Wrong, Unlock::NotAsked, Unlock::Away] {
+            in_two_lines(Notice::Locked, Who { lock: view::Lock { typed: "", unlock }, ..who });
         }
     }
 

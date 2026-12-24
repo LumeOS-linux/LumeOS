@@ -20,6 +20,11 @@
 //!   stays so. This computer locked ([`desk`]) is as good as hidden then.
 //!   Without it nothing here ever darkens a phone.
 //!
+//! A phone that is locked shows none of its screen: Android gives no picture of
+//! where its PIN is typed. In the new look it is typed here, goes sealed to the
+//! phone, once, and is kept nowhere. One that goes while it is locked, for it
+//! sleeps, is looked for until it is back, and is not woken by that.
+//!
 //! `lume-mirror [device]` (a device of Lume Connect), or `--serial <serial>`
 //! for one of adb. A second one for the same phone brings the first forward.
 
@@ -59,14 +64,16 @@ use cosmic::{ApplicationExt, Element, executor};
 use lume_ui::palette::Palette;
 use lume_ui::sidebar;
 
-use input::Message as Told;
-use link::{Codec, Panel, Quality};
+use input::{Message as Told, Secret};
+use link::{Codec, Panel, Quality, Refusal};
 use phone::{Pick, There, Trouble, Wanted};
 use screen::Screen;
-use session::Session;
-use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Notice, Press, RADIUS, Tool, Who, Why};
+use session::{Ask, Session};
+use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Lock, Notice, Press, RADIUS, Tool, Unlock, Who, Why};
 
 const APP_ID: &str = "org.lumeos.Mirror";
+/// How long the phone may take to be unlocked, connected anew if it has to be.
+const ANSWERS: Duration = Duration::from_secs(25);
 /// The longest side of the phone's screen, at size 1.
 const LONG: f32 = 780.0;
 /// The sizes that Ctrl + and − go by. The last one is all the room there is.
@@ -224,6 +231,12 @@ enum Message {
     /// Of the session with this number.
     Session(u64, session::Event),
     Press(Press),
+    /// What unlocks the phone, as far as it was typed.
+    Typed(Secret),
+    /// The phone had its time to answer, unless it was asked again since.
+    NoAnswer(u64),
+    /// The connection went while the phone was locked: to be looked for again.
+    LookAgain(u64),
     Pad(pad::Done),
     Tool(Tool),
     Key(keyboard::Event),
@@ -295,11 +308,57 @@ struct App {
     others: Vec<There>,
     /// The phone was picked before.
     is_kept: bool,
+    typed: Secret,
+    unlock: Unlock,
+    /// How often it was tried.
+    unlocks: u64,
+    /// To be sent once the phone says that it is locked, for the connection is a new one.
+    pending: Option<Secret>,
+    /// The phone of this connection said that it is locked.
+    is_heard: bool,
+    /// How often the phone was looked for since it went while it was locked.
+    looks: u32,
 }
 
 impl App {
     fn connect(&mut self) -> Task<Message> {
         self.connect_to(Pick::Usual)
+    }
+
+    /// Looks for a phone that went while it was locked: it stays as dark as it
+    /// is, and here nothing is said of it.
+    fn look_again(&mut self) -> Task<Message> {
+        self.begin(Pick::Usual, false)
+    }
+
+    /// Sends what was typed, once. It is kept nowhere.
+    fn unlock(&mut self) -> Task<Message> {
+        let lock = Lock { typed: &self.typed.0, unlock: self.unlock };
+        if self.phase != Phase::Notice(Notice::Locked) || !lock.can_unlock() {
+            return Task::none();
+        }
+        let secret = std::mem::take(&mut self.typed);
+        self.unlock = Unlock::Tries;
+        self.unlocks += 1;
+        let gives_up = later(ANSWERS, Message::NoAnswer(self.unlocks));
+        if let Some(session) = self.session.as_ref().filter(|_| self.is_heard) {
+            session.tell(Told::Unlock(secret));
+            return gives_up;
+        }
+        self.pending = Some(secret);
+        let looks = if self.session.is_none() && self.screen.is_some() { self.look_again() } else { Task::none() };
+        Task::batch([looks, gives_up])
+    }
+
+    /// The phone was not unlocked from here: it may be tried again.
+    fn still_locked(&mut self, why: Unlock) -> Task<Message> {
+        self.pending = None;
+        self.unlock = why;
+        widget::text_input::focus(nevoa::SECRET.clone())
+    }
+
+    fn forget(&mut self) {
+        (self.typed, self.pending, self.unlock) = (Secret::default(), None, Unlock::Asks);
     }
 
     /// Nothing is kept unless the person picked it.
@@ -310,6 +369,17 @@ impl App {
     }
 
     fn connect_to(&mut self, how: Pick) -> Task<Message> {
+        self.looks = 0;
+        let begins = self.begin(how, true);
+        if self.session.is_none() {
+            return begins;
+        }
+        self.connecting_since = Instant::now();
+        Task::batch([self.go(Phase::Notice(Notice::Connecting)), begins])
+    }
+
+    fn begin(&mut self, how: Pick, wakes: bool) -> Task<Message> {
+        self.is_heard = false;
         let Some(screen) = self.screen.clone() else {
             return self.go(Phase::Notice(Notice::Off(Why::Failed)));
         };
@@ -323,7 +393,7 @@ impl App {
             mbps: self.options.mbps,
         };
         let (say, hear) = mpsc::unbounded();
-        let session = Session::start(self.options.wanted.clone(), how, quality, screen, say);
+        let session = Session::start(Ask { wanted: self.options.wanted.clone(), how, quality, wakes }, screen, say);
         // The first thing it hears: it does so once its picture is here.
         if self.dark {
             session.tell(Told::Panel(false));
@@ -333,9 +403,7 @@ impl App {
             session.show(false);
         }
         self.session = Some(session);
-        self.connecting_since = Instant::now();
-        let events = hear.map(move |e| cosmic::Action::App(Message::Session(number, e)));
-        Task::batch([self.go(Phase::Notice(Notice::Connecting)), Task::stream(events)])
+        Task::stream(hear.map(move |e| cosmic::Action::App(Message::Session(number, e))))
     }
 
     fn disconnect(&mut self, why: Why) -> Task<Message> {
@@ -359,6 +427,7 @@ impl App {
         if self.phase == Phase::Live {
             self.let_go();
         }
+        self.forget();
         self.phase = phase;
         Task::none()
     }
@@ -576,6 +645,7 @@ impl App {
         log::info!("{}", if hidden { "hidden" } else { "seen again" });
         if hidden {
             self.let_go();
+            self.forget();
         }
         self.hidden = hidden;
         self.hides += 1;
@@ -595,7 +665,17 @@ impl App {
                 self.name = name;
                 self.retitle()
             }
-            session::Event::Locked(true) => self.go(Phase::Notice(Notice::Locked)),
+            session::Event::Locked(true) => {
+                (self.is_heard, self.looks) = (true, 0);
+                if let (Some(secret), Some(session)) = (self.pending.take(), &self.session) {
+                    session.tell(Told::Unlock(secret));
+                }
+                self.go(Phase::Notice(Notice::Locked))
+            }
+            session::Event::StillLocked(why) => self.still_locked(match why {
+                Refusal::Wrong => Unlock::Wrong,
+                Refusal::NotAsked => Unlock::NotAsked,
+            }),
             // Its picture comes next.
             session::Event::Locked(false) => Task::none(),
             session::Event::Size(w, h) if is_same_shape(self.shape, (w, h)) => Task::none(),
@@ -621,11 +701,22 @@ impl App {
                 }
                 // The connection does not outlive a long sleep: once seen, it
                 // is there again.
-                if self.hidden && self.phase == Phase::Live {
+                let is_locked = self.phase == Phase::Notice(Notice::Locked);
+                if self.hidden && (self.phase == Phase::Live || is_locked) {
                     self.session = None;
                     self.number += 1;
                     self.resume = true;
                     return Task::none();
+                }
+                // Locked it sleeps, and its network with it: it comes back by itself.
+                if is_locked && matches!(trouble, Trouble::Away | Trouble::Shizuku | Trouble::Failed(_)) {
+                    self.session = None;
+                    self.number += 1;
+                    self.is_heard = false;
+                    let next = later(look_after(self.looks), Message::LookAgain(self.number));
+                    self.looks += 1;
+                    let told = if self.unlock == Unlock::Tries { self.still_locked(Unlock::Away) } else { Task::none() };
+                    return Task::batch([next, told]);
                 }
                 self.disconnect(match trouble {
                     Trouble::Choose(others) => {
@@ -731,6 +822,11 @@ fn find_room() -> Task<Message> {
     Task::future(async { cosmic::Action::App(Message::Room(room::here().await)) })
 }
 
+/// How long to wait before a locked phone that went is looked for the next time.
+fn look_after(looks: u32) -> Duration {
+    Duration::from_secs(3 << looks.min(2))
+}
+
 fn later(time: Duration, message: Message) -> Task<Message> {
     Task::future(async move {
         tokio::time::sleep(time).await;
@@ -798,6 +894,12 @@ impl cosmic::Application for App {
             lights: lume_ui::lights::State::default(),
             over: None,
             keys_down: HashSet::new(),
+            typed: Secret::default(),
+            unlock: Unlock::Asks,
+            unlocks: 0,
+            pending: None,
+            is_heard: false,
+            looks: 0,
         };
         let title = app.retitle();
         (app, title)
@@ -867,6 +969,31 @@ impl cosmic::Application for App {
             Message::Press(Press::Settings) => open_settings(),
             Message::Press(Press::Other) => return self.connect_to(Pick::Ask),
             Message::Press(Press::Pick(number)) => return self.pick(number),
+            Message::Press(Press::Unlock) => return self.unlock(),
+            // What was wrong is another one from here on.
+            Message::Typed(secret) if self.unlock != Unlock::Tries => (self.typed, self.unlock) = (secret, Unlock::Asks),
+            Message::Typed(_) => {}
+            Message::NoAnswer(unlocks) => {
+                if unlocks == self.unlocks && self.unlock == Unlock::Tries {
+                    let told = self.still_locked(Unlock::Away);
+                    if self.session.take().is_none() {
+                        return told;
+                    }
+                    // Its connection is one in name only.
+                    self.number += 1;
+                    self.is_heard = false;
+                    return Task::batch([told, later(look_after(0), Message::LookAgain(self.number))]);
+                }
+            }
+            Message::LookAgain(number) => {
+                if number == self.number && self.session.is_none() && self.phase == Phase::Notice(Notice::Locked) {
+                    if self.hidden {
+                        self.resume = true;
+                    } else {
+                        return self.look_again();
+                    }
+                }
+            }
             Message::Pad(pad::Done::Told(told)) => self.tell(told),
             Message::Pad(pad::Done::Drag) | Message::Drag => return self.drag(),
             Message::Pad(pad::Done::Size(at)) => {
@@ -925,6 +1052,10 @@ impl cosmic::Application for App {
             Message::Frame => {
                 if self.before.is_some_and(|(_, since)| since.elapsed() >= FADE) {
                     self.before = None;
+                    // Not before: the notice was under the other one.
+                    if self.phase == Phase::Notice(Notice::Locked) && nevoa::on() {
+                        return widget::text_input::focus(nevoa::SECRET.clone());
+                    }
                     // Gone under the notice: not to be seen when it goes.
                     if self.phase != Phase::Live
                         && let Some(screen) = &self.screen
@@ -942,10 +1073,12 @@ impl cosmic::Application for App {
         self.declare_glass();
         let time = self.connecting_since.elapsed();
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        let lock = Lock { typed: &self.typed.0, unlock: self.unlock };
+        let typed = |text| Message::Typed(Secret(text));
         let mut show = |phase: Phase, alpha: f32| match phase {
             Phase::Notice(notice) => {
-                let who = Who { name: &self.name, is_kept: self.is_kept, others: &self.others };
-                layers.push(view::notice(notice, who, &self.look, alpha, time, Message::Press));
+                let who = Who { name: &self.name, is_kept: self.is_kept, others: &self.others, lock };
+                layers.push(view::notice(notice, who, &self.look, alpha, time, Message::Press, typed));
             }
             Phase::Live => {}
         };
@@ -1214,6 +1347,84 @@ mod tests {
         // But by the button.
         let _ = app.update(Message::Tool(Tool::Panel));
         assert!(app.dark);
+    }
+
+    /// One whose phone said that it is locked. Its connection is not a real one.
+    fn locked() -> App {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let _ = app.update(Message::Session(app.number, session::Event::Locked(true)));
+        assert_eq!(app.phase, Phase::Notice(Notice::Locked));
+        app
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        let _ = app.update(Message::Typed(Secret(text.into())));
+    }
+
+    #[test]
+    fn what_was_typed_is_gone_once_it_was_sent_or_nobody_is_there() {
+        let mut app = locked();
+        let _ = app.update(Message::Press(Press::Unlock));
+        assert_eq!(app.unlocks, 0, "nothing was typed");
+        typed(&mut app, "2468");
+        let _ = app.update(Message::Press(Press::Unlock));
+        assert_eq!((app.unlock, app.unlocks, app.typed.0.as_str()), (Unlock::Tries, 1, ""));
+        // Not twice: each one counts for the phone.
+        typed(&mut app, "1");
+        let _ = app.update(Message::Press(Press::Unlock));
+        assert_eq!((app.unlocks, app.typed.0.as_str()), (1, ""));
+        app.pending = Some(Secret("2468".into()));
+        let _ = app.update(Message::Session(app.number, session::Event::StillLocked(Refusal::Wrong)));
+        assert_eq!((app.unlock, app.pending.is_none()), (Unlock::Wrong, true));
+        typed(&mut app, "13");
+        assert_eq!(app.unlock, Unlock::Asks);
+        for ends in [Message::Hidden(window::Id::unique(), true), Message::Press(Press::Disconnect)] {
+            let mut app = locked();
+            if let Message::Hidden(id, _) = ends {
+                app.core.set_main_window_id(Some(id));
+            }
+            typed(&mut app, "2468");
+            let _ = app.update(ends);
+            assert!(app.typed.0.is_empty() && app.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn a_phone_that_does_not_answer_is_said_to_and_may_be_asked_again() {
+        let mut app = locked();
+        typed(&mut app, "2468");
+        let _ = app.update(Message::Press(Press::Unlock));
+        let _ = app.update(Message::NoAnswer(app.unlocks - 1));
+        assert_eq!(app.unlock, Unlock::Tries, "of the one before");
+        let _ = app.update(Message::NoAnswer(app.unlocks));
+        assert_eq!((app.unlock, app.pending.is_none()), (Unlock::Away, true));
+    }
+
+    #[test]
+    fn a_locked_phone_that_went_is_looked_for_until_it_is_back() {
+        let mut app = locked();
+        for looks in 1..9 {
+            let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::Away)));
+            assert_eq!((app.phase, app.looks), (Phase::Notice(Notice::Locked), looks));
+        }
+        let _ = app.update(Message::Session(app.number, session::Event::Locked(true)));
+        assert_eq!(app.looks, 0);
+        assert_eq!([0, 1, 2, 40].map(|looks| look_after(looks).as_secs()), [3, 6, 12, 12]);
+        // Hidden, once it is seen again.
+        let id = window::Id::unique();
+        app.core.set_main_window_id(Some(id));
+        let _ = app.update(Message::Hidden(id, true));
+        let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::Away)));
+        assert!(app.resume && app.phase == Phase::Notice(Notice::Locked));
+        // What only the person can do something about is said.
+        let mut app = locked();
+        let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::NoKey)));
+        assert_eq!(app.phase, Phase::Notice(Notice::Off(Why::NoKey)));
+        // And one that was live says that it went, as ever.
+        let mut app = locked();
+        app.phase = Phase::Live;
+        let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::Away)));
+        assert_eq!(app.phase, Phase::Notice(Notice::Off(Why::Away)));
     }
 
     #[test]

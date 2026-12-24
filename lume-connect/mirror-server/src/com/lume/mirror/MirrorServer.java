@@ -19,11 +19,13 @@ import android.view.MotionEvent;
 import android.view.Surface;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.math.BigInteger;
@@ -34,6 +36,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
@@ -70,7 +73,7 @@ import javax.net.ssl.SSLSocketFactory;
  * Runs as the shell user (Shizuku through Lume Connect, or adb):
  *   CLASSPATH=lume-mirror-server.dex app_process / com.lume.mirror.MirrorServer \
  *       key=&lt;the PC's public key&gt; listen=0 [from=adb] | relay=&lt;ws url&gt; session=&lt;id&gt; \
- *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000
+ *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000 [wake=0]
  *
  * No secret is on that command line, nor on any other. Each side makes a P-256 key pair for the
  * session; ours is printed ("LUME_KEY="), and both public keys travel by the connection that
@@ -93,6 +96,7 @@ import javax.net.ssl.SSLSocketFactory;
  *            14 AGAIN  the video from its beginning: the decoder there is a new one
  *            15 FINE   longest(u16): the longest side of the picture from here on
  *            16 PANEL  on(u8): off darkens the phone's own screen while it is seen here ({@link Panel})
+ *            17 UNLOCK utf-8: the PIN or password, typed on the lock ({@link Unlock})
  * Points are fractions of the screen, 65535 its far edge.
  */
 public final class MirrorServer {
@@ -106,6 +110,8 @@ public final class MirrorServer {
     private static final int STATUS_SIZE = 2;
     private static final int STATUS_CODEC = 3;
     private static final int STATUS_PANEL = 4;
+    /** 1: it was typed and was not it. 2: it was not typed. */
+    private static final int STATUS_STILL_LOCKED = 5;
 
     /** How long the PC may take to connect. */
     private static final long CONNECT_MS = 15_000;
@@ -162,6 +168,7 @@ public final class MirrorServer {
         int maxSize = 1600;
         int maxFps = 60;
         int bitrate = 14_000_000;
+        boolean wakes = true;
 
         for (String arg : args) {
             int eq = arg.indexOf('=');
@@ -177,6 +184,7 @@ public final class MirrorServer {
                 case "max_size": maxSize = Integer.parseInt(v); break;
                 case "max_fps": maxFps = Integer.parseInt(v); break;
                 case "bitrate": bitrate = Integer.parseInt(v); break;
+                case "wake": wakes = !"0".equals(v); break;
                 default: break;
             }
         }
@@ -194,7 +202,7 @@ public final class MirrorServer {
                     ? Link.overRelay(keys, relayUrl, relaySession)
                     : Link.overTcp(keys, listenPort, fromAdb);
             synchronized (sLock) {
-                sHeard = SystemClock.elapsedRealtime();
+                sHeard = SystemClock.uptimeMillis();
             }
             Thread control = new Thread(() -> runControlLoop(link.control), "lume-mirror-ctrl");
             control.setPriority(Thread.MAX_PRIORITY);
@@ -206,7 +214,7 @@ public final class MirrorServer {
             synchronized (sLock) {
                 if (sMaxSize == 0) sMaxSize = maxSize;
             }
-            runVideo(link.video, maxFps, bitrate, relayUrl != null);
+            runVideo(link.video, maxFps, bitrate, relayUrl != null, wakes);
         } catch (Throwable t) {
             System.err.println("lume-mirror-server: " + t);
             t.printStackTrace(System.err);
@@ -559,6 +567,131 @@ public final class MirrorServer {
         }
     }
 
+    /**
+     * Types what unlocks the phone, on its lock and nowhere else: Android has no other way in for
+     * the shell. What it is is in no log, on no command line and in no file. It is typed once, as
+     * the phone counts the wrong ones.
+     */
+    private static final class Unlock {
+        /** How long the lock may take to ask for it. */
+        private static final long ASKS_MS = 3_000;
+        /** And to be ready for it. */
+        private static final long SLIDES_MS = 900;
+        /** And to say whether it was. */
+        private static final long TELLS_MS = 3_000;
+
+        private static boolean isTrying;
+        /** Told once, by the thread of the video. */
+        private static volatile int still;
+
+        /** Not on the thread that hears the PC. */
+        static synchronized void with(ByteBuffer msg) {
+            CharBuffer secret = StandardCharsets.UTF_8.decode(msg);
+            Arrays.fill(msg.array(), (byte) 0);
+            if (isTrying) {
+                Arrays.fill(secret.array(), '\0');
+                return;
+            }
+            isTrying = true;
+            still = 0;
+            Thread it = new Thread(() -> {
+                int is = 2;
+                try {
+                    is = type(secret);
+                } catch (InterruptedException | RuntimeException e) {
+                    // Not what it says: it may have what was typed in it.
+                    System.err.println("lume-mirror-server: not unlocked: " + e.getClass().getName());
+                } finally {
+                    Arrays.fill(secret.array(), '\0');
+                }
+                over(is);
+            }, "lume-mirror-unlock");
+            it.setDaemon(true);
+            it.start();
+        }
+
+        private static synchronized void over(int is) {
+            isTrying = false;
+            still = is;
+        }
+
+        static void tell(VideoOut out) throws IOException {
+            int now = still;
+            if (now == 0) return;
+            still = 0;
+            out.sendStatus(STATUS_STILL_LOCKED, now);
+        }
+
+        /** 0 when it is unlocked. */
+        private static int type(CharBuffer secret) throws InterruptedException {
+            KeyEvent[][] keys = new KeyEvent[secret.length()][];
+            KeyCharacterMap map = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = map.getEvents(new char[] { secret.charAt(i) });
+                // Without a key of its own, all of it would be another one.
+                if (keys[i] == null) return 2;
+            }
+            wake();
+            if (!isAsked()) return isLocked() ? 2 : 0;
+            for (KeyEvent[] one : keys) {
+                // Some phones look at it without being told to: the rest is not for what comes next.
+                if (!isLocked()) return 0;
+                for (KeyEvent ev : one) inject(ev);
+            }
+            for (int i = 0; i < 6; i++) {
+                if (!isLocked()) return 0;
+                Thread.sleep(50);
+            }
+            pressKey(KeyEvent.KEYCODE_ENTER);
+            long until = SystemClock.uptimeMillis() + TELLS_MS;
+            while (isLocked()) {
+                if (SystemClock.uptimeMillis() > until) {
+                    // After a wrong one the lock takes no more keys, until it asks anew.
+                    if (isLockFocused()) pressKey(KeyEvent.KEYCODE_BACK);
+                    return 1;
+                }
+                Thread.sleep(50);
+            }
+            return 0;
+        }
+
+        /**
+         * Whether the lock has the keys, and has had them for as long as it takes to slide in: what
+         * is typed before is lost. It may be under a call.
+         */
+        private static boolean isAsked() throws InterruptedException {
+            long until = SystemClock.uptimeMillis() + ASKS_MS;
+            long since = 0;
+            while (isLocked() && SystemClock.uptimeMillis() < until) {
+                long now = SystemClock.uptimeMillis();
+                if (!isLockFocused()) since = 0;
+                else if (since == 0) since = now;
+                else if (now - since >= SLIDES_MS) return true;
+                Thread.sleep(100);
+            }
+            return false;
+        }
+
+        /** An app's window is named after the app, with a slash. The lock's has none. */
+        private static boolean isLockFocused() {
+            Process it = null;
+            try {
+                it = new ProcessBuilder("dumpsys", "window", "displays").redirectErrorStream(true).start();
+                BufferedReader said = new BufferedReader(new InputStreamReader(it.getInputStream()));
+                boolean isIt = false;
+                for (String line; (line = said.readLine()) != null; ) {
+                    int at = line.indexOf("mCurrentFocus=Window{");
+                    if (at >= 0) isIt = !line.contains("/");
+                }
+                return isIt;
+            } catch (IOException e) {
+                return false;
+            } finally {
+                if (it != null) it.destroy();
+            }
+        }
+    }
+
     /** Calls the version of `method` this Android has, of those with these arguments. */
     private static boolean callFirst(Object service, String method, Object[][] versions) {
         for (Object[] args : versions) {
@@ -894,9 +1027,12 @@ public final class MirrorServer {
         }
     }
 
-    /** With {@link #sLock}. */
+    /**
+     * With {@link #sLock}. A phone that sleeps hears nothing, and what the PC said meanwhile is
+     * still to be read when it wakes: that time does not count.
+     */
     private static boolean isConnected() {
-        return sRunning && SystemClock.elapsedRealtime() - sHeard < SILENCE_MS;
+        return sRunning && SystemClock.uptimeMillis() - sHeard < SILENCE_MS;
     }
 
     /** Waits until the PC wants to see something. False once it has gone. */
@@ -910,7 +1046,7 @@ public final class MirrorServer {
     }
 
     private static void runVideo(VideoOut out, int maxFps,
-            int targetBitrate, boolean isRelay) throws Exception {
+            int targetBitrate, boolean isRelay, boolean wakes) throws Exception {
         Bitrate bitrate = new Bitrate(targetBitrate, isRelay);
         if (isRelay) {
             synchronized (sLock) {
@@ -927,7 +1063,8 @@ public final class MirrorServer {
             }
             // It has nothing to do with whether the PC looks: it goes on when it does again.
             if (!awaitWanted()) return;
-            wake();
+            if (wakes) wake();
+            wakes = true;
             Boolean told = null;
             while (wanted()) {
                 boolean locked = isLocked();
@@ -943,7 +1080,8 @@ public final class MirrorServer {
                         if (!askForLess(e)) throw e;
                     }
                 } else {
-                    // It is unlocked there, by who has it in hand.
+                    // It is unlocked there, by who has it in hand, or by what the PC sends.
+                    Unlock.tell(out);
                     Panel.rest(out, true);
                     synchronized (sLock) {
                         if (sRunning && sStreaming) sLock.wait(LOOK_MS);
@@ -1145,7 +1283,7 @@ public final class MirrorServer {
             while (true) {
                 ByteBuffer msg = in.next();
                 synchronized (sLock) {
-                    sHeard = SystemClock.elapsedRealtime();
+                    sHeard = SystemClock.uptimeMillis();
                 }
                 switch (msg.get()) {
                     case 0:
@@ -1159,6 +1297,9 @@ public final class MirrorServer {
                         break;
                     case 3:
                         scroll(x(msg), y(msg), msg.getFloat(), msg.getFloat());
+                        break;
+                    case 17:
+                        Unlock.with(msg);
                         break;
                     case 11: {
                         boolean on = msg.get() != 0;

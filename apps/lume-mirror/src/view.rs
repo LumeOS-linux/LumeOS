@@ -74,6 +74,37 @@ pub enum Press {
     Other,
     /// The one with this number.
     Pick(usize),
+    /// With what was typed.
+    Unlock,
+}
+
+/// How far the phone is from being unlocked from here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Unlock {
+    /// It waits for what is typed.
+    #[default]
+    Asks,
+    /// The phone is at it.
+    Tries,
+    /// That was not it.
+    Wrong,
+    /// The phone did not take any.
+    NotAsked,
+    /// The phone did not answer.
+    Away,
+}
+
+/// The phone's lock, as it is here.
+#[derive(Clone, Copy, Default)]
+pub struct Lock<'a> {
+    pub typed: &'a str,
+    pub unlock: Unlock,
+}
+
+impl Lock<'_> {
+    pub fn can_unlock(&self) -> bool {
+        !self.typed.is_empty() && self.unlock != Unlock::Tries
+    }
 }
 
 /// The phone, as far as it is known.
@@ -84,6 +115,7 @@ pub struct Who<'a> {
     pub is_kept: bool,
     /// Those there are to choose from.
     pub others: &'a [There],
+    pub lock: Lock<'a>,
 }
 
 impl Notice {
@@ -105,7 +137,17 @@ impl Notice {
             }
             Notice::Choose => ("Choose Your Phone", format!("Which one is your {phone}?\nIt will be remembered.")),
             Notice::Connecting => ("Connecting…", phone),
-            Notice::Locked => ("Phone Locked", format!("Unlock your {phone} to see its screen here.")),
+            Notice::Locked if !nevoa::on() => ("Phone Locked", format!("Unlock your {phone} to see its screen here.")),
+            Notice::Locked => (
+                "Phone Locked",
+                match who.lock.unlock {
+                    Unlock::Asks => format!("Type the PIN or password of your {phone}, or unlock it there."),
+                    Unlock::Tries => format!("Unlocking your {phone}…"),
+                    Unlock::Wrong => format!("Your {phone} is still locked. Check the PIN or password."),
+                    Unlock::NotAsked => format!("Your {phone} did not take it. Unlock it there."),
+                    Unlock::Away => format!("Your {phone} did not answer. Unlock it there."),
+                },
+            ),
         }
     }
 
@@ -123,7 +165,8 @@ impl Notice {
                 all
             }
             Notice::Connecting => vec![button("Cancel", false, Press::Disconnect)],
-            Notice::Locked => vec![button("Disconnect", false, Press::Disconnect)],
+            Notice::Locked if !nevoa::on() => vec![button("Disconnect", false, Press::Disconnect)],
+            Notice::Locked => vec![button("Unlock", true, Press::Unlock), button("Disconnect", false, Press::Disconnect)],
         }
     }
 }
@@ -208,10 +251,11 @@ pub fn notice<'a, M: Clone + 'static>(
     look: &Palette,
     alpha: f32,
     time: Duration,
-    on: impl Fn(Press) -> M,
+    on: impl Fn(Press) -> M + Copy + 'static,
+    typed: impl Fn(String) -> M + 'static,
 ) -> Element<'a, M> {
     if nevoa::on() {
-        return nevoa::notice(notice, who, look, alpha, time, on);
+        return nevoa::notice(notice, who, look, alpha, time, on, typed);
     }
     let glass = glass_of(look);
     let ink = |a: f32| faded(glass.fg, a * alpha);
@@ -398,7 +442,7 @@ mod tests {
     #[test]
     fn every_notice_says_what_to_do_and_names_the_phone() {
         let all = [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::Stopped].map(Notice::Off);
-        let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[] };
+        let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[], lock: Lock::default() };
         for notice in all.into_iter().chain([Notice::Choose, Notice::Connecting, Notice::Locked]) {
             let (title, text) = notice.words(who);
             assert!(!title.is_empty() && text.contains("Galaxy\u{a0}S22\u{a0}Ultra"), "{notice:?}: {text}");
@@ -413,7 +457,7 @@ mod tests {
             There::new("sdk_gphone64_x86_64", "sdk_gphone64_x86_64", "EMU"),
             There::new("The phone of somebody else", "SM-S908E", "Z3"),
         ];
-        let who = Who { name: "phone", is_kept: false, others: &others };
+        let who = Who { name: "phone", is_kept: false, others: &others, lock: Lock::default() };
         let all = Notice::Choose.buttons(who);
         let labels: Vec<_> = all.iter().map(|(label, ..)| label.as_str()).collect();
         assert_eq!(labels, ["Galaxy S22 Ultra · SM-S908E", "sdk_gphone64_x86_64", "The phone of some… · SM-S908E", "Try Again"]);

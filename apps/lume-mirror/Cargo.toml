@@ -26,4 +26,4 @@ gstreamer-allocators = "0.25"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-rustix = { version = "1", features = ["fs", "mm"] }
+rustix = { version = "1", features = ["fs", "mm", "net"] }

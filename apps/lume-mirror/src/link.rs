@@ -28,6 +28,8 @@ const FOLDER: &str = "umask 077; U=$(id -u); D=/data/local/tmp; \
 const START: Duration = Duration::from_secs(8);
 /// How long to try each of its addresses.
 const REACH: Duration = Duration::from_millis(900);
+/// How long what we say may stay unheard before the connection is over.
+const UNHEARD: Duration = Duration::from_secs(20);
 
 /// What the phone encodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -156,6 +158,17 @@ pub enum Seen {
     Picture { key: bool, data: Vec<u8> },
     /// Its own panel.
     Panel(Panel),
+    /// It is as locked as before.
+    StillLocked(Refusal),
+}
+
+/// Why what was to unlock the phone did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// It was typed, and the phone is locked.
+    Wrong,
+    /// It was not typed: the phone did not ask for it, or not for what can be typed.
+    NotAsked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +217,7 @@ fn parse(mut message: Vec<u8>) -> io::Result<Option<Seen>> {
             1 => Panel::Dark,
             _ => Panel::Kept,
         })),
+        Some(5) => Some(Seen::StillLocked(if word(0)? == 1 { Refusal::Wrong } else { Refusal::NotAsked })),
         _ => None,
     })
 }
@@ -232,10 +246,12 @@ impl Link {
 }
 
 /// Starts the phone's side and connects to it.
-pub fn connect(phone: &Phone, quality: Quality) -> Result<Link, Trouble> {
+/// Without `wakes` a phone that sleeps goes on doing so.
+pub fn connect(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trouble> {
     let offer = Offer::new()?;
-    let how = if matches!(phone.way, Way::Adb(_)) { "listen=0 from=adb" } else { "listen=0" };
-    let started = start(phone, &offer, how, quality)?;
+    let from = if matches!(phone.way, Way::Adb(_)) { " from=adb" } else { "" };
+    let how = format!("listen=0{from}{}", sleeps(wakes));
+    let started = start(phone, &offer, &how, quality)?;
     let port = started.port.ok_or_else(|| Trouble::Failed("the phone does not listen".into()))?;
     let keys = offer.agree(&started.key)?;
 
@@ -261,7 +277,11 @@ pub fn connect(phone: &Phone, quality: Quality) -> Result<Link, Trouble> {
     if matches!(phone.way, Way::Adb(_)) {
         return Err(Trouble::Away);
     }
-    over_relay(phone, quality)
+    over_relay(phone, quality, wakes)
+}
+
+fn sleeps(wakes: bool) -> &'static str {
+    if wakes { "" } else { " wake=0" }
 }
 
 /// One socket for each direction, and which one it is, as only we can say it.
@@ -269,6 +289,8 @@ fn reach(address: SocketAddr, keys: &Keys) -> io::Result<(Pipe, Pipe)> {
     let open = |what: &str| {
         let mut sock = TcpStream::connect_timeout(&address, REACH)?;
         sock.set_nodelay(true)?;
+        // A phone that sleeps for good, or left the network, says nothing of it.
+        rustix::net::sockopt::set_tcp_user_timeout(&sock, UNHEARD.as_millis() as u32)?;
         sock.write_all(&keys.derive(what))?;
         Ok::<_, io::Error>(Pipe::Tcp(sock))
     };
@@ -380,12 +402,12 @@ fn address(line: &str) -> Option<(u8, IpAddr)> {
 
 /// Meets the phone at the relay. It gets a key of this session to come in
 /// with; the relay's own token stays here.
-fn over_relay(phone: &Phone, quality: Quality) -> Result<Link, Trouble> {
+fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trouble> {
     let (url, token) = relay().ok_or(Trouble::Away)?;
     let offer = Offer::new()?;
     let session = STANDARD.encode(ring_random()?).replace(['+', '/', '='], "x");
     let quality = Quality { size: quality.size.min(1280), mbps: quality.mbps.min(5), ..quality };
-    let how = format!("relay='{url}' session={session}");
+    let how = format!("relay='{url}' session={session}{}", sleeps(wakes));
     let started = start(phone, &offer, &how, quality)?;
     let keys = offer.agree(&started.key)?;
     let key: String = keys.derive("relay").iter().map(|b| format!("{b:02x}")).collect();
@@ -521,6 +543,71 @@ mod tests {
         }
     }
 
+    /// With a phone, or an emulator: `LUME_PROOF_DEVICE` by Lume Connect, or
+    /// `LUME_PROOF_SERIAL` by its cable. Says what comes and when, and does what
+    /// it reads: `unlock SECRET`, `end`. `LUME_PROOF_WAKES=0` does not light it.
+    #[test]
+    #[ignore = "needs a phone"]
+    fn what_a_phone_says_while_it_is_locked_and_after() {
+        use crate::input::{Message, Secret};
+        use crate::phone::{Pick, Wanted, find};
+        let env = |name: &str| std::env::var(name).ok();
+        let wanted = match env("LUME_PROOF_SERIAL") {
+            Some(serial) => Wanted::Serial(serial),
+            None => Wanted::Device(env("LUME_PROOF_DEVICE").expect("LUME_PROOF_DEVICE")),
+        };
+        let since = Instant::now();
+        let at = move || since.elapsed().as_millis();
+        let phone = find(&wanted, &Pick::Usual).unwrap();
+        println!("{} WAY {}", at(), if matches!(phone.way, Way::Adb(_)) { "cable" } else { "connect" });
+        let wakes = env("LUME_PROOF_WAKES").as_deref() != Some("0");
+        let quality = Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY };
+        let Link { mut video, mut control, hangup } = connect(&phone, quality, wakes).unwrap();
+        println!("{} CONNECTED", at());
+        std::thread::spawn(move || {
+            let mut pictures = 0;
+            loop {
+                match video.next() {
+                    Ok(Seen::Picture { .. }) if pictures > 0 => pictures += 1,
+                    Ok(Seen::Picture { .. }) => {
+                        pictures = 1;
+                        println!("{} PICTURE", at());
+                    }
+                    Ok(Seen::Config(_)) => pictures = 0,
+                    Ok(other) => println!("{} {other:?}", at()),
+                    Err(e) => {
+                        println!("{} OVER {e}", at());
+                        std::process::exit(0);
+                    }
+                }
+            }
+        });
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines() {
+                let _ = say.send(line.unwrap());
+            }
+        });
+        loop {
+            let message = match said.recv_timeout(Duration::from_secs(10)) {
+                Ok(line) => match line.split_once(' ') {
+                    Some(("unlock", secret)) => Message::Unlock(Secret(secret.into())),
+                    _ => break,
+                },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Message::Ping,
+                Err(_) => break,
+            };
+            if message != Message::Ping {
+                println!("{} SENT {message:?}", at());
+            }
+            if let Err(e) = control.send(&message.bytes()) {
+                println!("{} UNHEARD {e}", at());
+                break;
+            }
+        }
+        drop(hangup);
+    }
+
     /// With a phone, or an emulator, that `lumed` reaches and no cable to it.
     /// `LUME_PROOF_DEVICE` is its id in Lume Connect; `LUME_PROOF_OUT`, where to
     /// leave what came, as it came. Without that one, it is to be refused.
@@ -541,7 +628,7 @@ mod tests {
         assert_eq!(phone.way, Way::Connect(id));
         let since = Instant::now();
         let Link { mut video, control: _control, hangup } =
-            connect(&phone, Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY }).unwrap();
+            connect(&phone, Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY }, true).unwrap();
         println!("CONNECTED after {} ms", since.elapsed().as_millis());
         // Nothing may wait for ever.
         std::thread::spawn(move || {
