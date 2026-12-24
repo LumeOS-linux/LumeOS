@@ -648,7 +648,7 @@ impl Topbar {
     /// signs of its notifications, which a click opens.
     fn in_use_pill<'a>(&'a self, s: &Ctx<'a>) -> Option<Element<'a, Msg>> {
         let (kinds, reveal, present) = self.presence_in_use()?;
-        let signs = kinds.into_iter().map(|kind| f7(in_use_symbol(kind), 16.0, s.mark)).collect();
+        let signs: Vec<Element<'a, Msg>> = kinds.into_iter().map(|kind| f7(in_use_symbol(kind), 16.0, s.mark)).collect();
         let signs = row(signs).spacing(6).align_y(Alignment::Center);
         let hit = segment(self, s, Seg::InUse, signs.into(), (6.0, 6.0), None, None);
         Some(reveal_box(hit, reveal, 0.0, Measures::now().group_gap, present))

@@ -216,7 +216,8 @@ impl Model {
                     self.close_live(id, DISMISSED, &mut fx);
                 }
                 // Transient toasts too (the QML left them tracked forever).
-                for id in popped.into_iter().filter(|id| !self.list.contains(id)) {
+                let gone: Vec<Id> = popped.into_iter().filter(|id| !self.list.contains(id)).collect();
+                for id in gone {
                     self.close_live(id, DISMISSED, &mut fx);
                 }
                 // Close any remaining live id so nothing stays tracked after ClearAll.
