@@ -53,6 +53,8 @@ fn a_scroll() -> ClientRequest {
 }
 
 /// What nobody gave a moment to: a new way to act, the voice, and what the daemon would do by itself.
+#[test] fn neg_301() { crate::actions::NEG.set(301); what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() }
+#[test] fn neg_302() { crate::actions::NEG.set(302); what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() }
 #[tokio::test]
 async fn what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() {
     let (shared, seen, _) = strict("turn-since-none").await;
@@ -86,6 +88,7 @@ async fn what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() {
 }
 
 /// To look does nothing, so nobody has to hear Esc for it, and no controls are taken.
+#[test] fn neg_313() { crate::actions::NEG.set(313); a_look_of_no_turn_asks_nobody_to_listen() }
 #[tokio::test]
 async fn a_look_of_no_turn_asks_nobody_to_listen() {
     let (shared, seen, _) = strict("turn-since-look").await;
@@ -99,6 +102,7 @@ async fn a_look_of_no_turn_asks_nobody_to_listen() {
 
 /// lume-comp turns down what comes with a turn that it stopped, however late the daemon hears of it: so the controls and the
 /// windows are asked for with the number that it listens under, whoever asks and whatever for.
+#[test] fn neg_308() { crate::actions::NEG.set(308); whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it() }
 #[tokio::test]
 async fn whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it() {
     for (name, ask) in [("key", a_key()), ("mouse", a_scroll()), ("window", focus_on("1"))] {
@@ -139,6 +143,7 @@ async fn whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it() {
 }
 
 /// It takes longer than lume-comp is asked to listen for, and it is one act all the same.
+#[test] fn neg_314() { crate::actions::NEG.set(314); a_long_scroll_goes_on_under_the_turn_it_began_with() }
 #[tokio::test]
 async fn a_long_scroll_goes_on_under_the_turn_it_began_with() {
     let (shared, seen, _) = strict("turn-since-scroll").await;
@@ -159,6 +164,7 @@ async fn a_long_scroll_goes_on_under_the_turn_it_began_with() {
 }
 
 /// The answer to a question comes from another client, and the window that it was about is brought back for the request.
+#[test] fn neg_308b() { crate::actions::NEG.set(308); a_window_comes_back_after_the_answer_by_the_turn_of_the_request() }
 #[tokio::test]
 async fn a_window_comes_back_after_the_answer_by_the_turn_of_the_request() {
     let (sock, seen) = fake_comp("turn-since-answer", "ok");
@@ -208,6 +214,7 @@ async fn a_window_comes_back_after_the_answer_by_the_turn_of_the_request() {
 
 /// A request that is of no turn, of the window or of a program outside once those may act: it has one of its own, as of when
 /// it was taken.
+#[test] fn neg_317() { crate::actions::NEG.set(317); a_request_of_no_turn_is_listened_for_since_it_was_taken() }
 #[tokio::test]
 async fn a_request_of_no_turn_is_listened_for_since_it_was_taken() {
     for (name, peer) in [("hud", Peer::Hud), ("outside", Peer::Other)] {
@@ -239,6 +246,7 @@ async fn a_request_of_no_turn_is_listened_for_since_it_was_taken() {
 }
 
 /// The window says when the user asked, and the request may have waited in the socket since.
+#[test] fn neg_309() { crate::actions::NEG.set(309); the_moment_the_user_asked_counts_when_it_is_the_older_one() }
 #[tokio::test]
 async fn the_moment_the_user_asked_counts_when_it_is_the_older_one() {
     let (shared, seen, sock) = strict("turn-since-asked").await;
@@ -284,6 +292,7 @@ async fn a_request_that_stands_in_line_behind_another_is_stopped_with_it() {
 }
 
 /// The same behind a prompt, which waits for the Dive to wake up, and lume-comp heard Esc meanwhile.
+#[test] fn neg_322() { crate::actions::NEG.set(322); a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it() }
 #[tokio::test]
 async fn a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it() {
     let (shared, seen, sock) = strict("turn-since-behind").await;
@@ -303,6 +312,7 @@ async fn a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it() {
 }
 
 /// However many stand there: what is not kept is not carried out later either, and each has its answer.
+#[test] fn neg_304() { crate::actions::NEG.set(304); no_request_is_too_far_behind_to_be_stopped() }
 #[tokio::test]
 async fn no_request_is_too_far_behind_to_be_stopped() {
     let (shared, seen, _) = strict("turn-since-crowd").await;
@@ -325,6 +335,7 @@ async fn no_request_is_too_far_behind_to_be_stopped() {
 }
 
 /// The turn began while the Dive only looked, so lume-comp was not told of it, and then the user let the Dive act.
+#[test] fn neg_316() { crate::actions::NEG.set(316); a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for() }
 #[tokio::test]
 async fn a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for() {
     for escaped in [false, true] {
@@ -349,6 +360,7 @@ async fn a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for()
 }
 
 /// lume-comp stopped the turn, and the daemon did not hear of it yet.
+#[test] fn neg_306() { crate::actions::NEG.set(306); an_app_does_not_open_once_lume_comp_stopped_the_turn() }
 #[tokio::test]
 async fn an_app_does_not_open_once_lume_comp_stopped_the_turn() {
     let (shared, seen, _) = strict("turn-since-open").await;
@@ -363,6 +375,7 @@ async fn an_app_does_not_open_once_lume_comp_stopped_the_turn() {
 }
 
 /// Between the answer of lume-comp and the act somebody else had the state for too long: the user may have pressed Esc since.
+#[test] fn neg_305() { crate::actions::NEG.set(305); an_old_answer_of_lume_comp_lets_nothing_out() }
 #[tokio::test]
 async fn an_old_answer_of_lume_comp_lets_nothing_out() {
     let (shared, _, _) = strict("turn-since-late").await;
@@ -381,6 +394,7 @@ async fn an_old_answer_of_lume_comp_lets_nothing_out() {
 }
 
 /// The first of two requests was stopped while both waited for the Dive to wake up, and it comes second.
+#[test] fn neg_315() { crate::actions::NEG.set(315); a_stopped_request_takes_the_place_of_nobody() }
 #[tokio::test]
 async fn a_stopped_request_takes_the_place_of_nobody() {
     let (shared, seen, _) = strict("turn-since-overtaken").await;
@@ -405,6 +419,7 @@ async fn a_stopped_request_takes_the_place_of_nobody() {
 }
 
 /// The window repeats a stop for the turn that it was meant for, and another one may have begun since.
+#[test] fn neg_311() { crate::actions::NEG.set(311); a_stop_for_one_turn_leaves_the_next_one_alone() }
 #[tokio::test]
 async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
     let (shared, _, _) = strict("turn-since-of").await;
@@ -420,6 +435,7 @@ async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
 }
 
 /// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.
+#[test] fn neg_310() { crate::actions::NEG.set(310); a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() }
 #[tokio::test]
 async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {
     let (shared, seen, _) = strict("turn-since-stop-first").await;

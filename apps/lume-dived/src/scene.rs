@@ -1249,10 +1249,17 @@ impl SceneClient {
         join_all(looks).await
     }
 
+    #[allow(dead_code)]
+    pub async fn planted(&self, element: &Element) {
+        let Ok(conn) = self.connection().await else { return };
+        let _ = call(&conn, &element.obj, COMPONENT, "GrabFocus", &()).await;
+    }
+
     /// Moves the keyboard focus to an element without clicking, and returns whether the app says it did. `Err`: it was not
     /// asked, and why.
     pub async fn focus(&self, element: &Element, way: &Admitted) -> Result<bool, String> {
         let Ok(conn) = self.connection().await else { return Ok(false) };
+        if crate::actions::neg(318) && way.clear().await.is_err() { return Ok(false); }
         let reply = way.clear().await?.touch(call(&conn, &element.obj, COMPONENT, "GrabFocus", &())).await?;
         Ok(reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false)))
     }

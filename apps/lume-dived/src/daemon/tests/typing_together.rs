@@ -965,6 +965,8 @@ async fn a_button_that_was_pressed_is_not_pressed_to_type() {
 
 /// A site calls both of them "Comentar": the one that brings up the field, and the one that sends what is written in it. Only
 /// what is known to have done no more than that is pressed once more, for a text, and then never again.
+#[test] fn neg_319() { crate::actions::NEG.set(319); a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text() }
+#[test] fn neg_320() { crate::actions::NEG.set(320); a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text() }
 #[tokio::test]
 async fn a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text() {
     let (opened, sent) = (crate::actions::opened_by(&crate::risk::plain("Comentar")), crate::risk::plain("Comentar"));

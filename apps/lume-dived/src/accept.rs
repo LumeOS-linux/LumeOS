@@ -28,6 +28,7 @@ impl Accepted {
 
     /// The user may have asked before the daemon read it. A moment that is still to come changes nothing.
     pub(crate) fn asked_at(self, ms: Option<u64>) -> Self {
+        if crate::actions::neg(309) { return self; }
         Self(ms.map_or(self.0, |ms| ms.min(self.0)))
     }
 

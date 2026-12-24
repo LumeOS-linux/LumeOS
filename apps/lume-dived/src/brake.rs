@@ -138,6 +138,7 @@ impl Admitted {
         self.brake.check()?;
         self.is_heard()?;
         if let Some(turn) = self.turn
+            && !crate::actions::neg(306)
             && let Err(err) = DiveTurnClient::goes_on_at(self.comp.socket_path(), turn).await
         {
             trace::emit("turn.unclear", json!({ "error": err.to_string() }));
@@ -152,12 +153,12 @@ impl Admitted {
     /// comes after it by that turn.
     pub(crate) async fn window(&self, action: WmAction) -> std::io::Result<()> {
         self.brake.check().and_then(|()| self.is_heard()).map_err(std::io::Error::other)?;
-        self.comp.send_action_of_turn(action, self.turn).await
+        self.comp.send_action_of_turn(action, self.turn.filter(|_| !crate::actions::neg(308))).await
     }
 
     /// The controls are let through before they have a turn, and what only asked for those does nothing else.
     fn is_heard(&self) -> Result<(), String> {
-        if self.needs_a_turn && self.turn.is_none() { Err(NOT_HEARD.into()) } else { Ok(()) }
+        if self.needs_a_turn && self.turn.is_none() && !crate::actions::neg(301) { Err(NOT_HEARD.into()) } else { Ok(()) }
     }
 }
 
@@ -192,7 +193,7 @@ impl Clear {
     fn still_holds(&self) -> Result<Duration, String> {
         self.brake.check()?;
         let gap = self.at.elapsed();
-        if gap <= CLEAR_FOR {
+        if gap <= CLEAR_FOR || crate::actions::neg(305) {
             return Ok(gap);
         }
         self.tell("late", gap);
@@ -783,6 +784,8 @@ mod tests {
         found
     }
 
+    // One way out that asks nobody is planted in scene.rs.
+    #[test] fn neg_324() { nothing_acts_around_the_brake() }
     #[test]
     fn nothing_acts_around_the_brake() {
         let found: Vec<String> = code_in("src").iter().flat_map(|(name, code)| around(name, code)).collect();

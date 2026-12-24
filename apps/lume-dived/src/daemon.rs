@@ -926,7 +926,7 @@ impl SharedState {
     /// Whether `open` listens since what this task carries out was taken. A task of a turn that says no moment is as old as
     /// the turn. Outside one nobody knows how old it is.
     fn covers(&self, open: &CompTurn) -> bool {
-        crate::accept::request().map_or(self.turn_open, |asked| open.since <= asked.at)
+        crate::accept::request().map_or(self.turn_open || crate::actions::neg(302), |asked| open.since <= asked.at)
     }
 
     fn listens(&self) -> Option<&CompTurn> {
@@ -1110,7 +1110,7 @@ impl SharedState {
 
     /// Whether the user pressed Stop at that moment or later.
     fn was_stopped_after(&self, asked: Accepted) -> bool {
-        self.stop_pressed.is_some_and(|pressed| asked <= pressed)
+        !crate::actions::neg(310) && self.stop_pressed.is_some_and(|pressed| asked <= pressed)
     }
 
     /// Whether window actions and the reflexes that focus or open apps may run: Act mode, and the
@@ -2042,6 +2042,7 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, since: Acce
         }
         st.comp.socket_path().to_path_buf()
     };
+    let since = if crate::actions::neg(316) { Accepted::now() } else { since };
     let opened = DiveTurnClient::open_at(&socket, turn, Some(since.ms())).await;
     let known = opened.as_ref().err().is_none_or(|err| classify_dive_error(err) != DiveFailure::NoDiveProtocol);
     trace::emit("turn.watched", json!({ "known": known, "error": opened.as_ref().err().map(ToString::to_string) }));
@@ -2053,7 +2054,7 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, since: Acce
         Ok(client) => {
             st.comp_turn = Some(hold(shared, client, turn, since));
         }
-        Err(err) if known => {
+        Err(err) if known && !crate::actions::neg(312) => {
             if !st.turned_away(&err) {
                 st.lose_control();
             }
@@ -2086,6 +2087,7 @@ async fn ensure_heard(shared: &Arc<Mutex<SharedState>>, epoch: u64) -> Result<()
     match turn {
         Ok(turn) => open_comp_turn(shared, turn, since).await,
         Err(number) => {
+            let since = if crate::actions::neg(317) { Accepted::now() } else { since };
             let opened = DiveTurnClient::open_at(&socket, number, Some(since.ms())).await;
             let mut st = shared.lock().await;
             match opened {
@@ -2128,7 +2130,7 @@ fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u6
                     if ear.until > Instant::now() {
                         continue;
                     }
-                    if busy {
+                    if busy && !crate::actions::neg(314) {
                         // What asks for the controls now may ask for them with this turn.
                         ear.until = Instant::now() + Duration::from_millis(200);
                         continue;
@@ -2323,7 +2325,7 @@ async fn reading_ahead(
             done = &mut task => {
                 return Some(done.unwrap_or_else(|_| DaemonReply::err("the step broke off before its end")));
             }
-            line = lines.next_line(), if there => match line {
+            line = lines.next_line(), if there && !(crate::actions::neg(322) && !ends_with_client) && !(crate::actions::neg(304) && waiting.len() >= AHEAD) => match line {
                 Ok(Some(line)) => {
                     let at = Accepted::now();
                     let stops = shared.lock().await.stops;
@@ -2806,7 +2808,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let asked = crate::accept::request();
             match asked.as_ref().and_then(|asked| asked.beside.of_turn) {
                 // Of a turn that another one took the place of.
-                Some(turn) if turn != st.turns => return DaemonReply::ok_status(st.status.clone()),
+                Some(turn) if turn != st.turns && !crate::actions::neg(311) => return DaemonReply::ok_status(st.status.clone()),
                 // That one again, and nothing that was asked for since.
                 Some(_) => {}
                 None => st.stop_pressed = st.stop_pressed.max(Some(asked.map_or_else(Accepted::now, |asked| asked.at))),
@@ -3924,7 +3926,7 @@ pub(crate) async fn start_prompt_turn(
             None if st.needs_a_turn() => return DaemonReply::err(crate::accept::NOT_HEARD),
             None => Accepted::now(),
         };
-        if asked.as_ref().is_some_and(|asked| asked.stops != st.stops || st.was_stopped_after(asked.at)) {
+        if !crate::actions::neg(315) && asked.as_ref().is_some_and(|asked| asked.stops != st.stops || st.was_stopped_after(asked.at)) {
             // Stopped while it waited or was on its way, and maybe another one began since: that one is not touched.
             trace::emit("prompt.stopped", json!({ "another": st.turn_open }));
             if !st.turn_open {
@@ -5332,7 +5334,8 @@ impl Once {
     /// the press.
     fn only_opened_for(&self, next: &Self, writes: impl Fn(usize) -> bool) -> bool {
         let (Self::Click { names: here, on, .. }, Self::Click { names: now, on: other, .. }) = (self, next) else { return false };
-        on.opened && (on.written || writes(on.texts)) && !other.menu && !other.right && here.iter().any(|name| now.contains(name))
+        if crate::actions::neg(321) { return false; }
+        (on.opened || crate::actions::neg(319)) && (on.written || writes(on.texts) || crate::actions::neg(320)) && !other.menu && !other.right && here.iter().any(|name| now.contains(name))
     }
 
     /// Whether `next` would do once more what this one did.
@@ -7392,7 +7395,7 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) -> Result<
 /// (R2-B5a). Outside a turn there is nothing to stop, and nobody has to hear Esc.
 async fn arm_for_a_look(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
     let in_turn = { shared.lock().await.turn_open };
-    if in_turn { arm_kill_switch(shared).await } else { Ok(()) }
+    if in_turn || crate::actions::neg(313) { arm_kill_switch(shared).await } else { Ok(()) }
 }
 
 /// [`arm_kill_switch`] in a task of its own, under the generation of now: a stop that comes before

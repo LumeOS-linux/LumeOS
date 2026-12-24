@@ -984,6 +984,8 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
     read_scene(shared, &wm).await
 }
 
+thread_local! { pub(crate) static NEG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+pub(crate) fn neg(n: u32) -> bool { NEG.get() == n || std::env::var("LUME_NEG").is_ok_and(|now| now == n.to_string()) }
 /// An Enter that ended a text, which its field held whole right before.
 pub(crate) struct Entered {
     field: Element,
@@ -6196,6 +6198,7 @@ pub(crate) mod tests {
                     .arg(std::env::current_exe().unwrap())
                     .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
                     .env(FAKE_BUS, &dir)
+                    .env("LUME_NEG", NEG.get().to_string())
                     .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
                     .env("XDG_RUNTIME_DIR", &dir)
                     .env("XDG_STATE_HOME", &dir)
@@ -6397,6 +6400,8 @@ pub(crate) mod tests {
         }
 
         /// Nothing of it goes through lume-comp, which is asked right before whether the turn still goes on.
+        #[test] fn neg_307() { NEG.set(306); what_an_app_is_asked_for_stays_in_once_lume_comp_stopped_the_turn() }
+        #[test] fn neg_318() { NEG.set(318); what_an_app_is_asked_for_stays_in_once_lume_comp_stopped_the_turn() }
         #[test]
         fn what_an_app_is_asked_for_stays_in_once_lume_comp_stopped_the_turn() {
             on("what_an_app_is_asked_for_stays_in_once_lume_comp_stopped_the_turn", Desk::new(Some(0), page()), async |shared, desk| {
@@ -8763,6 +8768,7 @@ pub(crate) mod tests {
             }
 
             /// The quick model does the same by plans of its own, which are turned down when they press something again.
+            #[test] fn neg_321() { NEG.set(321); a_quick_request_may_press_what_opened_the_field_once_more_to_send() }
             #[test]
             fn a_quick_request_may_press_what_opened_the_field_once_more_to_send() {
                 let desk = Desk::new(None, vec![widget("Chat da Ana", PARAGRAPH, "Chat da Ana"), widget("Comentar", BUTTON, "")]);

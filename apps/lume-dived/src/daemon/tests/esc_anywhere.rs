@@ -167,6 +167,7 @@ async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
 }
 
 /// lume-comp does not listen as the turn begins: the screen is locked, or it is too busy to answer. The turn does not begin.
+#[test] fn neg_312() { crate::actions::NEG.set(312); a_request_with_nobody_listening_does_not_begin() }
 #[tokio::test]
 async fn a_request_with_nobody_listening_does_not_begin() {
     for name in ["turn-first-locked", "turn-first-busy"] {
