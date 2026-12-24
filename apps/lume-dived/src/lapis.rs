@@ -78,8 +78,9 @@ pub(crate) struct Lapis {
     /// It was us who made the tools stay.
     locked: bool,
     is_solid: bool,
-    /// The last thing that went out to the board is a shape of ours. Whether it came out there, the hands do not know.
-    drew: bool,
+    /// So many of the last things that went out to the board are shapes of this drawing: no more of them are ever taken back. Whether
+    /// they came out there, the hands do not know.
+    drew: usize,
 }
 
 impl Lapis {
@@ -91,7 +92,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, drew: false })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, drew: 0 })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -164,7 +165,12 @@ impl Lapis {
         let began = Instant::now();
         let mut ready = None;
         let went = Box::pin(self.draws(shared, shape, area, &mut ready)).await;
-        self.drew = went.is_ok();
+        self.drew = match &went {
+            Ok(()) => self.drew + 1,
+            Err(missed) if missed.nothing => self.drew,
+            // What the last thing on the board is now, nobody knows.
+            Err(_) => 0,
+        };
         let kind = match shape {
             Shape::Ellipse { .. } => "ellipse",
             Shape::Rectangle { .. } => "rectangle",
@@ -247,12 +253,10 @@ impl Lapis {
         }
     }
 
-    /// One undo of the app, once after a shape that went out. That it went out does not tell that the app took it: when the shape was
+    /// One undo of the app, at most once for each shape that went out. That it went out does not tell that the app took it: when the shape was
     /// lost, this takes away the one before it. So it is only for a shape that is seen on the board.
     pub(crate) async fn undo(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
-        if !std::mem::take(&mut self.drew) {
-            return Err(before("the last thing on the board is no shape of this drawing"));
-        }
+        self.drew = self.drew.checked_sub(1).ok_or_else(|| before("the last thing on the board is no shape of this drawing"))?;
         self.keys(shared, "ctrl+z").await
     }
 
@@ -549,8 +553,10 @@ mod tests {
         let from = ops(&seen).len();
         daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
         assert_eq!(told(&seen, from), stroke, "all of it is chosen already");
-        // one undo is of that shape, and there is none for what was there before
-        daemon::as_task(&shared, lapis.undo(&shared)).await.unwrap();
+        // one undo for each shape of this drawing, and there is none for what was there before
+        for _ in 0..2 {
+            daemon::as_task(&shared, lapis.undo(&shared)).await.unwrap();
+        }
         assert!(daemon::as_task(&shared, lapis.undo(&shared)).await.is_err_and(|missed| missed.nothing));
     }
 
