@@ -395,6 +395,8 @@ struct DiveApp {
     overlays: Vec<OverlayItem>,
     prompt: String,
     active_task: Option<String>,
+    /// What goes on, as the daemon tells it, see [`Going`].
+    going: Going,
     /// What Dive asks before it acts. It takes the place of the answer.
     question: Option<question::Asked>,
     sent: Option<Sent>,
@@ -846,6 +848,7 @@ impl DiveApp {
     fn lets_go(&mut self) -> Option<watch::Receiver<bool>> {
         self.overlays.clear();
         self.active_task = None;
+        self.going = Going::default();
         self.voice_partial.clear();
         self.status.voice_listening = false;
         let sent = self.sent.take()?;
@@ -863,6 +866,7 @@ impl DiveApp {
     /// A turn ended, which may be the one before what is on its way.
     fn turn_over(&mut self) {
         self.heard_of_turn();
+        self.going = Going::default();
         if self.sent.is_none() {
             self.active_task = None;
         }
@@ -929,26 +933,32 @@ impl DiveApp {
 
     fn capsule_label(&self) -> String {
         if self.has_work() {
+            if self.question.is_some() {
+                return "Esperando a sua resposta".into();
+            }
+            if let Some(line) = self.going.line(Instant::now()) {
+                return truncate_chars(&line, 34);
+            }
             if let Some(task) = self.active_task.as_deref().filter(|s| !s.trim().is_empty()) {
                 return truncate_chars(task, 32);
             }
             return match self.status.phase {
-                DivePhase::Acting => "Acting...".into(),
-                DivePhase::Guiding => "Guiding...".into(),
-                _ => "Thinking...".into(),
+                DivePhase::Acting => "Fazendo…".into(),
+                DivePhase::Guiding => "Mostrando…".into(),
+                _ => "Pensando…".into(),
             };
         }
         if self.status.voice_listening {
-            return "Listening".into();
+            return "Ouvindo".into();
         }
         if !self.daemon_connected {
-            return "Offline".into();
+            return "Sem ligação".into();
         }
         if self.comes_on() {
-            return "Dive is starting…".into();
+            return "O Dive está ligando…".into();
         }
         if !self.config.enabled {
-            return "Dive is off".into();
+            return "O Dive está desligado".into();
         }
         "Lume Dive".into()
     }
@@ -964,7 +974,7 @@ impl DiveApp {
         {
             return Some(self.bubble_text.trim().to_string());
         }
-        None
+        self.going.under().filter(|_| self.has_work())
     }
 
     /// Room the bubble takes under the pill.
@@ -1076,6 +1086,7 @@ impl DiveApp {
         }
         self.bubble_text.clear();
         self.engine_note = None;
+        self.going = Going::default();
         self.active_task = Some(prompt.clone());
         self.settings_open = false;
         self.drag = None;
@@ -1184,6 +1195,50 @@ fn answer_height(text: &str) -> f32 {
     (lines as f32 * ANSWER_LINE_H + ANSWER_PAD).min(ANSWER_MAX_H)
 }
 
+/// What goes on in a request, in the words of the daemon (its `doing.rs`): what it does now or waits for, what the model says it is
+/// for, and the step after it.
+#[derive(Debug, Default)]
+struct Going {
+    now: Option<(String, Instant, bool)>,
+    phrase: String,
+    next: String,
+}
+
+impl Going {
+    /// Whether a step of this kind is one of these lines.
+    fn hears(&mut self, kind: &str, line: &str) -> bool {
+        match kind {
+            "doing" | "wait" => {
+                let waits = kind == "wait";
+                // The same wait told twice is one.
+                if self.now.as_ref().is_none_or(|(old, _, was)| old != line || *was != waits) {
+                    self.now = Some((line.into(), Instant::now(), waits));
+                }
+            }
+            "phrase" => self.phrase = line.into(),
+            "next" => self.next = line.into(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn counts(&self) -> bool {
+        self.now.as_ref().is_some_and(|(_, _, waits)| *waits)
+    }
+
+    fn line(&self, at: Instant) -> Option<String> {
+        let (line, since, waits) = self.now.as_ref()?;
+        let seconds = at.saturating_duration_since(*since).as_secs();
+        Some(if *waits && seconds > 0 { format!("{line}, {seconds} s") } else { line.clone() })
+    }
+
+    /// For the bubble.
+    fn under(&self) -> Option<String> {
+        let next = if self.next.is_empty() { String::new() } else { format!("Depois: {}", self.next) };
+        Some([self.phrase.as_str(), &next].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
+    }
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     let single = s.lines().last().unwrap_or(s).trim();
     if single.chars().count() <= max {
@@ -1285,6 +1340,7 @@ impl Application for DiveApp {
             overlays,
             prompt: String::new(),
             active_task: None,
+            going: Going::default(),
             question: None,
             sent: None,
             prompts: 0,
@@ -1402,6 +1458,9 @@ impl Application for DiveApp {
                     return self.sync_panel();
                 }
                 DaemonEvent::StepLog { step } => {
+                    if self.going.hears(&step.kind, &step.detail) {
+                        return self.sync_panel();
+                    }
                     if step.kind == "engine" {
                         self.engine_note = Some(step.detail);
                         return Task::none();
@@ -1409,6 +1468,7 @@ impl Application for DiveApp {
                     if step.kind == "fast" || step.kind == "deep" || step.kind == "prompt" {
                         self.active_task = Some(step.detail);
                         self.engine_note = None;
+                        self.going = Going::default();
                         return self.sync_panel();
                     }
                 }
@@ -1745,6 +1805,10 @@ impl Application for DiveApp {
             }
             Msg::GuideSweep => return self.sweep_guides(),
             Msg::AnimTick => {
+                if self.has_work() && self.going.counts() && self.overlays.is_empty() {
+                    // The seconds change how wide the pill is.
+                    return self.sync_panel();
+                }
                 self.anim_phase = (self.anim_phase + 0.022) % 1.0;
                 if let Some(target) = self.overlays.iter().find_map(|it| match it {
                     OverlayItem::GhostCursor { x, y, .. } => Some(Point::new(*x, *y)),
@@ -1863,7 +1927,7 @@ impl Application for DiveApp {
         // waits to expire, and nothing otherwise.
         if !self.overlays.is_empty() {
             subs.push(time::every(Duration::from_millis(16)).map(|_| Msg::AnimTick));
-        } else if !self.bubble_text.is_empty() {
+        } else if !self.bubble_text.is_empty() || self.has_work() && self.going.counts() {
             subs.push(time::every(Duration::from_millis(500)).map(|_| Msg::AnimTick));
         }
 
@@ -2486,6 +2550,38 @@ mod tests {
             assert!(hud.question.is_none() && !hud.takes_keyboard());
             assert_eq!(hud.active_task.as_deref(), task);
         }
+    }
+
+    #[test]
+    fn the_pill_says_what_goes_on_and_its_seconds_go_by() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let step = |kind: &str, line: &str| event(DaemonEvent::StepLog { step: lume_dive_core::protocol::StepEntry { kind: kind.into(), detail: line.into() } });
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        let _ = hud.update(event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } }));
+        let _ = hud.update(Msg::PromptChanged("desenha uma casa".into()));
+        let _ = hud.update(Msg::SubmitPrompt);
+        assert_eq!(hud.capsule_label(), "desenha uma casa", "nothing was told yet");
+        for (kind, line) in [("doing", "Abrindo excalidraw.com"), ("doing", "Clicando em Inserir"), ("doing", "Digitando…"), ("wait", "Esperando a página")] {
+            let _ = hud.update(step(kind, line));
+            assert_eq!(hud.capsule_label(), line);
+        }
+        let _ = hud.update(step("wait", "Esperando a IA"));
+        let six = Instant::now() + Duration::from_secs(6) + Duration::from_millis(100);
+        assert_eq!(hud.going.line(six).as_deref(), Some("Esperando a IA, 6 s"));
+        let since = hud.going.now.as_ref().unwrap().1;
+        let _ = hud.update(step("wait", "Esperando a IA"));
+        assert!(hud.going.counts() && hud.going.now.as_ref().unwrap().1 == since, "told again, it goes on counting");
+        // what it is for, and what comes next
+        let _ = hud.update(step("phrase", "Abrindo o menu de formas"));
+        let _ = hud.update(step("next", "clicar em Retângulo"));
+        assert_eq!(hud.current_bubble().as_deref(), Some("Abrindo o menu de formas\nDepois: clicar em Retângulo"));
+        let _ = hud.update(step("next", ""));
+        assert_eq!(hud.current_bubble().as_deref(), Some("Abrindo o menu de formas"));
+        // at the end only what was done and what was not
+        let _ = hud.update(event(DaemonEvent::TurnFinished { ok: false, summary: "Fiz: abrir excalidraw.com. Não fiz: clicar em Retângulo.".into() }));
+        assert_eq!(hud.current_bubble().as_deref(), Some("Fiz: abrir excalidraw.com. Não fiz: clicar em Retângulo."));
+        assert!(hud.going.now.is_none() && !hud.going.counts());
     }
 
     #[test]
@@ -3122,19 +3218,19 @@ mod tests {
         assert!(hud.turns_on());
         // the click, and until LumeOS listens
         let _ = hud.update(event(status(true, None)));
-        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble().as_deref()), ("Dive is starting…", Some(COMING_ON)));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble().as_deref()), ("O Dive está ligando…", Some(COMING_ON)));
         assert!(hud.offers_control() && !hud.turns_on() && hud.off_text().is_none(), "the same button ends it");
         assert!(hud.turn_on_label().contains("turn it off") && hud.control_label() == hud.turn_on_label());
         // on, but not heard of yet, and then it is
         let _ = hud.update(event(config(true)));
-        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble(), hud.offers_control()), ("Dive is starting…", None, false));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble(), hud.offers_control()), ("O Dive está ligando…", None, false));
         assert_ne!(hud.control_label(), "On", "nothing acts yet");
         let _ = hud.update(event(status(false, None)));
         assert_eq!((hud.capsule_label().as_str(), hud.control_label(), hud.on_text()), ("Lume Dive", "On", None));
         assert!(!hud.turns_on());
         // LumeOS went away, or the session begins locked: the pill and the settings say it, and no bubble comes up
         let _ = hud.update(event(status(true, None)));
-        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble(), hud.on_text()), ("Dive is starting…", None, Some(COMING_ON)));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble(), hud.on_text()), ("O Dive está ligando…", None, Some(COMING_ON)));
         // it did not come on, for the same reason as the last time: the bubble does not go on saying that it does
         for (last, notice) in [(None, None), (Some("why"), Some("why"))] {
             let _ = hud.update(event(config(false)));
@@ -3147,7 +3243,7 @@ mod tests {
         }
         let _ = hud.update(event(status(true, None)));
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
-        assert_eq!(hud.capsule_label(), "Offline");
+        assert_eq!(hud.capsule_label(), "Sem ligação");
     }
 
     /// The pill says it all along. The bubble is for who clicked, or opened the window, and ends with what it tells of.
@@ -3163,7 +3259,7 @@ mod tests {
             let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
             for told in [status(true), config(true, "auto"), window(true)] {
                 let _ = hud.update(event(told));
-                assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Dive is starting…", None), "{round}");
+                assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("O Dive está ligando…", None), "{round}");
             }
             // another setting, while LumeOS does not listen
             let _ = hud.update(event(config(true, "en")));
@@ -3181,7 +3277,7 @@ mod tests {
         assert_eq!(hud.current_bubble().as_deref(), Some(COMING_ON));
         // the daemon goes away as it starts: nobody knows whether it still does
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
-        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Offline", None));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Sem ligação", None));
         // what an answer said stays
         hud.bubble_text = "São 10 horas.".into();
         hud.bubble_updated_at = Some(Instant::now());
@@ -3199,7 +3295,7 @@ mod tests {
         let config = |enabled| DaemonEvent::ConfigUpdated { config: DiveConfig { enabled, ..DiveConfig::default() } };
         let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
         let pill_only = hud.interactive_rects().len();
-        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Dive is off", None), "no word at every login");
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("O Dive está desligado", None), "no word at every login");
         let still = DiveStatus { accessibility: Some(Accessibility::StillOn), ..DiveStatus::default() };
         let _ = hud.update(event(DaemonEvent::Status { status: still }));
         assert_eq!(hud.current_bubble(), None, "not for the accessibility either");
@@ -3260,6 +3356,6 @@ mod tests {
         let _ = hud.update(event(config(false)));
         // with the service gone or locked there is nothing to offer
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
-        assert_eq!((hud.capsule_label().as_str(), hud.offers_control()), ("Offline", false));
+        assert_eq!((hud.capsule_label().as_str(), hud.offers_control()), ("Sem ligação", false));
     }
 }

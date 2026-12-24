@@ -67,6 +67,9 @@ pub struct FastVisionPlan {
     /// In a plan without actions: whether the picture shows the request carried out.
     #[serde(default)]
     pub done: Option<bool>,
+    /// What the steps do, in a few words for the user while they run. See `doing::phrase`.
+    #[serde(default)]
+    pub doing: Option<Value>,
     /// The answer was meant to be a plan and cannot be read. Nothing of it is said or done.
     #[serde(skip)]
     pub broken: bool,
@@ -535,6 +538,7 @@ fn build_claude_fast_vision_prompt(
          Output ONLY ONE valid JSON object (NO markdown code fences, NO extra prose):\n\
          {{\n\
            \"say\": null or \"1 short sentence in the user's language: the answer, or the outcome you see. null when there is anything in open, window or ops: nobody reads it then\",\n\
+           \"doing\": with open, window or ops: up to 8 words in the user's language on what these steps are for, as \"Abrindo o menu de formas\". Never what is typed, never that something is done,\n\
            \"open\": null or {{\"app\":\"chrome\"|\"asterly-graphee\"|...,\"url\":\"https://...\",\"args\":[]}},\n\
            \"window\": null or {{\"type\":\"focus_window\",\"id\":\"win-1\"}},\n\
            \"ops\": [\n\

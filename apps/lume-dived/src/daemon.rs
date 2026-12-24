@@ -148,7 +148,7 @@ pub(crate) struct SharedState {
     /// The generation the turn began with, for what its model asks through the socket.
     turn_gen: u64,
     /// The end of the turn was not said yet.
-    turn_open: bool,
+    pub(crate) turn_open: bool,
     /// Where the time of a typed request goes.
     pub(crate) times: Times,
     /// The events of the ones that ended.
@@ -224,6 +224,8 @@ pub(crate) struct SharedState {
     menus_in_doubt: Vec<(u64, String)>,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     pub(crate) unsettled: Option<(String, Instant)>,
+    /// What the tools of a request did, for its last word.
+    deeds: crate::doing::Deeds,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
     pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
@@ -435,6 +437,7 @@ impl SharedState {
             unsure_text: false,
             menus_in_doubt: Vec::new(),
             unsettled: None,
+            deeds: crate::doing::Deeds::default(),
             given: None,
             agent_guard: TurnGuard::for_agent(),
             confirm: crate::confirm::Desk::default(),
@@ -2018,7 +2021,7 @@ pub(crate) fn ask_what_opened(shared: &Arc<Mutex<SharedState>>, st: &mut SharedS
 }
 
 /// The host of an address.
-fn host_of(url: &str) -> String {
+pub(crate) fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase()
 }
@@ -2822,7 +2825,7 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
 /// is read for it, and is not kept for later.
 async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     if !switch::needs_dive_on(&req) {
-        return carry_out(req, shared).await;
+        return carry_out_in_sight(req, shared).await;
     }
     let why = switch::refusal(&req);
     let on = {
@@ -2835,7 +2838,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
     };
     let Some(on) = on else { return DaemonReply::err(why) };
     let work = async {
-        if awake(shared, &req, WAKES_IN).await { carry_out(req, shared).await } else { DaemonReply::err(WAKING) }
+        if awake(shared, &req, WAKES_IN).await { carry_out_in_sight(req, shared).await } else { DaemonReply::err(WAKING) }
     };
     if let Some(reply) = on.while_on(Box::pin(work)).await {
         return reply;
@@ -2846,6 +2849,41 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         st.go_dark();
     }
     DaemonReply::err(why)
+}
+
+/// [`carry_out`], and the pill says what a tool of the slower model does, and that the model thinks once it has the answer.
+async fn carry_out_in_sight(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
+    let steps = if let ClientRequest::McpSteps { steps, .. } = &req { Some(steps.clone()) } else { None };
+    let tool = crate::doing::of_a_tool(&req);
+    let turn = { let st = shared.lock().await; st.turn_open.then_some(st.turns) };
+    if turn.is_none() || steps.is_none() && tool.is_none() {
+        return Box::pin(carry_out(req, shared)).await;
+    }
+    let act = match (tool, steps) {
+        (Some((now, act)), _) => {
+            crate::doing::now(shared, now).await;
+            act.into_iter().collect()
+        }
+        (None, steps) => {
+            let scene = { shared.lock().await.scene_client.clone() }.latest().await;
+            let scene = scene.unwrap_or_else(|| Arc::new(Scene::empty(0, None, "")));
+            let steps = steps.into_iter().flatten().filter_map(|raw| parse_step(&raw).ok());
+            steps.map(|step| crate::doing::of(&step, &scene, crate::doing::As::Act)).collect::<Vec<_>>()
+        }
+    };
+    let reply = Box::pin(carry_out(req, shared)).await;
+    let ran = match reply.payload.as_ref().and_then(|payload| payload["done"].as_array()) {
+        _ if reply.ok => usize::MAX,
+        done => done.map_or(0, Vec::len),
+    };
+    let mut st = shared.lock().await;
+    if !st.turn_open || Some(st.turns) != turn {
+        return reply;
+    }
+    st.deeds.batch(act, ran);
+    drop(st);
+    crate::doing::waits(shared, crate::doing::FOR_THE_MODEL).await;
+    reply
 }
 
 async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
@@ -4215,6 +4253,7 @@ pub(crate) async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::from(st.sent());
+        st.deeds = crate::doing::Deeds::default();
         st.given = None;
         st.ran_once.clear();
         st.sends = asks_for_a_deed(&prompt);
@@ -4566,6 +4605,7 @@ pub(crate) async fn start_prompt_turn(
         }
 
         // Deep: the model works through Dive's MCP tools.
+        crate::doing::waits(&shared_clone, crate::doing::FOR_THE_MODEL).await;
         let times = { shared_clone.lock().await.times.clone() };
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
@@ -4604,7 +4644,9 @@ pub(crate) async fn start_prompt_turn(
                     } else {
                         not_done(STOPPED, None)
                     };
-                    if end_turn(&mut st, turn, ok, &summary) == Some(true) {
+                    // The model may tell a part of it, or that all is done: under its words is what the Dive knows.
+                    let written = st.deeds.line().map_or_else(|| summary.clone(), |line| format!("{summary}\n{line}"));
+                    if end_turn(&mut st, turn, ok, &written) == Some(true) {
                         speak(&mut st, &summary);
                     }
                     break;
@@ -4997,7 +5039,7 @@ fn quoted(name: &str) -> String {
     if short.len() < flat.len() { format!("\"{short}…\"") } else { format!("\"{short}\"") }
 }
 
-fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
+pub(crate) fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
     at.element.and_then(|id| scene.find(id)).or_else(|| scene.find_by_name(at.text.as_deref()?))
 }
 
@@ -5078,7 +5120,7 @@ fn with_the_text(said: String, step: &Step, saw: Option<&Saw>, prompt: &str, app
 }
 
 /// The keys, when all of them are known: the model may write anything there.
-fn key_words(keys: &[String]) -> Option<String> {
+pub(crate) fn key_words(keys: &[String]) -> Option<String> {
     const KNOWN: [&str; 29] = [
         "ctrl", "control", "shift", "alt", "super", "meta", "enter", "return", "tab", "esc", "escape", "space", "backspace",
         "delete", "home", "end", "pageup", "pagedown", "up", "down", "left", "right", "insert", "f1", "f2", "f3", "f5", "f11", "f12",
@@ -7038,6 +7080,7 @@ async fn run_claude_skydive_loop(
             break;
         }
 
+        crate::doing::now(&shared, crate::doing::LOOKS.into()).await;
         // What was not seen yet may be there by now, and then no picture is needed.
         let mut looked: Option<Arc<Scene>> = None;
         if waiting.is_some() {
@@ -7119,6 +7162,7 @@ async fn run_claude_skydive_loop(
             }
         };
 
+        crate::doing::waits(&shared, crate::doing::FOR_THE_MODEL).await;
         let time = times::part(&shared, Part::Model).await;
         let mut spent = Spent::default();
         let answer = worker_pool.run_claude_inline_vision_step(
@@ -7305,6 +7349,13 @@ async fn run_claude_skydive_loop(
         let front = in_front(if frame.sight.is_some() { &sight.windows } else { &wm_state });
         let began = front.map(|w| Pinned { seen: Some(Arc::clone(&sight)), ..Pinned::at(w) });
         let acts_before = shared.lock().await.proof.acts().len();
+        let steps: Vec<Step> = plan.ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
+        crate::doing::says(&shared, plan.doing.as_ref().and_then(|words| words.as_str()), &steps).await;
+        if let Some(open) = &plan.open {
+            crate::doing::now(&shared, crate::doing::opens(open.app.as_deref(), open.url.as_deref()).0).await;
+        } else if plan.window.is_some() {
+            crate::doing::now(&shared, "Mexendo na janela".into()).await;
+        }
         let result = run_plan(&shared, &plan, &scene, prompt, turn, began, &mut log).await;
         screen_cache.invalidate().await;
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -17354,6 +17405,7 @@ sys.stdin.read()
             let shared = acting(&sock);
             let mut st = shared.lock().await;
             st.proof = Proof::from(st.sent());
+        st.deeds = crate::doing::Deeds::default();
             (st.turn_open, st.stopped_by) = (true, Some(LOST));
             if sent {
                 st.went_out();
@@ -19068,6 +19120,8 @@ sys.stdin.read()
             inputs: usize,
             /// What the HUD showed before the end, and what was said out loud.
             shown: Vec<String>,
+            /// The line of the pill, in order, with its kind.
+            going: Vec<(String, String)>,
             spoken: Vec<String>,
         }
 
@@ -19086,10 +19140,12 @@ sys.stdin.read()
             let mut events = shared.lock().await.events_tx.subscribe();
             let (_keep, cancel) = watch::channel(false);
             turn_on(&shared, &script, staged, cancel).await;
-            let mut shown = Vec::new();
+            let (mut shown, mut going) = (Vec::new(), Vec::new());
             while let Ok(event) = events.try_recv() {
                 match event {
                     DaemonEvent::AssistantDelta { text } => shown.push(text),
+                    // What goes on is shown as it goes on, see `doing.rs`.
+                    DaemonEvent::StepLog { step } if ["doing", "wait", "phrase", "next"].contains(&step.kind.as_str()) => going.push((step.kind, step.detail)),
                     DaemonEvent::StepLog { step } => shown.push(step.detail),
                     DaemonEvent::OverlayUpdated { items } => shown.push(serde_json::to_string(&items).unwrap()),
                     _ => {}
@@ -19103,6 +19159,7 @@ sys.stdin.read()
                 asked: script.asked(),
                 inputs: inputs(&seen),
                 shown,
+                going,
                 spoken: HEARD.with(|h| h.borrow().clone()),
             }
         }
@@ -19202,6 +19259,21 @@ sys.stdin.read()
                 assert!(!turn.ok && turn.answer.starts_with("Não consegui: ") && turn.answer.contains("clicar num ponto da tela"), "{}", turn.answer);
                 assert!(!turn.answer.contains(error) && !turn.answer.contains("Salvando"), "{}", turn.answer);
             }
+        }
+
+        #[tokio::test]
+        async fn the_pill_says_what_goes_on_all_along() {
+            let types = r#"{"say":null,"doing":"Escrevendo o nome","ops":[{"type":"type_text","text":"hunter2"},{"type":"key","key":"Tab"}]}"#;
+            let turn = run_with("pill", &[types, GIVES_UP], vec![], in_a_game).await;
+            let lines: Vec<(&str, &str)> = turn.going.iter().map(|(kind, line)| (kind.as_str(), line.as_str())).collect();
+            for line in [("doing", "Olhando a tela"), ("wait", "Esperando a IA"), ("phrase", "Escrevendo o nome"), ("doing", "Digitando…"), ("next", "apertar tab")] {
+                assert!(lines.contains(&line), "{line:?}: {lines:?}");
+            }
+            assert!(lines.iter().position(|l| l.1 == "Esperando a IA") < lines.iter().position(|l| l.1 == "Digitando…"), "{lines:?}");
+            assert!(!format!("{lines:?}").contains("hunter2"), "{lines:?}");
+            // a phrase of another kind is no reason to turn the plan down
+            let turn = run("pill-odd", &[r#"{"doing":7,"ops":[{"type":"click","x":5,"y":5}]}"#], vec![worked("clicked \"A\"", "the page changed from \"A\" to \"B\"", "B")]).await;
+            assert!(turn.ok, "{}", turn.answer);
         }
 
         #[tokio::test]

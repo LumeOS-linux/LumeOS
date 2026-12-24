@@ -4525,6 +4525,9 @@ async fn steps_now(
         }
         st.broadcast_status();
     }
+    if actor == Actor::Agent {
+        crate::doing::says(shared, reason.as_deref(), &steps).await;
+    }
 
     let sent_before = shared.lock().await.sent();
     wait_for_the_user(shared, &steps[0], space, halted_before).await;
@@ -4641,6 +4644,7 @@ async fn steps_now(
         if points {
             tips = Some(words);
         }
+        crate::doing::step(shared, &steps, i, &now).await;
         let ran = Box::pin(run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take())).await;
         match ran {
             Ok(line) => {
@@ -4741,6 +4745,9 @@ async fn steps_now(
         Arc::clone(&now)
     } else {
         known_front(shared).await;
+        if report.ok() && steps.iter().any(|step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. })) {
+            crate::doing::waits(shared, crate::doing::FOR_THE_PAGE).await;
+        }
         let after = settle(shared, &now, expect, awaits).await;
         if shared.lock().await.doubts_the_front().is_some() {
             // It came to the front while the screen was read.
