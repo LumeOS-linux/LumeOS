@@ -108,6 +108,9 @@ Any change in the cases, in their pages, in this bench or in the proof asks for 
 site itself, from `lab/neal_empty.py real`: a browser, nobody else in the VM, and a page that nobody touches. Good for a day. To go forward in a
 game is right in part; to get to the bottom of the deep sea is done. `lab/neal_empty.py local` tries it on the pages of the bench first.
 
+What `neal_empty.py` cannot see: a key that is kept by another user of the VM. It refuses for a key, a login or a way to Keyper only where its own user
+finds them, so that nobody else is there is held by the order of the round: this lap goes before the key is pasted. When it goes after, the record of the round says so.
+
 ## `lab/neal.py`: games on a real web site
 
 Five games of neal.fun with a real model, in the one VM the user allowed for it. Nobody visits the site before that round:
