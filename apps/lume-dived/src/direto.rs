@@ -6,6 +6,7 @@
 //! The rules for the model and the way of a line are after Freefall (`src/freefall/brain/prompt.py`), and the size of the picture
 //! after `computer-use-best-practices/computer_use/image.py` of Anthropic's quickstarts. Both are MIT: their notices are in `apps/lume-dived/THIRD_PARTY.md`.
 
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use lume_dive_lines::{Act, Button, Ending, Read, Reader};
 use lume_wm::drag::Hold;
 use lume_wm::{DiveInputOp, DiveMouseButton};
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -26,7 +27,6 @@ use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
 use crate::times::{self, Part, Spent};
-use crate::worker_pool::start;
 use crate::{doing, keyper, refusal, trace};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
@@ -162,9 +162,12 @@ impl Talk {
         let of = who(config);
         let mut cmd = claude(&of.0, Reach::Nothing)?;
         cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"])
-            .args(["--system-prompt", &rules(PIXELS), "--model", &of.1, "--effort", "low"]);
-        let (child, stdin, lines) = start(cmd, &of.0)?;
-        Ok(Self { child, stdin, lines, of, started: Instant::now(), pictures: 0, picture_bytes: 0 })
+            .args(["--system-prompt", &rules(PIXELS), "--model", &of.1, "--effort", "low"])
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|err| format!("failed to start the warm Claude worker ({}): {err}", of.0))?;
+        let stdin = child.stdin.take().ok_or("warm worker missing stdin")?;
+        let stdout = child.stdout.take().ok_or("warm worker missing stdout")?;
+        Ok(Self { child, stdin, lines: BufReader::new(stdout).lines(), of, started: Instant::now(), pictures: 0, picture_bytes: 0 })
     }
 
     fn serves(&mut self, config: &DiveConfig) -> bool {
