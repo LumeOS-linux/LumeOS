@@ -792,6 +792,12 @@ disc = 26.0
 glyph = 15.0
 # The ring of the keyboard's focus is this far out of the disc.
 focus_gap = 1.0
+# From where the page begins to the first control of its side of the bar, and
+# from the last one there to the name after it.
+lead_x = 11.0
+lead_gap = 6.0
+# How far under the bar what is scrolled goes into the page.
+melt_h = 12.0
 # The page's corner beside a sidebar. In `nevoa` it is straight, and
 # `shell::window` draws it so.
 page_radius = 16.0

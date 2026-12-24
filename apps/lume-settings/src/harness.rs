@@ -2224,18 +2224,18 @@ fn press_twice(b: &mut Bench, at: Point) -> Vec<Message> {
     messages
 }
 
-/// In the new look back and forward are in the window's corner, by its menu,
-/// on every page and at any width. The rest of the bar is the window's, pressed
+/// In the new look back and forward open the page's side of the bar, on every
+/// page and at any width. The rest of the bar is the window's, pressed
 /// twice to maximize it, but not an arrow that leads nowhere.
 #[test]
-fn back_and_forward_are_in_the_corner() {
+fn back_and_forward_are_where_the_page_begins() {
     if !widgets::nevoa() {
         return;
     }
     // On the line of the window's buttons, whatever the bar's height is.
     let y = lume_ui::shell::window::height() / 2.0;
     let w = &lume_ui::tokens::now().window;
-    let (back, forward_at) = (w.pad_x + w.button + w.gap, w.pad_x + w.button + w.gap + NAV_BTN + 2.0);
+    let (back, forward_at) = (SIDEBAR_W + w.lead_x, SIDEBAR_W + w.lead_x + NAV_BTN + 2.0);
     for (section, first) in [(Section::Wifi, "Wi-Fi"), (Section::About, "General"), (Section::Displays, "Displays")] {
         for (width, maximized) in [(900.0, false), (1100.0, false), (2560.0, true)] {
             let mut b = Bench::new(section);
@@ -2337,7 +2337,7 @@ fn arrows_snapshot() {
                 }
                 b.scale = scale;
                 if scene == "ponteiro" {
-                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; w.pad_x + w.button + w.gap + NAV_BTN / 2.0 }, lume_ui::shell::window::height() / 2.0));
+                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; SIDEBAR_W + w.lead_x + NAV_BTN / 2.0 }, lume_ui::shell::window::height() / 2.0));
                 }
                 let _ = b.draw();
                 let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);

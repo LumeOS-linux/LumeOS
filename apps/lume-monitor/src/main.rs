@@ -495,7 +495,7 @@ impl cosmic::Application for App {
                 Some(lights::Light::Zoom) => lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lights::window_menu(),
+            Message::WindowMenu => return shell::window::menu(self.win),
             Message::Zoom => lights::zoom(),
             Message::Drag => return self.core.drag(self.win),
             Message::CloseRequested(id) => {

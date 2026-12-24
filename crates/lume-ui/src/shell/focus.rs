@@ -337,15 +337,32 @@ pub(crate) fn called<'a, M: Clone + 'static>(button: widget::button::Button<'a, 
 
 /// `content` with `name` by it once the pointer or the keyboard has been on
 /// it for a while. In `hoje` there is none.
-pub fn tip<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, mut p: Palette) -> Element<'a, M> {
+pub fn tip<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, p: Palette) -> Element<'a, M> {
+    tip_of(content, name.into(), None, p)
+}
+
+/// [`tip`], with `more` to be known of it under its name.
+pub fn tip_more<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, more: &'static str, p: Palette) -> Element<'a, M> {
+    tip_of(content, name.into(), Some(more), p)
+}
+
+fn tip_of<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: Cow<'a, str>, more: Option<&'static str>, mut p: Palette) -> Element<'a, M> {
     if !p.nevoa {
         return content.into();
     }
     let t = &tokens::now().tip;
     // Inside a program's own surface there is no glass to have behind it.
     (p.place, p.glass) = (Place::Solid, None);
-    let words = text::styled(name.into(), Style::Readout, false).size(Pixels(text::px(t.text)));
-    let sheet = sheet::sheet(p, |p| container(words.class(cosmic::style::Text::Color(p.fg))).center_y(t.height).padding([0.0, t.pad_x]));
+    let line = |words: Cow<'a, str>, ink: Color| text::styled(words, Style::Readout, false).size(Pixels(text::px(t.text))).class(cosmic::style::Text::Color(ink));
+    let sheet = sheet::sheet(p, |p| {
+        let name = container(line(name, p.fg)).center_y(t.height);
+        let words: Element<'a, M> = match more {
+            // As far from the edge as the one line is.
+            Some(more) => widget::column::with_children(vec![name.into(), line(more.into(), p.fg_subtle).into()]).padding([0.0, 0.0, t.gap, 0.0]).into(),
+            None => name.into(),
+        };
+        container(words).padding([0.0, t.pad_x])
+    });
     Element::new(Tip { content: content.into(), tip: sheet.corners(t.radius).into(), gap: t.gap, delay: Duration::from_millis(u64::from(t.delay_ms)) })
 }
 

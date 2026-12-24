@@ -561,9 +561,10 @@ fn back_and_forward_never_move() {
             sim.cache = ui.into_cache();
             // From left to right: whatever letter the symbols have here.
             let [back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
-            assert!((back.1.center_x() - 69.0).abs() < 1.0, "{w}: back is at {back:?}");
-            assert!((forward.1.center_x() - 101.0).abs() < 1.0, "{w}: forward is at {forward:?}");
-            let starts = sim.app.title_x();
+            let page = sim.app.content_x();
+            assert!((back.1.center_x() - page - 26.0).abs() < 1.0, "{w}: back is at {back:?}");
+            assert!((forward.1.center_x() - page - 58.0).abs() < 1.0, "{w}: forward is at {forward:?}");
+            let starts = page + 79.0;
             assert!(name.0 == title && (name.1.x - starts).abs() < 1.0, "{w}: {name:?} is not at {starts}");
 
             // An arrow does what it did, all over it; with nowhere to go it
@@ -587,13 +588,14 @@ fn back_and_forward_never_move() {
                     said.iter().any(|m| matches!(m, Message::Drag | Message::ToggleMaximize)),
                 )
             };
-            for x in [55.0, 83.0] {
+            for x in [12.0, 40.0].map(|x| page + x) {
                 assert_eq!(press(x, x), (history, false, false), "{w}, {x}: back");
             }
-            for x in [87.0, 115.0] {
+            for x in [44.0, 72.0].map(|x| page + x) {
                 assert_eq!(press(x, x), (false, false, false), "{w}, {x}: forward, with nowhere to go");
             }
-            assert_eq!(press(130.0, starts - 10.0), (false, false, true), "{w}: the bar past them");
+            // Over the sidebar, where they were, is the bar.
+            assert_eq!(press(60.0, 90.0), (false, false, true), "{w}: the bar over the sidebar");
         }
     }
 }
@@ -654,7 +656,7 @@ fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
         let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
         let (view, cache) = if bare {
             // The page with nothing on it.
-            let page = lume_ui::shell::window::page_unlined(cosmic::widget::Space::new(), true, &look::palette());
+            let page = lume_ui::shell::window::page(cosmic::widget::Space::new(), true, &look::palette());
             let page = cosmic::widget::container(page).padding([y, 0.0, 0.0, x]).width(Length::Fill).height(Length::Fill);
             (cosmic::Element::from(page), Default::default())
         } else {

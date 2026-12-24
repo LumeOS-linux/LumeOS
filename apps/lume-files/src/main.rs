@@ -2917,7 +2917,7 @@ impl App {
                 None => {}
             },
             Message::Chooser(ev) => return self.handle_chooser(ev),
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.core.main_window_id()),
             Message::ToggleMaximize => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::toggle_maximize(id);
@@ -4885,16 +4885,11 @@ impl App {
         self.window_w - t.pad_x - 3.0 * t.button - t.gap
     }
 
-    /// Where the folder's title starts in the bar: over the names.
-    fn title_x(&self) -> f32 {
-        self.sidebar_w() + 16.0
-    }
-
     /// The search field's width: it gives way to a long title.
     fn search_w(&self) -> f32 {
         let gap = lume_ui::tokens::now().window.gap;
         let title = view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true);
-        let before = lume_ui::shell::window::title_at(self.title_x(), NAV_W) + title + gap;
+        let before = lume_ui::shell::window::title_at(NAV_W) + title + gap;
         let tools = VIEWS_W + 2.0 * TOOLBAR_GAP + BAR_GLYPH;
         (self.window_buttons_x() - before - tools).clamp(SEARCH_MIN_W, SEARCH_W)
     }
@@ -4959,7 +4954,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.nav(nav, self.title_x()).title(self.toolbar_title()).end(tools).view()
+        bar.nav(nav).title(self.toolbar_title()).end(tools).view()
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface
@@ -5408,7 +5403,7 @@ impl Application for App {
         // compositor's glass (the folder has its own ground).
         let under: fn(&cosmic::Theme) -> cosmic::iced::Color =
             if self.is_glass() { |_| cosmic::iced::Color::TRANSPARENT } else { view::content_bg };
-        let pane = lume_ui::shell::window::page_unlined(pane, true, &look::palette());
+        let pane = lume_ui::shell::window::page(pane, true, &look::palette());
         let content = widget::container(pane)
             .padding([look::bar_h(), 0.0, 0.0, self.content_x()])
             .width(Length::Fill)
