@@ -1143,11 +1143,15 @@ pub(crate) mod tests {
         let part = json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 100 50\nclick 20" } } });
         let done = json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "done \"Pronto.\"" } } });
         let end = "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'";
-        let script = format!("read -r l\nprintf '%s\\n' '{part}'\nprintf '%s\\n' '{cut}'\n{end}\nread -r l\nprintf '%s\\n' '{done}'\n{end}\n");
+        // A line of the first reply did not run, so the first `done` gets one more look.
+        let script = format!("read -r l\nprintf '%s\\n' '{part}'\nprintf '%s\\n' '{cut}'\n{end}\nread -r l\nprintf '%s\\n' '{done}'\n{end}\nread -r l\nprintf '%s\\n' '{done}'\n{end}\n");
         let cli = crate::model_cli::tests::FakeCli::saying("lines-cut", &script);
         let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
-        let (_shared, seen, task) = turn_of("lines-cut", "desenha", Mind::Lines { config }).await;
+        let (shared, seen, task) = turn_of("lines-cut", "desenha", Mind::Lines { config }).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        let fine = std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: true, .. }));
+        assert!(fine, "and not because the model went quiet");
         assert_eq!(sent(&seen).len(), 1, "{:?}", sent(&seen));
     }
 

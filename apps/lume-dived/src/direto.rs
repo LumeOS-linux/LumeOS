@@ -61,6 +61,8 @@ const MUTE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Dura
 const MUTE_AGAIN: Duration = MUTE.saturating_mul(2);
 /// One that said that it thinks may do so without another sign.
 const THINKS: Duration = if cfg!(test) { Duration::from_millis(2500) } else { Duration::from_secs(25) };
+/// Nobody takes calls at the port of Keyper.
+const CUT_OFF: &str = "Sem ligação com a IA";
 const ASKS_AGAIN: &str = "A IA não respondeu, tentando de novo";
 /// The whole conversation goes along with each question, so after this many pictures another process goes on.
 const PICTURES: u32 = 12;
@@ -696,6 +698,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
 
         doing::waits(shared, doing::FOR_THE_MODEL).await;
         let asked = Instant::now();
+        if talk.is_none() && !crate::session::keyper_takes_calls().await {
+            doing::waits(shared, CUT_OFF).await;
+        }
         let mut now = match talk.take() {
             Some(talk) => talk,
             None => match Talk::take(config).await {
@@ -721,6 +726,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let mut again = false;
         let mut this = Round::default();
         let mut spent = Spent::default();
+        // Told at once, and then it gets the few seconds that a tunnel takes to come back.
+        if !crate::session::keyper_takes_calls().await {
+            doing::waits(shared, CUT_OFF).await;
+            if let Err(err) = keyper::is_there().await {
+                return ended(false, &daemon::long_failure(&err, !history.is_empty()));
+            }
+            doing::waits(shared, doing::FOR_THE_MODEL).await;
+        }
         let answer = loop {
             let fresh = now.pictures == 0;
             let text = question(fresh);
@@ -766,7 +779,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                         if !is_slow {
                             is_slow = true;
                             let stops = daemon::how_to_stop(shared).await;
-                            doing::waits(shared, &format!("A IA está demorando; {stops}")).await;
+                            // The port may have closed since the question went out.
+                            let line = if crate::session::keyper_takes_calls().await { "A IA está demorando" } else { CUT_OFF };
+                            doing::waits(shared, &format!("{line}; {stops}")).await;
                             continue;
                         }
                         is_mute = true;
@@ -1253,6 +1268,33 @@ mod tests {
         }
         for why in ["refused: the app did not confirm the input in time", "it broke off half way", "lume-comp closed", ""] {
             assert!(!surely_nothing(why), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_keyper_the_user_reads_so_at_once() {
+        // it stays out, and it comes back in a moment
+        for (name, misses, fine) in [("cut-off", usize::MAX, false), ("cut-short", 3, true)] {
+            crate::session::KEYPER_MISSES.set(misses);
+            let (_cli, mind, at) = mute_at_first(name, "exit", "done \"Pronto.\"\n");
+            std::fs::create_dir(at.join("first")).unwrap();
+            let (shared, seen, task) = direct::tests::turn_of(name, "desenha", mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            let began = Instant::now();
+            let told = async {
+                loop {
+                    if let lume_dive_core::protocol::DaemonEvent::StepLog { step } = events.recv().await.unwrap() && step.detail == CUT_OFF {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(1), told).await.expect("at once");
+            let (_, ok, summary) = ends(&shared, task).await;
+            assert_eq!(ok, fine, "{name}: {summary}");
+            assert!(began.elapsed() < Duration::from_secs(5), "{name}: {:?}", began.elapsed());
+            assert_eq!(daemon::tests::inputs(&seen), 0);
+            crate::session::KEYPER_MISSES.set(0);
+            let _ = std::fs::remove_dir_all(at);
         }
     }
 }
