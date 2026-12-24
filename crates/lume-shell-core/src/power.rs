@@ -74,6 +74,10 @@ pub enum PeripheralKind {
     Mouse,
     Keyboard,
     Headset,
+    Phone,
+    Tablet,
+    Controller,
+    Pen,
     Other,
 }
 
@@ -87,10 +91,15 @@ pub struct Peripheral {
 }
 
 fn peripheral_kind(up_kind: u32) -> PeripheralKind {
-    // UPower's UpDeviceKind: 5 mouse, 6 keyboard, 17 headset, 19 headphones.
+    // UPower's UpDeviceKind: 5 mouse, 6 keyboard, 8 phone, 10 tablet, 12
+    // gaming input, 13 pen, 17 headset, 19 headphones.
     match up_kind {
         5 => PeripheralKind::Mouse,
         6 => PeripheralKind::Keyboard,
+        8 => PeripheralKind::Phone,
+        10 => PeripheralKind::Tablet,
+        12 => PeripheralKind::Controller,
+        13 => PeripheralKind::Pen,
         17 | 19 => PeripheralKind::Headset,
         _ => PeripheralKind::Other,
     }

@@ -376,6 +376,10 @@ pub enum Device {
     Mouse,
     Keyboard,
     Headset,
+    Phone,
+    Tablet,
+    Controller,
+    Pen,
     Other,
 }
 
@@ -419,7 +423,7 @@ pub fn glyph_in(kind: Device, cx: f64, cy: f64, f: &str, s: &str) -> String {
                  <rect x=\"1.2\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/><rect x=\"12.6\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/>"
             ),
         ),
-        Device::Other => (
+        Device::Phone | Device::Tablet | Device::Controller | Device::Pen | Device::Other => (
             16.0,
             20.0,
             format!("<rect x=\"1.2\" y=\"1.2\" width=\"13.6\" height=\"17.6\" rx=\"3\" fill=\"none\" {s} stroke-width=\"1.8\"/>"),
@@ -573,6 +577,13 @@ impl Words {
             (Device::Headset, false) => "Headset",
             (Device::Laptop, true) => "Notebook",
             (Device::Laptop, false) => "Laptop",
+            (Device::Phone, true) => "Celular",
+            (Device::Phone, false) => "Phone",
+            (Device::Tablet, _) => "Tablet",
+            (Device::Controller, true) => "Controle",
+            (Device::Controller, false) => "Controller",
+            (Device::Pen, true) => "Caneta",
+            (Device::Pen, false) => "Pen",
             (Device::Other, _) => self.battery,
         }
     }
@@ -592,7 +603,9 @@ impl Words {
     pub fn label(&self, b: &Cell, all: &[Cell]) -> String {
         let model = b.name.trim();
         let twins = all.iter().filter(|o| o.device == b.device).count() > 1;
-        if !model.is_empty() && (b.device == Device::Other || twins) { model.to_string() } else { self.device(b.device).to_string() }
+        // The kind alone says which mouse or keyboard; of the others, there may be any.
+        let own_kind = matches!(b.device, Device::Laptop | Device::Mouse | Device::Keyboard | Device::Headset);
+        if !model.is_empty() && (!own_kind || twins) { model.to_string() } else { self.device(b.device).to_string() }
     }
 }
 
