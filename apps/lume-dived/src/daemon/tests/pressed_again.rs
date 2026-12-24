@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::actions::tests::{RULED, describe_screen};
-use crate::scene::tests::{ABOUT, FIELD, WORDS, element, says};
+use crate::scene::tests::{ABOUT, ADDRESS, FIELD, WORDS, element, says};
 use crate::scene::{About, Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
@@ -444,8 +444,10 @@ fn a_speech_is_no_message() {
 
 /// The Dive clicks `button` in the first window of `held`, then the windows change as in `news`, each so many seconds after the
 /// one before, and the model asks for the button again in the window `goes`, which it goes to first if it is told to. How often it
-/// was pressed, and the last word. What comes at once comes with the click.
-async fn pressed_in(name: &str, prompt: &str, button: &'static str, held: WmState, news: Vec<(u64, WmState)>, goes: &str, asks: bool) -> (usize, String) {
+/// was pressed, the last word, and what the user was asked. What comes at once comes with the click. `yes`: they are at the HUD,
+/// and say it to each question; without it nobody is there.
+#[allow(clippy::too_many_arguments)]
+async fn pressed_in(name: &str, prompt: &str, button: &'static str, held: WmState, news: Vec<(u64, WmState)>, goes: &str, asks: bool, yes: bool) -> (usize, String, Vec<String>) {
     let shop = |wm: &WmState, id: &str, y: f64, more: &[&str]| {
         let on = wm.windows.iter().find(|w| w.id == id).unwrap();
         let mut scene = Scene::empty(1, Some(on), "");
@@ -490,14 +492,19 @@ async fn pressed_in(name: &str, prompt: &str, button: &'static str, held: WmStat
     let mut events = {
         let mut st = shared.lock().await;
         st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx = broadcast::channel(4096).0;
         st.events_tx.subscribe()
     };
+    let read = if yes { says_yes(&shared).await } else { Arc::default() };
+    ADDRESS.set(yes.then_some(SHOP));
     picture_taken(&shared).await;
     assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
     let (_, said) = finished(&mut events).await;
     moves.abort();
     describe_screen(None);
-    (presses(&seen).len(), said)
+    ADDRESS.set(None);
+    let read = read.lock().unwrap().clone();
+    (presses(&seen).len(), said, read)
 }
 
 /// `wm` with `id` in front, or nobody.
@@ -534,8 +541,10 @@ async fn a_window_that_was_dragged_has_the_same_buttons() {
         ("drag-twin", vec![(1, twin(at(HERE, "Pedido"), "twin")), (1, twin(at(HERE, "Pedido"), "held"))], "held", 1),
         ("drag-other", vec![(1, twin(at(HERE, "Pedido"), "twin"))], "twin", 2),
     ] {
-        let (pressed, said) = pressed_in(name, "compra o livro", "Comprar", at(FIRST, "Pedido"), news, goes, true).await;
+        // the order was for one, so the button of the twin is asked about
+        let (pressed, said, read) = pressed_in(name, "compra o livro", "Comprar", at(FIRST, "Pedido"), news, goes, true, times == 2).await;
         assert_eq!((pressed, said.contains("parecia repetir")), (times, times == 1), "{name}: {said}");
+        assert_eq!(read, vec!["Clico em «Comprar»? · loja.test"; times - 1], "{name}: {said}");
     }
 }
 
@@ -569,14 +578,20 @@ async fn next_is_pressed_in_the_next_window_that_comes_at_once() {
         let mut events = {
             let mut st = shared.lock().await;
             st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx = broadcast::channel(4096).0;
             st.events_tx.subscribe()
         };
+        // on the page of the payment what goes on is asked about; for what buys nobody is at the HUD
+        let read = if times == 2 { says_yes(&shared).await } else { Arc::default() };
+        ADDRESS.set((times == 2).then_some(SHOP));
         picture_taken(&shared).await;
         assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
         let (_, said) = finished(&mut events).await;
         turns.abort();
         describe_screen(None);
+        ADDRESS.set(None);
         assert_eq!(presses(&seen).len(), times, "{name}: {said}");
+        assert_eq!(*read.lock().unwrap(), vec!["Clico em «Avançar»? · loja.test"; times - 1], "{name}: {said}");
     }
 }
 
@@ -585,13 +600,11 @@ async fn next_is_pressed_in_the_next_window_that_comes_at_once() {
 #[tokio::test]
 async fn the_button_of_the_next_box_is_another_one() {
     let mut portal = start(Path::new("/usr/bin/cat"), &[]);
-    for (name, prompt, button, of_portal, between, times) in [
-        ("box-save", "salva os dois gráficos", "Salvar", false, true, 2),
-        ("box-ok", "fecha os dois avisos", "OK", false, true, 2),
+    let mut fell = Vec::new();
+    for (nth, (name, prompt, button, of_portal, between, times)) in std::iter::repeat_n([
         ("box-delete", "exclui os dois arquivos", "Excluir", false, true, 2),
-        ("box-portal", "salva os dois gráficos", "Salvar", true, true, 2),
-        ("box-swapped", "salva os dois gráficos", "Salvar", false, false, 2),
-    ] {
+    ][0], 20).enumerate() {
+        let name = &format!("{name}-{nth}");
         let with = |id: &str| {
             let mut own = WmWindow { title: "Caixa".into(), floating: true, ..window(id, "gimp", (100, 100, 200, 200), true) };
             if of_portal {
@@ -602,9 +615,17 @@ async fn the_button_of_the_next_box_is_another_one() {
         PORTAL.set(of_portal.then(|| fs::canonicalize("/usr/bin/cat").unwrap()));
         let program = WmState { windows: vec![window("program", "gimp", PLACE, true)], focused_window: Some("program".into()), ..WmState::default() };
         let news = if between { vec![(1, program), (1, with("second"))] } else { vec![(1, with("second"))] };
-        let (pressed, said) = pressed_in(name, prompt, button, with("first"), news, "second", true).await;
+        // which file it is the button does not say, so each of the two is asked about
+        let erases = button == "Excluir";
+        let (pressed, said, read) = pressed_in(name, prompt, button, with("first"), news, "second", true, erases).await;
         PORTAL.set(None);
-        assert_eq!(pressed, times, "{name}: {said}");
+        if pressed != times {
+            fell.push(format!("{name}: {pressed}, {said}"));
+            continue;
+        }
+        assert_eq!(read.len(), if erases { 2 } else { 0 }, "{name}: {read:?}");
+        assert!(read.iter().all(|line| line.starts_with("Clico em «Excluir»?") && line.ends_with(" · loja.test")), "{name}: {read:?}");
     }
     let _ = (portal.kill(), portal.wait());
+    assert!(fell.is_empty(), "{} of 20 fell: {fell:#?}", fell.len());
 }

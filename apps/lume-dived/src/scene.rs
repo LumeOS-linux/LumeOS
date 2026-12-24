@@ -1613,6 +1613,10 @@ impl SceneClient {
     /// that it has none, or the way up ends early. An app that does not answer at all is an error: what
     /// it is showing may be another page by now.
     pub async fn addresses(&self, element: &Element) -> Result<Option<Vec<String>>, NoAnswer> {
+        #[cfg(test)]
+        if let Some(address) = tests::ADDRESS.get() {
+            return Ok(Some(vec![address.into()]));
+        }
         tokio::time::timeout(ADDRESS_TIMEOUT, self.addresses_up(element)).await.unwrap_or(Err(NoAnswer))
     }
 
@@ -2590,6 +2594,8 @@ pub(crate) mod tests {
         pub(crate) static TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(false)) };
         /// What the page of a test is about.
         pub(crate) static ABOUT: std::cell::RefCell<Option<About>> = const { std::cell::RefCell::new(None) };
+        /// The address that the page of a test answers with, for the question that the user reads. Without it there is no answer.
+        pub(crate) static ADDRESS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
         /// What the window of a test says besides its controls. Nothing, unless this is set.
         pub(crate) static WORDS: std::cell::RefCell<Option<Box<dyn FnMut() -> Vec<Words>>>> = const { std::cell::RefCell::new(None) };
     }
