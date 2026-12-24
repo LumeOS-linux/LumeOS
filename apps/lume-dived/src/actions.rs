@@ -3217,6 +3217,16 @@ fn only_opens_a_field(name: &str) -> bool {
     risk::plain(name).split_whitespace().next().is_some_and(|first| OPENS.iter().any(|opens| first.starts_with(opens)))
 }
 
+/// The same for a button on the screen: `draft` is a text that waits beside it, and one of the user may wait farther away.
+fn only_opens_here(name: &str, draft: bool, told: &[String]) -> bool {
+    !draft && only_opens_a_field(name) && !told.iter().any(|told| told == WITH_A_DRAFT)
+}
+
+/// Kept in `told` for a button that brought up a field. The one that sends what is written there may have its name.
+fn opened_by(name: &str) -> String {
+    format!("only opened {name}")
+}
+
 /// What `judged` of an act comes to once the order may be spent.
 struct Ordered {
     /// What it is, when it is one that is asked about or that only an order lets out.
@@ -3657,8 +3667,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         let around = Around { near: &near, dialog: text.dialog, form: text.form, twins: 1, danger, ..around };
                         let judged = |spent| decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { spent, ..around });
                         let told = shared.lock().await.turn_guard.told.clone();
-                        let opens = only_opens_a_field(&words.name);
-                        let Ordered { kind, asked_for, spends: order, already, .. } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, opens);
+                        let opens = only_opens_here(&words.name, has_draft(&client, &scene, &words).await, &told);
+                        let opened = Some(opened_by(&risk::plain(&words.name))).filter(|_| opens);
+                        let spent = opened.as_ref().is_some_and(|opened| told.contains(opened));
+                        let Ordered { kind, asked_for, spends: order, already, .. } = once_for_all(judged(spent)?, || judged(true).ok()?.0, &told, opens);
+                        spends.extend(opened);
                         if let Some(order) = order.filter(|_| !opens) {
                             spends.extend([order.into(), pressed_at(None, kind, front, &wm, &scene, text.dialog)]);
                         }
@@ -3752,8 +3765,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     None => false,
                 };
                 // "Comentar" brings up the field, and another one of that name sends what is written in it.
-                let only_opens = !draft && only_opens_a_field(&name);
-                let what = if only_opens { format!("only opened {name}") } else { name.clone() };
+                let only_opens = only_opens_here(&name, draft, &told);
+                let what = if only_opens { opened_by(&name) } else { name.clone() };
                 let spent = match told.iter().filter(|told| **told == what).count() {
                     0 => false,
                     1 if pressed.as_ref().is_some_and(|pressed| pressed["entry"] == name.as_str()) => !in_its_box,
@@ -8674,6 +8687,40 @@ pub(crate) mod tests {
                         assert_eq!(asked[0].line().contains(SENT), writes, "{name}: {}", asked[0].line());
                         assert_eq!(desk.lock().unwrap().acted.len(), 1 + usize::from(writes), "{name}");
                     }
+                });
+            }
+
+            /// A page may show "Comentar" as plain words, and with a text in the field it is what sends: it spends the order, and
+            /// takes no draft of the user along without a yes. Nor does a button, wherever the field is.
+            #[test]
+            fn words_that_send_what_is_written_are_no_button_that_only_opens() {
+                let about = || widget("Chat da Ana", PARAGRAPH, "Chat da Ana");
+                on("asked::words_that_send_what_is_written_are_no_button_that_only_opens", Desk::new(None, vec![about()]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let asks_for_it = async || {
+                        new_request(&shared).await;
+                        shared.lock().await.asked = "manda oi no chat".into();
+                        desk.lock().unwrap().acted.clear();
+                    };
+                    // the field does not say that it is for somebody, and what was written with the draft is known all the same
+                    for by in [PARAGRAPH, BUTTON] {
+                        asks_for_it().await;
+                        shared.lock().await.turn_guard.told.push(WITH_A_DRAFT.into());
+                        now_shows(&desk, vec![about(), widget("Apelido", ENTRY, "já volto oi"), widget("Comentar", by, ""), widget("Menu", BUTTON, "")], Some(1), false);
+                        let click = [click_at(2)];
+                        let (report, asked) = tokio::join!(run_at(&shared, &click), user(&mut hud, vec![(false, nothing())]));
+                        assert_eq!((report.error.as_deref(), asked.len()), (Some(confirm::SAID_NO), 1), "{by}");
+                        assert!(desk.lock().unwrap().acted.is_empty(), "{by}: {:?}", desk.lock().unwrap().acted);
+                    }
+                    asks_for_it().await;
+                    now_shows(&desk, vec![about(), widget("Chat", ENTRY, "oi"), widget("Comentar", PARAGRAPH, ""), widget("Enviar", BUTTON, "")], Some(1), false);
+                    assert_eq!(run_at(&shared, &[click_at(2)]).await.error, None);
+                    assert!(hud.none_came(), "it is what was ordered");
+                    let again = [on_button("Enviar")];
+                    let (report, asked) = tokio::join!(run_at(&shared, &again), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
+                    assert!(asked[0].line().contains(SENT), "{}", asked[0].line());
+                    assert_eq!(desk.lock().unwrap().acted, ["clicked Comentar"]);
                 });
             }
 
