@@ -20,7 +20,7 @@ use cosmic::iced::futures::channel::mpsc::UnboundedSender;
 use crate::decoder::{self, Decoder};
 use crate::input::Message;
 use crate::link::{self, Codec, Control, Hangup, Panel, Quality, Refusal, Seen, Video};
-use crate::phone::{self, Pick, Trouble, Wanted};
+use crate::phone::{self, Phone, Pick, Trouble, Wanted};
 use crate::screen::Screen;
 
 /// The phone's side ends when it hears nothing for 35 s.
@@ -30,8 +30,8 @@ const LAST_WORDS: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// It is there; its name.
-    Found(String),
+    /// It is there.
+    Found(Phone),
     Locked(bool),
     /// The size of its screen, as it is turned.
     Size(u32, u32),
@@ -220,7 +220,7 @@ fn run(
 ) -> Result<(), Trouble> {
     let stopped = || shared.leaving.load(Ordering::Relaxed);
     let phone = phone::find(&ask.wanted, &ask.how)?;
-    let _ = events.unbounded_send(Event::Found(phone.name.clone()));
+    let _ = events.unbounded_send(Event::Found(phone.clone()));
     if stopped() {
         return Err(Trouble::Stopped);
     }
@@ -268,7 +268,7 @@ fn tell(mut control: Control, told: &Receiver<Message>, shared: &Shared) {
         if message == Message::Bye || shared.over.load(Ordering::Relaxed) {
             return;
         }
-        if let Err(e) = control.send(&message.bytes()) {
+        if let Err(e) = control.send(&message) {
             log::info!("the phone no longer listens: {e}");
             return;
         }

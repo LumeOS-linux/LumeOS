@@ -66,7 +66,7 @@ use lume_ui::sidebar;
 
 use input::{Message as Told, Secret};
 use link::{Codec, Panel, Quality, Refusal};
-use phone::{Pick, There, Trouble, Wanted};
+use phone::{Pick, There, Trouble, Wanted, Way};
 use screen::Screen;
 use session::{Ask, Session};
 use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Lock, Notice, Press, RADIUS, Tool, Unlock, Who, Why};
@@ -74,6 +74,8 @@ use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Lock, Notice, Press, RADIUS, Tool,
 const APP_ID: &str = "org.lumeos.Mirror";
 /// How long the phone may take to be unlocked, connected anew if it has to be.
 const ANSWERS: Duration = Duration::from_secs(25);
+/// Who was typing has stopped, after as long without a key.
+const HUSH: Duration = Duration::from_secs(1);
 /// The longest side of the phone's screen, at size 1.
 const LONG: f32 = 780.0;
 /// The sizes that Ctrl + and − go by. The last one is all the room there is.
@@ -312,6 +314,11 @@ struct App {
     unlock: Unlock,
     /// How often it was tried.
     unlocks: u64,
+    /// Whose lock it is: what was typed is for no other phone.
+    phone: Option<Way>,
+    /// Somebody was typing when the phone was unlocked by hand: when the last
+    /// key was, for what is left of it is not for the phone.
+    hushed: Option<Instant>,
     /// To be sent once the phone says that it is locked, for the connection is a new one.
     pending: Option<Secret>,
     /// The phone of this connection said that it is locked.
@@ -348,6 +355,11 @@ impl App {
         self.pending = Some(secret);
         let looks = if self.session.is_none() && self.screen.is_some() { self.look_again() } else { Task::none() };
         Task::batch([looks, gives_up])
+    }
+
+    /// What waited for the phone to say that it is locked: it is sent once.
+    fn owed(&mut self) -> Option<Told> {
+        self.pending.take().map(Told::Unlock)
     }
 
     /// The phone was not unlocked from here: it may be tried again.
@@ -427,6 +439,7 @@ impl App {
         if self.phase == Phase::Live {
             self.let_go();
         }
+        self.hushed = (phase == Phase::Live && !self.typed.0.is_empty()).then(Instant::now);
         self.forget();
         self.phase = phase;
         Task::none()
@@ -661,14 +674,18 @@ impl App {
 
     fn session(&mut self, event: session::Event) -> Task<Message> {
         match event {
-            session::Event::Found(name) => {
-                self.name = name;
+            session::Event::Found(phone) => {
+                // The same one by another way is not known to be the same.
+                if self.phone.as_ref() != Some(&phone.way) {
+                    self.forget();
+                }
+                (self.phone, self.name) = (Some(phone.way), phone.name);
                 self.retitle()
             }
             session::Event::Locked(true) => {
                 (self.is_heard, self.looks) = (true, 0);
-                if let (Some(secret), Some(session)) = (self.pending.take(), &self.session) {
-                    session.tell(Told::Unlock(secret));
+                if let (Some(told), Some(session)) = (self.owed(), &self.session) {
+                    session.tell(told);
                 }
                 self.go(Phase::Notice(Notice::Locked))
             }
@@ -735,6 +752,10 @@ impl App {
         }
     }
 
+    fn is_hushed(&self) -> bool {
+        self.hushed.is_some_and(|last| last.elapsed() < HUSH)
+    }
+
     fn retitle(&mut self) -> Task<Message> {
         once::note(&self.options.wanted, &self.name);
         match self.core.main_window_id() {
@@ -754,6 +775,10 @@ impl App {
                 "0" => return self.step_zoom(0),
                 _ => {}
             }
+        }
+        if self.phase == Phase::Live && self.is_hushed() && matches!(event, keyboard::Event::KeyPressed { .. }) {
+            self.hushed = Some(Instant::now());
+            return Task::none();
         }
         match input::key(&event) {
             Some(_) if self.phase != Phase::Live => {}
@@ -824,7 +849,14 @@ fn find_room() -> Task<Message> {
 
 /// How long to wait before a locked phone that went is looked for the next time.
 fn look_after(looks: u32) -> Duration {
-    Duration::from_secs(3 << looks.min(2))
+    // Soon while somebody may be about to unlock it, and for minutes; then seldom.
+    Duration::from_secs(match looks {
+        0..=2 => 3 << looks,
+        3..=20 => 12,
+        21 => 24,
+        22 => 48,
+        _ => 60,
+    })
 }
 
 fn later(time: Duration, message: Message) -> Task<Message> {
@@ -897,6 +929,8 @@ impl cosmic::Application for App {
             typed: Secret::default(),
             unlock: Unlock::Asks,
             unlocks: 0,
+            phone: None,
+            hushed: None,
             pending: None,
             is_heard: false,
             looks: 0,
@@ -994,7 +1028,12 @@ impl cosmic::Application for App {
                     }
                 }
             }
-            Message::Pad(pad::Done::Told(told)) => self.tell(told),
+            Message::Pad(pad::Done::Told(told)) => {
+                if matches!(told, Told::Touch { what: input::Touch::Down, .. }) {
+                    self.hushed = None;
+                }
+                self.tell(told);
+            }
             Message::Pad(pad::Done::Drag) | Message::Drag => return self.drag(),
             Message::Pad(pad::Done::Size(at)) => {
                 let zoom = zoom_to(self.shape, at.x, at.y, self.most_where_it_is());
@@ -1389,6 +1428,51 @@ mod tests {
         }
     }
 
+    fn found(app: &mut App, name: &str, way: Way) {
+        let _ = app.update(Message::Session(app.number, session::Event::Found(phone::Phone { name: name.into(), way })));
+    }
+
+    /// The one that was locked went, and another one may be the one that is found.
+    #[test]
+    fn what_was_typed_for_one_phone_is_for_no_other() {
+        let (one, other) = (Way::Adb("B".into()), Way::Connect("A".into()));
+        for (way, is_same) in [(one.clone(), true), (other, false), (Way::Adb("C".into()), false)] {
+            let mut app = locked();
+            found(&mut app, "B", one.clone());
+            let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::Away)));
+            typed(&mut app, "2468");
+            let _ = app.update(Message::Press(Press::Unlock));
+            assert!(app.pending.is_some() && app.unlock == Unlock::Tries);
+            found(&mut app, "A", way.clone());
+            assert_eq!(app.unlock == Unlock::Tries, is_same);
+            assert_eq!(app.owed(), is_same.then(|| Told::Unlock(Secret("2468".into()))));
+            assert_eq!(app.owed(), None, "once");
+            // Typed, and not sent yet.
+            let mut app = locked();
+            found(&mut app, "B", one.clone());
+            typed(&mut app, "24");
+            found(&mut app, "A", way);
+            assert_eq!((app.typed.0.is_empty(), app.name.as_str()), (!is_same, "A"));
+        }
+    }
+
+    #[test]
+    fn the_rest_of_what_was_typed_does_not_go_into_the_phone_s_apps() {
+        let mut app = locked();
+        typed(&mut app, "24");
+        let _ = app.update(Message::Session(app.number, session::Event::Showing));
+        assert!(app.phase == Phase::Live && app.is_hushed() && app.typed.0.is_empty());
+        let down = input::Message::Touch { what: input::Touch::Down, id: 0, at: iced::Point::ORIGIN };
+        let _ = app.update(Message::Pad(pad::Done::Told(down)));
+        assert!(!app.is_hushed(), "a click is meant for the phone");
+        app.hushed = Instant::now().checked_sub(HUSH);
+        assert!(!app.is_hushed(), "it has stopped");
+        // Nobody was typing.
+        let mut app = locked();
+        let _ = app.update(Message::Session(app.number, session::Event::Showing));
+        assert!(!app.is_hushed());
+    }
+
     #[test]
     fn a_phone_that_does_not_answer_is_said_to_and_may_be_asked_again() {
         let mut app = locked();
@@ -1409,7 +1493,7 @@ mod tests {
         }
         let _ = app.update(Message::Session(app.number, session::Event::Locked(true)));
         assert_eq!(app.looks, 0);
-        assert_eq!([0, 1, 2, 40].map(|looks| look_after(looks).as_secs()), [3, 6, 12, 12]);
+        assert_eq!([0, 1, 2, 20, 21, 22, 40].map(|looks| look_after(looks).as_secs()), [3, 6, 12, 12, 24, 48, 60]);
         // Hidden, once it is seen again.
         let id = window::Id::unique();
         app.core.set_main_window_id(Some(id));

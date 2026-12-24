@@ -13,7 +13,9 @@ use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use ring::digest;
 use tokio_tungstenite::tungstenite::Message as Frame;
+use zeroize::Zeroizing;
 
+use crate::input::Message;
 use crate::phone::{Phone, Trouble, Way, adb, relay};
 use crate::seal::{Keys, Offer, Opener, Sealer};
 
@@ -109,7 +111,16 @@ impl Write for Pipe {
 pub struct Video(Opener<Pipe>);
 
 /// What the phone is told.
-pub struct Control(Sealer<Pipe>);
+pub struct Control {
+    to: Sealer<Pipe>,
+    since: Duration,
+}
+
+/// Goes on while this computer sleeps, as the phone's does.
+fn clock() -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
 
 /// Ends the connection, whoever waits for it.
 pub struct Hangup {
@@ -223,8 +234,9 @@ fn parse(mut message: Vec<u8>) -> io::Result<Option<Seen>> {
 }
 
 impl Control {
-    pub fn send(&mut self, message: &[u8]) -> io::Result<()> {
-        self.0.send(message)
+    pub fn send(&mut self, message: &Message) -> io::Result<()> {
+        let at = clock().saturating_sub(self.since).as_millis();
+        self.to.send(&Zeroizing::new(message.bytes(u32::try_from(at).unwrap_or(u32::MAX))))
     }
 }
 
@@ -239,7 +251,7 @@ impl Link {
         let hangup = Hangup { pipes: vec![video.try_clone()?, control.try_clone()?], _forward: forward };
         Ok(Link {
             video: Video(Opener::new(video, keys, "video")),
-            control: Control(Sealer::new(control, keys, "control")),
+            control: Control { to: Sealer::new(control, keys, "control"), since: clock() },
             hangup,
         })
     }
@@ -549,7 +561,7 @@ mod tests {
     #[test]
     #[ignore = "needs a phone"]
     fn what_a_phone_says_while_it_is_locked_and_after() {
-        use crate::input::{Message, Secret};
+        use crate::input::Secret;
         use crate::phone::{Pick, Wanted, find};
         let env = |name: &str| std::env::var(name).ok();
         let wanted = match env("LUME_PROOF_SERIAL") {
@@ -600,7 +612,7 @@ mod tests {
             if message != Message::Ping {
                 println!("{} SENT {message:?}", at());
             }
-            if let Err(e) = control.send(&message.bytes()) {
+            if let Err(e) = control.send(&message) {
                 println!("{} UNHEARD {e}", at());
                 break;
             }

@@ -18,6 +18,12 @@ pub enum Touch {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(pub String);
 
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Secret")
@@ -54,7 +60,9 @@ pub const HOME: i32 = 3;
 pub const RECENTS: i32 = 187;
 
 impl Message {
-    pub fn bytes(&self) -> Vec<u8> {
+    /// `at`: how long the connection has been there, in ms. What unlocks the
+    /// phone is of no use to it once it is old.
+    pub fn bytes(&self, at: u32) -> Vec<u8> {
         fn point(at: Point) -> [u8; 4] {
             let word = |v: f32| ((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
             let ([a, b], [c, d]) = (word(at.x), word(at.y));
@@ -71,7 +79,7 @@ impl Message {
             }
             Message::Stream(on) => vec![11, u8::from(*on)],
             Message::Panel(on) => vec![16, u8::from(*on)],
-            Message::Unlock(secret) => [&[17], secret.0.as_bytes()].concat(),
+            Message::Unlock(secret) => [&[17], &at.to_be_bytes()[..], secret.0.as_bytes()].concat(),
             Message::Rotate => vec![12],
             // It says nothing new to the phone.
             Message::Ping | Message::Bye => vec![13],
@@ -211,12 +219,12 @@ mod tests {
     #[test]
     fn messages_are_as_the_phone_reads_them() {
         let at = Point::new(1.0, 0.5);
-        assert_eq!(Message::Touch { what: Touch::Move, id: 7, at }.bytes(), [2, 2, 7, 0xff, 0xff, 0x80, 0]);
-        assert_eq!(Message::Key { down: false, code: 187, meta: 0 }.bytes(), [0, 1, 0, 0, 0, 187, 0, 0, 0, 0]);
-        assert_eq!(Message::Scroll { at: Point::new(-3.0, 2.0), x: 0.0, y: 1.0 }.bytes().len(), 13);
-        assert_eq!(Message::Text("é".into()).bytes(), [1, 0xc3, 0xa9]);
-        assert_eq!(Message::Fine(2080).bytes(), [15, 0x08, 0x20]);
-        assert_eq!(Message::Unlock(Secret("24".into())).bytes(), [17, b'2', b'4']);
+        assert_eq!(Message::Touch { what: Touch::Move, id: 7, at }.bytes(0), [2, 2, 7, 0xff, 0xff, 0x80, 0]);
+        assert_eq!(Message::Key { down: false, code: 187, meta: 0 }.bytes(0), [0, 1, 0, 0, 0, 187, 0, 0, 0, 0]);
+        assert_eq!(Message::Scroll { at: Point::new(-3.0, 2.0), x: 0.0, y: 1.0 }.bytes(0).len(), 13);
+        assert_eq!(Message::Text("é".into()).bytes(0), [1, 0xc3, 0xa9]);
+        assert_eq!(Message::Fine(2080).bytes(0), [15, 0x08, 0x20]);
+        assert_eq!(Message::Unlock(Secret("24".into())).bytes(300), [17, 0, 0, 1, 44, b'2', b'4']);
         assert_eq!(fraction(Point::new(182.0, 780.0), Size::new(364.0, 780.0)), Point::new(0.5, 1.0));
     }
 }

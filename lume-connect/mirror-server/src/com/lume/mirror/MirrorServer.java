@@ -96,7 +96,7 @@ import javax.net.ssl.SSLSocketFactory;
  *            14 AGAIN  the video from its beginning: the decoder there is a new one
  *            15 FINE   longest(u16): the longest side of the picture from here on
  *            16 PANEL  on(u8): off darkens the phone's own screen while it is seen here ({@link Panel})
- *            17 UNLOCK utf-8: the PIN or password, typed on the lock ({@link Unlock})
+ *            17 UNLOCK at(u32: ms since we connected) utf-8: the PIN or password, typed on the lock ({@link Unlock})
  * Points are fractions of the screen, 65535 its far edge.
  */
 public final class MirrorServer {
@@ -227,6 +227,7 @@ public final class MirrorServer {
     private static synchronized void quit(int status) {
         // First of all: nothing that may get stuck comes before the panel.
         Panel.end();
+        Unlock.end();
         Held.letGo();
         restoreRotation();
         // Not left to the threads: one may wait for a socket nobody will write to anymore.
@@ -435,6 +436,7 @@ public final class MirrorServer {
         final ControlIn control;
 
         private Link(Keys keys, OutputStream out, InputStream in) throws GeneralSecurityException {
+            Unlock.since = SystemClock.elapsedRealtime();
             video = new VideoOut(out, new Seal(keys, "video", Cipher.ENCRYPT_MODE));
             control = new ControlIn(in, new Seal(keys, "control", Cipher.DECRYPT_MODE));
         }
@@ -577,18 +579,35 @@ public final class MirrorServer {
         private static final long ASKS_MS = 3_000;
         /** And to be ready for it. */
         private static final long SLIDES_MS = 900;
+        /** And for the keys to be its own again. */
+        private static final long SETTLES_MS = 300;
         /** And to say whether it was. */
         private static final long TELLS_MS = 3_000;
 
+        /** How old what came may be: the relay may hold it until the phone is back. */
+        private static final long OLD_MS = 10_000;
+        /** How long the end of us waits for one that was begun. */
+        private static final long ENDS_MS = 1_000;
+        /** What the lock is called, over the years. Any other name is somebody else's window. */
+        private static final Set<String> LOCKS = new LinkedHashSet<>(Arrays.asList(
+                "NotificationShade", "StatusBar", "Keyguard", "KeyguardBouncer", "Bouncer"));
+
+        /** When we connected. */
+        static volatile long since;
         private static boolean isTrying;
+        /** Between the first key and the last one. */
+        private static boolean isTyping;
+        private static boolean isOver;
         /** Told once, by the thread of the video. */
         private static volatile int still;
 
         /** Not on the thread that hears the PC. */
         static synchronized void with(ByteBuffer msg) {
+            long late = SystemClock.elapsedRealtime() - since - (msg.getInt() & 0xffffffffL);
             CharBuffer secret = StandardCharsets.UTF_8.decode(msg);
             Arrays.fill(msg.array(), (byte) 0);
-            if (isTrying) {
+            if (isTrying || late > OLD_MS) {
+                if (!isTrying) still = 2;
                 Arrays.fill(secret.array(), '\0');
                 return;
             }
@@ -608,6 +627,32 @@ public final class MirrorServer {
             }, "lume-mirror-unlock");
             it.setDaemon(true);
             it.start();
+        }
+
+        /**
+         * None begins anymore, and one that did comes to its end: digits that were left there
+         * would make the next one wrong.
+         */
+        static synchronized void end() {
+            isOver = true;
+            long until = SystemClock.uptimeMillis() + ENDS_MS;
+            try {
+                for (long left; isTyping && (left = until - SystemClock.uptimeMillis()) > 0; ) {
+                    Unlock.class.wait(left);
+                }
+            } catch (InterruptedException e) {
+                // Then as it is.
+            }
+        }
+
+        private static synchronized boolean begins() {
+            isTyping = !isOver;
+            return isTyping;
+        }
+
+        private static synchronized void typed() {
+            isTyping = false;
+            Unlock.class.notifyAll();
         }
 
         private static synchronized void over(int is) {
@@ -632,58 +677,81 @@ public final class MirrorServer {
                 if (keys[i] == null) return 2;
             }
             wake();
-            if (!isAsked()) return isLocked() ? 2 : 0;
-            for (KeyEvent[] one : keys) {
-                // Some phones look at it without being told to: the rest is not for what comes next.
-                if (!isLocked()) return 0;
-                for (KeyEvent ev : one) inject(ev);
+            // Asked anew: after a wrong one the lock takes no more keys, and somebody may have
+            // typed some of it there.
+            if (!isAsked(SETTLES_MS)) return refused();
+            pressKey(KeyEvent.KEYCODE_BACK);
+            Thread.sleep(SETTLES_MS);
+            wake();
+            if (!isAsked(SLIDES_MS)) return refused();
+            if (!begins()) return 2;
+            try {
+                for (KeyEvent[] one : keys) {
+                    // Some phones look at it without being told to: the rest is not for what comes next.
+                    if (!isLocked()) return 0;
+                    for (KeyEvent ev : one) inject(ev);
+                }
+                for (int i = 0; i < 4; i++) {
+                    if (!isLocked()) return 0;
+                    Thread.sleep(50);
+                }
+                // A call may have come over it.
+                if (!isLockFocused()) return refused();
+                pressKey(KeyEvent.KEYCODE_ENTER);
+            } finally {
+                typed();
             }
-            for (int i = 0; i < 6; i++) {
-                if (!isLocked()) return 0;
-                Thread.sleep(50);
-            }
-            pressKey(KeyEvent.KEYCODE_ENTER);
             long until = SystemClock.uptimeMillis() + TELLS_MS;
             while (isLocked()) {
-                if (SystemClock.uptimeMillis() > until) {
-                    // After a wrong one the lock takes no more keys, until it asks anew.
-                    if (isLockFocused()) pressKey(KeyEvent.KEYCODE_BACK);
-                    return 1;
-                }
+                if (SystemClock.uptimeMillis() > until) return 1;
                 Thread.sleep(50);
             }
             return 0;
         }
 
+        /** What is in front is not the lock, or it is not locked anymore. */
+        private static int refused() {
+            if (!isLocked()) return 0;
+            System.err.println("lume-mirror-server: not unlocked: in front is " + front);
+            return 2;
+        }
+
         /**
-         * Whether the lock has the keys, and has had them for as long as it takes to slide in: what
-         * is typed before is lost. It may be under a call.
+         * Whether the lock has the keys, and has had them for `enough`: what is typed while it
+         * slides in is lost. It may be under a call.
          */
-        private static boolean isAsked() throws InterruptedException {
+        private static boolean isAsked(long enough) throws InterruptedException {
             long until = SystemClock.uptimeMillis() + ASKS_MS;
-            long since = 0;
+            long from = 0;
             while (isLocked() && SystemClock.uptimeMillis() < until) {
                 long now = SystemClock.uptimeMillis();
-                if (!isLockFocused()) since = 0;
-                else if (since == 0) since = now;
-                else if (now - since >= SLIDES_MS) return true;
+                if (!isLockFocused()) from = 0;
+                else if (from == 0) from = now;
+                else if (now - from >= enough) return true;
                 Thread.sleep(100);
             }
             return false;
         }
 
-        /** An app's window is named after the app, with a slash. The lock's has none. */
+        /** The name of the window that had the keys, when it was looked at last. */
+        private static volatile String front = "";
+
+        /** Whether the keys are the lock's, by the name of the window that has them. */
         private static boolean isLockFocused() {
             Process it = null;
             try {
                 it = new ProcessBuilder("dumpsys", "window", "displays").redirectErrorStream(true).start();
                 BufferedReader said = new BufferedReader(new InputStreamReader(it.getInputStream()));
-                boolean isIt = false;
+                front = "nothing";
                 for (String line; (line = said.readLine()) != null; ) {
+                    // mCurrentFocus=Window{9dfbca4 u0 NotificationShade}, the phone's own screen first
                     int at = line.indexOf("mCurrentFocus=Window{");
-                    if (at >= 0) isIt = !line.contains("/");
+                    if (at < 0) continue;
+                    String[] words = line.substring(at).split("[ }]");
+                    front = words.length == 3 ? words[2] : line.trim();
+                    break;
                 }
-                return isIt;
+                return LOCKS.contains(front);
             } catch (IOException e) {
                 return false;
             } finally {

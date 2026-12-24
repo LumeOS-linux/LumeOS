@@ -143,7 +143,7 @@ impl Notice {
                 match who.lock.unlock {
                     Unlock::Asks => format!("Type the PIN or password of your {phone}, or unlock it there."),
                     Unlock::Tries => format!("Unlocking your {phone}…"),
-                    Unlock::Wrong => format!("Your {phone} is still locked. Check the PIN or password."),
+                    Unlock::Wrong => "Not unlocked. Check the PIN or password. After many tries, wait.".into(),
                     Unlock::NotAsked => format!("Your {phone} did not take it. Unlock it there."),
                     Unlock::Away => format!("Your {phone} did not answer. Unlock it there."),
                 },

@@ -5866,6 +5866,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "zbus 5.19.0",
+ "zeroize",
 ]
 
 [[package]]
