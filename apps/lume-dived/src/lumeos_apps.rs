@@ -218,6 +218,8 @@ enum Keyboard {
     Leads,
     /// On the × of a tab: in the text of the next one, or nowhere while the editor asks about what is not saved.
     Closed,
+    /// On a "+": in the text of a new tab, when the title says that one is there. In the menu there is one that zooms.
+    NewTab,
     /// The Dive clicked on something that leaves it nowhere, or nobody knows where.
     Unsure,
 }
@@ -226,6 +228,8 @@ impl Keyboard {
     fn after(self, op: &DiveInputOp, said: &str) -> Self {
         match op {
             DiveInputOp::PointerClick { button: DiveMouseButton::Left, count, .. } => match (after_button(said), search_field(said)) {
+                // The menu may be open, and this the one in it.
+                (Some(Self::NewTab), _) if self == Self::Unsure => self,
                 (Some(to), _) => to,
                 // A double click selects a word, in whichever of the two it is.
                 (None, Some(_)) if *count > 1 && is_in_the_text(said) => Self::Unsure,
@@ -244,10 +248,13 @@ impl Keyboard {
                 Some(c) if c.plain() && matches!(c.key, "Return" | "KP_Enter") && self == Self::Leads => Self::Text,
                 // To the other field.
                 Some(c) if c.plain() && c.key == "Tab" && self == Self::Search => Self::Replace,
+                // Whatever else it is, the menu may still be there.
+                _ if self == Self::NewTab => if writes_over(op) { Self::Text } else { self },
                 Some(c) if c.plain() || c.goes_in_text() || ["a", "c", "g", "v", "x", "z", "y"].iter().any(|key| c.ctrl(key)) => self,
                 // Another file, with the keyboard in its text.
                 _ => Self::Text,
             },
+            _ if self == Self::NewTab && writes_over(op) => Self::Text,
             _ => self,
         }
     }
@@ -291,6 +298,10 @@ fn after_button(said: &str) -> Option<Keyboard> {
         if !words.contains(&word) {
             words.push(word);
         }
+    }
+    // It is all that is drawn on the button of a new tab.
+    if !closes && (words.is_empty() && plain.contains('+') || words == ["plus"]) {
+        return Some(Keyboard::NewTab);
     }
     // A file of the sidebar or of the recent ones opens, or is there already.
     let file = !closes && crate::named::has_known_end(said) && !has_word(said, &["titulo", "title"]);
@@ -404,7 +415,10 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
     let mut keyboard = before.keyboard();
     let mut kept = Vec::with_capacity(ops.len() + 1);
     for op in ops {
-        let lets_go = if !keyboard.in_text() {
+        let lets_go = if keyboard == Keyboard::NewTab {
+            // Nothing is written there yet, but a menu may be open over it.
+            writes_over(&op)
+        } else if !keyboard.in_text() {
             false
         } else if writes_over(&op) {
             selected == Selected::Unknown || !changes && selected != Selected::Nothing
@@ -599,7 +613,8 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
             return Say::Never(KEEPS_THE_TEXT);
         }
     }
-    if app == App::Editor && !changes_all(asked) {
+    // Also when all of a text may be changed: here nobody knows which one that would be, nor what is selected.
+    if app == App::Editor {
         let asks = before.leaves.as_deref() == Some(title);
         let mut keyboard = before.keyboard();
         for op in ops {
@@ -609,6 +624,9 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
             let enters = presses || matches!(op, DiveInputOp::TypeText { text } if text.contains(['\n', '\r']));
             match keyboard {
                 Keyboard::Unsure if writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
+                // With this title there is no file and no text to lose. With any other it may be the one that zooms, whose
+                // menu takes the Escape that would let go of what is selected.
+                Keyboard::NewTab if title != "Untitled" && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
                 // The editor asks whether to save, over the text.
                 Keyboard::Closed if asks && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
                 Keyboard::Replace if enters && !answers && !orders(asked, &CHANGES) => return Say::Never(REPLACES),
@@ -1548,7 +1566,7 @@ mod tests {
         // Of any other place nobody knows, and nothing goes out over what may be selected.
         for place in [
             "", "um botão no texto", "Aa", "a barra do editor", "Save", "Salvar", "o botão Salvar", "Open", "Abrir", "More", "⋯", "Sidebar", "Next", "Previous", "All", "Fechar", "o título notas.txt",
-            "Wrap Text", "Show Line Numbers", "Save As…", "Minimizar",
+            "Wrap Text", "Show Line Numbers", "Save As…", "Minimizar", "Zoom +", "mais", "mais opções", "o botão ⋯",
         ] {
             for write in [oi(), keys("Delete"), keys("ctrl+v"), keys("Return")] {
                 assert_eq!(run("escreve oi", &[(place, &[click()]), ("", std::slice::from_ref(&write))]), Err(WHICH_FIELD), "{place}: {write:?}");
@@ -1585,6 +1603,64 @@ mod tests {
             assert_eq!(run(ASKED, &[(place, &[click()]), ("", &[keys("ctrl+a"), oi()])]), Err(KEEPS_THE_TEXT), "{place}");
         }
         assert_eq!(run("apaga tudo e escreve oi", &[("o texto", &[click()]), ("", &[keys("ctrl+a"), oi()])]).unwrap(), "click ctrl+a 'oi");
+    }
+
+    #[test]
+    fn after_a_plus_a_text_goes_only_in_a_tab_with_nothing_in_it() {
+        // Each batch with the title of the window when it is looked at.
+        let run_for = |asked: &str, batches: &[(&str, &str, &[DiveInputOp])]| {
+            let mut before = Typed { window: "1".into(), ..Typed::default() };
+            let mut sent = String::new();
+            for (title, said, ops) in batches {
+                let front = WmWindow { id: "1".into(), title: (*title).into(), ..WmWindow::default() };
+                before = before.during(7).pointing_at(said);
+                if let Say::Never(why) = super::judge(App::Editor, title, asked, said, &before, ops) {
+                    return Err(why);
+                }
+                let kept = keeps(title, true, ops.to_vec(), asked, &before);
+                before = before.in_the_editor(&front, &kept, 7);
+                sent.extend(kept.iter().map(|op| match op {
+                    DiveInputOp::PointerClick { .. } => 'c',
+                    DiveInputOp::KeyCombo { keys } if keys == &["Escape"] => '-',
+                    _ => 'x',
+                }));
+            }
+            Ok(sent)
+        };
+        let run = |batches: &[(&str, &str, &[DiveInputOp])]| run_for("abre uma aba e escreve oi", batches);
+        let (on, oi) = ([press(LEFT, 1)], [text("oi")]);
+        // Nor when the request is for a whole text: the one of the other file is still selected.
+        let copy = [keys("ctrl+a")];
+        for asked in ["copia tudo, abre uma aba nova e traduz o texto", "apaga tudo"] {
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "+", &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{asked}");
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "mais opções", &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{asked}");
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "+", &on), ("Untitled", "", &oi)]).unwrap(), "xcx", "{asked}");
+            assert_eq!(run_for(asked, &[(NOTES, "", &copy), (NOTES, "", &oi)]).unwrap(), "xx", "{asked}");
+        }
+        for plus in ["+", "o botão +", "ícone de +", "plus"] {
+            assert_eq!(run(&[(NOTES, plus, &on), ("Untitled", "", &oi)]).unwrap(), "c-x", "{plus}");
+            // What is written after that is in the text, whatever the mark says by then.
+            assert_eq!(run(&[(NOTES, plus, &on), ("Untitled", "", &oi), ("\u{2022} Untitled", "", &oi)]).unwrap(), "c-x-x", "{plus}");
+            // The one that zooms brings no tab, whoever opened its menu.
+            for title in [NOTES, "\u{2022} Untitled", "\u{2022} notas.txt", "Untitled.txt", ""] {
+                for write in [text("oi"), keys("Delete"), keys("ctrl+v")] {
+                    assert_eq!(run(&[(title, plus, &on), (title, "", std::slice::from_ref(&write))]), Err(WHICH_FIELD), "{plus}: {title}: {write:?}");
+                }
+            }
+            for between in ["ctrl+s", "ctrl+Tab", "Down"] {
+                assert_eq!(run(&[(NOTES, plus, &on), (NOTES, "", &[keys(between)]), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{plus}, {between}: the menu may still be open");
+            }
+            assert_eq!(run(&[(NOTES, plus, &[press(LEFT, 1), text("oi")])]), Err(WHICH_FIELD), "{plus}: the title is the one of before");
+            for menu in ["mais opções", "⋯", "More"] {
+                assert_eq!(run(&[(NOTES, menu, &on), (NOTES, plus, &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{menu}, {plus}");
+                assert_eq!(run(&[("Untitled", menu, &on), ("Untitled", plus, &on), ("Untitled", "", &oi)]), Err(WHICH_FIELD), "{menu}, {plus}: nobody knows");
+            }
+        }
+        assert_eq!(run(&[(NOTES, "+", &on), (NOTES, "o texto", &on), (NOTES, "", &oi)]).unwrap(), "cc-x");
+        // These are no "+", also where one would let the text go.
+        for place in ["Zoom +", "+ Zoom", "mais", "mais opções", "o botão ⋯", "ícone de mais"] {
+            assert_eq!(run(&[("Untitled", place, &on), ("Untitled", "", &oi)]), Err(WHICH_FIELD), "{place}");
+        }
     }
 
     #[test]
