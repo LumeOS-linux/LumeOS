@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::input::Message;
 use crate::phone::{Phone, Trouble, Way, adb, relay};
+use crate::session::Ask;
 use crate::seal::{Keys, Offer, Opener, Sealer};
 
 const SERVER: &[u8] = include_bytes!("../assets/lume-mirror-server.dex");
@@ -270,12 +271,11 @@ impl Link {
 }
 
 /// Starts the phone's side and connects to it.
-/// Without `wakes` a phone that sleeps goes on doing so.
-pub fn connect(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trouble> {
+pub fn connect(phone: &Phone, ask: &Ask) -> Result<Link, Trouble> {
     let offer = Offer::new()?;
     let from = if matches!(phone.way, Way::Adb(_)) { " from=adb" } else { "" };
-    let how = format!("listen=0{from}{}", sleeps(wakes));
-    let started = start(phone, &offer, &how, quality)?;
+    let how = format!("listen=0{from}{}", manner(ask));
+    let started = start(phone, &offer, &how, ask.quality)?;
     let port = started.port.ok_or_else(|| Trouble::Failed("the phone does not listen".into()))?;
     let keys = offer.agree(&started.key)?;
 
@@ -301,11 +301,12 @@ pub fn connect(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Tro
     if matches!(phone.way, Way::Adb(_)) {
         return Err(Trouble::Away);
     }
-    over_relay(phone, quality, wakes)
+    over_relay(phone, ask)
 }
 
-fn sleeps(wakes: bool) -> &'static str {
-    if wakes { "" } else { " wake=0" }
+/// A phone that sleeps goes on doing so, and one that was turned off is so.
+fn manner(ask: &Ask) -> String {
+    [(!ask.wakes, " wake=0"), (ask.again, " again=1")].into_iter().filter_map(|(is, says)| is.then_some(says)).collect()
 }
 
 /// One socket for each direction, and which one it is, as only we can say it.
@@ -434,12 +435,12 @@ fn address(line: &str) -> Option<(u8, IpAddr)> {
 
 /// Meets the phone at the relay. It gets a key of this session to come in
 /// with; the relay's own token stays here.
-fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trouble> {
+fn over_relay(phone: &Phone, ask: &Ask) -> Result<Link, Trouble> {
     let (url, token) = relay().ok_or(Trouble::Away)?;
     let offer = Offer::new()?;
     let session = STANDARD.encode(ring_random()?).replace(['+', '/', '='], "x");
-    let quality = Quality { size: quality.size.min(1280), mbps: quality.mbps.min(5), ..quality };
-    let how = format!("relay='{url}' session={session}{}", sleeps(wakes));
+    let quality = Quality { size: ask.quality.size.min(1280), mbps: ask.quality.mbps.min(5), ..ask.quality };
+    let how = format!("relay='{url}' session={session}{}", manner(ask));
     let started = start(phone, &offer, &how, quality)?;
     let keys = offer.agree(&started.key)?;
     let key: String = keys.derive("relay").iter().map(|b| format!("{b:02x}")).collect();
@@ -535,6 +536,17 @@ mod tests {
 
     const QUALITY: Quality = Quality { codec: Codec::H264, size: 1600, fps: 60, mbps: 14 };
 
+    fn ask(wakes: bool, again: bool) -> Ask {
+        let quality = Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY };
+        Ask { wanted: crate::phone::Wanted::Any, how: crate::phone::Pick::Usual, quality, wakes, again }
+    }
+
+    #[test]
+    fn the_phone_is_told_how_it_is_asked_for() {
+        let says = |wakes, again| manner(&ask(wakes, again));
+        assert_eq!([says(true, false), says(false, true), says(true, true)], ["", " wake=0 again=1", " again=1"]);
+    }
+
     /// The commands, run by the shell there is here, on a folder that is not
     /// the phone's. What runs the server says it did.
     struct Here(std::path::PathBuf);
@@ -593,8 +605,8 @@ mod tests {
         let phone = find(&wanted, &Pick::Usual).unwrap();
         println!("{} WAY {}", at(), if matches!(phone.way, Way::Adb(_)) { "cable" } else { "connect" });
         let wakes = env("LUME_PROOF_WAKES").as_deref() != Some("0");
-        let quality = Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY };
-        let Link { mut video, mut control, hangup } = connect(&phone, quality, wakes).unwrap();
+        let again = env("LUME_PROOF_AGAIN").is_some();
+        let Link { mut video, mut control, hangup } = connect(&phone, &ask(wakes, again)).unwrap();
         println!("{} CONNECTED", at());
         std::thread::spawn(move || {
             let mut pictures = 0;
@@ -661,7 +673,7 @@ mod tests {
         assert_eq!(phone.way, Way::Connect(id));
         let since = Instant::now();
         let Link { mut video, control: _control, hangup } =
-            connect(&phone, Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY }, true).unwrap();
+            connect(&phone, &ask(true, false)).unwrap();
         println!("CONNECTED after {} ms", since.elapsed().as_millis());
         // Nothing may wait for ever.
         std::thread::spawn(move || {

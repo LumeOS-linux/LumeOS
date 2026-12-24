@@ -141,6 +141,8 @@ pub struct Ask {
     pub quality: Quality,
     /// The phone is to light up.
     pub wakes: bool,
+    /// Nobody asked for it now: where it was turned off on the phone, it stays so.
+    pub again: bool,
 }
 
 /// Ends when it is dropped.
@@ -224,7 +226,7 @@ fn run(
     if stopped() {
         return Err(Trouble::Stopped);
     }
-    let link = link::connect(&phone, ask.quality, ask.wakes)?;
+    let link = link::connect(&phone, ask)?;
     *shared.hangup.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.hangup);
     if stopped() {
         return Err(Trouble::Stopped);

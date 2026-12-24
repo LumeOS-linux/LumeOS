@@ -337,7 +337,7 @@ impl App {
     /// Looks for a phone that went while it was locked: it stays as dark as it
     /// is, and here nothing is said of it.
     fn look_again(&mut self) -> Task<Message> {
-        self.begin(Pick::Usual, false)
+        self.begin(Pick::Usual, false, true)
     }
 
     /// Sends what was typed, once. It is kept nowhere.
@@ -383,8 +383,13 @@ impl App {
     }
 
     fn connect_to(&mut self, how: Pick) -> Task<Message> {
+        self.open(how, false)
+    }
+
+    /// `again`: by itself, for the window is seen once more.
+    fn open(&mut self, how: Pick, again: bool) -> Task<Message> {
         self.looks = 0;
-        let begins = self.begin(how, true);
+        let begins = self.begin(how, true, again);
         if self.session.is_none() {
             return begins;
         }
@@ -392,7 +397,7 @@ impl App {
         Task::batch([self.go(Phase::Notice(Notice::Connecting)), begins])
     }
 
-    fn begin(&mut self, how: Pick, wakes: bool) -> Task<Message> {
+    fn begin(&mut self, how: Pick, wakes: bool, again: bool) -> Task<Message> {
         self.is_heard = false;
         let Some(screen) = self.screen.clone() else {
             return self.go(Phase::Notice(Notice::Off(Why::Failed)));
@@ -407,7 +412,7 @@ impl App {
             mbps: self.options.mbps,
         };
         let (say, hear) = mpsc::unbounded();
-        let session = Session::start(Ask { wanted: self.options.wanted.clone(), how, quality, wakes }, screen, say);
+        let session = Session::start(Ask { wanted: self.options.wanted.clone(), how, quality, wakes, again }, screen, say);
         // The first thing it hears: it does so once its picture is here.
         if self.dark {
             session.tell(Told::Panel(false));
@@ -671,7 +676,7 @@ impl App {
             let hides = self.hides;
             return Task::batch([self.close_bar(), later(HIDDEN_FOR, Message::StillHidden(hides))]);
         }
-        if std::mem::take(&mut self.resume) { self.connect() } else { Task::none() }
+        if std::mem::take(&mut self.resume) { self.open(Pick::Usual, true) } else { Task::none() }
     }
 
     fn session(&mut self, event: session::Event) -> Task<Message> {

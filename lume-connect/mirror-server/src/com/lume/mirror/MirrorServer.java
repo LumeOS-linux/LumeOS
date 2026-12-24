@@ -28,6 +28,8 @@ import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -79,7 +81,7 @@ import javax.net.ssl.SSLSocketFactory;
  * Runs as the shell user (Shizuku through Lume Connect, or adb):
  *   CLASSPATH=lume-mirror-server.dex app_process / com.lume.mirror.MirrorServer \
  *       key=&lt;the PC's public key&gt; listen=0 [from=adb] | relay=&lt;ws url&gt; session=&lt;id&gt; \
- *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000 [wake=0] [host=&lt;base64&gt;]
+ *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000 [wake=0] [again=1] [host=&lt;base64&gt;]
  *
  * No secret is on that command line, nor on any other. Each side makes a P-256 key pair for the
  * session; ours is printed ("LUME_KEY="), and both public keys travel by the connection that
@@ -178,6 +180,7 @@ public final class MirrorServer {
         int maxFps = 60;
         int bitrate = 14_000_000;
         boolean wakes = true;
+        boolean isAgain = false;
         String host = "";
 
         for (String arg : args) {
@@ -195,6 +198,7 @@ public final class MirrorServer {
                 case "max_fps": maxFps = Integer.parseInt(v); break;
                 case "bitrate": bitrate = Integer.parseInt(v); break;
                 case "host": host = new String(Base64.getUrlDecoder().decode(v), StandardCharsets.UTF_8); break;
+                case "again": isAgain = "1".equals(v); break;
                 case "wake": wakes = !"0".equals(v); break;
                 default: break;
             }
@@ -225,7 +229,9 @@ public final class MirrorServer {
             synchronized (sLock) {
                 if (sMaxSize == 0) sMaxSize = maxSize;
             }
-            App.tell(relayUrl != null ? "relay" : link.way, host);
+            // The PC may not have heard that it was turned off here: it begins again by itself.
+            if (isAgain && App.wasOff()) App.isOff = true;
+            else App.tell(relayUrl != null ? "relay" : link.way, host);
             runVideo(link.video, maxFps, bitrate, relayUrl != null, wakes);
         } catch (Throwable t) {
             System.err.println("lume-mirror-server: " + t);
@@ -823,9 +829,22 @@ public final class MirrorServer {
             }
         };
 
+        /** There from when it was turned off here until the PC's person asks for it. */
+        private static final File mark =
+                new File(new File(String.valueOf(System.getenv("CLASSPATH"))).getParentFile(), "lume-mirror.off");
+
+        static boolean wasOff() {
+            return mark.exists();
+        }
+
         private static void off() {
             // Before anything that may take its time.
             Panel.end();
+            try {
+                new FileOutputStream(mark).close();
+            } catch (IOException e) {
+                System.err.println("lume-mirror-server: not kept that it is off: " + e);
+            }
             synchronized (sLock) {
                 isOff = true;
                 sLock.notifyAll();
@@ -835,6 +854,7 @@ public final class MirrorServer {
         }
 
         static void tell(String way, String host) {
+            mark.delete();
             Bundle said = new Bundle();
             said.putInt("v", 1);
             said.putBinder("binder", ours);
