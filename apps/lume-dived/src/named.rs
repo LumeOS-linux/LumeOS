@@ -74,7 +74,9 @@ pub(crate) struct Search {
     /// With exactly that name, and in which part.
     exact: Vec<(usize, Found)>,
     /// The same words with something else between them, see [`is_same`].
-    near: Vec<Found>,
+    near: Vec<(usize, Found)>,
+    /// `exact` has only what was `near`: the user is told the name and the folder of what opens.
+    promoted: bool,
     /// The name was written with a "_", a "-" or its ending, so whoever wrote it knows which one it is.
     spelled: bool,
     /// With a name like it. Never opens without a question.
@@ -99,11 +101,19 @@ impl Search {
     /// Once a search is over. The ones in a folder called `shown`, which Files shows and tells only by its name, then part by
     /// part, the last changed first.
     fn sort(&mut self, shown: &str) {
-        // One that is spelled out is that one. Of the words alone nobody knows what is between them, so all of them count. And
-        // what is only near is as good as the very name once everything was seen: until then it is asked about, wherever it is.
-        let near = std::mem::take(&mut self.near);
+        // One that is spelled out is that one. Of the words alone nobody knows what is between them, so all of them count.
+        let mut near = std::mem::take(&mut self.near);
+        if let ([(part, _)], true) = (near.as_mut_slice(), self.exact.is_empty()) {
+            // The only one opens. By the words alone, and in a folder that every user has, it does once those were seen: a large
+            // home is never seen whole, and would be asked about each time. One of a project, or another than was spelled out,
+            // waits for all of it: there may be more like it in what was not seen.
+            if self.spelled {
+                *part = REST;
+            }
+        }
+        self.promoted |= self.exact.is_empty() && !near.is_empty();
         if self.exact.is_empty() || !self.spelled {
-            self.exact.extend(near.into_iter().map(|found| (REST, found)));
+            self.exact.extend(near);
         }
         let shown = low(shown);
         let first = |f: &Found| shown.is_empty() || f.folder().file_name().is_none_or(|n| low(&n.to_string_lossy()) != shown);
@@ -293,7 +303,7 @@ impl NameAsked {
     pub(crate) fn other(&mut self, said: &str, now: Instant) -> Option<String> {
         let Other(request, last) = self.1.take()?;
         let waits = self.0.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) <= Self::LASTS);
-        (waits && picked(said, Some(last)) == Some(last)).then(|| {
+        (waits && picked(after_no(said).unwrap_or(said), Some(last)) == Some(last)).then(|| {
             self.0 = None;
             request
         })
@@ -307,7 +317,8 @@ impl NameAsked {
 
 /// Which one of a list a word says, from 0 on. "Um" is told apart in [`picked`].
 fn nth(word: &str) -> Option<usize> {
-    [["1", "one", "primeiro", "primeira"], ["2", "dois", "segundo", "segunda"], ["3", "tres", "terceiro", "terceira"]].iter().position(|names| names.contains(&word))
+    const NAMES: [&[&str]; 3] = [&["1", "primeiro", "primeira"], &["2", "dois", "segundo", "segunda"], &["3", "tres", "terceiro", "terceira"]];
+    NAMES.iter().position(|names| names.contains(&word))
 }
 
 const THINGS: [&str; 5] = ["menu", "programa", "program", "app", "aplicativo"];
@@ -327,10 +338,12 @@ fn words_of(said: &str) -> Vec<String> {
 /// is a new request. `thing` is the number of the menu or the program, where that is one of the list.
 fn picked(said: &str, thing: Option<usize>) -> Option<usize> {
     let words = words_of(said);
+    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !["por", "favor", "please"].contains(w)).collect();
     let (mut picks, mut one) = (Vec::new(), false);
-    for word in words.iter().map(String::as_str).filter(|w| !AROUND.contains(w)) {
-        if word == "um" {
-            one = true;
+    for (at, word) in words.iter().copied().enumerate().filter(|(_, w)| !AROUND.contains(w)) {
+        if ["um", "one"].contains(&word) {
+            // A number when it is alone or called one. In "abre um arquivo" and "um menu" it says nothing.
+            one |= words.len() == 1 || at > 0 && ["o", "opcao", "numero", "option", "number"].contains(&words[at - 1]);
         } else {
             picks.push(if THINGS.contains(&word) { thing? } else { nth(word)? });
         }
@@ -339,10 +352,31 @@ fn picked(said: &str, thing: Option<usize>) -> Option<usize> {
     match picks.as_slice() {
         _ if said.contains('?') => None,
         [pick] => Some(*pick),
-        // "Opção um", and in "um menu" it is no number.
         [] if one => Some(0),
         _ => None,
     }
+}
+
+/// Whether `said` chooses what is in the folder called `folder`, and does nothing else: "o de Downloads", "a da pasta Downloads".
+/// "Salva em Downloads" is a new request, and so is "abre a pasta Downloads", which is for the folder.
+fn says_folder(said: &str, folder: &str) -> bool {
+    const FROM: [&str; 13] = ["de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas", "in", "from", "of"];
+    const WITH: [&str; 4] = ["que", "esta", "ta", "one"];
+    let (words, folder) = (words_of(said), words_of(folder));
+    if folder.is_empty() || said.contains('?') {
+        return false;
+    }
+    (0..words.len()).filter(|at| words[*at..].starts_with(&folder)).any(|at| {
+        let rest: Vec<&str> = words[..at].iter().chain(&words[at + folder.len()..]).map(String::as_str).collect();
+        let has = |any: &[&str]| rest.iter().any(|w| any.contains(w));
+        rest.iter().all(|w| AROUND.contains(w) || FROM.contains(w) || WITH.contains(w)) && (!has(&["abre", "abra", "open"]) || has(&FROM))
+    })
+}
+
+/// What comes after a "não" that stands by itself: "não, o segundo" chooses the second, and "não o segundo" does not.
+fn after_no(said: &str) -> Option<&str> {
+    let (no, rest) = said.split_once([',', '.', ';', '!', '-', '—'])?;
+    ["nao", "no"].contains(&low(no).as_str()).then_some(rest)
 }
 
 /// Whether `said` has a no in it, and whether that is all: "nenhum dos dois" is, and "não, abre o Firefox" asks for something.
@@ -358,7 +392,9 @@ fn turned_down(said: &str) -> (bool, bool) {
     let is_no = |w: &&String| NO.contains(&w.as_str());
     let all = words.iter().all(|w| is_no(&w) || nth(w).is_some() || [&WITH_NO[..], &AROUND, &THINGS].iter().any(|of| of.contains(&w.as_str())));
     let any = words.iter().any(|w| is_no(&w));
-    (any || english, any && all || english)
+    // "Não, abre um arquivo" asks for another one.
+    let asks = after_no(said).map(words_of).is_some_and(|rest| rest.iter().any(|w| ["abre", "abra", "open"].contains(&w.as_str())) && !rest.iter().any(|w| is_no(&w)));
+    (any || english, any && all && !asks || english)
 }
 
 impl Waiting {
@@ -384,14 +420,20 @@ impl Waiting {
         if self.0.is_empty() {
             return Some(by_name(name, Wanted::Either));
         }
+        let chosen = |said: &str| {
+            let mut inside = self.0.iter().filter(|f| f.folder().file_name().is_some_and(|n| says_folder(said, &n.to_string_lossy())));
+            let by_folder = inside.next().filter(|_| inside.next().is_none());
+            by_folder.or_else(|| self.0.get(picked(said, None)?)).cloned().map(Request::This)
+        };
+        if let Some(other) = after_no(said).and_then(chosen) {
+            return Some(other);
+        }
         match turned_down(said) {
             (_, true) => return Some(Request::Nothing),
             (true, _) => return None,
             _ => {}
         }
-        let mut inside = self.0.iter().filter(|f| f.folder().file_name().is_some_and(|n| is_named(name, &n.to_string_lossy())));
-        let by_folder = inside.next().filter(|_| inside.next().is_none());
-        by_folder.or_else(|| self.0.get(picked(said, None)?)).cloned().map(Request::This)
+        chosen(said)
     }
 }
 
@@ -730,6 +772,10 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
 
 /// What is said of `found`, which opened: also that another one may be where nobody looked yet.
 fn opened(done: String, seen: &Search, found: &Found, home: &Path) -> Told {
+    if seen.promoted {
+        let rest = if seen.is_whole() { "." } else { "; não terminei de procurar no resto." };
+        return Told { user: format!("Abri {}, de {}{rest}", called(found), shown(&place(found, home))), model: done };
+    }
     if seen.is_whole() {
         return done.into();
     }
@@ -917,13 +963,13 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
         add(&|seen| {
             if exact {
                 // The very name of something that a link had shown by another one.
-                seen.near.retain(|f| f.path != found.path);
+                seen.near.retain(|(_, f)| f.path != found.path);
             }
-            let known = seen.exact.iter().map(|(_, f)| f).chain(&seen.near).chain(&seen.alike).any(|f| f.path == found.path);
+            let known = seen.exact.iter().chain(&seen.near).map(|(_, f)| f).chain(&seen.alike).any(|f| f.path == found.path);
             if fits && !known && exact && seen.exact.len() < MOST {
                 seen.exact.push((part, found.clone()));
             } else if fits && !known && near && seen.near.len() < MOST {
-                seen.near.push(found.clone());
+                seen.near.push((part, found.clone()));
             } else if fits && !known && !exact && !near && seen.alike.len() < MOST {
                 seen.alike.push(found.clone());
             }
@@ -1240,13 +1286,29 @@ mod tests {
         for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
             assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
         }
-        // One that is only near waits for all of it, for the very name may be in what nobody saw: it is asked about, however it was said.
-        for (spelled, whole, opens) in [(true, [true, false], false), (false, [true, false], false), (true, [false, false], false), (true, [true, true], true), (false, [true, true], true)] {
-            let mut seen = Search { near: vec![file.clone()], spelled, whole, ..Search::default() };
+        // One that is only near: spelled out it waits for all, for the very name may be in what nobody saw. By the words alone it
+        // opens with the common folders seen when it is in one of them, and the user reads which one it was.
+        for (spelled, part, whole, opens) in [
+            (true, COMMON, [true, false], false), (true, COMMON, [false, false], false), (true, COMMON, [true, true], true), (true, REST, [true, true], true),
+            (false, COMMON, [false, false], false), (false, REST, [false, true], false), (false, COMMON, [true, false], true), (false, REST, [true, false], false),
+            (false, COMMON, [true, true], true), (false, REST, [true, true], true),
+        ] {
+            let mut seen = Search { near: vec![(part, file.clone())], spelled, whole, ..Search::default() };
             seen.sort("");
-            let next = next("no-ta.txt", &seen, &home.0);
-            assert_eq!(matches!(next, Next::Open(_)), opens, "{spelled} {whole:?}: {next:?}");
+            let next = next("no ta.txt", &seen, &home.0);
+            assert_eq!(matches!(next, Next::Open(_)), opens, "{spelled} {part} {whole:?}: {next:?}");
             assert!(opens || matches!(&next, Next::Which(q, _) if q.contains("até agora") && q.contains("nota.txt em ~/Documents/a")), "{next:?}");
+            let told = opened("Abri nota.txt com Leitor.".into(), &seen, &file, &home.0);
+            let rest = if whole == [true, true] { "" } else { "; não terminei de procurar no resto" };
+            assert_eq!(told.user, format!("Abri nota.txt, de ~/Documents/a{rest}."));
+            assert!(!told.model.contains("Documents"), "{told:?}");
+        }
+        // two of them are asked about, however they were said and whatever was seen
+        let other = look(&home.put("Documents/b/no_ta.txt", b"x", 1)).unwrap();
+        for (spelled, whole) in [(false, [true, false]), (false, [true, true]), (true, [true, true])] {
+            let mut seen = Search { near: vec![(COMMON, file.clone()), (COMMON, other.clone())], spelled, whole, ..Search::default() };
+            seen.sort("");
+            assert!(matches!(next("no ta.txt", &seen, &home.0), Next::Which(q, _) if q.contains("Achei 2")), "{spelled} {whole:?}");
         }
     }
 
@@ -1291,6 +1353,20 @@ mod tests {
         let seen = look("alvo.txt", 25);
         assert_eq!((seen.exact.len(), seen.whole), (1, [true, false]), "found before the code was read");
         assert_eq!(look("so-aqui.txt", 1000).exact.len(), 1, "and the code is still looked into");
+        // the folders that every user has come before all of it, and are seen whole though the rest is cut short
+        let wanted = home.put("Documents/a/gastos_2025.xlsx", b"PK", 1);
+        for (said, opens) in [("gastos 2025", true), ("gastos-2025", false)] {
+            let mut seen = look(said, 25);
+            seen.sort("");
+            assert_eq!(seen.whole, [true, false]);
+            assert_eq!(matches!(next(said, &seen, &home.0), Next::Open(f) if f.path == wanted), opens, "{said}");
+        }
+        // the only one that was seen is of a project: it is asked about, with its folder
+        home.put("Zebra/conta_de_luz.pdf", b"%PDF", 1);
+        let mut seen = look("conta de luz", 25);
+        seen.sort("");
+        assert_eq!(seen.whole, [true, false]);
+        assert!(matches!(next("conta de luz", &seen, &home.0), Next::Which(q, _) if q.contains("conta_de_luz.pdf em ~/Zebra")));
     }
 
     #[test]
@@ -1378,13 +1454,19 @@ mod tests {
         assert!(question.contains("Achei 5") && at(1, "b") && at(2, "d") && at(3, "c") && !question.contains("Documents/a"), "{question}");
         // and the answer is one of these, by its number or its folder, once
         let answer = |said: &str| Waiting(shown.clone()).answer(said);
-        for (said, folder) in [("1", "b"), ("o segundo", "d"), ("a terceira", "c"), ("a da pasta d", "d"), ("b", "b"), ("um", "b"), ("opção um", "b"), ("o número um", "b"), ("abre o 2, por favor", "d"), ("o segundo arquivo", "d")] {
+        for (said, folder) in [("1", "b"), ("o segundo", "d"), ("a terceira", "c"), ("a da pasta d", "d"), ("b", "b"), ("um", "b"), ("opção um", "b"), ("o número um", "b"), ("abre o 2, por favor", "d"), ("o segundo arquivo", "d"),
+            ("um, por favor", "b"), ("o um", "b"), ("d", "d"), ("abre o da pasta d", "d"), ("o que está em d, por favor", "d"), ("não, o segundo", "d"), ("Não. A da pasta c", "c"),
+        ] {
             assert!(matches!(answer(said), Some(Request::This(f)) if f.path == home.0.join(format!("Documents/{folder}/nota.txt"))), "{said}");
         }
-        for said in ["4", "b ou d", "", "um ou dois", "o primeiro e o segundo", "abre o segundo vídeo da página", "não, abre o firefox", "não é a da pasta d, é outra coisa"] {
+        for said in ["4", "b ou d", "", "um ou dois", "o primeiro e o segundo", "abre o segundo vídeo da página", "não, abre o firefox", "não é a da pasta d, é outra coisa",
+            // "um" is an article here, and the folder is where something else goes
+            "abre um arquivo", "abre um", "uma pasta", "open one file", "baixa a nota e salva em d", "abre a pasta d", "apaga o da pasta d", "abre outro na pasta d",
+            "não, abre um arquivo", "o de d?",
+        ] {
             assert_eq!(answer(said), None, "{said}");
         }
-        for said in ["nenhum", "nenhum dos dois", "não quero o primeiro", "Não, obrigado.", "não é o 2", "nem um nem dois", "no", "cancela"] {
+        for said in ["nenhum", "nenhum dos dois", "não quero o primeiro", "Não, obrigado.", "não é o 2", "nem um nem dois", "no", "cancela", "não o segundo", "não, nenhum", "não, não abre"] {
             assert_eq!(answer(said), Some(Request::Nothing), "{said}");
         }
     }
@@ -1614,7 +1696,7 @@ mod tests {
                 ("o menu", true), ("2", true), ("o segundo", true), ("o programa.", true), ("um menu", true), ("um programa", true), ("É o menu!", true),
                 ("o menu, por favor", true), ("a opção 2", true), ("abre o menu", true), ("1", false), ("um", false), ("opção um", false), ("o menu ou o programa", false), ("nenhum dos dois", false), ("o primeiro", false),
                 // each is a new request, and opens nothing by itself
-                ("abre o menu Editar", false), ("não quero o menu", false), ("um menu bonito", false), ("o menu?", false),
+                ("abre o menu Editar", false), ("não, o menu", true), ("não quero o menu", false), ("um menu bonito", false), ("abre um arquivo", false), ("o menu?", false),
             ] {
                 let why = runtime.block_on(open(&shared, 0, either.clone())).unwrap_err();
                 assert!(why.user.contains("Qual abro? 1) ") && why.user.ends_with("; 2) o menu ou programa") && is_said_to_the_user(&why.user), "{why:?}");
