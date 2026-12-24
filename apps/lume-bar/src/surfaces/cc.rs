@@ -307,8 +307,6 @@ pub enum Msg {
     OpenIsland,
     /// Of the phone's routines.
     Routine(routines::Msg),
-    /// How far down the card is scrolled, where it does not fit the screen.
-    Scrolled(f32),
 }
 
 /// Snapshot of Control Center preferences read from `settings.json` on open
@@ -805,7 +803,6 @@ pub struct ControlCenter {
     dirty: DirtyKeys,
     persist_seq: u64,
     routines: routines::Routines,
-    scrolled: f32,
 }
 
 impl ControlCenter {
@@ -971,7 +968,6 @@ impl Surface for ControlCenter {
         self.volume_drag = None;
         self.edit_mode = false;
         self.grid_cursor = None;
-        self.scrolled = 0.0;
         self.cancel_edit_gestures();
         self.dirty = DirtyKeys::default();
         // Its own edits are ahead of the file until their write has ended.
@@ -1275,7 +1271,6 @@ impl Surface for ControlCenter {
             Msg::MediaPlayPause => send_media(media::Command::PlayPause),
             Msg::MediaNext => send_media(media::Command::Next),
             Msg::OpenIsland => cx.open_other("island"),
-            Msg::Scrolled(y) => self.scrolled = y,
             Msg::Routine(msg) => {
                 let (task, changed) = self.routines.update(msg, &cx.shared.sv.routines, &mut self.settings.routines);
                 if changed.saved {
@@ -1492,31 +1487,27 @@ impl ControlCenter {
 
         // Always keep `main_col` as layer 0 of the root stack so activating a
         // drag/resize gesture catcher never resets child widget state.
-        // On a screen too low for it, it scrolls inside (the new look's).
-        let main_col: Element<'a, Msg> = if kit::nevoa() {
-            lume_ui::scroll::thin(main_col).width(Length::Fill).on_scroll(|v| Msg::Scrolled(v.absolute_offset().y)).into()
-        } else {
-            main_col.into()
-        };
-        let mut root_layers: Vec<Element<'a, Msg>> = vec![main_col];
+        let mut root_layers: Vec<Element<'a, Msg>> = vec![main_col.into()];
         if self.drag.is_some() || self.resize.is_some() {
             let interaction = if self.resize.is_some() {
                 mouse::Interaction::ResizingHorizontally
             } else {
                 mouse::Interaction::Grabbing
             };
-            let down = self.scrolled;
             root_layers.push(
                 mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
                     .interaction(interaction)
-                    .on_move(move |p| Msg::GridMove(Point::new(p.x - CC_MARGIN, p.y - CC_MARGIN + down)))
+                    .on_move(|p| Msg::GridMove(Point::new(p.x - CC_MARGIN, p.y - CC_MARGIN)))
                     .on_release(Msg::GridRelease)
                     .on_exit(Msg::GestureExit)
                     .into(),
             );
         }
 
-        stack(root_layers).width(Length::Fill).into()
+        let root = stack(root_layers).width(Length::Fill);
+        // On a screen too low for it, it scrolls inside, and what follows a
+        // gesture with it (the new look's).
+        if kit::nevoa() { lume_ui::scroll::thin(root).width(Length::Fill).into() } else { root.into() }
     }
 
     /// Renders the 4-column free-layout tile grid directly from `slots`.

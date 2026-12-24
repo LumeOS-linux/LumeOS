@@ -85,8 +85,8 @@ impl Chosen {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Press(String),
-    /// What was asked with that number ended, well or not.
-    Done(String, u64, bool),
+    /// What was asked with that number ended.
+    Done(String, u64, ask::End),
     Rest(String, u64),
     Hide(String),
     Show(String),
@@ -127,20 +127,21 @@ impl Routines {
                         let n = self.asks.go(&key);
                         let (device, id) = (d.id.clone(), r.id.clone());
                         let task = cosmic::task::future(async move {
-                            let ok = ask::set(&device, &id, on).await.is_ok();
-                            told(Msg::Done(key, n, ok))
+                            let end = ask::set(&device, &id, on).await.into();
+                            told(Msg::Done(key, n, end))
                         });
                         return (task, Changed::default());
                     }
                     Press::Pair => {
+                        self.asks.forget(&key);
                         lume_shell_core::shell::open_settings("devices");
                         return (Task::none(), Changed { saved: false, away: true });
                     }
                     Press::Nothing => {}
                 }
             }
-            Msg::Done(key, n, ok) => {
-                if let Some(n) = self.asks.end(&key, n, ok) {
+            Msg::Done(key, n, end) => {
+                if let Some(n) = self.asks.end(&key, n, end) {
                     let rest = cosmic::task::future(async move {
                         tokio::time::sleep(ask::FAILED).await;
                         told(Msg::Rest(key, n))
@@ -347,7 +348,7 @@ mod tests {
         send(&mut routines, Msg::Press(key.clone()));
         send(&mut routines, Msg::Press(key.clone()));
         assert_eq!(routines.asks.get(&key), Some(words::Asked::Going));
-        send(&mut routines, Msg::Done(key.clone(), 1, false));
+        send(&mut routines, Msg::Done(key.clone(), 1, ask::End::Failed));
         assert_eq!(routines.asks.get(&key), Some(words::Asked::Failed));
         send(&mut routines, Msg::Rest(key.clone(), 2));
         assert_eq!(routines.asks.get(&key), None);

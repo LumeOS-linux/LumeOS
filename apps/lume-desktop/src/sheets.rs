@@ -395,7 +395,7 @@ pub fn parts(what: What, w: f64, h: f64, look: &Look, d: &Shown, lang: Lang) -> 
             }
         }
         What::Routines => {
-            if d.routines.is_empty() {
+            if d.no_routines {
                 s += &heading(t.routines());
                 s += &line(PAD, bot - high(Style::Callout), Style::Callout, 500, look.ink_2, t.no_routines, At::Start);
             }
@@ -720,7 +720,7 @@ mod tests {
             routines: {
                 let raw = include_str!("../../../crates/lume-routines/tests/state-s22.json");
                 let mut routines = crate::widgets::Routines::default();
-                routines.state.devices.extend(lume_routines::state::parse("s22", raw));
+                routines.state = Some(lume_routines::state::State { devices: lume_routines::state::parse("s22", raw).into_iter().collect() });
                 // Out of reach but for the first one, said in its longest.
                 let mut shown = routines.shown(false);
                 for r in shown.iter_mut().skip(1) {
@@ -728,6 +728,7 @@ mod tests {
                 }
                 shown
             },
+            no_routines: false,
             events: Vec::new(),
         }
     }

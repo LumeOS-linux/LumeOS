@@ -314,8 +314,8 @@ enum Message {
     System(widgets::Load),
     Batteries(widgets::Batteries),
     Routines(lume_routines::state::State),
-    /// What was asked of a routine ended (its number), well or not.
-    RoutineAsked(String, u64, bool),
+    /// What was asked of a routine ended (its number).
+    RoutineAsked(String, u64, lume_routines::ask::End),
     /// It said for long enough that it did not change.
     RoutineRest(String, u64),
     SettingsChanged,
@@ -1220,11 +1220,11 @@ impl Desktop {
                 Task::none()
             }
             Message::Routines(state) => {
-                self.routines.state = state;
+                self.routines.state = Some(state);
                 Task::none()
             }
-            Message::RoutineAsked(key, n, ok) => {
-                let Some(n) = self.routines.asks.end(&key, n, ok) else { return Task::none() };
+            Message::RoutineAsked(key, n, end) => {
+                let Some(n) = self.routines.asks.end(&key, n, end) else { return Task::none() };
                 cosmic::task::future(async move {
                     tokio::time::sleep(lume_routines::ask::FAILED).await;
                     Message::RoutineRest(key, n)
@@ -3230,16 +3230,19 @@ impl Desktop {
         let Some(routine) = self.routines.shown(*PT).into_iter().nth(n) else { return Task::none() };
         match routine.said.press {
             Press::Nothing => Task::none(),
-            Press::Pair => self.base_id(i).map_or_else(Task::none, |on| settings_task(on, "devices")),
+            Press::Pair => {
+                self.routines.asks.forget(&routine.key);
+                self.base_id(i).map_or_else(Task::none, |on| settings_task(on, "devices"))
+            }
             Press::Set(on) => {
                 let key = routine.key;
                 let n = self.routines.asks.go(&key);
                 cosmic::task::future(async move {
-                    let ok = match key.split_once('/') {
-                        Some((device, id)) => lume_routines::ask::set(device, id, on).await.is_ok(),
-                        None => false,
+                    let end = match key.split_once('/') {
+                        Some((device, id)) => lume_routines::ask::set(device, id, on).await.into(),
+                        None => lume_routines::ask::End::Failed,
                     };
-                    Message::RoutineAsked(key, n, ok)
+                    Message::RoutineAsked(key, n, end)
                 })
             }
         }

@@ -713,6 +713,8 @@ pub struct Shown {
     pub own: Option<Own>,
     pub devices: Vec<Cell>,
     pub routines: Vec<Routine>,
+    /// It is known that there is none.
+    pub no_routines: bool,
     pub events: Vec<Event>,
 }
 

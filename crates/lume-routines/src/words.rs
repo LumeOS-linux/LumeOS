@@ -52,6 +52,8 @@ pub fn name(r: &Routine, short: bool, pt: bool) -> String {
 pub enum Asked {
     Going,
     Failed,
+    /// Its device was never paired by the cable.
+    Unpaired,
 }
 
 /// The ink of what is said.
@@ -91,11 +93,15 @@ pub fn is_shown(d: &Device) -> bool {
 pub fn said(d: &Device, r: &Routine, asked: Option<Asked>, short: bool, pt: bool) -> Said {
     let t = |en: &'static str, br: &'static str| if pt { br } else { en };
     let away = |words, press| Said { words, tone: Tone::Plain, lit: false, press };
+    let unpaired = away(t("Connect the cable once", "Ligue o cabo uma vez"), Press::Pair);
     if d.why == Some(Why::NoPairKey) {
-        return away(t("Connect the cable once", "Ligue o cabo uma vez"), Press::Pair);
+        return unpaired;
     }
     if !d.reachable {
         return away(t("Out of reach", "Fora de alcance"), Press::Nothing);
+    }
+    if asked == Some(Asked::Unpaired) {
+        return unpaired;
     }
     match d.why {
         Some(Why::NoShizuku) => return away(t("Shizuku is off", "Shizuku desligado"), Press::Nothing),
@@ -123,7 +129,7 @@ pub fn said(d: &Device, r: &Routine, asked: Option<Asked>, short: bool, pt: bool
     match asked {
         Some(Asked::Going) => Said { words: t("Changing…", "Mudando…"), tone: Tone::Plain, press: Press::Nothing, ..now },
         Some(Asked::Failed) => Said { words: t("Didn\u{2019}t change", "Não mudou"), tone: Tone::Plain, ..now },
-        None => now,
+        Some(Asked::Unpaired) | None => now,
     }
 }
 
@@ -164,5 +170,7 @@ mod tests {
         assert_eq!((s.words, s.lit, s.press), ("Changing…", true, Press::Nothing));
         let s = said(&d, &d.routines[1], Some(Asked::Failed), true, false);
         assert_eq!((s.lit, s.press), (true, Press::Set(false)));
+        let s = said(&d, &d.routines[1], Some(Asked::Unpaired), true, false);
+        assert_eq!((s.words, s.lit, s.press), ("Connect the cable once", false, Press::Pair));
     }
 }
