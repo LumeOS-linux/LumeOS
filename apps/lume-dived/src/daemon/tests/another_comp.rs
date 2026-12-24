@@ -36,6 +36,7 @@ async fn the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs() {
         ("comp26", Some(NEEDS_UPDATE)),
         ("invalid request: unknown variant `dive_acquire`", Some(NEEDS_UPDATE)),
         ("refused: session locked", Some(NOT_ASKED)),
+        ("refused: not the installed lume-dived", Some(REPLACED)),
         ("ok", None),
     ] {
         for mode in ["act", "guide"] {
@@ -58,7 +59,7 @@ async fn the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs() {
     shared.lock().await.comp = LumeCompBackend::with_socket("/dev/null/nobody");
     assert_eq!(dispatch_request(ClientRequest::SetControl { on: true }, &shared).await.error.as_deref(), Some(NOT_ASKED));
     assert!(!shared.lock().await.config.enabled && saved(&file).get("enabled_for").is_none());
-    for words in [NEEDS_UPDATE, NOT_ASKED] {
+    for words in [NEEDS_UPDATE, NOT_ASKED, REPLACED] {
         assert!(!words.contains('_') && !words.contains("lume-comp"), "{words}");
     }
     assert!(NEEDS_UPDATE.contains("Update LumeOS") && NEEDS_UPDATE.contains("Turn on"));

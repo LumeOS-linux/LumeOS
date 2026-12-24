@@ -2023,6 +2023,8 @@ const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa uma ve
 const NEEDS_UPDATE: &str = "The Dive is off: this session still runs an older LumeOS. Update LumeOS, sign out and sign in again. Then just click Turn on.";
 /// Nobody knows what lume-comp can do.
 const NOT_ASKED: &str = "The Dive is still off: it could not ask LumeOS what this session can do. Try again in a few seconds.";
+/// The program of the Dive that runs is not the installed one, as after an update: lume-comp answers only to that one.
+const REPLACED: &str = "The Dive is still off: it was updated and still runs from before that. Restart the computer, and then click Turn on.";
 /// lume-comp can do it all, and did not begin to listen for Esc twice once it was told that the Dive is on.
 const NOT_LISTENING: &str = "The Dive is still off: LumeOS did not begin to listen for Esc twice, which stops it. Click Turn on to try again.";
 /// The Dive was on, and lume-comp has it as off.
@@ -2726,7 +2728,10 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
             // One that a click before this one has just told may have begun this very moment.
             Ok(Serves::Listens) if !st.coming_on => {}
             Ok(Serves::TooOld) => return stays_off(&mut st, NEEDS_UPDATE, None),
-            Err(err) => return stays_off(&mut st, NOT_ASKED, Some(&err)),
+            Err(err) => {
+                let why = if err.to_string() == "refused: not the installed lume-dived" { REPLACED } else { NOT_ASKED };
+                return stays_off(&mut st, why, Some(&err));
+            }
             Ok(Serves::Listens | Serves::Off) => {
                 // It begins to listen once the file says on, and the Dive is on only after that: nothing acts, and nobody
                 // reads that it is on, while Esc twice would stop nothing.
