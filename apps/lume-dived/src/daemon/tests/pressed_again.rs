@@ -172,10 +172,13 @@ async fn what_may_send_is_pressed_once_on_every_page() {
 async fn what_buys_is_pressed_once_and_only_for_who_asked() {
     let page = |title| (title, vec![("button", "Comprar", 200.0, 300.0)]);
     APP.set("firefox");
+    // it can be asked which site it is, and nobody is at the HUD
+    ADDRESS.set(Some(SHOP));
     for (name, prompt, times, why) in [("both-asked", "compra o livro", 1, "parecia repetir"), ("both-not-asked", "vê o livro", 0, "isso faz uma compra")] {
         let (pressed, said) = clicks(name, prompt, vec![page("Livro"), page("Livro, 2")], &[target("Comprar"), target("Comprar")]).await;
         assert_eq!((pressed.len(), said.contains(why)), (times, true), "{name}: {said}");
     }
+    ADDRESS.set(None);
     APP.set(RULED);
 }
 
