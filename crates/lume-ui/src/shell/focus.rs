@@ -11,6 +11,7 @@ use cosmic::Element;
 use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::operation::Focusable;
+use cosmic::iced::advanced::widget::operation::focusable::unfocus;
 use cosmic::iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, mouse, overlay, renderer};
 use cosmic::iced::border::Radius;
@@ -110,6 +111,13 @@ fn drawn(of: Rectangle, radius: Radius, out: f32, inside: bool, seen: &Rectangle
     }
     let [a, b, c, d]: [f32; 4] = radius.into();
     Drawn { bounds: round, radius: [a + out, b + out, c + out, d + out].into(), inside: false }
+}
+
+/// Takes the keyboard from what has it, for a menu that opens: its rows are
+/// next, by an arrow or Tab, and the button that opened it has no ring beside
+/// theirs. In `hoje`, whose menus take no arrows, it does nothing.
+pub fn let_go<T: Send + 'static>() -> cosmic::iced::Task<T> {
+    if tokens::now().nevoa() { cosmic::iced::runtime::task::widget(unfocus()) } else { cosmic::iced::Task::none() }
 }
 
 /// Whether something has the keyboard.

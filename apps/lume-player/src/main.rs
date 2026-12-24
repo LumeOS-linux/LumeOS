@@ -714,10 +714,13 @@ impl App {
             Message::ToggleFullscreen => return self.set_fullscreen(!self.fullscreen),
             Message::Menu(menu) => {
                 self.menu = if self.menu == menu { None } else { menu };
-                if self.menu.is_some() {
+                let let_go = if self.menu.is_some() {
                     self.preview.exit();
-                }
-                return Task::batch([self.show_controls(), nevoa::show_chosen(self)]);
+                    lume_ui::shell::focus::let_go()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([self.show_controls(), let_go, nevoa::show_chosen(self)]);
             }
             Message::PointerEntered => return self.show_controls(),
             Message::PointerMoved(x) => {

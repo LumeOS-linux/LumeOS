@@ -229,12 +229,18 @@ impl Window {
 
     /// The bar's, by its sign: the one of Apple's font, or what stands for it where there is no such font.
     fn press_sign(&mut self, sign: lume_ui::symbol::Symbol) {
+        let at = self.sign(sign);
+        self.click(at);
+    }
+
+    /// Where the bar has `sign`.
+    fn sign(&mut self, sign: lume_ui::symbol::Symbol) -> Point {
         let mut words = Words::default();
         self.with(|ui, renderer| ui.operate(renderer, &mut words));
         let sign = [sign.char().to_string(), lume_ui::symbol::fallback_glyph(sign).to_owned()];
         let drawn = sign.iter().find(|sign| words.0.iter().any(|(said, _)| said == *sign));
         let drawn = drawn.unwrap_or_else(|| panic!("none of {sign:?} is there"));
-        self.press(drawn);
+        self.place(drawn)
     }
 
     fn types(&mut self, letter: &str) {
@@ -297,6 +303,29 @@ fn what_is_typed_after_the_menu_goes_is_in_the_text() {
     window.rests();
     window.types("b");
     assert_eq!(window.typed(), "ab");
+}
+
+/// The menu opened by Tab and Enter: the arrow goes to a row, and the button
+/// has the keyboard no more ([`Words`] stands no two).
+#[test]
+fn an_arrow_takes_the_keyboard_from_the_button_to_its_menu() {
+    if !lume_ui::tokens::now().nevoa() {
+        return;
+    }
+    let mut window = Window::new("menu-keys");
+    let more = window.sign(sym::ELLIPSIS);
+    let on_it = (0..60).any(|_| {
+        window.tab();
+        window.keyboard().is_some_and(|on| on.contains(more))
+    });
+    assert!(on_it, "Tab never came to the button");
+    window.key(Key::Named(Named::Enter), None);
+    window.rests();
+    assert!(window.app.menu);
+    window.key(Key::Named(Named::ArrowDown), None);
+    let row = window.keyboard().expect("a row has the keyboard");
+    assert!(!row.contains(more), "{row:?}");
+    assert_eq!(window.typed(), "a");
 }
 
 /// A click on what is no button, and one that only moves the window.

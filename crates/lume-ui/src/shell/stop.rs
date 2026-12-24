@@ -62,7 +62,7 @@ pub fn stop<'a, M: 'a>(places: impl Into<Element<'a, M>>, p: &Palette) -> Elemen
 }
 
 /// The same, of what is open over the rest: with the keyboard on none of its
-/// places an arrow, Home or End brings it to one, the chosen or an end.
+/// places an arrow, Home, End or Tab brings it to one, the chosen or an end.
 pub(crate) fn open<'a, M: 'a>(places: impl Into<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
     let role = if p.nevoa { Role::Stop(Along::Rows) } else { Role::Nothing };
     Element::new(Held { content: places.into(), role, open: true })
@@ -316,6 +316,9 @@ fn aimed(key: &Key, along: Along, at: usize, count: usize) -> Option<usize> {
 /// Where `key` comes in to `count` places, one of them maybe `chosen`; None: it
 /// is not one of these.
 fn entered(key: &Key, along: Along, chosen: Option<usize>, count: usize) -> Option<usize> {
+    if matches!(key, Key::Named(Named::Tab)) {
+        return (count > 0).then(|| chosen.unwrap_or(0));
+    }
     let to = aimed(key, along, 0, count)?;
     let last = count - 1;
     Some(match key {
@@ -1002,6 +1005,30 @@ mod tests {
         // One that is not told to leaves them to who is under it.
         let mut bench = Bench::new(menu::menu(lines(None), look()).into(), 600.0);
         assert!(!bench.key(Named::ArrowDown).1);
+    }
+
+    /// Opened by the keyboard, from its button: one of them has it, not both,
+    /// and Enter is the row's.
+    #[test]
+    fn a_menu_opened_from_a_button_has_the_keyboard_alone() {
+        use cosmic::iced::advanced::widget::operation::focusable::unfocus;
+
+        use crate::shell::menu;
+        for (key, want) in [(Named::ArrowDown, 10), (Named::ArrowUp, 12), (Named::Tab, 10)] {
+            let lines = (10..13).map(|i| menu::item("Line", i).into()).collect();
+            let menu = menu::menu(lines, look()).keys();
+            let window = cosmic::iced::widget::Stack::with_children(vec![press("More"), menu.into()]);
+            let mut bench = Bench::new(window.into(), 600.0);
+            bench.tab(false);
+            assert_eq!(bench.at().0, Some(0), "the button");
+            // What the program does as the menu opens (`focus::let_go`).
+            bench.operate(&mut unfocus::<()>());
+            assert!(bench.key(key).1, "{key:?}: it stops there");
+            let mut told = Where(Vec::new());
+            bench.operate(&mut told);
+            assert_eq!(told.0.iter().filter(|on| **on).count(), 1, "{key:?}: {:?}", told.0);
+            assert_eq!(bench.key(Named::Enter).0, vec![want], "{key:?}");
+        }
     }
 
     #[test]
