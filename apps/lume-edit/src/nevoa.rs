@@ -607,8 +607,6 @@ mod tests {
         }
     }
 
-    /// From wide to narrow each thing goes in its turn, and what the bar has is
-    /// never wider than the page.
     #[test]
     fn what_has_no_room_leaves_the_footer_from_its_end() {
         let labels = [60.0, 35.0, 12.0];
@@ -623,6 +621,8 @@ mod tests {
         assert_eq!(footer_fits(0.0, 90.0, labels), 0);
     }
 
+    /// From wide to narrow each thing goes in its turn, and what the bar has is
+    /// never wider than the page.
     #[test]
     fn what_has_no_room_leaves_the_bar_in_its_turn() {
         if !tokens::now().nevoa() {
