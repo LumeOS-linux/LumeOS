@@ -44,6 +44,7 @@
 //! is changed here is written back there (`prefs`).
 
 mod bare;
+mod devices;
 mod entry;
 mod files;
 mod glass;
