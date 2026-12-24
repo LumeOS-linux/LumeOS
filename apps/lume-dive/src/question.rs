@@ -195,13 +195,14 @@ fn button<'a, Msg: Clone + 'static>(label: &'a str, fill: Color, alpha: f32, go:
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use lume_dive_core::question::{Does, FILE_NAME_MAX, InApp, NAME_MAX};
+    use lume_dive_core::question::{Does, FILE_NAME_MAX, InApp, NAME_MAX, Nameless, Place};
 
     pub(crate) fn question(id: u64) -> Question {
         Question {
             id,
             does: Does::Press,
             what: "Excluir conta".into(),
+            nameless: None,
             inside: String::new(),
             near: String::new(),
             dialog: false,
@@ -292,6 +293,10 @@ pub(crate) mod tests {
         let closes = Asked::new(Question { does: Does::Close, what: "W".repeat(60), loses: true, site: Vec::new(), ..question(1) });
         let line = drawn(&closes.question.line());
         assert!(line.width <= room && closes.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
+        let nameless = Some(Nameless { program: "W".repeat(60), private: false, place: Some(Place::Minimized) });
+        let untitled = Asked::new(Question { does: Does::Close, what: String::new(), nameless, loses: true, site: Vec::new(), ..question(1) });
+        let line = drawn(&untitled.question.line());
+        assert!(line.width <= room && untitled.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
         let long = Asked::new(Question { what: "W".repeat(NAME_MAX), site: vec![bank.clone(), bank], ..question(1) });
         let size = crate::panel::size(false, long.height());
         assert!(size.height >= crate::panel::TOP + crate::PILL_H + 8.0 + long.height());

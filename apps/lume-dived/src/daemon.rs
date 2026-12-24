@@ -4533,6 +4533,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (confirm::CHANGED, "a tela mudou depois do seu sim"),
     (confirm::MENU_CLOSED, "o menu fechou enquanto o Dive perguntava"),
     (confirm::WINDOW_GONE, "a janela não está mais aberta"),
+    (confirm::TWINS, "há duas janelas iguais, e não dá para dizer qual delas fecharia"),
     ("lume-comp refused the input: refused: session locked", "a tela está bloqueada"),
     ("lume-comp refused the scroll: refused: session locked", "a tela está bloqueada"),
     ("lume-comp input batch rejected: refused: session locked", "a tela está bloqueada"),
