@@ -1002,7 +1002,12 @@ impl Page {
 
     /// Whether the new look says that this computer knows no earbuds: there is nothing to find or to bring.
     fn no_buds(&self) -> bool {
-        nevoa() && !self.buds.connected && self.buds.mac.is_empty()
+        nevoa() && self.buds.read && !self.buds.connected && self.buds.mac.is_empty()
+    }
+
+    /// Whether they may be looked for and brought: not before it is known that there are some.
+    fn buds_known(&self) -> bool {
+        !nevoa() || self.buds.read && !self.no_buds()
     }
 
     fn may_pair(&self) -> bool {
@@ -1036,6 +1041,8 @@ impl Page {
                 String::new()
             };
             format!("Connected on {}{bat}", self.buds.where_at)
+        } else if nevoa() && !self.buds.read {
+            "Checking…".to_string()
         } else if self.no_buds() {
             "No earbuds paired with this computer".to_string()
         } else {
@@ -1061,10 +1068,10 @@ impl Page {
             .spacing(2)
             .width(Length::Fill)
             .into(),
-            small_button(locate_label, (!self.buds.locating && !self.no_buds()).then_some(Msg::BudsLocate), look),
+            small_button(locate_label, (!self.buds.locating && self.buds_known()).then_some(Msg::BudsLocate), look),
             text_button(bring_label)
                 .filled()
-                .view((!self.buds.bringing && !self.no_buds()).then_some(Msg::BudsBringHere), look),
+                .view((!self.buds.bringing && self.buds_known()).then_some(Msg::BudsBringHere), look),
         ])
         .spacing(8)
         .align_y(Alignment::Center)
@@ -2592,9 +2599,15 @@ mod tests {
             page_scroll: Default::default(),
         };
         let (mut page, _reads) = Page::new(&ctx);
-        for (mac, connected, none) in [("", false, true), ("AA:BB:CC:DD:EE:FF", false, false), ("AA:BB:CC:DD:EE:FF", true, false)] {
-            page.buds = buds::State { mac: mac.into(), connected, ..Default::default() };
-            assert_eq!(page.no_buds(), nevoa() && none, "{mac:?} {connected}");
+        for (read, mac, connected, none, known) in [
+            (false, "", false, false, false),
+            (true, "", false, true, false),
+            (true, "AA:BB:CC:DD:EE:FF", false, false, true),
+            (true, "AA:BB:CC:DD:EE:FF", true, false, true),
+        ] {
+            page.buds = buds::State { read, mac: mac.into(), connected, ..Default::default() };
+            assert_eq!(page.no_buds(), nevoa() && none, "{read} {mac:?} {connected}");
+            assert_eq!(page.buds_known(), !nevoa() || known, "{read} {mac:?} {connected}");
         }
     }
 

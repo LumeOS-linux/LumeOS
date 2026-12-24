@@ -26,6 +26,8 @@ use crate::shell;
 /// State of the Galaxy Buds 3 Pro (`Buds.qml`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
+    /// BlueZ said which earbuds there are. Until then no `mac` means nothing.
+    pub read: bool,
     pub mac: String,
     pub name: String,
     pub connected: bool,
@@ -66,6 +68,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            read: false,
             mac: String::new(),
             name: String::new(),
             connected: false,
@@ -103,6 +106,8 @@ enum Cmd {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct BluezInfo {
+    /// It answered. A failure is no answer.
+    read: bool,
     mac: String,
     name: String,
     connected: bool,
@@ -289,7 +294,7 @@ async fn read_bluez_buds(conn: &zbus::Connection) -> BluezInfo {
         .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No));
     let Ok(builder) = proxy else { return BluezInfo::default() };
     let Ok(om) = builder.build().await else { return BluezInfo::default() };
-    let objects = om.get_managed_objects().await.unwrap_or_default();
+    let Ok(objects) = om.get_managed_objects().await else { return BluezInfo::default() };
     for ifaces in objects.values() {
         let ifaces: HashMap<&str, &HashMap<String, OwnedValue>> =
             ifaces.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -299,13 +304,14 @@ async fn read_bluez_buds(conn: &zbus::Connection) -> BluezInfo {
             .unwrap_or_else(|| crate::dbus::s(d, "Name"));
         if is_buds_3_pro(&name) {
             return BluezInfo {
+                read: true,
                 mac: crate::dbus::s(d, "Address"),
                 name,
                 connected: crate::dbus::b(d, "Connected"),
             };
         }
     }
-    BluezInfo::default()
+    BluezInfo { read: true, ..BluezInfo::default() }
 }
 
 async fn bluez_watcher(tx: mpsc::UnboundedSender<BluezInfo>) {
@@ -690,6 +696,7 @@ async fn run_service(
             Some(info) = bz_rx.recv() => {
                 let was_connected = state.connected;
                 let mac_changed = state.mac != info.mac;
+                state.read = info.read;
                 state.mac = info.mac;
                 state.name = info.name;
                 state.connected = info.connected;
@@ -1082,6 +1089,7 @@ mod tests {
         });
 
         let connected = BluezInfo {
+            read: true,
             mac: "AA:BB:CC:DD:EE:01".into(),
             name: "Galaxy Buds3 Pro".into(),
             connected: true,
@@ -1194,6 +1202,7 @@ mod tests {
 
         bz_tx
             .send(BluezInfo {
+                read: true,
                 mac: "AA:BB:CC:DD:EE:02".into(),
                 name: "Galaxy Buds3 Pro".into(),
                 connected: true,
@@ -1283,6 +1292,7 @@ mod tests {
 
         bz_tx
             .send(BluezInfo {
+                read: true,
                 mac: "AA:BB:CC:DD:EE:03".into(),
                 name: "Galaxy Buds3 Pro".into(),
                 connected: true,
