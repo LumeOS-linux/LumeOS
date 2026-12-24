@@ -6274,7 +6274,8 @@ pub(crate) mod tests {
         }
 
         async fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
-            let mut st = SharedState::new(DiveConfig::default(), tokio::sync::broadcast::channel(16).0);
+            // Turned on from the beginning: the switch that ends a request goes by what it begins with.
+            let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, tokio::sync::broadcast::channel(16).0);
             st.comp = LumeCompBackend::with_socket(socket);
             st.scene_client = SceneClient::on_bus(&format!("unix:path={}", socket.with_file_name("bus").display())).await;
             st.status.mode = DiveMode::Act;
