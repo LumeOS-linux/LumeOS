@@ -16,6 +16,7 @@ use lume_settings_core::clipboard::Copied;
 use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
+use lume_settings_core::pair_key;
 use lume_shell_core::buds;
 use lume_ui::shell::focus;
 use lume_ui::shell::label::{Kind as Tone, label as tag};
@@ -24,7 +25,7 @@ use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::Style;
 use lume_ui::tokens;
 
-use super::Ctx;
+use super::{Ctx, device_key};
 use crate::demo::Drawn;
 use crate::look::{Look, mix};
 use crate::widgets::{
@@ -85,6 +86,8 @@ enum Pairing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
     PairDevice,
+    /// A device gets its own key over the cable ([`device_key`]).
+    DeviceKey,
     AddFolder,
 }
 
@@ -120,6 +123,7 @@ pub struct Page {
     /// The window has its private title (`private_title`): until then the pairing dialog is
     /// drawn without its code.
     pub secret_allowed: bool,
+    exchange: Option<device_key::Exchange>,
     modal_born: Option<Instant>,
     modal_closing: Option<Instant>,
 
@@ -181,6 +185,9 @@ pub enum Msg {
     SetRateLimit(f32),
 
     // Modals
+    OpenKeyModal(String),
+    Key(device_key::Msg),
+    KeyTick,
     OpenPairModal,
     OpenAddFolderModal,
     CloseModal,
@@ -289,6 +296,7 @@ impl Page {
             token_gen: 0,
             modal: None,
             secret_allowed: false,
+            exchange: None,
             modal_born: None,
             modal_closing: None,
             folder_label: String::new(),
@@ -308,6 +316,9 @@ impl Page {
     }
 
     pub fn left(&mut self) {
+        if let Some(exchange) = self.exchange.take().filter(|_| self.modal == Some(ModalKind::DeviceKey)) {
+            exchange.left();
+        }
         self.close_modal_immediately();
         buds::set_watching(false);
     }
@@ -329,6 +340,9 @@ impl Page {
         match self.modal? {
             ModalKind::PairDevice => Some(self.pair_modal(look)),
             ModalKind::AddFolder => Some(self.add_folder_modal(look)),
+            ModalKind::DeviceKey => {
+                self.exchange.as_ref().map(|x| x.view(self.modal_progress(), look).map(Msg::Key))
+            }
         }
     }
 
@@ -371,6 +385,30 @@ impl Page {
         self.modal = None;
         self.modal_born = None;
         self.modal_closing = None;
+    }
+
+    fn key(&mut self, msg: device_key::Msg, ctx: &Ctx) -> Task<Msg> {
+        // One that goes away is still drawn, and does nothing more.
+        let is_there = self.modal == Some(ModalKind::DeviceKey) && self.modal_closing.is_none();
+        let Some(exchange) = self.exchange.as_mut().filter(|_| is_there) else {
+            // Started for a sheet that is gone.
+            return match (msg, self.exchange.as_ref()) {
+                (device_key::Msg::Started(_, Ok(answer)), Some(exchange))
+                    if lume_settings_core::pair_key::started(&answer).is_none() =>
+                {
+                    device_key::take_back(exchange.device()).map(Msg::Key)
+                }
+                _ => Task::none(),
+            };
+        };
+        let (task, after) = exchange.update(msg);
+        let task = task.map(Msg::Key);
+        if after == device_key::After::Stays {
+            return task;
+        }
+        self.begin_modal_close();
+        // The device's row says how it stands now.
+        Task::batch([task, read_snapshot_task(ctx.store.clone())])
     }
 
     fn modal_animating(&self) -> bool {
@@ -735,9 +773,21 @@ impl Page {
                 self.folder_mode_idx = 0;
                 self.open_modal(ModalKind::AddFolder);
             }
+            // Esc: while the key is being kept it does nothing.
+            Msg::CloseModal if self.modal == Some(ModalKind::DeviceKey) => {
+                return self.key(device_key::Msg::Leave, ctx);
+            }
             Msg::CloseModal => {
                 self.begin_modal_close();
             }
+            Msg::OpenKeyModal(id) => {
+                if let Some(dev) = self.connect.devices.iter().find(|dev| dev.id == id) {
+                    self.exchange = Some(device_key::Exchange::new(dev));
+                    self.open_modal(ModalKind::DeviceKey);
+                }
+            }
+            Msg::Key(msg) => return self.key(msg, ctx),
+            Msg::KeyTick => {}
             Msg::ModalTick => {
                 if let Some(at) = self.modal_closing
                     && at.elapsed().as_secs_f32() * 1000.0 >= MODAL_OUT_MS
@@ -828,6 +878,9 @@ impl Page {
         if self.modal_animating() {
             // One step per frame drawn, none when the window is not.
             subs.push(cosmic::iced::window::frames().map(|_| Msg::ModalTick));
+        }
+        if self.modal == Some(ModalKind::DeviceKey) && self.exchange.as_ref().is_some_and(device_key::Exchange::counts) {
+            subs.push(cosmic::iced::time::every(Duration::from_millis(500)).map(|_| Msg::KeyTick));
         }
         Subscription::batch(subs)
     }
@@ -1296,9 +1349,15 @@ impl Page {
     pub(crate) fn stage(&mut self, which: &str) {
         self.modal = match which {
             "pasta" => Some(ModalKind::AddFolder),
+            w if w.starts_with("chave") => Some(ModalKind::DeviceKey),
             w if w.starts_with("parear") => Some(ModalKind::PairDevice),
             _ => None,
         };
+        #[cfg(test)]
+        if let Some(step) = which.strip_prefix("chave-") {
+            let (kind, step) = step.strip_prefix("tablet-").map_or(("phone", step), |step| ("tablet", step));
+            self.exchange = Some(device_key::Exchange::at(kind, step));
+        }
         self.connect.pairing_pin = "123 456".into();
         self.secret_allowed = true;
         // Of no computer: there is no token here, only that there would be one.
@@ -1645,6 +1704,17 @@ fn state_of(dev: &PeerDevice) -> String {
     parts.join(" · ")
 }
 
+/// How `dev` stands with its key. Seen as long as there is something to do about it.
+fn security_row<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Option<Element<'a, Msg>> {
+    let (words, button) = pair_key::row(dev.key?, &dev.kind);
+    let does = match button {
+        Some(label) => small_button(label, Some(Msg::OpenKeyModal(dev.id.clone())), look),
+        None if expanded => about("Secured".into(), look),
+        None => return None,
+    };
+    Some(row("Security", Some(words.into()), does, look))
+}
+
 fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<'a, Msg> {
     let dot_c = if dev.online { look.palette.success } else { look.fg_subtle };
     let badge = if dev.online {
@@ -1724,6 +1794,7 @@ fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<
     let mut col = widget::column::with_capacity(4).spacing(10).width(Length::Fill).push(head).push(actions);
     if nevoa() {
         let mut rows = vec![padded(col, 6.0)];
+        rows.extend(security_row(dev, expanded, look));
         if expanded {
             rows.extend(settings());
         }
@@ -2538,6 +2609,7 @@ mod tests {
             clip_sync: true,
             notif_mirror: true,
             radios: false,
+            key: None,
         };
         assert_eq!(state_of(&dev), "Battery 64% ⚡ · 5G");
         dev.online = false;

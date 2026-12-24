@@ -5,6 +5,7 @@
 //! Uses only `std` + `serde_json` + `libc` (zero extra crate dependencies).
 
 use crate::clipboard::{Copied, CopyError};
+use crate::pair_key::{self, Key};
 use crate::store::Store;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -33,6 +34,8 @@ pub struct PeerDevice {
     pub clip_sync: bool,
     pub notif_mirror: bool,
     pub radios: bool,
+    /// Of a phone or a tablet, where Lume Connect knows of keys.
+    pub key: Option<Key>,
 }
 
 /// lumed's own, when `LUME_DIRECT_BIND` says nothing.
@@ -462,7 +465,18 @@ fn read_env_var(path: &PathBuf, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn lumed_rpc(req: &Value, timeout: Duration) -> Result<Value, String> {
+fn is_android(peer: &Value) -> bool {
+    peer.get("role").and_then(Value::as_str) == Some("android")
+}
+
+/// Says it and goes: nobody hears what is answered.
+pub(crate) fn lumed_tell(req: &Value) {
+    let Ok(mut stream) = UnixStream::connect(lume_socket_path()) else { return };
+    let _ = stream.set_write_timeout(Some(LUMED_TIMEOUT));
+    let _ = writeln!(stream, "{req}");
+}
+
+pub(crate) fn lumed_rpc(req: &Value, timeout: Duration) -> Result<Value, String> {
     let sock = lume_socket_path();
     let mut stream = UnixStream::connect(&sock)
         .map_err(|e| format!("{NO_SOCKET}{}: {e}", sock.display()))?;
@@ -534,7 +548,10 @@ fn read_lume_connect(store: &Store) -> LumeConnectState {
             .unwrap_or("");
         if let Some(arr) = data.get("online").and_then(Value::as_array) {
             for peer in arr {
-                if let Some(dev) = parse_peer_device(peer, local_id, relay_connected) {
+                if let Some(mut dev) = parse_peer_device(peer, local_id, relay_connected) {
+                    if is_android(peer) {
+                        dev.key = pair_key::key(&data, &dev.id);
+                    }
                     devices.push(dev);
                 }
             }
@@ -619,6 +636,7 @@ fn parse_peer_device(peer: &Value, local_id: &str, relay_connected: bool) -> Opt
         clip_sync,
         notif_mirror,
         radios,
+        key: None,
     })
 }
 
