@@ -11114,6 +11114,20 @@ pub(crate) mod tests {
             let mut st = shared.lock().await;
             assert!(st.sent() > 0 && st.guard(Actor::Agent).was_not_turned_down(), "{id}");
         }
+        // the right button too: its menu may open late, and where the mouse of the user is by then, so nothing is chosen in it
+        for (id, why) in [("unsure", UNCONFIRMED), ("unsure-zero", UNCONFIRMED), ("unsure-hand", TAKEN_UNCONFIRMED)] {
+            let nexts = [json!({ "type": "click", "x": 110, "y": 120 }), json!({ "type": "key", "key": "Down" }), json!({ "type": "key", "key": "Return" })];
+            for (i, next) in nexts.into_iter().enumerate() {
+                let (sock, seen) = fake_comp_showing(&format!("{id}-right-{i}"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+                let shared = acting(&sock);
+                shared.lock().await.looked = Some(id.into());
+                let right = json!({ "type": "click", "x": 100, "y": 100, "button": "right" });
+                let report = as_task(&shared, crate::actions::run_steps(&shared, &[right, next], None, Some("global"), Actor::Agent, None)).await;
+                assert_eq!((report.error.as_deref(), &report.fates[..], inputs(&seen)), (Some(why), &[Fate::Unknown][..], 1), "{id}, {i}: {report:?}");
+                assert_eq!(sent(&seen)[0]["ops"][0]["button"], "right", "{id}, {i}");
+                assert!(report.done.is_empty(), "{id}, {i}");
+            }
+        }
         // the lease is good for what comes next
         for (id, why) in [("unsure", UNCONFIRMED), ("unsure-new", NEW)] {
             let (sock, seen) = fake_comp_showing(&format!("{id}-lease"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
