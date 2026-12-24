@@ -5,6 +5,8 @@ set -euo pipefail
 # SDDM takes an exit 1 for a wrong password and does not bring the login back: nothing here, nor
 # lume-comp, which runs as a child at the end, may end the session with it.
 trap '_rc=$?; [[ $_rc != 1 ]] || _rc=70; exit "$_rc"' EXIT
+# HUP is signal 1, and ended by it, it is told the same.
+trap 'exit 129' HUP
 
 export PATH="$HOME/.local/bin:$PATH"
 if [[ -z "${LUMEOS_SCRIPTS_DIR:-}" && ! -d "$HOME/.local/share/lumeos/scripts" ]]; then
@@ -851,6 +853,8 @@ SETPRIV="$(command -v setpriv 2>/dev/null || true)"
 # lume-comp is a child for the EXIT trap to see how it ended. Told to stop, this script tells it; gone
 # without a word, the kernel does. env gives it back INT and QUIT, which bash has a program in the
 # background ignore: every app would inherit that, and Ctrl+C be lost in them.
+# In braces, bash has read it all before lume-comp starts: an update may write over this file meanwhile.
+{
 _comp='' _told=''
 _stop() { _told=1; [[ -z "$_comp" ]] || kill -TERM "$_comp" 2>/dev/null || true; }
 trap _stop TERM HUP INT
@@ -870,3 +874,4 @@ while :; do
     [[ -n "$_told" ]] || break
 done
 exit "$_rc"
+}

@@ -1528,6 +1528,21 @@ printf "%s\\n" "${{@: -1}}"
     got = subprocess.run([str(script)], env=ex_env, capture_output=True).returncode
     assert got == 137, f"lume-comp killed: the session ended with {got}"
 
+    # HUP before lume-comp is there: signal 1, that the helper of SDDM would tell as a 1.
+    (ex_bin / "firstboot").write_text("#!/usr/bin/env bash\nkill -HUP $PPID\nsleep 0.1\n")
+    (ex_bin / "firstboot").chmod(0o755)
+    got = subprocess.run([str(script)], env={**ex_env, "LUME_FIRSTBOOT_SETUP": str(ex_bin / "firstboot")},
+                         capture_output=True, preexec_fn=reset_signals).returncode
+    assert got == 129, f"HUP before lume-comp: the session ended with {got}"
+
+    # The script written over while the session is open: what it read before is what ends it.
+    over = work / "exit_code" / "over"
+    over.write_text(script.read_text())
+    over.chmod(0o755)
+    ex_comp(f': > "{over}"; echo "exit 5" > "{over}"; exit 1')
+    got = subprocess.run([str(over)], env=ex_env, capture_output=True).returncode
+    assert got == 70, f"script written over: the session ended with {got}"
+
     # What it is given: its own pid for the script, and INT and QUIT not ignored.
     ex_comp(f'printf "%s\\n" "$$" "$@" > "{ex_rec}/args"; while read -r k v; do [[ $k == SigIgn: ]] && echo "$v"; done < /proc/$$/status > "{ex_rec}/ign"')
     subprocess.run([str(script)], env=ex_env, capture_output=True, check=True, preexec_fn=reset_signals)
