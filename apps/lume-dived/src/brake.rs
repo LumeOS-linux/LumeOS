@@ -21,13 +21,14 @@ use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::actions::{MENU_OPEN, MENU_STAYED, lists_a_menu};
+use crate::actions::{MENU_OPEN, MENU_STAYED, Seen, lists_a_menu, only_moves, only_the_user};
 use crate::daemon::{
     ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
 use crate::glide::Halt;
+use crate::risk::{Kind, Verdict, is_unsaved, lets_go, is_window_asked_for};
 use crate::scene::Element;
 use crate::terminals;
 use crate::trace;
@@ -71,8 +72,12 @@ thread_local! {
 pub(crate) enum Action<'a> {
     /// The controls are taken, and nothing is sent yet.
     Lease,
-    /// Input for the window that its step chose.
+    /// The pointer moves or scrolls. Anything else has to be looked at first, see `Seen`.
     Input { ops: &'a [DiveInputOp], only: &'a Pinned },
+    /// Any input before it is looked at: its window is checked, and nothing goes out by this alone.
+    Aim { ops: &'a [DiveInputOp], only: &'a Pinned },
+    /// Clicks, text and keys, and what `actions::gate` saw on the screen right before.
+    Seen { ops: &'a [DiveInputOp], only: &'a Pinned, seen: &'a Seen },
     Window(&'a WmAction),
     /// A window action the user named in a shortcut, on the window they see in front.
     Shortcut(&'a WmAction),
@@ -137,8 +142,8 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let admitted = Self::rules(shared, action).await?;
-        if matches!(action, Action::Lease | Action::Input { .. }) {
-            // It takes the controls next.
+        if matches!(action, Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. }) {
+            // It takes the controls next, or has them.
             return Ok(admitted);
         }
         // What is no input needs them as well: without them Esc twice stops nothing, and only whoever
@@ -195,7 +200,7 @@ impl Brake {
                 continue;
             }
             if st.escaped != Escaped::No
-                && let Action::Input { ops, only } = action
+                && let Some((ops, only)) = batch_of(action)
                 && !escapes(ops)
                 && may_go(&st, epoch).is_ok()
             {
@@ -284,18 +289,30 @@ impl Brake {
         if let Some((id, false)) = acts_on(action) {
             st.keeps_off(id)?;
         }
-        if matches!(action, Action::Input { .. }) && st.looks_first() {
+        if matches!(action, Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. }) && st.looks_first() {
             // It was decided on a window that closed since.
             return Err(LOOK_AGAIN.into());
         }
-        // 4. The focus and the field: `field_of(st, action)?` goes here.
-        // 5. The risk of the target: `risk_of(st, action)?` goes here.
+        // 3 to 5. The window the step began with, the field that has the keyboard and the risk of the
+        // target. What a model asks to close may not be saved.
+        match action {
+            Action::Input { ops, .. } if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
+            Action::Seen { seen, .. } => seen.holds(&st.wm_state)?,
+            Action::Window(WmAction::CloseWindow { id }) if !closes_what_was_asked(st, id) => {
+                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
+            }
+            // The user named the act, and maybe did not see that something is not saved.
+            Action::Shortcut(WmAction::CloseWindow { id }) if st.wm_state.windows.iter().any(|w| w.id == *id && is_unsaved(&w.title)) && !lets_go(&st.asked) => {
+                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
+            }
+            _ => {}
+        }
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
-        if let Action::Input { ops, .. } = action {
+        if let Action::Input { ops, .. } | Action::Seen { ops, .. } = action {
             let keys = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys) } else { None });
             // Whoever clicks says so before, with the name of what it clicks.
             let points = |op: &DiveInputOp| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. });
@@ -311,7 +328,8 @@ impl Brake {
         }
         match action {
             Action::Lease => {}
-            Action::Input { only, .. } => st.acts(Brings::This(only.id.clone())),
+            Action::Aim { .. } => {}
+            Action::Input { only, .. } | Action::Seen { only, .. } => st.acts(Brings::This(only.id.clone())),
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
             Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
                 st.goes_to(id);
@@ -353,7 +371,7 @@ impl Brake {
 /// The window that `action` does something to, and whether to the whole of it. To go to a window does nothing to it.
 fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
     match action {
-        Action::Input { only, .. } => Some((only.id.as_str(), false)),
+        Action::Input { only, .. } | Action::Aim { only, .. } | Action::Seen { only, .. } => Some((only.id.as_str(), false)),
         Action::Element { on, .. } => Some((*on, false)),
         Action::Window(
             WmAction::CloseWindow { id }
@@ -403,10 +421,27 @@ fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
     if st.deaf { Err(DEAF.into()) } else { Ok(()) }
 }
 
+/// Whether the request is to close the window with this id, and no other could be meant. A terminal may have
+/// something running in it.
+fn closes_what_was_asked(st: &SharedState, id: &str) -> bool {
+    let meant = |w: &&WmWindow| is_window_asked_for(&st.asked, &w.app_id, &w.title, st.asked_in.as_deref() == Some(w.id.as_str()));
+    let mut found = st.wm_state.windows.iter().filter(meant);
+    let losing = |w: &WmWindow| is_unsaved(&w.title) && !lets_go(&st.asked);
+    matches!((found.next(), found.next()), (Some(w), None) if w.id == id && hands_off(w).is_none() && !losing(w))
+}
+
+/// What `action` sends to a window, and to which.
+fn batch_of<'a>(action: &Action<'a>) -> Option<(&'a [DiveInputOp], &'a Pinned)> {
+    match action {
+        Action::Input { ops, only } | Action::Aim { ops, only } | Action::Seen { ops, only, .. } => Some((ops, only)),
+        _ => None,
+    }
+}
+
 /// The window of `action` when a menu of it has the keyboard, for what the menu would take: a click, a key or a text.
 /// Escape alone only closes it.
 fn under_a_popup<'a>(st: &'a SharedState, action: &Action<'_>) -> Option<&'a WmWindow> {
-    let Action::Input { ops, only } = action else { return None };
+    let (ops, only) = batch_of(action)?;
     // As in the snapshot that was asked for right before. A lume-comp that does not tell leaves it to the list of the app.
     if st.wm_state.popup_window.as_ref().and_then(Option::as_ref) != Some(&only.id) || kind_of(action).is_none() {
         return None;
@@ -424,7 +459,7 @@ pub(crate) fn escapes(ops: &[DiveInputOp]) -> bool {
 
 /// The first thing in `action` that a menu would take.
 fn kind_of(action: &Action<'_>) -> Option<&'static str> {
-    let Action::Input { ops, .. } = action else { return None };
+    let (ops, _) = batch_of(action)?;
     ops.iter().find_map(|op| match op {
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Some("click"),
         DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } => Some("key"),
@@ -438,7 +473,7 @@ fn kind_of(action: &Action<'_>) -> Option<&'static str> {
 fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>, BTreeSet<u32>), String> {
     let nothing = Ok((Vec::new(), BTreeSet::new()));
     match action {
-        Action::Input { ops, only } => {
+        Action::Input { ops, only } | Action::Aim { ops, only } | Action::Seen { ops, only, .. } => {
             if first_point(ops).is_some() && only.outdated(st) {
                 return Err(PICTURE_OLD.into());
             }

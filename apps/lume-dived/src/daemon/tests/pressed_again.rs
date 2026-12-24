@@ -3,14 +3,15 @@
 //! follow each other as they are clicked, and what lume-comp was told to press.
 
 use super::*;
-use crate::actions::tests::describe_screen;
+use crate::actions::tests::{RULED, describe_screen};
 use crate::scene::tests::{ABOUT, FIELD, WORDS, element, says};
 use crate::scene::{About, Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
 
+/// What is pressed again is not about what is asked of the user first, so the program lets every click go.
 fn showing_page(title: &str) -> WmState {
-    let shown = lume_wm::WmWindow { title: title.into(), ..window("1", "firefox", PLACE, true) };
+    let shown = lume_wm::WmWindow { title: title.into(), ..window("1", RULED, PLACE, true) };
     WmState { windows: vec![shown], focused_window: Some("1".into()), ..WmState::default() }
 }
 

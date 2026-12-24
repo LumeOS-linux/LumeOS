@@ -22,6 +22,7 @@ fn in_a_menu() -> WmState {
 
 fn listed(elements: Vec<Element>) -> Scene {
     let mut screen = Scene::empty(1, in_front(&here()), "");
+    screen.has_page = true;
     screen.elements = elements.into_iter().zip(1..).map(|(e, id)| Element { id, ..e }).collect();
     screen
 }

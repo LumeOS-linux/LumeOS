@@ -284,9 +284,7 @@ async fn a_stop_while_it_comes_in_leaves_the_enter_out() {
     let typing = Typing::into_an(SLOW, "stop");
     let (shared, seen) = (Arc::clone(&typing.shared), Arc::clone(&typing.seen));
     let stop = async {
-        while batches(&seen).is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until_sent(&seen, 1).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         shared.lock().await.halt_motion();
         Instant::now()
@@ -499,21 +497,25 @@ async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
 
 #[tokio::test]
 async fn a_text_of_many_lines_is_not_sent_in_pieces() {
-    let at = |target: Option<&str>, submit: bool| {
-        let mut step = json!({ "type": "type_text", "text": "arroz\nfeijão\ncafé", "submit": submit });
-        if let Some(target) = target {
-            step["target"] = json!(target);
-        }
-        vec![step]
+    let keys = |typing: &Typing| -> Vec<Vec<String>> {
+        let ops = typing.sent().into_iter().flat_map(|r| r["ops"].as_array().unwrap().clone());
+        ops.filter(|op| op["type"] == "key_combo").map(|op| serde_json::from_value(op["keys"].clone()).unwrap()).collect()
     };
-    for (i, steps) in [at(None, true), at(None, false), at(Some("Mensagem"), true)].into_iter().enumerate() {
+    let breaks = |keys: &[String]| keys.iter().any(|key| key.to_lowercase().starts_with("shift")) && keys.iter().any(|key| key == "Return");
+    for (i, submit) in [true, false].into_iter().enumerate() {
         let typing = Typing::into_an(SLOW, &format!("lines-{i}"));
-        let reply = typing.does(steps).await;
-        let error = reply.error.unwrap();
-        assert!(error.starts_with("a line break here is an Enter"), "{error}");
-        assert!(typing.sent().is_empty(), "{i}: not a letter and not a click");
-        assert_eq!(crate::proof::fate_of_failure(&error, false), Fate::Nothing, "the model may say it in one line, or that it cannot");
+        let reply = typing.does(vec![json!({ "type": "type_text", "text": "arroz\nfeijão\ncafé", "submit": submit })]).await;
+        assert!(reply.ok, "{:?}", reply.error);
+        assert_eq!(typed(&typing.seen), ["arroz", "feijão", "café"]);
+        // Shift+Enter between the lines, and a plain one only at the end, for who asked for it
+        let keys = keys(&typing);
+        assert!(keys.len() == 2 + usize::from(submit) && keys[..2].iter().all(|keys| breaks(keys)) && keys[2..].iter().all(|keys| keys == &["Return"]), "{keys:?}");
     }
+    // where a line break sends after all, the first line is gone from the field: nothing goes after it
+    let typing = Typing::into_an(App { most: 0, ..SLOW }, "lines-gone");
+    let reply = typing.does(vec![json!({ "type": "type_text", "text": "arroz\nfeijão\ncafé", "submit": true })]).await;
+    assert!(reply.error.as_ref().unwrap().starts_with("the first line was typed"), "{:?}", reply.error);
+    assert_eq!((typed(&typing.seen).concat(), keys(&typing).len()), ("arroz".to_string(), 1));
 }
 
 /// All that the user reads up to 3 s after the answer, how many Enters went out, and whether the screen was read again.
@@ -696,8 +698,8 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
         // or it says something of its own by then, longer than the text; or the page is slow, and shows it for a moment only
         ("gone-part-other", &["bom dia a todos", "uma coisa bem mais comprida que o texto"], 1),
         ("gone-late", &["", "", "", "", "", "", "", "", "", "", "bom dia a todos", ""], 1),
-        // what was there before, or a mask: once more, as ever
-        ("other-rest", &["antigo"], 2),
+        // what was there before, for as long as anybody waits: the page may show it later still
+        ("other-rest", &["antigo"], 1),
         // it lost letters in the middle, and does so again; or they come so slowly that nobody saw all of them
         ("lost-middle", &["bom a todos"], 2), ("slow", &["b", "b", "b", "b", "b", "bo", "bo", "bo", "bo", "bo", "bom", "bom", "bom", "bom", "bom", "bom d", "bom d", "bom d", "bom d", "bom d", "bom di", "bom di", "bom di", "bom di", "bom di", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a t"], 1),
     ] {
@@ -731,7 +733,7 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
             describe_screen(None);
             assert_eq!((typed(&typing.seen).len(), typing.enters()), (times, 0), "{name}: {said}");
             assert!(!said.starts_with("Pronto") && !said.starts_with("Enviei"), "{name}: {said}");
-            if times == 1 && !name.starts_with("slow") {
+            if times == 1 && !["slow", "other-rest"].iter().any(|other| name.starts_with(other)) {
                 let left = if ["gone-part", "gone-commas"].iter().any(|part| name.starts_with(part)) { "só mostra uma parte dele" } else { "está vazio" };
                 assert!(said.contains(&format!("o campo {left} agora; confira se foi enviado")) && !said.contains("não mostra"), "{name}: {said}");
             }
@@ -813,18 +815,6 @@ async fn a_button_that_was_pressed_is_not_pressed_to_type() {
         let error = reply.error.unwrap_or_default();
         assert!(pressed == told && error.contains("already ran for this request"), "{name}: {pressed} {error}");
         assert_eq!(error.contains("nothing of the plan ran"), told == 0, "{name}: {error}");
-    }
-}
-
-/// Without a tree, in a request that speaks of no such thing: either of the two names is enough for a place beside the first
-/// one to be the same button, and only a name is.
-#[test]
-fn the_name_of_either_button_holds_the_second_click_back() {
-    let seen = |name: &str, x: f64| Once::Click {
-        names: vec![name.into()], at: Some((x, 500.0)), area: None, unsure: true, to_type: false, on: Page { window: "1".into(), title: "Pedido".into(), blank: true, ..Page::default() },
-    };
-    for (first, next, kept) in [("enviar", "botão azul", true), ("próximo", "pagar", true), ("próximo", "botão azul", false)] {
-        assert_eq!(seen(first, 100.0).keeps(&seen(next, 700.0), "1", "Pedido", false), kept, "{first}, {next}");
     }
 }
 
