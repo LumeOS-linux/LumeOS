@@ -23,30 +23,46 @@ pub fn name<'a, M: Clone + 'static>(
     look: &Look,
 ) -> Element<'a, M> {
     let name = name.into();
-    if !nevoa() {
-        return on_a_line(write(name)).into();
-    }
-    let whole = write(name.clone()).wrapping(Wrapping::None).into();
     let line = on_a_line(write(name.clone()));
-    Element::new(Name { line: focus::tip(line, name, look.palette), whole })
+    let whole = write(name.clone());
+    in_lines(line, vec![(name, whole)], look)
 }
 
-struct Name<'a, M> {
-    /// The line, with its tip.
-    line: Element<'a, M>,
-    /// The same words with all the room they want: measured, never drawn.
-    whole: Element<'a, M>,
+/// `lines`, the words of a row, with a tip under all of them: the first of
+/// `names` that is cut there, whole. Each comes with itself as it is written.
+pub fn in_lines<'a, M: Clone + 'static>(
+    lines: impl Into<Element<'a, M>>,
+    names: Vec<(Cow<'a, str>, widget::Text<'a, cosmic::Theme>)>,
+    look: &Look,
+) -> Element<'a, M> {
+    let lines = lines.into();
+    if !nevoa() {
+        return lines;
+    }
+    let mut parts = vec![lines];
+    for (name, written) in names {
+        let over = widget::Space::new().width(Length::Fill).height(Length::Fill);
+        parts.extend([written.wrapping(Wrapping::None).into(), focus::tip(over, name, look.palette)]);
+    }
+    Element::new(Names { parts })
 }
 
-#[derive(Default)]
-struct Cut(bool);
+struct Names<'a, M> {
+    /// The lines; then, of each name, itself with all the room it wants, which
+    /// is measured and never drawn, and its tip, which is over the lines.
+    parts: Vec<Element<'a, M>>,
+}
+
+/// Which of the parts is the tip to show.
+#[derive(Clone, Copy, Default)]
+struct Cut(Option<usize>);
 
 /// Whether a line this wide is not all of one that wants `whole`.
 fn cut(line: f32, whole: f32) -> bool {
     whole > line + 0.5
 }
 
-impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Name<'_, M> {
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Names<'_, M> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Cut>()
     }
@@ -56,26 +72,36 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Name<'_, M> {
     }
 
     fn size(&self) -> Size<Length> {
-        self.line.as_widget().size()
+        self.parts[0].as_widget().size()
     }
 
     fn size_hint(&self) -> Size<Length> {
-        self.line.as_widget().size_hint()
+        self.parts[0].as_widget().size_hint()
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.line), Tree::new(&self.whole)]
+        self.parts.iter().map(Tree::new).collect()
     }
 
     fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(&mut [&mut self.line, &mut self.whole]);
+        tree.diff_children(&mut self.parts);
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        let line = self.line.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
-        let whole = self.whole.as_widget_mut().layout(&mut tree.children[1], renderer, &layout::Limits::new(Size::ZERO, Size::INFINITE));
-        tree.state.downcast_mut::<Cut>().0 = cut(line.size().width, whole.size().width);
-        line
+        let mut nodes = vec![self.parts[0].as_widget_mut().layout(&mut tree.children[0], renderer, limits)];
+        let size = nodes[0].size();
+        let mut first = None;
+        for i in 1..self.parts.len() {
+            let written = i % 2 == 1;
+            let room = if written { Size::INFINITE } else { size };
+            let node = self.parts[i].as_widget_mut().layout(&mut tree.children[i], renderer, &layout::Limits::new(Size::ZERO, room));
+            if written && first.is_none() && cut(size.width, node.size().width) {
+                first = Some(i + 1);
+            }
+            nodes.push(node);
+        }
+        tree.state.downcast_mut::<Cut>().0 = first;
+        layout::Node::with_children(size, nodes)
     }
 
     fn draw(
@@ -88,11 +114,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Name<'_, M> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.line.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        if let Some(lines) = layout.children().next() {
+            self.parts[0].as_widget().draw(&tree.children[0], renderer, theme, style, lines, cursor, viewport);
+        }
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
-        self.line.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+        if let Some(lines) = layout.children().next() {
+            self.parts[0].as_widget_mut().operate(&mut tree.children[0], lines, renderer, operation);
+        }
     }
 
     fn update(
@@ -106,10 +136,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Name<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        // One that is all there has nothing to say: its tip never hears of
-        // the pointer.
-        let cursor = if tree.state.downcast_ref::<Cut>().0 { cursor } else { mouse::Cursor::Unavailable };
-        self.line.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        let shown = tree.state.downcast_ref::<Cut>().0;
+        for (i, ((part, tree), layout)) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()).enumerate() {
+            // A name that is all there has nothing to say: its tip never
+            // hears of the pointer.
+            let cursor = if i == 0 || shown == Some(i) { cursor } else { mouse::Cursor::Unavailable };
+            if i % 2 == 0 {
+                part.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+            }
+        }
     }
 
     fn overlay<'b>(
@@ -120,7 +155,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Name<'_, M> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
-        self.line.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+        let i = tree.state.downcast_ref::<Cut>().0?;
+        self.parts[i].as_widget_mut().overlay(&mut tree.children[i], layout.children().nth(i)?, renderer, viewport, translation)
     }
 }
 
@@ -213,24 +249,34 @@ mod tests {
     use super::*;
     use cosmic::iced::core::renderer::Headless;
 
-    /// Whether `words` are cut where there are `room` pixels.
-    fn cut_in(words: &'static str, room: f32) -> bool {
+    /// The state and the height of `of` where there are `room` pixels.
+    fn laid<S: Copy + 'static>(mut of: impl Widget<(), cosmic::Theme, cosmic::Renderer>, room: f32, read: fn(&S) -> usize) -> (usize, f32) {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("a software renderer");
-        let write = || widget::text(words).size(14.0).wrapping(Wrapping::None);
-        let mut of: Name<'_, ()> = Name { line: crate::widgets::one_line(write()).into(), whole: write().into() };
         let mut tree = Tree::empty();
-        tree.tag = of.tag();
-        tree.state = of.state();
-        tree.children = of.children();
-        of.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(room, 100.0)));
-        tree.state.downcast_ref::<Cut>().0
+        (tree.tag, tree.state, tree.children) = (of.tag(), of.state(), of.children());
+        let node = of.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(room, 200.0)));
+        (read(tree.state.downcast_ref::<S>()), node.size().height)
     }
+
+    /// Which tip there is of a row of these two lines, 0 being none.
+    fn shown(lines: [&'static str; 2], room: f32) -> usize {
+        let write = |s: &'static str| widget::text(s).size(14.0).wrapping(Wrapping::None);
+        let mut parts: Vec<Element<'_, ()>> =
+            vec![widget::column::with_children(lines.map(|s| crate::widgets::one_line(write(s)).into())).width(Length::Fill).into()];
+        for s in lines {
+            parts.extend([write(s).into(), widget::Space::new().into()]);
+        }
+        laid::<Cut>(Names { parts }, room, |c| c.0.unwrap_or(0)).0
+    }
+
+    const LONG: &str = "Built-in Audio Analog Stereo Speakers of the Living Room";
 
     #[test]
     fn only_a_name_with_no_room_has_a_tip() {
-        assert!(!cut_in("Speakers", 400.0));
-        assert!(cut_in("Built-in Audio Analog Stereo Speakers of the Living Room", 120.0));
+        assert_eq!(shown(["Speakers", "Connected"], 400.0), 0);
+        assert_eq!(shown([LONG, "Connected"], 120.0), 2);
+        assert_eq!(shown(["Speakers", LONG], 120.0), 4, "of the second line, where that is the one cut");
         assert!(!cut(80.0, 80.4), "less than half a pixel is of the shaping");
     }
 }

@@ -15,8 +15,8 @@ use cosmic::widget;
 
 use super::Ctx;
 use crate::icons::glyph;
-use crate::names::name;
-use crate::widgets::{card, card_pad, fill, group_flush, label, list_row_full, nevoa, page, row, text, text_button};
+use crate::names::in_lines;
+use crate::widgets::{card, card_pad, fill, group_flush, label, list_row_full, nevoa, on_a_line, page, row, text, text_button};
 use lume_settings_core::network::{self, PROXY_LABELS, PROXY_MODES, Status};
 
 pub struct Page {
@@ -126,12 +126,13 @@ impl Page {
         let s = &self.status;
         let two_lines = |title: String, bold: bool, sub: String| -> Element<'a, Msg> {
             let weight = if bold { crate::widgets::WEIGHT_TITLE } else { crate::widgets::WEIGHT_ROW };
-            crate::widgets::words(widget::column::with_children(vec![
-                name(title, |s| text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, weight), look),
-                name(sub, |s| text::<Msg>(s, crate::widgets::FONT_SUB, look.fg_subtle, crate::widgets::WEIGHT_BODY), look),
-            ])
-            .spacing(if nevoa() { lume_ui::tokens::now().group.detail_gap } else { 1.0 })
-            .width(Length::Fill))
+            let title_of = || text::<Msg>(title.clone(), crate::widgets::FONT_ROW, look.fg, weight);
+            let sub_of = || text::<Msg>(sub.clone(), crate::widgets::FONT_SUB, look.fg_subtle, crate::widgets::WEIGHT_BODY);
+            let lines = widget::column::with_children(vec![on_a_line(title_of()).into(), on_a_line(sub_of()).into()])
+                .spacing(if nevoa() { lume_ui::tokens::now().group.detail_gap } else { 1.0 })
+                .width(Length::Fill);
+            let whole = vec![(title.clone().into(), title_of()), (sub.clone().into(), sub_of())];
+            in_lines(crate::widgets::words(lines), whole, look)
         };
         let new = nevoa();
         let line = |icon: &str, first: bool, connected: bool, body: Element<'a, Msg>, toggle: Msg| -> Element<'a, Msg> {

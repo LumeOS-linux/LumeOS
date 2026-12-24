@@ -918,16 +918,21 @@ impl Page {
         };
 
         let status_empty = status_text.is_empty();
+        let name_of = || text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW);
         let mut text_col = widget::column::with_capacity(2)
             .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 2.0 })
-            .push(crate::names::name(dev.name.as_str(), |s| text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW), look));
+            .push(widgets::on_a_line(name_of()));
         if !status_text.is_empty() {
             text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
         }
 
         let mut row_items: Vec<Element<'a, Msg>> = vec![
             disc.into(),
-            widgets::words(widget::container(text_col).width(Length::Fill).clip(true)),
+            crate::names::in_lines(
+                widgets::words(widget::container(text_col).width(Length::Fill).clip(true)),
+                vec![(dev.name.as_str().into(), name_of())],
+                look,
+            ),
         ];
 
         if show_actions {
