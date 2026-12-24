@@ -80,6 +80,9 @@ pub struct Options {
     /// Told to the devices instead of the addresses listened on (`LUME_UNIVERSAL_NET_ANNOUNCE`:
     /// an emulator has the host at another one).
     pub announce: Option<IpAddr>,
+    /// On this computer's Tailscale address too (`LUME_UNIVERSAL_NET_TAILNET=1`; off unless the
+    /// person said so): from another network, only by it, and with the same key.
+    pub tailnet: bool,
     /// `lumed`'s local socket, to tell the devices where to dial.
     pub lumed: PathBuf,
     /// Told by `lumed` each time a paired device comes online.
@@ -93,6 +96,7 @@ impl std::fmt::Debug for Options {
             .field("port", &self.port)
             .field("bind", &self.bind)
             .field("announce", &self.announce)
+            .field("tailnet", &self.tailnet)
             .field("lumed", &self.lumed)
             .finish_non_exhaustive()
     }
@@ -106,6 +110,7 @@ impl Options {
             port: var("LUME_UNIVERSAL_NET_PORT").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT),
             bind: var("LUME_UNIVERSAL_NET_BIND").and_then(|v| v.parse().ok()),
             announce: var("LUME_UNIVERSAL_NET_ANNOUNCE").and_then(|v| v.parse().ok()),
+            tailnet: var("LUME_UNIVERSAL_NET_TAILNET").is_some_and(|v| v == "1"),
             lumed: var("LUME_SOCKET")
                 .map(PathBuf::from)
                 .or_else(|| var("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("lume-connect.sock")))
@@ -153,7 +158,7 @@ pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, 
         } else if let Some(ip) = opts.bind {
             BTreeSet::from([(ip, None)])
         } else {
-            home_addresses().await
+            addresses(opts.tailnet).await
         };
         if wanted.is_empty() || opts.bind.is_some() {
             if let Some(w) = watcher.take() {
@@ -269,8 +274,9 @@ async fn tell(sock: PathBuf, say: Vec<(String, Value)>) {
     }
 }
 
-/// The private IPv4 addresses of the interfaces that have a default route.
-async fn home_addresses() -> BTreeSet<Place> {
+/// The private IPv4 addresses of the interfaces that have a default route, and Tailscale's if
+/// that is wanted.
+async fn addresses(tailnet: bool) -> BTreeSet<Place> {
     let ip = |args: &'static [&'static str]| async move {
         let out = Command::new("ip").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().await.ok()?;
         serde_json::from_slice::<Value>(&out.stdout).ok()
@@ -279,7 +285,26 @@ async fn home_addresses() -> BTreeSet<Place> {
         ip(&["-4", "-j", "route", "show", "default"]),
         ip(&["-4", "-j", "addr", "show", "scope", "global"])
     );
-    parse_home(&routes.unwrap_or_default(), &addrs.unwrap_or_default())
+    let addrs = addrs.unwrap_or_default();
+    let mut all = parse_home(&routes.unwrap_or_default(), &addrs);
+    if tailnet {
+        all.extend(parse_tailnet(&addrs));
+    }
+    all
+}
+
+/// Its interface's alone, and only an address of its range (100.64.0.0/10).
+fn parse_tailnet(addrs: &Value) -> BTreeSet<Place> {
+    const DEV: &str = "tailscale0";
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    list(addrs)
+        .iter()
+        .filter(|a| a["ifname"] == DEV)
+        .flat_map(|a| list(&a["addr_info"]))
+        .filter_map(|i| i["local"].as_str()?.parse::<Ipv4Addr>().ok())
+        .filter(|ip| ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+        .map(|ip| (IpAddr::V4(ip), Some(DEV.to_string())))
+        .collect()
 }
 
 fn parse_home(routes: &Value, addrs: &Value) -> BTreeSet<Place> {
@@ -730,11 +755,10 @@ async fn heard_of(motion: &Option<(Motion, Option<UdpSocket>)>, buf: &mut [u8]) 
 /// `m` after what waits: of positions alone only the last stays, and of motion the sum.
 fn queue(pending: &mut VecDeque<ToDevice>, m: ToDevice) {
     match (pending.back_mut(), &m) {
-        (Some(last @ ToDevice::Pointer { wheel: 0, pan: 0, .. }), ToDevice::Pointer { buttons, .. })
-            if matches!(last, ToDevice::Pointer { buttons: b, .. } if b == buttons) =>
-        {
-            *last = m;
-        }
+        (
+            Some(ToDevice::Pointer { x, y, buttons: a, wheel: w @ 0, pan: p @ 0 }),
+            &ToDevice::Pointer { x: to_x, y: to_y, buttons: b, wheel, pan },
+        ) if *a == b => (*x, *y, *w, *p) = (to_x, to_y, wheel, pan),
         (
             Some(ToDevice::Move { buttons: a, dx, dy, wheel, pan }),
             ToDevice::Move { buttons: b, dx: x, dy: y, wheel: w, pan: p },
@@ -767,6 +791,8 @@ pub(crate) mod tests {
         ]);
         let got: Vec<String> = parse_home(&routes, &addrs).iter().map(|(ip, dev)| format!("{ip} {}", dev.as_deref().unwrap())).collect();
         assert_eq!(got, ["192.168.0.102 enp5s0", "192.168.0.108 wlan0"]);
+        assert_eq!(parse_tailnet(&addrs), BTreeSet::from([("100.85.137.118".parse().unwrap(), Some("tailscale0".into()))]));
+        assert!(parse_tailnet(&json!([one("tailscale0", "8.8.8.8"), one("wlan0", "100.85.137.118")])).is_empty());
         assert!(parse_home(&Value::Null, &Value::Null).is_empty());
     }
 
@@ -821,6 +847,7 @@ pub(crate) mod tests {
             port,
             bind: Some("127.0.0.1".parse().unwrap()),
             announce: None,
+            tailnet: false,
             lumed: "/nonexistent".into(),
             online: Arc::default(),
         };

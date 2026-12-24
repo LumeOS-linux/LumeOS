@@ -9,7 +9,7 @@
 //! device says it has it. It holds the place it happened at.
 //!
 //! A datagram is `n: u64 BE` (the additional data and the nonce) + AES-256-GCM. The device
-//! takes none that is not newer than the last. [`MotionTaker` in the app](UniversalMotion.kt)
+//! takes none that is not newer than the last one. [`MotionTaker` in the app](UniversalMotion.kt)
 //! is the other end, checked against the same vector.
 
 use std::collections::VecDeque;
@@ -91,7 +91,7 @@ impl Place {
             }
             ToDevice::Pointer { x, y, buttons, wheel, pan } if buttons == self.buttons => {
                 self.at = At::Px(x, y);
-                self.roll(wheel, pan);
+                self.roll(wheel.into(), pan.into());
                 true
             }
             _ => false,
@@ -307,6 +307,8 @@ pub(crate) mod tests {
     pub(crate) struct Taker {
         open: Gcm,
         seal: Gcm,
+        /// The last datagram; the last position, whichever way it came.
+        heard: u64,
         last: u64,
         n: u64,
         pub done: u32,
@@ -316,7 +318,7 @@ pub(crate) mod tests {
 
     impl Taker {
         pub(crate) fn new(k: &Keys) -> Self {
-            Self { open: Gcm::new(&k.motion_desktop), seal: Gcm::new(&k.motion_device), last: 0, n: 0, done: 0, place: (0, 0), steps: Vec::new() }
+            Self { open: Gcm::new(&k.motion_desktop), seal: Gcm::new(&k.motion_device), heard: 0, last: 0, n: 0, done: 0, place: (0, 0), steps: Vec::new() }
         }
 
         pub(crate) fn step(&mut self, s: &[u8]) {
@@ -345,7 +347,7 @@ pub(crate) mod tests {
         pub(crate) fn datagram(&mut self, d: &[u8]) -> Option<Vec<u8>> {
             let mut d = d.to_vec();
             let n = u64::from_be_bytes(d[..8].try_into().unwrap());
-            if n <= self.last {
+            if n <= self.heard {
                 return None;
             }
             self.open.skip_to(n);
@@ -358,7 +360,7 @@ pub(crate) mod tests {
                 at += 2 + len;
             }
             self.place(&[&head[..], &p[..4 + PLACE_LEN]].concat());
-            self.last = n;
+            self.heard = n;
             self.n += 1;
             let mut a = self.n.to_be_bytes().to_vec();
             a.extend_from_slice(&self.done.to_le_bytes());
@@ -434,9 +436,9 @@ pub(crate) mod tests {
         app.step(&{ let mut s = 1u32.to_le_bytes().to_vec(); s.extend_from_slice(&[0; PLACE_LEN]); s.push(1); s });
         app.place(&m.expect("by the channel")[1..]);
         assert_eq!(app.place, (5, 0));
-        // The same n came by the channel: the datagram is nothing new, and still answered later.
-        assert!(app.datagram(&d).is_none());
-        let a = app.datagram(&pc.datagram(t, false).unwrap().0).unwrap();
+        // The same one came by the channel first: it says nothing new, and is answered.
+        let a = app.datagram(&d).unwrap();
+        assert_eq!(app.place, (5, 0));
         assert_eq!(pc.answered(&mut a.clone(), t + GAP).unwrap().took, Some(GAP));
         pc.take(mv(0, 5, 0));
         assert!(pc.datagram(t + GAP, true).unwrap().1.is_none(), "answered: the datagrams do");

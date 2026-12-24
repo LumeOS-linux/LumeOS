@@ -38,6 +38,9 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.StandardSocketOptions
+import java.nio.ByteBuffer
+import java.nio.channels.DatagramChannel
 import java.util.concurrent.ConcurrentHashMap
 
 data class UniversalState(
@@ -64,7 +67,7 @@ class UniversalLink(
     private val kick = Channel<Unit>(Channel.CONFLATED)
     private var job: Job? = null
     private var watching: Job? = null
-    /** The Wi-Fi and cabled networks up: the desktop is on none of the others. */
+    /** The Wi-Fi, cabled and VPN networks up: the desktop is on none of the others. */
     private val lan: MutableSet<Network> = ConcurrentHashMap.newKeySet()
 
     private val onDisplay = object : DisplayManager.DisplayListener {
@@ -74,7 +77,10 @@ class UniversalLink(
             if (id == Display.DEFAULT_DISPLAY) scope.launch { session?.tellStatus() }
         }
     }
-    private val onNetwork = object : ConnectivityManager.NetworkCallback() {
+    private val onNetwork = Networks()
+    private val onVpn = Networks()
+
+    private inner class Networks : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             lan += network
             kick.trySend(Unit)
@@ -95,6 +101,7 @@ class UniversalLink(
     @Volatile
     private var hidBroken = false
 
+    /** Android grants it only while this app is the one in front: in most visits it does nothing. */
     @Suppress("DEPRECATION")
     private val wifiLock by lazy {
         (context.getSystemService(Context.WIFI_SERVICE) as WifiManager)
@@ -112,6 +119,14 @@ class UniversalLink(
                     .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
                     .build(),
                 onNetwork,
+            )
+            // Tailscale, for a desktop that listens there too.
+            networks().registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(),
+                onVpn,
             )
         }
         watching = scope.launch {
@@ -134,6 +149,7 @@ class UniversalLink(
         watching = null
         displays().unregisterDisplayListener(onDisplay)
         runCatching { networks().unregisterNetworkCallback(onNetwork) }
+        runCatching { networks().unregisterNetworkCallback(onVpn) }
         lan.clear()
         // Ends the read under way, and with it whatever was held.
         session?.close()
@@ -212,6 +228,12 @@ class UniversalLink(
         private val hid = arrayOfNulls<OutputStream>(Which.entries.size)
         private var visiting = false
         private var resting = false
+        private var motion: UniversalMotion? = null
+        private var datagrams: DatagramChannel? = null
+        /** When the desktop was last heard, and the last line its keyboard got. */
+        @Volatile
+        private var heard = 0L
+        private var keysLine: ByteArray? = null
         var wasUp = false
             private set
         var upSince = 0L
@@ -241,14 +263,102 @@ class UniversalLink(
                 _state.value = _state.value.copy(connected = true)
                 Log.i(TAG, "sealed channel to ${host.hostAddress}")
                 tellStatus()
+                val moves = UniversalMotion(keys, SystemClock::elapsedRealtime, ::take, ::take)
+                motion = moves
+                listen(moves)
                 val reader = UniversalChannel.Reader(keys.desktop, input)
                 sock.soTimeout = idleSilence()
-                while (true) take(FromDesktop.decode(reader.next()) ?: continue)
+                while (true) {
+                    val m = reader.next()
+                    heard = SystemClock.elapsedRealtime()
+                    synchronized(moves) {
+                        when (m[0].toInt()) {
+                            STEP -> moves.byChannel(ByteBuffer.wrap(m, 1, m.size - 1).slice())
+                            PLACE -> moves.placeByChannel(ByteBuffer.wrap(m, 1, m.size - 1).slice())
+                            else -> FromDesktop.decode(m)?.let(::take)
+                        }
+                    }
+                }
             } finally {
                 over()
                 // The thread is of a pool.
                 Process.setThreadPriority(before)
             }
+        }
+
+        /** The datagrams: an old desktop does not understand where, and sends none. */
+        private fun listen(moves: UniversalMotion) {
+            val c = runCatching {
+                DatagramChannel.open().apply {
+                    setOption(StandardSocketOptions.IP_TOS, 0xb8)
+                    bind(InetSocketAddress(sock.localAddress, 0))
+                }
+            }.getOrNull() ?: return
+            datagrams = c
+            Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                runCatching { read(c, moves) }
+                runCatching { c.close() }
+            }, "lume-universal-motion").start()
+            say(ToDesktop.motion((c.localAddress as InetSocketAddress).port))
+        }
+
+        private fun read(c: DatagramChannel, moves: UniversalMotion) {
+            val buf = ByteBuffer.allocate(2048)
+            while (true) {
+                val all = ArrayList<ByteArray>(1)
+                c.configureBlocking(true)
+                var from = c.receive(buf)
+                // What came together is taken together.
+                c.configureBlocking(false)
+                var next = from
+                while (next != null) {
+                    buf.flip()
+                    if ((next as InetSocketAddress).address == host) {
+                        from = next
+                        all += ByteArray(buf.remaining()).also { buf.get(it) }
+                    }
+                    buf.clear()
+                    next = if (all.size < 64) c.receive(buf) else null
+                }
+                val answer = synchronized(moves) { moves.datagrams(all) }
+                if (answer != null) {
+                    heard = SystemClock.elapsedRealtime()
+                    c.send(ByteBuffer.wrap(answer), from)
+                }
+            }
+        }
+
+        /** While the visit lasts: a desktop that is not heard does not let go of what it holds. */
+        private fun watch() = scope.launch {
+            var keys = false
+            var all = false
+            while (visiting && isActive) {
+                kotlinx.coroutines.delay(200)
+                val quiet = SystemClock.elapsedRealtime() - heard
+                if (quiet < KEYS_QUIET_MS) {
+                    keys = false
+                    all = false
+                    continue
+                }
+                if (!keys) {
+                    keys = true
+                    letGo(false)
+                }
+                if (!all && quiet >= ALL_QUIET_MS) {
+                    all = true
+                    letGo(true)
+                }
+            }
+        }
+
+        private fun letGo(all: Boolean) {
+            if (hid[Which.MOUSE.ordinal] == null) {
+                PointerService.instance?.letGo(all)
+                return
+            }
+            keysLine?.takeIf { !it.contentEquals(UniversalMotion.KEYS_UP) }?.let { write(Which.KEYBOARD, UniversalMotion.KEYS_UP) }
+            if (all && motion?.buttons != 0) write(Which.MOUSE, UniversalMotion.mouse(0, 0, 0, 0, 0))
         }
 
         private fun idleSilence() = if (resting) REST_SILENCE_MS else IDLE_SILENCE_MS
@@ -260,6 +370,7 @@ class UniversalLink(
                     visiting = true
                     // The desktop pings four times a second meanwhile.
                     sock.soTimeout = VISIT_SILENCE_MS
+                    watch()
                     runCatching { wifiLock.acquire() }
                     PointerService.instance?.takeIf { hid[0] == null }?.take(m)
                 }
@@ -304,6 +415,7 @@ class UniversalLink(
         private fun write(which: Which, line: ByteArray) {
             val failed = synchronized(hid) {
                 val o = hid[which.ordinal] ?: return
+                if (which == Which.KEYBOARD) keysLine = line
                 runCatching { o.write(line) }.isFailure
             }
             if (failed) lost(which)
@@ -345,6 +457,7 @@ class UniversalLink(
                 _state.value = _state.value.copy(connected = false)
             }
             leave()
+            runCatching { datagrams?.close() }
             Which.entries.forEach(::shut)
         }
 
@@ -361,7 +474,13 @@ class UniversalLink(
         private const val IDLE_SILENCE_MS = 60_000
         /** On the cable it pings every 10 min. */
         private const val REST_SILENCE_MS = 660_000
-        private const val VISIT_SILENCE_MS = 1_500
+        private const val VISIT_SILENCE_MS = 6_000
+        /** Not heard for this long: the keys come up, and then the buttons too. */
+        private const val KEYS_QUIET_MS = 800L
+        private const val ALL_QUIET_MS = 1_500L
+        /** Messages of [UniversalMotion] on the channel. */
+        private const val STEP = 0x0b
+        private const val PLACE = 0x0c
         private const val HID_CHECK_MS = 900L
 
         /** The built-in screen in px, as it is turned now. */
