@@ -7,6 +7,8 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * One command and what it says, from the shell's process to the app through a pipe: Binder's one
@@ -36,15 +38,18 @@ object ShellPipe {
 
     /**
      * Starts [command] and returns at once; [to] gets everything and is closed. What it left
-     * running behind goes on after it, as it always did, and so may the step it was in when the
-     * time ended: no other begins.
+     * running behind goes on after it, as it always did, and so does the step it was in when the
+     * time ended, however long: no other begins. [clock]: milliseconds, also of a sleep.
      */
-    fun start(command: String, ms: Long, to: OutputStream, shell: String = "sh") {
+    fun start(command: String, ms: Long, to: OutputStream, clock: () -> Long) {
         val bytes = command.toByteArray(Charsets.UTF_8)
         val byInput = bytes.size > ARGUMENT
-        val process = ProcessBuilder(shell, "-c", if (byInput) "eval \"\$(cat)\"" else command)
+        val by = clock() + ms
+        val process = ProcessBuilder("sh", "-c", if (byInput) "eval \"\$(cat)\"" else command)
             .redirectErrorStream(true).start()
         val over = CountDownLatch(1)
+        // Held to write to [to]; for as long as it is full.
+        val writing = ReentrantLock()
         var written = 0
         var tooBig = false
         var ended = false
@@ -53,10 +58,10 @@ object ShellPipe {
         daemon("lume-exec-out") {
             runCatching {
                 val buf = ByteArray(16 * 1024)
-                while (true) {
+                while (!tooBig) {
                     val n = process.inputStream.read(buf)
                     if (n < 0) break
-                    synchronized(over) {
+                    writing.withLock {
                         if (ended) return@runCatching
                         tooBig = written + n > SealedRequests.MAX_TEXT
                         if (!tooBig) {
@@ -64,32 +69,36 @@ object ShellPipe {
                             written += n
                         }
                     }
-                    if (tooBig) break
                 }
             }.onFailure { process.destroy() }
             over.countDown()
         }
         daemon("lume-exec-end") {
-            val by = System.nanoTime() + ms * 1_000_000
-            val left = { (by - System.nanoTime()).coerceAtLeast(0) }
-            val inTime = over.await(ms, TimeUnit.MILLISECONDS)
-            synchronized(over) {
-                ended = true
-                val how = when {
-                    tooBig -> TOO_BIG
-                    inTime && process.waitFor(left(), TimeUnit.NANOSECONDS) -> EXITED
-                    else -> TIMED_OUT
+            val said = until(by, clock) { over.await(it, TimeUnit.MILLISECONDS) }
+            val exited = said && !tooBig && until(by, clock) { process.waitFor(it, TimeUnit.MILLISECONDS) }
+            if (!exited) process.destroyForcibly()
+            // Whoever stopped reading does not hold its end: without a tail it is lost.
+            val mine = writing.tryLock(1, TimeUnit.SECONDS)
+            ended = true
+            runCatching {
+                if (mine) DataOutputStream(to).run {
+                    writeByte(if (exited) EXITED else if (said && tooBig) TOO_BIG else TIMED_OUT)
+                    writeInt(if (exited) process.exitValue() else 0)
                 }
-                runCatching {
-                    DataOutputStream(to).use {
-                        it.writeByte(how)
-                        it.writeInt(if (how == EXITED) process.exitValue() else 0)
-                    }
-                }
-                if (how != EXITED) process.destroyForcibly()
             }
+            runCatching { to.close() }
+            if (mine) writing.unlock()
             // Who reads it may be held by what was left behind.
             runCatching { process.inputStream.close() }
+        }
+    }
+
+    /** Whether [wait] saw it before [by]. In turns: what waits here stands still in a sleep. */
+    private fun until(by: Long, clock: () -> Long, wait: (Long) -> Boolean): Boolean {
+        while (true) {
+            val left = by - clock()
+            if (wait(left.coerceIn(0, 500))) return true
+            if (left <= 0) return false
         }
     }
 

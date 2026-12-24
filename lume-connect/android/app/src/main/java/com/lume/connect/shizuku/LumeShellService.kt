@@ -11,6 +11,7 @@ import android.os.Binder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import com.lume.connect.exec.ShellPipe
@@ -79,7 +80,7 @@ class LumeShellService : ILumeShellService.Stub() {
     override fun execPiped(command: String, timeoutMs: Long): ParcelFileDescriptor? = try {
         val (read, write) = ParcelFileDescriptor.createPipe().let { it[0] to it[1] }
         try {
-            ShellPipe.start(command, timeoutMs, ParcelFileDescriptor.AutoCloseOutputStream(write))
+            ShellPipe.start(command, timeoutMs, ParcelFileDescriptor.AutoCloseOutputStream(write), SystemClock::elapsedRealtime)
             read
         } catch (e: Throwable) {
             read.close()

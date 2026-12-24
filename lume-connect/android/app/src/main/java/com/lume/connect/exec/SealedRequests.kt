@@ -114,14 +114,15 @@ class SealedRequests internal constructor(
 
     private fun expire() {
         val now = clock()
-        val late = open.values.filter { now >= it.until }
+        val late = open.values.filter { now >= it.until }.sortedBy { it.until }
         if (late.isEmpty()) return
         open.values.removeAll(late.toSet())
         for (o in late) {
             val w = ways.getOrPut(o.way, ::Way)
             if (++w.wasted < PENDING) continue
             w.wasted = 0
-            w.shutUntil = now + PAUSES[minOf(w.pauses++, PAUSES.size - 1)]
+            // From when it was, not from when it was seen: tomorrow's first is not to wait.
+            w.shutUntil = o.until + PAUSES[minOf(w.pauses++, PAUSES.size - 1)]
         }
     }
 

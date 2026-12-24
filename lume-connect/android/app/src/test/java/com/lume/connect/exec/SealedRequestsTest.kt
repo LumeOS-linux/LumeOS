@@ -17,7 +17,7 @@ class SealedRequestsTest {
     private var key: ByteArray? = k1
     private var now = 1_000_000L
     private val sent = ArrayList<JSONObject>()
-    private val ran = ArrayList<String>()
+    private val ran = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val x = SealedRequests({ "s22" }, { key }, { now }, { to, m -> assertEquals("gr08", to); sent += m }) {
         ran += it.getString("command")
         JSONObject().put("ok", true).put("stdout", it.getString("command"))
@@ -74,6 +74,25 @@ class SealedRequestsTest {
         hear(pc.opening)
         assertEquals(listOf("getprop"), ran)
         assertEquals(2, sent.size)
+    }
+
+    @Test
+    fun twoCopiesAtTheSameTimeRunOnce() = repeat(50) {
+        val pc = Pc()
+        pc.open()
+        val r = pc.request()
+        ran.clear()
+        val gate = java.util.concurrent.CyclicBarrier(4)
+        List(4) { kotlin.concurrent.thread { gate.await(); hear(r) } }.forEach { it.join() }
+        assertEquals(1, ran.size)
+        assertEquals("id", pc.answer().getString("stdout"))
+    }
+
+    @Test
+    fun whatWasWastedTodayDoesNotHoldTomorrow() {
+        repeat(SealedRequests.PENDING) { assertNotNull(Pc().open()) }
+        now += 86_400_000
+        assertNotNull(Pc().open())
     }
 
     @Test
