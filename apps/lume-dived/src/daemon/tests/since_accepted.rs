@@ -321,6 +321,8 @@ async fn no_request_is_too_far_behind_to_be_stopped() {
         assert_eq!(said.error.as_deref(), Some(if which <= AHEAD { STOPPED } else { TOO_MANY }), "{which}");
     }
     assert!(carried_out(&seen).is_empty());
+    // what is asked for in the same moment as the stop would be stopped too
+    tokio::time::sleep(Duration::from_millis(5)).await;
     assert!(asks_as(&shared, Peer::Hud, &focus_on("1")).await.ok);
 }
 
