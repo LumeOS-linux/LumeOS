@@ -1031,6 +1031,41 @@ mod tests {
         }
     }
 
+    /// Escape gives the button of a menu the keyboard back, if it had it.
+    #[test]
+    fn the_button_of_a_menu_has_the_keyboard_back() {
+        use crate::shell::{focus::Kept, menu};
+        let window = |open: bool| {
+            let mut layers = vec![widget::row::with_children(vec![press("Back"), press("More")]).into()];
+            if open {
+                let lines = (10..13).map(|i| menu::item("Line", i).into()).collect();
+                layers.push(menu::menu(lines, look()).keys().into());
+            }
+            Element::from(cosmic::iced::widget::Stack::with_children(layers))
+        };
+        for by_keyboard in [true, false] {
+            let kept = Kept::default();
+            let mut bench = Bench::new(window(false), 600.0);
+            if by_keyboard {
+                bench.tab(false);
+                bench.tab(false);
+                assert_eq!(bench.at().0, Some(1));
+            }
+            bench.draw_again(window(true), 600.0);
+            bench.operate(&mut kept.taking());
+            assert_eq!(bench.at().0, None);
+            assert!(bench.key(Named::ArrowDown).1);
+            bench.draw_again(window(false), 600.0);
+            let given = kept.giving();
+            assert_eq!(given.is_some(), by_keyboard);
+            if let Some(mut give) = given {
+                bench.operate(&mut give);
+            }
+            assert_eq!(bench.at().0, by_keyboard.then_some(1));
+            assert!(kept.giving().is_none(), "once");
+        }
+    }
+
     #[test]
     fn it_comes_in_on_the_one_chosen_and_stays_on_the_one_it_was_taken_to() {
         assert_eq!(Survey { count: 4, chosen: Some(2), ..Survey::new(Along::Rows) }.at(), 2);

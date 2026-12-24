@@ -148,6 +148,8 @@ pub struct App {
     turns: u8,
     fullscreen: bool,
     menu_open: bool,
+    /// The button that opened the menu, when the keyboard did.
+    before_menu: lume_ui::shell::focus::Kept,
     /// The window's size, from its resize events.
     window: Size,
     actions: actions::State,
@@ -458,7 +460,7 @@ impl App {
         } else if named(Named::Escape) {
             if self.menu_open {
                 self.menu_open = false;
-                Task::none()
+                self.before_menu.back()
             } else {
                 self.set_fullscreen(false)
             }
@@ -567,6 +569,7 @@ impl Application for App {
             turns: 0,
             fullscreen: false,
             menu_open: false,
+            before_menu: Default::default(),
             window: Size::ZERO,
             actions: actions::State::default(),
             props: props::State::default(),
@@ -670,7 +673,7 @@ impl Application for App {
             Message::MenuToggle => {
                 self.menu_open = !self.menu_open;
                 if self.menu_open {
-                    return lume_ui::shell::focus::let_go();
+                    return self.before_menu.let_go();
                 }
             }
             Message::MenuClose => self.menu_open = false,

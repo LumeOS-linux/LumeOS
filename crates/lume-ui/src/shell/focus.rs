@@ -5,6 +5,7 @@
 //! In `hoje` nothing here is drawn: the buttons keep the outline they had.
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cosmic::Element;
@@ -118,6 +119,76 @@ fn drawn(of: Rectangle, radius: Radius, out: f32, inside: bool, seen: &Rectangle
 /// theirs. In `hoje`, whose menus take no arrows, it does nothing.
 pub fn let_go<T: Send + 'static>() -> cosmic::iced::Task<T> {
     if tokens::now().nevoa() { cosmic::iced::runtime::task::widget(unfocus()) } else { cosmic::iced::Task::none() }
+}
+
+/// What had the keyboard when a menu opened, for Escape to give it back. With
+/// the pointer nothing had it, and nothing gets it.
+///
+/// By its place in the window: what is before it is to be the same when the
+/// menu goes, and the menu is after it.
+#[derive(Debug, Clone, Default)]
+pub struct Kept(Arc<Mutex<Option<usize>>>);
+
+impl Kept {
+    /// As [`let_go`], and knows what had it.
+    pub fn let_go<T: Send + 'static>(&self) -> cosmic::iced::Task<T> {
+        self.set(None);
+        if tokens::now().nevoa() { cosmic::iced::runtime::task::widget(self.taking()) } else { cosmic::iced::Task::none() }
+    }
+
+    /// Gives it back, once.
+    pub fn back<T: Send + 'static>(&self) -> cosmic::iced::Task<T> {
+        self.giving().map_or_else(cosmic::iced::Task::none, cosmic::iced::runtime::task::widget)
+    }
+
+    fn set(&self, at: Option<usize>) -> Option<usize> {
+        std::mem::replace(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner), at)
+    }
+
+    pub(crate) fn taking(&self) -> Take {
+        Take { kept: self.clone(), next: 0 }
+    }
+
+    pub(crate) fn giving(&self) -> Option<Give> {
+        self.set(None).map(|at| Give { at, next: 0 })
+    }
+}
+
+/// See [`Kept::let_go`].
+pub(crate) struct Take {
+    kept: Kept,
+    next: usize,
+}
+
+impl<T> Operation<T> for Take {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.kept.set(Some(self.next));
+            state.unfocus();
+        }
+        self.next += 1;
+    }
+}
+
+/// See [`Kept::back`].
+pub(crate) struct Give {
+    at: usize,
+    next: usize,
+}
+
+impl<T> Operation<T> for Give {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        if self.next == self.at { state.focus() } else { state.unfocus() }
+        self.next += 1;
+    }
 }
 
 /// Whether something has the keyboard.

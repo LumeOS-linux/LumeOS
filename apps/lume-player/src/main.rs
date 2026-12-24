@@ -189,6 +189,8 @@ pub struct App {
     cursor_x: f32,
     preview: preview::Preview,
     menu: Option<Menu>,
+    /// The button that opened the menu, when the keyboard did.
+    before_menu: lume_ui::shell::focus::Kept,
     last_click: Option<Instant>,
     error: Option<String>,
     /// The shell's live palette; the local colours pick by its mode.
@@ -471,6 +473,7 @@ impl Application for App {
             cursor_x: 0.0,
             preview: preview::Preview::default(),
             menu: None,
+            before_menu: Default::default(),
             last_click: None,
             error: None,
             look: lume_ui::theme::current(),
@@ -482,7 +485,7 @@ impl Application for App {
 
     fn on_escape(&mut self) -> Task<Message> {
         if self.menu.take().is_some() {
-            return Task::none();
+            return self.before_menu.back();
         }
         if self.fullscreen {
             return self.set_fullscreen(false);
@@ -716,7 +719,7 @@ impl App {
                 self.menu = if self.menu == menu { None } else { menu };
                 let let_go = if self.menu.is_some() {
                     self.preview.exit();
-                    lume_ui::shell::focus::let_go()
+                    self.before_menu.let_go()
                 } else {
                     Task::none()
                 };

@@ -66,11 +66,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     // Nothing under the bar: it would cover the glass there.
     let whole = widget::container(whole).width(Length::Fill).height(Length::Fill).class(fill_color(Color::TRANSPARENT, p.fg));
+    // Always in it: what is under the menu keeps its state, and the keyboard.
+    let mut layers = vec![whole.into()];
     if app.menu_open {
-        cosmic::iced::widget::Stack::with_children(vec![whole.into(), menu_view(app)]).into()
-    } else {
-        whole.into()
+        layers.push(menu_view(app));
     }
+    cosmic::iced::widget::Stack::with_children(layers).into()
 }
 
 fn framed(event: window::Event) -> Message {

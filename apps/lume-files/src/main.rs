@@ -3364,6 +3364,7 @@ impl App {
             chooser::Event::ToggleFilterMenu => {
                 if let Some(ch) = &mut self.chooser {
                     ch.filter_menu_open = !ch.filter_menu_open;
+                    return if ch.filter_menu_open { lume_ui::shell::focus::let_go() } else { ch.after_filter_menu() };
                 }
                 Task::none()
             }
@@ -3372,7 +3373,8 @@ impl App {
                     ch.active_filter = idx;
                     ch.filter_menu_open = false;
                 }
-                self.sync_chooser_filter()
+                let back = self.chooser.as_ref().map_or_else(Task::none, chooser::ChooserState::after_filter_menu);
+                Task::batch([back, self.sync_chooser_filter()])
             }
             chooser::Event::ToggleChoiceBool(idx, on) => {
                 if let Some(ch) = &mut self.chooser
@@ -4557,8 +4559,15 @@ impl App {
         if let Some(ch) = &mut self.chooser
             && ch.filter_menu_open
         {
+            // In `nevoa` its rows hear these before; what comes here they did
+            // not want.
+            use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Enter, Home};
+            let of_menu = matches!(key.as_ref(), Key::Named(ArrowDown | ArrowLeft | ArrowRight | ArrowUp | End | Enter | Home));
+            if look::nevoa() && mods.is_empty() && of_menu {
+                return Task::none();
+            }
             ch.filter_menu_open = false;
-            return Task::none();
+            return ch.after_filter_menu();
         }
 
         let ctrl = mods.control();
@@ -5389,7 +5398,7 @@ impl Application for App {
             }
             if ch.filter_menu_open {
                 ch.filter_menu_open = false;
-                return Task::none();
+                return ch.after_filter_menu();
             }
         }
         if self.menu.is_some() || self.bookmark_menu.is_some() {
@@ -6570,6 +6579,23 @@ mod args_tests {
             ch.filter_menu_open = true;
             app.chooser = Some(ch);
         });
+    }
+
+    /// In `nevoa` its rows have the arrows and Enter; a letter closes it.
+    #[test]
+    fn the_arrows_leave_the_choosers_filters_open() {
+        let mut app = app_with_a_choice();
+        let mut open = |key: Key| {
+            let mut ch = chooser_state();
+            ch.filter_menu_open = true;
+            app.chooser = Some(ch);
+            let _ = app.on_key(Modifiers::empty(), key);
+            app.chooser.as_ref().is_some_and(|c| c.filter_menu_open)
+        };
+        for key in [Named::ArrowDown, Named::ArrowUp, Named::Home, Named::End, Named::Enter] {
+            assert_eq!(open(Key::Named(key)), look::nevoa(), "{key:?}");
+        }
+        assert!(!open(Key::Character("a".into())));
     }
 
     /// Escape is told twice, in either order: one layer closes, and what is
