@@ -2761,9 +2761,15 @@ impl Meant {
     }
 
     /// Whether this only gives the keyboard, and what would be pressed for it does something of its own. [`Kind::Other`] is also
-    /// what nobody knows, as the field of a program that describes nothing: that is asked about.
-    fn acts_to_type(&self, kind: Option<Kind>) -> bool {
-        self.to_type && kind.is_some_and(|kind| kind != Kind::Other)
+    /// what nobody knows, as the field of a program that describes nothing: that is asked about, see [`Self::asks_to_type`].
+    /// `agreed` without a kind is of what may be done over and over, as to close without saving.
+    fn acts_to_type(&self, kind: Option<Kind>, agreed: bool) -> bool {
+        self.to_type && kind.map_or(agreed, |kind| kind != Kind::Other)
+    }
+
+    /// Whether the order lets out what nobody knows, for a step that only types: the order is not for that, so the user says.
+    fn asks_to_type(&self, kind: Option<Kind>, agreed: bool) -> bool {
+        self.to_type && agreed && kind == Some(Kind::Other)
     }
 
     fn keys_to(field: &Element) -> Self {
@@ -2922,7 +2928,7 @@ const TITLE_COMES: Duration = Duration::from_millis(400);
 const FOLDER_COMES: Duration = Duration::from_millis(500);
 const ONE_LEFT_PRESS: &str = "refused: one click in each step, with the left button once or twice or the right one once. The \
      middle button closes tabs and pastes";
-/// A click for the keyboard is no order to press: it sends, erases, buys and throws away nothing, not even with a yes. What a field is called
+/// A click for the keyboard is no order to press: it sends, erases, buys and throws away nothing, and nobody is asked. What a field is called
 /// does not matter, for it is told by what it is.
 pub(crate) const NOT_TO_TYPE: &str = "refused: what is there does something when it is clicked, and this step only types, so nothing was clicked. \
      Look again and give the step the `element` of the text field";
@@ -3480,7 +3486,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 }
                 Err(why.into())
             }
-            Verdict::Ask(kind) if meant.acts_to_type(Some(kind)) => Err(NOT_TO_TYPE.into()),
+            Verdict::Ask(kind) if meant.acts_to_type(Some(kind), false) => Err(NOT_TO_TYPE.into()),
             Verdict::Free if meant.to_type && crate::lumeos_apps::throws_away(front, ops, &meant.said) => Err(NOT_TO_TYPE.into()),
             Verdict::Ask(kind) => match crate::lumeos_apps::question(front, ops, &asked, &meant.said, &before) {
                 // The apps of LumeOS list no menu: only lume-comp says that one is open, and a yes to an entry of it is for that menu.
@@ -3705,9 +3711,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         let judged = |spent| decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { spent, ..around });
                         let told = shared.lock().await.turn_guard.told.clone();
                         // What words of a page do is not known, so "Comentar" may be what sends.
-                        let Ordered { kind, asked_for, agreed, spends: order, already } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, false);
-                        if meant.to_type && agreed || meant.acts_to_type(kind) {
+                        let Ordered { kind, mut asked_for, agreed, spends: order, already } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, false);
+                        if meant.acts_to_type(kind, agreed) {
                             return Err(NOT_TO_TYPE.into());
+                        }
+                        if meant.asks_to_type(kind, agreed) {
+                            asked_for = kind;
                         }
                         if let Some(order) = order {
                             spends.extend([order.into(), pressed_at(None, kind, front, &wm, &scene, text.dialog)]);
@@ -3740,7 +3749,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     } else {
                         click_unnamed(&around)?
                     };
-                    if meant.acts_to_type(Some(kind)) {
+                    if meant.acts_to_type(Some(kind), false) {
                         return Err(NOT_TO_TYPE.into());
                     }
                     if !first {
@@ -3816,9 +3825,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 // "Excluir…" only opens the box that asks, and the yes is for the button there.
                 let asks_first = element.menu && ["…", "..."].iter().any(|end| element.name.trim_end().ends_with(end));
                 let opens = asks_first || only_opens;
-                let Ordered { kind, asked_for, agreed, spends: order, already } = once_for_all(judged(spent)?, is, &told, opens || in_its_box);
-                if !opens && (meant.to_type && agreed || meant.acts_to_type(kind)) {
+                let Ordered { kind, mut asked_for, mut agreed, spends: order, already } = once_for_all(judged(spent)?, is, &told, opens || in_its_box);
+                if !opens && meant.acts_to_type(kind, agreed) {
                     return Err(NOT_TO_TYPE.into());
+                }
+                if !opens && meant.asks_to_type(kind, agreed) {
+                    (asked_for, agreed) = (kind, false);
                 }
                 if !opens {
                     spends.extend(order.map(String::from));
@@ -8907,6 +8919,33 @@ pub(crate) mod tests {
                         now_shows(&desk, vec![widget("", PARAGRAPH, about), widget(name, BUTTON, "")], None, false);
                         assert_eq!(run_at(&shared, &[types_into(name)]).await.error.as_deref(), Some(NOT_TO_TYPE), "{name}");
                         assert!(hud.none_came() && desk.lock().unwrap().acted.is_empty(), "{name}: {:?}", desk.lock().unwrap().acted);
+                    }
+                });
+            }
+
+            /// What nobody knows is asked about, also when the order would let it out: a click goes by the order, and a step that
+            /// types by the user alone.
+            #[test]
+            fn what_is_not_known_asks_before_it_is_pressed_to_type() {
+                on("asked::what_is_not_known_asks_before_it_is_pressed_to_type", Desk::new(None, vec![]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let begins = async || {
+                        new_request(&shared).await;
+                        later(&shared).await;
+                        shared.lock().await.asked = "clica em Weiter".into();
+                        desk.lock().unwrap().acted.clear();
+                        now_shows(&desk, vec![widget("", PARAGRAPH, "Sind Sie sicher?"), widget("Weiter", BUTTON, "")], None, true);
+                    };
+                    begins().await;
+                    assert_eq!(run_at(&shared, &[on_button("Weiter")]).await.error, None);
+                    assert!(hud.none_came() && desk.lock().unwrap().acted == ["clicked Weiter"], "the order is for the click");
+                    for yes in [false, true] {
+                        begins().await;
+                        let types = [types_into("Weiter")];
+                        let (report, asked) = tokio::join!(run_at(&shared, &types), user(&mut hud, vec![(yes, nothing())]));
+                        assert_eq!((asked.len(), report.error.as_deref() == Some(confirm::SAID_NO)), (1, !yes), "{:?}", report.error);
+                        assert_ne!(report.error.as_deref(), Some(NOT_TO_TYPE));
+                        assert_eq!(desk.lock().unwrap().acted.len(), usize::from(yes));
                     }
                 });
             }
