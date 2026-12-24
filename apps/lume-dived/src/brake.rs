@@ -602,10 +602,8 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
             if first_point(ops).is_some() && only.outdated(st) {
                 return Err(PICTURE_OLD.into());
             }
-            // An Escape for its menu, which has the keyboard now.
-            let closes_menu = escapes(ops) && menu_owner(&st.wm_state).is_some_and(|w| w.id == only.id);
             // Before the reasons of the window that is there now, which may name its app.
-            let ops = if closes_menu { ops.to_vec() } else { shifted(ops, only.moved(&st.wm_state)?) };
+            let ops = shifted(ops, only.moved_for(ops, &st.wm_state)?);
             let (target, mut programs) = input_lands(&st.wm_state, &st.config, &ops)?;
             // A menu of the window in front may go over its edge, on another window. Whether it is one is for
             // lume-comp to say, which takes a point outside only on a popup of the window.

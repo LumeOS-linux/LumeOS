@@ -3438,7 +3438,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             return Err(PICTURE_OLD.into());
         }
         // Of a window that took its place not even the refusal tells anything.
-        let ops = shifted(raw, only.moved(&wm)?);
+        let ops = shifted(raw, only.moved_for(raw, &wm)?);
         if presses && !only.menu && wm.windows.iter().any(|w| w.id == only.id) {
             // A click may be for a window beside the one in front: what counts is what that one says of the point.
             wm.focused_window = Some(only.id.clone());

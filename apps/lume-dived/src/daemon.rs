@@ -7674,6 +7674,12 @@ impl Pinned {
         }
         Ok((f64::from(now.x - x), f64::from(now.y - y)))
     }
+
+    /// The same for what `ops` do. An Escape alone, for a menu of that window that has the keyboard, has no point, and no
+    /// window is in front then. The menu of another window is no reason, nor is this one for anything but that Escape.
+    pub(crate) fn moved_for(&self, ops: &[DiveInputOp], wm: &WmState) -> Result<(f64, f64), String> {
+        if crate::brake::escapes(ops) && crate::brake::has_its_menu_open(wm, &self.id) { Ok((0.0, 0.0)) } else { self.moved(wm) }
+    }
 }
 
 /// `ops` with every point `(dx, dy)` further.
@@ -7838,7 +7844,7 @@ async fn dispatch_once(
         Ok(admitted) => admitted,
         Err(why) => {
             // Of a window that took its place not even the refusal tells anything.
-            let why = only.moved(&shared.lock().await.wm_state).err().unwrap_or(why);
+            let why = only.moved_for(ops, &shared.lock().await.wm_state).err().unwrap_or(why);
             return_lease(shared, Some(lease)).await;
             return Err(why.into());
         }
@@ -8830,7 +8836,7 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id == "in-hand" || id.starts_with("dropped-") && inputs(&log) < 4) => {
                                 json!({ "ok": false, "error": "refused: the user is dragging the target window", "reason": "window_dragged", "ops_done": 0, "typed": 0 })
                             }
-                            Some("dive_input") if req["target_window_id"] == "dropped-behind" => {
+                            Some("dive_input") if req["target_window_id"] == "dropped-behind" || req["target_window_id"] == "menu-elsewhere" => {
                                 json!({ "ok": false, "error": "refused: the target window has no keyboard focus", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
