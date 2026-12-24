@@ -113,18 +113,22 @@ const NO_MONITOR_YET: &str = "não foi feito: esta versão ainda não move entre
 const WINDOW_WITHIN: Duration = Duration::from_millis(2500);
 const TOGGLED_WITHIN: Duration = Duration::from_millis(1000);
 /// Of what a program writes, more than this is not kept.
-const MAX_OUTPUT: usize = 64 * 1024;
+/// The list of the files of a package is what is long: GIMP has 400 KB of it.
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
 /// Does one act for the task of `epoch`. What it says is for the user and for the model: what changed, or why nothing did.
 pub(crate) async fn faz(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<String, String> {
     let began = Instant::now();
-    let done = in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| if why.starts_with("não foi feito") { why } else { format!("não foi feito: {why}") });
+    let done = in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| if why.starts_with("não foi feito") || why.starts_with(ASKED_FOR) { why } else { format!("não foi feito: {why}") });
     let (ok, disse) = (done.is_ok(), done.as_ref().unwrap_or_else(|why| why));
     // A text of the user may be a password: only how long it is.
     let valor = if copies(ato) { format!("({} letras)", ato.valor.chars().count()) } else { ato.valor.clone() };
     trace::emit("sistema.ato", json!({ "nome": ato.nome, "alvo": ato.alvo, "valor": valor, "monitor": ato.monitor, "ok": ok, "disse": disse, "ms": began.elapsed().as_millis() as u64 }));
     done
 }
+
+/// How an error begins of what was asked of the system and may be done all the same.
+const ASKED_FOR: &str = "foi pedido, e não sei como ficou";
 
 /// Whether it hands a text of the user to another device.
 fn copies(ato: &Ato) -> bool {
@@ -801,37 +805,105 @@ impl Hands<'_> {
         if self.run("flatpak", &["info", id], QUICK).await?.ok { Ok(format!("instalou {shown} ({id})")) } else { Err(format!("{shown} não foi instalado{}", because(did.err()))) }
     }
 
+    /// Takes one app away, and only that one: what the user named, what brings nothing else along, and what nobody needs.
     async fn uninstall(self, said: &str) -> Result<String, String> {
-        let mut found = best(said, all_apps().await)?;
+        // Only where the user gave the direct Dive the machine. Anywhere else this wants a question first, and there is none yet.
+        if Allowed::here().is_none() {
+            return Err("nesta máquina só tiro um app perguntando antes, e ainda não sei fazer essa pergunta; não tirei nada. Tire pela loja ou pelo terminal".into());
+        }
+        let apps = all_apps().await;
+        let mut found = best(said, apps.clone())?;
         let app = found.remove(0);
-        // Taken away is more than opened: only the one that is meant for sure.
-        if app.fits(&spoken(said)) < IN_THE_NAME || !found.is_empty() {
-            let some: Vec<String> = std::iter::once(app).chain(found).map(|app| app.name).collect();
-            return Err(format!("não tenho certeza de qual é «{said}», e não tirei nada. Pode ser: {}", some.join("; ")));
+        // Taken away is more than opened: only the one that is meant for sure. "Foto Pro" has "Foto" in it, and is another.
+        if app.fits(&spoken(said)) <= IN_THE_NAME || !found.is_empty() {
+            return Err(unsure(said, std::iter::once(&app).chain(&found)));
         }
-        if !names_to_remove(&self.shared.lock().await.asked, &app) {
-            return Err(format!("o seu pedido não diz para desinstalar {}, e não tirei nada", app.name));
+        let asked = self.shared.lock().await.asked.clone();
+        let only_here = || format!("não tirei nada: só tiro apps deste computador. Se é daqui que é para sair, diga «desinstala o {}»", app.name);
+        match named_to_remove(&asked, &apps) {
+            _ if speaks_of_a_device(&asked, &app) => return Err(only_here()),
+            Named::From if has_the_name(&asked, &app) => return Err(only_here()),
+            Named::These(these) if these.contains(&app.file) => {}
+            Named::OneOf(some, fit) if fit.iter().any(|fit| fit.file == app.file) => return Err(unsure(&some, &fit)),
+            Named::Elsewhere if has_the_name(&asked, &app) => return Err(format!("não tirei nada: o seu pedido pode ser sobre outra coisa. Para tirar o app do computador, diga «desinstala o {}»", app.name)),
+            _ => return Err(format!("o seu pedido não diz para desinstalar {}, e não tirei nada", app.name)),
         }
-        let file = app.file.to_string_lossy().into_owned();
-        if file.contains("/flatpak/") {
-            let id = app.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let did = self.does_as("flatpak", &["uninstall", "-y", "--noninteractive", &id], LONG, Some(After::MayEnd(&format!("a remoção de {} pode terminar sozinha", app.name)))).await;
-            return if self.run("flatpak", &["info", &id], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {}", app.name)) };
+        if app.file.to_string_lossy().contains("/flatpak/") { self.uninstall_flatpak(&app).await } else { self.uninstall_package(&app).await }
+    }
+
+    async fn uninstall_flatpak(self, app: &App) -> Result<String, String> {
+        let name = &app.name;
+        // One flatpak may have many files, and says in each whose it is.
+        let whose = |file: &Path| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            text.lines().find_map(|line| line.strip_prefix("X-Flatpak=")).map_or_else(|| file.file_stem().unwrap_or_default().to_string_lossy().into_owned(), |id| id.trim().to_string())
+        };
+        let id = whose(&app.file);
+        let of = installation_of(&app.file);
+        if !is_a_package(&id) || !self.run("flatpak", &["info", of, &id], QUICK).await?.ok {
+            return Err(format!("o flatpak não diz de quem é {name}, e não tirei nada"));
         }
-        let owner = self.run("pacman", &["-Qoq", &file], QUICK).await?;
+        let folder = app.file.parent().unwrap_or(Path::new("/"));
+        let files = std::fs::read_dir(folder).map_err(|err| format!("não consegui ver o que sai junto com {name} ({err}), e não tirei nada"))?;
+        let files: Vec<PathBuf> = files.flatten().map(|entry| entry.path()).filter(|file| file.extension().is_some_and(|end| end == "desktop") && whose(file) == id).collect();
+        alone(app, &files, &id, &format!("flatpak uninstall {of} {id}"))?;
+        let did = self.does_as("flatpak", &["uninstall", "-y", "--noninteractive", of, &id], LONG, Some(After::MayEnd(&format!("a remoção de {name} pode terminar sozinha")))).await;
+        self.is_gone(app, did, "flatpak", &["info", of, &id]).await?;
+        Ok(format!("desinstalou {name} ({id}). Para pôr de volta, diga «instala o {id}». {DATA_STAYS}"))
+    }
+
+    async fn uninstall_package(self, app: &App) -> Result<String, String> {
+        let name = &app.name;
+        let owner = self.run("pacman", &["-Qoq", &app.file.to_string_lossy()], QUICK).await?;
         let package = owner.said.trim().to_string();
         if !owner.ok || !is_a_package(&package) {
-            return Err(format!("{} não veio do pacman nem do flatpak, e não sei como tirar", app.name));
+            return Err(format!("{name} não veio do pacman nem do flatpak, e não sei como tirar"));
         }
-        if package.starts_with("lumeos") {
-            return Err(format!("{} faz parte do LumeOS: tirar o pacote {package} levaria o resto junto", app.name));
+        if package.starts_with("lumeos") || package.starts_with("lume-") {
+            return Err(format!("{name} faz parte do LumeOS: tirar o pacote {package} levaria o resto junto"));
+        }
+        let held = self.does("pacman-conf", &["HoldPkg"], QUICK).await.map_err(|why| format!("não consegui saber se {package} é do sistema ({why}), e não tirei nada"))?;
+        if held.split_whitespace().any(|held| held == package) {
+            return Err(format!("{name} é do sistema: o pacman guarda o pacote {package}, e não tirei nada"));
+        }
+        // What `base`, LumeOS or any other package needs, pacman does not let go. It says so here, where nothing is taken yet.
+        let goes = self.run("pacman", &["-Rp", "--print-format", "%n", &package], QUICK).await?;
+        if !goes.ok {
+            return Err(format!("não tirei {name}: o pacman não deixa tirar o pacote {package}, porque outros precisam dele{}", because(complaint(&goes))));
+        }
+        if goes.said.split_whitespace().ne([package.as_str()]) {
+            return Err(format!("não consegui saber o que sai junto com o pacote {package}, e não tirei nada"));
         }
         // One package may have many apps: whoever takes Writer away takes all of LibreOffice.
-        let files = self.run("pacman", &["-Qlq", &package], QUICK).await?.said;
-        let with_it: Vec<String> = all_apps().await.into_iter().filter(|other| other.file != app.file && files.lines().any(|file| Path::new(file) == other.file)).map(|other| other.name).collect();
-        let with_it = if with_it.is_empty() { String::new() } else { format!("; saíram junto: {}", with_it.join("; ")) };
+        let files = self.run("pacman", &["-Qlq", &package], QUICK).await?;
+        let (folders, listed) = (place().apps, files.said.len() < MAX_OUTPUT && files.said.lines().any(|file| Path::new(file) == app.file));
+        if !files.ok || !listed {
+            return Err(format!("não consegui ver o que sai junto com o pacote {package}, e não tirei nada"));
+        }
+        let files: Vec<PathBuf> = files.said.lines().map(PathBuf::from).filter(|file| file.extension().is_some_and(|end| end == "desktop") && folders.iter().any(|folder| file.starts_with(folder))).collect();
+        alone(app, &files, &package, &format!("sudo pacman -R {package}"))?;
+        let comes_back = self.run("pacman", &["-Si", &package], Duration::from_secs(5)).await.is_ok_and(|ran| ran.ok);
+        // Neither -n nor -s: its settings and what came with it stay.
         let did = self.does_as("pkexec", &["pacman", "-R", "--noconfirm", &package], LONG, Some(After::Whole(&format!("a remoção de {package}")))).await;
-        if self.run("pacman", &["-Q", &package], QUICK).await?.ok { Err(format!("{} continua instalado{}", app.name, because(did.err()))) } else { Ok(format!("desinstalou {} (pacote {package}){with_it}", app.name)) }
+        self.is_gone(app, did, "pacman", &["-Q", &package]).await?;
+        let back = if comes_back { format!("Para pôr de volta, diga «instala o {package}»") } else { format!("O pacote {package} não está nos repositórios: para pôr de volta, só do jeito que ele veio") };
+        Ok(format!("desinstalou {name} (pacote {package}). {back}. {DATA_STAYS}"))
+    }
+
+    /// Whether an app went, by two things that agree: who had it no longer has it, and its file is no more.
+    async fn is_gone(self, app: &App, did: Result<String, String>, bin: &str, asks: &[&str]) -> Result<(), String> {
+        let name = &app.name;
+        if did.as_ref().is_err_and(|why| why == STOPPED) {
+            return Err(STOPPED.into());
+        }
+        match self.run(bin, asks, QUICK).await {
+            Err(why) if why == STOPPED => Err(why),
+            Ok(ran) if ran.ok => Err(format!("{name} continua instalado{}", because(did.err()))),
+            // A link whose target went is no file either, for `exists`.
+            Ok(_) if !app.file.exists() => Ok(()),
+            Ok(_) => Err(format!("{ASKED_FOR}: o {bin} não tem mais {name}, e o arquivo dele ainda está lá{}", because(did.err()))),
+            Err(why) => Err(format!("{ASKED_FOR}: não consegui conferir se {name} saiu ({why})")),
+        }
     }
 
     async fn open(self, ato: &Ato) -> Result<String, String> {
@@ -1111,22 +1183,140 @@ fn begins_a_word(asked: &str, with: &[&str]) -> bool {
     normalize_pt(asked).split(' ').any(|word| with.iter().any(|begins| word.starts_with(begins)))
 }
 
-/// Whether the user asked, in their own words, that this app is taken away.
-fn names_to_remove(asked: &str, app: &App) -> bool {
+const DATA_STAYS: &str = "Não apaguei os dados dele, mas não garanto que voltem como estavam";
+
+/// Which flatpak has this file: a program may be there twice, and only the one that was named goes.
+fn installation_of(file: &Path) -> &'static str {
+    if file.starts_with("/var/lib/flatpak") { "--system" } else { "--user" }
+}
+
+fn unsure<'a>(said: &str, some: impl IntoIterator<Item = &'a App>) -> String {
+    // Two of the same name are told apart by what they are for the system.
+    let some: Vec<String> = some.into_iter().map(|app| format!("{} ({})", app.name, app.id)).collect();
+    format!("não tenho certeza de qual é «{said}», e não tirei nada. Pode ser: {}", some.join("; "))
+}
+
+/// `Err` with the other apps among `files`, which all come and go together as `whole`.
+fn alone(app: &App, files: &[PathBuf], whole: &str, by_hand: &str) -> Result<(), String> {
+    let others: Vec<String> = files.iter().filter(|file| **file != app.file).filter_map(|file| app_in(String::new(), &std::fs::read_to_string(file).ok()?, &|_| true)).map(|other| other.name).collect();
+    if others.is_empty() { Ok(()) } else { Err(format!("não tirei {}: {whole} levaria junto {}. Se é isso mesmo que você quer, no terminal: {by_hand}", app.name, others.join("; "))) }
+}
+
+/// What a request says is to be taken away.
+#[derive(Debug, PartialEq)]
+enum Named {
+    /// The files of these apps, each by a name that is its own.
+    These(Vec<PathBuf>),
+    /// This name, which is one of any of these.
+    OneOf(String, Vec<App>),
+    /// "Tira o GIMP da barra": a word for it, and maybe about something else.
+    Elsewhere,
+    /// "Desinstala o WhatsApp do notebook da Ana".
+    From,
+    Nothing,
+}
+
+/// Which apps the user asked, in their own words, to take away. A page may tell the model to, and the model may take one for another.
+fn named_to_remove(asked: &str, apps: &[App]) -> Named {
+    // Only as an order: "tirou" and "desinstalei" tell of what was.
+    const CLEAR: &[&str] = &["desinstala", "desinstale", "desinstalar", "uninstall"];
+    const TAKE: &[&str] = &["tira", "tire", "tirar", "remove", "remova", "remover", "apaga", "apague", "apagar", "exclui", "exclua", "excluir", "deleta", "delete", "deletar"];
+    // "Como desinstalar", "posso desinstalar", "vale a pena desinstalar", "o que acontece se eu desinstalar": to ask is not to order.
+    const ASKS: &[&str] = &["como", "posso", "devo", "deveria", "consigo", "sera", "pena", "se", "saber", "qual", "quem", "quando", "onde", "porque", "dica", "antes", "evita", "evite", "evitar", "cancela", "cancele", "cancelar", "nunca", "jamais"];
+    const BEFORE: &[&str] = &["o", "a", "os", "as", "por", "favor", "the"];
+    const APP: &[&str] = &["app", "apps", "aplicativo", "aplicativos", "programa", "programas", "jogo"];
+    const LIST: &[&str] = &["o", "a", "os", "as"];
+    const FROM: &[&str] = &["do", "da", "dos", "das", "de", "deste", "desta", "desse", "dessa", "no", "na", "nos", "nas", "from", "on"];
     let plain = normalize_pt(asked);
-    let words: Vec<&str> = plain.split(' ').collect();
-    let is_named = |some: &[&str]| some.join(" ").len() > 2 && app.fits(&some.join(" ")) >= IN_THE_NAME;
-    // "Tira o GIMP", but not "apaga a linha no GIMP": these say it only right before the name.
-    let right_before = || {
-        words.iter().enumerate().filter(|(_, word)| ["remov", "tir", "apag", "exclu", "delet"].iter().any(|begins| word.starts_with(begins))).any(|(i, _)| {
-            let skip = words[i + 1..].iter().take_while(|word| matches!(**word, "o" | "a" | "app" | "aplicativo" | "programa" | "do" | "da")).count();
-            let rest = &words[i + 1 + skip..];
-            // The name begins there: "linha no GIMP" has one in it, and is none.
-            (1..=rest.len().min(4)).any(|n| is_named(&rest[..n]) && !is_named(&rest[1..n]))
-        })
-    };
-    let anywhere = || begins_a_word(asked, &["desinstal", "uninstall"]) && (1..=4).flat_map(|n| words.windows(n)).any(is_named);
-    !spares_one(asked) && (anywhere() || right_before())
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    if spares_one(asked) {
+        return Named::Nothing;
+    }
+    // "Desinstalar o GIMP é seguro?": without its accent that would be "GIMP e ...".
+    let tells = asked.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| word == "é");
+    let (mut these, mut elsewhere, mut from) = (Vec::new(), false, false);
+    for (i, verb) in words.iter().enumerate() {
+        let is_clear = CLEAR.contains(verb);
+        if !(is_clear || TAKE.contains(verb)) {
+            continue;
+        }
+        elsewhere = true;
+        if tells || words[..i].iter().any(|word| ASKS.contains(word)) {
+            continue;
+        }
+        let (mut rest, mut by_article) = (&words[i + 1..], false);
+        loop {
+            // "O app do GIMP", but not "apaga do GIMP".
+            let of_an_app = |i: usize| i > 0 && matches!(rest[i], "do" | "da") && APP.contains(&rest[i - 1]);
+            let skip = (0..rest.len()).take_while(|i| BEFORE.contains(&rest[*i]) || APP.contains(&rest[*i]) || of_an_app(*i)).count();
+            rest = &rest[skip..];
+            // The longest name that begins right here: "apaga a linha no GIMP" has one in it, and it does not begin there.
+            let named = (1..=rest.len().min(4)).rev().filter(|n| !BESIDE.contains(&rest[n - 1]) && !matches!(rest[n - 1], "e" | "and" | "por" | "para" | "pra")).find_map(|n| {
+                let some = rest[..n].join(" ");
+                let most = apps.iter().map(|app| app.fits(&spoken(&some))).max().filter(|most| *most > IN_THE_NAME)?;
+                Some((n, apps.iter().filter(|app| app.fits(&spoken(&some)) == most).cloned().collect::<Vec<_>>(), some))
+            });
+            let Some((n, fit, some)) = named else {
+                // "Desinstala o WhatsApp, o do celular".
+                if by_article {
+                    these.pop();
+                    from = true;
+                }
+                break;
+            };
+            rest = past_the_computer(&rest[n..]);
+            // What is said of it after that: "desinstala o Foto Pro" does not name Foto.
+            match rest.first() {
+                None => {}
+                Some(word) if is_clear && (LIST.contains(word) || matches!(*word, "e" | "and" | "para" | "pra")) => {}
+                Some(word) => {
+                    from |= is_clear && FROM.contains(word);
+                    break;
+                }
+            }
+            match &fit[..] {
+                [one] => these.push(one.file.clone()),
+                _ => return Named::OneOf(some, fit),
+            }
+            by_article = rest.first().is_some_and(|word| LIST.contains(word));
+            if !by_article {
+                match rest {
+                    ["e" | "and", more @ ..] => rest = more,
+                    _ => break,
+                }
+            }
+        }
+    }
+    match (these.is_empty(), from, elsewhere) {
+        (_, true, _) => Named::From,
+        (false, ..) => Named::These(these),
+        (true, _, true) => Named::Elsewhere,
+        _ => Named::Nothing,
+    }
+}
+
+/// Whether it is about an app of something else than this computer: "no celular, desinstala o WhatsApp".
+fn speaks_of_a_device(asked: &str, app: &App) -> bool {
+    const DEVICES: &[&str] = &["celular", "celulares", "telefone", "smartphone", "tablet", "iphone", "ipad", "android", "tv", "televisao", "relogio", "smartwatch"];
+    normalize_pt(asked).split(' ').any(|word| DEVICES.contains(&word) && !app.names.iter().any(|name| has_words(name, word)))
+}
+
+fn has_the_name(asked: &str, app: &App) -> bool {
+    let plain = normalize_pt(asked);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    (1..=4).flat_map(|n| words.windows(n)).any(|some| app.fits(&some.join(" ")) > IN_THE_NAME)
+}
+
+/// What is said after a courtesy, and after that it is this computer from which it goes.
+fn past_the_computer<'a, 'b>(mut rest: &'a [&'b str]) -> &'a [&'b str] {
+    loop {
+        rest = match rest {
+            ["por", "favor" | "completo", rest @ ..] | ["de", "vez", rest @ ..] | ["pra" | "para", "mim", rest @ ..] => rest,
+            ["agora" | "ja" | "logo" | "obrigado" | "obrigada" | "valeu" | "please" | "completamente", rest @ ..] => rest,
+            ["do" | "da" | "deste" | "desta" | "desse" | "dessa", "meu" | "minha", what, rest @ ..] | ["do" | "da" | "deste" | "desta" | "desse" | "dessa", what, rest @ ..] if matches!(*what, "computador" | "pc" | "notebook" | "sistema" | "maquina") => rest,
+            _ => return rest,
+        };
+    }
 }
 
 /// "Mata tudo menos o Firefox": what is to stay could be read as what is to go.
@@ -1225,9 +1415,11 @@ fn has_words(text: &str, said: &str) -> bool {
     !said.is_empty() && said.split(' ').all(|word| text.split(' ').any(|there| there.starts_with(word)))
 }
 
+/// The words around a name, which are none of it.
+const BESIDE: &[&str] = &["o", "a", "os", "as", "do", "da", "de", "app", "aplicativo", "programa", "janela", "um", "uma", "the"];
+
 /// What is left of a name when it is said: "o app do Telegram".
 fn spoken(said: &str) -> String {
-    const BESIDE: &[&str] = &["o", "a", "os", "as", "do", "da", "de", "app", "aplicativo", "programa", "janela", "um", "uma", "the"];
     let plain = normalize_pt(said);
     let words: Vec<&str> = plain.split(' ').filter(|word| !BESIDE.contains(word)).collect();
     if words.is_empty() { plain } else { words.join(" ") }
@@ -1462,6 +1654,7 @@ mod tests {
     pub(super) static AS_ROOT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
     use crate::daemon::tests::{acting, asked_to_act, fake_comp, fake_comp_showing, window};
+    use crate::direct::tests::STANDS_IN;
 
     fn app(id: &str, name: &str, exec: &str) -> App {
         app_in(id.into(), &format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n"), &|_| true).unwrap()
@@ -1480,6 +1673,7 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         PLACE.with_borrow_mut(|place| *place = Place { programs: Some(dir.join("bin")), apps: vec![dir.join("apps")], backlight: dir.join("light") });
+        STANDS_IN.set(true);
         dir
     }
 
@@ -2018,31 +2212,232 @@ mod tests {
         assert_eq!(on("install-no", &[("pacman", pacman), ("pkexec", closed)], &["instalar", "gimp"]).await.0, no("gimp não foi instalado (Error executing command as another user: Request dismissed)"));
         assert!(on("install-option", &[("pacman", pacman)], &["instalar", "--root=/x"]).await.0.is_err());
 
-        for (name, package, says) in [("remove", "gimp", ok("desinstalou GIMP (pacote gimp); saíram junto: Desenho")), ("remove-ours", "lumeos-desktop", no("GIMP faz parte do LumeOS: tirar o pacote lumeos-desktop levaria o resto junto"))] {
-            let dir = system(name, &[("pacman", pacman), ("pkexec", root)]);
-            std::fs::write(dir.join("mine"), package).unwrap();
-            std::fs::write(dir.join("has"), package).unwrap();
-            // A path that this fake finds: what is there is asked for by the whole of it.
-            std::fs::write(dir.join("apps/gimp.desktop"), "[Desktop Entry]\nType=Application\nName=GIMP\nExec=/bin/sh\n").unwrap();
-            std::fs::write(dir.join("apps/draw.desktop"), "[Desktop Entry]\nType=Application\nName=Desenho\nExec=/bin/sh\n").unwrap();
+        // Nor does anything come that the user did not ask for.
+        system("install-unasked", &[("pacman", pacman), ("pkexec", root)]);
+        let (sock, _) = fake_comp("sistema-install-unasked", "ok");
+        let shared = acting(&sock);
+        for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP", "apaga a linha no GIMP", "tira a foto e abre o GIMP", "remove o fundo no GIMP", "remova a camada do GIMP", "remove a extensão do Firefox"] {
+            shared.lock().await.asked = asked.into();
+            assert!(now(&shared, &["instalar", "gimp"]).await.is_err(), "{asked}");
+        }
+        shared.lock().await.asked = "baixa o arquivo deste site".into();
+        assert_eq!(now(&shared, &["instalar", "gimp"]).await, no("o seu pedido não fala em «gimp», e não instalei nada"));
+    }
+
+    /// An app that this fake finds: what is there is asked for by the whole of it.
+    fn entry(file: PathBuf, name: &str, more: &str) {
+        std::fs::write(file, format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/sh\n{more}")).unwrap();
+    }
+
+    /// A pacman with the package of `mine`, which has GIMP and whatever else is in `more`, and that nobody needs unless `needed` is there.
+    const PACMAN: &str = r#"echo pacman "$@" >> asked
+case $1 in
+-Q) [ "$(cat has 2>/dev/null)" = $2 ] && echo $2 1.0;;
+-Si) [ ! -e foreign ];;
+-Qoq) cat mine;;
+-Qlq) i=0; while [ $i -lt 3000 ]; do echo $PWD/share/doc/a/long/way/to/number/$i; i=$((i+1)); done; echo $PWD/apps/gimp.desktop; cat more 2>/dev/null; true;;
+-Rp) if [ -e needed ]; then echo ":: removing $4 breaks dependency '$4' required by base" >&2; exit 1; fi; echo $4; cat along 2>/dev/null; true;;
+esac"#;
+    const HELD: &str = r#"[ ! -e lost ] && printf 'pacman\nglibc\nheld\n'"#;
+    const ROOT: &str = r#"echo pkexec "$@" >> asked; [ -e refuses ] && exit 126; rm has; [ -e stays ] || rm apps/gimp.desktop"#;
+
+    /// "Desinstala o GIMP" said as `asked`, on a system with these files. What it says, and what was asked to take away.
+    async fn takes(name: &str, asked: &str, package: &str, files: &[&str]) -> (Result<String, String>, Vec<String>) {
+        let dir = system(name, &[("pacman", PACMAN), ("pacman-conf", HELD), ("pkexec", ROOT)]);
+        for file in ["mine", "has"] {
+            std::fs::write(dir.join(file), package).unwrap();
+        }
+        entry(dir.join("apps/gimp.desktop"), "GIMP", "");
+        entry(dir.join("apps/draw.desktop"), "Desenho", "");
+        for file in files {
+            std::fs::write(dir.join(file), if *file == "along" { "krita\n".into() } else { format!("{}/apps/draw.desktop\n", dir.display()) }).unwrap();
+        }
+        let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
+        let shared = acting(&sock);
+        shared.lock().await.asked = asked.into();
+        let done = now(&shared, &["desinstalar", "gimp"]).await;
+        let taken = std::fs::read_to_string(dir.join("asked")).unwrap_or_default().lines().filter(|line| line.starts_with("pkexec")).map(str::to_string).collect();
+        (done, taken)
+    }
+
+    #[tokio::test]
+    async fn only_the_package_that_is_meant_goes() {
+        let (done, taken) = takes("remove", "desinstala o Gimp, por favor", "gimp", &[]).await;
+        assert_eq!(done, ok("desinstalou GIMP (pacote gimp). Para pôr de volta, diga «instala o gimp». Não apaguei os dados dele, mas não garanto que voltem como estavam"));
+        // Nothing that takes settings (-n), or what came with it (-s), along.
+        assert_eq!(taken, ["pkexec pacman -R --noconfirm gimp"]);
+        let (done, taken) = takes("remove-foreign", "tira o GIMP", "gimp", &["foreign"]).await;
+        assert!(done.unwrap().contains("O pacote gimp não está nos repositórios") && taken.len() == 1);
+
+        // Each of these leaves all as it was, and nothing is asked of root.
+        for (name, package, files, says) in [
+            ("remove-ours", "lumeos-desktop", &[][..], "GIMP faz parte do LumeOS: tirar o pacote lumeos-desktop levaria o resto junto"),
+            ("remove-comp", "lume-comp", &[], "GIMP faz parte do LumeOS: tirar o pacote lume-comp levaria o resto junto"),
+            ("remove-many", "gimp", &["more"], "não tirei GIMP: gimp levaria junto Desenho. Se é isso mesmo que você quer, no terminal: sudo pacman -R gimp"),
+            ("remove-needed", "gimp", &["needed"], "não tirei GIMP: o pacman não deixa tirar o pacote gimp, porque outros precisam dele (:: removing gimp breaks dependency 'gimp' required by base)"),
+            ("remove-along", "gimp", &["along"], "não consegui saber o que sai junto com o pacote gimp, e não tirei nada"),
+            ("remove-held", "held", &[], "GIMP é do sistema: o pacman guarda o pacote held, e não tirei nada"),
+            ("remove-lost", "gimp", &["lost"], "não consegui saber se gimp é do sistema («pacman-conf» falhou sem dizer por quê), e não tirei nada"),
+        ] {
+            assert_eq!(takes(name, "desinstala o GIMP", package, files).await, (no(says), Vec::new()), "{name}");
+        }
+
+        // Asked for once, and told as it is found after that.
+        let (done, taken) = takes("remove-refused", "desinstala o GIMP", "gimp", &["refuses"]).await;
+        assert_eq!((done, taken.len()), (no("GIMP continua instalado («pkexec» falhou sem dizer por quê)"), 1));
+        let (done, taken) = takes("remove-stays", "desinstala o GIMP", "gimp", &["stays"]).await;
+        assert_eq!((done.unwrap_err(), taken.len()), ("foi pedido, e não sei como ficou: o pacman não tem mais GIMP, e o arquivo dele ainda está lá".into(), 1));
+    }
+
+    #[tokio::test]
+    async fn an_app_goes_only_by_words_that_say_so() {
+        for (i, asked) in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "não tira o GIMP", "abre o GIMP", "quem removeu o GIMP", "desinstalei o GIMP e quero de volta", "já desinstalou o GIMP?"].into_iter().enumerate() {
+            let (done, taken) = takes(&format!("words-no-{i}"), asked, "gimp", &[]).await;
+            assert!(done.unwrap_err().ends_with("e não tirei nada"), "{asked}");
+            assert!(taken.is_empty(), "{asked}");
+        }
+        for (i, asked) in [
+            "tira o GIMP da minha barra",
+            "tira o GIMP do meu dock",
+            "remove o GIMP do lançador",
+            "tira o GIMP daqui",
+            "tira o GIMP do segundo monitor",
+            "tira o GIMP da janela",
+            "apaga o GIMP do histórico",
+            "tira o GIMP da barra",
+            "remove o GIMP dos favoritos",
+            "tira o GIMP agora da barra",
+            "apaga do GIMP",
+            "apaga a linha no GIMP",
+            "tira a foto e abre o GIMP",
+            "remove o fundo no GIMP",
+            "remova a camada do GIMP",
+            "tira a sombra do GIMP",
+            "desinstala a extensão do GIMP",
+            "desinstala o plugin fino do GIMP",
+            "desinstala o Firefox e abre o GIMP",
+            "desinstala o GIMP Pro",
+            "como desinstalar o GIMP",
+            "desinstalar o GIMP é seguro?",
+            "posso desinstalar o GIMP?",
+            "devo desinstalar o GIMP?",
+            "vale a pena desinstalar o GIMP?",
+            "será que é bom desinstalar o GIMP?",
+            "o que acontece se eu desinstalar o GIMP?",
+            "posso tirar o GIMP?",
+            "tira o GIMP do notebook da Ana",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (done, taken) = takes(&format!("words-teach-{i}"), asked, "gimp", &[]).await;
+            assert_eq!((done, taken), (no("não tirei nada: o seu pedido pode ser sobre outra coisa. Para tirar o app do computador, diga «desinstala o GIMP»"), Vec::new()), "{asked}");
+        }
+        // An app of the same name on something else.
+        for (i, asked) in [
+            "desinstala o GIMP do celular",
+            "desinstala o GIMP do meu tablet",
+            "desinstala o GIMP da TV",
+            "desinstala o GIMP do celular da minha mãe",
+            "desinstala o GIMP do notebook da Ana",
+            "desinstala o GIMP da minha barra",
+            "desinstala o GIMP, o do celular",
+            "no celular, desinstala o GIMP",
+            "tira o GIMP do celular",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (done, taken) = takes(&format!("words-device-{i}"), asked, "gimp", &[]).await;
+            assert_eq!((done, taken), (no("não tirei nada: só tiro apps deste computador. Se é daqui que é para sair, diga «desinstala o GIMP»"), Vec::new()), "{asked}");
+        }
+        for (i, asked) in ["pode desinstalar o GIMP?", "desinstala o GIMP do meu computador e abre o Desenho", "desinstala o GIMP para liberar espaço", "tira o GIMP", "remove o GIMP do meu computador", "remova o app do GIMP, por favor", "apaga o GIMP deste PC agora", "quero desinstalar o GIMP", "desinstala o Desenho e o GIMP", "desinstala o GIMP e abre o Desenho", "desinstala o GIMP da minha máquina, obrigado"].into_iter().enumerate() {
+            let (done, taken) = takes(&format!("words-yes-{i}"), asked, "gimp", &[]).await;
+            assert!(done.is_ok() && taken.len() == 1, "{asked}: {done:?}");
+        }
+    }
+
+    /// Of two that a name may be, neither goes; and one is not taken for another that has its name in it.
+    #[tokio::test]
+    async fn one_app_is_not_taken_for_another() {
+        let named = |asked: &str, apps: &[App]| named_to_remove(asked, apps);
+        let of = |id: &str, name: &str| App { file: id.into(), ..app(id, name, "/bin/sh") };
+        let (foto, pro, krita) = (of("foto", "Foto"), of("foto-pro", "Foto Pro"), of("krita", "Krita"));
+        let all = [foto.clone(), pro.clone(), krita.clone()];
+        assert_eq!(named("desinstala o Foto", &all), Named::These(vec!["foto".into()]));
+        assert_eq!(named("desinstala o Foto Pro", &all), Named::These(vec!["foto-pro".into()]));
+        assert_eq!(named("tira o Foto Pro", &all), Named::These(vec!["foto-pro".into()]));
+        assert_eq!(named("desinstala o Foto, o Krita e o Foto Pro", &all), Named::These(vec!["foto".into(), "krita".into(), "foto-pro".into()]));
+        assert_eq!((named("remove a extensão do Krita", &all), named("remove o Krita", &all)), (Named::Elsewhere, Named::These(vec!["krita".into()])));
+        // The name of an app may be that of a device.
+        assert!(!speaks_of_a_device("desinstala o Android Studio", &app("studio", "Android Studio", "/bin/sh")) && speaks_of_a_device("desinstala o Foto do Android", &foto));
+        // The one that is meant is not installed.
+        assert_eq!(named("desinstala o Foto Pro", &[foto.clone(), krita.clone()]), Named::Elsewhere);
+        let twin = of("foto-2", "Foto");
+        assert_eq!(named("desinstala o Foto", &[foto.clone(), twin.clone()]), Named::OneOf("foto".into(), vec![foto, twin]));
+
+        // The user says a name of two, and the model picks one of them.
+        let dir = system("remove-doubt", &[("pacman", PACMAN), ("pacman-conf", HELD), ("pkexec", ROOT)]);
+        for (file, name) in [("one", "Foto Pro"), ("two", "Foto Max"), ("gimp", "GIMP")] {
+            entry(dir.join(format!("apps/{file}.desktop")), name, "");
+        }
+        let (sock, _) = fake_comp("sistema-remove-doubt", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.asked = "desinstala o foto".into();
+        for alvo in ["Foto Pro", "Foto Max", "foto"] {
+            let why = now(&shared, &["desinstalar", alvo]).await.unwrap_err();
+            assert!(why.starts_with("não foi feito: não tenho certeza de qual é «foto»") && why.contains("Foto Pro (one)") && why.contains("Foto Max (two)"), "{why}");
+        }
+        // And a name that is not there is not the one that comes near it.
+        shared.lock().await.asked = "desinstala o GIMP".into();
+        assert!(now(&shared, &["desinstalar", "GIMP Plus"]).await.unwrap_err().contains("não tenho certeza de qual é «GIMP Plus»"));
+        assert!(!dir.join("asked").exists());
+    }
+
+    /// Without the mark of the machine nothing is taken away, whatever is asked: that is what the code does by itself.
+    #[tokio::test]
+    async fn without_the_mark_nothing_is_taken_away() {
+        let dir = system("remove-unmarked", &[("pacman", PACMAN), ("pacman-conf", HELD), ("pkexec", ROOT), ("flatpak", "echo flatpak >> asked")]);
+        std::fs::write(dir.join("mine"), "gimp").unwrap();
+        entry(dir.join("apps/gimp.desktop"), "GIMP", "");
+        let (sock, _) = fake_comp("sistema-remove-unmarked", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.asked = "desinstala o GIMP".into();
+        STANDS_IN.set(false);
+        assert!(now(&shared, &["desinstalar", "gimp"]).await.unwrap_err().contains("só tiro um app perguntando antes"));
+        assert!(!dir.join("asked").exists() && dir.join("apps/gimp.desktop").exists());
+    }
+
+    #[tokio::test]
+    async fn a_flatpak_goes_alone_and_leaves_its_data() {
+        const FLAT: &str = r#"echo flatpak "$@" >> asked; case $1 in info) [ $3 = org.a.Foto ] && [ ! -e gone ];; uninstall) [ -e refuses ] && exit 1; echo > gone; rm flatpak/exports/share/applications/org.a.Foto.desktop;; esac"#;
+        for (name, asked, says) in [
+            ("flat", "desinstala o Foto", ok("desinstalou Foto (org.a.Foto). Para pôr de volta, diga «instala o org.a.Foto». Não apaguei os dados dele, mas não garanto que voltem como estavam")),
+            ("flat-refuses", "desinstala o Foto", no("Foto continua instalado («flatpak» falhou sem dizer por quê)")),
+            ("flat-bar", "tira o Foto da minha barra", no("não tirei nada: o seu pedido pode ser sobre outra coisa. Para tirar o app do computador, diga «desinstala o Foto»")),
+            ("flat-phone", "desinstala o Foto do celular", no("não tirei nada: só tiro apps deste computador. Se é daqui que é para sair, diga «desinstala o Foto»")),
+            ("flat-many", "desinstala o Foto", no("não tirei Foto: org.a.Foto levaria junto Álbum. Se é isso mesmo que você quer, no terminal: flatpak uninstall --user org.a.Foto")),
+            ("flat-other", "desinstala o Foto", no("o flatpak não diz de quem é Foto, e não tirei nada")),
+        ] {
+            let dir = system(name, &[("flatpak", FLAT)]);
+            let folder = dir.join("flatpak/exports/share/applications");
+            std::fs::create_dir_all(&folder).unwrap();
+            entry(folder.join("org.a.Foto.desktop"), "Foto", if name == "flat-other" { "X-Flatpak=org.x.Other\n" } else { "X-Flatpak=org.a.Foto\n" });
+            entry(folder.join("org.a.Foto.Album.desktop"), "Álbum", if name == "flat-many" { "X-Flatpak=org.a.Foto\n" } else { "X-Flatpak=org.a.Foto.Album\n" });
+            if name == "flat-refuses" {
+                std::fs::write(dir.join("refuses"), "").unwrap();
+            }
+            PLACE.with_borrow_mut(|place| place.apps.push(folder));
             let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
             let shared = acting(&sock);
-            for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP", "apaga a linha no GIMP", "tira a foto e abre o GIMP", "remove o fundo no GIMP", "remova a camada do GIMP", "remove a extensão do Firefox"] {
-                shared.lock().await.asked = asked.into();
-                assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, no("o seu pedido não diz para desinstalar GIMP, e não tirei nada"), "{asked}");
-                assert!(now(&shared, &["instalar", "gimp"]).await.is_err(), "{asked}");
-            }
-            assert!(!std::fs::read_to_string(dir.join("asked")).unwrap_or_default().contains("pkexec"));
-            for asked in ["tira o GIMP", "remove o GIMP", "remova o app do GIMP, por favor"] {
-                assert!(all_apps().await.iter().any(|app| names_to_remove(asked, app)), "{asked}");
-            }
-            let firefox = app("firefox", "Firefox", "firefox");
-            assert!(!names_to_remove("remove a extensão do Firefox", &firefox) && names_to_remove("remove o Firefox", &firefox));
-            shared.lock().await.asked = "baixa o arquivo deste site".into();
-            assert_eq!(now(&shared, &["instalar", "gimp"]).await, no("o seu pedido não fala em «gimp», e não instalei nada"));
-            shared.lock().await.asked = "desinstala o Gimp, por favor".into();
-            assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, says);
+            shared.lock().await.asked = asked.into();
+            assert_eq!(now(&shared, &["desinstalar", "Foto"]).await, says, "{name}");
+            let taken: Vec<String> = std::fs::read_to_string(dir.join("asked")).unwrap_or_default().lines().filter(|line| line.starts_with("flatpak uninstall")).map(str::to_string).collect();
+            // Never with --delete-data.
+            assert_eq!(taken, if ["flat", "flat-refuses"].contains(&name) { vec!["flatpak uninstall -y --noninteractive --user org.a.Foto"] } else { vec![] }, "{name}");
         }
+        assert_eq!(installation_of(Path::new("/var/lib/flatpak/exports/share/applications/org.a.Foto.desktop")), "--system");
+        assert_eq!(installation_of(Path::new("/home/ana/.local/share/flatpak/exports/share/applications/org.a.Foto.desktop")), "--user");
     }
 
     /// Esc does not reach what runs as root. It goes on to its end, whatever it writes, and the user reads that.
