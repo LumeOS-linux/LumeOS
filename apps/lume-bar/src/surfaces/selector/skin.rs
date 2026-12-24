@@ -8,8 +8,8 @@ use cosmic::iced::border::Radius;
 use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::{Background, Border, Color, Length, Shadow, Vector};
 use cosmic::widget::{self, container, text};
-use lume_ui::palette::Place;
 use lume_ui::shell::button;
+use lume_ui::palette::Place;
 use lume_ui::shell::sheet::sheet;
 use lume_ui::text::{Style, Text};
 use lume_ui::{palette, tokens};
@@ -191,15 +191,16 @@ impl Skin {
             return self.take(touch, if self.drawn { tokens::now().control.radius } else { tokens::RADIUS_CTL });
         }
         if self.drawn {
-            let c = &p.control;
-            let (fill, ink) = match (on, touch) {
-                // An accent picked in Settings goes lighter or darker until it reads.
-                (true, _) => (c.chosen, button::Look::new(button::Kind::Chosen, p).ink),
-                (_, Touch::Rest) => (Color::TRANSPARENT, p.fg),
-                (_, Touch::Over) => (c.fill_2, p.fg),
-                (_, Touch::Held) => (c.fill, p.fg),
+            let (c, chosen) = (&p.control, self.chosen());
+            let fill = match (on, touch) {
+                (true, Touch::Rest) => chosen.rest[0],
+                (true, Touch::Over) => chosen.hover[0],
+                (true, Touch::Held) => chosen.pressed[0],
+                (_, Touch::Rest) => Color::TRANSPARENT,
+                (_, Touch::Over) => c.hover,
+                (_, Touch::Held) => c.pressed,
             };
-            return (Plate::flat(fill, high / 2.0), ink);
+            return (Plate::flat(fill, high / 2.0), if on { chosen.ink } else { p.fg });
         }
         let fill = match (on, touch) {
             // Selected: a quiet grey, not the accent.
@@ -208,6 +209,17 @@ impl Skin {
             _ => Color::TRANSPARENT,
         };
         (Plate::flat(fill, tokens::RADIUS_CTL), p.fg)
+    }
+
+    /// The shell's button of the one in use.
+    fn chosen(&self) -> button::Look {
+        button::Look::new(button::Kind::Chosen, &self.look)
+    }
+
+    /// The sign on a button whose word is in `ink`: of the action in use, the
+    /// accent.
+    pub fn sign(&self, on: bool, primary: bool, ink: Color) -> Color {
+        if self.drawn && on && !primary { self.chosen().icon } else { ink }
     }
 
     fn take(&self, touch: Touch, radius: f32) -> (Plate, Color) {
@@ -238,7 +250,9 @@ impl Skin {
     pub fn key(&self, on_accent: bool) -> (Plate, Color, u16) {
         let p = &self.look;
         if self.drawn {
-            return (Plate::flat(p.control.top, tokens::now().key.radius), p.fg, 5);
+            // The accent under it is not to show through what is read on it.
+            let fill = if on_accent { p.sheet.solid } else { p.control.top };
+            return (Plate::flat(fill, tokens::now().key.radius), p.fg, 5);
         }
         let (line, ink) = if on_accent { (at(0.32, p.fg_on_accent), at(0.72, p.fg_on_accent)) } else { (self.veil(0.32), p.fg_subtle) };
         (Plate { line, line_w: 0.5, ..Plate::flat(Color::TRANSPARENT, 4.0) }, ink, 4)
@@ -301,6 +315,7 @@ mod tests {
             assert_eq!((chosen.fill, chosen.radius, ink), (skin.veil(0.17), tokens::RADIUS_CTL, p.fg));
             assert_eq!(skin.button(false, false, Touch::Rest, 28.0).0.fill, Color::TRANSPARENT);
             assert_eq!(skin.button(true, true, Touch::Rest, 28.0).0.fill, p.accent);
+            assert_eq!(skin.sign(true, false, p.fg), p.fg);
             assert_eq!(skin.solid(), if p.dark { TODAY_DARK } else { Color::WHITE });
             assert_eq!(skin.guide(30.0).2.top_left, 6.0);
         }
@@ -314,21 +329,42 @@ mod tests {
         }
     }
 
-    /// Before: 2.9:1 on the dark bar and 4.0:1 on the light one, with the
-    /// owner's accent.
+    /// The action in use is grey, whatever the accent, and reads.
     #[test]
-    fn drawn_the_action_in_use_reads_with_an_accent_picked_in_settings() {
+    fn drawn_the_action_in_use_is_flat_and_reads() {
         // Its colours are only in a build of its own (LUME_VISUAL).
         if !tokens::now().nevoa() {
             return;
         }
         for dark in [true, false] {
-            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
-            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
                 let skin = Skin::of(&Look::new(dark, accent, 1.0));
-                let (plate, ink) = skin.button(true, false, Touch::Rest, 28.0);
-                let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
-                assert!(c >= 4.5, "{accent:?}, dark {dark}: {c}");
+                for touch in [Touch::Rest, Touch::Over, Touch::Held] {
+                    let (plate, ink) = skin.button(true, false, touch, 28.0);
+                    assert_eq!((ink, plate.shadow), (skin.look.fg, Shadow::default()));
+                    let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
+                    assert!(c >= 4.5, "{accent:?}, dark {dark}: {c}");
+                    let c = contrast(skin.sign(true, false, ink), palette::atop(plate.fill, skin.solid()));
+                    assert!(c >= 3.0, "the sign, {accent:?}, dark {dark}: {c}");
+                }
+                assert_eq!(skin.button(true, false, Touch::Rest, 28.0).0.fill, skin.look.control.row_on);
+            }
+        }
+    }
+
+    #[test]
+    fn drawn_a_key_reads_on_the_button_it_is_on() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for dark in [true, false] {
+            for accent in [0x006ECE, 0xFFCC00, 0x202060_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)) {
+                let skin = Skin::of(&Look::new(dark, accent, 1.0));
+                for (on_accent, under) in [(true, accent), (false, skin.solid())] {
+                    let (plate, ink, _) = skin.key(on_accent);
+                    let c = contrast(ink, palette::atop(plate.fill, under));
+                    assert!(c >= 4.5, "{accent:?}, dark {dark}, on the accent {on_accent}: {c}");
+                }
             }
         }
     }

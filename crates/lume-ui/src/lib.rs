@@ -53,9 +53,21 @@ fn on_background(theme: &cosmic::Theme) -> Color {
 /// the content keeps its state; the veil takes no input.
 pub fn tab_entrance<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
-    (dx, shown): (f32, f32),
+    motion: (f32, f32),
     background: impl Fn(&cosmic::Theme) -> Color + 'static,
 ) -> Element<'a, M> {
+    tab_entrance_within(content, motion, 0.0, background)
+}
+
+/// The same for a content whose corners are round: the veil has them, `radius`,
+/// and covers nothing past the curve.
+pub fn tab_entrance_within<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    (dx, shown): (f32, f32),
+    radius: impl Into<cosmic::iced::border::Radius>,
+    background: impl Fn(&cosmic::Theme) -> Color + 'static,
+) -> Element<'a, M> {
+    let radius = radius.into();
     let veil = widget::container(widget::Space::new())
         .width(Length::Fill)
         .height(Length::Fill)
@@ -63,6 +75,7 @@ pub fn tab_entrance<'a, M: 'a>(
             let bg = background(theme);
             cosmic::iced::widget::container::Style {
                 background: (shown < 0.999).then(|| Background::Color(Color { a: bg.a * (1.0 - shown), ..bg })),
+                border: Border { radius, ..Default::default() },
                 ..Default::default()
             }
         })));

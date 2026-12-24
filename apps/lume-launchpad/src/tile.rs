@@ -57,8 +57,11 @@ pub struct TileGeometry {
 pub struct TilePaint {
     pub hover: Color,
     pub selected: Color,
+    /// The same under the pointer.
+    pub selected_lit: Color,
     pub selected_edge: Color,
-    /// Cast by a lit icon; none for a folder's tile, which has its own.
+    /// Cast by a lit icon, if it has any colour; none for a folder's tile,
+    /// which has its own.
     pub icon_shadow: Option<Color>,
     /// The ring of a merge target.
     pub ring: Color,
@@ -377,7 +380,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
 
         renderer.with_motion(moving, |renderer| {
             // The card behind a lit tile.
-            let card = mix(self.paint.hover.scale_alpha(lit_hover), self.paint.selected, select).scale_alpha(card_alpha);
+            let card = mix(self.paint.hover.scale_alpha(lit_hover), mix(self.paint.selected, self.paint.selected_lit, lit_hover), select).scale_alpha(card_alpha);
             if card.a > 0.002 {
                 let rest = layout.bounds().shrink(self.geometry.inset);
                 renderer.fill_quad(
@@ -418,6 +421,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                     );
                 }
                 if let Some(shadow) = self.paint.icon_shadow
+                    && shadow.a > 0.0
                     && lit * card_alpha > 0.005
                 {
                     renderer.fill_quad(

@@ -308,6 +308,12 @@ impl State {
     /// into view, or `None` if `row` is already visible (or viewport height is
     /// not yet known).
     pub fn reveal_offset(&self, row: usize, row_height: f32, spacing: f32, padding_top: f32) -> Option<f32> {
+        self.reveal_under(0.0, row, row_height, spacing, padding_top)
+    }
+
+    /// [`Self::reveal_offset`] where the first `under` px of the list are not
+    /// clear, as what is scrolled goes into the page there.
+    pub fn reveal_under(&self, under: f32, row: usize, row_height: f32, spacing: f32, padding_top: f32) -> Option<f32> {
         let m = self.metrics.get();
         if m.viewport_height <= 0.0 {
             return None;
@@ -315,8 +321,8 @@ impl State {
         let pitch = row_height + spacing.max(0.0);
         let top = padding_top.max(0.0) + row as f32 * pitch;
         let bottom = top + row_height;
-        if top < m.offset {
-            Some(top.max(0.0))
+        if top - under < m.offset && m.offset > 0.0 {
+            Some((top - under).max(0.0))
         } else if bottom > m.offset + m.viewport_height {
             Some((bottom - m.viewport_height).max(0.0))
         } else {
@@ -891,6 +897,20 @@ mod tests {
         assert_eq!(state.reveal_offset(2, 40.0, 0.0, 0.0), Some(80.0));
         // Row 12 spans 480..520: below 440 -> scrolls down to 520 - 320 = 200.
         assert_eq!(state.reveal_offset(12, 40.0, 0.0, 0.0), Some(200.0));
+    }
+
+    #[test]
+    fn a_row_shown_is_clear_of_what_is_over_the_first_ones() {
+        let state = State::new(8);
+        let at = |offset| state.metrics.set(Metrics { offset, viewport_height: 320.0, content_height: 4000.0 });
+        at(120.0);
+        // Row 3 is from 120 on, and row 4 from 160.
+        assert_eq!(state.reveal_under(12.0, 3, 40.0, 0.0, 0.0), Some(108.0));
+        assert_eq!(state.reveal_under(12.0, 4, 40.0, 0.0, 0.0), None);
+        assert_eq!(state.reveal_under(12.0, 0, 40.0, 0.0, 0.0), Some(0.0));
+        // At the top nothing is over them.
+        at(0.0);
+        assert_eq!(state.reveal_under(12.0, 0, 40.0, 0.0, 0.0), None);
     }
 
     #[test]

@@ -271,7 +271,8 @@ fn card_height(n: &Notification) -> f32 {
 struct Coat {
     bg: Color,
     edge: Color,
-    shadow: Color,
+    /// What it casts: in the new look, a sheet's wide one.
+    shadow: Shadow,
     /// The card in it, its line, and a button under the pointer.
     card: Color,
     card_edge: Color,
@@ -292,15 +293,21 @@ impl Coat {
             let clear = Color::TRANSPARENT;
             // Whole, unless lume-comp has glass for it.
             let bg = if look.glass.is_some() { look.card.bg } else { look.sheet.solid };
+            let card = if look.glass.is_some() { look.sheet.card } else { look.sheet.card_solid };
+            // The letter of an app in the accent where it reads, else in the ink.
+            // On glass, as a sheet's: this look is the bar's, not yet one's.
+            let letter = look.on_sheet().on_soft(look.accent, c.fill_2);
+            let under = lume_ui::palette::atop(c.fill_2, lume_ui::palette::atop(card, bg));
+            let reads = look.glass.is_some() || lume_ui::palette::contrast(letter, under) >= lume_ui::palette::READS;
             return Coat {
                 bg,
                 edge: lume_ui::palette::atop(look.sheet.line, bg),
-                shadow: look.sheet.shadow,
-                card: if look.glass.is_some() { look.sheet.card } else { look.sheet.card_solid },
+                shadow: lume_ui::shell::sheet::shadows(look)[0],
+                card,
                 card_edge: clear,
                 hover: c.hover,
                 chat: (c.success_soft, clear, look.success),
-                other: (c.chosen, clear, lume_ui::palette::accent_text(look.accent, look.dark)),
+                other: (c.fill_2, clear, if reads { letter } else { look.fg }),
                 avatar_radius: set.control.radius_small,
                 close_radius: set.control.radius_tiny,
                 anew: true,
@@ -311,7 +318,7 @@ impl Coat {
         Coat {
             bg: Color::from_rgb(0.020, 0.024, 0.035),
             edge: Color::from_rgba(1.0, 1.0, 1.0, 0.045),
-            shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.48),
+            shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.48), offset: Vector::new(0.0, 10.0), blur_radius: 26.0 },
             card: Color::from_rgb(0.082, 0.088, 0.105),
             card_edge: crisp,
             hover: Color::from_rgb(0.135, 0.143, 0.168),
@@ -388,8 +395,8 @@ fn banner_card<'a>(
             s.icon_color = Some(ic);
             s
         };
-        // Raised, its plate is under it.
-        let ctl_bg = if coat.anew { Color::TRANSPARENT } else { ctl_bg };
+        let c = look.control;
+        let (ctl_bg, ctl_held) = if coat.anew { (c.fill, c.pressed) } else { (ctl_bg, ctl_hover) };
         let button = widget::button::custom(
             container(kit::icon("xmark", 10.0, fg))
                 .width(24)
@@ -402,15 +409,10 @@ fn banner_card<'a>(
             active: Box::new(move |_, _| mk(ctl_bg, fg)),
             disabled: Box::new(move |_| mk(ctl_bg, fg)),
             hovered: Box::new(move |_, _| mk(ctl_hover, fg_h)),
-            pressed: Box::new(move |_, _| mk(ctl_hover, fg_h)),
+            pressed: Box::new(move |_, _| mk(ctl_held, fg_h)),
         })
         .on_press(Msg::Dismiss(key.to_string()));
-        if coat.anew {
-            let plate = lume_ui::shell::button::raised(lume_ui::tokens::now(), look, [look.control.top, look.control.base]);
-            lume_ui::relief::relief(button, plate, coat.close_radius).into()
-        } else {
-            button.into()
-        }
+        button.into()
     };
 
     let width_scale = width / DEFAULT_WIDTH;
@@ -561,7 +563,7 @@ fn banner_card<'a>(
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(coat.bg.into()),
             border: line(RADIUS, coat.edge),
-            shadow: Shadow { color: coat.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 26.0 },
+            shadow: coat.shadow,
             ..Default::default()
         })))
         .into()
@@ -864,6 +866,32 @@ mod tests {
             assert_eq!(coat.bg, look.sheet.solid, "whole without the glass");
             assert_eq!(coat.edge, lume_ui::palette::atop(look.sheet.line, coat.bg), "dark {dark}");
             assert_eq!([coat.card_edge.a, coat.chat.1.a, coat.other.1.a], [0.0; 3]);
+            assert_eq!(coat.shadow, lume_ui::shell::sheet::shadows(&look)[0], "the sheet's own, dark {dark}");
+        }
+    }
+
+    /// The letter of an app reads on its plate, whatever the accent, on a whole
+    /// banner and on one of glass over the worst wallpaper.
+    #[test]
+    fn in_nevoa_an_app_s_letter_reads() {
+        use lume_ui::palette::{READS, atop, contrast};
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            for accent in [0x3584E4, 0x006ECE, 0xFFCC00, 0x202060_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)) {
+                let whole = Look::new(dark, accent, 1.0);
+                let glass = Look::new_with_blur(dark, accent, 1.0, true)
+                    .with_popup_material(Some(lume_ui::palette::POPUP_OPACITY_DEFAULT))
+                    .popup_look(if dark { 1.0 } else { 0.0 });
+                assert!(whole.glass.is_none() && glass.glass.is_some());
+                for look in [whole, glass] {
+                    let coat = Coat::of(&look);
+                    let sheet = atop(coat.bg, if dark { Color::WHITE } else { Color::BLACK });
+                    let c = contrast(coat.other.2, atop(coat.other.0, atop(coat.card, sheet)));
+                    assert!(c >= READS - 0.02, "dark {dark}, {accent:?}, {:?}: {c:.2}", look.place);
+                }
+            }
         }
     }
 

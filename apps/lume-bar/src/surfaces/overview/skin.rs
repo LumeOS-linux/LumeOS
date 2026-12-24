@@ -4,7 +4,6 @@
 
 use cosmic::iced::Color;
 use lume_shell_core::overview as ov;
-use lume_switcher::skin::card_fill;
 use lume_ui::palette::Place;
 use lume_ui::text::Style;
 use lume_ui::tokens;
@@ -132,11 +131,10 @@ impl Skin {
     pub fn fill(&self, what: Plot, lit: bool) -> Color {
         let p = &self.look;
         match (what, lit) {
-            (_, true) if self.drawn => p.control.fill_2,
+            (_, true) if self.drawn => p.control.hover,
             (_, true) => p.button_hover,
             (Plot::Add, _) => Color::TRANSPARENT,
-            (Plot::Busy, _) if self.drawn => card_fill(p),
-            (Plot::Free, _) if self.drawn => p.control.fill,
+            (Plot::Busy | Plot::Free, _) if self.drawn => p.control.fill,
             (Plot::Busy, _) => self.veil(0.045),
             (Plot::Free, _) => p.button,
         }
@@ -177,10 +175,14 @@ impl Skin {
     /// A link's button, at rest, under the pointer and pressed; its glyph.
     pub fn link(&self, linked: bool) -> ([Color; 3], Color) {
         let p = &self.look;
-        let ink = if linked { p.accent } else { self.faint() };
+        let ink = match linked {
+            true if self.drawn => p.mark(),
+            true => p.accent,
+            false => self.faint(),
+        };
         let fills = if self.drawn {
             let c = &p.control;
-            [if linked { c.fill_2 } else { Color::TRANSPARENT }, c.fill_2, c.fill]
+            [if linked { c.row_on } else { Color::TRANSPARENT }, if linked { c.row_on_hover } else { c.hover }, if linked { c.row_on_pressed } else { c.pressed }]
         } else if linked {
             [self.veil(0.16), self.veil(0.24), self.veil(0.17)]
         } else {
@@ -212,6 +214,17 @@ impl Skin {
     /// A word of the grid: today's, or the drawn one, with a capital as in every other label.
     pub fn word(&self, today: &'static str, drawn: &'static str) -> &'static str {
         if self.drawn { drawn } else { today }
+    }
+
+    /// A monitor's size, in two lines where `room` is too narrow for one: a
+    /// large letter took it over the edge of the first box.
+    pub fn size(&self, (w, h): (f32, f32), room: f32) -> String {
+        let one = format!("{}×{}", w.round(), h.round());
+        if self.drawn && kit::text_width(&one, Style::Footnote.size(), cosmic::font::default()) > room {
+            format!("{} ×\n{}", w.round(), h.round())
+        } else {
+            one
+        }
     }
 
     /// What an empty box, a row's name or its size says.
@@ -251,6 +264,15 @@ mod tests {
             assert_eq!(today.column(Column::Shown), Face::new(veil(0.085), veil(0.32), 1.0));
             assert_eq!(today.window(false).line, veil(0.32));
             assert_eq!(today.box_radius(300.0, 200.0), ov::BOX_ROUND);
+        }
+    }
+
+    #[test]
+    fn a_size_too_wide_for_its_column_takes_two_lines() {
+        for (_, today, drawn) in skins() {
+            let at = |skin: Skin, room| skin.size((2880.0, 1620.0), room);
+            assert_eq!((at(drawn, 1000.0), at(drawn, 20.0)), ("2880×1620".into(), "2880 ×\n1620".into()));
+            assert_eq!(at(today, 20.0), "2880×1620", "today's is as it was");
         }
     }
 

@@ -1880,6 +1880,7 @@ mod tests {
         use cosmic::iced::keyboard::{self, Key, Modifiers, key};
         use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
         use cosmic::iced::{Event, Size, mouse};
+        let _letters = crate::harness::letters();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
         let field = Element::from(page.password_field());

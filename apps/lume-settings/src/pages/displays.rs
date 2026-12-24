@@ -3259,6 +3259,7 @@ mod tests {
     #[test]
     fn any_arrangement_of_screens_is_drawn() {
         use cosmic::iced::core::renderer::Headless;
+        let _letters = crate::harness::letters();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
         let theme = cosmic::Theme::dark();

@@ -368,6 +368,8 @@ fn the_item_chosen_is_in_sight() {
             };
             let (inset, rows) = (view::rows_inset(view, app.header_h()), view::rows(tab, &eff, w));
             let (top, end) = (rows.top(row) - at, inset + rows.top(row + 1) - at);
+            assert!(top >= -0.5 + if row == 0 { 0.0 } else { view::melts() }, "{view:?}, key {k}: the row melts at {top}");
+            assert!(!look::nevoa() || row > 0 || at == 0.0, "{view:?}, key {k}: the first row, and the folder is not at its top but at {at}");
             assert!(top >= -0.5 && end + view::selection_clear() <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
         }
     }
@@ -441,6 +443,10 @@ fn the_keys_and_the_rubber_band_ask_for_the_thumbnails_they_get_to() {
             sim.send(Message::MarqueeStart(rect));
             sim.send(Message::MarqueeAutoScroll(1.0e6, rect));
             assert!(asked(&sim, 599), "{view:?}: a rubber band");
+            let at = sim.at();
+            sim.done(view::scroll_task(1.0e6));
+            let end = sim.at();
+            assert!((end - at).abs() < 1.0, "{view:?}: a rubber band ends at {at} of {end}");
         }
     }
 }
@@ -556,10 +562,14 @@ fn back_and_forward_never_move() {
             ui.operate(&sim.renderer, &mut bar);
             sim.cache = ui.into_cache();
             // From left to right: whatever letter the symbols have here.
-            let [back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
-            assert!((back.1.center_x() - 69.0).abs() < 1.0, "{w}: back is at {back:?}");
-            assert!((forward.1.center_x() - 101.0).abs() < 1.0, "{w}: forward is at {forward:?}");
-            let starts = sim.app.title_x();
+            bar.0.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            let [first, back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
+            let page = sim.app.content_x();
+            assert!(first.0 == "Favorites" && (first.1.x - 16.0).abs() < 1.0, "{w}: over the places is {first:?}");
+            assert!((first.1.center_y() - name.1.center_y()).abs() < 1.0, "{w}: {first:?} is not on the line of {name:?}");
+            assert!((back.1.center_x() - page - 26.0).abs() < 1.0, "{w}: back is at {back:?}");
+            assert!((forward.1.center_x() - page - 58.0).abs() < 1.0, "{w}: forward is at {forward:?}");
+            let starts = page + 79.0;
             assert!(name.0 == title && (name.1.x - starts).abs() < 1.0, "{w}: {name:?} is not at {starts}");
 
             // An arrow does what it did, all over it; with nowhere to go it
@@ -583,13 +593,498 @@ fn back_and_forward_never_move() {
                     said.iter().any(|m| matches!(m, Message::Drag | Message::ToggleMaximize)),
                 )
             };
-            for x in [55.0, 83.0] {
+            for x in [12.0, 40.0].map(|x| page + x) {
                 assert_eq!(press(x, x), (history, false, false), "{w}, {x}: back");
             }
-            for x in [87.0, 115.0] {
+            for x in [44.0, 72.0].map(|x| page + x) {
                 assert_eq!(press(x, x), (false, false, false), "{w}, {x}: forward, with nowhere to go");
             }
-            assert_eq!(press(130.0, starts - 10.0), (false, false, true), "{w}: the bar past them");
+            // Over the sidebar, where they were, is the bar.
+            assert_eq!(press(60.0, 90.0), (false, false, true), "{w}: the bar over the sidebar");
         }
     }
+}
+
+/// The places go up to the top of the window with the title over them. There
+/// a place is still a place, in what is seen of it, and the rest is the bar.
+#[test]
+fn the_places_scroll_over_the_bar() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    /// What is written in the sidebar, each with where its middle is seen.
+    #[derive(Default)]
+    struct Side {
+        at: Option<f32>,
+        names: Vec<(String, f32)>,
+    }
+    impl Operation for Side {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn scrollable(&mut self, _: Option<&Id>, of: Rectangle, _: Rectangle, at: Vector, _: &mut dyn operation::Scrollable) {
+            self.at = (of.x < 1.0 && of.y < 1.0 && of.height == SIZE.height).then_some(at.y);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if let Some(at) = self.at {
+                self.names.push((text.to_string(), bounds.center_y() - at));
+            }
+        }
+    }
+    fn seen(sim: &mut Sim, name: &str) -> f32 {
+        let mut side = Side::default();
+        sim.operate(&mut side);
+        side.names.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("no {name} in {:?}", side.names)).1
+    }
+    /// Scrolls it until the middle of `name` is `to`.
+    fn bring(sim: &mut Sim, name: &str, to: f32) {
+        let by = to - seen(sim, name);
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: by };
+        sim.event_at(Event::Mouse(mouse::Event::WheelScrolled { delta }), Point::new(100.0, 300.0), None);
+        sim.now = sim.now.max(Instant::now());
+        for _ in 0..60 {
+            sim.frame(Duration::from_millis(16));
+        }
+        let is = seen(sim, name);
+        assert!((is - to).abs() < 1.5, "{name} is at {is} and not at {to}");
+    }
+    /// The folder a press at `y` goes to, and whether one there moves the window.
+    fn press(sim: &mut Sim, y: f32) -> (Option<PathBuf>, bool) {
+        let [down, up] = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased].map(|e| e(mouse::Button::Left));
+        let to = |position| mouse::Event::CursorMoved { position };
+        let (at, aside) = (Point::new(60.0, y), Point::new(90.0, y));
+        let mut said = Vec::new();
+        for (event, at) in [(to(at), at), (down, at), (up, at), (to(aside), aside), (down, aside), (to(at), at), (up, at)] {
+            let mut ui =
+                UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+            sim.cache = ui.into_cache();
+        }
+        let gone = said.iter().find_map(|m| match m {
+            Message::Go(Location::Path(path)) => Some(path.clone()),
+            _ => None,
+        });
+        (gone, said.iter().any(|m| matches!(m, Message::Drag)))
+    }
+    /// The folder that files let go at `y` go to, as the compositor tells it:
+    /// by the one of the rectangles it was given.
+    fn drop_at(sim: &mut Sim, y: f32) -> Option<dnd::DropTo> {
+        use cosmic::iced::clipboard::dnd::{DndAction, DndEvent, OfferEvent};
+        let ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        let rects = ui.dnd_rectangles(0, &sim.renderer).into_rectangles();
+        sim.cache = ui.into_cache();
+        let (x, y) = (60.0, f64::from(y));
+        let under = |r: &cosmic::iced::clipboard::dnd::Rectangle| r.x <= x && x < r.x + r.width && r.y <= y && y < r.y + r.height;
+        let id = rects.iter().find(|r| under(&r.rectangle))?.id;
+        let mut said = Vec::new();
+        for event in [
+            OfferEvent::Motion { x, y },
+            OfferEvent::SelectedAction(DndAction::Move),
+            OfferEvent::Drop,
+            OfferEvent::Data { data: b"file:///x/a\r\n".to_vec(), mime_type: "text/uri-list".into() },
+        ] {
+            let mut ui =
+                UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            let event = Event::Dnd(DndEvent::Offer(Some(id), event));
+            let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut sim.renderer, &mut clipboard::Null, &mut said);
+            sim.cache = ui.into_cache();
+        }
+        said.into_iter().find_map(|m| match m {
+            Message::FileDrop(to, ..) => Some(to),
+            _ => None,
+        })
+    }
+    if !look::nevoa() {
+        return;
+    }
+    let folder = |n: usize| PathBuf::from(format!("/tmp/place {n:02}"));
+    let mut sim = Sim::new();
+    sim.app.bookmarks = (0..40).map(|n| (folder(n), format!("Place {n:02}"))).collect();
+    sim.app.refresh_places();
+    // Enough under the second title for it to get to the top.
+    let [favorites, locations] = &mut sim.app.sections[..] else { panic!("they are two") };
+    let after = favorites.places.len() - 32;
+    locations.places.splice(0..0, favorites.places.split_off(after));
+    sim.read(View::List, 40);
+    assert!((seen(&mut sim, "Favorites") - 20.0).abs() < 1.0, "it is on the line of the window's title");
+    assert_eq!(press(&mut sim, 20.0), (None, true), "on the title is the bar");
+
+    bring(&mut sim, "Place 03", 20.0);
+    assert!(seen(&mut sim, "Favorites") < 0.0, "it went with the places");
+    assert_eq!(press(&mut sim, 20.0), (Some(folder(3)), false), "a place on the bar");
+    assert_eq!(drop_at(&mut sim, 20.0), Some(dnd::DropTo::Folder(folder(3))), "files let go on it");
+    // It is the one shown: it has the plate, and its ink, over the bar's.
+    sim.app.tab_mut().location = Location::Path(folder(3));
+    sim.app.sync_plate();
+    std::thread::sleep(Duration::from_millis(400));
+    let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
+    let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+    ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+    sim.cache = ui.into_cache();
+    let shot = Headless::screenshot(&mut sim.renderer, Size::new(SIZE.width as u32, SIZE.height as u32), 1.0, Color::BLACK);
+    let side = look::palette().window.side.into_rgba8();
+    let inked = (12..28)
+        .flat_map(|y| (16..120).map(move |x| 4 * (y * SIZE.width as usize + x)))
+        .filter(|&k| (0..3).any(|c| shot[k + c].abs_diff(side[c]) > 40))
+        .count();
+    assert!(inked > 20, "nothing is written on the bar: {inked} px");
+    // Between two places.
+    let next = seen(&mut sim, "Place 04");
+    let plated = |y: f32| {
+        let k = 4 * (y as usize * SIZE.width as usize + 12);
+        (0..3).any(|c| shot[k + c] != side[c])
+    };
+    assert_eq!([plated(20.0), plated(next)], [true, false], "the plate is not under the place shown");
+    let between = (seen(&mut sim, "Place 03") + next) / 2.0;
+    assert!(between < 40.0, "{between} is under the bar");
+    assert_eq!(press(&mut sim, between), (None, true), "between two places is the bar");
+
+    // Cut by the top of the window, what is left of it.
+    bring(&mut sim, "Place 05", 4.0);
+    assert_eq!(press(&mut sim, 3.0), (Some(folder(5)), false), "a place that is cut");
+    assert_eq!(drop_at(&mut sim, 3.0), Some(dnd::DropTo::Folder(folder(5))), "files let go on one that is cut");
+
+    bring(&mut sim, "Locations", 20.0);
+    assert!(seen(&mut sim, "Favorites") < 0.0 && seen(&mut sim, "Place 07") < 0.0);
+    assert_eq!(press(&mut sim, 20.0), (None, true), "on the second title is the bar too");
+}
+
+/// The sidebar is of one tone from the top of the window to its foot, and the
+/// rest of the bar is of the page, in the file chooser too.
+#[test]
+fn the_bar_is_of_the_sidebar_and_of_the_page() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    for choosing in [false, true] {
+        let mut sim = Sim::new();
+        if choosing {
+            let request = serde_json::from_str(r#"{"kind":"open_file"}"#).expect("a request");
+            sim.app.chooser = Some(chooser::ChooserState::new(request, None));
+        }
+        sim.read(View::List, 600);
+        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+            look::set_dark(dark);
+            let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
+            let edge = sim.app.content_x();
+            let mut ui =
+                UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+            sim.cache = ui.into_cache();
+            let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+            let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+            let at = |x: f32, y: f32| {
+                let k = 4 * ((y * scale) as usize * w as usize + (x * scale) as usize);
+                [shot[k], shot[k + 1], shot[k + 2]]
+            };
+            let p = look::palette();
+            let [side, page] = [p.window.side, p.window.page].map(|c| c.into_rgba8()).map(|c| [c[0], c[1], c[2]]);
+            assert_ne!(side, page);
+            let what = format!("choosing {choosing}, dark {dark}, at {scale}");
+            assert_eq!([at(edge - 4.0, 3.0), at(edge + 4.0, 3.0)], [side, page], "{what}: the bar");
+            assert_eq!(at(edge - 4.0, SIZE.height - 4.0), side, "{what}: the sidebar's foot");
+        }
+    }
+}
+
+/// The page's line by the sidebar is whole and none is under the bar, whatever
+/// is shown there and however far it is scrolled: nothing is painted over it.
+#[test]
+fn the_page_s_corner_is_whole_under_whatever_is_on_it() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    const SIDE: usize = 34;
+    // The corner of what is drawn, `SIDE` of the screen's px each way.
+    fn corner(sim: &mut Sim, scale: f32, bare: bool) -> Vec<[u8; 3]> {
+        let (x, y) = (sim.app.content_x(), look::bar_h());
+        let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
+        let (view, cache) = if bare {
+            // The page with nothing on it.
+            let page = lume_ui::shell::window::page(cosmic::widget::Space::new(), true, &look::palette());
+            let page = cosmic::widget::container(page).padding([y, 0.0, 0.0, x]).width(Length::Fill).height(Length::Fill);
+            (cosmic::Element::from(page), Default::default())
+        } else {
+            (Application::view(&sim.app), std::mem::take(&mut sim.cache))
+        };
+        let mut ui = UserInterface::build(view, SIZE, cache, &mut sim.renderer);
+        ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+        let cache = ui.into_cache();
+        if !bare {
+            sim.cache = cache;
+        }
+        let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+        let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+        let (x, y) = ((x * scale).round() as usize, (y * scale).round() as usize);
+        let at = |k: usize| 4 * ((y + k / SIDE) * w as usize + x + k % SIDE);
+        (0..SIDE * SIDE).map(|k| [0, 1, 2].map(|c| shot[at(k) + c])).collect()
+    }
+    let apart = |a: &[u8; 3], b: &[u8; 3]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+    // The page's line, up to where the folder's own things start.
+    let check = |sim: &mut Sim, what: &str| {
+        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+            let what = format!("{what}, dark {dark}, at {scale}");
+            look::set_dark(dark);
+            // As the window tells it.
+            sim.app.scale = scale;
+            let (drawn, bare) = (corner(sim, scale, false), corner(sim, scale, true));
+            let page = look::palette().window.page.into_rgba8();
+            let page = [page[0], page[1], page[2]];
+            assert_eq!(bare[SIDE * SIDE - 1], page, "{what}: that is not the page");
+            let near = |k: &usize| ((k / SIDE + k % SIDE) as f32) < 14.0 * scale;
+            let line = (0..SIDE * SIDE).filter(near).map(|k| apart(&bare[k], &page)).max().unwrap();
+            assert!(line >= 16, "{what}: there is no line to look for ({line})");
+            let (off, k) = (0..SIDE * SIDE).filter(near).map(|k| (apart(&bare[k], &drawn[k]), k)).max().unwrap();
+            assert!(off <= 3, "{what}: the corner is painted over at {}, {} ({off} of {line})", k % SIDE, k / SIDE);
+        }
+    };
+    for (what, view, n, tabs) in [
+        ("a list", View::List, 600, 1),
+        ("a grid", View::Grid, 600, 1),
+        ("an empty folder", View::List, 0, 1),
+        ("a list with tabs", View::List, 600, 2),
+        ("a grid with tabs", View::Grid, 600, 2),
+    ] {
+        let mut sim = Sim::new();
+        sim.read(view, n);
+        if tabs > 1 {
+            sim.open(view, n);
+        }
+        // The tab has come in.
+        std::thread::sleep(Duration::from_millis(400));
+        sim.frames();
+        for scrolled in [false, true] {
+            if scrolled && n > 0 {
+                sim.key(Named::End);
+            }
+            check(&mut sim, &format!("{what}, scrolled {scrolled}"));
+        }
+    }
+    // The plates of what is chosen, their tops, middles and bottoms there.
+    for (view, tabs) in [(View::List, 1), (View::List, 2), (View::Grid, 1), (View::Grid, 2)] {
+        let mut sim = Sim::new();
+        sim.read(view, 600);
+        if tabs > 1 {
+            sim.open(view, 600);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        sim.app.tab_mut().select_all();
+        for y in [0.0, 200.0, 206.0, 212.0, 218.0, 224.0] {
+            sim.app.tab_mut().scroll_y = y;
+            sim.done(view::scroll_task(y));
+            assert!((sim.at() - y).abs() < 1.0, "{view:?}, {tabs} tabs: it is not at {y}");
+            check(&mut sim, &format!("{view:?}, all chosen, {tabs} tabs, scrolled to {y}"));
+        }
+    }
+    let mut sim = Sim::new();
+    sim.read(View::List, 40);
+    sim.send(Message::SearchInput("item".into()));
+    sim.frames();
+    check(&mut sim, "a search");
+}
+
+/// Under the bar there is no line, and what is scrolled goes into the page: in a
+/// list, under a header of its colour and a little below the titles. At the top nothing is over the folder.
+#[test]
+fn what_is_scrolled_ends_clean_under_the_bar() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    /// Enough to scroll as far as it does here: all of them are drawn, each time.
+    const ITEMS: usize = 90;
+    /// The page's rows of px from the bar down, each with how far from the
+    /// page's colour it gets, away from the sidebar's line and the scrollbar.
+    fn below(sim: &mut Sim, scale: f32, x: [f32; 2]) -> Vec<u8> {
+        let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: scale.into() };
+        let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+        sim.cache = ui.into_cache();
+        let (w, h) = ((SIZE.width * scale) as u32, (SIZE.height * scale) as u32);
+        let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), scale, Color::BLACK);
+        let page = look::palette().window.page.into_rgba8();
+        let [x0, x1] = x.map(|x| ((sim.app.content_x() + x) * scale) as usize);
+        let top = (look::bar_h() * scale).round() as usize;
+        (top..top + (80.0 * scale) as usize)
+            .map(|y| (x0..x1).flat_map(|x| (0..3).map(move |c| (4 * (y * w as usize + x) + c, c))).map(|(k, c)| shot[k].abs_diff(page[c])).max().unwrap())
+            .collect()
+    }
+    // All that shows, each with where it was seen.
+    let mut shown = Vec::new();
+    // As it goes, before the app is told how far.
+    let mut sim = Sim::new();
+    sim.read(View::Grid, ITEMS);
+    std::thread::sleep(Duration::from_millis(400));
+    sim.frames();
+    sim.app.tab_mut().select_all();
+    let at = sim.swipe(40.0);
+    assert!(at > 16.0 && sim.app.tab().scroll_y == 0.0, "it is at {at}, and the app has it at {}", sim.app.tab().scroll_y);
+    let drawn = below(&mut sim, 1.0, [120.0, 300.0]);
+    assert!(drawn[14..].iter().any(|&d| d > 8), "going, at {at}, there are no icons to look at: {drawn:?}");
+    if drawn[0] > 3 {
+        shown.push(format!("going, at {at}: {:?}", &drawn[..3]));
+    }
+    // There is one at a time: the next waits for this one to be gone.
+    drop(sim);
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new();
+        sim.read(view, ITEMS);
+        std::thread::sleep(Duration::from_millis(400));
+        sim.frames();
+        sim.app.tab_mut().select_all();
+        // Where the bar ends is on a whole px in some, and in some on a part of
+        // one, over and under its half.
+        let scales = [1.0_f32, 16.0 / 15.0, 17.0 / 15.0, 1.25, 1.3333, 1.5, 5.0 / 3.0, 2.0];
+        for (dark, scale) in scales.map(|scale| (false, scale)).into_iter().chain([(true, 1.0), (true, 1.3333)]) {
+            look::set_dark(dark);
+            sim.app.scale = scale;
+            for y in [0.0_f32, 200.0, 206.5, 218.5] {
+                let what = format!("{view:?}, dark {dark}, at {scale}, scrolled to {y}");
+                sim.app.tab_mut().scroll_y = y;
+                sim.done(view::scroll_task(y));
+                // Over the names, where the header has nothing written.
+                let drawn = below(&mut sim, scale, [120.0, 300.0]);
+                // And the first px of what melts.
+                let clear = view::rows_inset(view, 0.0) + 1.0;
+                let clear = (clear * scale).floor() as usize;
+                let over = drawn[..clear].iter().max().unwrap();
+                if *over > 3 {
+                    shown.push(format!("{what}: {:?}", &drawn[..clear + 2]));
+                }
+                if y > 0.0 {
+                    assert!(drawn[clear..].iter().any(|&d| d > 8), "{what}: there are no rows to look at");
+                }
+            }
+        }
+    }
+    assert!(shown.is_empty(), "something shows over where the rows end:\n{}", shown.join("\n"));
+}
+
+/// In the smallest window an open search is over the title and the folder's
+/// menu, from where the title begins to the window's buttons, and has what is
+/// typed; closed, they are back where they were.
+#[test]
+fn a_search_opens_over_the_bar_of_a_small_window() {
+    /// What there is in the bar: the words, and the field.
+    #[derive(Default)]
+    struct Bar(Vec<(String, Rectangle)>, Option<Rectangle>);
+    impl Operation for Bar {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if bounds.y < 40.0 {
+                self.0.push((text.to_string(), bounds));
+            }
+        }
+
+        fn text_input(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::TextInput) {
+            self.1 = Some(bounds);
+        }
+    }
+    fn bar(sim: &mut Sim, w: f32) -> Bar {
+        let mut bar = Bar::default();
+        let size = Size::new(w, SIZE.height);
+        let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        ui.operate(&sim.renderer, &mut bar);
+        sim.cache = ui.into_cache();
+        bar
+    }
+    if !look::nevoa() {
+        return;
+    }
+    let mut sim = sim(View::List);
+    // As the folder is called: closing the search reads it again.
+    sim.app.tab_mut().title = "tmp".into();
+    sim.app.window_w = 520.0;
+    let closed = bar(&mut sim, 520.0);
+    assert!(closed.0.iter().any(|(text, _)| text == "tmp") && closed.1.is_none(), "{:?}", closed.0);
+    sim.send(Message::SearchToggle);
+    for typed in ["", "a name longer than what there is for it"] {
+        sim.send(Message::SearchInput(typed.into()));
+        let open = bar(&mut sim, 520.0);
+        let field = open.1.expect("the field");
+        let (from, to) = (lume_ui::shell::window::title_at(NAV_W) + lume_ui::tokens::now().window.gap, sim.app.window_buttons_x());
+        assert!((field.x - from).abs() < 1.0 && (field.x + field.width - to).abs() < 1.0, "{typed:?}: {field:?} is not from {from} to {to}");
+        let words = open.0.iter().filter(|(text, at)| text == "tmp" || at.x > from && at.x < to && !field.contains(at.center()));
+        assert_eq!(words.count(), 0, "{typed:?}: under the field there is {:?}", open.0);
+        assert!(sim.app.bar_title().is_empty());
+    }
+    // Made larger while one types, and smaller again, by what comes and goes in
+    // the bar: it is drawn at once, and one goes on typing there.
+    let field = sim.app.search_id.clone();
+    sim.done(cosmic::widget::text_input::move_cursor_to_front(field));
+    let mut typed = "a name longer than what there is for it".to_string();
+    for (n, w) in [1000.0, 520.0, 640.0, 1000.0, 640.0, 716.0, 730.0, 520.0].into_iter().enumerate() {
+        sim.app.window_w = w;
+        let (is, asks) = (bar(&mut sim, w).1.unwrap_or_else(|| panic!("{w}: no field")), sim.app.search_w());
+        assert!((is.width - asks).abs() < 1.0 && is.height > 1.0, "{w}: {is:?}, it asks for {asks}");
+        let letter = char::from(b'a' + n as u8);
+        let key = Key::Character(letter.to_string().into());
+        sim.event(Event::Keyboard(KeyEvent::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: cosmic::iced::keyboard::key::Physical::Code(cosmic::iced::keyboard::key::Code::KeyA),
+            location: cosmic::iced::keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some(letter.to_string().into()),
+            repeat: false,
+        }));
+        typed.insert(n, letter);
+        assert_eq!(sim.app.tab().search_query(), Some(typed.as_str()), "{w}: what is typed");
+    }
+    sim.app.window_w = 520.0;
+    sim.send(Message::SearchToggle);
+    assert_eq!(bar(&mut sim, 520.0).0, closed.0, "closed, it is as it was");
+    // Where there is room, all of it stays.
+    sim.app.window_w = 1000.0;
+    sim.send(Message::SearchToggle);
+    let wide = bar(&mut sim, 1000.0);
+    assert!(wide.0.iter().any(|(text, _)| text == "tmp") && sim.app.bar_fit().more, "{:?}", wide.0);
+}
+
+/// The bar has room for all there is in it down to the smallest window, and
+/// gives way in order: the field, the title, the field for a button, the views.
+#[test]
+fn the_bar_gives_way_in_order() {
+    let (mut views, mut field) = (true, true);
+    let mut opened = [[true; 3]; 2];
+    for w in (520..=1200).rev().map(|w| w as f32) {
+        // The page's part of the bar, after back and forward and up to the
+        // window's buttons.
+        let room = w - (w * 0.22).clamp(180.0, 260.0) - 134.0 - 79.0 - title_clear();
+        let fit = BarFit::of(room, 300.0);
+        let title = room - fit.tools(fit.search.unwrap_or(BAR_GLYPH));
+        assert!(title >= if fit.views { TITLE_MIN_W } else { 44.0 }, "{w}: {title} for the title, {fit:?}");
+        assert!((views || !fit.views) && (field || fit.search.is_none()), "{w}: {fit:?} comes back");
+        assert!(fit.search.is_none() || fit.views, "{w}: the views went before the field, {fit:?}");
+        (views, field) = (fit.views, fit.search.is_some());
+        // A short one gives way to nothing.
+        let short = BarFit::of(room, 20.0);
+        assert!(room - short.tools(short.search.unwrap_or(BAR_GLYPH)) >= 20.0, "{w}: {short:?}");
+        // Open there is room to type, or all there is.
+        for ((fit, title), was) in [(fit, 300.0), (short, 20.0)].into_iter().zip(&mut opened) {
+            let open = fit.open(room, title);
+            let field = open.search.expect("a field");
+            assert!(field >= SEARCH_OPEN_W || !open.more && field == room + title_clear() - lume_ui::tokens::now().window.gap, "{w}: {open:?}");
+            // The folder's menu goes only where there is no room by it, and
+            // what went does not come back in a smaller window.
+            assert_eq!(open.more, room - BAR_GLYPH - TOOLBAR_GAP >= SEARCH_OPEN_W, "{w}: {open:?}");
+            let is = [open.title, open.views, open.more];
+            assert!(is.iter().zip(&*was).all(|(is, was)| *was || !is), "{w}: {open:?} comes back");
+            *was = is;
+            let left = room + title_clear() - open.tools(field);
+            assert!(left >= if open.title { title_clear() + title.min(TITLE_MIN_W) } else { 0.0 }, "{w}: {left} left, {open:?}");
+            assert!(fit.search.is_none_or(|w| w < SEARCH_OPEN_W) || open == fit, "{w}: {fit:?} becomes {open:?}");
+        }
+    }
+    assert!(!views && !field, "the smallest one has room for all");
+    assert_eq!(BarFit::of(1000.0, 60.0), BarFit::closed(true, Some(SEARCH_W)));
 }

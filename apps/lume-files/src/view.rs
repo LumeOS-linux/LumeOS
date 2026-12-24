@@ -77,7 +77,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         let pitch = list_row_h(tab, layout);
         let tree = tab.use_tree();
         if tab.groups.is_empty() && !tree {
-            return Rows::even(tab.visible.len(), pitch, (LIST_PAD_TOP, list_pad_bottom()));
+            return Rows::even(tab.visible.len(), pitch, (list_pad_top(), list_pad_bottom()));
         }
         // Each row (a position in `visible`) at its place: a header before
         // each group's first one, the tree's "Loading…" or "Empty" row
@@ -100,7 +100,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
             }
         }
         tops.push(y);
-        return Rows::tops(tops.into(), (LIST_PAD_TOP, list_pad_bottom()));
+        return Rows::tops(tops.into(), (list_pad_top(), list_pad_bottom()));
     }
     let pads = (GRID_PAD, grid_pad_bottom());
     let columns = grid_columns(layout, content_w);
@@ -203,7 +203,9 @@ fn item_class(selected: bool, radius: f32) -> cosmic::style::Button {
     let style = move |theme: &cosmic::Theme, pressed: bool| {
         let mut s = widget::button::Style::new();
         if pressed && !selected && look::nevoa() {
-            s.background = Some(Background::Color(look::palette().control.fill));
+            // Over the pointer's.
+            let p = look::palette();
+            s.background = Some(Background::Color(look::veil_to(p.control.fill, p.row_pressed())));
         } else if pressed && !selected {
             let mut c = on_bg(theme);
             c.a = PRESSED_OVERLAY_ALPHA;
@@ -307,8 +309,19 @@ const SORT_ARROW: f32 = 0.16;
 const HEADER_ROW_H: f32 = 24.0;
 /// The list's margin at each side (rows start 8 px into the content).
 const LIST_PAD_X: f32 = 8.0;
-/// Above the first row and under the last (the listview's padding).
+/// From the list's header to the first row at the top.
 const LIST_PAD_TOP: f32 = 16.0;
+/// In the new look, how much of that stays with the header as the rows scroll:
+/// they end there, clear of the titles.
+const HEADER_CLEAR: f32 = 6.0;
+/// How tall the list's header is, down to where the rows are seen.
+fn list_header_h() -> f32 {
+    HEADER_ROW_H + if look::nevoa() { HEADER_CLEAR } else { 0.0 }
+}
+/// From there to the first row at the top: it is where it was.
+fn list_pad_top() -> f32 {
+    HEADER_ROW_H + LIST_PAD_TOP - list_header_h()
+}
 /// In the new look what is selected is said over it, and the last row scrolls
 /// clear of that.
 fn list_pad_bottom() -> f32 {
@@ -1215,7 +1228,7 @@ fn list<'a>(
             }
         }
     }
-    widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, list_pad_bottom(), LIST_PAD_X]).into()
+    widget::container(column).padding([list_pad_top() + top_inset, LIST_PAD_X, list_pad_bottom(), LIST_PAD_X]).into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1329,11 +1342,17 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
         .into()
 }
 
+/// How far under the bar, and under the list's header, what goes up to it melts
+/// into the page, in the look in use ([`lume_ui::shell::melt`]).
+pub fn melts() -> f32 {
+    if look::nevoa() { lume_ui::tokens::now().window.melt_h } else { 0.0 }
+}
+
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
 /// toolbar and, in the list, its header.
 pub fn rows_inset(view: View, top_inset: f32) -> f32 {
     match view {
-        View::List => top_inset + HEADER_ROW_H,
+        View::List => top_inset + list_header_h(),
         View::Grid => top_inset,
     }
 }
@@ -1440,7 +1459,7 @@ pub fn items_in_rect(
     let mut hit = Vec::new();
     match tab.view {
         View::List => {
-            let list_inset = top_inset + HEADER_ROW_H;
+            let list_inset = top_inset + list_header_h();
             let row_h = list_row_h(tab, layout);
             let half_gap = layout.row_gap / 2.0;
             let x0 = LIST_PAD_X;
@@ -1529,7 +1548,7 @@ impl<'a> Geometry<'a> {
                 let x1 = (self.content_w - LIST_PAD_X).max(LIST_PAD_X + 1.0);
                 Some(cosmic::iced::Rectangle {
                     x: LIST_PAD_X,
-                    y: self.top_inset + HEADER_ROW_H + at.top(pos) + half_gap,
+                    y: self.top_inset + list_header_h() + at.top(pos) + half_gap,
                     width: x1 - LIST_PAD_X,
                     height: (list_row_h(self.tab, &self.layout) - self.layout.row_gap).max(1.0),
                 })
@@ -1559,7 +1578,7 @@ impl<'a> Geometry<'a> {
             return None;
         }
         let pos = match tab.view {
-            View::List => self.rows().at(p.y - self.top_inset - HEADER_ROW_H),
+            View::List => self.rows().at(p.y - self.top_inset - list_header_h()),
             View::Grid => {
                 let (columns, column_w) = grid_metrics(&self.layout, self.content_w);
                 let r = self.rows().at(p.y - self.top_inset);
@@ -1784,7 +1803,7 @@ pub fn items<'a>(
         .file_drop(Some(file_drop(tab, None)))
         .into();
     }
-    let list_inset = top_inset + HEADER_ROW_H;
+    let list_inset = top_inset + list_header_h();
     let body = match tab.view {
         View::List => list(tab, starred, layout, scale, cols, list_inset, locked),
         View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
@@ -1825,6 +1844,8 @@ pub fn items<'a>(
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
+    .lid(look::nevoa() && tab.view == View::List)
+    .melts(look::nevoa())
     .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
@@ -1840,13 +1861,18 @@ pub fn items<'a>(
         .on_right_press_window_position();
     let shown: Element<'a, Message> = match tab.view {
         View::List => {
-            // The new look has nothing of the toolbar over the folder.
-            let fade_h = list_inset + if look::nevoa() { 8.0 } else { 34.0 };
-            let hold = (top_inset + HEADER_ROW_H * 0.65) / fade_h;
+            // The new look's header is as solid as the page (`marquee` draws it),
+            // and the rows melt under it.
+            let over: Element<'a, Message> = if look::nevoa() {
+                widget::Space::new().into()
+            } else {
+                let fade_h = list_inset + 34.0;
+                tahoe_top_fade(fade_h, (HEADER_ROW_H * 0.65 + top_inset) / fade_h)
+            };
             let col_hdr = widget::container(list_header(tab.sort, cols, place_of(tab)))
                 .padding([top_inset, 0.0, 0.0, 0.0])
                 .width(Length::Fill);
-            cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold), col_hdr]
+            cosmic::iced::widget::stack![area, over, col_hdr]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true)
@@ -1854,9 +1880,14 @@ pub fn items<'a>(
         }
         View::Grid => {
             // 84 px for single-tab (top_inset = 52 + 32 = 84), matching lume-settings Tahoe Suave.
-            let fade_h = if look::nevoa() { 0.0 } else { top_inset + 32.0 };
-            let hold = ((top_inset - 16.0).max(0.0) / fade_h.max(1.0)).max(0.42);
-            cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold)]
+            let over: Element<'a, Message> = if look::nevoa() {
+                // What there is, `marquee` draws: it knows how far it is.
+                widget::Space::new().into()
+            } else {
+                let fade_h = top_inset + 32.0;
+                tahoe_top_fade(fade_h, ((top_inset - 16.0).max(0.0) / fade_h).max(0.42))
+            };
+            cosmic::iced::widget::stack![area, over]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true)
@@ -2138,6 +2169,11 @@ fn count_text(items: usize, selected: usize, free: Option<u64>) -> String {
     text
 }
 
+/// The status bar's height: 24, and with a large text as much around it.
+fn status_h() -> f32 {
+    (lume_ui::text::Style::Body.line_height() + 8.0).max(24.0)
+}
+
 /// Finder's bottom bar: the breadcrumb, then the item count and free space.
 pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
     // Other Locations is not a folder: its disks and servers are not counted.
@@ -2159,7 +2195,7 @@ pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
             .spacing(12),
     )
     .padding(if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] })
-    .height(if look::nevoa() { Length::Fixed(24.0) } else { Length::Shrink })
+    .height(if look::nevoa() { Length::Fixed(status_h()) } else { Length::Shrink })
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
@@ -2299,6 +2335,18 @@ mod tests {
         tab.items[0].metadata = cosmic_files::item::ItemMetadata::SimpleDir { entries: 0 };
         assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::Modified).as_deref(), Some(""));
         assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::TrashedOn).as_deref(), Some("Last week"));
+    }
+
+    #[test]
+    fn the_status_bar_is_as_far_from_the_edge_with_a_large_text() {
+        let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lume_ui::text::scale();
+        for size in [11.0, 12.5, 13.0, 18.0, 24.0] {
+            lume_ui::text::set_scale(size / 13.0);
+            let line = lume_ui::text::Style::Body.line_height();
+            assert!(status_h() >= 24.0 && status_h() - line >= 8.0, "{size}: {line} in {}", status_h());
+        }
+        lume_ui::text::set_scale(was);
     }
 
     #[test]

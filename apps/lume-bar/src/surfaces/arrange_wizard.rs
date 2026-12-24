@@ -30,8 +30,8 @@ use lume_shell_core::monitor_solver::MonitorBox;
 use lume_shell_core::monitors::{self, Monitor, Spec};
 use lume_shell_core::{display_profiles, lidswitch, monitor_heuristics, monitor_solver};
 
-use lume_ui::relief::relief;
 use lume_ui::shell::button::{self, button};
+use lume_ui::shell::focus;
 use lume_ui::shell::sheet::{card, sheet};
 use lume_ui::text::{self as style, Style};
 use lume_ui::tokens;
@@ -384,6 +384,9 @@ fn row_of<'a>(children: Vec<Element<'a, Msg>>, gap: f32) -> Element<'a, Msg> {
     widget::row::with_children(children).spacing(gap).align_y(Alignment::Center).into()
 }
 
+/// Between the rows of the sheet that asks.
+const ROWS_GAP: f32 = 8.0;
+
 /// What this display shows in the new look: the first one asks, the others
 /// say which they are.
 fn nevoa<'a>(s: &'a WizardSession, local: usize, look: Look) -> Element<'a, Msg> {
@@ -394,7 +397,7 @@ fn nevoa<'a>(s: &'a WizardSession, local: usize, look: Look) -> Element<'a, Msg>
                 Some(target) => question(s, target, p),
                 None => review(s, p),
             };
-            widget::column::with_children(rows).spacing(8).width(Length::Fill).align_x(Alignment::Center)
+            widget::column::with_children(rows).spacing(ROWS_GAP).width(Length::Fill).align_x(Alignment::Center)
         };
         sheet(look, content).padding([26.0, 28.0]).width(480.0).view()
     } else {
@@ -510,38 +513,36 @@ fn action<'a>(name: &'static str, kind: button::Kind, message: Option<Msg>, p: L
     button(name, p).kind(kind).size(button::Size::Large).on_press_maybe(message).view()
 }
 
+/// What closes the sheet, as far from the rest as a dialog's.
 fn actions_row<'a>(actions: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
-    container(row_of(actions, 10.0)).padding(Padding { top: 4.0, ..Padding::ZERO }).into()
+    let top = (tokens::now().dialog.actions_gap - ROWS_GAP).max(0.0);
+    container(row_of(actions, 10.0)).padding(Padding { top, ..Padding::ZERO }).into()
 }
 
 /// The button of a direction, a control as tall as the display it is around.
 fn direction<'a>(dir: Direction, p: Look) -> Element<'a, Msg> {
-    let (set, c) = (tokens::now(), p.control);
-    let radius = set.sheet.card_radius;
+    let c = p.control;
+    let radius = tokens::now().sheet.card_radius;
     let content = widget::column::with_children(vec![
         said(dir.arrow(), Style::Title2, true, p.fg),
         said(dir.label(), Style::Callout, false, p.fg),
     ]);
-    let plate = move |fill: Option<Color>, focused: bool| {
+    let plate = move |fill: Color| {
         let mut s = widget::button::Style::new();
-        s.background = fill.map(Background::Color);
+        s.background = Some(Background::Color(fill));
         s.border_radius = radius.into();
-        if focused {
-            s.border_width = 2.0;
-            s.border_color = p.accent;
-        }
         s
     };
     let press = widget::button::custom(container(content.spacing(2).align_x(Alignment::Center)).center_x(104.0).center_y(64.0))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| plate(None, focused)),
-            disabled: Box::new(move |_| plate(None, false)),
-            hovered: Box::new(move |focused, _| plate(Some(c.hover), focused)),
-            pressed: Box::new(move |focused, _| plate(Some(c.pressed), focused)),
+            active: Box::new(move |_, _| plate(c.base)),
+            disabled: Box::new(move |_| plate(c.base)),
+            hovered: Box::new(move |_, _| plate(c.hover)),
+            pressed: Box::new(move |_, _| plate(c.pressed)),
         })
         .on_press(Msg::PickDirection(dir));
-    relief(press, button::raised(set, &p, [c.top, c.base]), radius).into()
+    focus::ring(press, radius, &p).into()
 }
 
 impl Overlay for ArrangeWizard {

@@ -9,8 +9,7 @@ use cosmic::Element;
 use cosmic::iced::core::text::LineHeight;
 use cosmic::iced::{Background, Color, Font, Pixels, Shadow, Vector};
 use cosmic::widget::{container, text};
-use lume_ui::palette::{self, Palette, Place};
-use lume_ui::relief::Relief;
+use lume_ui::palette::{self, Palette};
 use lume_ui::shell::key;
 use lume_ui::shell::label::{Kind, label};
 use lume_ui::text::Style;
@@ -185,32 +184,6 @@ fn at(a: f32, c: Color) -> Color {
     Color { a, ..c }
 }
 
-/// The two shadows of a card, without its fill: under a tile that draws its
-/// own, for the pointer over it.
-pub fn card_shadows(p: &Palette) -> Relief {
-    let (t, c) = (&tokens::now().sheet, &p.sheet);
-    let shadow = |y, blur_radius, color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
-    let clear = Color::TRANSPARENT;
-    Relief {
-        fill: [clear; 3],
-        mid: 0.5,
-        ring: clear,
-        top: clear,
-        bottom: clear,
-        wire: clear,
-        shadows: [
-            shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
-            shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
-        ],
-        lens: None,
-    }
-}
-
-/// A card's fill, where `p` writes.
-pub fn card_fill(p: &Palette) -> Color {
-    if p.place == Place::Solid { p.sheet.card_solid } else { p.sheet.card }
-}
-
 impl Skin {
     pub fn of(look: &Palette) -> Skin {
         Skin::with(tokens::now(), look)
@@ -321,9 +294,10 @@ impl Skin {
         !self.drawn
     }
 
-    /// What a window's tile casts, under it. Today's casts nothing.
-    pub fn casts(&self) -> Option<Relief> {
-        self.drawn.then(|| card_shadows(&self.look))
+    /// The secondary ink on a window's tile: one for all of them, that reads on
+    /// the chosen one under the pointer, so it stays as the choice goes by.
+    pub fn subtle(&self) -> Color {
+        self.look.subtle_on(self.look.control.row_on_hover)
     }
 
     /// The outline of the strip's window in the middle goes around it, not
@@ -363,13 +337,19 @@ impl Skin {
     pub fn tile(&self, place: At, chosen: bool, hovered: bool, fade: f32) -> Face {
         let p = &self.look;
         if self.drawn {
-            // On the grid the outline is the ring's, that slides.
-            let line = if chosen && matches!(place, At::Icons | At::List) { (self.outline(), crate::geo::RING_W) } else { (Color::TRANSPARENT, 0.0) };
+            // On the grid and on the strip the outline is the ring's, out of
+            // the tile's edge; the others there have the line of a card.
+            let bare = matches!(place, At::Icons | At::List);
+            let line = match (bare, chosen) {
+                (true, true) => (self.outline(), crate::geo::RING_W),
+                (false, false) => (p.sheet.line, 1.0),
+                _ => (Color::TRANSPARENT, 0.0),
+            };
             let fill = match (chosen, hovered) {
-                (true, _) => p.control.chosen,
-                (_, true) => p.control.fill_2,
-                _ if matches!(place, At::Icons | At::List) => Color::TRANSPARENT,
-                _ => card_fill(p),
+                (true, true) => p.control.row_on_hover,
+                (true, false) => p.control.row_on,
+                (false, true) => p.control.fill,
+                (false, false) => Color::TRANSPARENT,
             };
             return Face::plain(fill, line.0, line.1);
         }
@@ -393,6 +373,11 @@ impl Skin {
     /// The box under a picture.
     pub fn picture(&self) -> Color {
         if self.drawn { self.look.control.fill } else { palette::over(self.look.card.bg, self.look.button, 0.85) }
+    }
+
+    /// The line around the picture itself: today's has none.
+    pub fn picture_line(&self) -> Color {
+        if self.drawn { self.look.control.line } else { Color::TRANSPARENT }
     }
 
     /// The line around the list's preview.
@@ -523,6 +508,7 @@ impl Skin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lume_ui::palette::Place;
 
     fn skins(visual: &str) -> [Skin; 2] {
         let set = tokens::now();
@@ -543,7 +529,15 @@ mod tests {
             assert_eq!((s.tile(At::List, true, false, 1.0).line_w, s.tile(At::Strip(0), true, false, 1.0).line_w), (1.5, 2.0));
             assert_eq!(s.min(Over::Min(At::List)), Color::from_rgba(0.75, 0.52, 0.12, 0.78));
             assert_eq!(s.action(true, true), (Face::plain(p.danger, p.danger, 1.0), p.fg_on_accent));
-            assert!(s.bubbles() && s.casts().is_none());
+            assert!(s.bubbles());
+            assert_eq!(s.picture_line(), Color::TRANSPARENT);
+        }
+    }
+
+    #[test]
+    fn drawn_a_picture_has_the_line_of_a_control() {
+        for s in skins("nevoa") {
+            assert_eq!(s.picture_line(), s.look.control.line);
         }
     }
 
@@ -599,6 +593,33 @@ mod tests {
         }
     }
 
+    /// The title of a window, on glass with the worst behind it.
+    #[test]
+    fn a_windows_title_reads_on_the_chosen_ones_grey() {
+        let set = tokens::now();
+        if !set.nevoa() {
+            for s in skins("hoje") {
+                assert_eq!(s.subtle(), s.look.fg_subtle);
+            }
+            return;
+        }
+        for (dark, opacity) in [true, false].into_iter().flat_map(|d| [0.86, 0.92_f32].map(|o| (d, o))) {
+            let base = Palette::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0).with_popup_material(Some(opacity));
+            let s = Skin::with(set, &base.popup_look(base.popup_tone()));
+            for at in [At::Grid, At::List, At::Strip(0)] {
+                for (chosen, hovered) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let Background::Color(plate) = s.tile(at, chosen, hovered, 1.0).fill.unwrap_or(Color::TRANSPARENT.into()) else { unreachable!() };
+                    let bg = s.look.card.bg;
+                    for behind in [Color::WHITE, Color::BLACK] {
+                        let ground = palette::atop(plate, palette::over(behind, bg, bg.a));
+                        let has = palette::contrast(s.subtle(), ground);
+                        assert!(has >= 4.5, "{at:?}, chosen {chosen}, pointer {hovered}, dark {dark}, {opacity}: {has:.2}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn drawn_nothing_glows_and_the_chosen_one_is_told_from_the_one_under_the_pointer() {
         // Its colours are only in a build of its own (LUME_VISUAL).
@@ -609,10 +630,15 @@ mod tests {
             assert_eq!(s.ring().shadow, Shadow::default());
             assert!(!s.bubbles());
             for place in [At::Grid, At::Icons, At::List, At::Strip(0), At::Strip(1)] {
-                let [chosen, over, rest] = [(true, false), (false, true), (false, false)].map(|(c, h)| s.tile(place, c, h, 1.0));
-                assert!(chosen.fill != over.fill && over.fill != rest.fill && chosen.shadow == Shadow::default(), "{place:?}");
+                let [chosen, both, over, rest] =
+                    [(true, false), (true, true), (false, true), (false, false)].map(|(c, h)| s.tile(place, c, h, 1.0));
+                let fills = [chosen, both, over, rest].map(|f| f.fill);
+                assert!((0..4).all(|i| (0..i).all(|j| fills[i] != fills[j])), "{place:?}: {fills:?}");
+                // Flat: no shadow, and a grey, whatever the accent.
+                assert!([chosen, both, over, rest].iter().all(|f| f.shadow == Shadow::default()), "{place:?}");
+                let c = &s.look.control;
+                assert_eq!(chosen.fill, Face::plain(c.row_on, Color::TRANSPARENT, 0.0).fill);
             }
-            assert_eq!(s.casts().unwrap().fill, [Color::TRANSPARENT; 3]);
         }
     }
 }

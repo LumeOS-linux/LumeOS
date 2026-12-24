@@ -366,6 +366,8 @@ impl cosmic::Application for App {
         };
         let titles = grid::titles(&self.table, look, self.scale, &says);
         let rows = grid::rows(&self.table, &self.list, self.list_id.clone(), &self.icons, look, self.scale, says);
+        // They go into the page under the titles, which are solid.
+        let rows = shell::melt::melting(rows, look.bg);
         // An empty part of the table lets the selection go.
         let rows = mouse_area(container(rows).width(Length::Fill).height(Length::Fill)).on_press(Message::Select(None));
         let foot = foot::Foot {
@@ -495,7 +497,7 @@ impl cosmic::Application for App {
                 Some(lights::Light::Zoom) => lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lights::window_menu(),
+            Message::WindowMenu => return shell::window::menu(self.win),
             Message::Zoom => lights::zoom(),
             Message::Drag => return self.core.drag(self.win),
             Message::CloseRequested(id) => {
@@ -760,8 +762,8 @@ impl App {
         if scoped { mouse_area(title).on_press(Message::Menu(self.menu.is_none())).into() } else { title.into() }
     }
 
-    /// The new look's: the window's menu at the left and its buttons at the
-    /// right, and this app's controls between them with no capsule.
+    /// The new look's: the window's buttons at the right, and before them this
+    /// app's controls with no capsule.
     fn bar(&self) -> Element<'_, Message> {
         let look = &self.look;
         let target = self.table.target();
@@ -1041,10 +1043,12 @@ impl App {
     /// Scrolls the selected row into sight.
     fn reveal(&self) -> Task<Message> {
         let row_h = grid::snap(grid::ROW_H, self.scale);
+        // Clear of what the rows go into.
+        let under = if self.look.nevoa { grid::snap(lume_ui::tokens::now().window.melt_h, self.scale) } else { 0.0 };
         let Some(to) = self
             .table
             .selected_row()
-            .and_then(|row| self.list.reveal_offset(row, row_h, 0.0, grid::snap(grid::EDGE, self.scale)))
+            .and_then(|row| self.list.reveal_under(under, row, row_h, 0.0, grid::snap(grid::EDGE, self.scale)))
         else {
             return Task::none();
         };

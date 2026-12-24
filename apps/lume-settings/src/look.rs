@@ -73,7 +73,7 @@ impl Look {
             accent: p.accent,
             fg: p.fg,
             fg_subtle: p.fg_subtle,
-            sidebar_bg: p.sheet.solid,
+            sidebar_bg: p.window.side,
             content_bg: p.window.page,
             // Solid, for what is laid over other things.
             card_bg: lume_ui::palette::atop(p.sheet.card_solid, p.window.page),

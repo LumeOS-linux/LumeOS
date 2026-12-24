@@ -216,10 +216,12 @@ impl GroupSpring {
             && self.cards.iter().all(|s| s.pos <= 0.001)
     }
 
-    /// Whether the stack looks closed, whatever the pointer over it does: the
-    /// hover's breath moves no card out of its place.
-    pub fn looks_closed(&self) -> bool {
-        self.lead.pos <= 0.001 && self.cards.iter().all(|s| s.pos <= 0.001)
+    /// Whether older card `idx` (from 0) is far enough out of the pile to show
+    /// what is on it: closer, only the foot under its buttons is seen, and
+    /// the frame of the click would prepare every card's words for nothing.
+    /// The hover's breath moves no card out of its place.
+    pub fn shows_content(&self, idx: usize) -> bool {
+        self.cards.get(idx).map_or(self.lead.pos, |s| s.pos) > CONTENT_FROM
     }
 
     pub fn is_settled_expanded(&self) -> bool {
@@ -229,6 +231,9 @@ impl GroupSpring {
             && self.cards.iter().all(|s| s.pos >= 0.999)
     }
 }
+
+/// How far out a card's foot shows no more than the room under its buttons.
+const CONTENT_FROM: f32 = 0.015;
 
 /// The size older card `i` is drawn at, `p` of its way out of the pile.
 fn card_scale(card_idx: usize, p: f32) -> f32 {
@@ -1095,16 +1100,41 @@ mod tests {
         }
     }
 
+    /// The words of the older cards wait while no more of them is seen than
+    /// the room under their buttons: under the pointer, in the click's own
+    /// frame, and once more at the end of the way back.
     #[test]
-    fn a_closed_stack_looks_closed_under_the_pointer() {
-        let mut g = GroupSpring::still(false, 3);
+    fn older_cards_get_their_words_as_they_come_into_sight() {
+        const UNDER_BUTTONS: f32 = 8.0;
+        let h_cards = [74.0, 114.0, 114.0, 114.0, 114.0];
+        let mut g = GroupSpring::still(false, 4);
         g.set_hover_lift(true, true);
         g.step(1.0 / 60.0);
-        assert!(!g.is_settled_collapsed() && g.looks_closed());
-        g.set_expanded(true, 3, true);
-        for _ in 0..6 {
-            g.step(1.0 / 60.0);
+        assert!((0..4).all(|i| !g.shows_content(i)));
+        g.set_expanded(true, 4, true);
+        assert!((0..4).all(|i| !g.shows_content(i)), "the frame of the click");
+        g.step(1.0 / 60.0);
+        assert!(g.shows_content(0), "the next one");
+        g.set_hover_lift(false, false);
+        for expanded in [true, false] {
+            g.set_expanded(expanded, 4, true);
+            for _ in 0..120 {
+                g.step(1.0 / 240.0);
+                let mut children: Vec<Element<'_, ()>> = Vec::new();
+                children.resize_with(6, || cosmic::widget::Space::new().into());
+                let hdr = children.remove(0);
+                let deck = NotificationDeck::new(hdr, children, expanded, &g, 12.0, true, Color::BLACK, 0.86, None);
+                let (_, open) = deck.card_y_range(0, 26.0, &h_cards, false);
+                let mut before = open * deck.p_lead + h_cards[0];
+                for i in 1..5 {
+                    let foot = deck.card_foot(i, 26.0, &h_cards);
+                    if !g.shows_content(i - 1) {
+                        assert!(foot - before <= UNDER_BUTTONS, "{i}, {expanded}: {} seen", foot - before);
+                    }
+                    before = before.max(foot);
+                }
+            }
         }
-        assert!(!g.looks_closed());
+        assert!((0..4).all(|i| !g.shows_content(i)), "closed again");
     }
 }

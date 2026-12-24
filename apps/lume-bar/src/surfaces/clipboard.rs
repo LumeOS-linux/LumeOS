@@ -858,13 +858,14 @@ impl Clipboard {
         let title = label(info.title.as_str(), 13.0, look.fg).ellipsize(one_line).width(Length::Fill);
         let mut lines: Vec<Element<'a, Msg>> = vec![title.into()];
         if !info.sub.is_empty() {
-            lines.push(label(info.sub.as_str(), 11.0, look.fg_subtle).ellipsize(one_line).width(Length::Fill).into());
+            // As it reads on the chosen row's plate, which slides under it.
+            lines.push(label(info.sub.as_str(), 11.0, look.subtle_on(skin.selection)).ellipsize(one_line).width(Length::Fill).into());
         }
         let texts = widget::column::with_children(lines).spacing(1).width(Length::Fill);
 
         // Delete: on the selected row or under the cursor.
         let del_hot = self.hover_del == Some(i);
-        let (del_ink, del_veil) = if nevoa() { (look.fg, skin.selection) } else { (look.fg_subtle, look.hover) };
+        let (del_ink, del_veil) = if nevoa() { (look.fg, look.control.row_on_hover) } else { (look.fg_subtle, look.hover) };
         let del_bg = if del_hot { del_veil } else { Color::TRANSPARENT };
         let del: Element<'a, Msg> = if selected || del_hot {
             mouse_area(

@@ -19,11 +19,11 @@ use crate::Message;
 use crate::look::Look;
 use crate::table::Scope;
 
-/// The scopes' menu, from the window's corner.
-pub const MENU_AT: (f32, f32) = (52.0, 42.0);
+/// The scopes' menu, from the window's corner: its lines begin with the title.
+pub const MENU_AT: (f32, f32) = (10.0, 42.0);
 /// The title's inset in the bar, and its room there.
-const TITLE_INSET: f32 = 2.0;
-const TITLE_W: f32 = 108.0;
+const TITLE_INSET: f32 = 8.0;
+const TITLE_W: f32 = 114.0;
 const ACTIONS_GAP: f32 = 2.0;
 /// Between the actions and the tabs, over the bar's own gap.
 const TABS_GAP: f32 = 12.0;

@@ -2383,7 +2383,7 @@ fn thumb_picture<'a>(
 
 /// What a pressed picture is tinted with.
 fn pressed_tint(look: &Look) -> Color {
-    if nevoa::on() { look.control.chosen } else { Color { a: 0.12, ..look.accent } }
+    if nevoa::on() { look.control.pressed } else { Color { a: 0.12, ..look.accent } }
 }
 
 /// A line inside the edge of a box `w` by `h`.
