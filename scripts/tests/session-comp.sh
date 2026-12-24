@@ -1548,12 +1548,13 @@ printf "%s\\n" "${{@: -1}}"
     got = subprocess.run([str(over)], env=ex_env, capture_output=True).returncode
     assert got == 70, f"script written over: the session ended with {got}"
 
-    # What it is given: its own pid for the script, and INT and QUIT not ignored.
-    ex_comp(f'printf "%s\\n" "$$" "$@" > "{ex_rec}/args"; while read -r k v; do [[ $k != SigIgn: ]] || echo "$v"; done < /proc/$$/status > "{ex_rec}/ign"')
+    # What it is given: its own pid for the script, and INT and QUIT not ignored. The stub is a bash, which
+    # ignores QUIT for itself: what a program it starts inherits is what tells.
+    ex_comp(f'printf "%s\\n" "$$" "$@" > "{ex_rec}/args"; cat /proc/self/status > "{ex_rec}/status"')
     subprocess.run([str(script)], env=ex_env, capture_output=True, check=True, preexec_fn=reset_signals)
     ex_args = (ex_rec / "args").read_text().splitlines()
     assert f"_LUME_COMP_PID={ex_args[0]}" in ex_args[1:], f"not lume-comp's own pid: {ex_args}"
-    ign = int((ex_rec / "ign").read_text(), 16)
+    ign = int(next(l.split()[1] for l in (ex_rec / "status").read_text().splitlines() if l.startswith("SigIgn:")), 16)
     assert not ign & (1 << (signal.SIGINT - 1) | 1 << (signal.SIGQUIT - 1)), f"lume-comp ignores INT or QUIT: {ign:x}"
 
     for sig in ("TERM", "HUP", "KILL"):
