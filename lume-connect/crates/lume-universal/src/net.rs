@@ -1115,6 +1115,9 @@ pub(crate) mod tests {
             let made = tokio::time::timeout(Duration::from_secs(3), Phone::new(s, 7)).await;
             let Ok(mut phone) = made else { continue };
             let Event::Up { tx, .. } = b.event().await else { panic!() };
+            // Where it takes datagrams is known by then.
+            let settle = Instant::now() + Duration::from_millis(400);
+            while tokio::time::timeout_at(settle, phone.next()).await.is_ok() {}
             let start = Instant::now();
             let ms = move || start.elapsed().as_millis() as u32;
             let _ = tx.send(ToDevice::Enter).await;
