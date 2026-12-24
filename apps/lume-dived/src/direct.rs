@@ -704,9 +704,6 @@ impl Race {
         const MISREAD: &str = "a word was turned down twice, so the text was misread there: look at it again and type what is left";
         self.held = None;
         self.reads = None;
-        if !TAKES_WORDS_BACK {
-            return Err("a word stays in the field, so the typing stopped there and nothing was taken back: look at the field and go on from it".into());
-        }
         let (client, element) = self.field.clone().ok_or(MISREAD)?;
         let read = || async { tokio::time::timeout(Duration::from_millis(300), client.read_text(&element)).await.ok().flatten() };
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -715,6 +712,9 @@ impl Race {
         if spaces == 0 {
             // It went through after all.
             return Ok(at);
+        }
+        if !TAKES_WORDS_BACK {
+            return Err("a word stays in the field, so the typing stopped there and nothing was taken back: look at the field and go on from it".into());
         }
         let from = starts(letters, at).filter(|from| letters[*from..at].iter().filter(|letter| **letter == ' ').count() == spaces).last().unwrap_or(0);
         if self.last.replace(from) == Some(from) {
