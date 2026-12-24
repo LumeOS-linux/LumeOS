@@ -408,9 +408,9 @@ mod tests {
     async fn it_has_not_begun_only_when_nothing_was_pressed() {
         for (name, done, not_begun) in [("first-0", 0, true), ("first-1", 1, true), ("first-2", 2, false)] {
             let (path, _) = comp(name, Does::RefusesFirst(done));
-            let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), std::future::pending()).await;
-            assert_eq!(matches!(ended, Err(Broke::NotBegun(_))), not_begun, "{name}: {:?}", ended.as_ref().err());
-            assert_eq!(matches!(ended, Err(Broke::Failed(_))), !not_begun, "{name}");
+            let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), std::future::pending()).await.err();
+            assert_eq!(matches!(ended, Some(Broke::NotBegun(_))), not_begun, "{name}: {ended:?}");
+            assert_eq!(matches!(ended, Some(Broke::Failed(_))), !not_begun, "{name}");
         }
     }
 

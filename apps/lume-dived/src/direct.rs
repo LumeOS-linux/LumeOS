@@ -32,12 +32,13 @@ const TOGETHER: usize = 2;
 const RHYTHM: Duration = Duration::from_micros(12_500);
 /// What the window says in its own words may take this long, counted from when the picture was asked for.
 const READS: Duration = Duration::from_millis(300);
-/// Whether a word that stays in the field of a race is erased and typed again. Off until it is sure of what it erases: the typing
-/// stops there, and the model decides.
-const TAKES_WORDS_BACK: bool = false;
 /// Rounds in a row in which no act went out: it is stuck.
 const STUCK: usize = 5;
 const NOBODY_THERE: &str = "no window is there: only windows can be reached, not the bar, the launcher or the empty desktop";
+/// Whether a word that a race keeps in its field is taken back and typed again. Off, the model gets to see it at once.
+const TAKES_BACK: bool = true;
+/// Letters that are taken back together: a stop counts between two of these.
+const BACK_TOGETHER: usize = 4;
 const LONGEST_WAIT: u64 = 10_000;
 /// Answers in a row that nobody can read, or that neither act nor end.
 const EMPTY_HANDED: usize = 3;
@@ -568,7 +569,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     daemon::will_type(shared, text).await;
     let (together, gap) = wpm.map_or((TOGETHER, RHYTHM), |wpm| (1, Duration::from_millis(12_000 / u64::from(wpm.clamp(10, 1000)))));
     let gaps = |count: usize| gap * u32::try_from(count).unwrap_or(u32::MAX);
-    let mut record = Written { began: Instant::now(), sent: 0, again: 0, error: None };
+    let mut record = Written { began: Instant::now(), last: None, sent: 0, again: 0, end: "stopped", error: None };
     let mut race = wpm.map(|_| Race::begins(shared));
     let mut start = Instant::now();
     let mut at = 0;
@@ -580,11 +581,12 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
         let (ops, count) = piece(&letters[at..], together);
         if let Err(why) = send_quietly(shared, ops, None).await {
-            record.error = Some(why.clone());
+            (record.end, record.error) = ("refused", Some(why.clone()));
             return Err(why);
         }
         at += count;
         record.sent += count;
+        record.last = Some(record.began.elapsed());
         let Some(race) = &mut race else { continue };
         if race.stuck(shared, &letters, at).await {
             match race.takes_back(shared, &letters, at).await {
@@ -594,12 +596,13 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                     start = Instant::now().checked_sub(gaps(at)).unwrap_or_else(Instant::now);
                 }
                 Err(why) => {
-                    record.error = Some("a word was turned down".into());
+                    (record.end, record.error) = ("word kept", Some("a word was turned down".into()));
                     return Err(why);
                 }
             }
         }
     }
+    record.end = "done";
     Ok(())
 }
 
@@ -617,9 +620,12 @@ fn piece(letters: &[char], together: usize) -> (Vec<DiveInputOp>, usize) {
     }
 }
 
-/// One `input.sent` for a whole text, also when a stop drops it half way. No letter of it is in there.
+/// One `input.sent` for a whole text, also when a stop drops it half way: `end` tells how it ended, and `last_ms` when the last letter
+/// went out, for the event itself comes later. No letter of it is in there.
 struct Written {
     began: Instant,
+    last: Option<Duration>,
+    end: &'static str,
     sent: usize,
     again: usize,
     error: Option<String>,
@@ -630,7 +636,7 @@ impl Drop for Written {
         let ops = json!([{ "type": "type_text", "text": format!("[{} chars]", self.sent) }]);
         trace::emit(
             "input.sent",
-            json!({ "backend": "direct", "ops": ops, "letters": self.sent, "again": self.again, "ms": self.began.elapsed().as_millis() as u64, "error": self.error }),
+            json!({ "backend": "direct", "ops": ops, "letters": self.sent, "again": self.again, "end": self.end, "last_ms": self.last.map(|at| at.as_millis() as u64), "ms": self.began.elapsed().as_millis() as u64, "error": self.error }),
         );
     }
 }
@@ -702,36 +708,51 @@ impl Race {
     /// Clears the field, and tells where the word begins that has to be typed again.
     async fn takes_back(&mut self, shared: &Arc<Mutex<SharedState>>, letters: &[char], at: usize) -> Result<usize, String> {
         const MISREAD: &str = "a word was turned down twice, so the text was misread there: look at it again and type what is left";
+        const NOT_OURS: &str = "the field keeps a word and has more in it than was typed here, so nothing was taken back: look again";
+        const KEEPS: &str = "the field keeps a word that is not right, and nothing counts until it is gone: look again";
         self.held = None;
         self.reads = None;
-        let (client, element) = self.field.clone().ok_or(MISREAD)?;
+        if !TAKES_BACK {
+            return Err(KEEPS.into());
+        }
+        let (client, element) = self.field.clone().ok_or(KEEPS)?;
         let read = || async { tokio::time::timeout(Duration::from_millis(300), client.read_text(&element)).await.ok().flatten() };
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let Some(shows) = read().await else { return Ok(at) };
+        let Some(shows) = read().await else { return Err(KEEPS.into()) };
         let spaces = shows.matches(' ').count();
         if spaces == 0 {
             // It went through after all.
             return Ok(at);
         }
-        if !TAKES_WORDS_BACK {
-            return Err("a word stays in the field, so the typing stopped there and nothing was taken back: look at the field and go on from it".into());
+        let from = starts(letters, at).filter(|from| letters[*from..at].iter().filter(|letter| **letter == ' ').count() == spaces).last().ok_or(NOT_OURS)?;
+        if !is_part_of(&shows, &letters[from..at]) {
+            return Err(NOT_OURS.into());
         }
-        let from = starts(letters, at).filter(|from| letters[*from..at].iter().filter(|letter| **letter == ' ').count() == spaces).last().unwrap_or(0);
         if self.last.replace(from) == Some(from) {
             return Err(MISREAD.into());
         }
-        let mut left = shows;
-        for _ in 0..3 {
-            let backs = left.chars().map(|_| DiveInputOp::KeyCombo { keys: vec!["BackSpace".into()] }).collect();
-            send_quietly(shared, backs, None).await?;
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            left = read().await.unwrap_or_default();
-            if left.is_empty() {
-                return Ok(from);
+        let mut left = shows.chars().count();
+        while left > 0 {
+            // The user may have gone to another field meanwhile: what is there is theirs.
+            if !client.wait_focused(&element, Duration::ZERO).await {
+                return Err("the keyboard went to another field, so no more was taken back: look again".into());
             }
+            let now = left.min(BACK_TOGETHER);
+            let backs = (0..now).map(|_| DiveInputOp::KeyCombo { keys: vec!["BackSpace".into()] }).collect();
+            send_quietly(shared, backs, None).await?;
+            left -= now;
+            tokio::time::sleep(RHYTHM).await;
         }
-        Err("a word stays in the field and could not be taken back".into())
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // As many as were there and not one more, whatever it shows now.
+        if read().await.is_some_and(|left| left.is_empty()) { Ok(from) } else { Err(KEEPS.into()) }
     }
+}
+
+/// Whether all of `shows` was typed here, in this order: some of it may have got lost, and nothing may be added.
+fn is_part_of(shows: &str, typed: &[char]) -> bool {
+    let mut typed = typed.iter();
+    shows.chars().all(|letter| typed.any(|other| *other == letter))
 }
 
 /// Where the words of `letters` before `at` begin.
@@ -987,6 +1008,37 @@ mod tests {
         drop(cli);
     }
 
+    /// Nothing went out, and the user must not read that it is done.
+    #[tokio::test]
+    async fn by_lines_done_after_a_line_that_was_refused_is_not_the_end() {
+        use lume_dive_core::protocol::DaemonEvent::TurnFinished;
+        let long = format!("type \"{}\"", "a".repeat(2001));
+        let refused: &[&str] = &[&long];
+        let done: &[&str] = &["done \"Pronto.\""];
+        let in_part: &[&str] = &["click 100 50\n", &long];
+        for (name, replies, inputs, fine) in [
+            // it says so again
+            ("lines-undone", vec![refused, done, done], 0, false),
+            // it gives up, and tells why
+            ("lines-gives-up", vec![refused, &["say \"Não consegui.\""]], 0, false),
+            // a line before it went out: one more look, and then its word counts
+            ("lines-in-part", vec![in_part, done, done], 1, true),
+            ("lines-in-part-gives-up", vec![in_part, &["say \"Não consegui.\""]], 1, false),
+            // it went out in part and then not at all
+            ("lines-in-part-undone", vec![in_part, refused, done, done], 1, false),
+            // it finds another way, which counts
+            ("lines-redone", vec![refused, done, &["type \"oi\""], done], 1, true),
+        ] {
+            let (_cli, mind) = writes(name, &replies, false);
+            let (shared, seen, task) = turn_of(name, mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(30), task).await.expect("it ends").unwrap();
+            assert_eq!(sent(&seen).len(), inputs, "{name}");
+            let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, summary } = event { Some((ok, summary)) } else { None }).collect();
+            assert!(ends.len() == 1 && ends[0].0 == fine && (ends[0].1 == "Pronto.") == fine, "{name}: {ends:?}");
+        }
+    }
+
     /// The model is still writing: what it wrote so far is on the screen already, what is held does not stay down, and after a stop
     /// nothing goes out.
     #[tokio::test]
@@ -1149,6 +1201,58 @@ mod tests {
         assert_eq!(read(example).ok().unwrap().acts.len(), 8);
     }
 
+    #[test]
+    fn only_what_was_typed_here_is_taken_back() {
+        let typed: Vec<char> = "quick br".chars().collect();
+        for (shows, ours) in [("quck br", true), ("quick br", true), ("quick ", true), ("xquick br", false), ("old quick br", false), ("quick brr", false), ("qiuck br", false)] {
+            assert_eq!(is_part_of(shows, &typed), ours, "{shows}");
+        }
+    }
+
+    /// The word of before is still in the field when the race asks for it back.
+    #[tokio::test]
+    async fn it_takes_back_nothing_of_the_user() {
+        let letters: Vec<char> = "the quick brown".chars().collect();
+        let (sock, seen) = daemon::tests::fake_comp("direct-back", "ok");
+        let shared = daemon::tests::acting(&sock);
+        let client = shared.lock().await.scene_client.clone();
+        let mut element = crate::scene::tests::element("race", 0.0, 0.0, false);
+        element.states = 1 << crate::scene::STATE_EDITABLE | 1 << 12;
+        let backs = || sent(&seen).iter().filter(|op| op["keys"][0] == "BackSpace").count();
+        // it was somebody else's, in part or whole
+        for shows in ["old quick br", "xquick br"] {
+            crate::scene::tests::FIELD.set(Some(Box::new(move || Some(shows.into()))));
+            let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
+            assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12)).await.is_err(), "{shows}");
+            assert_eq!(backs(), 0, "{shows}");
+        }
+        // it is what was typed here, and the keyboard is elsewhere by now
+        crate::scene::tests::FIELD.set(Some(Box::new(|| Some("quck br".into()))));
+        crate::scene::tests::ELSEWHERE.set(true);
+        let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
+        assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12)).await.is_err());
+        assert_eq!(backs(), 0);
+        crate::scene::tests::ELSEWHERE.set(false);
+        // stopped in the middle: at most the batch that was on its way
+        let log = Arc::clone(&seen);
+        let shows = move || {
+            let gone = sent(&log).iter().filter(|op| op["keys"][0] == "BackSpace").count();
+            Some("quck br".chars().take(7usize.saturating_sub(gone)).collect())
+        };
+        crate::scene::tests::FIELD.set(Some(Box::new(shows)));
+        let mut race = Race { field: Some((client, element)), finds: None, reads: None, empties: true, held: None, last: None };
+        let halt = Arc::clone(&shared.lock().await.halt);
+        let stops = async {
+            while backs() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            halt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        };
+        let (went, ()) = tokio::join!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12)), stops);
+        assert!(went.is_err(), "{went:?}");
+        assert_eq!(backs(), BACK_TOGETHER);
+    }
+
     /// What a race shows in its field after the input so far: right words leave it. The letter `lost` is one that never arrived.
     fn race_shows(seen: &std::sync::Mutex<Vec<serde_json::Value>>, words: &[&str], lost: usize) -> (String, usize) {
         let (mut field, mut done, mut letters) = (String::new(), 0, 0);
@@ -1171,7 +1275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_race_stops_at_a_word_that_stays_and_erases_nothing() {
+    async fn a_race_goes_on_after_a_letter_that_got_lost() {
         const TEXT: &str = "the quick brown fox jumps over the lazy dog and then it sleeps for a while";
         let words: Vec<&'static str> = TEXT.split(' ').collect();
         let (sock, seen) = daemon::tests::fake_comp("direct-race", "ok");
@@ -1184,15 +1288,8 @@ mod tests {
         let (all, now) = (words.clone(), Arc::clone(&seen));
         crate::scene::tests::FIELD.set(Some(Box::new(move || Some(race_shows(&now, &all, 13).0))));
         let went = tokio::time::timeout(Duration::from_secs(20), daemon::as_task(&shared, write(&shared, TEXT, Some(400)))).await.unwrap();
-        if TAKES_WORDS_BACK {
-            assert_eq!(went, Ok(()));
-            assert_eq!(race_shows(&seen, &words, 13), (String::new(), words.len()), "every word went through");
-            return;
-        }
-        assert!(went.unwrap_err().contains("a word stays in the field"));
-        let sent = sent(&seen);
-        assert!(sent.iter().all(|op| op["type"] != "key_combo"), "nothing is erased");
-        assert!(sent.len() < TEXT.len(), "and the rest is not typed");
+        assert_eq!(went, Ok(()));
+        assert_eq!(race_shows(&seen, &words, 13), (String::new(), words.len()), "every word went through");
     }
 
     /// A browser draws about a hundred letters a second: what was sent and is not drawn yet comes after a stop.

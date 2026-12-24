@@ -1725,7 +1725,7 @@ impl SceneClient {
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
         #[cfg(test)]
         if tests::FIELD.with_borrow(Option::is_some) {
-            return true;
+            return !tests::ELSEWHERE.get();
         }
         let Ok(conn) = self.connection().await else { return false };
         let deadline = Instant::now() + timeout;
@@ -2692,6 +2692,11 @@ pub(crate) mod tests {
         /// What the text field of a test shows when it is read, `None` for a field that does not answer. While
         /// this is set, the field of the test has the keyboard.
         pub(crate) static FIELD: std::cell::RefCell<Option<Box<dyn FnMut() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// The keyboard went to another field than the one of the test.
+        pub(crate) static ELSEWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     thread_local! {
