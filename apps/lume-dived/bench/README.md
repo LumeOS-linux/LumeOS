@@ -84,7 +84,6 @@ BENCH_KEYPER=1 lab/neal.py rehearse-model --comp X --dived Y   # local pages, re
 BENCH_KEYPER=1 lab/neal.py first --comp X --dived Y  # the round: one game, to see that tokens are counted
 BENCH_KEYPER=1 lab/neal.py rest --comp X --dived Y   # the other four
 lab/neal_negatives.py --comp X --dived Y              # one planted defect at a time: each has to be caught
-lab/neal_rehearsal.sh X Y <lab before the door> <logs>          # all of the rehearsal, and the closed box against the old one
 lab/neal_film.py <kept folder>                       # the film of a game, with captions
 ```
 
