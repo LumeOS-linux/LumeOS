@@ -3027,6 +3027,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                     st.clear_overlays();
                 }
                 let _ = st.events_tx.send(DaemonEvent::HudVisibility { visible: vis, toggled: true });
+                if vis {
+                    gets_ready(&st);
+                }
                 vis
             };
             if !visible {
@@ -3037,6 +3040,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         ClientRequest::HudShow => {
             let mut st = shared.lock().await;
             st.hud_visible = true;
+            gets_ready(&st);
             let _ = st
                 .events_tx
                 .send(DaemonEvent::HudVisibility { visible: true, toggled: false });
@@ -4803,6 +4807,22 @@ pub(crate) async fn drop_the_lease(shared: &Arc<Mutex<SharedState>>) {
     let mut st = shared.lock().await;
     (st.lease, st.leased_turn) = (None, None);
     st.set_lease_active(false);
+}
+
+/// Someone who watches over what a line of the direct Dive is about to hold down. Without one it is not to be pressed.
+pub(crate) async fn leash(shared: &Arc<Mutex<SharedState>>, within: Duration) -> Result<lume_wm::drag::Leash, String> {
+    arm_kill_switch(shared).await?;
+    let st = shared.lock().await;
+    let lease = st.lease.as_ref().ok_or("the controls are not here")?;
+    lume_wm::drag::Leash::on(lease, within).map_err(|err| err.to_string())
+}
+
+/// The user opened the pill, and will ask for something: the process that answers comes up meanwhile. Only where the direct Dive
+/// may run.
+fn gets_ready(st: &SharedState) {
+    if st.config.enabled && crate::direct::Allowed::here().is_some() {
+        crate::direct::Mind::of_here(st.worker_pool.clone(), st.config.clone()).warm();
+    }
 }
 
 /// Opens an address or an app for the direct Dive.
@@ -9264,7 +9284,7 @@ pub(crate) mod tests {
 
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
     /// answer to a `None`.
-    fn fake_comp_showing(
+    pub(crate) fn fake_comp_showing(
         name: &str,
         acquire: &'static str,
         states: Vec<Option<WmState>>,

@@ -822,6 +822,21 @@ mod tests {
         assert_eq!(ways.iter().filter(|way| alt(way)).count(), 6, "{ways:?}");
     }
 
+    /// At the limit of its length the answer has no end of its own, and neither has its last line.
+    #[tokio::test]
+    async fn by_lines_a_reply_cut_at_its_length_does_not_run_its_last_line() {
+        let cut = json!({ "type": "stream_event", "event": { "type": "message_delta", "delta": { "stop_reason": "max_tokens" } } });
+        let part = json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 100 50\nclick 20" } } });
+        let done = json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "done \"Pronto.\"" } } });
+        let end = "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'";
+        let script = format!("read -r l\nprintf '%s\\n' '{part}'\nprintf '%s\\n' '{cut}'\n{end}\nread -r l\nprintf '%s\\n' '{done}'\n{end}\n");
+        let cli = crate::model_cli::tests::FakeCli::saying("lines-cut", &script);
+        let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let (_shared, seen, task) = turn_of("lines-cut", Mind::Lines { config }).await;
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        assert_eq!(sent(&seen).len(), 1, "{:?}", sent(&seen));
+    }
+
     fn acts(acts: Vec<Act>) -> Answer {
         Answer { acts, ..Answer::default() }
     }

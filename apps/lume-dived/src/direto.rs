@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_lines::{Act, Button, Ending, Read, Reader};
-use lume_wm::drag::Hold;
+use lume_wm::drag::{Hold, Leash};
 use lume_wm::{DiveInputOp, DiveMouseButton};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -41,10 +41,15 @@ const MOST_LISTED: usize = 120;
 const LONGEST_WAIT: u64 = 10_000;
 /// What a line holds down is let go when no other line came for this long.
 const HOLDS: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(6) };
+/// The thread that watches over it closes the connection after this long without a word: later than the loop would let go, so only
+/// when the loop hangs.
+const HANGS: Duration = HOLDS.saturating_add(Duration::from_secs(2));
 /// Rounds in a row of which nothing went out.
 const EMPTY_HANDED: usize = 5;
 /// Questions in a row that the model did not answer.
 const FAILED: usize = 3;
+/// How long the CLI takes to come up.
+const COMES_UP_IN: Duration = Duration::from_secs(3);
 /// The model says nothing for this long: it hangs.
 const SILENT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 /// The whole conversation goes along with each question, so after this many pictures another process goes on.
@@ -147,6 +152,8 @@ struct Talk {
     started: Instant,
     pictures: u32,
     picture_bytes: usize,
+    /// How long the next question waited to have this process.
+    waited: Duration,
 }
 
 /// One that was asked nothing yet.
@@ -167,31 +174,37 @@ impl Talk {
         let mut child = cmd.spawn().map_err(|err| format!("failed to start the warm Claude worker ({}): {err}", of.0))?;
         let stdin = child.stdin.take().ok_or("warm worker missing stdin")?;
         let stdout = child.stdout.take().ok_or("warm worker missing stdout")?;
-        Ok(Self { child, stdin, lines: BufReader::new(stdout).lines(), of, started: Instant::now(), pictures: 0, picture_bytes: 0 })
+        Ok(Self { child, stdin, lines: BufReader::new(stdout).lines(), of, started: Instant::now(), pictures: 0, picture_bytes: 0, waited: Duration::ZERO })
     }
 
     fn serves(&mut self, config: &DiveConfig) -> bool {
         self.of == who(config) && matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// The one that is ready, or a new one.
+    /// The one that is ready, or a new one. Another gets ready at once: for the next request, or for when this conversation is long.
     async fn take(config: &DiveConfig) -> Result<Self, String> {
+        let wants = Instant::now();
         keyper::is_there().await?;
         let spare = SPARE.lock().await.take();
-        spare.and_then(|mut spare| spare.serves(config).then_some(spare)).map_or_else(|| Self::new(config), Ok)
+        let mut talk = spare.and_then(|mut spare| spare.serves(config).then_some(spare)).map_or_else(|| Self::new(config), Ok)?;
+        warm(config);
+        talk.waited = wants.elapsed();
+        Ok(talk)
     }
 
-    /// Asks, and hands on what the model writes as it comes. `Ok` only when it ended by itself. Dropped half way it is of no use any
+    /// Asks, and hands on what the model writes as it comes. `Ok` when it ended, and whether by itself: at
+    /// the limit of its length the last line may be a half of one. Dropped half way it is of no use any
     /// more, for the rest of the answer is still to come.
-    async fn ask(&mut self, text: &str, picture: Option<&CapturedFrame>, out: UnboundedSender<String>, spent: &mut Spent) -> Result<(), String> {
+    async fn ask(&mut self, text: &str, picture: Option<&CapturedFrame>, out: UnboundedSender<String>, spent: &mut Spent) -> Result<bool, String> {
         let bytes = picture.map_or(0, |frame| frame.base64.len());
         let fresh = self.pictures == 0;
         self.pictures += u32::from(picture.is_some());
         self.picture_bytes += bytes;
         let mut trip = Trip {
             asked: Instant::now(),
+            waited: std::mem::take(&mut self.waited),
             told: json!({
-                "path": "direct", "worker": if fresh { "new" } else { "same" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
+                "path": "direct", "worker": if !fresh { "same" } else if self.started.elapsed() < COMES_UP_IN { "coming up" } else { "new" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
                 "picture_bytes": bytes, "pictures": self.pictures, "all_pictures_bytes": self.picture_bytes, "end": "dropped",
             }),
         };
@@ -203,18 +216,22 @@ impl Talk {
         answer
     }
 
-    async fn exchange(&mut self, line: &str, out: &UnboundedSender<String>, spent: &mut Spent, trip: &mut Trip) -> Result<(), String> {
+    async fn exchange(&mut self, line: &str, out: &UnboundedSender<String>, spent: &mut Spent, trip: &mut Trip) -> Result<bool, String> {
         self.stdin.write_all(line.as_bytes()).await.map_err(|err| format!("warm Claude stdin write failed: {err}"))?;
         let _ = self.stdin.flush().await;
         spent.sent();
-        let mut wrote = false;
+        let (mut wrote, mut whole) = (false, true);
         loop {
             let next = tokio::time::timeout(SILENT, self.lines.next_line()).await.map_err(|_| NO_ANSWER.to_string())?;
             let Some(raw) = next.map_err(|err| format!("Claude stream read error: {err}"))? else {
                 return Err("Claude worker exited unexpectedly".into());
             };
             let Ok(said) = serde_json::from_str::<Value>(raw.trim()) else { continue };
+            trip.first_line();
             spent.read(&said);
+            if let Some(why) = said["event"]["delta"]["stop_reason"].as_str().or(said["message"]["stop_reason"].as_str()) {
+                whole = ["end_turn", "stop_sequence"].contains(&why);
+            }
             match said["type"].as_str() {
                 Some("stream_event") => {
                     if let Some(piece) = said["event"]["delta"]["text"].as_str().filter(|_| said["event"]["type"] == "content_block_delta") {
@@ -235,7 +252,7 @@ impl Talk {
                         trip.told[name] = said["usage"][of].clone();
                     }
                     if said["is_error"] != true {
-                        return Ok(());
+                        return Ok(whole);
                     }
                     let why = said["result"].as_str().unwrap_or_default().trim();
                     return Err(if why.is_empty() { "Claude returned error".into() } else { why.into() });
@@ -249,10 +266,19 @@ impl Talk {
 /// One question, for the record: numbers and classes, and no word of the user, the screen or the model.
 struct Trip {
     asked: Instant,
+    /// Before the question went out, for a process that takes it.
+    waited: Duration,
     told: Value,
 }
 
 impl Trip {
+    /// The process is awake: it writes before the model does.
+    fn first_line(&mut self) {
+        if self.told["worker_wait_ms"].is_null() {
+            self.told["worker_wait_ms"] = json!((self.waited + self.asked.elapsed()).as_millis() as u64);
+        }
+    }
+
     fn first_byte(&mut self) {
         if self.told["first_byte_ms"].is_null() {
             self.told["first_byte_ms"] = json!(self.asked.elapsed().as_millis() as u64);
@@ -302,6 +328,8 @@ struct Hands {
     keys: Vec<String>,
     /// The last line that came while something was held.
     since: Option<Instant>,
+    /// Over all that is held. Dropped with this, as a stop does, it closes the connection.
+    leash: Option<Leash>,
 }
 
 impl Hands {
@@ -311,6 +339,21 @@ impl Hands {
 
     fn due(&self) -> Option<Instant> {
         self.since.filter(|_| self.holds()).map(|since| since + HOLDS)
+    }
+
+    /// To call before anything is pressed that stays down.
+    async fn on_a_leash(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+        if self.leash.is_none() {
+            self.leash = Some(daemon::leash(shared, HANGS).await?);
+        }
+        Ok(())
+    }
+
+    /// Nothing is held any more.
+    fn loose(&mut self) {
+        if let Some(leash) = self.leash.take_if(|_| self.button.is_none() && self.keys.is_empty()) {
+            leash.off();
+        }
     }
 
     fn names(&self) -> String {
@@ -332,8 +375,10 @@ impl Hands {
             up &= send(shared, vec![DiveInputOp::KeySym { keysym, pressed: false }], None).await.is_ok();
         }
         if !up {
+            drop(self.leash.take());
             daemon::drop_the_lease(shared).await;
         }
+        self.loose();
         trace::emit("direct.let_go", json!({ "all_up": up }));
         Some(was)
     }
@@ -362,6 +407,9 @@ impl Hands {
     /// One drag through all of `points`, let go at the last.
     async fn drag(&mut self, shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)]) -> Result<(), String> {
         let &from = points.first().ok_or("a drag needs points")?;
+        if self.button.is_some() {
+            return Err("a mouse button is held down: release mouse first".into());
+        }
         // The drag holds Alt or Shift by itself, from after its press until after its release: that is what leaves a copy.
         // What the line before holds goes up first, and down again after it.
         let with = self.keys.iter().find_map(|key| match key.as_str() {
@@ -382,8 +430,10 @@ impl Hands {
         trace::emit("input.sent", json!({ "backend": "direct", "ops": ops, "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
         self.at = points.last().copied();
         if went.is_err() {
-            // Its lease is gone, and all that it held.
-            (self.button, self.keys) = (None, Vec::new());
+            // It may have failed before it took the lease, which then still holds what a line pressed. Without the lease nothing is.
+            daemon::drop_the_lease(shared).await;
+            self.keys.clear();
+            drop(self.leash.take());
             return went;
         }
         for keysym in held {
@@ -590,7 +640,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let answer = {
             let (out, mut pieces) = unbounded_channel();
             let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new), out, &mut spent));
-            let mut answer: Option<Result<(), String>> = None;
+            let mut answer: Option<Result<bool, String>> = None;
             let mut model = Some(times::part(shared, Part::Model).await);
             loop {
                 let due = hands.due();
@@ -627,9 +677,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }
             drop(model);
             // Of an answer that broke off the last line may be a half of one.
-            let whole = matches!(answer, Some(Ok(())));
+            let whole = matches!(answer, Some(Ok(true)));
             for read in reader.end(if whole { Ending::Whole } else { Ending::Cut }) {
-                if whole {
+                // Cut at its length, the model hears that its last line did not run.
+                if matches!(answer, Some(Ok(_))) {
                     carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), asked).await;
                 }
             }
@@ -719,7 +770,22 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     }
     this.first_act.get_or_insert_with(|| asked.elapsed());
     hands.since = Some(Instant::now());
-    let went = Box::pin(one(shared, &line.act, hands, scale, scene)).await;
+    let tugs = hands.leash.as_ref().and_then(Leash::tugs);
+    let went = {
+        let mut goes = Box::pin(one(shared, &line.act, hands, scale, scene));
+        loop {
+            // A long line is no hang.
+            let _ = tugs.as_ref().map(|tugs| tugs.send(()));
+            tokio::select! {
+                went = &mut goes => break went,
+                () = tokio::time::sleep(Duration::from_secs(1)), if tugs.is_some() => {}
+            }
+        }
+    };
+    hands.loose();
+    if let Some(tugs) = hands.leash.as_ref().and_then(Leash::tugs) {
+        let _ = tugs.send(());
+    }
     hands.since = Some(Instant::now());
     match went {
         Ok(()) => this.ran.push(line.said),
@@ -778,6 +844,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Hold { key } => {
             let key = held_key(key)?;
             if !hands.keys.contains(&key) {
+                hands.on_a_leash(shared).await?;
                 // Noted before it goes: what may be down is let go of.
                 hands.keys.push(key.clone());
                 send(shared, vec![DiveInputOp::KeySym { keysym: key, pressed: true }], None).await?;
@@ -801,6 +868,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             refresh_windows(shared).await;
             let windows = aims(&shared.lock().await.wm_state, Some(at));
             let window = send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows).await?;
+            hands.on_a_leash(shared).await?;
             // Noted before it goes: what may be down is let go of.
             hands.button = Some((mouse(*button), window.clone()));
             send_to(shared, vec![DiveInputOp::PointerButton { button: mouse(*button), pressed: true }], vec![window]).await?;
@@ -838,6 +906,25 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drag that finds no window never had the lease, and what a line held went on being down.
+    #[tokio::test]
+    async fn a_drag_that_never_began_lets_go_of_what_was_held() {
+        let (sock, _seen) = daemon::tests::fake_comp_showing("direto-no-window", "ok", vec![Some(lume_wm::WmState::default())]);
+        let shared = daemon::tests::acting(&sock);
+        daemon::arm_kill_switch(&shared).await.unwrap();
+        let mut hands = Hands { keys: vec!["Control_L".into()], ..Hands::default() };
+        hands.on_a_leash(&shared).await.unwrap();
+        assert!(shared.lock().await.lease.is_some());
+        shared.lock().await.wm_state = lume_wm::WmState::default();
+        let went = hands.drag(&shared, &[(10.0, 10.0), (200.0, 100.0)]).await;
+        assert!(went.is_err());
+        assert!(shared.lock().await.lease.is_none() && !hands.holds() && hands.leash.is_none());
+        // and one that would press the same button twice is turned down as it is
+        hands.button = Some((DiveMouseButton::Left, "1".into()));
+        assert!(hands.drag(&shared, &[(10.0, 10.0), (200.0, 100.0)]).await.unwrap_err().contains("release mouse first"));
+        assert!(hands.button.is_some(), "it is still held");
+    }
 
     #[test]
     fn the_picture_is_as_large_as_the_model_sees_it() {

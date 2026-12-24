@@ -162,6 +162,53 @@ impl Drop for Held {
     }
 }
 
+/// Watches over what stays down from one batch to the next, from a thread of its own: unless it is told in time that all goes well it
+/// closes the connection, and lume-comp lets go. So it does also when the rest of the process hangs, and as soon as it is dropped.
+pub struct Leash {
+    line: UnixStream,
+    tugs: Option<Sender<()>>,
+}
+
+impl Leash {
+    pub fn on(lease: &DiveLeaseClient, within: Duration) -> io::Result<Self> {
+        let line = lease.line()?;
+        let cuts = line.try_clone()?;
+        let (tugs, told) = channel::<()>();
+        std::thread::Builder::new().name("lume-leash".into()).spawn(move || {
+            loop {
+                match told.recv_timeout(within) {
+                    Ok(()) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let _ = cuts.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
+            }
+        })?;
+        Ok(Self { line, tugs: Some(tugs) })
+    }
+
+    /// What tells it that all goes well.
+    pub fn tugs(&self) -> Option<Sender<()>> {
+        self.tugs.clone()
+    }
+
+    /// Nothing is down any more: the connection stays open.
+    pub fn off(mut self) {
+        self.tugs = None;
+    }
+}
+
+impl Drop for Leash {
+    fn drop(&mut self) {
+        if self.tugs.take().is_some() {
+            // Not left to the lease: this end of the connection is open more than once.
+            let _ = self.line.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
@@ -299,6 +346,38 @@ mod tests {
         // Past the time of the last one: nobody watches a drag that is over.
         tokio::time::sleep(MOST + Duration::from_millis(200)).await;
         assert!(drag(lease, "7", &WAY, None, std::future::pending()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn what_stays_down_is_let_go_when_nobody_says_that_all_goes_well() {
+        const WITHIN: Duration = Duration::from_millis(300);
+        let press = || vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }, DiveInputOp::PointerButton { button: DiveMouseButton::Left, pressed: true }];
+        for (name, dropped) in [("leash-late", false), ("leash-dropped", true)] {
+            let (path, state) = comp(name, Does::Answers);
+            let mut lease = lease(&path).await;
+            let leash = Leash::on(&lease, WITHIN).unwrap();
+            lease.send_input_to(press(), "7").await.unwrap();
+            for _ in 0..4 {
+                std::thread::sleep(WITHIN / 2);
+                leash.tugs().unwrap().send(()).unwrap();
+            }
+            assert_eq!(state.lock().unwrap().held.len(), 1, "{name}: it was told");
+            // Nothing of tokio runs here from now on: the thread does it alone.
+            if dropped {
+                drop(leash);
+                std::thread::sleep(WITHIN / 3);
+            } else {
+                std::thread::sleep(WITHIN * 3);
+            }
+            let seen = state.lock().unwrap();
+            assert_eq!((seen.held.len(), seen.cut), (0, 1), "{name}");
+        }
+        // told that nothing is down, it leaves the connection as it is
+        let (path, _state) = comp("leash-off", Does::Answers);
+        let mut lease = lease(&path).await;
+        Leash::on(&lease, WITHIN).unwrap().off();
+        std::thread::sleep(WITHIN * 2);
+        assert!(lease.send_input_to(vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }], "7").await.is_ok());
     }
 
     #[tokio::test]
