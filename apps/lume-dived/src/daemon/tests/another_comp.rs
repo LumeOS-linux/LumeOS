@@ -317,3 +317,19 @@ fn only_a_step_of_which_nothing_went_out_may_be_the_same_one_again() {
         assert!(!other.missed_whole(), "{other:?}");
     }
 }
+
+/// What an order or a yes let out is given back only when lume-comp says that nothing of it went out, and counts it. In
+/// doubt, without an answer, and where some of it went, the message may be sent, and the next one is asked about.
+#[tokio::test]
+async fn only_what_surely_never_went_out_gives_the_order_back() {
+    let click = a_click();
+    // no count, a count of zero with a doubt, a part, a reason of tomorrow, and nobody that answers
+    for (id, back) in [("astray", true), ("uncounted", false), ("unsure-zero", false), ("half", false), ("unsure-new", false), ("hangs-up", false)] {
+        let (sock, seen) = fake_comp_showing(&format!("gives-back-{id}"), "ok", vec![Some(alone(id, "firefox", (0, 0, 800, 600)))]);
+        let shared = acting(&sock);
+        let before = shared.lock().await.turn_guard.told.len();
+        let sent = dispatch_to(&shared, &click, &Pinned::anywhere(id)).await;
+        assert!(sent.is_err() && inputs(&seen) == 1, "{id}: {sent:?}");
+        assert_eq!(shared.lock().await.turn_guard.told.len() == before, back, "{id}: {sent:?}");
+    }
+}
