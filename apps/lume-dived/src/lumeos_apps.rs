@@ -250,6 +250,11 @@ impl Keyboard {
                 Some(c) if c.plain() && matches!(c.key, "Return" | "KP_Enter") && self == Self::Leads => Self::Text,
                 // To the other field.
                 Some(c) if c.plain() && c.key == "Tab" && self == Self::Search => Self::Replace,
+                // These bring another tab, and the keyboard with it. The last may ask about what is not saved.
+                Some(c) if self == Self::Unsure && c.brings_a_tab() => Self::Text,
+                Some(c) if self == Self::Unsure && c.ctrl("w") => Self::Closed,
+                // Saving, zooming or opening a file does not close the menu, nor give the keyboard back.
+                _ if self == Self::Unsure => self,
                 // Whatever else it is, the menu may still be there.
                 _ if self == Self::NewTab => if writes_over(op) { Self::Text } else { self },
                 Some(c) if c.plain() || c.goes_in_text() || ["a", "c", "g", "v", "x", "z", "y"].iter().any(|key| c.ctrl(key)) => self,
@@ -393,7 +398,7 @@ fn only_writes(op: &DiveInputOp) -> bool {
 
 /// Whether what is selected in a text could be gone after `op`. A key that nobody knows counts.
 fn writes_over(op: &DiveInputOp) -> bool {
-    const KEEP: [&str; 18] = ["a", "c", "s", "o", "f", "h", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", ""];
+    const KEEP: [&str; 20] = ["a", "c", "s", "o", "f", "h", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", "Page_Up", "Page_Down", ""];
     match op {
         DiveInputOp::TypeText { text } => !text.is_empty(),
         _ if goes_up(op) => false,
@@ -754,6 +759,11 @@ impl Combo {
     /// to another file.
     fn goes_in_text(&self) -> bool {
         self.ctrl && !self.alt && !self.superkey && matches!(self.key, "Home" | "End" | "Left" | "Right" | "Up" | "Down")
+    }
+
+    /// In the editor: a new tab, or the one beside.
+    fn brings_a_tab(&self) -> bool {
+        self.ctrl("t") || self.ctrl("Page_Up") || self.ctrl("Page_Down") || self.ctrl && !self.alt && !self.superkey && self.key == "Tab"
     }
 
     fn makes_a_folder(&self) -> bool {
@@ -1725,6 +1735,15 @@ mod tests {
             assert_eq!(run("escreve oi", &[(place, &[click(), oi()])]), Err(WHICH_FIELD), "{place}: in one batch");
             assert_eq!(run("escreve oi", &[(place, &[click()]), ("o texto", &[click()]), ("", &[oi()])]).unwrap(), "click click - 'oi", "{place}: then in the text");
         }
+        // Nor after a shortcut that leaves the menu where it is.
+        for place in ["mais opções", "Salvar"] {
+            for between in ["ctrl+s", "ctrl+shift+s", "ctrl+o", "ctrl+plus", "ctrl+minus", "ctrl+0", "ctrl+c", "ctrl+Down", "Down", "Tab"] {
+                assert_eq!(run("escreve oi", &[(place, &[click()]), ("", &[keys(between)]), ("", &[oi()])]), Err(WHICH_FIELD), "{place}, {between}");
+            }
+            for tab in ["ctrl+t", "ctrl+Tab", "ctrl+shift+Tab", "ctrl+Page_Up", "ctrl+Page_Down", "ctrl+w"] {
+                assert_eq!(run("escreve oi", &[(place, &[click()]), ("", &[keys(tab)]), ("", &[oi()])]).unwrap(), format!("click {tab} - 'oi"), "{place}, {tab}");
+            }
+        }
         // These give the keyboard back to the text, by the code of the editor, with what was selected there.
         for place in [
             "Novo", "o botão Novo", "New Tab", "New Tab New Tab", "Nova aba", "a aba notas.txt", "outro.txt", "o × da aba", "fechar a aba", "Done", "Cancel", "OK", "Reload", "Ignorar",
@@ -1739,6 +1758,9 @@ mod tests {
         assert_eq!(types("o × da aba", oi()), Say::Never(WHICH_FIELD));
         assert!(matches!(types("o × da aba", keys("Return")), Say::Ask(_)));
         assert_eq!(types("Cancel", oi()), Say::Go);
+        // So does Ctrl+W, after a place that nobody knows.
+        let asking = Typed { leaves: Some("\u{2022} a.txt".into()), keyboard: Some((7, Keyboard::Unsure.after(&keys("ctrl+w"), ""))), ..Typed::default() };
+        assert_eq!(super::judge(App::Editor, "\u{2022} a.txt", "fecha a aba", "", &asking, &[oi()]), Say::Never(WHICH_FIELD));
         assert_eq!(run("escreve oi", &[("campo de texto da busca", &[press(LEFT, 2)]), ("", &[oi()])]), Err(WHICH_FIELD));
         // Enter there replaces.
         let (on, word, enter) = ([click()], [oi()], [keys("Return")]);
