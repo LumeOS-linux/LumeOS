@@ -224,6 +224,8 @@ pub(crate) struct SharedState {
     menus_in_doubt: Vec<(u64, String)>,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     pub(crate) unsettled: Option<(String, Instant)>,
+    /// The last requests, for a model that begins with nothing.
+    pub(crate) before: crate::before::Before,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
     pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
@@ -435,6 +437,7 @@ impl SharedState {
             unsure_text: false,
             menus_in_doubt: Vec::new(),
             unsettled: None,
+            before: crate::before::Before::default(),
             given: None,
             agent_guard: TurnGuard::for_agent(),
             confirm: crate::confirm::Desk::default(),
@@ -1388,10 +1391,11 @@ fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
 /// Ends the models that wait for the next turn, once the Dive is off.
 async fn rest(shared: &Arc<Mutex<SharedState>>) {
     let (pool, aimer, eyes) = {
-        let st = shared.lock().await;
+        let mut st = shared.lock().await;
         if st.config.enabled {
             return;
         }
+        st.before.forget();
         (st.worker_pool.clone(), st.aimer.clone(), st.eyes.clone())
     };
     tokio::join!(pool.rest(), aimer.rest(), eyes.rest());
@@ -4044,6 +4048,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
+    let (asked, did) = (st.asked.clone(), st.proof.line().unwrap_or_default());
+    st.before.keep(&asked, &did, summary);
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
@@ -6967,6 +6973,7 @@ async fn run_claude_skydive_loop(
     cancel_rx: watch::Receiver<bool>,
 ) -> Option<Climb> {
     let mut log = TurnLog { note: unsettled(&shared).await, ..TurnLog::default() };
+    let before = shared.lock().await.before.tells();
     // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
@@ -7079,6 +7086,7 @@ async fn run_claude_skydive_loop(
             &scene,
             &frame,
             prompt,
+            &before,
             &log.note,
             step_idx,
             cancel_rx.clone(),
@@ -7335,6 +7343,7 @@ async fn run_claude_skydive_loop(
         tokio::time::sleep(Duration::from_millis(280)).await;
     }
 
+    worker_pool.request_over(config.clone());
     let mut st = shared.lock().await;
     if gave_up && still_on(&st, turn, epoch, &cancel_rx) && st.proof.may_climb() {
         return Some(Climb { story: st.proof.story(), told: log.unconfirmed(&st.proof), why: log.trouble });

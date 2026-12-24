@@ -2,7 +2,9 @@
 //! Persistent pre-warmed worker for Fast turns.
 //!
 //! One `claude --print` in `stream-json` mode stays up between turns, so a turn never pays the
-//! 3–5 s CLI boot. Each turn sends the screen inline as a base64 `image` block and receives one
+//! 3–5 s CLI boot. The whole conversation goes to the server again with each question, pictures and all, so it is kept
+//! short: a request begins in a new process, which was warmed up when the one before it ended, and a long one goes on in
+//! another after [`PICTURES`] questions. What was done goes along as text. Each turn sends the screen inline as a base64 `image` block and receives one
 //! compact JSON plan (`say`, `open`, `window`, `ops`, `guide`, `continue_loop`) that the daemon
 //! carries out. The model itself has no tool at all (`model_cli.rs`).
 
@@ -30,6 +32,14 @@ use crate::times::Spent;
 
 /// A step takes about 2 s, plus the boot of the CLI when no worker is warm.
 const STEP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// How many questions, each with its picture, one conversation takes while another process is ready. A request has at most
+/// five, and few have more than two: hardly any pays for the change, and none carries more than three pictures.
+const PICTURES: u32 = 3;
+/// The same while no other is ready. Beyond it even a process that has yet to start is faster.
+const MOST_PICTURES: u32 = 6;
+/// How long the CLI takes to come up. Until then the process of before answers sooner.
+const COMES_UP_IN: Duration = Duration::from_secs(3);
 
 /// Key identifying the exact worker configuration so config changes cleanly respawn the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +135,11 @@ struct LiveWorker {
     stdin: ChildStdin,
     stdout_lines: Lines<BufReader<ChildStdout>>,
     turns_completed: u32,
+    started: Instant,
+    /// The pictures it was sent so far, in bytes as they travel.
+    picture_bytes: usize,
+    /// The request that it answered last is over.
+    over: bool,
     /// What became of the actions in its last reply. It remembers saying "done!", and not a refusal.
     outcome: Option<String>,
 }
@@ -133,33 +148,166 @@ impl LiveWorker {
     async fn kill(mut self) {
         let _ = self.child.kill().await;
     }
+
+    /// Whether it can still take a question of `spec`.
+    fn serves(&mut self, spec: &WorkerSpec) -> bool {
+        self.spec == *spec && matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+/// The processes at hand: at most one with a conversation, and one that was asked nothing yet.
+#[derive(Default)]
+struct Hands {
+    live: Option<LiveWorker>,
+    spare: Option<LiveWorker>,
+}
+
+impl Hands {
+    /// The one that answers soonest, and the ones that are of no use any more. `begins`: this is the first question of a request.
+    fn take(&mut self, spec: &WorkerSpec, begins: bool, comes_up_in: Duration) -> (Option<LiveWorker>, Vec<LiveWorker>) {
+        let mut gone = Vec::new();
+        for slot in [&mut self.live, &mut self.spare] {
+            gone.extend(slot.take_if(|worker| !worker.serves(spec)));
+        }
+        let ready = self.spare.as_ref().is_some_and(|spare| spare.started.elapsed() >= comes_up_in);
+        let most = match ready {
+            true if begins => 0,
+            true => PICTURES,
+            false => MOST_PICTURES,
+        };
+        gone.extend(self.live.take_if(|live| live.turns_completed >= most));
+        (self.live.take().or_else(|| self.spare.take()), gone)
+    }
+
+    fn all(&mut self) -> impl Iterator<Item = LiveWorker> {
+        [self.live.take(), self.spare.take()].into_iter().flatten()
+    }
+}
+
+/// One question to the model, for the record: numbers and classes, and no word of the user, the screen or the model. It is
+/// written down however it ends, also when the question is dropped half way.
+struct Trip {
+    began: Instant,
+    asked: Option<Instant>,
+    step: usize,
+    again: bool,
+    worker: &'static str,
+    /// How long ago its process was started, when it was taken.
+    age: Duration,
+    keyper: Duration,
+    text: usize,
+    picture: usize,
+    /// In the whole conversation, with this one.
+    pictures: u32,
+    picture_bytes: usize,
+    first_line: Option<Duration>,
+    first_byte: Option<Duration>,
+    usage: Value,
+    end: &'static str,
+    #[cfg(test)]
+    told: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl Trip {
+    fn event(&self) -> Value {
+        let ms = |took: Duration| took.as_millis() as u64;
+        let of = |name: &str| self.usage[name].as_u64();
+        json!({
+            "step": self.step,
+            "again": self.again,
+            "worker": self.worker,
+            "age_ms": ms(self.age),
+            "keyper_ms": ms(self.keyper),
+            "text_bytes": self.text,
+            "picture_bytes": self.picture,
+            "pictures": self.pictures,
+            "all_pictures_bytes": self.picture_bytes,
+            "first_line_ms": self.first_line.map(ms),
+            "first_byte_ms": self.first_byte.map(ms),
+            "answer_ms": self.asked.map(|at| ms(at.elapsed())),
+            "total_ms": ms(self.keyper + self.began.elapsed()),
+            "tokens_in": of("input_tokens"),
+            "tokens_kept": of("cache_read_input_tokens"),
+            "tokens_new": of("cache_creation_input_tokens"),
+            "tokens_out": of("output_tokens"),
+            "end": self.end,
+        })
+    }
+
+    /// Reads one line of the stream.
+    fn read(&mut self, line: &Value) {
+        let Some(asked) = self.asked else { return };
+        self.first_line.get_or_insert_with(|| asked.elapsed());
+        if matches!(line["type"].as_str(), Some("stream_event" | "assistant")) {
+            self.first_byte.get_or_insert_with(|| asked.elapsed());
+        }
+        if line["type"] == "result" && line["usage"].is_object() {
+            self.usage = line["usage"].clone();
+        }
+    }
+}
+
+impl Drop for Trip {
+    fn drop(&mut self) {
+        let event = self.event();
+        #[cfg(test)]
+        self.told.lock().unwrap().push(event.clone());
+        crate::trace::emit("model.trip", event);
+    }
 }
 
 /// Thread-safe persistent warm worker manager for Fast-tier turns.
 #[derive(Clone)]
 pub struct WarmWorkerPool {
-    inner: Arc<Mutex<Option<LiveWorker>>>,
+    inner: Arc<Mutex<Hands>>,
     warming: Arc<AtomicBool>,
     switch: Switch,
+    comes_up_in: Duration,
+    #[cfg(test)]
+    told: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl WarmWorkerPool {
     pub(crate) fn new(switch: Switch) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(None)),
+            inner: Arc::default(),
             warming: Arc::new(AtomicBool::new(false)),
             switch,
+            comes_up_in: COMES_UP_IN,
+            #[cfg(test)]
+            told: Arc::default(),
         }
     }
 
-    /// Ends the warm worker: the Dive was turned off.
+    /// Ends the warm workers: the Dive was turned off.
     pub(crate) async fn rest(&self) {
-        if let Some(worker) = self.inner.lock().await.take() {
+        let all: Vec<_> = self.inner.lock().await.all().collect();
+        for worker in all {
             worker.kill().await;
         }
     }
 
-    /// Spawns a background pre-warm task (non-blocking) so the Fast worker is hot before you speak.
+    /// A request ended. The next one begins in a new process, and the one of this conversation goes once that one is up.
+    pub(crate) fn request_over(&self, config: DiveConfig) {
+        let pool = self.clone();
+        tokio::spawn(async move {
+            if let Some(live) = pool.inner.lock().await.live.as_mut() {
+                live.over = true;
+            }
+            pool.prewarm_in_background(config);
+            tokio::time::sleep(pool.comes_up_in + Duration::from_millis(200)).await;
+            let old = {
+                let mut hands = pool.inner.lock().await;
+                let ready = hands.spare.as_ref().is_some_and(|spare| spare.started.elapsed() >= pool.comes_up_in);
+                hands.live.take_if(|live| ready && live.over)
+            };
+            if let Some(old) = old {
+                old.kill().await;
+            }
+        });
+    }
+
+    /// Spawns a background pre-warm task (non-blocking) so that a process nobody asked anything is hot before you speak.
     pub fn prewarm_in_background(&self, config: DiveConfig) {
         let spec = WorkerSpec::for_fast(&config);
         let pool = self.clone();
@@ -168,8 +316,8 @@ impl WarmWorkerPool {
                 return;
             }
             let already_ready = {
-                let guard = pool.inner.lock().await;
-                guard.as_ref().is_some_and(|w| w.spec == spec)
+                let mut guard = pool.inner.lock().await;
+                guard.spare.as_mut().is_some_and(|spare| spare.serves(&spec))
             };
             if !already_ready && pool.switch.is_on() {
                 let t0 = Instant::now();
@@ -177,7 +325,7 @@ impl WarmWorkerPool {
                     Ok(worker) => {
                         let mut guard = pool.inner.lock().await;
                         // Off since then: `rest` may have been here already.
-                        let old = if pool.switch.is_on() { guard.replace(worker) } else { Some(worker) };
+                        let old = if pool.switch.is_on() { guard.spare.replace(worker) } else { Some(worker) };
                         if let Some(old) = old {
                             tokio::spawn(old.kill());
                         }
@@ -201,7 +349,7 @@ impl WarmWorkerPool {
         tokio::spawn(async move {
             {
                 let mut guard = pool.inner.lock().await;
-                if let Some(old) = guard.take() {
+                for old in guard.all() {
                     tokio::spawn(old.kill());
                 }
             }
@@ -213,7 +361,7 @@ impl WarmWorkerPool {
     /// words are the Dive's own, never of a page. Not when the turn is over by then: `goes_on` is asked under
     /// the lock of the worker, which the next turn needs too.
     pub async fn remember(&self, outcome: String, goes_on: impl Fn() -> bool) {
-        if let Some(worker) = self.inner.lock().await.as_mut().filter(|_| goes_on()) {
+        if let Some(worker) = self.inner.lock().await.live.as_mut().filter(|_| goes_on()) {
             worker.outcome = Some(outcome);
         }
     }
@@ -221,31 +369,26 @@ impl WarmWorkerPool {
     /// Lets go of a worker whose conversation no longer tells what happened.
     pub async fn forget(&self, config: DiveConfig) {
         crate::trace::emit("model.forgotten", json!({ "why": "its answer was not used" }));
-        if let Some(old) = self.inner.lock().await.take() {
+        if let Some(old) = self.inner.lock().await.live.take() {
             tokio::spawn(old.kill());
         }
         self.prewarm_in_background(config);
     }
 
     /// Takes a matching warm worker or boots one on demand if none is ready yet.
-    async fn take_or_spawn(&self, spec: &WorkerSpec) -> Result<LiveWorker, String> {
-        {
-            let mut guard = self.inner.lock().await;
-            if let Some(w) = guard.take() {
-                if w.spec == *spec && w.turns_completed < 24 {
-                    return Ok(w);
-                }
-                tokio::spawn(w.kill());
-            }
+    async fn take_or_spawn(&self, spec: &WorkerSpec, begins: bool) -> Result<LiveWorker, String> {
+        let (worker, gone) = self.inner.lock().await.take(spec, begins, self.comes_up_in);
+        for old in gone {
+            tokio::spawn(old.kill());
         }
-        spawn_live_worker(spec)
+        worker.map_or_else(|| spawn_live_worker(spec), Ok)
     }
 
     /// Returns a healthy worker back to the warm slot after a completed turn.
     async fn return_worker(&self, worker: LiveWorker) {
         let mut guard = self.inner.lock().await;
-        if guard.is_none() && self.switch.is_on() {
-            *guard = Some(worker);
+        if guard.live.is_none() && self.switch.is_on() {
+            guard.live = Some(worker);
         } else {
             tokio::spawn(worker.kill());
         }
@@ -253,6 +396,7 @@ impl WarmWorkerPool {
 
     /// Runs a **single-roundtrip inline-vision Fast turn** on the warm Claude worker (~1.5–2.0 s!).
     ///
+    /// `before` tells of the requests before this one, and `so_far` what this one did already: a process that begins has nothing else.
     /// `spent` gets what it took, also when it fails. If the worker was cancelled or died, automatically respawns a
     /// fresh warm worker in the background so the next turn stays instant.
     #[allow(clippy::too_many_arguments)]
@@ -264,20 +408,23 @@ impl WarmWorkerPool {
         scene: &Scene,
         frame: &CapturedFrame,
         user_prompt: &str,
+        before: &str,
         so_far: &str,
         step_index: usize,
         cancel_rx: watch::Receiver<bool>,
         spent: &mut Spent,
     ) -> Result<FastVisionPlan, String> {
         let step = async {
+            let looked = Instant::now();
             keyper::is_there().await?;
-            let first = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx.clone(), spent).await;
+            let first = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, before, so_far, step_index, cancel_rx.clone(), spent, looked.elapsed(), false).await;
             match first {
                 // Nothing of a plan that did not come was done, so it can be asked for again.
                 Err(err) if refusal::may_pass(&err) => {
                     log::warn!("lume-dived: the Fast worker stumbled, once more: {err}");
+                    let looked = Instant::now();
                     keyper::is_there_again().await?;
-                    self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx, spent).await
+                    self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, before, so_far, step_index, cancel_rx, spent, looked.elapsed(), true).await
                 }
                 other => other,
             }
@@ -301,17 +448,46 @@ impl WarmWorkerPool {
         scene: &Scene,
         frame: &CapturedFrame,
         user_prompt: &str,
+        before: &str,
         so_far: &str,
         step_index: usize,
         mut cancel_rx: watch::Receiver<bool>,
         spent: &mut Spent,
+        keyper: Duration,
+        again: bool,
     ) -> Result<FastVisionPlan, String> {
         if *cancel_rx.borrow() {
             // Stopped while the screen was read: the model is not even asked.
             return Err("Cancelled by user.".into());
         }
         let spec = WorkerSpec::for_fast(config);
-        let mut worker = self.take_or_spawn(&spec).await?;
+        let began = Instant::now();
+        let mut worker = self.take_or_spawn(&spec, step_index == 0).await?;
+        let mut trip = Trip {
+            began,
+            asked: None,
+            step: step_index,
+            again,
+            worker: match worker.turns_completed {
+                0 if worker.started >= began => "cold",
+                0 if worker.started.elapsed() < self.comes_up_in => "coming up",
+                0 => "new",
+                _ => "same",
+            },
+            age: worker.started.elapsed(),
+            keyper,
+            text: 0,
+            picture: frame.base64.len(),
+            pictures: worker.turns_completed + 1,
+            picture_bytes: worker.picture_bytes + frame.base64.len(),
+            first_line: None,
+            first_byte: None,
+            usage: Value::Null,
+            end: "dropped",
+            #[cfg(test)]
+            told: Arc::clone(&self.told),
+        };
+        worker.over = false;
 
         let outcome = worker.outcome.take();
         let text_prompt = build_claude_fast_vision_prompt(
@@ -327,8 +503,11 @@ impl WarmWorkerPool {
         );
         let text_prompt = match outcome {
             Some(outcome) => format!("BEFORE THIS (written by Lume Dive; it holds whatever you said then): {outcome}.\n{text_prompt}"),
+            None if worker.turns_completed == 0 => format!("{before}{text_prompt}"),
             None => text_prompt,
         };
+        trip.text = text_prompt.len();
+        worker.picture_bytes += frame.base64.len();
 
         let payload = json!({
             "type": "user",
@@ -354,12 +533,14 @@ impl WarmWorkerPool {
         let mut line_out = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         line_out.push('\n');
         if let Err(err) = worker.stdin.write_all(line_out.as_bytes()).await {
+            trip.end = "no process";
             tokio::spawn(worker.kill());
             self.prewarm_in_background(config.clone());
             return Err(format!("warm Claude stdin write failed: {err}"));
         }
         let _ = worker.stdin.flush().await;
         spent.sent();
+        trip.asked = Some(Instant::now());
 
         let mut final_text = String::new();
         let mut stream_err: Option<String> = None;
@@ -369,6 +550,7 @@ impl WarmWorkerPool {
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
+                        trip.end = "stopped";
                         tokio::spawn(worker.kill());
                         self.prewarm_in_background(config.clone());
                         return Err("Cancelled by user.".into());
@@ -385,6 +567,7 @@ impl WarmWorkerPool {
                                 continue;
                             };
                             spent.read(&val);
+                            trip.read(&val);
                             match val.get("type").and_then(Value::as_str).unwrap_or("") {
                                 "assistant" => {
                                     if let Some(blocks) = val
@@ -442,11 +625,22 @@ impl WarmWorkerPool {
         }
 
         let plan = parse_fast_vision_plan(&final_text);
+        trip.end = match &stream_err {
+            Some(err) => refusal::class(err),
+            None if plan.broken => "unreadable",
+            None => "answered",
+        };
+        drop(trip);
         // An answer nobody could read stays in no conversation.
         if healthy && stream_err.is_none() && !plan.broken {
             worker.turns_completed += 1;
             worker.outcome = plan.acts().then(|| CUT_SHORT.into());
+            // One more question, and it is time for another process.
+            let soon = worker.turns_completed + 1 >= PICTURES;
             self.return_worker(worker).await;
+            if soon {
+                self.prewarm_in_background(config.clone());
+            }
         } else {
             if plan.broken && stream_err.is_none() {
                 crate::trace::emit("model.forgotten", json!({ "why": "its answer could not be read" }));
@@ -465,6 +659,8 @@ impl WarmWorkerPool {
 fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
     let mut cmd = claude(&spec.bin, Reach::Nothing)?;
     cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"]);
+    // Only to know when the first of it arrives.
+    cmd.arg("--include-partial-messages");
     if let Some(m) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.args(["--model", m]);
     }
@@ -480,6 +676,9 @@ fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
         stdin,
         stdout_lines: BufReader::new(stdout).lines(),
         turns_completed: 0,
+        started: Instant::now(),
+        picture_bytes: 0,
+        over: false,
         outcome: None,
     })
 }
@@ -621,7 +820,7 @@ mod tests {
         };
         let mut spent = Spent::default();
         let step = pool
-            .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", "", 0, cancel, &mut spent)
+            .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", "", "", 0, cancel, &mut spent)
             .await;
         assert_eq!(step.unwrap_err(), NO_ANSWER);
         assert_eq!((spent.trips, spent.tokens_out, spent.untold), (0, None, 1), "it was asked and never answered");
@@ -640,13 +839,107 @@ mod tests {
         for _ in 0..2 {
             let (_keep, cancel) = watch::channel(false);
             let step = pool.run_claude_inline_vision_step(
-                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", 0, cancel, &mut Spent::default(),
+                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", "", 0, cancel, &mut Spent::default(),
             ).await;
             assert!(step.unwrap().acts());
         }
         let asked = std::fs::read_to_string(asked).unwrap();
         let told: Vec<bool> = asked.lines().map(|l| l.contains(CUT_SHORT)).collect();
         assert_eq!((told, cli.count()), (vec![false, true], 1));
+    }
+
+    /// Asks step `step` of a request; who answered is the last line of `asked`, with the question.
+    async fn ask(pool: &WarmWorkerPool, config: &DiveConfig, step: usize, before: &str, so_far: &str) {
+        let (_keep, cancel) = watch::channel(false);
+        let frame = CapturedFrame { base64: "abcd".into(), ..CapturedFrame::default() };
+        let plan = pool.run_claude_inline_vision_step(
+            config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", before, so_far, step, cancel, &mut Spent::default(),
+        ).await;
+        assert_eq!(plan.unwrap().say.as_deref(), Some("Oi."));
+    }
+
+    async fn has_a_spare(pool: &WarmWorkerPool, is_up: bool) {
+        for _ in 0..200 {
+            if pool.inner.lock().await.spare.as_ref().is_some_and(|spare| !is_up || spare.started.elapsed() >= pool.comes_up_in) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no process was made ready");
+    }
+
+    #[tokio::test]
+    async fn a_request_begins_in_a_new_process_and_a_long_one_goes_on_in_another() {
+        let asked = std::env::temp_dir().join(format!("lume-dived-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_file(&asked);
+        let start = r#"echo '{"type":"stream_event","event":{"type":"message_start"}}'"#;
+        let answer = r#"echo '{"type":"result","result":"{\"say\":\"Oi.\"}","usage":{"input_tokens":7,"cache_read_input_tokens":5,"output_tokens":3}}'"#;
+        let cli = FakeCli::saying("fresh", &format!("while IFS= read -r l; do printf '%s %s\\n' $$ \"$l\" >> '{}'; {start}; {answer}; done", asked.display()));
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let mut pool = WarmWorkerPool::new(Switch::new(true));
+        pool.comes_up_in = Duration::from_millis(400);
+        const BEFORE: &str = "EARLIER one\n";
+        // The first of all, with nothing ready.
+        ask(&pool, &config, 0, BEFORE, "").await;
+        pool.request_over(config.clone());
+        has_a_spare(&pool, false).await;
+        // Right after it, while the next process comes up: the one of before is there, and it knows.
+        ask(&pool, &config, 0, BEFORE, "").await;
+        has_a_spare(&pool, true).await;
+        // A request of four steps.
+        for step in 0..4 {
+            has_a_spare(&pool, true).await;
+            ask(&pool, &config, step, BEFORE, if step == 0 { "" } else { "SO FAR: a\n" }).await;
+            if step == 0 {
+                pool.prewarm_in_background(config.clone());
+            }
+        }
+        let lines = std::fs::read_to_string(&asked).unwrap();
+        let who: Vec<&str> = lines.lines().map(|line| line.split(' ').next().unwrap()).collect();
+        assert_eq!(who.len(), 6);
+        assert_eq!(who[0], who[1], "sooner than one that is coming up");
+        assert!(who[2] != who[1] && who[2] == who[3] && who[3] == who[4] && who[5] != who[4], "{who:?}");
+        let has = |words: &str| lines.lines().map(|line| line.contains(words)).collect::<Vec<_>>();
+        assert_eq!(has("EARLIER one"), [true, false, true, false, false, true], "only what begins is told of it");
+        assert_eq!(has("Output ONLY ONE"), [true, false, true, false, false, true]);
+        assert_eq!(has("SO FAR: a"), [false, false, false, true, true, true]);
+        // The record: numbers, and how many pictures each question carried along.
+        let told = pool.told.lock().unwrap().clone();
+        let all = |name: &str| told.iter().map(|trip| trip[name].clone()).collect::<Vec<_>>();
+        assert_eq!(all("pictures"), [1, 2, 1, 2, 3, 1]);
+        assert_eq!(all("all_pictures_bytes"), [4, 8, 4, 8, 12, 4]);
+        assert_eq!(all("worker"), ["cold", "same", "new", "same", "same", "new"]);
+        assert!(told.iter().all(|trip| trip["end"] == "answered" && trip["first_byte_ms"].is_u64() && trip["tokens_in"] == 7 && trip["tokens_kept"] == 5 && trip["tokens_out"] == 3), "{told:?}");
+        // Once it is over and another is up, nothing of the conversation stays in memory.
+        pool.request_over(config.clone());
+        for _ in 0..200 {
+            if pool.inner.lock().await.live.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let hands = pool.inner.lock().await;
+            assert!(hands.live.is_none() && hands.spare.is_some());
+        }
+        pool.rest().await;
+        assert!(cli.all_gone().await);
+        let _ = std::fs::remove_file(&asked);
+    }
+
+    #[tokio::test]
+    async fn a_question_that_is_dropped_is_written_down_too() {
+        let cli = FakeCli::saying("dropped", "sleep 60");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let pool = WarmWorkerPool::new(Switch::new(true));
+        pool.warming.store(true, Ordering::Release);
+        let (_keep, cancel) = watch::channel(false);
+        let (scene, frame, wm, mut spent) = (Scene::empty(1, None, ""), CapturedFrame::default(), WmState::default(), Spent::default());
+        let step = pool.run_claude_inline_vision_step(&config, DiveMode::Act, &wm, &scene, &frame, "x", "", "", 0, cancel, &mut spent);
+        assert!(tokio::time::timeout(Duration::from_millis(300), step).await.is_err());
+        let told = pool.told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1);
+        assert!(told[0]["end"] == "dropped" && told[0]["first_byte_ms"].is_null() && told[0]["total_ms"].as_u64().unwrap() >= 200, "{told:?}");
     }
 
     #[tokio::test]
@@ -666,8 +959,12 @@ mod tests {
             let (_keep, cancel) = watch::channel(false);
             let mut spent = Spent::default();
             let step = pool.run_claude_inline_vision_step(
-                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", 0, cancel, &mut spent,
+                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", "", 0, cancel, &mut spent,
             ).await;
+            let trips = pool.told.lock().unwrap().iter().map(|trip| (trip["again"] == true, trip["end"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+            let class = |end: &str| (end.starts_with('+'), end.trim_start_matches('+').to_string());
+            let ends: &[&str] = match name { "once" => &["stumbled", "+answered"], "twice" => &["stumbled", "+stumbled"], "refused" => &["bad key"], _ => &["other"] };
+            assert_eq!(trips, ends.iter().map(|end| class(end)).collect::<Vec<_>>(), "{name}");
             assert_eq!(step.is_ok(), ok, "{name}: {step:?}");
             assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), asked, "{name}");
             let _ = std::fs::remove_file(&count);
@@ -690,7 +987,7 @@ mod tests {
             let (_keep, cancel) = watch::channel(false);
             let (began, mut spent) = (Instant::now(), Spent::default());
             let step = pool.run_claude_inline_vision_step(
-                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", 0, cancel, &mut spent,
+                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", "", 0, cancel, &mut spent,
             ).await;
             if name == "whole" {
                 let plan = step.unwrap();
