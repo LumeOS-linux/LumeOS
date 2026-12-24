@@ -1001,10 +1001,11 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
         return;
     }
     let mut sim = sim(View::List);
-    sim.app.tab_mut().title = "A folder".into();
+    // As the folder is called: closing the search reads it again.
+    sim.app.tab_mut().title = "tmp".into();
     sim.app.window_w = 520.0;
     let closed = bar(&mut sim, 520.0);
-    assert!(closed.0.iter().any(|(text, _)| text == "A folder") && closed.1.is_none(), "{:?}", closed.0);
+    assert!(closed.0.iter().any(|(text, _)| text == "tmp") && closed.1.is_none(), "{:?}", closed.0);
     sim.send(Message::SearchToggle);
     for typed in ["", "a name longer than what there is for it"] {
         sim.send(Message::SearchInput(typed.into()));
@@ -1012,7 +1013,7 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
         let field = open.1.expect("the field");
         let (from, to) = (lume_ui::shell::window::title_at(NAV_W) + lume_ui::tokens::now().window.gap, sim.app.window_buttons_x());
         assert!((field.x - from).abs() < 1.0 && (field.x + field.width - to).abs() < 1.0, "{typed:?}: {field:?} is not from {from} to {to}");
-        let words = open.0.iter().filter(|(text, at)| text == "A folder" || at.x > from && at.x < to && !field.contains(at.center()));
+        let words = open.0.iter().filter(|(text, at)| text == "tmp" || at.x > from && at.x < to && !field.contains(at.center()));
         assert_eq!(words.count(), 0, "{typed:?}: under the field there is {:?}", open.0);
         assert!(sim.app.bar_title().is_empty());
     }
@@ -1046,7 +1047,7 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
     sim.app.window_w = 1000.0;
     sim.send(Message::SearchToggle);
     let wide = bar(&mut sim, 1000.0);
-    assert!(wide.0.iter().any(|(text, _)| text == "A folder") && sim.app.bar_fit().more, "{:?}", wide.0);
+    assert!(wide.0.iter().any(|(text, _)| text == "tmp") && sim.app.bar_fit().more, "{:?}", wide.0);
 }
 
 /// The bar has room for all there is in it down to the smallest window, and
