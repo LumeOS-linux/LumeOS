@@ -2498,12 +2498,11 @@ impl Registry {
         Task::batch(names.into_iter().map(|n| self.close(n)).collect::<Vec<_>>())
     }
 
-    /// Closes every modal popup, letting the Dynamic Island spring-collapse smoothly
-    /// back into the topbar pill when animations are active.
+    /// Closes every modal popup. The Dynamic Island closes itself: it folds back
+    /// into the topbar's pill, or without animations goes once the bar has
+    /// drawn it.
     pub fn close_all_smooth(&mut self, shared: &Shared) -> Task<Message> {
-        let smooth_island = self.is_open("island")
-            && shared.animations
-            && shared.config.island_physics != crate::topbar::IslandPhysics::Reduced;
+        let smooth_island = self.is_open("island");
         let mut tasks = Vec::new();
         if smooth_island {
             let (_, t, fx) = self.dispatch(SurfaceMsg::island(island::Msg::Close), shared);

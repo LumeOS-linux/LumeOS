@@ -11,6 +11,8 @@
 //! ([`lens::is_supported`]) and blur is on; elsewhere the island stays the
 //! opaque one it was.
 
+use std::time::{Duration, Instant};
+
 use cosmic::iced::runtime::platform_specific::wayland::lens::{self, Lens};
 use cosmic::iced::{Color, Rectangle};
 use lume_shell_core::island_glass::IslandGlassConfig;
@@ -462,32 +464,190 @@ pub(crate) fn island_area(window: Rectangle, top: f32, notch: bool) -> Rectangle
     }
 }
 
+/// The island and the bar are two windows, and nothing makes a frame of one be
+/// seen with a frame of the other: whichever hands the pill over at once, there
+/// is a frame of both (two cards, twice as opaque) or of neither. Two lenses, one
+/// over the other, are darker as well (three shades of 255 over a vivid
+/// wallpaper, on glass as clear as the owner's): so the bar's, still bare, takes
+/// the place of the island's in one go (`lens::trade`), and this long after, with
+/// that surely on screen, the one card fades into the other.
+const HOLD: Duration = Duration::from_millis(40);
+/// How long the fade takes: a frame late, either window is off by a step of it,
+/// which is to be no more than a shade of 255 or so over the most vivid of
+/// wallpapers (over a quarter of a second it was six, seen as a flicker).
+/// Nothing moves meanwhile, and the pill takes the pointer already.
+const FADE: Duration = Duration::from_millis(1000);
+/// And how much of it a window goes on in a frame, at most: with few frames to
+/// show it in, it takes longer instead of stepping.
+const FADE_STEP: f32 = 1.0 / 60.0;
+
+/// Where the pill is, once the island is folded back into it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Handover {
+    /// It is the bar's, or the island is open.
+    Over,
+    /// The island's: the bar has not drawn its own yet.
+    Asked,
+    /// Going over, since the bar's first frame of it: how far into the fade the
+    /// last frame of the bar was and that of the island, and whether the island
+    /// still has its lens.
+    Going { since: Instant, bar: f32, island: f32, lens: bool },
+}
+
 thread_local! {
-    /// The frames the bar drew its pill's lens in, and how many it had when
-    /// the island went back into it.
-    static HANDOVER: std::cell::Cell<(u64, Option<u64>)> = const { std::cell::Cell::new((0, None)) };
+    static HANDOVER: std::cell::Cell<Handover> = const { std::cell::Cell::new(Handover::Over) };
 }
 
-/// The bar drew its pill over its lens.
-pub(crate) fn pill_drawn() {
-    HANDOVER.with(|h| h.set((h.get().0.wrapping_add(1), h.get().1)));
+thread_local! {
+    static BAR_PILL_W: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The island is the bar's pill again, on this frame: it stays on screen,
-/// glass and all, until the bar has drawn its pill ([`handed_over`]).
+/// The bar laid out its pill `w` wide, as it does under the open island too, or
+/// none at all.
+pub(crate) fn bar_pill_is(w: Option<f32>) {
+    BAR_PILL_W.with(|b| b.set(w));
+}
+
+/// How wide the bar's pill is now, whatever it shows: what the island goes back
+/// to, and is to be as wide as while the bar's takes its place.
+pub(crate) fn bar_pill_w() -> Option<f32> {
+    BAR_PILL_W.with(std::cell::Cell::get)
+}
+
+/// How far into the fade the bar is, `since` its first frame of it, that was at
+/// `was`.
+fn faded(since: Instant, now: Instant, was: f32) -> f32 {
+    let into = now.saturating_duration_since(since).saturating_sub(HOLD);
+    (into.as_secs_f32() / FADE.as_secs_f32()).min(was + FADE_STEP).min(1.0)
+}
+
+/// The bar's frame at `now`, its pill over its lens. `true` while it wants
+/// another one.
+pub(crate) fn bar_frame(now: Instant) -> bool {
+    HANDOVER.with(|h| match h.get() {
+        Handover::Over => false,
+        Handover::Asked => {
+            h.set(Handover::Going { since: now, bar: 0.0, island: 0.0, lens: true });
+            true
+        }
+        Handover::Going { since, bar, island, lens } => {
+            // In step with the island, whichever has more frames than the
+            // other: it goes on once the island is where it is.
+            let bar = if island >= bar && !lens { faded(since, now, bar) } else { bar };
+            h.set(Handover::Going { since, bar, island, lens });
+            bar < 1.0
+        }
+    })
+}
+
+/// The island's frame at `now`, back in the pill. `true` while it wants another
+/// one.
+pub(crate) fn island_frame(now: Instant) -> bool {
+    HANDOVER.with(|h| match h.get() {
+        Handover::Over => false,
+        Handover::Asked => true,
+        Handover::Going { since, bar, lens, .. } => {
+            let island = bar;
+            // The bar was drawn: on this frame the lens is its own, and it all
+            // counts from here.
+            let since = if lens { now } else { since };
+            h.set(Handover::Going { since, bar, island, lens: false });
+            island < 1.0
+        }
+    })
+}
+
+/// The island is the bar's pill again, on this frame: it stays on screen until
+/// the bar's has taken its place ([`handed_over`]).
 pub(crate) fn collapsed() {
-    HANDOVER.with(|h| h.set((h.get().0, Some(h.get().0))));
+    HANDOVER.with(|h| h.set(Handover::Asked));
 }
 
-/// The island opens: nothing is handed over.
+/// The island opens, or its window is gone: nothing is handed over.
 pub(crate) fn opened() {
-    HANDOVER.with(|h| h.set((h.get().0, None)));
+    HANDOVER.with(|h| h.set(Handover::Over));
 }
 
-/// Whether the bar drew its pill since the island went back into it: the
-/// island's window, above the bar, has nothing on it from then on.
+/// What of the pill the bar draws, 0 to 1.
+pub(crate) fn bar_share() -> f32 {
+    match HANDOVER.with(std::cell::Cell::get) {
+        Handover::Over => 1.0,
+        Handover::Asked => 0.0,
+        Handover::Going { bar, .. } => bar,
+    }
+}
+
+/// What of it the island still draws, folded back into it.
+pub(crate) fn island_share() -> f32 {
+    match HANDOVER.with(std::cell::Cell::get) {
+        Handover::Over => 0.0,
+        Handover::Asked => 1.0,
+        Handover::Going { island, .. } => 1.0 - island,
+    }
+}
+
+/// Whether the lens goes from the island to the bar just now: said by both as
+/// they are drawn, so that it does in one go.
+pub(crate) fn trade() {
+    let now = match HANDOVER.with(std::cell::Cell::get) {
+        Handover::Over => false,
+        Handover::Asked => true,
+        Handover::Going { bar, .. } => bar <= 0.0,
+    };
+    if now {
+        lens::trade();
+    }
+}
+
+/// Whether the island's lens is to be under its pill, folded back into it: the
+/// bar has not drawn its own yet. Past that, it would blur the bar's pill
+/// itself.
+pub(crate) fn island_has_lens() -> bool {
+    matches!(HANDOVER.with(std::cell::Cell::get), Handover::Asked | Handover::Going { lens: true, .. })
+}
+
+/// Whether the bar has begun to take its pill back, and is not done.
+pub(crate) fn handing_over() -> bool {
+    matches!(HANDOVER.with(std::cell::Cell::get), Handover::Going { .. }) && !handed_over()
+}
+
+/// Whether the island's window has nothing left to show.
 pub(crate) fn handed_over() -> bool {
-    HANDOVER.with(|h| matches!(h.get(), (drawn, Some(at)) if drawn != at))
+    island_share() <= 0.0
+}
+
+/// The `share` (0 to 1) of a layer of opacity `a` cut in two, one over the
+/// other: what both let through is what the whole one does, whatever the cut.
+pub(crate) fn part(a: f32, share: f32) -> f32 {
+    match a.clamp(0.0, 1.0) {
+        _ if share <= 0.0 => 0.0,
+        a if share >= 1.0 => a,
+        a => 1.0 - (1.0 - a).powf(share),
+    }
+}
+
+/// `color`, the `share` of it.
+pub(crate) fn part_of(color: Color, share: f32) -> Color {
+    if share >= 1.0 { color } else { Color { a: part(color.a, share), ..color } }
+}
+
+/// How far into the fade what is written on the bar's pill is whole, under the
+/// island's, which still is.
+const INK_IN: f32 = 0.125;
+
+/// How opaque what is written on the bar's `share` of the pill is.
+pub(crate) fn ink_part(share: f32) -> f32 {
+    (share / INK_IN).clamp(0.0, 1.0)
+}
+
+/// The same on the island's `share` of a card of opacity `a`, over the bar's.
+/// Its card hides what is written under it, so it is whole until the bar's is;
+/// and then as much of it as leaves the two together a shade of whole. Written
+/// twice, one very over the other, it only looks a little bolder.
+pub(crate) fn ink_part_over(a: f32, share: f32) -> f32 {
+    const LOST: f32 = 0.01;
+    // The bar's may be a frame behind.
+    if 1.0 - share <= INK_IN + 2.0 * FADE_STEP { 1.0 } else { (1.0 - LOST / part(a, share).max(1e-6)).clamp(0.0, 1.0) }
 }
 
 #[cfg(test)]
@@ -906,18 +1066,71 @@ mod tests {
         }
     }
 
-    /// The island stays over the bar's pill until the bar has drawn it.
+    /// The island goes only once the bar's pill, whose lens it waits for, has
+    /// taken over; and what the bar drew before counts for nothing.
     #[test]
     fn the_island_hands_over_once_the_bar_drew_its_pill() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
         opened();
-        assert!(!handed_over());
-        pill_drawn();
-        assert!(!handed_over(), "drawn before it went back into the pill");
+        assert!(!bar_frame(at(0)));
+        assert_eq!(bar_share(), 1.0);
         collapsed();
-        assert!(!handed_over());
-        pill_drawn();
-        assert!(handed_over());
+        assert!(!handed_over() && island_has_lens() && bar_share() == 0.0, "drawn before it went back into the pill");
+        assert!(island_frame(at(300)) && !handed_over(), "the bar is late");
+        assert!(bar_frame(at(300)));
+        // Late, the island keeps its lens, and nothing goes over without it.
+        assert!(bar_frame(at(310)) && bar_frame(at(380)) && island_has_lens() && bar_share() == 0.0);
+        // Its lens takes the island's place, and nothing else yet.
+        assert!(island_frame(at(384)) && !island_has_lens() && bar_frame(at(400)));
+        assert!(bar_share() == 0.0 && island_share() == 1.0);
+        assert!(bar_frame(at(430)) && island_frame(at(430)));
+        assert!(!island_has_lens() && bar_share() <= FADE_STEP && bar_share() > 0.0 && (bar_share() + island_share() - 1.0).abs() < 1e-6);
+        // However few the frames, none is a step; and more of them on one of
+        // the two do not take it ahead.
+        for n in 0..5 {
+            bar_frame(at(440 + n));
+        }
+        assert!(2.0 * FADE_STEP - bar_share() > -1e-6);
+        for n in 0..5 {
+            island_frame(at(450 + n));
+        }
+        assert!((bar_share() + island_share() - 1.0).abs() < 1e-6);
+        let more = (1..90).take_while(|n| bar_frame(at(430 + 90 * n)) & island_frame(at(430 + 90 * n))).count();
+        // Sixty steps in all, but for the last bit.
+        assert!((57..=58).contains(&more), "{more}");
+        assert!(handed_over() && bar_share() == 1.0);
         opened();
-        assert!(!handed_over());
+        assert!(handed_over() && bar_share() == 1.0);
+    }
+
+    /// What is written on the pill is whole all along, with either window a
+    /// frame late.
+    #[test]
+    fn what_is_written_is_whole_all_along() {
+        for a in [0.2, 0.74, 0.86, 1.0] {
+            for n in 0..=60 {
+                for late in [-1.0, 0.0, 1.0] {
+                    let bar = n as f32 * FADE_STEP;
+                    let island = 1.0 - (bar + late * FADE_STEP).clamp(0.0, 1.0);
+                    let over = if island > 0.0 { ink_part_over(a, island) } else { 0.0 };
+                    let whole = over + (1.0 - over) * (1.0 - part(a, island)) * ink_part(bar);
+                    assert!(whole > 0.985, "{whole} on {a}, the bar's {bar}, the island's {island}");
+                }
+            }
+        }
+    }
+
+    /// Cut in two and laid one over the other, a card is as opaque as whole.
+    #[test]
+    fn a_card_cut_in_two_is_as_opaque() {
+        for a in [0.0, 0.2, 0.74, 0.86, 1.0] {
+            assert_eq!((part(a, 0.0), part(a, 1.0)), (0.0, a));
+            for n in 0..=20 {
+                let k = n as f32 / 20.0;
+                let through = (1.0 - part(a, k)) * (1.0 - part(a, 1.0 - k));
+                assert!((1.0 - through - a).abs() < 1e-5, "{a} at {k}");
+            }
+        }
     }
 }

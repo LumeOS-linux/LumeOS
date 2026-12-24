@@ -482,6 +482,9 @@ pub struct Morph {
     stepped: f32,
 }
 
+/// How much wider or narrower the pill is with something else in it, at least.
+pub(super) const ANOTHER: f32 = 8.0;
+
 impl Morph {
     /// Out of `pill`, towards an island of width `w` at `y`.
     pub(super) fn open(pill: Pill, w: f32, y: f32, physics: IslandPhysics, feel: Feel, animated: bool) -> Self {
@@ -583,6 +586,26 @@ impl Morph {
         self.dx.head(pill.dx);
         self.p.head(0.0);
         self.wait();
+    }
+
+    /// The pill it goes back to is `w` wide now: what is in it changed (another
+    /// song) since it was measured.
+    pub(super) fn back_to_width(&mut self, w: f32) {
+        if matches!(self.stage, Stage::Closing(_)) && (self.w.s.target - w).abs() > 1.0 {
+            self.w.head(w);
+        }
+    }
+
+    /// Back in the pill, that is `w` wide now. Another second of a clock is a
+    /// pixel or two more or less, and it goes along; past [`ANOTHER`] what is in
+    /// the pill is another thing: `false`.
+    pub(super) fn stays_the_pill(&mut self, w: f32) -> bool {
+        let same = (self.w.s.val - w).abs() <= ANOTHER;
+        if same {
+            self.w.head(w);
+            self.w.land();
+        }
+        same
     }
 
     /// Open or on its way there, not back.
@@ -750,6 +773,26 @@ mod tests {
 
     const PILL: Pill = Pill { w: 220.0, h: 32.0, r: 15.0, y: 0.0, dx: 12.0 };
     const CONTENT: f32 = 236.0;
+
+    /// Another second of a clock in the pill it is back in does not end what
+    /// the bar's takes over; another song does.
+    #[test]
+    fn back_in_the_pill_it_follows_a_clock_and_no_other_song() {
+        let mut morph = Morph::open(PILL, 468.0, 5.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        morph.close(PILL);
+        let mut now = Instant::now();
+        while morph.is_moving() {
+            now += Duration::from_millis(16);
+            morph.advance(now, CONTENT);
+        }
+        assert!(morph.is_closed());
+        for w in [PILL.w + 1.8, PILL.w - 3.0, PILL.w - 3.0] {
+            assert!(morph.stays_the_pill(w) && morph.is_closed() && !morph.is_moving());
+            assert_eq!(morph.shape(CONTENT).w, w);
+        }
+        assert!(!morph.stays_the_pill(PILL.w + 40.0));
+        assert_eq!(morph.shape(CONTENT).w, PILL.w - 3.0);
+    }
 
     /// The frames to rest at `hz`, each `(now, shape, told)`.
     fn run(morph: &mut Morph, now: &mut Instant, hz: f64) -> Vec<(Shape, Option<Told>)> {

@@ -1362,10 +1362,10 @@ async fn run_instance<P>(
                     cursor,
                 );
                 #[cfg(wayland_platform)]
-                if let Some((drawn, lens)) =
+                if let Some(drawn) =
                     iced_runtime::platform_specific::wayland::lens::end()
                 {
-                    platform_specific_handler.set_lens(drawn, lens);
+                    platform_specific_handler.set_lens(drawn);
                 }
                 platform_specific_handler
                     .update_subsurfaces(id, window.raw.rwh_06_window_handle());

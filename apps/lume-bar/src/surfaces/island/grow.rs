@@ -123,6 +123,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         let content = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        super::glass::bar_pill_is((!self.leaving).then_some(content.size().width));
         layout::Node::with_children(content.size(), vec![content])
     }
 
@@ -147,7 +148,9 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
             let at = layout.bounds();
             let rest = self.rest(at.size());
             let state = tree.state.downcast_mut::<Growing>();
-            if self.step(state, *now, rest, at.height, shell) {
+            let moving = self.step(state, *now, rest, at.height, shell);
+            // The island folded back into it: it takes over from the island's.
+            if (self.lens && super::glass::bar_frame(*now)) || moving {
                 shell.request_redraw();
             }
         }
@@ -186,6 +189,8 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         let (bounds, r, p, shown) = self.drawn(state, at);
         let moving = state.morph.is_some_and(|m| m.is_moving());
         let coat = self.coat;
+        // While it takes over from the island's pill, over the very place.
+        let share = if self.lens { super::glass::bar_share() } else { 1.0 };
         let width = if coat.hairline { lume_ui::frame::physical_px(style.scale_factor as f32) } else { coat.border.width };
         let border = if self.notch {
             let radius = cosmic::iced::border::Radius { top_left: 0.0, top_right: 0.0, bottom_right: r, bottom_left: r };
@@ -197,25 +202,35 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         // handle's fill while it is one, the card's once grown, so that
         // neither takes the other's place at once.
         let bg = if self.lens { super::glass::mix(handle_bg(coat.bg), coat.bg, p) } else { coat.bg };
+        let bg = super::glass::part_of(bg, share);
+        let border = Border { color: super::glass::part_of(border.color, share), ..border };
         // The handle has no shadow; the pill's comes with it.
-        let shadow = Shadow {
+        let mut shadow = Shadow {
             color: Color { a: coat.shadow.color.a * p, ..coat.shadow.color },
             offset: coat.shadow.offset * p,
             blur_radius: coat.shadow.blur_radius * p,
         };
+        shadow.color = super::glass::part_of(shadow.color, share);
         let rest = renderer::Quad::default();
         renderer.fill_quad(renderer::Quad { bounds, border, shadow, snap: rest.snap && !moving }, Background::Color(bg));
         if self.lens {
             // Captured in a band of the bar that stays as it is while the pill
             // grows, swells and says another thing inside it.
             super::glass::set_lens(super::glass::pill_area(at, self.notch), bounds, r, self.notch);
-            super::glass::pill_drawn();
+            super::glass::trade();
             let scale = style.scale_factor as f32;
-            super::glass::draw_edge(renderer, bounds, r, self.notch, self.tone, scale, moving, p);
+            super::glass::draw_edge(renderer, bounds, r, self.notch, self.tone, scale, moving, p * share);
         }
         let Some(content) = layout.children().next().filter(|_| shown > 0.0) else { return };
         if state.morph.is_none() {
-            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, viewport);
+            let mut draw = |renderer: &mut cosmic::Renderer| {
+                self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, viewport);
+            };
+            if share < 1.0 {
+                renderer::Renderer::with_opacity(renderer, super::glass::ink_part(share), draw);
+            } else {
+                draw(renderer);
+            }
             return;
         }
         let Some(clip) = bounds.intersection(viewport).filter(|c| c.width > 1.0 && c.height > 1.0) else { return };
@@ -223,7 +238,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         let by = Vector::new(bounds.center_x() - at.center_x(), bounds.center_y() - at.center_y());
         renderer.with_layer(clip, |renderer| {
             renderer::Renderer::with_translation(renderer, by, |renderer| {
-                renderer::Renderer::with_opacity(renderer, shown, |renderer| {
+                renderer::Renderer::with_opacity(renderer, shown * super::glass::ink_part(share), |renderer| {
                     let seen = Rectangle { x: clip.x - by.x, y: clip.y - by.y, ..clip };
                     self.content.as_widget().draw(&tree.children[0], renderer, theme, style, content, cursor, &seen);
                 });
