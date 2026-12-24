@@ -9346,6 +9346,12 @@ pub(crate) mod tests {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
 
+    /// The fake lume-comp shows `state` from now on, whatever it got: what it says as news it answers to `snapshot` as well.
+    fn shows_now(socket: &Path, state: WmState) {
+        TURNS.lock().unwrap().retain(|(at, ..)| at != socket);
+        after_inputs(socket, 0, state);
+    }
+
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
     /// answer to a `None`.
     pub(crate) fn fake_comp_showing(
@@ -13689,6 +13695,8 @@ pub(crate) mod tests {
             }
             let mut state = shows_one();
             state.windows[0].x = frame as i32;
+            // The request looks at the windows by itself, also after the last of these.
+            shows_now(&sock, state.clone());
             stream.write_all(format!("{}\n", json!({ "event": "state", "state": state })).as_bytes()).await.unwrap();
             if frame % 10 == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
