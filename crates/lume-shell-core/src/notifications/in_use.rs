@@ -56,6 +56,9 @@ impl Kind {
     }
 }
 
+/// The key of the button that only says that it is being turned off.
+pub const WAITS: &str = "turning-off";
+
 /// What a notification of the shell's own is about. No program can send one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Own {
@@ -109,8 +112,15 @@ pub struct Device {
 }
 
 impl Device {
-    fn told(&self) -> String {
-        let name = if self.name.trim().is_empty() { "Android device" } else { self.name.trim() };
+    fn called(&self) -> &str {
+        if self.name.trim().is_empty() { "Android device" } else { self.name.trim() }
+    }
+
+    fn told(&self, now: Now) -> String {
+        let name = self.called();
+        if now == Now::Away {
+            return format!("{name} · Reconnecting…");
+        }
         self.way.name().map_or_else(|| name.to_string(), |way| format!("{name} · {way}"))
     }
 }
@@ -124,62 +134,59 @@ pub struct InUse {
     pub devices: Vec<Device>,
     /// It was here a moment ago: in the list only.
     pub quiet: bool,
+    pub now: Now,
+}
+
+/// How it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Now {
+    #[default]
+    On,
+    /// Out of reach for a moment.
+    Away,
     /// «Turn Off» was pressed.
-    pub ending: bool,
+    Ending,
+    /// And it did not end.
+    Stuck,
 }
 
 impl InUse {
     pub(super) fn notification(&self) -> Notification {
         let name = self.kind.name();
         let own = Own::InUse(self.kind);
-        let mut n = local(own, self.kind.key(), format!("{name} is on"), &self.devices);
-        if self.ending {
-            n.summary = format!("Turning off {name}…");
-        } else {
-            n.actions = vec![("turn-off".into(), "Turn Off".into())];
+        let mut n = local(own, self.kind.key(), format!("{name} is on"));
+        n.body = self.devices.iter().map(|d| d.told(self.now)).collect::<Vec<_>>().join("\n");
+        if self.now == Now::Stuck {
+            let on = self.devices.first().map_or("the device", Device::called);
+            n.summary = format!("Couldn’t turn off {name}");
+            n.body = format!("It did not answer. Turn it off on {on}.");
         }
+        let (key, label) = if self.now == Now::Ending { (WAITS, "Turning Off…") } else { ("turn-off", "Turn Off") };
+        n.actions = vec![(key.into(), label.into())];
         n
     }
 }
 
-/// What came of a «Turn Off».
+/// What was turned off.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Ended {
-    Off(Kind, Vec<Device>),
-    Still(Kind, Vec<Device>),
-}
+pub struct Ended(pub Kind, pub Vec<Device>);
 
 impl Ended {
     /// What there is to say of it: how Universal Control is turned on again,
-    /// for that is not where it was turned off, and what did not end.
+    /// for that is not where it was turned off.
     pub(super) fn notification(&self) -> Option<Notification> {
-        match self {
-            Ended::Off(Kind::Universal, devices) => {
-                let ids = devices.iter().map(|d| d.id.clone()).collect();
-                let mut n = local(Own::TurnedOff(ids), "turned-off:universal", "Universal Control is off".into(), &[]);
-                n.body = "Its place beside your screens is kept. It is also in Settings > Displays.".into();
-                n.actions = vec![("turn-on".into(), "Turn On".into())];
-                Some(n)
-            }
-            Ended::Off(..) => None,
-            Ended::Still(kind, devices) => {
-                let name = devices.first().map_or("The device", |d| d.name.as_str());
-                Some(Notification {
-                    app_name: "System".into(),
-                    summary: format!("{} did not turn off", kind.name()),
-                    body: format!("{name} did not answer. Turn it off there."),
-                    app: AppInfo { key: "system".into(), name: "System".into(), ..AppInfo::default() },
-                    ..Notification::default()
-                })
-            }
-        }
+        let Ended(Kind::Universal, devices) = self else { return None };
+        let ids = devices.iter().map(|d| d.id.clone()).collect();
+        let mut n = local(Own::TurnedOff(ids), "turned-off:universal", "Universal Control is off".into());
+        n.body = "Its place beside your screens is kept. It is also in Settings > Displays.".into();
+        n.actions = vec![("turn-on".into(), "Turn On".into())];
+        Some(n)
     }
 }
 
-fn local(own: Own, key: &str, summary: String, devices: &[Device]) -> Notification {
+fn local(own: Own, key: &str, summary: String) -> Notification {
     Notification {
         summary,
-        body: devices.iter().map(Device::told).collect::<Vec<_>>().join("\n"),
         resident: true,
         own: Some(own),
         app: AppInfo { key: key.into(), name: "System".into(), ..AppInfo::default() },
@@ -195,6 +202,8 @@ struct Kept {
     gone: Option<Instant>,
     /// «Turn Off» was pressed at.
     ending: Option<Instant>,
+    /// It did nothing.
+    stuck: bool,
 }
 
 #[derive(Debug, Default)]
@@ -213,14 +222,14 @@ impl Watch {
             let Some(kept) = self.kept.get_mut(&kind) else {
                 if let Some(devices) = here {
                     let quiet = self.left.remove(&kind).is_some_and(|at| now.duration_since(at) < BACK);
-                    self.kept.insert(kind, Kept { devices: devices.clone(), quiet, gone: None, ending: None });
+                    self.kept.insert(kind, Kept { devices: devices.clone(), quiet, gone: None, ending: None, stuck: false });
                 }
                 continue;
             };
             if let Some(devices) = here {
                 kept.gone = None;
                 if kept.ending.take_if(|at| now.duration_since(*at) >= ENDS).is_some() {
-                    ended.push(Ended::Still(kind, devices.clone()));
+                    kept.stuck = true;
                 }
                 // Asked to end, they go one by one: all of them are what
                 // «Turn On» brings back.
@@ -236,7 +245,7 @@ impl Watch {
             }
             let Some(kept) = self.kept.remove(&kind) else { continue };
             if asked {
-                ended.push(Ended::Off(kind, kept.devices));
+                ended.push(Ended(kind, kept.devices));
             } else {
                 self.left.insert(kind, now);
             }
@@ -247,14 +256,24 @@ impl Watch {
     /// «Turn Off»: what is to be told to end. Once.
     pub fn end(&mut self, kind: Kind, now: Instant) -> Option<Vec<Device>> {
         let kept = self.kept.get_mut(&kind).filter(|k| k.ending.is_none())?;
-        kept.ending = Some(now);
+        (kept.ending, kept.stuck) = (Some(now), false);
         Some(kept.devices.clone())
     }
 
     pub fn shown(&self) -> Vec<InUse> {
         self.kept
             .iter()
-            .map(|(kind, k)| InUse { kind: *kind, devices: k.devices.clone(), quiet: k.quiet, ending: k.ending.is_some() })
+            .map(|(kind, k)| {
+                // Only this one comes back by itself: the others ended.
+                let away = *kind == Kind::Universal && k.gone.is_some();
+                let now = match (k.ending, away, k.stuck) {
+                    (Some(_), ..) => Now::Ending,
+                    (_, true, _) => Now::Away,
+                    (.., true) => Now::Stuck,
+                    _ => Now::On,
+                };
+                InUse { kind: *kind, devices: k.devices.clone(), quiet: k.quiet, now }
+            })
             .collect()
     }
 
@@ -463,11 +482,13 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert!(!shown[0].quiet);
         assert!(w.see(&Seen::new(), t + after(1)).is_empty());
-        assert_eq!(w.shown(), shown, "still on for a moment");
+        assert_eq!(w.shown().len(), 1, "still on for a moment");
+        assert_eq!(w.shown()[0].notification().body, "S22 Ultra · Reconnecting…");
         w.see(&seen(Kind::Universal, &s22), t + after(6));
+        assert_eq!(w.shown(), shown);
         w.see(&Seen::new(), t + after(7));
         w.see(&Seen::new(), t + after(14));
-        assert_eq!(w.shown(), shown, "counted from the last time it went");
+        assert_eq!(w.shown().len(), 1, "counted from the last time it went");
         w.see(&Seen::new(), t + after(15));
         assert!(w.shown().is_empty());
         assert_eq!(w.next(t + after(15)), None);
@@ -489,19 +510,20 @@ mod tests {
         assert_eq!(w.end(Kind::Sidecar, t).as_deref(), Some(&tab[..]));
         assert_eq!(w.end(Kind::Sidecar, t), None, "asked already");
         let n = w.shown()[0].notification();
-        assert!(n.actions.is_empty() && n.summary.starts_with("Turning off"), "{n:?}");
+        assert_eq!(n.button_actions(), [(WAITS, "Turning Off…")]);
         let ended = w.see(&Seen::new(), t + after(1));
-        assert_eq!(ended, [Ended::Off(Kind::Sidecar, tab.to_vec())]);
+        assert_eq!(ended, [Ended(Kind::Sidecar, tab.to_vec())]);
         assert!(w.shown().is_empty() && ended[0].notification().is_none());
         // One that stays: told once, and it may be asked again.
         w.see(&seen(Kind::Sidecar, &tab), t + after(20));
         assert!(!w.shown()[0].quiet, "it was turned off by hand, not lost");
         w.end(Kind::Sidecar, t + after(20));
         assert!(w.see(&seen(Kind::Sidecar, &tab), t + after(29)).is_empty());
-        let still = w.see(&seen(Kind::Sidecar, &tab), t + after(30));
-        assert_eq!(still, [Ended::Still(Kind::Sidecar, tab.to_vec())]);
-        assert!(still[0].notification().unwrap().own.is_none(), "one like any other: it can be cleared");
-        assert!(!w.shown()[0].ending);
+        assert_eq!(w.shown()[0].now, Now::Ending);
+        assert!(w.see(&seen(Kind::Sidecar, &tab), t + after(30)).is_empty());
+        let n = w.shown()[0].notification();
+        assert_eq!((n.summary.as_str(), n.body.as_str()), ("Couldn’t turn off Sidecar", "It did not answer. Turn it off on Tab S7."));
+        assert_eq!(n.button_actions(), [("turn-off", "Turn Off")]);
         assert!(w.see(&seen(Kind::Sidecar, &tab), t + after(31)).is_empty());
         assert!(w.end(Kind::Sidecar, t + after(31)).is_some());
     }
@@ -521,7 +543,7 @@ mod tests {
 
     #[test]
     fn it_says_what_is_on_where_and_by_which_way() {
-        let of = |devices: Vec<Device>| InUse { kind: Kind::Universal, devices, quiet: false, ending: false }.notification();
+        let of = |devices: Vec<Device>| InUse { kind: Kind::Universal, devices, quiet: false, now: Now::On }.notification();
         let n = of(vec![device("S22 Ultra", Way::Wifi)]);
         assert_eq!((n.summary.as_str(), n.body.as_str()), ("Universal Control is on", "S22 Ultra · Wi-Fi"));
         assert_eq!(n.button_actions(), [("turn-off", "Turn Off")]);

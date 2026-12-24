@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::in_use::{InUse, Kind, Own};
+use super::in_use::{InUse, Kind, Now, Own};
 use super::{Command, Id, Notification, Popup, State, Urgency, activate};
 
 pub const HISTORY_CAP: usize = 50;
@@ -106,7 +106,12 @@ impl Model {
             if let Some(id) = self.list.iter().copied().find(|id| self.kind_of(*id) == Some(u.kind)) {
                 n.id = id;
                 n.received_at = self.store[&id].received_at;
+                // Over the work only to say that its button did nothing.
+                let told = u.now == Now::Stuck && n.summary != self.store[&id].summary && self.toasts(&n, muted);
                 self.store.insert(id, Arc::new(n));
+                if told {
+                    self.push_popup(id, screen, now, &mut fx);
+                }
                 continue;
             }
             if u.kind == Kind::Universal {
@@ -786,7 +791,7 @@ mod tests {
     #[test]
     fn what_is_in_use_stays_on_top_until_it_is_over() {
         use crate::notifications::in_use::{Device, Way};
-        let used = |kind: Kind, way: Way, quiet: bool| InUse { kind, devices: vec![Device { id: "s22".into(), name: "S22".into(), way }], quiet, ending: false };
+        let used = |kind: Kind, way: Way, quiet: bool| InUse { kind, devices: vec![Device { id: "s22".into(), name: "S22".into(), way }], quiet, now: Now::On };
         let set = |m: &mut Model, used: &[InUse], now: i64| m.set_in_use(used, now, &[], "DP-1");
         let kinds = |m: &Model| m.state().in_use().collect::<Vec<_>>();
         let mut m = Model::new();
@@ -803,6 +808,16 @@ mod tests {
         let s = m.state();
         assert_eq!((s.list[0].id, s.list[0].received_at, s.list.len(), s.popups.len()), (id, 10, 2, 1));
         assert_eq!(s.list[0].body, "S22 · Cable");
+
+        // That its button did nothing is told, once.
+        for _ in 0..2 {
+            m.command(Command::DismissPopup(m.state().list[0].app.key.clone()), 0);
+            set(&mut m, &[InUse { now: Now::Stuck, ..used(Kind::Sidecar, Way::Cable, false) }], 25);
+        }
+        assert_eq!(m.state().popups.len(), 1, "the other one's");
+        set(&mut m, &[used(Kind::Sidecar, Way::Cable, false)], 26);
+        set(&mut m, &[InUse { now: Now::Stuck, ..used(Kind::Sidecar, Way::Cable, false) }], 27);
+        assert_eq!(m.state().popups.len(), 2);
 
         // What comes is under it, and none of these takes it.
         for i in 0..HISTORY_CAP {
@@ -839,7 +854,7 @@ mod tests {
     fn what_was_turned_off_is_turned_on_from_the_list() {
         use crate::notifications::in_use::{Device, Ended};
         let device = Device { id: "RXCT".into(), name: "S22".into(), ..Device::default() };
-        let off = Ended::Off(Kind::Universal, vec![device.clone()]).notification().unwrap();
+        let off = Ended(Kind::Universal, vec![device.clone()]).notification().unwrap();
         let mut m = Model::new();
         let (id, _) = post(&mut m, off.clone());
         assert_eq!((m.state().count(), m.state().in_use().count()), (1, 0));
@@ -847,7 +862,7 @@ mod tests {
         assert!(m.state().list.is_empty());
         // Turned on elsewhere, it goes too.
         post(&mut m, off.clone());
-        m.set_in_use(&[InUse { kind: Kind::Universal, devices: vec![device], quiet: false, ending: false }], 0, &[], "");
+        m.set_in_use(&[InUse { kind: Kind::Universal, devices: vec![device], quiet: false, now: Now::On }], 0, &[], "");
         assert_eq!((m.state().list.len(), m.state().count()), (1, 0));
         // And it can be cleared.
         post(&mut m, off);

@@ -487,7 +487,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
                     label,
                     &keys,
                     tone,
-                    m.invoke.as_deref().map(|f| f((*key).to_string())),
+                    m.invoke.as_deref().filter(|_| *key != in_use::WAITS).map(|f| f((*key).to_string())),
                 )
             })
             .collect();
