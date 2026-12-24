@@ -41,6 +41,8 @@ pub const DIRECT_PORT: u16 = 4780;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LumeConnectState {
     pub daemon_running: bool,
+    /// systemd said that there is no `lumed.service` here. Not known is not that.
+    pub absent: bool,
     pub socket_exists: bool,
     pub relay_url: String,
     pub token_present: bool,
@@ -409,6 +411,20 @@ fn systemctl_user_active(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether the user's systemd answers that it knows no such unit.
+fn unit_is_missing(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "show", "--property=LoadState", "--value", unit])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && says_missing(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn says_missing(load_state: &str) -> bool {
+    load_state.trim() == "not-found"
+}
+
 fn read_env_var(path: &PathBuf, keys: &[&str]) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     for line in raw.lines() {
@@ -455,6 +471,7 @@ fn lumed_rpc(req: &Value, timeout: Duration) -> Result<Value, String> {
 
 fn read_lume_connect(store: &Store) -> LumeConnectState {
     let daemon_running = systemctl_user_active("lumed.service");
+    let absent = !daemon_running && unit_is_missing("lumed.service");
     let socket_path = lume_socket_path();
     let socket_exists = socket_path.exists();
     let relay_url = read_env_var(&lume_env_path(), &["LUME_RELAY_URL", "RELAY_URL"]).unwrap_or_default();
@@ -510,6 +527,7 @@ fn read_lume_connect(store: &Store) -> LumeConnectState {
 
     LumeConnectState {
         daemon_running,
+        absent,
         socket_exists,
         relay_url,
         token_present,
@@ -1065,6 +1083,14 @@ fn spawn_xdg_open(target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clear_answer_says_that_a_unit_is_not_there() {
+        assert!(says_missing("not-found\n"));
+        for other in ["", "loaded\n", "masked\n", "error\n", "bad-setting\n"] {
+            assert!(!says_missing(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn the_port_is_the_last_part_of_where_it_listens() {

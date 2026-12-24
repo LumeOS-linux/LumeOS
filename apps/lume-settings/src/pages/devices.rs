@@ -16,7 +16,7 @@ use lume_settings_core::clipboard::Copied;
 use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
-use lume_shell_core::buds;
+use lume_shell_core::buds::{self, Bluetooth};
 use lume_ui::shell::focus;
 use lume_ui::shell::label::{Kind as Tone, label as tag};
 use lume_ui::shell::level::{Kind as Level, level};
@@ -111,7 +111,7 @@ pub struct Page {
     /// page, out of sight of the button.
     token_note: Option<String>,
     token_failed: bool,
-    /// The last restart found no Lume Connect here.
+    /// There is no Lume Connect here, as last read or as the last restart found.
     absent: bool,
     token_gen: u64,
 
@@ -200,6 +200,7 @@ pub enum Msg {
 fn empty_connect() -> LumeConnectState {
     LumeConnectState {
         daemon_running: false,
+        absent: false,
         socket_exists: false,
         relay_url: String::new(),
         token_present: false,
@@ -404,7 +405,7 @@ impl Page {
             }
             Msg::SnapshotLoaded(Some(snap)) => {
                 self.connect = snap.connect;
-                self.absent &= !self.connect.daemon_running;
+                self.absent = self.connect.absent;
                 self.syncthing = snap.syncthing;
                 self.loaded = true;
             }
@@ -846,7 +847,7 @@ impl Page {
 
         let pair_btn = widgets::toolbar_button("+ Pair Device")
             .filled()
-            .view(Some(Msg::OpenPairModal), look);
+            .view(self.may_pair().then_some(Msg::OpenPairModal), look);
 
         widget::row::with_children(vec![
             tabs,
@@ -865,12 +866,27 @@ impl Page {
         // Desktop Hub status + Transport priority card
         let online_count = self.connect.devices.iter().filter(|d| d.online).count();
         let total_count = self.connect.devices.len();
-        let dot_color = if self.connect.daemon_running { look.palette.success } else { look.palette.danger };
+        let missing = self.missing();
+        let unread = nevoa() && !self.loaded;
+        let dot_color = if missing || unread {
+            look.fg_subtle
+        } else if self.connect.daemon_running {
+            look.palette.success
+        } else {
+            look.palette.danger
+        };
         let hub_status = if !self.loaded {
             widgets::said(CHECKING_TODAY, CHECKING).to_string()
         } else if self.connect.daemon_running {
-            let sock = if self.connect.socket_exists { "Socket ready" } else { "Socket missing" };
-            format!("Running · {sock} · {online_count} of {total_count} online")
+            let sock = match (nevoa(), self.connect.socket_exists) {
+                (true, true) => "",
+                (true, false) => " · Can't reach the service",
+                (false, true) => " · Socket ready",
+                (false, false) => " · Socket missing",
+            };
+            format!("Running{sock} · {online_count} of {total_count} online")
+        } else if missing {
+            "Not installed on this computer".to_string()
         } else {
             widgets::said(
                 "Daemon stopped · Start or restart lumed to accept peer connections",
@@ -879,7 +895,7 @@ impl Page {
             .to_string()
         };
 
-        let hub_header = widget::row::with_children(vec![
+        let mut hub_header = widget::row::with_children(vec![
             status_dot(dot_color, 9.0),
             widget::column::with_children(vec![
                 name(widgets::said("Desktop Hub (lumed)", "Desktop Hub"), 14.0, look),
@@ -889,11 +905,14 @@ impl Page {
             .width(Length::Fill)
             .into(),
             small_button("Refresh", Some(Msg::Refresh), look),
-            small_button(if self.busy { "Restarting…" } else { "Restart" }, (!self.busy).then_some(Msg::RestartLumed), look),
         ])
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill);
+        if !missing && !unread {
+            // Of what is not there it would start nothing.
+            hub_header = hub_header.push(small_button(if self.busy { "Restarting…" } else { "Restart" }, (!self.busy).then_some(Msg::RestartLumed), look));
+        }
 
         // 3-card transport priority selector
         let transport_cards: Vec<Element<'a, Msg>> = TRANSPORTS
@@ -921,8 +940,12 @@ impl Page {
                 "devices",
                 sign(look),
                 "No paired devices yet",
-                "Pair your phone, tablet, or laptop with Lume Connect to sync clipboards, mirror notifications, and transfer files.",
-                vec![text_button("+ Pair Device").filled().view(Some(Msg::OpenPairModal), look)],
+                if missing {
+                    "Install Lume Connect to pair your devices."
+                } else {
+                    "Pair your phone, tablet, or laptop with Lume Connect to sync clipboards, mirror notifications, and transfer files."
+                },
+                vec![text_button("+ Pair Device").filled().view(self.may_pair().then_some(Msg::OpenPairModal), look)],
                 Invite::Page,
                 look,
             );
@@ -972,6 +995,35 @@ impl Page {
         blocks.push(group("Relay & Security", card(relay_rows, look), look));
     }
 
+    /// Whether the new look says that there is no Lume Connect here: today's says that it is stopped.
+    fn missing(&self) -> bool {
+        nevoa() && self.loaded && self.absent
+    }
+
+    /// Whether the new look says that this computer knows no earbuds: there is nothing to find or to bring.
+    fn no_buds(&self) -> bool {
+        nevoa() && self.buds.bluetooth == Bluetooth::On && !self.buds.connected && self.buds.mac.is_empty()
+    }
+
+    /// Whether they may be looked for and brought: not before it is known that there are some.
+    fn buds_known(&self) -> bool {
+        !nevoa() || self.buds.bluetooth == Bluetooth::On && !self.no_buds()
+    }
+
+    /// Why no earbuds can be on this computer, in the new look.
+    fn no_bluetooth(&self) -> Option<&'static str> {
+        match self.buds.bluetooth {
+            _ if !nevoa() => None,
+            Bluetooth::Silent | Bluetooth::NoAdapter => Some("Bluetooth is not available"),
+            Bluetooth::Off => Some("Bluetooth is off"),
+            Bluetooth::Unread | Bluetooth::On => None,
+        }
+    }
+
+    fn may_pair(&self) -> bool {
+        !self.missing()
+    }
+
     fn earbuds_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let title = if self.buds.name.is_empty() {
             said("Earbuds Handoff", "Earbuds Switching").to_string()
@@ -979,7 +1031,7 @@ impl Page {
             self.buds.name.clone()
         };
         let subtitle = if self.buds.connected {
-            let mut parts: Vec<String> = vec!["Connected to this PC".into()];
+            let mut parts: Vec<String> = vec![said("Connected to this PC", "Connected to this computer").into()];
             if self.buds.left >= 0 {
                 let chg = if self.buds.charging_left { "⚡" } else { "" };
                 parts.push(format!("L {}%{chg}", self.buds.left));
@@ -992,6 +1044,8 @@ impl Page {
                 parts.push(format!("Case {}%", self.buds.case_level));
             }
             parts.join(" · ")
+        } else if let Some(why) = self.no_bluetooth() {
+            why.to_string()
         } else if !self.buds.where_at.is_empty() && self.buds.where_at != "none" {
             let bat = if self.buds.where_battery >= 0 {
                 format!(" · {}%", self.buds.where_battery)
@@ -999,8 +1053,12 @@ impl Page {
                 String::new()
             };
             format!("Connected on {}{bat}", self.buds.where_at)
+        } else if nevoa() && self.buds.bluetooth == Bluetooth::Unread {
+            "Checking…".to_string()
+        } else if self.no_buds() {
+            "No Galaxy Buds paired with this computer".to_string()
         } else {
-            "Ready to hand off between phone, tablet, and desktop".to_string()
+            said("Ready to hand off between phone, tablet, and desktop", "Not connected to this computer").to_string()
         };
 
         let status_dot_c = if self.buds.connected { look.palette.success } else { look.fg_subtle };
@@ -1022,20 +1080,22 @@ impl Page {
             .spacing(2)
             .width(Length::Fill)
             .into(),
-            small_button(locate_label, (!self.buds.locating).then_some(Msg::BudsLocate), look),
+            small_button(locate_label, (!self.buds.locating && self.buds_known()).then_some(Msg::BudsLocate), look),
             text_button(bring_label)
                 .filled()
-                .view((!self.buds.bringing).then_some(Msg::BudsBringHere), look),
+                .view((!self.buds.bringing && self.buds_known()).then_some(Msg::BudsBringHere), look),
         ])
         .spacing(8)
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
-        let anc_seg = widgets::segmented_control(
+        // It is sent to the earbuds from here, so they must be connected here.
+        let anc_seg = widgets::segmented_control_enabled(
             &[(1_i32, "ANC On"), (2_i32, "Ambient"), (0_i32, "Off")],
             if self.buds.noise_mode >= 0 { self.buds.noise_mode } else { 0 },
             Msg::BudsNoise,
             false,
+            !nevoa() || self.buds.connected,
             look,
         );
         let anc_row = row(
@@ -2516,6 +2576,57 @@ mod tests {
         assert_eq!(state_of(&dev), said("Last seen offline", "Disconnected"));
         dev.online = true;
         assert_eq!(state_of(&dev), "Connected");
+    }
+
+    #[test]
+    fn where_there_is_no_lume_connect_nothing_is_paired_and_it_is_seen_again_once_there_is() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-absent-{}", std::process::id()));
+        let mut ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        assert!(!page.missing() && page.may_pair(), "nothing is said of what was not read");
+        let read = |daemon_running, absent| {
+            let connect = LumeConnectState { daemon_running, absent, ..empty_connect() };
+            Msg::SnapshotLoaded(Some(Box::new(Snapshot { connect, syncthing: empty_syncthing() })))
+        };
+        for (runs, absent) in [(false, true), (false, false), (false, true), (true, false)] {
+            let _ = page.update(read(runs, absent), &mut ctx);
+            assert_eq!(page.missing(), nevoa() && absent, "{runs} {absent}");
+            assert_eq!(page.may_pair(), !(nevoa() && absent), "{runs} {absent}");
+            assert_eq!(page.pairing() == Pairing::Absent, absent, "{runs} {absent}");
+        }
+    }
+
+    #[test]
+    fn earbuds_are_looked_for_only_when_this_computer_knows_some() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-buds-{}", std::process::id()));
+        let ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        let mac = "AA:BB:CC:DD:EE:FF";
+        for (bluetooth, mac, connected, none, known, why) in [
+            (Bluetooth::Unread, "", false, false, false, None),
+            (Bluetooth::Silent, "", false, false, false, Some("Bluetooth is not available")),
+            (Bluetooth::NoAdapter, "", false, false, false, Some("Bluetooth is not available")),
+            (Bluetooth::Off, "", false, false, false, Some("Bluetooth is off")),
+            (Bluetooth::Off, mac, false, false, false, Some("Bluetooth is off")),
+            (Bluetooth::On, "", false, true, false, None),
+            (Bluetooth::On, mac, false, false, true, None),
+            (Bluetooth::On, mac, true, false, true, None),
+        ] {
+            page.buds = buds::State { bluetooth, mac: mac.into(), connected, ..Default::default() };
+            assert_eq!(page.no_buds(), nevoa() && none, "{bluetooth:?} {mac:?} {connected}");
+            assert_eq!(page.buds_known(), !nevoa() || known, "{bluetooth:?} {mac:?} {connected}");
+            assert_eq!(page.no_bluetooth(), why.filter(|_| nevoa()), "{bluetooth:?} {mac:?} {connected}");
+        }
     }
 
     #[test]
