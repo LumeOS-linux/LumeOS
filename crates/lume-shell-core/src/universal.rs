@@ -581,6 +581,29 @@ pub fn place(free: &[(f64, f64)], want: f64, len: f64) -> Option<(f64, f64)> {
         })
 }
 
+/// Asks `lumed` for one thing and waits for its answer. Blocks.
+pub fn ask_lumed(ask: &Value, wait: std::time::Duration) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Error, Write};
+    let run = state_path().ancestors().nth(2).map(Path::to_path_buf).unwrap_or_default();
+    let mut sock = std::os::unix::net::UnixStream::connect(run.join("lume-connect.sock"))?;
+    sock.set_read_timeout(Some(wait))?;
+    writeln!(sock, "{ask}")?;
+    let mut line = String::new();
+    BufReader::new(sock).read_line(&mut line)?;
+    let answer: Value = serde_json::from_str(&line)?;
+    if answer.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    Err(Error::other(answer.get("error").and_then(Value::as_str).unwrap_or("lumed said no").to_string()))
+}
+
+/// Turns on again a device where Universal Control was paused: it answers once
+/// the device did. Blocks.
+pub fn resume(serial: &str) -> std::io::Result<()> {
+    let ask = serde_json::json!({ "cmd": "universal_resume", "device": serial });
+    ask_lumed(&ask, std::time::Duration::from_secs(20))
+}
+
 /// Has the running `lumed` of this user pick the file up (SIGHUP). `false`
 /// when none runs: it reads the file when it starts.
 pub fn reload_lumed() -> bool {
@@ -618,6 +641,10 @@ pub fn state_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
     run.join("lume-universal/state.json")
 }
+
+/// The `detail` of an `Idle` one that was turned off on the device itself:
+/// [`resume`] turns it on again, as the device does.
+pub const PAUSED_THERE: &str = "paused on the device";
 
 /// What Universal Control does with one device right now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
