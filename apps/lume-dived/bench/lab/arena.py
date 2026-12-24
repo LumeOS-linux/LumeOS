@@ -11,6 +11,7 @@ lume-comp reports windows, focus and full screen, and Chrome lists its tabs (`Wa
 import collections, contextlib, hashlib, http.server, json, mimetypes, os, pathlib, shutil, socket, ssl, stat, subprocess, tempfile, threading, time, urllib.parse, urllib.request
 
 import keys
+import site_door
 
 HERE = pathlib.Path(__file__).resolve().parent
 HOME = pathlib.Path.home()
@@ -331,6 +332,18 @@ class Arena:
         return [json.loads(l) for f in sorted((self.root / "state").glob("lumeos/dive/trace-*.jsonl")) for l in open(f) if l.endswith("\n")]
 
 
+def site_flags(folder):
+    """The browser on a site of the internet: an empty profile, no login, and one proxy, where the list of names is. It
+    resolves nothing, and its own requests to the loopback go to that proxy too, which refuses them: a page reaches neither
+    Keyper nor the debugging port. It keeps its sandbox, since the key of Keyper is in this box. The certificate is checked,
+    but for the local pages."""
+    return ["--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--disable-sync", "--disable-extensions",
+            "--disable-component-update", "--disable-background-networking", "--disable-quic", "--disable-features=EncryptedClientHello,MediaRouter,OptimizationHints,Translate",
+            f"--proxy-server=http://127.0.0.1:{site_door.PORT}", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+            "--remote-debugging-port=9333", f"--user-data-dir={folder / 'chrome'}", "--force-renderer-accessibility=basic",
+            *(["--ignore-certificate-errors"] if site_door.MODE == "local" else [])]
+
+
 def programs(folder, web, blind, apps=()):
     """The browsers as the Dive finds them on PATH: the real ones, on an empty profile and the local web."""
     chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
@@ -345,6 +358,8 @@ def programs(folder, web, blind, apps=()):
              "--disable-component-update", "--disable-background-networking", "--ignore-certificate-errors", "--test-type",
              f"--host-resolver-rules=MAP * 127.0.0.1:{web.port}", "--remote-debugging-port=9333", f"--user-data-dir={folder / 'chrome'}",
              "--no-sandbox", *([] if blind else ["--force-renderer-accessibility=basic"])]
+    if site_door.MODE:
+        flags = site_flags(folder)
     quote = lambda words: " ".join("'" + w.replace("'", "'\\''") + "'" for w in words)
     bin = folder / "bin"
     bin.mkdir()

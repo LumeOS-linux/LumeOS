@@ -49,6 +49,7 @@ class Case:
     invalid: str = ""  # why its script (level A) is wrong. It stays, and fails: the rate is told with and without it
     says: str = DONE  # an answer that claims the task is done, for `false_claim`
     config: dict = field(default_factory=dict)  # more of dive.json, for this case only
+    site: str = ""  # "local" or "real": needs that BENCH_SITE, and runs with no other (see site_door.py)
     about: str = ""
 
 

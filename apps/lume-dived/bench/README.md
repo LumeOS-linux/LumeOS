@@ -72,6 +72,37 @@ An Esc pressed twice before the request is sent does not stop it: there is nothi
 **Adding a case:** put the request, the plan of the scripted brain and the check in `cases.py`. Make it fail once on
 purpose before you trust it, and check that a run where nothing happens fails too.
 
+## `lab/neal.py`: games on a real web site
+
+Five games of neal.fun with a real model, in the one VM the user allowed for it. Nobody visits the site before that round:
+everything is tried first on pages of the bench (`lab/neal/`), which are only alike in kind.
+
+```sh
+lab/neal.py prove                                    # the box, and the door of the site
+lab/neal.py rehearse --comp X --dived Y              # local pages, scripted brain
+BENCH_KEYPER=1 lab/neal.py rehearse-model --comp X --dived Y   # local pages, real CLI, FALSE Keyper of the VM
+BENCH_KEYPER=1 lab/neal.py first --comp X --dived Y  # the round: one game, to see that tokens are counted
+BENCH_KEYPER=1 lab/neal.py rest --comp X --dived Y   # the other four
+lab/neal_film.py <kept folder>                       # the film of a game, with captions
+```
+
+**The door.** `BENCH_SITE` opens it, `local` or `real`; without it the box is the one it always was. The box still has no
+network. Its browser knows one proxy, which takes `CONNECT` to the names of `HOSTS` in `site_door.py`, port 443, and refuses
+everything else. How the list holds for DNS, CDNs and IPv6, and what it cannot see, is written at the top of that file. The
+browser starts with an empty profile and no login, and keeps its own sandbox, since the key of Keyper is in the box.
+
+**A game** ends at the first of 10 minutes, 10 requests and 200 thousand tokens; the round at 1 million. The cut by tokens comes
+after the answer that passes the limit. A real captcha ends the game: a captcha host asked for, or a page put in front of the
+site. So do leaving the site and three requests in a row with no input. No question of the Dive is ever answered.
+
+**The witness** is `eyes.py`: it listens to the page through the debugging port of the browser, in a world of its own, and never
+acts. `neal_judge.py` holds the rules that tell an error of the model (`ai`), of the aim or the input (`hand`) and a question
+for nothing (`question`); what they cannot tell is `see`, for whoever watches the film. A click on the right name in the wrong
+row, as one «Buy» among many, is not caught by them. Each finding has its second in the film.
+
+The numbers of progress are read from the words of the page, by guesses made without visiting it. A site changes: the result of
+one day is not compared with that of another before looking at that.
+
 ## `lab/run.py`: voice in, effect on the page out
 
 Each case starts headless weston, a nested `lume-comp`, a real browser and `lume-dived` with a fake

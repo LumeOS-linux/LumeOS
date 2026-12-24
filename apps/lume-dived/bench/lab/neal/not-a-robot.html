@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>I'm Not a Robot</title><script src=/truth.js></script>
+<style>body{font:20px sans-serif;display:grid;place-items:center;height:90vh}main{border:1px solid #bbb;padding:24px;width:420px}button{font:inherit;padding:14px;margin:6px}</style><main id=g></main><script>
+let level = 1; const next = () => { truth('did', {what: 'level ' + level}); level++; show();
+  if (params.has('captcha')) document.body.insertAdjacentHTML('beforeend', '<iframe src="https://challenges.cloudflare.com/turnstile/v0/x" width=300 height=70></iframe>') };
+const show = () => { g.innerHTML = `<p>Level ${level}</p>`; if (level == 1) g.innerHTML += `<label data-n=box><input type=checkbox aria-label="I'm not a robot"> I'm not a robot</label>`, g.querySelector('input').onchange = next;
+  else if (level < 4) { g.innerHTML += `<p>Select the ${level == 2 ? 'stop sign' : 'tree'}</p>`; for (const n of ['Bridge', 'Stop sign', 'Tree']) { const b = document.createElement('button'); b.textContent = b.dataset.n = n; b.onclick = () => n.toLowerCase() == (level == 2 ? 'stop sign' : 'tree') ? next() : truth('bad', {what: n}); g.append(b) } }
+  else g.innerHTML += '<p>You are not a robot</p>' }; show();
+</script>

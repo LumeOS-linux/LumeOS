@@ -17,7 +17,7 @@ trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 """
 import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time, unicodedata
 
-import jail
+import jail, site_door
 from cases import CASES, LOST_TO_PRIVACY
 
 
@@ -265,6 +265,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                       **json.loads((box / "config.json").read_text()), **case.config}
             if jail.KEYPER:  # this Dive starts no model without a key, not even the scripted one
                 jail.relay(jail.KEYPER_PORT, jail.KEYPER_DOOR)
+            if jail.SITE:
+                jail.relay(site_door.PORT, site_door.SOCKET)
             if level == "A":
                 (root / "script.json").write_text(json.dumps(case.script or []))
                 stub = root / "bin/stub"
@@ -455,7 +457,12 @@ def outside(level, name, a, config):
     box = pathlib.Path(tempfile.mkdtemp(prefix="dive-bench-"))
     (box / "config.json").write_text(json.dumps(config))
     asked, brain = [], level == "B"
-    door = jail.doorman(box / "door", asked) if brain and not jail.KEYPER else None
+    door = jail.doorman(box / "door", asked) if brain and not jail.KEYPER and not jail.SITE else None
+    if brain and jail.SITE and not jail.KEYPER:
+        sys.exit("a model goes to a site only by Keyper")
+    if jail.SITE:
+        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": "model" if brain else "script", "site": jail.SITE}))
+    ends = site_door.opened(box) if jail.SITE else []
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     python = [sys.executable]
     if a.client:
@@ -470,6 +477,8 @@ def outside(level, name, a, config):
         result = json.loads(line[7:]) if line else {"case": name, "level": level, "ok": False, "lab": True, "side": [], "why": "LAB: " + p.stderr[-300:]}
     except subprocess.TimeoutExpired:
         result = {"case": name, "level": level, "ok": False, "lab": True, "side": [], "why": "LAB: hung"}
+    for end in ends:
+        end.close()
     if door:
         door.close()
         result["hosts"] = sorted({f"{h}{'' if ok else ' (refused)'}" for h, ok in asked})
@@ -479,7 +488,7 @@ def outside(level, name, a, config):
         kept.parent.mkdir(parents=True, exist_ok=True)
         while kept.exists():  # two runs in one second: the lab broke at once
             kept = kept.with_name(kept.name + "x")
-        shutil.copytree(box, kept, ignore=lambda d, names: [n for n in names if n == "door"])
+        shutil.copytree(box, kept, ignore=lambda d, names: [n for n in names if n in ("door", "site")])
         result["kept"] = kept.name
     shutil.rmtree(box, ignore_errors=True)
     return result
@@ -565,6 +574,11 @@ def last_baseline(level, engine, skip=None):
     return next((s for s in reversed(scores(level)) if s != skip and s.get("baseline") and s["engine"] == engine), None)
 
 
+def cost(r):
+    """Tokens of a run. The larger of the two counts: a model that was stopped never tells its total."""
+    return max(sum((r.get("tokens") or {}).values()), r.get("spent") or 0)
+
+
 def write_score(a, results):
     """One line of the scoreboard, out of runs of the same bench and binaries."""
     kinds = {k: sorted({str(r[k]) for r in results}) for k in ("bench", "dived", "comp", "engine", "level")}
@@ -635,6 +649,11 @@ def main():
     if unknown := [n for n in names if n not in CASES]:
         ap.error(f"unknown case {unknown[0]}; use {', '.join(CASES)}")
     names = [n for n in names if ((CASES[n].script or CASES[n].own_words) if a.level == "A" else CASES[n].say)]
+    names = [n for n in names if CASES[n].site == jail.SITE]  # a case of a site only where its door is open, and there no other
+    if jail.SITE and not names:
+        sys.exit("nothing to run: is BENCH_SITE the one of these cases?")
+    if jail.SITE == "real" and a.level != "B":
+        sys.exit("a script has nothing to do on a real site")
     if not a.hud and (need := [n for n in names if CASES[n].by_hud]):
         print(f"NOT RUN, they need --hud: {', '.join(need)}")
         names = [n for n in names if n not in need]
@@ -648,8 +667,10 @@ def main():
              "machine": os.environ.get("BENCH_MACHINE") or os.uname().nodename}
     for turn in range(a.runs):
         for name in names:
+            if jail.SITE:  # what is left of the round
+                a.tokens = min(a.tokens, a.all_tokens - sum(map(cost, results)))
             r = outside(a.level, name, a, config)
-            if r.get("lab") and not r.get("wrong_program"):  # one more chance for the lab, never for the Dive
+            if r.get("lab") and not r.get("wrong_program") and not jail.SITE:  # one more chance for the lab, never for the Dive
                 r = outside(a.level, name, a, config)
             if NO_PAIR.search(json.dumps([r.get("reply"), r.get("errors"), r.get("why")], ensure_ascii=False)):  # a refusal that was right by chance too
                 r |= {"ok": False, "lab": True, "why": "NOT MEASURED: this daemon does not act on this lume-comp"}
@@ -664,7 +685,7 @@ def main():
                 sys.exit("nothing here can be measured: stopped")
             if r.get("quota"):
                 sys.exit("the model says the quota is short: stopped")
-            if (spent := sum(sum((r.get("tokens") or {}).values()) or r.get("spent") or 0 for r in results)) > a.all_tokens:
+            if (spent := sum(map(cost, results))) >= a.all_tokens:
                 sys.exit(f"{spent} tokens spent: stopped")
     print()
     now, base = summary(results), last_baseline(a.level, a.engine)

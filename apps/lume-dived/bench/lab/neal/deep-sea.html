@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>The Deep Sea</title><script src=/truth.js></script>
+<style>body{margin:0;color:#fff;font:20px sans-serif;height:40000px;background:linear-gradient(#5ae,#013 30%,#000)}#d{position:fixed;top:20px;right:20px;font-size:28px}p{position:absolute;left:30%}</style>
+<h1>The Deep Sea</h1><div id=d>0 meters</div><script>
+for (let i = 1; i < 40; i++) document.body.insertAdjacentHTML('beforeend', `<p style="top:${i * 1000}px">Animal ${i}</p>`);
+let last; onscroll = () => { d.textContent = Math.round(scrollY / 4) + ' meters'; clearTimeout(last); last = setTimeout(() => truth('scroll', {y: Math.round(scrollY)}), 250) };
+</script>

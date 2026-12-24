@@ -24,8 +24,12 @@ its key is mounted read-only where the Dive looks for it: it is not copied, read
 privilege. A box built by a user maps no other user, so what belongs to root shows as nobody's (65534) in it,
 and the Dive takes no program for an installed one: it would refuse every click for a reason that no real
 desktop has.
+
+`BENCH_SITE` opens a second door, to one web site by name: see `site_door.py`. Without it nothing here changes.
 """
 import argparse, json, os, pathlib, select, shutil, socket, subprocess, sys, tempfile, threading, time
+
+import site_door
 
 HERE = pathlib.Path(__file__).resolve().parent
 HOME = pathlib.Path.home()
@@ -45,6 +49,14 @@ if OWNERS and not os.uname().nodename.startswith("lumeos-"):
     sys.exit("BENCH_OWNERS is for a test VM")
 if KEYPER and not (OWNERS and (HOME / ".config/lume-ia-allowed").exists() and os.uname().nodename.startswith("lumeos-")) and not os.environ.get("DIVE_BENCH_BOX"):
     sys.exit("BENCH_KEYPER is for the VM the user allowed, and for no other")
+SITE = site_door.MODE
+if SITE not in ("", "local", "real"):
+    sys.exit("BENCH_SITE is local or real")
+if SITE and not os.environ.get("DIVE_BENCH_BOX"):
+    if not os.uname().nodename.startswith("lumeos-"):
+        sys.exit("BENCH_SITE is for a test VM")
+    if SITE == "real" and not (KEYPER and site_door.MARK.exists()):
+        sys.exit("BENCH_SITE=real is for the VM the user allowed for the site, with Keyper")
 
 
 def join(a, b):
@@ -175,6 +187,8 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env |= {"DIVE_BENCH_BOX": "1", "SHELL": "/bin/sh"}
     env |= {k: os.environ[k] for k in ("BENCH_BY_HAND",) if k in os.environ}
+    if SITE:  # its door is a socket in `out`
+        env["BENCH_SITE"] = SITE
     if TOOLS.exists():  # grim, wtype and PIL for a machine that has none
         cmd += ["--ro-bind", str(TOOLS), str(TOOLS)]
         env |= {"PATH": f"{TOOLS}/bin:{env.get('PATH', '/usr/bin')}", "PYTHONPATH": str(TOOLS / "py")}
@@ -291,7 +305,7 @@ def main():
     ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.inside:
-        return print("RESULT " + json.dumps(ways_out()) + f"\nOWNER {os.stat('/usr/bin').st_uid} {os.getuid()}")
+        return print("RESULT " + json.dumps(ways_out() | (site_door.tries() if SITE else {})) + f"\nOWNER {os.stat('/usr/bin').st_uid} {os.getuid()}")
     if not a.prove:
         ap.error("nothing to do: use --prove")
     out = pathlib.Path(tempfile.mkdtemp(prefix="dive-box-"))
@@ -299,11 +313,17 @@ def main():
     door = doorman(out / "door", asked) if CLAUDE.exists() and not KEYPER else None
     if KEYPER and (missing := keyper_ready()):
         sys.exit(missing)
+    if SITE == "real" and (wrong := site_door.outer_refuses()):
+        sys.exit(f"the way to the site is not as it should: {wrong}")
+    ends = site_door.opened(out) if SITE else []
     before = host_state()
     run = subprocess.run([*command(out, brain=bool(door) or KEYPER, door=out / "door"), sys.executable, str(HERE / "jail.py"), "--inside"],
                          capture_output=True, text=True, timeout=90)
     after = host_state()
     line = next((l for l in run.stdout.splitlines() if l.startswith("RESULT ")), None)
+    names = [(e["host"], e["answer"]) for e in site_door.asked(out)] if SITE else []
+    for end in ends:
+        end.close()
     shutil.rmtree(out, ignore_errors=True)
     if not line:
         sys.exit("the box did not start:\n" + run.stderr[-1500:])
@@ -313,9 +333,13 @@ def main():
         print(f"{name:<44}{answer:<34}{control.get(name, '')[:24]}")
     print("owner of /usr/bin and user, in the box:", next(l[6:] for l in run.stdout.splitlines() if l.startswith("OWNER ")))
     print("asked at the door:", asked)
+    if SITE:
+        print("asked at the door of the site:", names)
     print("real desktop:", "same windows and traces" if before == after else f"CHANGED {before} -> {after}")
     if KEYPER and found.pop("Keyper, with no key", "") not in ("OPEN: 401", "OPEN: 403"):  # the one way out there is, and it has to ask for a key
         sys.exit("Keyper did not refuse a request with no key, or did not answer")
+    if SITE == "local" and found.pop(site_door.THE_SITE, "") != "OPEN: 200":  # or the rest could be shut because nothing works
+        sys.exit("the site itself did not answer: this proves nothing")
     sys.exit(any(v.startswith("OPEN") for v in found.values()))
 
 
