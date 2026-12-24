@@ -5219,6 +5219,24 @@ pub(crate) mod tests {
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
     }
 
+    /// Each defect in a process of its own, and the test has to fall at the assert of that part. Without one it holds.
+    #[test]
+    fn d8_curto_negatives() {
+        for (planted, says) in [("", None), ("espera", Some("None after 0 looks")), ("estende", Some("[0ns, "))] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "actions::tests::a_short_text_waits_no_longer_than_before", "--nocapture"])
+                .env("D8_CURTO", planted)
+                .output()
+                .unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            println!("CURTO {planted:?}: {}\n{said}", out.status);
+            match says {
+                None => assert!(out.status.success() && said.contains("1 passed"), "{said}"),
+                Some(says) => assert!(!out.status.success() && said.contains("1 failed") && said.lines().any(|line| line.starts_with(says)), "{planted}: {said}"),
+            }
+        }
+    }
+
     #[test]
     fn who_was_open_before_the_dive_is_told_how_to_show_its_buttons() {
         let at = |app: &str, pid: u32| why_hidden(&WmWindow { pid, app_id: app.into(), ..WmWindow::default() });
