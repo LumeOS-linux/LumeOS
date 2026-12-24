@@ -1002,6 +1002,31 @@ mod tests {
         drop(cli);
     }
 
+    /// Nothing went out, and the user must not read that it is done.
+    #[tokio::test]
+    async fn by_lines_done_after_a_line_that_was_refused_is_not_the_end() {
+        use lume_dive_core::protocol::DaemonEvent::TurnFinished;
+        let long = format!("type \"{}\"", "a".repeat(2001));
+        let refused: &[&str] = &[&long];
+        let done: &[&str] = &["done \"Pronto.\""];
+        for (name, replies, inputs, fine) in [
+            // it says so again
+            ("lines-undone", vec![refused, done, done], 0, false),
+            // it gives up, and tells why
+            ("lines-gives-up", vec![refused, &["say \"Não consegui.\""]], 0, false),
+            // it finds another way, which counts
+            ("lines-redone", vec![refused, done, &["type \"oi\""], done], 1, true),
+        ] {
+            let (_cli, mind) = writes(name, &replies, false);
+            let (shared, seen, task) = turn_of(name, mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(30), task).await.expect("it ends").unwrap();
+            assert_eq!(sent(&seen).len(), inputs, "{name}");
+            let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, summary } = event { Some((ok, summary)) } else { None }).collect();
+            assert!(ends.len() == 1 && ends[0].0 == fine && (ends[0].1 == "Pronto.") == fine, "{name}: {ends:?}");
+        }
+    }
+
     /// The model is still writing: what it wrote so far is on the screen already, what is held does not stay down, and after a stop
     /// nothing goes out.
     #[tokio::test]
