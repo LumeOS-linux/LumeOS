@@ -5,8 +5,18 @@ package com.lume.connect.remote
  * takes a gesture in pieces ([Piece]): the next piece goes only once the last is [done], and a
  * piece that is not [Piece.last] leaves the finger down where it ended. A touch of the person's
  * own hand cancels it ([cancelled]); then nothing happens until the button comes up.
+ *
+ * After a touch the next one waits [REST_MS]: a button of Android's still shows the last one for
+ * 64 ms, and one that begins meanwhile is lost on it. The end of a touch gets there later than
+ * its start, so two quick clicks come closer together than the mouse made them.
  */
-class Finger(private val send: (Piece) -> Unit) {
+class Finger(
+    /** Milliseconds. */
+    private val clock: () -> Long,
+    /** Does it after so many of them, on the same thread. */
+    private val later: (Long, () -> Unit) -> Unit,
+    private val send: (Piece) -> Unit,
+) {
     /** A straight move in [ms]; [first] puts the finger down at the start. */
     data class Piece(
         val x0: Float, val y0: Float, val x1: Float, val y1: Float,
@@ -22,6 +32,9 @@ class Finger(private val send: (Piece) -> Unit) {
     private var ignoring = false
     /** A press that came and went while the last gesture was still ending: where. */
     private val taps = ArrayDeque<Pair<Float, Float>>()
+    /** What goes up now is a touch, and none begins before [rested]. */
+    private var touching = false
+    private var rested = 0L
     /** Wheel px still to scroll, and where. */
     private var scroll = 0f to 0f
     private var scrolling = false
@@ -35,7 +48,12 @@ class Finger(private val send: (Piece) -> Unit) {
         want = x to y
         pressed = true
         ignoring = false
-        if (down || busy) taps.addLast(want) else pump()
+        if (down || busy) {
+            taps.addLast(want)
+        } else {
+            if (clock() < rested) taps.addLast(want)
+            pump()
+        }
     }
 
     fun release(x: Float, y: Float) {
@@ -62,12 +80,17 @@ class Finger(private val send: (Piece) -> Unit) {
 
     fun done() {
         busy = false
+        if (touching && !down) {
+            touching = false
+            rested = clock() + REST_MS
+        }
         pump()
     }
 
     fun cancelled() {
         busy = false
         down = false
+        touching = false
         scrolling = false
         scroll = 0f to 0f
         taps.clear()
@@ -106,8 +129,14 @@ class Finger(private val send: (Piece) -> Unit) {
             }
             return
         }
+        val wait = rested - clock()
+        if (taps.isNotEmpty() && wait > 0) {
+            later(wait, ::pump)
+            return
+        }
         taps.removeFirstOrNull()?.let {
             at = it
+            touching = true
             // Still held: it goes on as a press. Otherwise it was a tap.
             piece(it, STEP_MS, last = !pressed || taps.isNotEmpty())
             return
@@ -115,6 +144,7 @@ class Finger(private val send: (Piece) -> Unit) {
         if (pressed) {
             if (!ignoring) {
                 at = want
+                touching = true
                 piece(want, STEP_MS, last = false)
             }
         } else if (scroll != 0f to 0f) {
@@ -127,6 +157,7 @@ class Finger(private val send: (Piece) -> Unit) {
     companion object {
         /** One frame at 120 Hz: a drag follows the pointer frame by frame. */
         const val STEP_MS = 8L
+        const val REST_MS = 110L
         const val SCROLL_MS = 60L
         /** Android takes 40 ms without a move for a stop: twice that, whatever the frames add. */
         const val HOLD_MS = 80L
