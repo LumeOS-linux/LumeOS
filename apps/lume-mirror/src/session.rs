@@ -33,6 +33,8 @@ const LAST_WORDS: Duration = Duration::from_millis(200);
 pub enum Event {
     /// It is there.
     Found(Phone),
+    /// And there is a connection to it.
+    Connected(Phone),
     Locked(bool),
     /// The size of its screen, as it is turned.
     Size(u32, u32),
@@ -150,7 +152,7 @@ pub struct Ask {
 pub struct Session {
     shared: Arc<Shared>,
     screen: Screen,
-    /// Told to the shell, from when the phone is found.
+    /// Told to the shell, from when there is a connection.
     shown: Option<Shown>,
 }
 
@@ -185,7 +187,7 @@ impl Session {
         Session { shared, screen, shown: None }
     }
 
-    pub fn found(&mut self, phone: &Phone) {
+    pub fn connected(&mut self, phone: &Phone) {
         self.shown = None;
         self.shown = Shown::of(phone);
     }
@@ -235,6 +237,7 @@ fn run(
         return Err(Trouble::Stopped);
     }
     let link = link::connect(&phone, ask)?;
+    let _ = events.unbounded_send(Event::Connected(phone));
     *shared.hangup.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.hangup);
     if stopped() {
         return Err(Trouble::Stopped);

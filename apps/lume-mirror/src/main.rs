@@ -682,10 +682,14 @@ impl App {
 
     fn session(&mut self, event: session::Event) -> Task<Message> {
         match event {
-            session::Event::Found(phone) => {
+            // One that is only found may not let us in, again and again.
+            session::Event::Connected(phone) => {
                 if let Some(session) = &mut self.session {
-                    session.found(&phone);
+                    session.connected(&phone);
                 }
+                Task::none()
+            }
+            session::Event::Found(phone) => {
                 // The same one by another way is not known to be the same.
                 if self.phone.as_ref() != Some(&phone.way) {
                     self.forget();

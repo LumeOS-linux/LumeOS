@@ -9,10 +9,11 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::json;
 
-use crate::phone::Phone;
+use crate::phone::{Phone, Way};
 
 /// Told until it is dropped.
 #[derive(Debug)]
@@ -32,11 +33,20 @@ impl Shown {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         let mine = |end: &str| dir.join(format!("{}.{end}", std::process::id()));
         let open = |path: &Path| OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path);
-        // One before this one, on its way out, holds it no less for us.
+        // Shared: one before this one may be on its way out. The shell takes it
+        // for no more than a look, and this is the thread of the interface.
         let lock = open(&mine("lock"))?;
-        lock.lock_shared()?;
+        for tries in (0..5).rev() {
+            match lock.try_lock_shared() {
+                Ok(()) => break,
+                Err(e) if tries == 0 => return Err(e.into()),
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        // One with no name goes by its id, which is nobody's to read.
+        let name = if matches!(&phone.way, Way::Connect(id) if *id == phone.name) { "" } else { &phone.name };
         let (file, new) = (mine("json"), mine("new"));
-        open(&new)?.write_all(json!({ "name": phone.name, "way": phone.way.kind() }).to_string().as_bytes())?;
+        open(&new)?.write_all(json!({ "name": name, "way": phone.way.kind() }).to_string().as_bytes())?;
         std::fs::rename(&new, &file)?;
         Ok(Shown { file, _lock: lock })
     }
@@ -51,7 +61,6 @@ impl Drop for Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phone::Way;
 
     #[test]
     fn a_phone_that_shows_is_told_of_until_it_goes_and_never_by_its_serial() {
