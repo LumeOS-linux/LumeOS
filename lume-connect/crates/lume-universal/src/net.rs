@@ -1381,4 +1381,125 @@ pub(crate) mod tests {
         }
         println!("BENCH downs {downs}");
     }
+
+    /// An RFCOMM socket from this address to that one: whichever service there takes the key.
+    async fn dial_radio(from: [u8; 6], to: [u8; 6], key: u8) -> Option<(UnixStream, channel::Keys)> {
+        use std::os::fd::FromRawFd;
+        #[repr(C)]
+        struct Addr {
+            family: libc::sa_family_t,
+            bdaddr: [u8; 6],
+            channel: u8,
+        }
+        for channel in 1..=30 {
+            let sock = tokio::task::spawn_blocking(move || {
+                let addr = |mut bdaddr: [u8; 6], channel| {
+                    bdaddr.reverse();
+                    Addr { family: libc::AF_BLUETOOTH as _, bdaddr, channel }
+                };
+                let (me, there) = (addr(from, 0), addr(to, channel));
+                let len = size_of::<Addr>() as libc::socklen_t;
+                // SAFETY: a new socket, owned at once, and addresses that live across the calls.
+                unsafe {
+                    let fd = libc::socket(libc::AF_BLUETOOTH, libc::SOCK_STREAM, 3);
+                    assert!(fd >= 0, "no RFCOMM here");
+                    let fd = OwnedFd::from_raw_fd(fd);
+                    assert_eq!(libc::bind(fd.as_raw_fd(), (&raw const me).cast(), len), 0);
+                    (libc::connect(fd.as_raw_fd(), (&raw const there).cast(), len) == 0).then_some(fd)
+                }
+            });
+            let Some(fd) = sock.await.unwrap() else { continue };
+            let s = std::os::unix::net::UnixStream::from(fd);
+            s.set_nonblocking(true).unwrap();
+            let mut s = UnixStream::from_std(s).unwrap();
+            let proved = tokio::time::timeout(Duration::from_secs(3), channel::dial(&mut s, &[key; 32], &hello("phone"))).await;
+            println!("BENCH channel {channel} took the call, key good: {}", matches!(proved, Ok(Ok(_))));
+            if let Ok(Ok(keys)) = proved {
+                return Some((s, keys));
+            }
+        }
+        None
+    }
+
+    /// Against a BlueZ with two (virtual) radios already paired with each other, `LUME_BT` being
+    /// `<ours> <the device's>`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "wants BlueZ and two radios"]
+    async fn by_radio() {
+        let both = std::env::var("LUME_BT").unwrap();
+        let two: Vec<[u8; 6]> = both
+            .split(' ')
+            .map(|a| a.split(':').map(|x| u8::from_str_radix(x, 16).unwrap()).collect::<Vec<_>>().try_into().unwrap())
+            .collect();
+        let (ours, theirs) = (two[0], two[1]);
+        let (_peers, prx) = watch::channel(BTreeSet::from(["phone".to_string()]));
+        let (on, on_rx) = watch::channel(false);
+        let (etx, mut events) = mpsc::channel(16);
+        let opts = Options {
+            keys: Some(Ring::new(&[("phone", 7)])),
+            port: std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port(),
+            bind: Some("127.0.0.1".parse().unwrap()),
+            announce: None,
+            tailnet: false,
+            lumed: "/nonexistent".into(),
+            online: Arc::default(),
+        };
+        tokio::spawn(serve(opts, prx, on_rx, etx));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(dial_radio(theirs, ours, 7).await.is_none(), "off, and it answers");
+        on.send(true).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(dial_radio(theirs, ours, 9).await.is_none(), "another key, and it opens");
+        let began = Instant::now();
+        let (s, keys) = dial_radio(theirs, ours, 7).await.expect("on, and it does not answer");
+        println!("BENCH up in {} ms", began.elapsed().as_millis());
+        let Some(Event::Up { by: By::Bluetooth, tx, .. }) = events.recv().await else { panic!() };
+        let mut reader = Reader::new(s, &keys.desktop);
+        tx.send(ToDevice::Enter).await.unwrap();
+        let start = Instant::now();
+        let ms = move || start.elapsed().as_millis() as i32;
+        let hand = tokio::spawn(async move {
+            let (mut at, mut tick) = (0, tokio::time::interval(Duration::from_millis(4)));
+            while at < 3000 {
+                tick.tick().await;
+                let now = ms().min(3000);
+                tx.send(mv(now - at)).await.unwrap();
+                if now / 300 > at / 300 {
+                    tx.send(ToDevice::Text(now.to_string())).await.unwrap();
+                }
+                at = now;
+            }
+            tx
+        });
+        let (mut way, mut old, mut clicks) = (0, Vec::new(), Vec::new());
+        while way < 3000 || clicks.len() < 10 {
+            let m = tokio::time::timeout(Duration::from_secs(3), reader.next()).await.expect("in time").unwrap();
+            match ToDevice::decode(&m) {
+                Some(ToDevice::Text(t)) => clicks.push(ms() - t.parse::<i32>().unwrap()),
+                Some(ToDevice::Move { dx, .. }) => {
+                    way += dx;
+                    old.push(ms() - way);
+                }
+                Some(ToDevice::HidLine { lines, .. }) => {
+                    let v: Value = serde_json::from_str(lines.trim()).unwrap();
+                    let b = |i: usize| v["report"][i].as_u64().unwrap() as u8;
+                    way += i32::from(i16::from_le_bytes([b(1), b(2)]));
+                    old.push(ms() - way);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(way, 3000);
+        for (what, v) in [("old", &mut old), ("click", &mut clicks)] {
+            v.sort_unstable();
+            println!("BENCH radio {what} ms: n {} median {} max {}", v.len(), v[v.len() / 2], v[v.len() - 1]);
+        }
+        let _tx = hand.await.unwrap();
+        // Turned off: the visit ends, and nobody answers any more.
+        on.send(false).unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(3), events.recv()).await, Ok(Some(Event::Down { .. }))));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(dial_radio(theirs, ours, 7).await.is_none(), "turned off, and it answers");
+        println!("BENCH radio all good");
+    }
 }
