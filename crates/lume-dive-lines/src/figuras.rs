@@ -53,6 +53,7 @@ pub fn names() -> &'static [&'static str] {
 }
 
 /// The shapes of the figure called `name`, from behind to the front, standing on the bottom of `at`. `None` for a name that is none here.
+/// Details that are too small are left out, but never the largest shape: at least one comes, and whoever draws tells if it is too small.
 pub fn figure(name: &str, at: Rect, color: Color, other: Option<Color>) -> Option<Vec<Shape>> {
     let figure = find(name)?;
     let mut at = at;
@@ -66,26 +67,36 @@ pub fn figure(name: &str, at: Rect, color: Color, other: Option<Color>) -> Optio
         Tone::Of { second: false, darker } => shaded(color, darker),
         Tone::Of { second: true, darker } => shaded(other.unwrap_or(figure.other), darker),
     };
-    let shapes = figure.shapes.iter().filter_map(|drawn| {
+    let shapes = figure.shapes.iter().map(|drawn| {
         let fill = tone(drawn.fill);
         let line = drawn.line.map_or(if is_pale(fill) { Color::new(Hue::Gray, 5) } else { fill }, tone);
         let paint = Paint { fill, line };
-        Some(match &drawn.kind {
+        let placed = |points: &[Point]| points.iter().map(|&point| place(point)).collect::<Vec<_>>();
+        match &drawn.kind {
             Kind::Oval([x, y, w, h]) => {
-                let ((x, y), (w, h)) = (place((*x, *y)), (w * at.w / 100.0, h * at.h / 100.0));
-                (w.max(h) >= DOT).then_some(Shape::Ellipse { at: Rect { x, y, w, h }, paint })?
+                let (x, y) = place((*x, *y));
+                let (w, h) = (w * at.w / 100.0, h * at.h / 100.0);
+                (w.max(h), Shape::Ellipse { at: Rect { x, y, w, h }, paint })
             }
-            Kind::Closed(points) => Shape::Polygon { points: seen(points, place)?, paint },
-            Kind::Open { points, smooth } => Shape::Line { points: seen(points, place)?, color: fill, smooth: *smooth },
-        })
+            Kind::Closed(points) => {
+                let points = placed(points);
+                (extent(&points), Shape::Polygon { points, paint })
+            }
+            Kind::Open { points, smooth } => {
+                let points = placed(points);
+                (extent(&points), Shape::Line { points, color: fill, smooth: *smooth })
+            }
+        }
     });
-    Some(shapes.collect())
+    let shapes: Vec<(f64, Shape)> = shapes.collect();
+    let least = shapes.iter().map(|shape| shape.0).fold(0.0, f64::max).min(DOT);
+    Some(shapes.into_iter().filter(|shape| shape.0 >= least).map(|shape| shape.1).collect())
 }
 
-fn seen(points: &[Point], place: impl Fn(Point) -> Point) -> Option<Vec<Point>> {
-    let points: Vec<Point> = points.iter().map(|&point| place(point)).collect();
+/// How far the points go, across or down.
+fn extent(points: &[Point]) -> f64 {
     let far = |of: fn(&Point) -> f64| points.iter().map(of).fold(f64::MIN, f64::max) - points.iter().map(of).fold(f64::MAX, f64::min);
-    (far(|point| point.0).max(far(|point| point.1)) >= DOT).then_some(points)
+    far(|point| point.0).max(far(|point| point.1))
 }
 
 fn find(name: &str) -> Option<&'static Figure> {
@@ -364,6 +375,12 @@ mod tests {
     #[test]
     fn a_small_figure_goes_without_its_dots() {
         assert!(drawn("gato", 20.0, 20.0).len() < drawn("gato", 200.0, 200.0).len());
+        // But never without anything: an empty figure would look like one that was drawn.
+        for name in names() {
+            for (w, h) in [(5.0, 5.0), (1.0, 1.0), (300.0, 1.0), (1.0, 300.0)] {
+                assert!(!drawn(name, w, h).is_empty(), "{name} in {w} by {h}");
+            }
+        }
     }
 
     #[test]
@@ -422,10 +439,13 @@ mod tests {
             }
         }
         println!("SVG </svg>");
-        for name in names() {
-            let shapes = drawn(name, 200.0, 200.0);
-            let (corners, points, long) = cost(&shapes);
-            println!("COST {name} {} {points} {corners} {long:.0}", shapes.len());
+        for figure in FIGURES.iter() {
+            let boxes: &[(f64, f64)] = if figure.stretches { &[(200.0, 200.0), (800.0, 150.0), (150.0, 400.0)] } else { &[(200.0, 200.0)] };
+            for &(w, h) in boxes {
+                let shapes = drawn(figure.names[0], w, h);
+                let (corners, points, long) = cost(&shapes);
+                println!("COST {} {w}x{h} {} {points} {corners} {long:.0}", figure.names[0], shapes.len());
+            }
         }
     }
 }
