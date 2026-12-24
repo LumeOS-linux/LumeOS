@@ -1151,7 +1151,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
             Ok(())
         }
-        Act::Say { .. } | Act::Note { .. } | Act::Done { .. } => Ok(()),
+        Act::Say { .. } | Act::Note { .. } | Act::Done { .. } | Act::Find { .. } => Ok(()),
     }
 }
 
