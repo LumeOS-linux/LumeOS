@@ -3590,6 +3590,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 if why == crate::lumeos_apps::NAME_IT {
                     shared.lock().await.name_asked.ask(Instant::now());
                 }
+                if why == crate::lumeos_apps::ANOTHER_FILE {
+                    return Err(format!("{why} «{}»", front.title.trim_start_matches('\u{2022}').trim()));
+                }
                 Err(why.into())
             }
             Verdict::Ask(kind) if meant.acts_to_type(Some(kind), false) => Err(NOT_TO_TYPE.into()),
@@ -8096,10 +8099,15 @@ pub(crate) mod tests {
 
                 // The question of the editor about what is not saved, whose buttons nobody sees.
                 let mut editor = open("lume-edit", "\u{2022} notas.txt", "").await;
-                for (asked, goes) in [("fecha a aba", false), ("fecha a ata.md sem salvar", false), ("fecha a aba, mas não fecha sem salvar", false), ("fecha a aba sem salvar", true)] {
+                const THROWS: &str = "throws away what is not saved";
+                for (asked, goes, reason) in [
+                    ("fecha a aba", false, THROWS), ("fecha a ata.md sem salvar", false, crate::lumeos_apps::NOT_OPEN), ("fecha a aba, mas não fecha sem salvar", false, THROWS), ("fecha a aba sem salvar", true, THROWS),
+                ] {
                     {
                         let mut st = shared.lock().await;
                         (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                        // Nothing of the request before: it named another file.
+                        st.typed.stopped();
                         st.heard(asked);
                     }
                     let before = sent();
@@ -8109,7 +8117,7 @@ pub(crate) mod tests {
                     }
                     let error = run_at(&shared, &[says_at(1, "Discard")]).await.error;
                     assert_eq!((error.is_none(), sent()), (goes, before + usize::from(goes)), "{asked}: {error:?}");
-                    assert!(error.is_none_or(|why| why.contains("throws away what is not saved")), "{asked}");
+                    assert!(error.is_none_or(|why| why.contains(reason)), "{asked}");
                 }
                 let _ = (editor.kill(), editor.wait());
 
