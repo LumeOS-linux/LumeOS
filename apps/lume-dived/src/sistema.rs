@@ -347,9 +347,10 @@ impl Hands<'_> {
 
     /// The windows that `said` is about, at least one, and what to call them.
     async fn meant(self, said: &str) -> Result<(WmState, Vec<WmWindow>), String> {
-        let wm = self.windows().await?;
+        let apps = all_apps().await;
+        let wm = called(self.windows().await?, &apps);
         let front = in_front(&wm).map(|w| w.id.clone());
-        let found = windows_of(&wm, front.as_deref(), said, &all_apps().await);
+        let found = windows_of(&wm, front.as_deref(), said, &apps);
         if !found.is_empty() {
             return Ok((wm, found));
         }
@@ -380,9 +381,11 @@ impl Hands<'_> {
         for window in &found {
             self.send(WmAction::CloseWindow { id: window.id.clone() }).await?;
         }
+        let is_there = |wm: &WmState, closed: &WmWindow| wm.windows.iter().any(|w| w.id == closed.id);
         let gone = |wm: &WmState| !wm.windows.iter().any(|w| found.iter().any(|closed| closed.id == w.id));
         let all = self.until(WINDOW_WITHIN, gone).await?;
-        let left: Vec<String> = if all { Vec::new() } else { self.windows().await?.windows.iter().filter(|w| found.iter().any(|closed| closed.id == w.id)).map(title_of).collect() };
+        let now = self.windows().await?;
+        let left: Vec<String> = found.iter().filter(|closed| !all && is_there(&now, closed)).map(title_of).collect();
         if !left.is_empty() {
             return Err(format!("pedi para fechar, mas ainda está aberta, talvez perguntando se salva: {}", left.join("; ")));
         }
@@ -482,7 +485,7 @@ impl Hands<'_> {
         let also = if also.is_empty() { String::new() } else { format!(". Parecidos: {}", also.join("; ")) };
         let is_new = |wm: &WmState| wm.windows.iter().any(|w| !before.contains(&w.id) && !is_the_dive(w));
         if self.until(WINDOW_WITHIN, is_new).await? {
-            let new = self.windows().await?.windows.iter().find(|w| !before.contains(&w.id) && !is_the_dive(w)).map(title_of).unwrap_or_default();
+            let new = called(self.windows().await?, &all_apps().await).windows.iter().find(|w| !before.contains(&w.id) && !is_the_dive(w)).map(title_of).unwrap_or_default();
             return Ok(format!("abriu {name}; janela nova: «{new}»{also}"));
         }
         // It may go on in a window that it had already.
@@ -653,6 +656,16 @@ fn title_of(w: &WmWindow) -> String {
     title.trim().chars().take(80).collect()
 }
 
+/// The windows with a name that people know, "Calculator" and not "org.lumeos.Calc", where they have no title.
+fn called(mut wm: WmState, apps: &[App]) -> WmState {
+    for w in wm.windows.iter_mut().filter(|w| w.title.trim().is_empty()) {
+        if let Some(app) = apps.iter().find(|app| app.is_of(w)) {
+            w.title.clone_from(&app.name);
+        }
+    }
+    wm
+}
+
 /// The windows of the Dive itself: it does not close the place where the user talks to it.
 fn is_the_dive(w: &WmWindow) -> bool {
     let id = w.app_id.to_lowercase();
@@ -715,7 +728,19 @@ fn windows_of(wm: &WmState, front: Option<&str>, said: &str, apps: &[App]) -> Ve
     if !by_id.is_empty() {
         return by_id;
     }
+    // What the list of the windows shows, and the answers of the Dive too: whoever gets a name from there may use it.
+    let same = said.trim().to_lowercase();
+    let by_program = these(&|w| w.app_id.to_lowercase() == same);
+    if !by_program.is_empty() {
+        return by_program;
+    }
     let plain = spoken(said);
+    // "Loja - Mozilla Firefox" is that one, and "Telegram" is all of them, whatever the title of one is.
+    let is_an_app = apps.iter().any(|app| app.fits(&plain) >= SAME_PROGRAM);
+    let by_title = these(&|w| !is_an_app && title_of(w).to_lowercase() == same);
+    if !by_title.is_empty() {
+        return by_title;
+    }
     if matches!(plain.as_str(), "todas" | "todos" | "tudo" | "todas janelas") {
         return these(&|_| true);
     }
@@ -730,8 +755,7 @@ fn windows_of(wm: &WmState, front: Option<&str>, said: &str, apps: &[App]) -> Ve
 fn windows_of_app(wm: &WmState, plain: &str, apps: &[App]) -> Vec<WmWindow> {
     let all = || wm.windows.iter().filter(|w| !is_the_dive(w));
     let of_app = |w: &WmWindow| {
-        let id = w.app_id.to_lowercase();
-        let known = apps.iter().filter(|app| app.id == id || app.class == id).map(|app| app.fits(plain)).max();
+        let known = apps.iter().filter(|app| app.is_of(w)).map(|app| app.fits(plain)).max();
         known.unwrap_or(0).max(if normalize_pt(&w.app_id).split(' ').any(|word| word == plain) { SAME_PROGRAM } else { 0 })
     };
     let most = all().map(of_app).max().unwrap_or(0);
@@ -782,6 +806,11 @@ struct App {
 }
 
 impl App {
+    fn is_of(&self, w: &WmWindow) -> bool {
+        let id = w.app_id.to_lowercase();
+        !id.is_empty() && (self.id == id || self.class == id)
+    }
+
     /// How well `said`, as [`spoken`] gives it, names this app. 0: not at all.
     fn fits(&self, said: &str) -> u32 {
         let joined = said.replace(' ', "");
@@ -791,7 +820,7 @@ impl App {
         match () {
             () if joined.is_empty() => 0,
             () if self.names.iter().any(|name| name == said) => 100,
-            () if program == joined || last == joined => SAME_PROGRAM,
+            () if program == joined || last == joined || [&self.id, &self.class].iter().any(|id| !id.is_empty() && spoken(id) == said) => SAME_PROGRAM,
             () if self.kinds.iter().any(|kind| kind == said) => 85,
             () if self.names.iter().any(|name| has_words(name, said)) => 80,
             () if self.names.iter().any(|name| name.len() > 3 && has_words(said, name)) => IN_THE_NAME,
@@ -1367,5 +1396,46 @@ mod tests {
         }
         assert!(output_of(&two, &window, "LG").unwrap_err().contains("Há: eDP-1 (BOE); HDMI-A-1 (Samsung)"));
         assert!(output_of(&wm(&[("eDP-1", ""), ("DP-1", ""), ("DP-2", "")]), &window, "outro").is_err(), "which of the two?");
+    }
+
+    const CALCULATOR: &str = "[Desktop Entry]\nType=Application\nName=Calculator\nExec=lume-calc\nStartupWMClass=org.lumeos.Calc\n";
+
+    /// Whatever name the Dive shows for a window, or the model finds in its list, is one that every act takes.
+    #[tokio::test]
+    async fn a_name_that_was_told_can_be_used() {
+        let dir = system("told", &[]);
+        std::fs::write(dir.join("apps/lume-calc.desktop"), CALCULATOR).unwrap();
+        let calc = |focused: bool, workspace_id: i32| WmWindow { workspace_id, ..titled("2", "org.lumeos.Calc", "", focused) };
+        let other = |focused: bool| titled("1", "firefox", "Loja", focused);
+        let before = || showing(vec![other(true), calc(false, 1)]);
+        for (n, target) in ["org.lumeos.Calc", "ORG.LUMEOS.CALC", "Calculator", "a calculadora"].into_iter().enumerate() {
+            for (act, after, says) in [
+                (&["focar", target][..], showing(vec![other(false), calc(true, 1)]), "«Calculator» agora está em frente"),
+                (&["mover", target, "2"], showing(vec![other(true), calc(false, 2)]), "«Calculator» agora está no espaço 2"),
+                (&["fechar", target], showing(vec![other(true)]), "fechou: Calculator"),
+            ] {
+                let mut states = vec![before(); 4];
+                states.push(after);
+                let (sock, seen) = fake_comp_showing(&format!("sistema-told-{n}-{}", act[0]), "ok", states);
+                assert_eq!(now(&acting(&sock), act).await, Ok(says.into()), "{act:?}");
+                let ids: Vec<Value> = seen.lock().unwrap().iter().filter(|op| op["op"] == "action").map(|op| op["action"]["id"].clone()).collect();
+                assert_eq!(ids, ["2"], "{act:?}");
+            }
+        }
+        // Each name in the list of what is open.
+        let wm = called(
+            showing(vec![calc(false, 1), other(true), titled("3", "org.app.X", "", false), titled("4", "org.app.X", "", false), titled("5", "firefox", "Notas — Mozilla Firefox", false), titled("6", "x", "●", false)]).unwrap(),
+            &all_apps().await,
+        );
+        let apps = [app("firefox", "Firefox", "firefox"), app_in("lume-calc".into(), CALCULATOR, &|_| true).unwrap()];
+        for w in &wm.windows {
+            for name in [title_of(w), w.app_id.clone(), w.id.clone()] {
+                assert!(windows_of(&wm, Some("1"), &name, &apps).iter().any(|found| found.id == w.id), "{name}");
+            }
+        }
+        let ids = |said: &str| windows_of(&wm, Some("1"), said, &apps).into_iter().map(|w| w.id).collect::<Vec<_>>();
+        assert_eq!((ids("Notas — Mozilla Firefox"), ids("firefox"), ids("org.app.X")), (vec!["5".to_string()], vec!["1".into(), "5".into()], vec!["3".into(), "4".into()]));
+        // And to open it again by that name.
+        assert_eq!(best("org.lumeos.Calc", all_apps().await).unwrap()[0].name, "Calculator");
     }
 }
