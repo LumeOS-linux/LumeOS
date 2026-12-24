@@ -596,6 +596,9 @@ async fn talk(
                         next_ping = heard;
                     }
                     ToDevice::Leave => {
+                        if let Some((motion, _)) = &mut motion {
+                            debug!(peer, ms = motion.slowest(Instant::now()).as_millis(), waiting = motion.waiting(), "slowest step of the visit");
+                        }
                         visit = None;
                         next_ping = Instant::now() + idle_ping(resting);
                     }

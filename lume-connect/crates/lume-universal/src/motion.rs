@@ -43,9 +43,10 @@ const AGAIN_STEP: Duration = Duration::from_millis(20);
 const DEAF: Duration = Duration::from_millis(500);
 /// What the first motion after a stop took.
 const START: Duration = Duration::from_millis(4);
-/// Steps in a datagram, and the longest of them that goes there.
+/// Steps in a datagram, and the longest of them that goes there: making a keyboard is one, and
+/// all that follows would wait for the channel to have it there.
 const STEPS: usize = 6;
-const STEP_MAX: usize = 180;
+const STEP_MAX: usize = 1000;
 /// What fits one packet everywhere, a VPN included.
 pub const MAX_DATAGRAM: usize = 1200;
 
@@ -128,7 +129,9 @@ pub struct Motion {
     way: (f64, f64),
     step: u32,
     /// Not heard of yet, oldest first; none where it is too long for here.
-    waiting: VecDeque<(u32, Option<Vec<u8>>)>,
+    waiting: VecDeque<(u32, Option<Vec<u8>>, Instant)>,
+    /// The longest one took to be heard of, since [`Self::slowest`] was asked.
+    slowest: Duration,
     visit: bool,
     dirty: bool,
     /// Datagrams since there was anything new.
@@ -160,6 +163,7 @@ impl Motion {
             way: (0.0, 0.0),
             step: 0,
             waiting: VecDeque::new(),
+            slowest: Duration::ZERO,
             visit: false,
             dirty: false,
             same: 0,
@@ -229,7 +233,7 @@ impl Motion {
             }
             _ => {}
         }
-        self.waiting.push_back((self.step, (o.len() <= STEP_MAX).then(|| o[1..].to_vec())));
+        self.waiting.push_back((self.step, (o.len() <= STEP_MAX).then(|| o[1..].to_vec()), now));
         self.dirty = true;
         Some(o)
     }
@@ -270,7 +274,7 @@ impl Motion {
         let count = o.len();
         o.push(0);
         // Only what follows the last one it has: past one that is not here it could take none.
-        for (_, step) in &self.waiting {
+        for (_, step, _) in &self.waiting {
             let Some(step) = step else { break };
             if usize::from(o[count]) == STEPS || o.len() + 2 + step.len() + TAG_LEN > MAX_DATAGRAM {
                 break;
@@ -300,6 +304,12 @@ impl Motion {
         Ok((o, by_channel))
     }
 
+    /// How long a step (a button, a key) took at most to be heard of; one that still waits too.
+    pub fn slowest(&mut self, now: Instant) -> Duration {
+        let waits = self.waiting.front().map_or(Duration::ZERO, |(_, _, t)| now.saturating_duration_since(*t));
+        std::mem::take(&mut self.slowest).max(waits)
+    }
+
     /// Steps not heard of yet.
     pub fn waiting(&self) -> usize {
         self.waiting.len()
@@ -322,7 +332,10 @@ impl Motion {
         let (step, of) = (u32::from_le_bytes(p.get(..4)?.try_into().ok()?), u64::from_be_bytes(p.get(4..12)?.try_into().ok()?));
         self.heard_n = n;
         self.heard = Some(now);
-        while self.waiting.front().is_some_and(|(s, _)| step.wrapping_sub(*s) < 1 << 31) {
+        while let Some((s, _, since)) = self.waiting.front()
+            && step.wrapping_sub(*s) < 1 << 31
+        {
+            self.slowest = self.slowest.max(now.saturating_duration_since(*since));
             self.waiting.pop_front();
         }
         let took = self.asked.iter().position(|(a, _)| *a == of).map(|i| {
@@ -462,7 +475,7 @@ pub(crate) mod tests {
         // The datagrams lost: motion after the press waits for it.
         let (mut pc, mut app) = (Motion::new(&k, 34, now), Taker::new(&k));
         pc.take(mv(0, 100, 0), now);
-        let long = ToDevice::HidOpen { which: Which::Mouse, lines: "x".repeat(600) };
+        let long = ToDevice::HidOpen { which: Which::Mouse, lines: "x".repeat(1000) };
         let open = pc.take(long, now).unwrap();
         pc.take(press(1), now);
         pc.take(mv(1, 7, 0), now + STOPPED_GAP);

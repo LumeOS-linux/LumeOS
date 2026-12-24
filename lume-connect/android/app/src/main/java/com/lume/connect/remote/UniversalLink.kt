@@ -411,7 +411,9 @@ class UniversalLink(
 
         private fun open(m: FromDesktop.HidOpen) {
             shut(m.which)
+            val t0 = SystemClock.elapsedRealtime()
             val pipe = shizuku.openHid()
+            Log.i(TAG, "${m.which} made in ${SystemClock.elapsedRealtime() - t0} ms")
             if (pipe == null) {
                 lost(m.which)
                 return
