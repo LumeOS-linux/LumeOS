@@ -65,6 +65,7 @@ use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
 use crate::brake::{Action, Brake, HeldLease, Loan};
+use crate::confirm::{self, ASKING, Try, Yes};
 use crate::peer::Peer;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
 use crate::proof::{self, Act, ActId, Fate, Kind, Proof};
@@ -153,6 +154,8 @@ pub(crate) struct SharedState {
     pub(crate) asked: String,
     /// The window in front when they asked: the one that "a janela" is.
     pub(crate) asked_in: Option<String>,
+    /// Every window that was there then: what "sem salvar" was said of.
+    pub(crate) asked_among: Vec<crate::risk::Was>,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -210,6 +213,8 @@ pub(crate) struct SharedState {
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
     pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
+    /// The question the user has to answer on the HUD before an action (`confirm.rs`).
+    pub(crate) confirm: crate::confirm::Desk,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
     pub(crate) before_action: Option<(Arc<Scene>, Instant)>,
@@ -280,9 +285,22 @@ pub(crate) struct SharedState {
 
 impl SharedState {
     /// The user said something, with this window in front.
-    fn heard(&mut self, text: &str) {
+    pub(crate) fn heard(&mut self, text: &str) {
         self.asked = text.into();
+        self.asked_here();
+    }
+
+    /// Whether the user said that what this window has not saved may go.
+    pub(crate) fn lets_go(&self, window: &lume_wm::WmWindow) -> bool {
+        let thrown = self.turn_guard.told.iter().any(|told| [crate::actions::THROWN, crate::actions::CLOSED].contains(&told.as_str()));
+        crate::risk::lets_this_go(&crate::risk::Around { app_id: &window.app_id, title: &window.title, asked: &self.asked, then: &self.asked_among, thrown, ..Default::default() })
+    }
+
+    /// What was asked for is about the windows of now.
+    pub(crate) fn asked_here(&mut self) {
         self.asked_in = in_front(&self.wm_state).map(|w| w.id.clone());
+        let front = self.asked_in.as_deref();
+        self.asked_among = self.wm_state.windows.iter().map(|w| crate::risk::Was { app_id: w.app_id.clone(), title: w.title.clone(), in_front: front == Some(w.id.as_str()) }).collect();
     }
 
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
@@ -329,6 +347,7 @@ impl SharedState {
             told_times: Vec::new(),
             asked: String::new(),
             asked_in: None,
+            asked_among: Vec::new(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -363,6 +382,7 @@ impl SharedState {
             unsettled: None,
             given: None,
             agent_guard: TurnGuard::for_agent(),
+            confirm: crate::confirm::Desk::default(),
             agent_guard_at: Instant::now(),
             before_action: None,
             halt: Halt::default(),
@@ -411,6 +431,10 @@ impl SharedState {
     }
 
     pub(crate) fn push_overlays(&mut self, incoming: Vec<OverlayItem>) {
+        // A label over the question could say something else than the question.
+        if self.confirm.is_open() {
+            return;
+        }
         let now = Instant::now();
         for item in incoming {
             let ttl = Duration::from_millis(item.ttl_ms().clamp(500, 60_000));
@@ -427,7 +451,7 @@ impl SharedState {
         self.overlay_wake.notify_one();
     }
 
-    fn clear_overlays(&mut self) {
+    pub(crate) fn clear_overlays(&mut self) {
         if !self.overlays.is_empty() {
             self.overlays.clear();
             self.broadcast_overlays();
@@ -993,6 +1017,7 @@ impl SharedState {
 
     fn halt_motion(&self) {
         self.halt.fetch_add(1, Ordering::AcqRel);
+        self.confirm.stop(&self.events_tx);
     }
 
     /// What Dive may do now: what the HUD says, or less when the turn asked for less.
@@ -1042,7 +1067,7 @@ impl SharedState {
         }
     }
 
-    fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
+    pub(crate) fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
         self.halt_motion();
         self.stops += 1;
         if let Some(cancel) = self.active_cancel.take() {
@@ -1269,6 +1294,7 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         st.turn_guard.way_is_free();
         st.agent_guard.way_is_free();
     }
+    st.confirm.sees(&wm);
     st.wm_state = wm;
     st.windows_news += 1;
 }
@@ -1879,7 +1905,7 @@ const BROKE_OFF: &str = "Parei: a tarefa falhou no meio.";
 
 /// The compositor ended a lease. The user taking the controls back (Esc twice, the lock screen) stops
 /// whatever runs. The other reasons are bookkeeping, unless it is the lease the daemon holds now.
-fn on_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason, turn: Option<u64>) {
+pub(crate) fn on_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason, turn: Option<u64>) {
     // In the state, or with the task that uses it now.
     let ours = st.lease.as_ref().is_some_and(|l| l.lease_id() == lease_id) || st.lent() == Some(lease_id);
     if ours {
@@ -2078,14 +2104,14 @@ fn spawn_overlay_sweeper(shared: Arc<Mutex<SharedState>>) {
 }
 
 /// The process on the other end, if it is the user's, and for a model the turn it acts in.
-fn same_uid_peer(stream: &UnixStream) -> Option<(Peer, Option<u64>)> {
+fn same_uid_peer(stream: &UnixStream) -> Option<(Peer, Option<u64>, Option<i32>)> {
     let cred = stream.peer_cred().ok()?;
     if cred.uid() != current_uid() {
         return None;
     }
     let peer = Peer::of(cred.pid());
     let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok()).filter(|_| peer == Peer::Model);
-    Some((peer, pid.and_then(crate::peer::turn_of)))
+    Some((peer, pid.and_then(crate::peer::turn_of), cred.pid()))
 }
 
 pub(crate) fn current_uid() -> u32 {
@@ -2123,6 +2149,7 @@ fn takes_controls(req: &ClientRequest) -> bool {
         | R::Stop
         | R::OverlayAdd { .. }
         | R::OverlayClear
+        | R::Answer { .. }
         | R::McpContext { .. } => false,
     }
 }
@@ -2178,7 +2205,7 @@ async fn while_connected(
 }
 
 async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> io::Result<()> {
-    let Some((peer, turn)) = same_uid_peer(&stream) else {
+    let Some((peer, turn, pid)) = same_uid_peer(&stream) else {
         log::warn!("Rejected lume-dive IPC client with mismatched UID");
         return Ok(());
     };
@@ -2228,6 +2255,13 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             continue;
         }
 
+        if let ClientRequest::Answer { id, go } = req {
+            let desk = { shared.lock().await.confirm.clone() };
+            let reply = desk.answer(pid, id, go).map_or_else(DaemonReply::err, |()| DaemonReply::ok());
+            send_reply(&mut write_half, &reply).await?;
+            continue;
+        }
+
         if peer.lets_programs_act(&req) {
             shared.lock().await.shut_outside(false);
         }
@@ -2252,6 +2286,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
         };
 
         if matches!(req, ClientRequest::Subscribe) {
+            let hud = peer == Peer::Hud;
             // Stream live DaemonEvents until client disconnects.
             let (mut rx, initial_status, initial_config, initial_overlays, hud_visible) = {
                 let st = shared.lock().await;
@@ -2275,9 +2310,26 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             )
             .await?;
 
+            // Only a HUD that shows its events may answer a question, and only while it does.
+            let _seat = match pid.filter(|_| hud) {
+                Some(pid) => Some(shared.lock().await.confirm.seat(pid)),
+                None => None,
+            };
+
             loop {
-                match rx.recv().await {
+                let next = tokio::select! {
+                    ev = rx.recv() => ev,
+                    said = lines.next_line(), if hud => match said {
+                        Ok(Some(_)) => continue,
+                        _ => return Ok(()),
+                    },
+                };
+                match next {
                     Ok(ev) => {
+                        let ev = match ev {
+                            DaemonEvent::Asked { question } if !hud => DaemonEvent::Asked { question: question.for_others() },
+                            ev => ev,
+                        };
                         if send_event(&mut write_half, &ev).await.is_err() {
                             return Ok(());
                         }
@@ -2343,6 +2395,7 @@ fn begins_work(req: &ClientRequest, st: &SharedState) -> bool {
         | ClientRequest::OverlayAdd { .. }
         | ClientRequest::OverlayClear
         | ClientRequest::McpContext { .. }
+        | ClientRequest::Answer { .. }
         | ClientRequest::McpCapture { .. } => false,
     }
 }
@@ -2457,6 +2510,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
     }
     match req {
         ClientRequest::Subscribe => DaemonReply::ok(),
+        // Taken in `handle_client`, which knows the process that answers.
+        ClientRequest::Answer { .. } => DaemonReply::err(crate::peer::ONLY_THE_USER),
         ClientRequest::GetStatus => {
             let st = shared.lock().await;
             DaemonReply::ok_status(st.status.clone())
@@ -2587,6 +2642,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         ClientRequest::HudHide => {
             let mut st = shared.lock().await;
             st.hud_visible = false;
+            st.confirm.stop(&st.events_tx);
             let _ = st
                 .events_tx
                 .send(DaemonEvent::HudVisibility { visible: false });
@@ -2772,7 +2828,7 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
-    match window_action(shared, epoch, &comp, Action::Window(&action)).await {
+    match window_action(shared, epoch, &comp, &action, false).await {
         Ok(()) => {
             // The model chose this one, so what it does next is for it.
             if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
@@ -2785,33 +2841,68 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
 }
 
 /// Sends `action` for the task of `epoch`.
-async fn window_action(
+pub(crate) async fn window_action(
     shared: &Arc<Mutex<SharedState>>,
     epoch: u64,
     comp: &LumeCompBackend,
-    action: Action<'_>,
+    action: &lume_wm::WmAction,
+    by_user: bool,
 ) -> Result<(), String> {
-    let marks = times::mine(shared).await;
+    let marks = &times::mine(shared).await;
     let _time = marks.part(Part::Hands);
-    let (asked, by_user) = match &action {
-        Action::Window(asked) => (*asked, false),
-        Action::Shortcut(asked) => (*asked, true),
-        Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Open | Action::Element { .. } => {
-            return Err("not a window action".into());
-        }
-    };
+    in_task(epoch, confirm::until_done(shared, |yes| window_once(shared, comp, action, by_user, marks, yes))).await
+}
+
+async fn window_once(
+    shared: &Arc<Mutex<SharedState>>,
+    comp: &LumeCompBackend,
+    action: &lume_wm::WmAction,
+    by_user: bool,
+    marks: &times::Marks,
+    yes: Option<Yes>,
+) -> Result<Try<()>, String> {
+    if yes.is_some() {
+        refresh_windows(shared).await;
+    }
+    // Off, stopped or with a question open there is nothing to ask.
+    Brake::admit(shared, &Action::Lease).await?;
+    let asks = confirm::closing(&*shared.lock().await, action, by_user)?;
+    if let Some(subject) = asks.filter(|subject| !yes.as_ref().is_some_and(|yes| yes.covers(subject))) {
+        // Nothing was done, so nothing of it counts as an act.
+        return Ok(Try::Asks(subject));
+    }
+    let yes = yes.as_ref();
+    let before = shared.lock().await.last_act();
     if by_user {
-        // It is for the window the user named or had in front, and only for that one, wherever they go meanwhile.
+        // It is for the window the user named or had in front, and only for that one, wherever they go meanwhile. Only
+        // now: while they read, its time would run out.
         shared.lock().await.acts(Brings::Any);
     }
-    let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
+    let now = if by_user { Action::Shortcut(action, yes) } else { Action::Window(action, yes) };
+    let admitted = match Brake::admit(shared, &now).await {
+        Ok(admitted) => admitted,
+        Err(why) => {
+            // What did not go out is no act.
+            shared.lock().await.did_not_act(before);
+            return Err(why);
+        }
+    };
     admitted.brake.check()?;
-    shared.lock().await.went_out();
+    {
+        let mut st = shared.lock().await;
+        st.went_out();
+        if let lume_wm::WmAction::CloseWindow { id } = action
+            && yes.is_none()
+            && st.wm_state.windows.iter().any(|w| w.id == *id && confirm::has_unsaved(w))
+        {
+            st.turn_guard.told.push(crate::actions::CLOSED.into());
+        }
+    }
     delivered();
     let sent_at = Instant::now();
-    admitted.brake.window(comp, asked.clone()).await?;
+    admitted.brake.window(comp, action.clone()).await?;
     marks.acted(sent_at);
-    Ok(())
+    Ok(Try::Done(()))
 }
 
 /// Starts an app in a systemd scope of its own. As a plain child it would live in the daemon's
@@ -2878,7 +2969,7 @@ async fn execute_mcp_open(
         Ok(cmd) => cmd,
         Err(err) => return DaemonReply::err(err),
     };
-    let brake = match in_task(epoch, Brake::admit(shared, &Action::Open)).await {
+    let brake = match in_task(epoch, Brake::admit(shared, &Action::Open(None, None))).await {
         Ok(admitted) => admitted.brake,
         Err(why) => return DaemonReply::err(why),
     };
@@ -3495,8 +3586,9 @@ pub(crate) async fn start_prompt_turn(
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
     let entered = Instant::now();
-    let (turn, stops) = {
+    let (turn, stops, was_asked) = {
         let mut st = shared.lock().await;
+        let was_asked = st.confirm.is_open();
         // The one before, when it did not end.
         tell_times(&mut st, End::Replaced);
         let engine = st.config.engine.answering().0;
@@ -3528,10 +3620,11 @@ pub(crate) async fn start_prompt_turn(
         st.unsure_text = false;
         st.asked = prompt.clone();
         st.asked_in = None;
+        st.asked_among.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, st.stops)
+        (st.turns, st.stops, was_asked)
     };
     open_comp_turn(shared, turn).await;
     {
@@ -3544,7 +3637,17 @@ pub(crate) async fn start_prompt_turn(
     }
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
-        let focus_read = refresh_windows(shared).await;
+        let mut focus_read = refresh_windows(shared).await;
+        // It was typed in the field of a question. The HUD lets go of the keyboard, and the window that had it takes
+        // a moment to be in front again.
+        for _ in 0..6 {
+            let nobody = { let wm = &shared.lock().await.wm_state; in_front(wm).is_none() && !wm.windows.is_empty() };
+            if !was_asked || !focus_read || !nobody {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            focus_read = refresh_windows(shared).await;
+        }
         let mut st = shared.lock().await;
         if st.turns == turn {
             st.begins_in_front();
@@ -3558,7 +3661,7 @@ pub(crate) async fn start_prompt_turn(
             drop(st);
             return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
         }
-        st.asked_in = in_front(&st.wm_state).map(|w| w.id.clone());
+        st.asked_here();
         st.halt_motion();
         // The generation of this turn, read before the lock goes: a stop from here on, even one
         // that comes before the next line runs, refuses whatever the turn does.
@@ -3682,7 +3785,7 @@ pub(crate) async fn start_prompt_turn(
 
                 let (ok, err_msg) = if let Some(id) = existing_id {
                     let focus = lume_wm::WmAction::FocusWindow { id };
-                    let done = in_task(epoch, window_action(shared, epoch, &comp, Action::Shortcut(&focus))).await;
+                    let done = in_task(epoch, window_action(shared, epoch, &comp, &focus, true)).await;
                     if done.is_ok() {
                         show_done(shared, epoch, vec![cursor]).await;
                     }
@@ -3721,7 +3824,7 @@ pub(crate) async fn start_prompt_turn(
                     FocusedWindowKind::Minimize => lume_wm::WmAction::MinimizeWindow { id },
                     FocusedWindowKind::Close => lume_wm::WmAction::CloseWindow { id },
                 };
-                let (ok, summary) = match in_task(epoch, window_action(shared, epoch, &comp, Action::Shortcut(&action))).await {
+                let (ok, summary) = match in_task(epoch, window_action(shared, epoch, &comp, &action, true)).await {
                     Ok(()) => {
                         show_done(shared, epoch, vec![cursor]).await;
                         (true, reply)
@@ -3950,12 +4053,17 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (crate::actions::MAY_RUN, "ali pode ser um terminal dentro da página, e essa tecla poderia executar ou parar alguma coisa"),
     (crate::actions::NOT_ASKED_FOR, "não vejo os campos dessa janela, e só escrevo ali o que você pedir para escrever nela"),
     ("this app does not say what has the keyboard", "esse app não diz qual campo está em uso, então o Dive não digita nele"),
-    ("refused: this needs the user's click on the HUD", "isso precisa do seu clique, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo"),
-    ("refused: the user did not allow it on the HUD", "você não autorizou"),
-    ("refused: the user did not answer on the HUD in time", "a sua confirmação não veio a tempo"),
-    ("refused: Dive is waiting for the user's click on the HUD", "o Dive ainda espera a sua confirmação de outra ação"),
-    ("refused: the screen changed after the user's click", "a tela mudou depois da sua confirmação, então o Dive não fez"),
-    ("refused: that window is gone", "a janela não está mais aberta"),
+    (confirm::SAID_NO, "você disse não"),
+    (confirm::NO_ANSWER, "faltou a sua resposta"),
+    (confirm::NOT_ASKED, "isso precisa do seu sim"),
+    (confirm::NO_HUD, "abra o Lume Dive para ele poder perguntar"),
+    (confirm::ENOUGH, "já perguntei duas vezes neste pedido"),
+    (confirm::TOO_LONG, "o nome é comprido demais para mostrar inteiro"),
+    (confirm::PAGE_SILENT, "a página não disse de que site é"),
+    (confirm::TAKEN_BACK, INTERRUPTED),
+    (confirm::ASKING, "ainda espero a sua resposta de outra pergunta"),
+    (confirm::CHANGED, "a tela mudou depois do seu sim"),
+    (confirm::WINDOW_GONE, "a janela não está mais aberta"),
     ("lume-comp refused the input: refused: session locked", "a tela está bloqueada"),
     ("lume-comp refused the scroll: refused: session locked", "a tela está bloqueada"),
     ("lume-comp input batch rejected: refused: session locked", "a tela está bloqueada"),
@@ -4143,6 +4251,9 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     if let Some(said) = error.strip_prefix(NO_ACCOUNT) {
         return model_failure(said);
     }
+    if let Some(said) = confirm::for_the_user(error) {
+        return said;
+    }
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
@@ -4151,6 +4262,7 @@ fn not_done(error: &str, what: Option<&str>) -> String {
         // It is the user's now: nothing presses Enter on it later.
         return format!("{}. Confira e envie você mesmo.", first_up(why));
     }
+    let asks = if error.ends_with(confirm::OPEN_IT) { OR_ASK } else { "" };
     if error.starts_with(crate::actions::WRITTEN_UNSEEN) {
         return format!("Escrevi, mas não enviei: confira e aperte Enter. {}", no_buttons(error));
     }
@@ -4158,16 +4270,16 @@ fn not_done(error: &str, what: Option<&str>) -> String {
         let what = what.unwrap_or("o que você pediu");
         return format!("O Dive não fez isto: {what}. {} {BY_HAND}", no_buttons(error));
     }
-    if error.ends_with(crate::actions::NO_NAME) && why != NO_NAME {
+    if error.contains(crate::actions::NO_NAME) && why != NO_NAME {
         let what = what.unwrap_or("o que você pediu");
-        return format!("O Dive não fez isto: {what}. Motivo: {why}, e {NO_NAME}. {BY_HAND}");
+        return format!("O Dive não fez isto: {what}. Motivo: {why}, e {NO_NAME}. {BY_HAND}{asks}");
     }
     if why == WRITTEN_IN_PART {
         return format!("{}. Confira na tela.", first_up(why));
     }
     match (is_for_the_user(error), what) {
-        (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}"),
-        (true, None) => format!("O Dive não fez o que você pediu. Motivo: {why}. {BY_HAND}"),
+        (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}{asks}"),
+        (true, None) => format!("O Dive não fez o que você pediu. Motivo: {why}. {BY_HAND}{asks}"),
         (false, Some(what)) => format!("Não consegui {what}: {why}."),
         (false, None) => format!("Não consegui: {why}."),
     }
@@ -4185,6 +4297,8 @@ const NO_NAME: &str = "não sei o nome do botão";
 const NOT_SEEN: &str = "não consigo ver os botões desta janela";
 
 const BY_HAND: &str = "Se quiser, faça você mesmo, com o mouse ou o teclado.";
+/// When it could have asked.
+const OR_ASK: &str = " Ou abra o Lume Dive e peça de novo: ele pergunta antes.";
 
 /// A name from the screen, short and on one line.
 fn quoted(name: &str) -> String {
@@ -7090,6 +7204,21 @@ pub(crate) async fn dispatch(
     ops: &[DiveInputOp],
     only: &Pinned,
 ) -> Result<&'static str, NotSent> {
+    // The user is waited for between two tries, with the controls given back. Each one starts over.
+    let attempt = |yes: Option<Yes>| async move {
+        let answered = yes.is_some();
+        // They said yes to that window, and another one came: that is what they read.
+        dispatch_once(shared, ops, only, yes).await.map_err(|err| if answered && err.why == FRONT_CHANGED { confirm::CHANGED.into() } else { err })
+    };
+    confirm::until_done(shared, attempt).await
+}
+
+async fn dispatch_once(
+    shared: &Arc<Mutex<SharedState>>,
+    ops: &[DiveInputOp],
+    only: &Pinned,
+    yes: Option<Yes>,
+) -> Result<Try<&'static str>, NotSent> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let last_act = shared.lock().await.last_act();
@@ -7102,7 +7231,7 @@ pub(crate) async fn dispatch(
         Ok(lease) => lease,
         Err(err) => {
             let own = err.to_string();
-            if own == DIVE_OFF || own == STOPPED {
+            if own == DIVE_OFF || own == STOPPED || own == ASKING {
                 // The daemon's own refusal: lume-comp was never asked.
                 return Err(own.into());
             }
@@ -7113,9 +7242,37 @@ pub(crate) async fn dispatch(
             return Err(format!("lume-comp refused the input: {err}").into());
         }
     };
+    // The user's click took the pointer to the HUD. A page can change when it comes back, so it comes back
+    // first, and the look that counts is after that, as for any click.
+    if let Some(yes) = &yes && let Some(back) = crate::actions::pointer_first(ops) {
+        // Another window may have come since: not even the pointer goes there.
+        refresh_windows(shared).await;
+        let there = in_front(&shared.lock().await.wm_state).is_some_and(|w| w.id == yes.window());
+        if !there {
+            return_lease(shared, Some(lease)).await;
+            return Err(confirm::CHANGED.into());
+        }
+        let moved = match Brake::admit(shared, &Action::Input { ops: &back, only }).await {
+            Ok(admitted) => lease.send(admitted.ops, only).await,
+            Err(why) => Err(io::Error::other(why)),
+        };
+        if let Err(err) = moved {
+            settle_lease(shared, lease, &Err(io::Error::other(err.to_string()))).await;
+            return Err(err.to_string().into());
+        }
+        tokio::time::sleep(crate::actions::PAGE_REACTS).await;
+    }
     // The controls are taken before the last look, so that nothing has to be waited for after it.
-    let admitted = match crate::actions::gate(shared, ops, only).await {
-        Ok(seen) => Brake::admit(shared, &Action::Seen { ops, only, seen: &seen }).await.map(|admitted| (admitted.ops, admitted.closes_menu, seen)),
+    let admitted = match crate::actions::gate(shared, ops, only, yes.is_some()).await {
+        Ok(seen) => match &seen.asks {
+            // Of a window that took its place nothing is asked.
+            Some(subject) if only.moved(&shared.lock().await.wm_state).is_ok() && !yes.as_ref().is_some_and(|yes| yes.covers(subject)) => {
+                let subject = subject.clone();
+                return_lease(shared, Some(lease)).await;
+                return Ok(Try::Asks(subject));
+            }
+            _ => Brake::admit(shared, &Action::Seen { ops, only, seen: &seen, yes: yes.as_ref() }).await.map(|admitted| (admitted.ops, admitted.closes_menu, seen)),
+        },
         Err(why) => Err(why),
     };
     let (ops, closes_menu, mut seen) = match admitted {
@@ -7168,7 +7325,7 @@ pub(crate) async fn dispatch(
     if nothing {
         shared.lock().await.did_not_act(last_act);
     }
-    result.map(|()| "lume-comp").map_err(|err| {
+    result.map(|()| Try::Done("lume-comp")).map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
             let said = err.to_string();
             let why = if said == STOPPED { said } else { format!("{NOT_KNOWN}: {said}") };
@@ -7823,7 +7980,7 @@ pub(crate) mod tests {
     /// A `lume-comp` that answers `dive_*` and writes down every request. `acquire` is its answer
     /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down, and one with
     /// "dies" ends the connection. "comp25" gives the lease and does not say what it can do.
-    fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
+    pub(crate) fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
         fake_comp_showing(name, acquire, Vec::new())
     }
 
@@ -8092,7 +8249,7 @@ pub(crate) mod tests {
         crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped", "hangs-up", "half", "uncounted"])
     }
 
-    fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
+    pub(crate) fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
         let (events_tx, _) = broadcast::channel(16);
         let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, events_tx);
         st.comp = LumeCompBackend::with_socket(socket);
@@ -8588,7 +8745,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
+    pub(crate) fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"] != json!([])).count()
     }
 
@@ -8603,7 +8760,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(5), enough).await.expect("the input goes out");
     }
 
-    fn key() -> Vec<DiveInputOp> {
+    pub(crate) fn key() -> Vec<DiveInputOp> {
         vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }]
     }
 
@@ -10877,7 +11034,7 @@ pub(crate) mod tests {
         }
         // the ones without a window of their own ask as well, before the controls are asked for and after
         let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
-        for (name, action) in [("open", Action::Open), ("window", Action::Window(&close)), ("shortcut", Action::Shortcut(&close))] {
+        for (name, action) in [("open", Action::Open(None, None)), ("window", Action::Window(&close, None)), ("shortcut", Action::Shortcut(&close, None))] {
             let (sock, seen) = fake_comp(&format!("act-asks-{name}"), "ok");
             let shared = acting(&sock);
             shared.lock().await.heard("fecha a janela");
@@ -10912,9 +11069,9 @@ pub(crate) mod tests {
         let keys = key();
         let button = crate::scene::tests::element("Excluir conta", 0.0, 0.0, false);
         let pin = Pinned::anywhere("1");
-        let mut actions = vec![Action::Lease, Action::Open, Action::Aim { ops: &click, only: &pin }, Action::Aim { ops: &keys, only: &pin }];
+        let mut actions = vec![Action::Lease, Action::Open(None, None), Action::Aim { ops: &click, only: &pin }, Action::Aim { ops: &keys, only: &pin }];
         actions.extend([Touch::Focus, Touch::Reveal].map(|touch| Action::Element { element: &button, on: "1", touch }));
-        actions.extend(windows.iter().flat_map(|a| [Action::Window(a), Action::Shortcut(a)]));
+        actions.extend(windows.iter().flat_map(|a| [Action::Window(a, None), Action::Shortcut(a, None)]));
         for action in actions {
             assert_eq!(Brake::admit(&shared, &action).await.unwrap_err(), DIVE_OFF, "{action:?}");
         }
@@ -10950,27 +11107,35 @@ pub(crate) mod tests {
 
     /// A quick answer of the model that closes a window. Returns what the user reads.
     async fn plan_that_closes_a_window(name: &str, enabled: bool) -> (bool, String, usize) {
-        plan_with_a_window_action(name, enabled, "close_window").await
+        plan_with_a_window_action(name, enabled, "close_window", true).await
     }
 
-    async fn plan_with_a_window_action(name: &str, enabled: bool, action: &str) -> (bool, String, usize) {
+    /// With a user at the HUD who answers `says` to what is asked.
+    async fn plan_with_a_window_action(name: &str, enabled: bool, action: &str, says: bool) -> (bool, String, usize) {
         let (sock, seen) = fake_comp(name, "ok");
         let shared = acting(&sock);
         let plan = json!({ "say": "Fechei.", "window": { "type": action, "id": "1" } }).to_string();
         let answer = format!("echo '{}'", json!({ "type": "result", "result": plan }));
         let claude = FakeCli::saying(name, &answer);
-        let mut events = {
+        let (mut events, mut cards) = {
             let mut st = shared.lock().await;
             st.config.enabled = enabled;
             st.config.claude_bin = Some(claude.bin.clone());
-            st.events_tx.subscribe()
+            (st.events_tx.subscribe(), confirm::tests::cards(&st))
+        };
+        let user = async {
+            while let Some((_, answer)) = cards.recv().await {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                answer.send(says).unwrap();
+            }
+            std::future::pending::<()>().await;
         };
         // the picture of the screen, which nobody can take here
         let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
         let screen = crate::capture::CapturedFrame { sight: Some(Sight::of(shared.lock().await.wm_state.clone())), ..screen };
         shared.lock().await.screen_cache.clone().store(screen).await;
         assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
-        let (ok, summary) = finished(&mut events).await;
+        let (ok, summary) = tokio::select! { done = finished(&mut events) => done, () = user => unreachable!() };
         let closed = seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count();
         (ok, summary, closed)
     }
@@ -10980,12 +11145,13 @@ pub(crate) mod tests {
         let (ok, summary, closed) = plan_that_closes_a_window("plan-off", false).await;
         assert_eq!((ok, closed), (false, 0));
         assert!(summary.contains(in_plain_words(DIVE_OFF)) && !summary.contains("Fechei"), "{summary}");
-        // With the Dive on, the plan of a model still closes nothing: what is not saved is the user's.
-        let (ok, summary, closed) = plan_with_a_window_action("plan-on", true, "close_window").await;
-        assert_eq!((ok, closed), (false, 0), "{summary}");
-        assert!(summary.starts_with("O Dive não fez isto: fechar a janela.") && summary.contains("sem salvar"), "{summary}");
+        // With the Dive on, it closes only what the user says yes to: what is not saved goes with it.
+        let (ok, summary, closed) = plan_with_a_window_action("plan-no", true, "close_window", false).await;
+        assert_eq!((ok, summary.as_str(), closed), (false, "Certo, não fiz.", 0));
+        let (_, summary, closed) = plan_with_a_window_action("plan-on", true, "close_window", true).await;
+        assert_eq!(closed, 1, "{summary}");
         // another action of the same plan goes out, so the test looks at the right thing
-        let (ok, summary, moved) = plan_with_a_window_action("plan-min", true, "minimize_window").await;
+        let (ok, summary, moved) = plan_with_a_window_action("plan-min", true, "minimize_window", false).await;
         // this window stays as it was, whatever the model says
         assert_eq!((ok, moved), (false, 1), "{summary}");
         assert!(!summary.contains("Fechei"), "{summary}");
@@ -11013,11 +11179,11 @@ pub(crate) mod tests {
                 st.wm_state = WmState { windows: vec![window(&id, "org.example.editor", title)], focused_window: Some(id.clone()), ..WmState::default() };
                 st.heard(asked);
             }
-            let shortcut = Brake::admit(&shared, &Action::Shortcut(&close)).await;
-            let model = Brake::admit(&shared, &Action::Window(&close)).await;
+            let shortcut = Brake::admit(&shared, &Action::Shortcut(&close, None)).await;
+            let model = Brake::admit(&shared, &Action::Window(&close, None)).await;
             assert_eq!((shortcut.is_ok(), model.is_ok()), (by_shortcut, by_model), "{asked} {title}");
             for refused in [shortcut, model].into_iter().filter_map(Result::err) {
-                assert!(refused.starts_with(crate::actions::ONLY_THE_USER) && refused.contains("may not be saved"), "{refused}");
+                assert_eq!(refused, confirm::NOT_ASKED);
             }
         }
         // by the model: the one in front when it was asked, one of a kind, and no terminal
@@ -11037,7 +11203,64 @@ pub(crate) mod tests {
             st.heard(asked);
             st.wm_state.focused_window = Some(then.into());
             drop(st);
-            assert_eq!(Brake::admit(&shared, &Action::Window(&close)).await.is_ok(), goes, "{asked}, {front} in front and then {then}");
+            assert_eq!(Brake::admit(&shared, &Action::Window(&close, None)).await.is_ok(), goes, "{asked}, {front} in front and then {then}");
+        }
+    }
+
+    /// What is saved closes at once for the user. What is not is asked about: that alone is no act, a no closes nothing, and
+    /// a yes closes it however long they read.
+    #[tokio::test]
+    async fn a_window_action_that_only_asked_is_no_act_and_a_late_yes_is() {
+        for (name, title, by_user, says) in [
+            ("shortcut-saved", "ata.md", true, None),
+            ("shortcut-no", "*ata.md", true, Some(false)),
+            ("shortcut-yes", "*ata.md", true, Some(true)),
+            ("model-no", "*ata.md", false, Some(false)),
+            ("model-yes", "*ata.md", false, Some(true)),
+        ] {
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(names_two(title, "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            // it went there, so that closing it counts as a window of the request that is gone
+            shared.lock().await.goes_to("2");
+            let mut hud = confirm::tests::cards(&*shared.lock().await);
+            let (epoch, comp) = {
+                let st = shared.lock().await;
+                (st.turn_gen, st.comp.clone())
+            };
+            let closed = || carried_out(&seen).iter().filter(|r| r.to_string().contains("close_window")).count();
+            let last = async || {
+                let last = shared.lock().await.last_act();
+                (last.acted.map(|(at, _)| at), last.sent)
+            };
+            let before = last().await;
+            let user = async {
+                let Some(go) = says else { return before };
+                let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
+                assert_eq!(question.line(), "Fecho a janela «*ata.md»? O que não foi salvo se perde.", "{name}");
+                assert_eq!((last().await, closed()), (before, 0), "{name}: nothing is done while they read");
+                assert!(!shared.lock().await.front.put_away, "{name}");
+                later(&mut *shared.lock().await, Duration::from_secs(4));
+                let read = last().await;
+                answer.send(go).unwrap();
+                read
+            };
+            let close = lume_wm::WmAction::CloseWindow { id: "2".into() };
+            let (done, read) = tokio::join!(Box::pin(window_action(&shared, epoch, &comp, &close, by_user)), Box::pin(user));
+            let goes = says != Some(false);
+            assert_eq!((done.is_ok(), closed()), (goes, usize::from(goes)), "{name}: {done:?}");
+            assert!(hud.none_came(), "{name}: asked once, or not at all");
+            let now = last().await;
+            assert_eq!((now.0 != read.0, now.1 - read.1), (goes, u64::from(goes)), "{name}: only what went out is an act");
+            {
+                // either way the request goes on in its own window
+                let st = shared.lock().await;
+                assert!(st.active_cancel.is_some() && st.may_act_on("1"), "{name}");
+                assert_eq!(st.front.put_away, goes, "{name}");
+            }
+            let next = [DiveInputOp::PointerMoveAbs { x: 10.0, y: 10.0 }];
+            assert_eq!(in_task(epoch, dispatch_ops(&shared, &next)).await.err(), None, "{name}: the next step in the window of the request");
         }
     }
 
@@ -11062,6 +11285,183 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_program_that_is_not_the_hud_hears_no_words_and_gives_no_answer() {
+        let (sock, seen) = fake_comp("socket-answer", "ok");
+        let shared = acting(&sock);
+        let mut hud = confirm::tests::cards(&*shared.lock().await);
+        // this test is a process of the user like any other
+        let connect = || {
+            let (client, server) = UnixStream::pair().unwrap();
+            tokio::spawn(handle_client(server, Arc::clone(&shared)));
+            let (read, write) = client.into_split();
+            (BufReader::new(read).lines(), write)
+        };
+        let (mut heard, mut listens) = connect();
+        listens.write_all(b"{\"op\":\"subscribe\"}\n").await.unwrap();
+        for _ in 0..4 {
+            heard.next_line().await.unwrap().unwrap();
+        }
+        let comp = shared.lock().await.comp.clone();
+        let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+        shared.lock().await.wm_state.windows[0].title = "Contas da Ana".into();
+        let epoch = task_gen(&shared).await;
+        let others = async {
+            let (question, answer) = hud.recv().await.unwrap();
+            assert_eq!(question.what, "Contas da Ana");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let told = loop {
+                let line = heard.next_line().await.unwrap().unwrap();
+                if line.contains("\"asked\"") {
+                    break line;
+                }
+            };
+            assert!(!told.contains(&question.what), "{told}");
+            let (mut replies, mut asks) = connect();
+            let forged = serde_json::to_string(&ClientRequest::Answer { id: question.id, go: true }).unwrap();
+            asks.write_all(format!("{forged}\n").as_bytes()).await.unwrap();
+            let reply = replies.next_line().await.unwrap().unwrap();
+            assert!(reply.contains("only the user answers"), "{reply}");
+            answer.send(false).unwrap();
+        };
+        let (done, ()) = tokio::join!(window_action(&shared, epoch, &comp, &close, false), others);
+        assert_eq!(done, Err(confirm::SAID_NO.into()));
+        assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count(), 0);
+    }
+
+    /// A model asks to close the window, and `meanwhile` runs with the question open. Gives back what came of
+    /// it and how many windows closed.
+    async fn asked_to_close(shared: &Arc<Mutex<SharedState>>, seen: &std::sync::Mutex<Vec<Value>>, meanwhile: impl Future<Output = ()>) -> (Result<(), String>, usize) {
+        let mut hud = confirm::tests::cards(&*shared.lock().await);
+        let (epoch, comp) = (task_gen(shared).await, shared.lock().await.comp.clone());
+        let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+        let user = async {
+            let _question = hud.recv().await.unwrap();
+            // The one who asked and everyone else of that request wait.
+            assert_eq!(in_task(epoch, Brake::admit(shared, &Action::Lease)).await.unwrap_err(), ASKING);
+            // On the heap, like the act: a test has a small stack.
+            Box::pin(meanwhile).await;
+        };
+        let (done, ()) = tokio::join!(Box::pin(window_action(shared, epoch, &comp, &close, false)), Box::pin(user));
+        let closed = seen.lock().unwrap().iter().filter(|r| r["op"] == "action" && r["action"]["type"] == "close_window").count();
+        (done, closed)
+    }
+
+    #[tokio::test]
+    async fn a_new_request_does_not_wait_for_the_question_of_the_one_before() {
+        let (sock, seen) = fake_comp_showing("asked-new", "ok", vec![Some(focused_on("firefox"))]);
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let opens = async {
+            assert!(Box::pin(start_prompt_turn(&shared, "abre o firefox".into(), None, None)).await.ok);
+            let (ok, summary) = finished(&mut events).await;
+            assert!(ok, "{summary}");
+        };
+        let done = asked_to_close(&shared, &seen, opens).await;
+        assert_eq!(done, (Err(confirm::TAKEN_BACK.into()), 0));
+        assert!(seen.lock().unwrap().iter().any(|r| r["action"]["type"] == "focus_window"), "it came to the front");
+    }
+
+    #[tokio::test]
+    async fn a_request_from_the_field_of_a_question_waits_for_the_window_to_be_in_front() {
+        let there = focused_on("firefox");
+        let mut away = there.clone();
+        away.windows[0].focused = false;
+        away.focused_window = None;
+        let states = vec![Some(there.clone()), Some(away.clone()), Some(away), Some(there)];
+        let (sock, seen) = fake_comp_showing("asked-front", "ok", states);
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let asks = async {
+            assert!(Box::pin(start_prompt_turn(&shared, "minimiza".into(), None, None)).await.ok);
+            let (ok, summary) = finished(&mut events).await;
+            assert!(ok, "{summary}");
+        };
+        assert_eq!(asked_to_close(&shared, &seen, asks).await, (Err(confirm::TAKEN_BACK.into()), 0));
+        assert!(seen.lock().unwrap().iter().any(|r| r["action"]["type"] == "minimize_window"));
+    }
+
+    #[tokio::test]
+    async fn every_stop_takes_the_question_away_at_once() {
+        for way in ["stop", "esc", "off", "hide"] {
+            let (sock, seen) = fake_comp(&format!("asked-{way}"), "ok");
+            let shared = acting(&sock);
+            let stops = async {
+                match way {
+                    "stop" => assert!(Box::pin(dispatch_request(ClientRequest::Stop, &shared)).await.ok),
+                    "esc" => {
+                        let mut st = shared.lock().await;
+                        let id = st.lease.as_ref().expect("Esc twice is watched for").lease_id();
+                        on_aborted(&mut st, id, DiveAbortReason::DoubleEscape, None);
+                    }
+                    "hide" => assert!(Box::pin(dispatch_request(ClientRequest::HudHide, &shared)).await.ok),
+                    _ => shared.lock().await.allow(DiveMode::Act, false),
+                }
+                assert!(!shared.lock().await.confirm.is_open(), "{way}");
+            };
+            let why = if way == "hide" { confirm::tests::no_hud("closes something that may not be saved") } else { confirm::TAKEN_BACK.into() };
+            assert_eq!(asked_to_close(&shared, &seen, stops).await, (Err(why), 0), "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_says_yes_is_a_request_and_no_answer() {
+        let (sock, seen) = fake_comp_showing("asked-yes", "ok", vec![Some(focused_on("firefox"))]);
+        let shared = acting(&sock);
+        let claude = FakeCli::new("asked-yes");
+        shared.lock().await.config.claude_bin = Some(claude.bin.clone());
+        let says = async {
+            // later than a click would be too early
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let prompt = ClientRequest::Prompt { text: "sim".into(), mode: None, engine: None };
+            assert!(Box::pin(dispatch_request(prompt, &shared)).await.ok);
+        };
+        assert_eq!(asked_to_close(&shared, &seen, says).await, (Err(confirm::TAKEN_BACK.into()), 0));
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+    }
+
+    /// The other side of `what_a_model_starts_answers_nothing`, in a process with the mark of a model.
+    const ANSWERS_AT: &str = "LUME_DIVE_TEST_ANSWERS_AT";
+
+    #[tokio::test]
+    async fn what_a_model_starts_answers_nothing() {
+        if let Some(at) = std::env::var_os(ANSWERS_AT) {
+            let (read, mut write) = UnixStream::connect(at).await.unwrap().into_split();
+            let mut replies = BufReader::new(read).lines();
+            for asks in [r#"{"op":"subscribe"}"#.to_string(), serde_json::to_string(&ClientRequest::Answer { id: 1, go: true }).unwrap()] {
+                write.write_all(format!("{asks}\n").as_bytes()).await.unwrap();
+                println!("REPLY {}", replies.next_line().await.unwrap().unwrap());
+            }
+            return;
+        }
+        let (sock, seen) = fake_comp("asked-model", "ok");
+        let shared = acting(&sock);
+        let at = sock.with_file_name("dived.sock");
+        let _ = fs::remove_file(&at);
+        let listener = UnixListener::bind(&at).unwrap();
+        let forges = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let name = format!("{}::what_a_model_starts_answers_nothing", module_path!().split_once("::").unwrap().1);
+            let model = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(ANSWERS_AT, &at)
+                .env(crate::model_cli::MARK, "1")
+                .kill_on_drop(true)
+                .output();
+            let serves = async {
+                let client = listener.accept().await.unwrap().0;
+                tokio::spawn(handle_client(client, Arc::clone(&shared)));
+            };
+            let (out, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(model, serves) }).await.unwrap();
+            let said = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
+            // As a model, and not because its task is over.
+            let refused = said.lines().filter(|l| l.contains("REPLY") && l.contains("\"ok\":false") && l.contains(crate::peer::NOT_FOR_MODELS)).count();
+            assert_eq!(refused, 2, "{said}");
+        };
+        // nobody answered by then
+        assert_eq!(asked_to_close(&shared, &seen, forges).await, (Err(confirm::NO_ANSWER.into()), 0));
+    }
+
+    #[tokio::test]
     async fn the_brake_holds_whatever_comes_after_a_wait() {
         let (sock, seen) = fake_comp("brake", "ok");
         let shared = acting(&sock);
@@ -11073,7 +11473,7 @@ pub(crate) mod tests {
         shared.lock().await.halt_motion();
         let focus = || lume_wm::WmAction::FocusWindow { id: "10".into() };
         assert_eq!(brake.window(&comp, focus()).await, Err(STOPPED.into()));
-        assert_eq!(window_action(&shared, epoch, &comp, Action::Window(&focus())).await, Err(STOPPED.into()));
+        assert_eq!(window_action(&shared, epoch, &comp, &focus(), false).await, Err(STOPPED.into()));
         assert_eq!(in_task(epoch, execute_window_action(&shared, focus())).await.error.as_deref(), Some(STOPPED));
         assert_eq!(lease.send(key(), &Pinned::anywhere("1")).await.unwrap_err().to_string(), STOPPED);
         assert!(brake.start(&mut tokio::process::Command::new("true")).is_err());
@@ -14045,10 +14445,10 @@ pub(crate) mod tests {
     async fn an_older_lume_comp_opens_no_app() {
         let (sock, seen) = fake_comp("comp25-open", "comp25");
         let shared = acting(&sock);
-        assert_eq!(Brake::admit(&shared, &Action::Open).await.map(|_| ()), Err(OLD_SESSION.into()));
+        assert_eq!(Brake::admit(&shared, &Action::Open(None, None)).await.map(|_| ()), Err(OLD_SESSION.into()));
         assert_eq!(acquired(&seen), 1);
         let (sock, seen) = fake_comp("comp26-open", "ok");
-        assert!(Brake::admit(&acting(&sock), &Action::Open).await.is_ok());
+        assert!(Brake::admit(&acting(&sock), &Action::Open(None, None)).await.is_ok());
         assert_eq!(acquired(&seen), 1);
     }
 
@@ -14938,9 +15338,9 @@ sys.stdin.read()
             shared.lock().await.wm_state.windows[0].pid = plain.id();
             shared.lock().await.last_press = None;
             let said = as_task(&shared, async {
-                let seen = crate::actions::gate(&shared, ops, &only).await.unwrap();
+                let seen = crate::actions::gate(&shared, ops, &only, false).await.unwrap();
                 shared.lock().await.wm_state.windows[0].pid = term.id();
-                Brake::admit(&shared, &Action::Seen { ops, only: &only, seen: &seen }).await
+                Brake::admit(&shared, &Action::Seen { ops, only: &only, seen: &seen, yes: None }).await
             });
             assert_eq!(said.await.err().as_deref(), refused, "{ops:?}");
         }
@@ -15054,7 +15454,7 @@ sys.stdin.read()
         during_the_look(pid, move || told.send(()).unwrap());
         let wheel = [DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }];
         assert_eq!(as_task(&shared, dispatch_ops(&shared, &wheel)).await, Ok("lume-comp"));
-        for action in [Action::Lease, Action::Open] {
+        for action in [Action::Lease, Action::Open(None, None)] {
             as_task(&shared, Brake::admit(&shared, &action)).await.unwrap();
         }
         assert!(looked.try_recv().is_err());
@@ -16655,7 +17055,7 @@ sys.stdin.read()
             );
         }
         // the user's own no is not handed back as something to do by hand
-        assert_eq!(not_done("refused: the user did not allow it on the HUD. It was not done", None), "Não consegui: você não autorizou.");
+        assert_eq!(not_done(confirm::SAID_NO, None), "Certo, não fiz.");
         // a name on a page changes nothing
         assert_eq!(in_plain_words("\"x\" is covered by \"y\" did not receive keyboard focus"), "o campo não ficou pronto para digitar");
         for name in ["Note because the user closed it", "x is on the sensitive-app blocklist", "refused: the Dive is off", "text_not_typeable"] {
@@ -17221,8 +17621,8 @@ sys.stdin.read()
             );
             assert!(turn.spoken.is_empty());
             // what the user decided is not handed back
-            let turn = run("said-no", &[plan, plan], vec![failed("refused: the user did not allow it on the HUD. It was not done")]).await;
-            assert!(turn.answer.contains("você não autorizou") && !turn.answer.contains("faça você mesmo"), "{}", turn.answer);
+            let turn = run("said-no", &[plan, plan], vec![failed(confirm::SAID_NO)]).await;
+            assert!(turn.answer.contains("Certo, não fiz.") && !turn.answer.contains("faça você mesmo"), "{}", turn.answer);
         }
 
         #[tokio::test]

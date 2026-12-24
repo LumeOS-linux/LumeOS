@@ -745,7 +745,7 @@ async fn a_click_in_the_window_of_the_menu_does_not_wait_for_it() {
 
 /// Every action that is input: each of them has to meet every rule about input.
 fn each_input<'a>(ops: &'a [DiveInputOp], only: &'a Pinned, seen: &'a crate::actions::Seen) -> [(&'static str, Action<'a>); 3] {
-    [("input", Action::Input { ops, only }), ("aim", Action::Aim { ops, only }), ("seen", Action::Seen { ops, only, seen })]
+    [("input", Action::Input { ops, only }), ("aim", Action::Aim { ops, only }), ("seen", Action::Seen { ops, only, seen, yes: None })]
 }
 
 /// A click, a key and a text.

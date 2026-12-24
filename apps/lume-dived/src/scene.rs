@@ -82,9 +82,12 @@ const ROLE_ALERT: u32 = 2;
 const ROLE_FRAME: u32 = 23;
 const ROLE_TOOL_BAR: u32 = 63;
 const ROLE_FORM: u32 = 87;
+const ROLE_HEADING: u32 = 83;
 const ROLE_APPLICATION: u32 = 75;
 /// Menu, menu bar, popup menu, and the list that a combo box opens.
 const MENU_ROLES: &[u32] = &[33, 34, 41, 11];
+/// The way up to the page can be long, and the page slow.
+const ADDRESS_TIMEOUT: Duration = Duration::from_millis(900);
 /// All the time the text around one element may take.
 const AROUND_TIMEOUT: Duration = Duration::from_millis(800);
 /// Objects read for it.
@@ -239,6 +242,13 @@ impl WindowMapping {
 pub struct ObjRef {
     bus: String,
     path: String,
+}
+
+#[cfg(test)]
+impl ObjRef {
+    pub fn for_test(bus: &str, path: &str) -> Self {
+        Self { bus: bus.into(), path: path.into() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -724,6 +734,8 @@ pub struct Surroundings {
     /// The element is in a bar of tools.
     pub tools: bool,
     pub near: Vec<String>,
+    /// Those of `near` that are headings.
+    pub heads: Vec<String>,
     /// Text of the element itself, which its name may not tell.
     pub inside: Vec<String>,
 }
@@ -1335,7 +1347,7 @@ impl SceneClient {
                 let role = read_role(&conn, &up).await?;
                 if role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role) {
                     let name = property(&conn, &obj, "Name").await.unwrap_or_default();
-                    let name = if name.trim().is_empty() { texts_below(&conn, vec![obj.clone()], &up).await.join(" ") } else { name };
+                    let name = if name.trim().is_empty() { texts_below(&conn, vec![obj.clone()], &up).await.0.join(" ") } else { name };
                     // A picture without a name may be a button of its own.
                     if name.trim().is_empty() && matches!(own, ROLE_ICON | ROLE_IMAGE) {
                         return None;
@@ -1547,6 +1559,32 @@ impl SceneClient {
         Some(out)
     }
 
+    /// Addresses of the documents around an element, the innermost first. `None` when one of them says
+    /// that it has none, or the way up ends early. An app that does not answer at all is an error: what
+    /// it is showing may be another page by now.
+    pub async fn addresses(&self, element: &Element) -> Result<Option<Vec<String>>, NoAnswer> {
+        tokio::time::timeout(ADDRESS_TIMEOUT, self.addresses_up(element)).await.unwrap_or(Err(NoAnswer))
+    }
+
+    async fn addresses_up(&self, element: &Element) -> Result<Option<Vec<String>>, NoAnswer> {
+        let conn = self.connection().await.map_err(|_| NoAnswer)?;
+        let mut at = element.obj.clone();
+        let mut found = Vec::new();
+        for _ in 0..128 {
+            let Some(role) = answered(read_role(&conn, &at)).await? else { return Ok(None) };
+            if DOCUMENT_ROLES.contains(&role) {
+                let Some(address) = answered(address_of(&conn, &at)).await? else { return Ok(None) };
+                found.push(address);
+            }
+            at = match answered(parent(&conn, &at)).await? {
+                Some(up) if up != at && !up.path.ends_with("/null") && !up.path.ends_with("/root") => up,
+                Some(_) => return Ok(Some(found)),
+                None => return Ok(None),
+            };
+        }
+        Ok(None)
+    }
+
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
         #[cfg(test)]
@@ -1568,6 +1606,17 @@ impl SceneClient {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// The app was asked and kept silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoAnswer;
+
+/// Tells an app that says no from one that says nothing, which [`call`] gives up on.
+async fn answered<T>(look: impl Future<Output = Option<T>>) -> Result<Option<T>, NoAnswer> {
+    let asked = Instant::now();
+    let found = look.await;
+    if found.is_none() && asked.elapsed() >= CALL_TIMEOUT { Err(NoAnswer) } else { Ok(found) }
 }
 
 async fn call<B>(conn: &zbus::Connection, obj: &ObjRef, iface: &str, method: &str, body: &B) -> Option<zbus::Message>
@@ -1675,6 +1724,17 @@ async fn read_states(conn: &zbus::Connection, obj: &ObjRef) -> Option<u64> {
     let reply = call(conn, obj, ACCESSIBLE, "GetState", &()).await?;
     let words: Vec<u32> = reply.body().deserialize().ok()?;
     Some(u64::from(words.first().copied()?) | u64::from(words.get(1).copied().unwrap_or(0)) << 32)
+}
+
+/// The address of a document. Firefox calls it `DocURL`, Chromium `URI`.
+async fn address_of(conn: &zbus::Connection, page: &ObjRef) -> Option<String> {
+    for name in ["DocURL", "URI"] {
+        let reply = call(conn, page, "org.a11y.atspi.Document", "GetAttributeValue", &(name,)).await;
+        if let Some(address) = reply.and_then(|r| r.body().deserialize::<String>().ok()).filter(|a| !a.is_empty()) {
+            return Some(address);
+        }
+    }
+    None
 }
 
 async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
@@ -1967,21 +2027,28 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
         }
         below = up;
     }
-    let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await };
+    let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await.0 };
     inside.extend(property(conn, element, "Description").await.filter(|text| !text.trim().is_empty()));
-    Some(Surroundings { alert, dialog, form, menu, tools, near: texts_below(conn, level, element).await, inside })
+    let (near, heads) = texts_below(conn, level, element).await;
+    Some(Surroundings { alert, dialog, form, menu, tools, near, heads, inside })
 }
 
 /// Whether what an object holds is the user's: a field of any kind. One that does not say counts too.
 async fn holds_input(conn: &zbus::Connection, obj: &ObjRef) -> bool {
-    let (role, states) = tokio::join!(read_role(conn, obj), read_states(conn, obj));
-    let field = |role: u32| role == ROLE_PASSWORD || matches!(role_label(role), Some("entry" | "spin" | "password"));
-    role.is_none_or(field) || states.is_none_or(|states| states >> STATE_EDITABLE & 1 == 1)
+    holds_input_as(conn, obj).await.0
 }
 
-/// Names and texts of `level` and of what is below, without `but`. Of a field only the name.
-async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef) -> Vec<String> {
-    let mut out = Vec::new();
+/// The same, and its role.
+async fn holds_input_as(conn: &zbus::Connection, obj: &ObjRef) -> (bool, Option<u32>) {
+    let (role, states) = tokio::join!(read_role(conn, obj), read_states(conn, obj));
+    let field = |role: u32| role == ROLE_PASSWORD || matches!(role_label(role), Some("entry" | "spin" | "password"));
+    (role.is_none_or(field) || states.is_none_or(|states| states >> STATE_EDITABLE & 1 == 1), role)
+}
+
+/// Names and texts of `level` and of what is below, without `but`, and those of headings again. Of a field only
+/// the name.
+async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef) -> (Vec<String>, Vec<String>) {
+    let (mut out, mut heads) = (Vec::new(), Vec::new());
     let mut read = 0;
     let mut seen = HashSet::from([but.clone()]);
     while !level.is_empty() && read < MOST_AROUND {
@@ -1990,24 +2057,26 @@ async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjR
         read += level.len();
         let found: Vec<_> = stream::iter(level)
             .map(|obj| async move {
-                if holds_input(conn, &obj).await {
-                    return (property(conn, &obj, "Name").await, None, Vec::new());
+                let (input, role) = holds_input_as(conn, &obj).await;
+                if input {
+                    return (property(conn, &obj, "Name").await, None, Vec::new(), false);
                 }
                 let (name, text, kids) =
                     tokio::join!(property(conn, &obj, "Name"), call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)), children(conn, &obj));
                 let text = text.and_then(|reply| reply.body().deserialize::<String>().ok());
-                (name, text, kids)
+                (name, text, kids, role == Some(ROLE_HEADING))
             })
             .buffered(PARALLEL_CALLS)
             .collect()
             .await;
         level = Vec::new();
-        for (name, text, kids) in found {
-            out.extend([name, text].into_iter().flatten().filter(|t| !t.trim().is_empty()));
+        for (name, text, kids, heads_it) in found {
+            let said = [name, text].into_iter().flatten().filter(|t| !t.trim().is_empty());
+            out.extend(said.inspect(|said| if heads_it { heads.push(said.clone()) }));
             level.extend(kids);
         }
     }
-    out
+    (out, heads)
 }
 
 /// Name of the toolkit behind a window: `Chromium` (Electron too), `Gecko`, `GTK`...

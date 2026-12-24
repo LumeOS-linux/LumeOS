@@ -430,7 +430,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 49] = [
+    const ABOUT_THE_WAY: [&str; 52] = [
         crate::actions::PAGE_SILENT,
         // the step as the model wrote it
         "ops must have ",
@@ -485,6 +485,10 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         crate::actions::GONE,
         "NOT done: ",
         "already done: ",
+        // what the user said yes to is not there any more, or could not be shown to them
+        crate::confirm::CHANGED,
+        crate::confirm::PAGE_SILENT,
+        crate::confirm::WINDOW_GONE,
     ];
     // The target by its name, which the page wrote. Only these: anything else that begins with a name
     // may be a rule.

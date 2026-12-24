@@ -6,6 +6,7 @@ mod canvas;
 mod ipc;
 mod orb;
 mod panel;
+mod question;
 mod session;
 
 use std::io::Write;
@@ -278,6 +279,7 @@ enum Msg {
     GuideSweep,
     AnimTick,
     RequestResult(Result<(), String>),
+    Question(question::Touch),
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +321,8 @@ struct DiveApp {
     alias_spoken_input: String,
     alias_cmd_input: String,
     active_task: Option<String>,
+    /// What Dive asks before it acts. It takes the place of the answer.
+    question: Option<question::Asked>,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
     /// Why another engine answers; the daemon says it once and it stays apart from the answer.
@@ -443,6 +447,10 @@ impl DiveApp {
                 SETTINGS_H + 56.0,
             ));
         }
+        if let Some(asked) = &self.question {
+            rects.push(centred(panel::TOP + PILL_H + 8.0, question::WIDTH, asked.height()));
+            return rects;
+        }
         // Only a long answer takes the pointer, to scroll.
         if self.bubble_height() >= ANSWER_MAX_H {
             rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, ANSWER_MAX_H));
@@ -520,7 +528,7 @@ impl DiveApp {
         } else {
             self.interactive_rects()
         };
-        let keyboard = self.settings_open && !blank;
+        let keyboard = self.takes_keyboard();
 
         if self.panel.as_ref().is_none_or(|p| p.output != monitor.name) {
             let (new, open) = Self::open_panel(&monitor, at, size);
@@ -781,6 +789,9 @@ impl DiveApp {
 
     /// Room the bubble takes under the pill.
     fn bubble_height(&self) -> f32 {
+        if let Some(asked) = self.question.as_ref().filter(|_| !self.settings_open) {
+            return asked.height();
+        }
         let Some(mut said) = self.current_bubble().filter(|_| !self.settings_open) else { return 0.0 };
         if let Some(note) = &self.engine_note {
             said = format!("{said}\n\n{note}");
@@ -837,6 +848,37 @@ impl DiveApp {
     /// What the user reads while programs outside may not act, for they pressed Esc twice.
     fn outside_text(&self) -> Option<&'static str> {
         (self.daemon_connected && self.config.enabled && self.status.outside_shut).then_some(OUTSIDE_SHUT)
+    }
+
+    fn submit(&mut self, prompt: String) -> Task<Msg> {
+        if prompt.is_empty() {
+            return Task::none();
+        }
+        self.bubble_text.clear();
+        self.engine_note = None;
+        self.active_task = Some(prompt.clone());
+        self.settings_open = false;
+        let (mode, engine) = (self.status.mode, self.status.engine);
+        Task::batch([
+            self.sync_panel(),
+            cosmic::task::future(async move {
+                Msg::RequestResult(send_request(ClientRequest::Prompt { text: prompt, mode: Some(mode), engine: Some(engine) }).await)
+            }),
+        ])
+    }
+
+    /// Whether the HUD has a field to type in now.
+    fn takes_keyboard(&self) -> bool {
+        self.hud_visible && (self.settings_open || self.question.is_some())
+    }
+
+    /// Ends the question on the HUD at once, since it may be over what Dive is about to click, and gives the
+    /// keyboard back.
+    fn answer(&mut self, go: bool) -> Task<Msg> {
+        let Some(asked) = self.question.take() else { return Task::none() };
+        let id = asked.id();
+        let answer = cosmic::task::future(async move { Msg::RequestResult(send_request(ClientRequest::Answer { id, go }).await) });
+        Task::batch([self.sync_panel(), answer])
     }
 
     fn push_config_update(&self) -> Task<Msg> {
@@ -997,6 +1039,7 @@ impl Application for DiveApp {
             alias_spoken_input: String::new(),
             alias_cmd_input: String::new(),
             active_task: None,
+            question: None,
             bubble_text: String::new(),
             bubble_updated_at: None,
             engine_note: None,
@@ -1020,6 +1063,11 @@ impl Application for DiveApp {
         (app, Task::none())
     }
 
+    /// One Esc on the HUD is a no. Two stop everything, and lume-comp sees to that.
+    fn on_escape(&mut self) -> Task<Msg> {
+        self.answer(false)
+    }
+
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Daemon(DaemonSignal::Connected) => {
@@ -1028,6 +1076,7 @@ impl Application for DiveApp {
             }
             Msg::Daemon(DaemonSignal::Disconnected) => {
                 self.daemon_connected = false;
+                self.question = None;
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Event(ev)) => match ev {
@@ -1099,6 +1148,26 @@ impl Application for DiveApp {
                     self.bubble_updated_at = Some(Instant::now());
                     return self.sync_panel();
                 }
+                DaemonEvent::Asked { question } => {
+                    let asked = question::Asked::new(question);
+                    // For the bench, which clicks with a mouse of its own. Nothing of the page is here.
+                    let origin = self.hud_monitor().map_or((0.0, 0.0), |m| (m.origin_x, m.origin_y));
+                    let (x, y) = (origin.0 + self.anchor_cx, origin.1 + self.anchor_top + PILL_H + 8.0);
+                    let [yes, no] = asked.buttons().map(|(dx, dy)| (x + dx, y + dy));
+                    log::info!("question {}: yes at {yes:?}, no at {no:?}", asked.id());
+                    self.question = Some(asked);
+                    self.settings_open = false;
+                    self.drag = None;
+                    return Task::batch([
+                        self.sync_panel(),
+                        text_input::focus(question::Asked::field()),
+                        after(question::ARMS_AFTER, Msg::Question(question::Touch::Armed)),
+                    ]);
+                }
+                DaemonEvent::AskedNoMore { id } => {
+                    self.question.take_if(|asked| asked.id() == id);
+                    return self.sync_panel();
+                }
                 DaemonEvent::VoicePartial { text } => {
                     self.voice_partial = text;
                 }
@@ -1121,37 +1190,16 @@ impl Application for DiveApp {
                     self.settings_open = true;
                     self.drag = None;
                     self.snap_hud_to_focused_output();
-                    return self.sync_panel();
+                    // Whoever turns to something else did not say yes.
+                    return Task::batch([self.answer(false), self.sync_panel()]);
                 }
             },
             Msg::PromptChanged(val) => {
                 self.prompt = val;
             }
             Msg::SubmitPrompt => {
-                let prompt = self.prompt.trim().to_string();
-                if prompt.is_empty() {
-                    return Task::none();
-                }
-                self.prompt.clear();
-                self.bubble_text.clear();
-                self.engine_note = None;
-                self.active_task = Some(prompt.clone());
-                self.settings_open = false;
-                let mode = self.status.mode;
-                let engine = self.status.engine;
-                return Task::batch([
-                    self.sync_panel(),
-                    cosmic::task::future(async move {
-                        Msg::RequestResult(
-                            send_request(ClientRequest::Prompt {
-                                text: prompt,
-                                mode: Some(mode),
-                                engine: Some(engine),
-                            })
-                            .await,
-                        )
-                    }),
-                ]);
+                let prompt = std::mem::take(&mut self.prompt);
+                return self.submit(prompt.trim().to_string());
             }
             Msg::SelectEngine(engine) => {
                 self.config.engine = engine;
@@ -1375,9 +1423,10 @@ impl Application for DiveApp {
             }
             Msg::ToggleSettings => {
                 self.settings_open = !self.settings_open;
-                return self.sync_panel();
+                return Task::batch([self.answer(false), self.sync_panel()]);
             }
             Msg::Stop => {
+                self.question = None;
                 self.overlays.clear();
                 self.active_task = None;
                 self.voice_partial.clear();
@@ -1399,6 +1448,7 @@ impl Application for DiveApp {
             }
             Msg::HideHud => {
                 self.hud_visible = false;
+                self.question = None;
                 self.settings_open = false;
                 self.drag = None;
                 self.overlays.clear();
@@ -1524,6 +1574,15 @@ impl Application for DiveApp {
                 self.bubble_updated_at = Some(Instant::now());
             }
             Msg::RequestResult(Ok(())) => {}
+            Msg::Question(touch) => match self.question.as_mut().and_then(|asked| asked.touch(touch)) {
+                Some(question::Said::Answer(go)) => return self.answer(go),
+                Some(question::Said::Request(words)) => {
+                    // The new prompt ends the turn that asked, and its question with it.
+                    self.question = None;
+                    return self.submit(words);
+                }
+                None => {}
+            },
         }
         Task::none()
     }
@@ -1781,6 +1840,8 @@ impl DiveApp {
 
         if self.settings_open {
             col = col.push(self.view_settings_card());
+        } else if let Some(asked) = &self.question {
+            col = col.push(asked.view(Msg::Question));
         } else if let Some(bubble) = self.current_bubble() {
             let words = |said: String, alpha: f32| {
                 text(said)
@@ -2237,6 +2298,47 @@ mod tests {
         }
         assert_eq!(panel::size(false, 0.0), panel::size(false, answer_height("ok")), "a short one needs no resize");
         assert!(bubble_ttl("ok") < Duration::from_secs(10) && bubble_ttl(&"x".repeat(1000)) > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_question_takes_the_place_of_the_answer_and_only_while_it_is_open() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: true }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let asked = |id| event(DaemonEvent::Asked { question: question::tests::question(id) });
+        let _ = hud.update(asked(3));
+        assert!(!hud.settings_open && hud.takes_keyboard(), "the settings would hide it");
+        let card = hud.interactive_rects()[1];
+        assert!(card.y + card.height <= panel::size(false, hud.bubble_height()).height);
+        let _ = hud.update(event(DaemonEvent::AskedNoMore { id: 2 }));
+        assert!(hud.question.is_some(), "another question");
+        let _ = hud.update(event(DaemonEvent::AskedNoMore { id: 3 }));
+        assert!(hud.question.is_none() && !hud.takes_keyboard(), "the keyboard goes back");
+        let _ = hud.update(asked(4));
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert!(hud.question.is_none(), "nobody waits for this answer any more");
+        for open in [Msg::ToggleSettings, event(DaemonEvent::HudOpenSettings)] {
+            hud.settings_open = false;
+            let _ = hud.update(asked(5));
+            let _ = hud.update(open);
+            assert!(hud.question.is_none() && hud.settings_open);
+        }
+        hud.settings_open = false;
+        let _ = hud.update(asked(5));
+        let _ = hud.update(Msg::Stop);
+        assert!(hud.question.is_none(), "it goes with the press");
+        let _ = hud.update(asked(5));
+        let _ = hud.on_escape();
+        assert!(hud.question.is_none());
+        // the word on the keyboard ends it, and other words are a new request
+        for (words, task) in [("sim", None), ("abre o firefox", Some("abre o firefox"))] {
+            hud.active_task = None;
+            let _ = hud.update(asked(6));
+            hud.question.as_mut().unwrap().arm();
+            let _ = hud.update(Msg::Question(question::Touch::Typed(words.into())));
+            let _ = hud.update(Msg::Question(question::Touch::Enter));
+            assert!(hud.question.is_none() && !hud.takes_keyboard());
+            assert_eq!(hud.active_task.as_deref(), task);
+        }
     }
 
     #[test]

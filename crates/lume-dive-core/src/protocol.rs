@@ -138,6 +138,8 @@ pub enum ClientRequest {
     HudHide,
     /// Cancel any in-flight turn, release `lume-comp` lease, and clear ghost cursor.
     Stop,
+    /// The user's answer to a [`DaemonEvent::Asked`]. Only from the HUD that shows it.
+    Answer { id: u64, go: bool },
     /// Add or replace click-through overlay items on the screen.
     OverlayAdd { items: Vec<OverlayItem> },
     /// Remove all active click-through overlay items.
@@ -226,4 +228,8 @@ pub enum DaemonEvent {
     HudOpenSettings,
     /// Full config snapshot pushed on connect and after any settings update.
     ConfigUpdated { config: crate::config::DiveConfig },
+    /// Dive waits for the user before it does this.
+    Asked { question: crate::question::Question },
+    /// The question is over, whatever the answer was.
+    AskedNoMore { id: u64 },
 }
