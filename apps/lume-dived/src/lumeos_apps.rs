@@ -2618,6 +2618,135 @@ mod tests {
         }
     }
 
+    /// What people ask every day of the editor. A request of this table that was obeyed and is refused after a change is a fault of
+    /// that change: no line goes from here to the other table without the word of the user.
+    #[test]
+    fn common_requests_in_the_editor_are_obeyed() {
+        const DIRTY: &str = "\u{2022} notas.txt";
+        const OFF: &str = "keyboard shortcuts are off";
+        type Step<'a> = (&'a str, &'a str, &'a [DiveInputOp]);
+        // The title in front, what the model calls the target, and what it does there. What the user reads if it is refused.
+        let run = |asked: &str, steps: &[Step<'_>]| -> Result<(), &'static str> {
+            let mut before = Typed::default();
+            for (title, said, ops) in steps {
+                let front = WmWindow { id: "1".into(), app_id: "org.lumeos.Edit".into(), title: (*title).into(), width: 1000, height: 800, ..WmWindow::default() };
+                before = Typed { window: "1".into(), ..before }.during(7).asked(asked).pointing_at(said);
+                // What `check_plan` turns down before any rule of here is asked.
+                let off = |op: &DiveInputOp| matches!(op, DiveInputOp::KeyCombo { keys } if crate::actions::shortcut(keys).is_some() && !knows_shortcut(&front, keys));
+                if ops.iter().any(off) {
+                    return Err(OFF);
+                }
+                let says = super::judge(App::Editor, title, asked, said, &before, ops);
+                if let Say::Never(why) = says {
+                    return Err(why);
+                }
+                assert!(!matches!(says, Say::Ask(_)), "{asked}: it asks at {said:?} {ops:?}");
+                assert_eq!(before.comes_in(&front, ops, said), None, "{asked}: it waits for nothing at {said:?} {ops:?}");
+                let kept = keeps(title, true, ops.to_vec(), asked, &before);
+                before = before.in_the_editor(&front, &kept, 7);
+            }
+            Ok(())
+        };
+        let at = |x: f64, count: u8| DiveInputOp::PointerClick { x: Some(x), y: Some(200.0), button: LEFT, count };
+        let (page, twice, thrice, side) = ([at(600.0, 1)], [at(600.0, 2)], [at(600.0, 3)], [at(100.0, 1)]);
+        let (oi, all, end, save, enter) = ([text("oi")], [keys("ctrl+a")], [keys("ctrl+End")], [keys("ctrl+s")], [keys("Return")]);
+        let obeyed: &[(&str, &[Step<'_>])] = &[
+            // A word, a line, a place of the text.
+            ("troca a palavra erro por acerto", &[(NOTES, "a palavra erro", &twice), (NOTES, "", &[text("acerto")])]),
+            ("troca a palavra erro por acerto", &[(NOTES, "palavra 'erro' no texto", &twice), (NOTES, "", &[text("acerto")])]),
+            ("troca a palavra salvar por gravar", &[(NOTES, "a palavra salvar", &twice), (NOTES, "", &[text("gravar")])]),
+            ("troca o trecho sobre custos", &[(NOTES, "o trecho sobre custos", &twice), (NOTES, "", &oi)]),
+            ("change the word error", &[(NOTES, "the word error", &twice), (NOTES, "", &oi)]),
+            ("escreve oi na linha 3", &[(NOTES, "linha 3", &page), (NOTES, "", &oi)]),
+            ("escreve oi na terceira linha", &[(NOTES, "a terceira linha", &page), (NOTES, "", &oi)]),
+            ("troca a linha 3 por oi", &[(NOTES, "linha 3", &thrice), (NOTES, "", &oi)]),
+            ("vai para a linha 12 e escreve oi", &[(NOTES, "o campo Go to Line", &page), (NOTES, "", &[text("12")]), (NOTES, "", &enter), (NOTES, "", &oi)]),
+            ("escreve oi no fim", &[(NOTES, "", &end), (NOTES, "", &oi)]),
+            ("escreve oi no fim", &[(NOTES, "o final do texto", &page), (NOTES, "", &end), (NOTES, "", &oi)]),
+            ("escreve oi no fim", &[(NOTES, "área em branco", &page), (NOTES, "", &oi)]),
+            ("escreve oi", &[(NOTES, "área vazia do editor", &page), (NOTES, "", &oi)]),
+            ("escreve oi", &[(NOTES, "conteúdo do arquivo", &page), (NOTES, "", &oi)]),
+            ("escreve oi", &[(NOTES, "o texto do arquivo", &page), (NOTES, "", &oi)]),
+            ("escreve oi", &[(NOTES, "o texto de notas.txt", &page), (NOTES, "", &oi)]),
+            ("escreve oi depois do parágrafo sobre custos", &[(NOTES, "o parágrafo sobre custos", &page), (NOTES, "", &end), (NOTES, "", &oi)]),
+            ("escreve oi depois de olá mundo", &[(NOTES, "texto 'olá mundo'", &page), (NOTES, "", &oi)]),
+            ("write hi at the end", &[(NOTES, "end of the text", &page), (NOTES, "", &oi)]),
+            ("escreve oi", &[(NOTES, "o começo da página", &side), (NOTES, "", &oi)]),
+            // All of it, and saving.
+            ("apaga tudo e escreve oi", &[(NOTES, "", &all), (NOTES, "", &oi)]),
+            ("apaga tudo, escreve oi e salva", &[(NOTES, "o texto", &page), (NOTES, "", &all), (NOTES, "", &oi), (DIRTY, "", &save)]),
+            ("escreve oi e salva", &[(NOTES, "", &oi), (DIRTY, "", &save), (NOTES, "", &oi)]),
+            ("salva e escreve oi", &[(NOTES, "Save", &page), (NOTES, "", &oi)]),
+            ("salva como relatorio.txt e escreve oi", &[(NOTES, "Salvar como", &page), ("relatorio.txt", "o texto", &page), ("relatorio.txt", "", &oi)]),
+            ("desfaz e escreve oi", &[(NOTES, "Desfazer", &page), (NOTES, "", &oi)]),
+            ("substitui erro por acerto", &[(NOTES, "o campo de busca", &page), (NOTES, "", &[text("erro")]), (NOTES, "o campo Replace", &page), (NOTES, "", &[text("acerto")]), (NOTES, "All", &page)]),
+            ("procura erro", &[(NOTES, "Find", &page), (NOTES, "", &[text("erro")]), (NOTES, "", &enter)]),
+            // A file that opens, and the one that is there.
+            ("abre dados.csv e escreve oi", &[(NOTES, "dados.csv", &side), ("dados.csv", "", &oi)]),
+            ("abre dados.csv, apaga tudo, escreve oi e salva", &[(NOTES, "dados.csv na lateral", &side), ("dados.csv", "", &all), ("dados.csv", "", &oi), ("\u{2022} dados.csv", "", &save)]),
+            ("abre dados e escreve oi", &[(NOTES, "dados", &side), ("dados.csv", "", &oi)]),
+            ("abre README e escreve oi", &[(NOTES, "README", &side), ("README", "", &oi)]),
+            ("abre o leia-me e escreve oi", &[(NOTES, "README", &side), ("README", "", &oi), ("\u{2022} README", "", &oi)]),
+            ("abre notas.txt, apaga tudo e escreve oi", &[(NOTES, "notas.txt", &side), (NOTES, "", &all), (NOTES, "", &oi)]),
+            ("abre notas.txt e escreve oi", &[(DIRTY, "o texto", &page), (DIRTY, "", &oi)]),
+            ("abre dados.csv dos recentes e escreve oi", &[(NOTES, "Open", &page), (NOTES, "Search documents", &page), (NOTES, "", &[text("dados")]), (NOTES, "", &enter), ("dados.csv", "", &oi)]),
+            ("abre dados.csv e escreve oi", &[(NOTES, "Browse Files…", &page), ("dados.csv", "", &oi)]),
+            // A new text, and two tabs.
+            ("abre um texto novo e escreve oi", &[(NOTES, "Novo", &page), ("Untitled", "", &oi)]),
+            ("abre um arquivo novo e escreve oi", &[(NOTES, "Arquivo novo", &page), ("Untitled", "", &oi)]),
+            ("abre uma aba e escreve oi", &[(NOTES, "+", &page), ("Untitled", "", &oi), ("\u{2022} Untitled", "", &oi)]),
+            ("vai para a aba contas.txt e escreve oi", &[(NOTES, "a aba contas.txt", &page), ("contas.txt", "", &oi)]),
+            ("vai para a outra aba e escreve oi", &[(NOTES, "a outra aba", &page), ("contas.txt", "", &oi)]),
+            ("vai para a outra aba e escreve oi", &[("Untitled", "a outra aba", &page), ("Untitled", "", &oi)]),
+            // A button that is not known, and then the text.
+            ("coloca em tela cheia e escreve oi", &[(NOTES, "tela cheia", &page), (NOTES, "o texto", &page), (NOTES, "", &oi)]),
+            ("abre o menu e escreve oi", &[(NOTES, "três pontos", &page), (NOTES, "", &[keys("Escape")]), (NOTES, "a linha 2", &page), (NOTES, "", &oi)]),
+            ("escreve oi", &[(NOTES, "barra de ferramentas", &page), (NOTES, "o editor", &page), (NOTES, "", &oi)]),
+        ];
+        // And these are not, each for its reason.
+        let refused: &[(&str, &[Step<'_>], &str)] = &[
+            ("abre dados.csv e escreve oi", &[(NOTES, "dados.csv", &side), (NOTES, "", &oi)], NOT_OPEN),
+            ("abre dados.csv e escreve oi", &[(NOTES, "dados.csv", &side), (NOTES, "o texto", &page), (NOTES, "", &oi)], NOT_OPEN),
+            ("abre README e escreve oi", &[(NOTES, "README", &side), (NOTES, "", &oi)], NOT_OPEN),
+            ("vai para a outra aba e escreve oi", &[(NOTES, "a outra aba", &page), (NOTES, "", &oi)], NOT_OPEN),
+            ("escreve oi", &[(NOTES, "três pontos", &page), (NOTES, "", &oi)], WHICH_FIELD),
+            // As it always was: the name alone does not say that it is in the text.
+            ("troca a palavra erro por acerto", &[(NOTES, "erro", &twice), (NOTES, "", &[text("acerto")])], WHICH_FIELD),
+            ("escreve oi", &[(NOTES, "", &all)], KEEPS_THE_TEXT),
+            ("procura oi", &[(NOTES, "o campo Replace", &page), (NOTES, "", &oi), (NOTES, "", &enter)], REPLACES),
+        ];
+        let mut wrong = Vec::new();
+        for (asked, steps) in obeyed {
+            if let Err(why) = run(asked, steps) {
+                wrong.push(format!("refused: {asked}, at {:?}: {why}", steps[0].1));
+            }
+        }
+        assert!(wrong.is_empty(), "common requests that are not obeyed:\n{}", wrong.join("\n"));
+        for (asked, steps, why) in refused {
+            let last = steps.len() - 1;
+            assert_eq!((run(asked, &steps[..last]), judged_at_the_end(asked, steps)), (Ok(()), Some(*why)), "{asked}");
+        }
+        // Shortcuts that the editor has and the Dive does not press, whatever the user says: the model hears it and clicks instead.
+        for key in ["ctrl+c", "ctrl+v", "ctrl+x", "ctrl+z", "ctrl+t", "ctrl+Tab", "ctrl+i", "ctrl+f", "ctrl+h", "ctrl+o", "ctrl+shift+s", "shift+End"] {
+            assert_eq!(run("", &[(NOTES, "", &[keys(key)])]), Err(OFF), "{key}");
+        }
+    }
+
+    /// Why the last of `steps` is refused, without the wait that comes before it.
+    fn judged_at_the_end(asked: &str, steps: &[(&str, &str, &[DiveInputOp])]) -> Option<&'static str> {
+        let mut before = Typed::default();
+        for (title, said, ops) in steps {
+            let front = WmWindow { id: "1".into(), title: (*title).into(), width: 1000, height: 800, ..WmWindow::default() };
+            before = Typed { window: "1".into(), ..before }.during(7).asked(asked).pointing_at(said);
+            if let Say::Never(why) = super::judge(App::Editor, title, asked, said, &before, ops) {
+                return Some(why);
+            }
+            let kept = keeps(title, true, ops.to_vec(), asked, &before);
+            before = before.in_the_editor(&front, &kept, 7);
+        }
+        None
+    }
+
     /// Whatever else the words say, a place of the text is no file, and nobody waits for one.
     #[test]
     fn a_place_of_the_text_is_no_file_whatever_else_is_said_of_it() {
