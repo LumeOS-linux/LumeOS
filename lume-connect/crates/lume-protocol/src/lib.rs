@@ -533,6 +533,12 @@ pub enum LocalRequest {
     PhoneStatus {
         device: String,
     },
+    /// One of the device's own routines, on or off. Answered with all of them as they are then.
+    RoutineSet {
+        device: String,
+        id: String,
+        on: bool,
+    },
     RadioSet {
         device: String,
         radio: RadioKind,

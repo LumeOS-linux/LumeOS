@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 data class RoutinesPrefs(
     val airplaneOnScreenOff: Boolean = false,
@@ -28,6 +29,11 @@ class RoutinesStore(private val prefs: SharedPreferences) {
 
     private val _state = MutableStateFlow(load())
     val state: StateFlow<RoutinesPrefs> = _state.asStateFlow()
+
+    private val _owed = MutableStateFlow(0)
+
+    /** Another number each time what is owed back changes. */
+    val owed: StateFlow<Int> = _owed.asStateFlow()
 
     fun load(): RoutinesPrefs = RoutinesPrefs(
         airplaneOnScreenOff = prefs.getBoolean(AIRPLANE, false),
@@ -57,11 +63,11 @@ class RoutinesStore(private val prefs: SharedPreferences) {
 
     var appliedAirplaneByUs: Boolean
         get() = prefs.getBoolean(APPLIED_AIRPLANE, false)
-        set(v) { prefs.edit().putBoolean(APPLIED_AIRPLANE, v).commit() }
+        set(v) { prefs.edit().putBoolean(APPLIED_AIRPLANE, v).commit(); _owed.update { it + 1 } }
 
     var appliedPowerSaveByUs: Boolean
         get() = prefs.getBoolean(APPLIED_POWER_SAVE, false)
-        set(v) { prefs.edit().putBoolean(APPLIED_POWER_SAVE, v).commit() }
+        set(v) { prefs.edit().putBoolean(APPLIED_POWER_SAVE, v).commit(); _owed.update { it + 1 } }
 
     /** The animator scale from before "faster in apps" took it over; null when it has not. */
     var animatorBeforeAuto: Float?

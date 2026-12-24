@@ -14,6 +14,7 @@ import com.lume.routines.widget.WidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -36,7 +38,8 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
     private val store get() = runtime.store
     private val controller get() = runtime.controller
 
-    private val screenOn = MutableStateFlow(true)
+    private val moment get() = runtime.moment
+    private val screenOn get() = moment.screenOn
     private val night = MutableStateFlow(false)
     private var scope: CoroutineScope? = null
 
@@ -65,10 +68,16 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
         runtime.handover.start(s)
 
         val ours = runtime.handover.state.map { it != HandoverState.WAITING }.distinctUntilChanged()
-        s.launch { runScreen(ours, screenOn, controller::onScreenOff, controller::onScreenOn) }
+        // Before the screen's: it goes off knowing who uses the device.
+        moment.held.value = runtime.holders.value
+        s.launch { lingering(runtime.holders, HELD_AFTER_MS).collect { moment.held.value = it } }
+        s.launch { runScreen(ours, screenOn, { controller.onScreenOff(moment.held.value.isNotEmpty()) }, controller::onScreenOn) }
+        s.launch { runHeld(ours, screenOn, moment.held, controller::airplane) }
+        s.launch { screenOn.collect { if (it) moment.shell.value = controller.isReady() } }
         s.launch { runAutoAnimations(ours) }
         s.launch { runWallpaper(ours) }
         s.launch { ours.collect { if (it) WidgetUpdater.refreshAll(context) } }
+        s.launch { runtime.board.changes(runtime.handover.state).collect { WidgetUpdater.routinesChanged(context) } }
     }
 
     @Synchronized
@@ -92,6 +101,7 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
     private suspend fun runAutoAnimations(ours: Flow<Boolean>) {
         val on = store.state.map { it.autoAnimationsInApp }.distinctUntilChanged()
         combine(ours, on, screenOn) { o, a, s -> Triple(o, a, s) }.collectLatest { (ours, on, screen) ->
+            if (!on) moment.faster.value = false
             if (!ours || !screen) return@collectLatest
             if (!on) {
                 while (true) {
@@ -112,7 +122,10 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
                 val front = controller.appInFront()
                 if (front != null) {
                     val here = front !in launchers()
-                    if (here != inApp && controller.setAnimatorScale(if (here) 0.3f else 0f)) inApp = here
+                    if (here != inApp && controller.setAnimatorScale(if (here) 0.3f else 0f)) {
+                        inApp = here
+                        moment.faster.value = here
+                    }
                 }
                 delay(1_500)
             }
@@ -149,6 +162,37 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
     }
 
     internal companion object {
+        /** A minute after what used the device ended: it may be back at once. */
+        const val HELD_AFTER_MS = 60_000L
+
+        /** [holders], and the last of them for [after] more. */
+        @OptIn(ExperimentalCoroutinesApi::class)
+        fun lingering(holders: Flow<Set<Holder>>, after: Long): Flow<Set<Holder>> {
+            var had = false
+            return holders.distinctUntilChanged().transformLatest { now ->
+                if (now.isEmpty() && had) delay(after)
+                had = now.isNotEmpty()
+                emit(now)
+            }
+        }
+
+        /** The airplane mode that waited: with the screen still off, once nobody uses the device. */
+        suspend fun runHeld(
+            ours: Flow<Boolean>,
+            screenOn: StateFlow<Boolean>,
+            held: StateFlow<Set<Holder>>,
+            airplane: suspend (still: () -> Boolean) -> Unit,
+        ) {
+            var waited = false
+            combine(ours, screenOn, held) { o, s, h -> if (o && !s) h.isNotEmpty() else null }.distinctUntilChanged().collectLatest {
+                when (it) {
+                    null -> waited = false
+                    true -> waited = true
+                    false -> if (waited) airplane { !screenOn.value && held.value.isEmpty() }
+                }
+            }
+        }
+
         /**
          * One step at a time, always towards the screen's latest state: off and on again in a
          * blink never leaves the "off" half behind. What could not be undone is tried again

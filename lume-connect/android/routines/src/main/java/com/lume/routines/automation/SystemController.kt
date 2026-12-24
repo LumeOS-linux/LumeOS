@@ -5,6 +5,9 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import com.lume.routines.PrivilegedShell
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.io.File
@@ -27,6 +30,9 @@ class SystemController(
     private val shell: PrivilegedShell,
     private val store: RoutinesStore
 ) {
+    /** One step of the screen going off or on at a time. */
+    private val steps = Mutex()
+
     // 1. ADB Wi-Fi
     suspend fun readAdbWifi(): AdbWifiState? {
         val out = shell.exec(
@@ -133,29 +139,40 @@ class SystemController(
     // 5. Screen-off automations
     /**
      * What is turned on here is noted first, to be undone by [onScreenOn] even by another process;
-     * what was on already, or could not be read, is left alone.
+     * what was on already, or could not be read, is left alone. [held]: something uses the
+     * network, and the airplane mode is for [airplane] to turn on later.
      */
-    suspend fun onScreenOff() {
+    suspend fun onScreenOff(held: Boolean = false) = steps.withLock {
         val cfg = store.load()
-        if (cfg.airplaneOnScreenOff && isOff("airplane_mode_on")) {
-            store.appliedAirplaneByUs = true
-            if (shell.exec("cmd connectivity airplane-mode enable").isFailure) store.appliedAirplaneByUs = false
-        }
+        if (!held) turnAirplaneOn()
         if (cfg.powerSaveOnScreenOff && isOff("low_power")) {
             store.appliedPowerSaveByUs = true
             if (shell.exec("cmd power set-mode 1").isFailure) store.appliedPowerSaveByUs = false
         }
     }
 
+    /** What used the network ended with the screen off. [still]: asked again once nothing else is on its way. */
+    suspend fun airplane(still: () -> Boolean) = steps.withLock {
+        // Begun, it is seen through: half of it would be undone by nobody.
+        if (still()) withContext(NonCancellable) { turnAirplaneOn() }
+    }
+
+    private suspend fun turnAirplaneOn() {
+        if (store.load().airplaneOnScreenOff && isOff("airplane_mode_on")) {
+            store.appliedAirplaneByUs = true
+            if (shell.exec("cmd connectivity airplane-mode enable").isFailure) store.appliedAirplaneByUs = false
+        }
+    }
+
     /** False while something is still to be undone. */
-    suspend fun onScreenOn(): Boolean {
+    suspend fun onScreenOn(): Boolean = steps.withLock {
         if (store.appliedAirplaneByUs && shell.exec("cmd connectivity airplane-mode disable").isSuccess) {
             store.appliedAirplaneByUs = false
         }
         if (store.appliedPowerSaveByUs && shell.exec("cmd power set-mode 0").isSuccess) {
             store.appliedPowerSaveByUs = false
         }
-        return !store.appliedAirplaneByUs && !store.appliedPowerSaveByUs
+        !store.appliedAirplaneByUs && !store.appliedPowerSaveByUs
     }
 
     /** A setting never written reads "null", which is off. */
