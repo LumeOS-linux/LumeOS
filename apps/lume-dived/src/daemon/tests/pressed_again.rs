@@ -324,16 +324,17 @@ async fn a_text_after_a_click_is_for_that_field_also_in_a_slow_app() {
     let sent = [("button", "Apagar mensagem", 300.0, 300.0)];
     let place = |x: f64| json!({ "type": "type_text", "x": x, "y": 210.0, "text": "bom dia", "submit": true });
     let write = json!({ "type": "type_text", "text": "bom dia", "submit": true });
-    for (name, first, again) in [
-        ("own-place", place(220.0), place(230.0)),
-        ("click", json!([point(220.0, 210.0), write]), json!([point(230.0, 210.0), write])),
-        ("named", json!([point(220.0, 210.0), write]), json!([target("Mensagem"), write])),
+    // it tells late, or it never tells: the search keeps the keyboard as far as anybody can see, and only by its name does the
+    // message get a text
+    for (name, first, again, stuck) in [
+        ("own-place", place(220.0), place(230.0), 0),
+        ("click", json!([point(220.0, 210.0), write]), json!([point(230.0, 210.0), write]), 0),
+        ("named", json!([point(220.0, 210.0), write]), json!([target("Mensagem"), write]), 1),
     ] {
-        // it tells late, and it never tells: the search keeps the keyboard, as far as anybody can see
-        for (tells, clicked) in [("slow", page("text", "entry", &[])), ("stuck", page("entry", "text", &[]))] {
+        for (tells, clicked, times) in [("slow", page("text", "entry", &[]), 1), ("stuck", page("entry", "text", &[]), stuck)] {
             let pages = vec![page("entry", "text", &[]), clicked, page("entry", "text", &sent)];
             let (seen, said, _) = follows(&format!("back-{tells}-{name}"), "manda bom dia", pages, &[first.clone(), again.clone()]).await;
-            assert_eq!(texts(&seen).len(), 1, "{tells}, {name}: {said}");
+            assert_eq!(texts(&seen).len(), times, "{tells}, {name}: {said}");
         }
     }
 }

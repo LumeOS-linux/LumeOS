@@ -195,6 +195,8 @@ pub(crate) struct SharedState {
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
     pub(crate) last_press: Option<(Instant, Option<(f64, f64)>)>,
+    /// The last click that one text or key may still be for, when that one comes in another answer of the model.
+    pub(crate) clicked: Option<crate::actions::Clicked>,
     pub(crate) aimer: VisionAimer,
     /// Answers the voice model about the picture of the window (`dive_look`).
     pub(crate) eyes: VisionAimer,
@@ -401,6 +403,7 @@ impl SharedState {
             scene_client: SceneClient::default(),
             scene_built_at: None,
             last_press: None,
+            clicked: None,
             aimer: VisionAimer::new(switch.clone()),
             eyes: VisionAimer::with(look::INSTRUCTIONS, switch.clone()),
             marks: Marks::default(),
