@@ -14,67 +14,73 @@ use cosmic::iced::Color;
 use crate::palette::{BarColors, READS, SEEN, contrast, mix};
 use crate::tokens::{self, Pair};
 
-/// The bar, the letter in it, and the layer of the veil, as tall as they are.
+/// The bar, the letter in it, and the layer of today's veil.
 pub const BAR_H: f32 = 38.0;
 pub const FONT_PX: f32 = 12.5;
-pub const SCRIM_H: f32 = 88.0;
+const TODAYS_H: f32 = 88.0;
 
-/// The veil's gradient, as drawn: where, down the layer, and how much of it
+/// How tall the new look's is: it goes from the top to nothing in one curve,
+/// and in less it is seen as a band under the bar.
+const VEIL_H: f32 = 144.0;
+
+/// How tall the layer of the veil is.
+pub fn scrim_h() -> f32 {
+    if tokens::now().nevoa() { VEIL_H } else { TODAYS_H }
+}
+
+/// Today's gradient, as drawn: where, down the layer, and how much of the veil
 /// is left.
 const FALL: [(f32, f32); 4] = [(0.0, 1.0), (0.36, 0.62), (0.68, 0.22), (1.0, 0.0)];
 
-/// How much of the veil is left at `y` (0 to 1) down its layer.
+/// How much of the new look's is left at `y` (0 to 1) down its layer. A gradient
+/// is not straight between two stops: iced eases out of one and into the other
+/// (`smoothstep`, in its `gradient.wgsl`). So each stop is a step of its own,
+/// and only two, the ends, make one curve, that comes to nothing level.
 fn left_at(y: f32) -> f32 {
-    let at = FALL.windows(2).find(|w| y <= w[1].0).map(|w| w[0].1 + (w[1].1 - w[0].1) * (y - w[0].0) / (w[1].0 - w[0].0));
-    at.unwrap_or(0.0)
+    let y = y.clamp(0.0, 1.0);
+    1.0 - y * y * (3.0 - 2.0 * y)
 }
 
-/// The foot of the bar's text, down the veil's layer.
+/// The foot of the bar's text, down the new look's layer.
 fn foot() -> f32 {
-    (BAR_H + FONT_PX) / 2.0 / SCRIM_H
+    (BAR_H + FONT_PX) / 2.0 / VEIL_H
 }
 
-/// The veil over the wallpaper: the `drawn` one, that strong at its top and
-/// falling from there, and, where the text needs more, `even` down to its foot.
+/// The veil over the wallpaper: the `drawn` one, picked in Settings, over the
+/// `least` that the text needs at its foot. One over the other, each step of
+/// the picked one is seen on any wallpaper.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Veil {
     pub drawn: f32,
-    pub even: f32,
+    pub least: f32,
 }
 
 impl Veil {
     pub fn drawn(top: f32) -> Veil {
-        Veil { drawn: top, even: 0.0 }
+        Veil { drawn: top, least: 0.0 }
     }
 
     pub fn is_none(&self) -> bool {
-        self.drawn <= 0.0 && self.even <= 0.0
+        self.drawn <= 0.0 && self.least <= 0.0
+    }
+
+    /// At the top, where it is the strongest.
+    fn top(&self) -> f32 {
+        let least = (self.least / left_at(foot())).min(1.0);
+        1.0 - (1.0 - least) * (1.0 - self.drawn)
     }
 
     /// At the foot of the text, where it is the weakest under it.
     pub fn under_text(&self) -> f32 {
-        self.even.max(self.drawn * left_at(foot()))
+        self.top() * left_at(foot())
     }
 
-    /// Its gradient. Past the text it falls as the drawn one does.
+    /// Its gradient.
     pub fn stops(&self) -> Vec<(f32, f32)> {
-        let foot = foot();
-        let left = left_at(foot);
-        if self.even <= self.drawn * left {
-            return FALL.iter().map(|(y, l)| (*y, self.drawn * l)).collect();
+        if tokens::now().nevoa() {
+            return vec![(0.0, self.top()), (1.0, 0.0)];
         }
-        let mut out = vec![(0.0, self.drawn.max(self.even))];
-        if self.drawn > self.even {
-            // Down to where the drawn one would go under the even one.
-            let (y, l) = FALL[1];
-            let y = y * (1.0 - self.even / self.drawn) / (1.0 - l);
-            if y < foot {
-                out.push((y, self.even));
-            }
-        }
-        out.push((foot, self.even));
-        out.extend(FALL.iter().filter(|(y, _)| *y > foot).map(|(y, l)| (*y, self.even / left * l)));
-        out
+        FALL.iter().map(|(y, l)| (*y, self.drawn * l)).collect()
     }
 }
 
@@ -146,7 +152,7 @@ pub struct Ask {
     pub wall: Option<Hard>,
     /// The ink picked in Settings; None: the one that takes less veil.
     pub ink: Option<bool>,
-    /// The veil picked, or its own, at the top of the layer; none with it off.
+    /// The veil picked, or its own; none with it off.
     pub floor: f32,
     /// Light ink with nothing to choose by, on a dark theme.
     pub theme_dark: bool,
@@ -199,10 +205,7 @@ impl Ask {
             if l == d { now } else { l < d }
         });
         let c = bar.get(light);
-        let mut veil = Veil::drawn(self.floor);
-        if need(light) > veil.under_text() {
-            veil.even = need(light);
-        }
+        let veil = Veil { drawn: self.floor, least: need(light) };
         // The plates too: in the veil's colour where the ink's would be too
         // near the ink.
         let under = veiled(wall.for_ink(light), c, veil.under_text());
@@ -294,7 +297,7 @@ mod tests {
         for s in colors() {
             let wall = Hard::of(&[s], &bar());
             assert_eq!(wall, Some(Hard::flat(s)));
-            for floor in [0.0, tokens::now().bar.veil_opacity, 0.75] {
+            for floor in [0.0, 0.04, tokens::now().bar.veil_opacity, 0.5, 0.75] {
                 for ink in [None, Some(true), Some(false)] {
                     let b = Ask { floor, ink, ..ask(wall) }.answer(&bar(), false);
                     assert!(b.veil.drawn == floor && ink.is_none_or(|i| i == b.light));
@@ -351,22 +354,60 @@ mod tests {
         assert_eq!(Hard::of(&[], &bar()), None);
     }
 
-    /// As drawn until the text needs more; then as strong at the top as at
-    /// the text's foot, never growing on the way down, and gone at the end.
+    /// What iced draws of `stops` at `y`, each two of them eased as it does.
+    fn seen(stops: &[(f32, f32)], y: f32) -> f32 {
+        let w = stops.windows(2).find(|w| y <= w[1].0).unwrap();
+        w[1].1 + (w[0].1 - w[1].1) * left_at((y - w[0].0) / (w[1].0 - w[0].0))
+    }
+
     #[test]
-    fn the_veil_falls_as_drawn_and_is_even_past_that() {
-        assert!(FALL.iter().all(|(y, l)| (left_at(*y) - l).abs() < 1e-6), "to the last bit but one");
-        assert_eq!(Veil::drawn(0.5).stops(), [(0.0, 0.5), (0.36, 0.31), (0.68, 0.11), (1.0, 0.0)]);
-        for (drawn, even, top) in [(0.25, 0.0, 0.25), (0.25, 0.2, 0.25), (0.25, 0.56, 0.56), (0.0, 0.56, 0.56)] {
-            let v = Veil { drawn, even };
-            let stops = v.stops();
-            assert_eq!((stops[0], stops[stops.len() - 1].1), ((0.0, top), 0.0));
-            assert!(stops.len() <= 8, "what a gradient takes");
-            assert!(stops.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 >= w[1].1), "{stops:?}");
-            if even > 0.0 {
-                assert!(stops.contains(&(foot(), v.under_text())), "{stops:?}");
-            }
+    fn todays_veil_is_as_it_was() {
+        if tokens::now().nevoa() {
+            return;
         }
-        assert!(Veil::drawn(0.0).is_none() && !Veil { drawn: 0.0, even: 0.1 }.is_none());
+        assert_eq!(scrim_h(), 88.0);
+        assert_eq!(Veil::drawn(0.5).stops(), [(0.0, 0.5), (0.36, 0.31), (0.68, 0.11), (1.0, 0.0)]);
+        assert!(Veil::drawn(0.0).is_none());
+    }
+
+    /// On any gray, in either ink and at any strength, no line is seen in it:
+    /// the shade goes faster down to one place and slower from there, with no
+    /// second wave, and from a point to the next never turns by much.
+    #[test]
+    fn the_veil_is_one_curve_that_comes_to_nothing_level() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for (v, ink, floor) in (0..=255).step_by(15).flat_map(|v| [true, false].map(|i| (v, i))).flat_map(|(v, i)| [0.0, 0.04, 0.25, 0.5, 0.75].map(|f| (v, i, f))) {
+            let b = Ask { floor, ink: Some(ink), ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), ink);
+            let stops = b.veil.stops();
+            let at = |y: f32| seen(&stops, y / scrim_h());
+            assert!((at(scrim_h() * foot()) - b.veil.under_text()).abs() < 1e-5, "{stops:?}");
+            let shade = |y: usize| veiled(of_bytes([v; 3]), bar().get(ink), at(y as f32)).r * 255.0;
+            let slope: Vec<f32> = (0..scrim_h() as usize).map(|y| (shade(y + 1) - shade(y)).abs()).collect();
+            let steepest = slope.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            let what = format!("{v}, light ink {ink}, {floor}: {:?}", b.veil);
+            let waves = |s: &[f32], up: bool| s.windows(2).all(|w| if up { w[1] >= w[0] - 1e-2 } else { w[1] <= w[0] + 1e-2 });
+            assert!(waves(&slope[..=steepest], true) && waves(&slope[steepest..], false), "{what}: {slope:?}");
+            assert!(slope.windows(2).all(|w| (w[1] - w[0]).abs() < 0.3), "{what}: {slope:?}");
+            assert!(slope[slope.len() - 1] < 0.1, "{what}: it comes to nothing level");
+        }
+    }
+
+    /// Each step of the one picked is seen under the text, where the wallpaper
+    /// is not of the veil's own colour already.
+    #[test]
+    fn what_is_picked_is_seen_on_any_wallpaper() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for (v, ink, least) in [(255, true, 12.0), (200, true, 12.0), (128, true, 12.0), (50, true, 7.0), (40, false, 12.0), (128, false, 12.0)] {
+            let under = [0.04, 0.25, 0.5, 0.75].map(|floor| {
+                let b = Ask { floor, ink: Some(ink), ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), ink);
+                veiled(of_bytes([v; 3]), bar().get(ink), b.veil.under_text()).r * 255.0
+            });
+            println!("VEIL {v}, light ink {ink}: {under:.0?}");
+            assert!(under.windows(2).all(|w| if ink { w[0] - w[1] } else { w[1] - w[0] } >= least), "{v}, light ink {ink}: {under:.1?}");
+        }
     }
 }
