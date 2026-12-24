@@ -84,6 +84,7 @@ iced_video_player = { path = "third_party/iced_video_player" }
 [patch.crates-io]
 cosmic-text = { path = "third_party/cosmic-text" }
 onig = { path = "third_party/onig" }
+wayland-backend = { path = "third_party/wayland-backend" }
 
 [patch."https://github.com/iced-rs/cryoglyph.git"]
 cryoglyph = { path = "third_party/cryoglyph" }
