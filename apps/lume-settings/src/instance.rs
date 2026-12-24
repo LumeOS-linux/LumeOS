@@ -5,6 +5,7 @@
 //! One line per connection, answered with one line:
 //!   open [section]   show the window at `section` ("" keeps the current one)
 //!   close            close the window (the app exits)
+//!   quit             close the window and end the process, for an update
 //!   status           "shown <section>"
 
 use std::io::{BufRead, BufReader, Write};
@@ -22,6 +23,7 @@ pub fn socket_path() -> PathBuf {
 pub enum Request {
     Open(String),
     Close,
+    Quit,
     Status,
 }
 
@@ -31,6 +33,7 @@ impl Request {
         match parts.next()? {
             "open" => Some(Request::Open(parts.next().unwrap_or("").trim().to_string())),
             "close" => Some(Request::Close),
+            "quit" => Some(Request::Quit),
             "status" => Some(Request::Status),
             _ => None,
         }
@@ -46,6 +49,19 @@ pub fn forward(line: &str) -> Option<String> {
     let mut answer = String::new();
     BufReader::new(s).read_line(&mut answer).ok()?;
     Some(answer.trim().to_string())
+}
+
+/// Whether the instance asked to end did it, `within` that long: nobody
+/// answers any more.
+pub fn ended(within: Duration) -> bool {
+    let by = std::time::Instant::now() + within;
+    while UnixStream::connect(socket_path()).is_ok() {
+        if std::time::Instant::now() >= by {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 static LISTENER: OnceLock<Mutex<Option<UnixListener>>> = OnceLock::new();
@@ -115,4 +131,17 @@ pub fn requests() -> impl cosmic::iced::futures::Stream<Item = Request> {
         }
         std::future::pending().await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_is_one_word_and_what_it_is_of() {
+        assert!(matches!(Request::parse("open displays/dock\n"), Some(Request::Open(at)) if at == "displays/dock"));
+        assert!(matches!(Request::parse("close\n"), Some(Request::Close)));
+        assert!(matches!(Request::parse("quit\n"), Some(Request::Quit)));
+        assert!(Request::parse("leave\n").is_none());
+    }
 }

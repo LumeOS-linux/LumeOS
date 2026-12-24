@@ -12,6 +12,7 @@
 //!
 //!   lume-settings [SECTION]   open (or raise) at SECTION (appearance, about...)
 //!   lume-settings --close     close a running one
+//!   lume-settings --quit      close it and end its process
 //!   lume-settings --status    "shown <section>" of a running one
 
 mod by_pointer;
@@ -68,18 +69,21 @@ const NAV_PAD_X: f32 = 8.0;
 /// From the search field to what it found.
 const SEARCH_GAP: f32 = 10.0;
 const STRIP_H: f32 = 54.0;
+/// What a closed window still writes has this long before the process ends.
+const QUIT_AFTER_MS: u64 = 400;
 const PAGE_TOP: f32 = 0.0;
 
 fn main() -> cosmic::iced::Result {
     let arg = std::env::args().nth(1);
     let request = match arg.as_deref() {
         Some("-h" | "--help") => {
-            println!("usage: lume-settings [SECTION | prewarm | --close | --status]");
+            println!("usage: lume-settings [SECTION | prewarm | --close | --quit | --status]");
             return Ok(());
         }
         // prewarm (the bar, after boot): start hidden when nobody runs it.
         Some("prewarm") => "prewarm".to_string(),
         Some("--close") => "close".to_string(),
+        Some("--quit") => "quit".to_string(),
         Some("--status") => "status".to_string(),
         Some(s) => format!("open {s}"),
         None => "open".to_string(),
@@ -90,11 +94,15 @@ fn main() -> cosmic::iced::Result {
         if request == "status" {
             println!("{answer}");
         }
+        if request == "quit" && !(answer == "ok" && instance::ended(Duration::from_secs(5))) {
+            eprintln!("lume-settings: the one that is running did not end ({answer})");
+            std::process::exit(1);
+        }
         return Ok(());
     }
     icons::set_dropdown_check();
     match request.as_str() {
-        "close" => return Ok(()),
+        "close" | "quit" => return Ok(()),
         "status" => {
             println!("not running");
             return Ok(());
@@ -183,6 +191,8 @@ enum Message {
     Key(Key, Modifiers),
     Page(PageMsg),
     Instance(Request),
+    /// Ends the process, with no window open.
+    Quit,
     StoreChanged,
     /// The shell's look changed (light/dark, accent): lume_ui::theme.
     Palette(lume_ui::palette::Palette),
@@ -1269,6 +1279,8 @@ impl App {
             Message::Instance(req) => match req {
                 Request::Open(id) => return self.show(open_target(&id)),
                 Request::Close => return self.hide(),
+                // As the window closes, and after what that sets off.
+                Request::Quit => return Task::batch([self.hide(), later(QUIT_AFTER_MS, Message::Quit)]),
                 Request::Status => {}
             },
             Message::Palette(p) => {
@@ -1394,7 +1406,9 @@ impl App {
                     return iced::exit();
                 }
             },
-            Message::Nop | Message::Titled(_) | Message::Drawn(_) => {}
+            // Opened again meanwhile: it stays.
+            Message::Quit if self.win.is_none() => return iced::exit(),
+            Message::Quit | Message::Nop | Message::Titled(_) | Message::Drawn(_) => {}
         }
         Task::none()
     }
