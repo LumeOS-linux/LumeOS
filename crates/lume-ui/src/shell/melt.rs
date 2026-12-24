@@ -230,8 +230,8 @@ mod tests {
                     let (w, h) = ((all.width * scale).round() as u32, (all.height * scale).round() as u32);
                     let shot = renderer.screenshot(Size::new(w, h), scale, ink);
                     let column: Vec<u8> = (0..h as usize).map(|y| shot[4 * (y * w as usize + w as usize / 2)]).collect();
-                    let (first, last) = ((top * scale).floor() as usize, ((top + 12.0) * scale).ceil() as usize);
-                    let clean = ((top * scale).round() - top * scale).abs() < 1e-3;
+                    // It begins on a whole px, as the page does.
+                    let (first, last) = ((top * scale).round() as usize, ((top + 12.0) * scale).ceil() as usize);
                     assert!(column[..first].iter().all(|&c| c == 255), "{what}: over its top: {column:?}");
                     assert!(column[last..].iter().all(|&c| c == 255), "{what}: past its foot: {column:?}");
                     let veil = &column[first..last];
@@ -239,7 +239,7 @@ mod tests {
                     if scrolled == 0.0 {
                         assert!(veil.iter().all(|&c| c == 255), "{what}: {veil:?}");
                     } else if scrolled >= 12.0 {
-                        assert!(veil[0].abs_diff(0x1B) <= 3, "{what}, whole px {clean}: a line is left at its top: {veil:?}");
+                        assert!(veil[0].abs_diff(0x1B) <= 3, "{what}: a line is left at its top: {veil:?}");
                     }
                 }
             }
