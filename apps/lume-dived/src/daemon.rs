@@ -4597,12 +4597,16 @@ const LEFT_TO_THE_USER: [(&str, &str); 12] = [
 /// What the user reads of a failure that nobody gave words to. See [`without_words`].
 pub(crate) const NO_WORDS: &str = "algo não saiu como o esperado";
 
+/// Why the first try failed, when `error` is what the guard says of the second one.
+fn first_reason(error: &str) -> Option<&str> {
+    Some(error.strip_prefix(crate::actions::FAILED_BEFORE)?.rsplit_once(crate::actions::ON_THE_SAME_SCREEN)?.0)
+}
+
 /// A failure in the user's words. Only the beginning and the end of the error count, never a word
 /// inside: that may be the name of something on a page.
 pub(crate) fn in_plain_words(error: &str) -> &'static str {
     // The second try of what failed: the user reads why the first one did.
-    let first = error.strip_prefix(crate::actions::FAILED_BEFORE).and_then(|rest| Some(rest.rsplit_once(crate::actions::ON_THE_SAME_SCREEN)?.0));
-    if let Some(words) = first.map(in_plain_words).filter(|words| *words != NO_WORDS) {
+    if let Some(words) = first_reason(error).map(in_plain_words).filter(|words| *words != NO_WORDS) {
         return words;
     }
     let quoted = |middle: &str| error.starts_with('"') && error.contains(middle);
@@ -4708,6 +4712,8 @@ fn is_for_the_user(error: &str) -> bool {
 
 /// What the user reads when `what` was not done.
 fn not_done(error: &str, what: Option<&str>) -> String {
+    // What is left for the user is so at the second try too.
+    let error = first_reason(error).filter(|first| in_plain_words(first) != NO_WORDS).unwrap_or(error);
     if let Some(said) = error.strip_prefix(NO_ACCOUNT) {
         return model_failure(said);
     }
@@ -18176,6 +18182,12 @@ sys.stdin.read()
         let again = |why: &str| in_plain_words(&format!("{}{why}{}. Try a different way", crate::actions::FAILED_BEFORE, crate::actions::ON_THE_SAME_SCREEN)).to_string();
         assert_eq!(again(confirm::PAGE_SILENT), "a página não disse de que site é");
         assert_eq!(again("\"Salvar\" is covered by \"a) and the screen is the same\""), "outra coisa na tela cobre o alvo");
+        let left = format!("{ONLY_THE_USER}{}", LEFT_TO_THE_USER[0].0);
+        for error in [left.as_str(), TERMINALS_OFF, "\"Salvar\" is covered by \"Aviso\""] {
+            let second = format!("{}{error}{}. Try a different way", crate::actions::FAILED_BEFORE, crate::actions::ON_THE_SAME_SCREEN);
+            assert_eq!(not_done(&second, Some("clicar")), not_done(error, Some("clicar")), "the second try is told like the first one");
+        }
+        assert!(not_done(&left, None).contains(BY_HAND));
         for unknown in ["something nobody thought of", "x"] {
             assert_eq!(again(unknown), "o Dive já tinha tentado isso, sem sucesso");
         }
