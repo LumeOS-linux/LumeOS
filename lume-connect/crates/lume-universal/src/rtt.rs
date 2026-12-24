@@ -58,6 +58,11 @@ impl Rtts {
         }
     }
 
+    /// One measured elsewhere ([`crate::motion`]).
+    pub fn took(&mut self, t: Duration) {
+        self.took_us.push(u32::try_from(t.as_micros()).unwrap_or(u32::MAX));
+    }
+
     fn summary(&self) -> Option<Summary> {
         let mut v = self.took_us.clone();
         v.sort_unstable();

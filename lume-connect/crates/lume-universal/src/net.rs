@@ -6,8 +6,11 @@
 //! interface, never a container's or a VPN's) and what comes in by that interface, and tells each of those devices where, over the
 //! Lume Connect bus. A connection that has not proved the pairing within [`HANDSHAKE_WAIT`] is
 //! closed, and so is one of a device that is not waited for.
+//!
+//! A device that takes them gets its positions in datagrams too ([`crate::motion`]): sent from
+//! here to the port it names on the channel, so nothing more listens on this side.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -17,7 +20,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::process::Command;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -25,6 +28,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::channel::{self, FromDevice, Reader, Sealer, Status, ToDevice, Which};
+use crate::motion::Motion;
 use crate::rtt::Rtts;
 
 pub const DEFAULT_PORT: u16 = 4786;
@@ -35,13 +39,16 @@ pub const PROTOCOL: u32 = 2;
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(1);
 /// Connections still proving themselves at once; more are closed.
 const MAX_PENDING: usize = 8;
-/// Messages waiting for a device: about a second of motion. A device further behind than that is
-/// not there any more.
+/// Messages waiting for a device, motion apart. A device further behind than that is not there
+/// any more.
 const QUEUE: usize = 256;
 /// During a visit the device is asked for a sign of life this often, and gone after this long
-/// without one: the pointer comes back to the desktop.
+/// without one: the pointer comes back to the desktop. On a bad Wi-Fi a second without one is
+/// nothing: the app lets go of what is held before that.
 pub(crate) const VISIT_PING: Duration = Duration::from_millis(250);
-const VISIT_SILENCE: Duration = Duration::from_millis(1200);
+const VISIT_SILENCE: Duration = Duration::from_secs(4);
+/// The channel took nothing for this long, whatever the datagrams say.
+const STUCK: Duration = Duration::from_secs(10);
 const IDLE_PING: Duration = Duration::from_secs(25);
 const IDLE_SILENCE: Duration = Duration::from_secs(40);
 /// While the device is on its cable.
@@ -444,6 +451,85 @@ fn set_tos(s: &TcpStream) {
     }
 }
 
+/// Beside the channel, to where the device takes datagrams: out by the same address and
+/// interface. Nothing listens here for it: what comes back comes from there alone.
+fn datagrams(s: &TcpStream, port: u16) -> std::io::Result<UdpSocket> {
+    use std::os::fd::AsRawFd;
+    let u = std::net::UdpSocket::bind(SocketAddr::new(s.local_addr()?.ip(), 0))?;
+    let mut dev = [0u8; libc::IFNAMSIZ];
+    let mut len = dev.len() as libc::socklen_t;
+    // SAFETY: valid sockets, and a buffer with its size; a failure leaves the route to choose.
+    unsafe {
+        let got = libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, dev.as_mut_ptr().cast(), &raw mut len);
+        if got == 0 && len > 1 {
+            libc::setsockopt(u.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, dev.as_ptr().cast(), len);
+        }
+        let size = size_of::<libc::c_int>() as libc::socklen_t;
+        libc::setsockopt(u.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TOS, (&raw const TOS).cast(), size);
+    }
+    u.connect(SocketAddr::new(s.peer_addr()?.ip(), port))?;
+    u.set_nonblocking(true)?;
+    UdpSocket::from_std(u)
+}
+
+/// What is not sent yet stays here, where of many positions only the last goes: not in the
+/// kernel, behind a packet that was lost.
+fn keep_little(s: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    static LITTLE: libc::c_int = 256;
+    // SAFETY: a valid socket and a c_int of its size; a failure only means what it was before.
+    unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&raw const LITTLE).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// What the channel has not taken yet.
+struct Outbox<'a> {
+    sealer: Sealer,
+    s: &'a TcpStream,
+    buf: Vec<u8>,
+    since: Instant,
+}
+
+impl Outbox<'_> {
+    fn push(&mut self, m: &[u8]) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            self.since = Instant::now();
+        }
+        self.sealer.seal(&mut self.buf, m)?;
+        self.go()
+    }
+
+    /// As much as goes without waiting.
+    fn go(&mut self) -> std::io::Result<()> {
+        while !self.buf.is_empty() {
+            match self.s.try_write(&self.buf) {
+                Ok(n) => {
+                    self.buf.drain(..n);
+                    self.since = Instant::now();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn free(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    async fn room(&self) -> std::io::Result<()> {
+        if self.free() { std::future::pending().await } else { self.s.writable().await }
+    }
+}
+
 /// Both ways until something ends it.
 async fn talk(
     s: TcpStream,
@@ -453,9 +539,12 @@ async fn talk(
     id: u64,
     events: &mpsc::Sender<Event>,
 ) -> std::io::Result<()> {
-    let (r, mut w) = s.into_split();
-    let mut reader = Reader::new(r, &keys.device);
-    let mut sealer = Sealer::new(&keys.desktop);
+    keep_little(&s);
+    let mut reader = Reader::new(TcpReader(&s), &keys.device);
+    let mut out = Outbox { sealer: Sealer::new(&keys.desktop), s: &s, buf: Vec::new(), since: Instant::now() };
+    // For a device that takes no datagrams, while the channel takes nothing.
+    let mut pending: VecDeque<ToDevice> = VecDeque::new();
+    let mut motion: Option<(Motion, Option<UdpSocket>)> = None;
     let mut resting = false;
     let idle_ping = |resting| if resting { REST_PING } else { IDLE_PING };
     // Of the visit under way.
@@ -463,49 +552,79 @@ async fn talk(
     let mut heard = Instant::now();
     let mut next_ping = Instant::now() + IDLE_PING;
     let mut n = 0u32;
-    let mut out = Vec::new();
+    let mut answer = [0u8; 256];
     loop {
         let silence = match (&visit, resting) {
             (Some(_), _) => VISIT_SILENCE,
             (_, true) => REST_SILENCE,
             _ => IDLE_SILENCE,
         };
+        let due = motion.as_ref().and_then(|(m, _)| m.due());
         tokio::select! {
             m = rx.recv() => {
-                let Some(mut m) = m else { return Ok(()) };
-                out.clear();
-                // What piled up goes in one write; of positions alone, only the last.
-                loop {
-                    let next = rx.try_recv().ok();
-                    if !next.as_ref().is_some_and(|n| supersedes(n, &m)) {
-                        match m {
-                            ToDevice::Enter => {
-                                visit = Some(Rtts::new(peer, "wifi"));
-                                heard = Instant::now();
-                                next_ping = heard;
-                            }
-                            ToDevice::Leave => {
-                                visit = None;
-                                next_ping = Instant::now() + idle_ping(resting);
-                            }
-                            ToDevice::Rest(on) => {
-                                resting = on;
-                                // Back from a rest it says at once whether it is there.
-                                if visit.is_none() {
-                                    heard = Instant::now();
-                                    next_ping = if on { heard + REST_PING } else { heard };
-                                }
-                            }
-                            _ => {}
-                        }
-                        sealer.seal(&mut out, &m.encode())?;
+                let Some(m) = m else { return Ok(()) };
+                match m {
+                    ToDevice::Enter => {
+                        visit = Some(Rtts::new(peer, "wifi"));
+                        heard = Instant::now();
+                        next_ping = heard;
                     }
-                    match next {
-                        Some(n) => m = n,
-                        None => break,
+                    ToDevice::Leave => {
+                        visit = None;
+                        next_ping = Instant::now() + idle_ping(resting);
+                    }
+                    ToDevice::Rest(on) => {
+                        resting = on;
+                        // Back from a rest it says at once whether it is there.
+                        if visit.is_none() {
+                            heard = Instant::now();
+                            next_ping = if on { heard + REST_PING } else { heard };
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some((motion, _)) = &mut motion {
+                    if let Some(step) = motion.take(m) {
+                        out.push(&step)?;
+                    }
+                    if motion.waiting() > QUEUE {
+                        return Err(std::io::Error::other("the device takes nothing"));
+                    }
+                } else {
+                    queue(&mut pending, m);
+                    if pending.len() > QUEUE {
+                        return Err(std::io::Error::other("the device takes nothing"));
                     }
                 }
-                write_in_time(&mut w, &out).await?;
+            }
+            r = out.room() => {
+                r?;
+                out.go()?;
+            }
+            () = until(due) => {
+                let Some((motion, sock)) = &mut motion else { continue };
+                let (d, by_channel) = motion.datagram(Instant::now(), out.free())?;
+                // One that cannot go is one lost.
+                if let Some(sock) = sock {
+                    let _ = sock.try_send(&d);
+                }
+                if let Some(m) = by_channel {
+                    out.push(&m)?;
+                }
+            }
+            r = heard_of(&motion, &mut answer) => {
+                let (Ok(len), Some((motion, _))) = (r, &mut motion) else {
+                    // Nobody there (yet), says the network.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                let now = Instant::now();
+                if let Some(a) = motion.answered(&mut answer[..len], now) {
+                    heard = now;
+                    if let (Some(v), Some(t)) = (&mut visit, a.took) {
+                        v.took(t);
+                    }
+                }
             }
             m = reader.next() => {
                 heard = Instant::now();
@@ -513,8 +632,28 @@ async fn talk(
                     Some(FromDevice::Status(status)) => Event::Status { peer: peer.into(), id, status },
                     Some(FromDevice::HidGone(which)) => Event::HidGone { peer: peer.into(), id, which },
                     Some(FromDevice::Pong(n)) => {
-                        if let Some(v) = &mut visit {
+                        if let Some(v) = &mut visit
+                            && !motion.as_ref().is_some_and(|(m, _)| m.works(heard))
+                        {
                             v.answered(n, heard);
+                        }
+                        continue;
+                    }
+                    Some(FromDevice::Motion(port)) => {
+                        // Once: the steps are counted from the start of the connection.
+                        if motion.is_none() {
+                            let sock = datagrams(&s, port).inspect_err(|e| warn!(peer, error = %e, "no datagrams to the device")).ok();
+                            debug!(peer, port, "the device takes datagrams");
+                            let mut m = Motion::new(keys, heard);
+                            for old in pending.drain(..) {
+                                if let Some(step) = m.take(old) {
+                                    out.push(&step)?;
+                                }
+                            }
+                            if visit.is_some() {
+                                m.visiting();
+                            }
+                            motion = Some((m, sock));
                         }
                         continue;
                     }
@@ -528,35 +667,85 @@ async fn talk(
                 n = n.wrapping_add(1);
                 let now = Instant::now();
                 next_ping = now + if visit.is_some() { VISIT_PING } else { idle_ping(resting) };
-                if let Some(v) = &mut visit {
-                    v.asked(n, now);
+                // Behind others that did not go it would say nothing of the device.
+                if out.free() {
+                    if let Some(v) = &mut visit {
+                        v.asked(n, now);
+                    }
+                    out.push(&ToDevice::Ping(n).encode())?;
                 }
-                out.clear();
-                sealer.seal(&mut out, &ToDevice::Ping(n).encode())?;
-                write_in_time(&mut w, &out).await?;
             }
             _ = tokio::time::sleep_until(heard + silence) => {
                 return Err(std::io::Error::other("no sign of life"));
             }
         }
+        while out.free()
+            && let Some(m) = pending.pop_front()
+        {
+            out.push(&m.encode())?;
+        }
+        if !out.free() && out.since.elapsed() > STUCK {
+            return Err(std::io::Error::other("the device takes nothing"));
+        }
     }
 }
 
-/// `next` makes `m` pointless: two positions with nothing else in them.
-fn supersedes(next: &ToDevice, m: &ToDevice) -> bool {
-    matches!(
-        (m, next),
-        (
-            ToDevice::Pointer { buttons: a, wheel: 0, pan: 0, .. },
-            ToDevice::Pointer { buttons: b, .. },
-        ) if a == b
-    )
+/// The reading half, beside [`Outbox`].
+struct TcpReader<'a>(&'a TcpStream);
+
+impl tokio::io::AsyncRead for TcpReader<'_> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        loop {
+            std::task::ready!(self.0.poll_read_ready(cx))?;
+            match self.0.try_read(buf.initialize_unfilled()) {
+                Ok(n) => {
+                    buf.advance(n);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
 }
 
-async fn write_in_time<W: AsyncWriteExt + Unpin>(w: &mut W, out: &[u8]) -> std::io::Result<()> {
-    tokio::time::timeout(VISIT_SILENCE, w.write_all(out))
-        .await
-        .map_err(|_| std::io::Error::other("the device takes nothing"))?
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn heard_of(motion: &Option<(Motion, Option<UdpSocket>)>, buf: &mut [u8]) -> std::io::Result<usize> {
+    match motion {
+        Some((_, Some(s))) => s.recv(buf).await,
+        _ => std::future::pending().await,
+    }
+}
+
+/// `m` after what waits: of positions alone only the last stays, and of motion the sum.
+fn queue(pending: &mut VecDeque<ToDevice>, m: ToDevice) {
+    match (pending.back_mut(), &m) {
+        (Some(last @ ToDevice::Pointer { wheel: 0, pan: 0, .. }), ToDevice::Pointer { buttons, .. })
+            if matches!(last, ToDevice::Pointer { buttons: b, .. } if b == buttons) =>
+        {
+            *last = m;
+        }
+        (
+            Some(ToDevice::Move { buttons: a, dx, dy, wheel, pan }),
+            ToDevice::Move { buttons: b, dx: x, dy: y, wheel: w, pan: p },
+        ) if a == b => {
+            *dx += x;
+            *dy += y;
+            *wheel += w;
+            *pan += p;
+        }
+        _ => pending.push_back(m),
+    }
 }
 
 #[cfg(test)]
@@ -771,7 +960,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_device_that_goes_quiet_in_a_visit_is_gone_in_about_a_second() {
+    async fn a_device_that_goes_quiet_in_a_visit_is_gone_in_a_few() {
         let mut b = bench().await;
         let mut s = b.connect().await;
         channel::dial(&mut s, &[7; 32], &hello("phone")).await.unwrap();
@@ -779,17 +968,174 @@ pub(crate) mod tests {
         tx.send(ToDevice::Enter).await.unwrap();
         let t = Instant::now();
         assert!(matches!(b.event().await, Event::Down { .. }));
-        assert!((1000..2000).contains(&(t.elapsed().as_millis() as u64)), "{:?}", t.elapsed());
+        assert!((3800..4800).contains(&(t.elapsed().as_millis() as u64)), "{:?}", t.elapsed());
         drop(s);
     }
 
     #[test]
-    fn only_bare_motion_is_left_out() {
-        let p = |buttons, wheel| ToDevice::Pointer { x: 0.0, y: 0.0, buttons, wheel, pan: 0 };
-        assert!(supersedes(&p(0, 0), &p(0, 0)));
-        assert!(supersedes(&p(0, 1), &p(0, 0)));
-        assert!(!supersedes(&p(1, 0), &p(0, 0)), "where the press happens");
-        assert!(!supersedes(&p(0, 0), &p(0, 1)), "a wheel step is never lost");
-        assert!(!supersedes(&ToDevice::Leave, &p(0, 0)));
+    fn of_motion_that_waits_only_what_counts_stays() {
+        let p = |x, buttons, wheel| ToDevice::Pointer { x, y: 0.0, buttons, wheel, pan: 0 };
+        let m = |dx, buttons| ToDevice::Move { buttons, dx, dy: 1, wheel: 1, pan: 0 };
+        let left = |of: &[ToDevice]| {
+            let mut q = VecDeque::new();
+            of.iter().for_each(|m| queue(&mut q, m.clone()));
+            Vec::from(q)
+        };
+        assert_eq!(left(&[p(1.0, 0, 0), p(2.0, 0, 0), p(3.0, 0, 1)]), [p(3.0, 0, 1)]);
+        assert_eq!(left(&[p(1.0, 0, 1), p(2.0, 0, 0)]).len(), 2, "a wheel step is never lost");
+        assert_eq!(left(&[p(1.0, 0, 0), p(1.0, 1, 0)]).len(), 2, "where the press happens");
+        assert_eq!(left(&[m(3, 0), m(4, 0)]), [ToDevice::Move { buttons: 0, dx: 7, dy: 2, wheel: 2, pan: 0 }]);
+        assert_eq!(left(&[m(3, 0), m(4, 1)]).len(), 2);
+        assert_eq!(left(&[p(1.0, 0, 0), ToDevice::Leave, p(1.0, 0, 0)]).len(), 3);
+    }
+
+    /// The app on a real socket: says where it takes datagrams, and answers them.
+    pub(crate) struct Phone {
+        pub taker: crate::motion::tests::Taker,
+        r: Reader<tokio::net::tcp::OwnedReadHalf>,
+        w: tokio::net::tcp::OwnedWriteHalf,
+        sealer: Sealer,
+        udp: UdpSocket,
+        /// Answers to nothing that comes by it.
+        pub deaf: bool,
+    }
+
+    impl Phone {
+        async fn new(mut s: TcpStream, key: u8) -> Self {
+            let keys = channel::dial(&mut s, &[key; 32], &hello("phone")).await.unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.set_nodelay(true).unwrap();
+            let (r, w) = s.into_split();
+            let taker = crate::motion::tests::Taker::new(&keys);
+            let mut p = Self { taker, r: Reader::new(r, &keys.desktop), w, sealer: Sealer::new(&keys.device), udp, deaf: false };
+            p.say(FromDevice::Motion(p.udp.local_addr().unwrap().port())).await;
+            p
+        }
+
+        async fn say(&mut self, m: FromDevice) {
+            let mut out = Vec::new();
+            self.sealer.seal(&mut out, &m.encode()).unwrap();
+            self.w.write_all(&out).await.unwrap();
+        }
+
+        /// One thing more that came, by either way.
+        async fn next(&mut self) -> bool {
+            let mut d = [0u8; 2048];
+            tokio::select! {
+                m = self.r.next() => {
+                    let Ok(m) = m else { return false };
+                    match m[0] {
+                        0x0b => self.taker.step(&m[1..]),
+                        0x0c => self.taker.place(&m[1..]),
+                        0x09 => self.say(FromDevice::Pong(u32::from_le_bytes(m[1..].try_into().unwrap()))).await,
+                        _ => {}
+                    }
+                }
+                r = self.udp.recv_from(&mut d) => {
+                    let (n, from) = r.unwrap();
+                    if !self.deaf && let Some(a) = self.taker.datagram(&d[..n]) {
+                        self.udp.send_to(&a, from).await.unwrap();
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    fn mv(dx: i32) -> ToDevice {
+        ToDevice::Move { buttons: 0, dx, dy: 0, wheel: 0, pan: 0 }
+    }
+
+    #[tokio::test]
+    async fn motion_gets_there_with_the_datagrams_and_without_them() {
+        for deaf in [false, true] {
+            let mut b = bench().await;
+            let s = b.connect().await;
+            let phone = Phone::new(s, 7);
+            let (mut phone, up) = tokio::join!(phone, b.event());
+            phone.deaf = deaf;
+            let Event::Up { tx, .. } = up else { panic!() };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(ToDevice::Enter).await.unwrap();
+            for _ in 0..50 {
+                tx.send(mv(3)).await.unwrap();
+            }
+            tx.send(ToDevice::Press { buttons: 1, lines: "press\n".into() }).await.unwrap();
+            tx.send(ToDevice::Text("a".into())).await.unwrap();
+            let there = async {
+                while phone.taker.steps.len() < 3 || phone.taker.place.0 != 150 {
+                    assert!(phone.next().await);
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), there).await.expect("in time");
+            let kinds: Vec<u8> = phone.taker.steps.iter().map(|s| s[0]).collect();
+            assert_eq!(kinds, [0x01, 0x07, 0x04], "deaf {deaf}");
+        }
+    }
+
+    /// `LUME_BENCH=<seconds>`, in a network of its own with a bad air (`tc netem`): how old the
+    /// position on the device is, and how long a click takes, while a hand moves.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement"]
+    async fn bad_air() {
+        let secs: u64 = std::env::var("LUME_BENCH").unwrap().parse().unwrap();
+        let mut b = bench().await;
+        let mut downs = 0;
+        let (mut old, mut clicks) = (Vec::<u32>::new(), Vec::<u32>::new());
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            let s = b.connect().await;
+            let made = tokio::time::timeout(Duration::from_secs(3), Phone::new(s, 7)).await;
+            let Ok(mut phone) = made else { continue };
+            let Event::Up { tx, .. } = b.event().await else { panic!() };
+            let start = Instant::now();
+            let ms = move || start.elapsed().as_millis() as u32;
+            let _ = tx.send(ToDevice::Enter).await;
+            let hand = tokio::spawn(async move {
+                let mut at = 0u32;
+                let mut tick = tokio::time::interval(Duration::from_millis(4));
+                let mut pressed = Vec::new();
+                while Instant::now() < end {
+                    tick.tick().await;
+                    let now = ms();
+                    // The way says when: a step of 1 is a millisecond.
+                    if tx.try_send(mv((now - at) as i32)).is_err() {
+                        break;
+                    }
+                    at = now;
+                    if now / 500 > pressed.len() as u32 {
+                        pressed.push(now);
+                        let _ = tx.try_send(ToDevice::Text("x".into()));
+                    }
+                }
+                pressed
+            });
+            let mut seen = Vec::new();
+            let mut look = tokio::time::interval(Duration::from_millis(5));
+            while Instant::now() < end {
+                tokio::select! {
+                    more = phone.next() => {
+                        if !more { break }
+                        while phone.taker.steps.len() > seen.len() + 1 {
+                            seen.push(ms());
+                        }
+                    }
+                    _ = look.tick() => if ms() > 2000 { old.push(ms().saturating_sub(phone.taker.place.0 as u32)) },
+                }
+            }
+            drop(phone);
+            let pressed = hand.await.unwrap();
+            clicks.extend(seen.iter().zip(&pressed).map(|(s, p)| s - p));
+            if Instant::now() < end {
+                downs += 1;
+                while !matches!(b.event().await, Event::Down { .. }) {}
+            }
+        }
+        for (what, mut v) in [("old", old), ("click", clicks)] {
+            v.sort_unstable();
+            let at = |p: usize| v[(v.len() * p / 100).min(v.len() - 1)];
+            println!("BENCH {what} ms: n {} median {} p90 {} p99 {} max {}", v.len(), at(50), at(90), at(99), at(100));
+        }
+        println!("BENCH downs {downs}");
     }
 }
