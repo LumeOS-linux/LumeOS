@@ -58,8 +58,6 @@ const SIDEBAR_W: f32 = 248.0;
 const NAV_BTN: f32 = 30.0;
 /// Between the two of them.
 const NAV_GAP: f32 = 2.0;
-/// What a long title leaves before the window's buttons.
-const TITLE_CLEAR: f32 = 12.0;
 /// Around the page, in the new look.
 const PAGE_PAD: f32 = 26.0;
 const SEARCH_H: f32 = widgets::TOOLBAR_H;
@@ -978,7 +976,7 @@ impl App {
             None => vec![here.into()],
         };
         // Right after the arrows. The page this one is in is the first to be cut.
-        let title = widget::container(widgets::last_whole(title, 8.0)).padding([0.0, TITLE_CLEAR - t.window.gap, 0.0, 0.0]);
+        let title = widget::container(widgets::last_whole(title, 8.0)).padding([0.0, t.window.title_end - t.window.gap, 0.0, 0.0]);
         let bar = frame::bar(self.frame_lights(), p, |event| match event {
             Bar::Lights(e) => Message::Lights(e),
             Bar::Menu => Message::WindowMenu,

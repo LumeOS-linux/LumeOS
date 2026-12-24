@@ -2291,7 +2291,7 @@ fn the_title_is_right_after_the_arrows() {
                 let right = here.x + here.width;
                 let buttons = width - w.pad_x - 3.0 * w.button;
                 let case = format!("{section:?} {letters} {width}: {first:?} to {here:?}");
-                assert!((first.x - begins).abs() <= 0.5 && right <= buttons - TITLE_CLEAR + 0.5, "{case}");
+                assert!((first.x - begins).abs() <= 0.5 && right <= buttons - w.title_end + 0.5, "{case}");
                 if whole.is_empty() {
                     whole = vec![first.width, here.width];
                 }
