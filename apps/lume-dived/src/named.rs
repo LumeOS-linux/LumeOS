@@ -275,14 +275,19 @@ impl NameAsked {
     }
 
     /// The request of before, when `said` answers that it was for the menu or the program, and for no file. Only an answer
-    /// and nothing more: "abre o menu Editar" is a new request.
+    /// and nothing more, as "um menu" and "a opção 2, por favor": with any other word, as in "abre o menu Editar" and in "não
+    /// quero o menu", it is a new request.
     pub(crate) fn other(&mut self, said: &str, now: Instant) -> Option<String> {
         let Other(request, last) = self.1.take()?;
         let waits = self.0.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) <= Self::LASTS);
-        let said = low(bare(said));
-        let words: Vec<&str> = said.split_whitespace().filter(|w| !["o", "a", "the"].contains(w)).collect();
-        let [word] = words.as_slice() else { return None };
-        let is_other = ["menu", "programa", "program", "app", "aplicativo"].contains(word) || nth(word) == Some(last);
+        const THINGS: [&str; 5] = ["menu", "programa", "program", "app", "aplicativo"];
+        const AROUND: [&str; 21] = [
+            "o", "a", "um", "uma", "the", "e", "era", "foi", "ou", "de", "do", "opcao", "numero", "por", "favor", "option", "number", "it", "is", "s", "please",
+        ];
+        let said = low(said);
+        let words: Vec<&str> = said.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let says = |w: &str| THINGS.contains(&w) || nth(w) == Some(last);
+        let is_other = words.iter().any(|w| says(w)) && words.iter().all(|w| says(w) || AROUND.contains(w)) && !said.contains('?');
         (waits && is_other).then(|| {
             self.0 = None;
             request
@@ -324,7 +329,9 @@ impl Waiting {
             return Some(by_name(name, Wanted::Either));
         }
         let word = low(name);
-        let nth = word.split_whitespace().filter_map(nth).min();
+        // "Um menu" is no number one, and "um" alone is.
+        let alone = word.split_whitespace().count() == 1;
+        let nth = word.split_whitespace().filter(|w| alone || *w != "um").filter_map(nth).min();
         let mut inside = self.0.iter().filter(|f| f.folder().file_name().is_some_and(|n| is_named(name, &n.to_string_lossy())));
         let by_folder = inside.next().filter(|_| inside.next().is_none());
         by_folder.or_else(|| self.0.get(nth?)).cloned().map(Request::This)
@@ -351,12 +358,12 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    /// A guess counts only when something has exactly that name, or has it after a "de": "a pasta de downloads". All the
-    /// rest goes on as it is.
+    /// A guess counts only when something has exactly that name. A folder may have it after a "de": "a pasta de downloads". Not
+    /// a file: "a foto do perfil" is of the page in front, and a "perfil.png" somewhere is not. All the rest goes on as it is.
     async fn if_there(self, shared: &Arc<TokioMutex<SharedState>>) -> Option<Self> {
         match self {
             Self::Guess(name, wanted) => {
-                let short = strip_words(&name, &["de", "do", "da", "dos", "das"]);
+                let short = strip_words(&name, &["de", "do", "da", "dos", "das"]).filter(|_| wanted == Wanted::Folder);
                 let shorter = async { Some(look_for(shared, short?, wanted).await) };
                 // At the same time: the second search costs no second wait.
                 let (seen, other) = tokio::join!(look_for(shared, &name, wanted), shorter);
@@ -610,7 +617,11 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             let first: Vec<Found> = seen.exact.into_iter().take(2).map(|(_, found)| found).collect();
             let list: Vec<String> = first.iter().zip(1..).map(|(f, n)| format!("{n}) {} em {}", called(f), shown(&place(f, &home)))).collect();
             let question = format!("Achei isso nas suas pastas, e também pode ser um menu ou um programa. Qual abro? {}; {}) o menu ou programa", list.join("; "), first.len() + 1);
-            shared.lock().await.name_asked.ask_either(Instant::now(), first, request);
+            let mut st = shared.lock().await;
+            if st.halt.load(Ordering::Acquire) != epoch {
+                return Err(crate::daemon::STOPPED.to_string().into());
+            }
+            st.name_asked.ask_either(Instant::now(), first, request);
             return Err(Told { user: question, model: "asked the user which one, on the HUD. Stop here: the user answers there".into() });
         }
         Request::Name(name, wanted) | Request::Guess(name, wanted) | Request::Part(name, wanted) => {
@@ -902,9 +913,13 @@ fn inside(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     (!rest.components().any(|c| is_closed(&low(&c.as_os_str().to_string_lossy())))).then_some(real.clone())
 }
 
-/// The whole name, or the name without its ending. Both in the form of [`low`].
+/// The whole name, or the name without its ending. Both in the form of [`low`]. Nobody says what is between the words, so
+/// "gastos 2025" is "gastos_2025.xlsx": with "gastos-2025.xlsx" beside it there are two, and the user is asked.
 fn is_called(called: &str, name: &str) -> bool {
-    called == name || called.rsplit_once('.').is_some_and(|(stem, _)| stem == name)
+    // Nothing is copied: this is asked of every name in the home.
+    let between = |b: u8| matches!(b, b' ' | b'_' | b'-' | b'.');
+    let same = |text: &str| text.len() == name.len() && text.bytes().zip(name.bytes()).all(|(a, b)| a == b || between(a) && between(b));
+    same(called) || called.rsplit_once('.').is_some_and(|(stem, _)| same(stem))
 }
 
 /// All the words of `name` are in it.
@@ -1412,7 +1427,7 @@ mod tests {
     /// What begins with the kind of a file and is no name of one, in the words of every day.
     const NO_NAMES: &[&str] = &[
         "abre a pasta dos documentos", "abre a pasta do projeto", "abre a pasta Enviados no Gmail", "abre a pasta de spam",
-        "abre a foto do perfil dela", "abre a foto dela no Instagram", "abre o vídeo do YouTube", "abre a música da Anitta no Spotify",
+        "abre a foto do perfil", "abre a imagem do logo", "abre o vídeo do curso", "abre o documento da ata", "abre a foto do perfil dela", "abre a foto dela no Instagram", "abre o vídeo do YouTube", "abre a música da Anitta no Spotify",
         "abre a planilha de gastos no navegador", "abre o arquivo mais recente", "abre o arquivo que eu baixei ontem", "abre a imagem maior", "abre o documento novo",
         "abre o vídeo em tela cheia", "abre o documento em outra aba", "abre a imagem em uma nova aba", "abre a apresentação em modo de slides",
         "abre o anexo fatura.pdf", "abre o link relatorio.pdf", "open https://site.com/a.pdf", "abre site.com/manual.pdf",
@@ -1431,6 +1446,9 @@ mod tests {
         let photos = home.0.join("Pictures/Fotos");
         home.put("Documents/Relatório Final.pdf", b"%PDF", 1);
         home.put("Pictures/capa.png", b"x", 1);
+        for file in ["Pictures/perfil.png", "Pictures/logo.png", "Videos/curso.mp4", "Documents/ata.pdf"] {
+            home.put(file, b"x", 1);
+        }
         // nothing that is only like it opens for a guess, and the "menu" of a project is no menu.txt of the user
         home.put("Documents/Gastos de gastos no navegador.ods", b"PK", 1);
         home.put("Development/app/menu.txt", b"x", 1);
@@ -1462,6 +1480,15 @@ mod tests {
         for (said, folder) in [("abre a pasta de downloads", "Downloads"), ("abre a pasta das fotos", "Pictures/Fotos"), ("abre a pasta Da Vinci", "Documents/Da Vinci"), ("abre a pasta Vinci", "Documents/Vinci")] {
             assert_eq!(opens(said), Some(home.0.join(folder)), "{said}");
         }
+        // what stands between the words is not said, and one word more or less is another name
+        home.put("Documents/gastos_2025.xlsx", b"PK", 1);
+        assert_eq!(opens("abre a planilha gastos 2025"), Some(home.0.join("Documents/gastos_2025.xlsx")));
+        for said in ["abre a planilha gastos", "abre a planilha gastos 2025 final", "abre a planilha gastos2025"] {
+            assert_eq!(runtime.block_on(asked(&shared, said)), None, "{said}");
+        }
+        home.put("Downloads/gastos-2025.xlsx", b"PK", 1);
+        let two = (0..20).any(|_| matches!(runtime.block_on(asked(&shared, "abre a planilha gastos 2025")), Some(Request::Seen(_, seen)) if seen.exact.len() == 2 && seen.only().is_none()));
+        assert!(two, "it asks which one");
         assert_eq!(opens("abre o arquivo Relatório Final"), Some(home.0.join("Documents/Relatório Final.pdf")));
         // what is a name for sure is told to be missing, as ever
         for said in ["abre nada.pdf", "abre a pasta \"Nada\"", "abre o arquivo chamado nada", "abre ~/nada"] {
@@ -1474,15 +1501,23 @@ mod tests {
             let either = (0..20).find_map(|_| runtime.block_on(asked(&shared, said))).unwrap();
             let Request::Either(request, seen) = &either else { panic!("{either:?}") };
             assert!(request == said && seen.exact.len() == 1 && seen.exact[0].1.path == home.0.join(file), "{either:?}");
-            for (answer, other) in [("o menu", true), ("2", true), ("o segundo", true), ("o programa.", true), ("1", false), ("abre o menu Editar", false)] {
+            for (answer, other) in [
+                ("o menu", true), ("2", true), ("o segundo", true), ("o programa.", true), ("um menu", true), ("um programa", true), ("É o menu!", true),
+                ("o menu, por favor", true), ("a opção 2", true), ("1", false), ("um", false), ("o primeiro", false),
+                // each is a new request, and opens nothing by itself
+                ("abre o menu Editar", false), ("não quero o menu", false), ("um menu bonito", false), ("o menu?", false),
+            ] {
                 let why = runtime.block_on(open(&shared, 0, either.clone())).unwrap_err();
                 assert!(why.user.contains("Qual abro? 1) ") && why.user.ends_with("; 2) o menu ou programa") && is_said_to_the_user(&why.user), "{why:?}");
                 assert!(!why.model.contains("Documents") && !why.model.contains("Pictures"), "{why:?}");
                 let mut st = runtime.block_on(shared.lock());
                 assert_eq!(st.name_asked.other(answer, Instant::now()).as_deref(), other.then_some(said), "{answer}");
                 let file = st.name_asked.take(Instant::now()).and_then(|waiting| waiting.answer(answer));
-                assert_eq!(matches!(file, Some(Request::This(_))), answer == "1", "{answer}: {file:?}");
+                assert_eq!(matches!(file, Some(Request::This(_))), ["1", "um", "o primeiro"].contains(&answer), "{answer}: {file:?}");
             }
+            // stopped before it was asked: there is nothing to answer
+            assert_eq!(runtime.block_on(open(&shared, 7, either.clone())).unwrap_err().user, crate::daemon::STOPPED);
+            assert!(runtime.block_on(shared.lock()).name_asked.take(Instant::now()).is_none());
             // too late, and once
             runtime.block_on(open(&shared, 0, either.clone())).unwrap_err();
             let mut st = runtime.block_on(shared.lock());
@@ -1490,7 +1525,8 @@ mod tests {
             assert_eq!(st.name_asked.other("o menu", Instant::now()), None);
         }
         // who says the kind in Portuguese means the file
-        assert_eq!(opens("abre o arquivo menu"), None, "two of them");
+        let both = (0..20).any(|_| matches!(runtime.block_on(asked(&shared, "abre o arquivo menu")), Some(Request::Seen(_, seen)) if seen.exact.len() == 2));
+        assert!(both, "menu.txt of the user and the one of a project, and no menu of the screen");
         assert_eq!(opens("abre a imagem capa"), Some(home.0.join("Pictures/capa.png")));
         // and where the Dive does not act nothing is looked for
         runtime.block_on(shared.lock()).status.mode = lume_wm::DiveMode::Guide;
