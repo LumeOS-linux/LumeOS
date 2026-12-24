@@ -139,6 +139,8 @@ enum Internal {
         size: Option<(u32, u32)>,
         /// Android's pointer speed setting, when it was asked for.
         speed: Option<i32>,
+        /// Which Android it is, when that was.
+        sdk: Option<u8>,
     },
     Comp(u64, FromComp),
     CompClosed(u64),
@@ -283,6 +285,8 @@ struct NetDev {
     tx: mpsc::Sender<ToDevice>,
     /// What it last said of itself.
     status: Option<Status>,
+    /// Which Android it is, once it said.
+    sdk: Option<u8>,
     /// Told that its cable is what is used ([`ToDevice::Rest`]).
     resting: bool,
 }
@@ -379,6 +383,8 @@ struct Dev {
     starting: Option<Starting>,
     /// Pointer speed read from the device (used unless the config sets one).
     device_speed: Option<i32>,
+    /// Which Android it is (`Build.VERSION.SDK_INT`), once known: they accelerate a mouse differently.
+    sdk: Option<u8>,
     /// A click over there may have been on that very setting: read it again.
     speed_check: Option<Instant>,
     /// Its screen and speed are being asked with `adb`.
@@ -1004,6 +1010,7 @@ impl Daemon {
                     keyboard_retry: None,
                     starting: None,
                     device_speed: None,
+                    sdk: None,
                     speed_check: None,
                     asking: Asking::No,
                     question: None,
@@ -1048,12 +1055,13 @@ impl Daemon {
         if let Some(d) = self.devs.get(serial)
             && d.via != Via::Usb
         {
-            if let Some(s) = d.cfg.peer().and_then(|p| self.nets.get(p)).and_then(|n| n.status) {
+            if let Some((s, sdk)) = d.cfg.peer().and_then(|p| self.nets.get(p)).and_then(|n| Some((n.status?, n.sdk))) {
                 let _ = self.tx.try_send(Internal::Size {
                     serial: serial.to_string(),
                     life: d.life,
                     size: Some((s.width as u32, s.height as u32)),
                     speed: s.speed.map(i32::from),
+                    sdk,
                 });
             }
             return;
@@ -1075,8 +1083,8 @@ impl Daemon {
         let task = tokio::spawn(async move {
             let size = adb::display_size(&adb, &serial, wait).await;
             // One that did not answer is not waited for twice.
-            let speed = if speed && size.is_some() { adb::pointer_speed(&adb, &serial, wait).await } else { None };
-            let _ = tx.send(Internal::Size { serial, life, size, speed }).await;
+            let (speed, sdk) = if speed && size.is_some() { adb::pointer_speed(&adb, &serial, wait).await } else { (None, None) };
+            let _ = tx.send(Internal::Size { serial, life, size, speed, sdk }).await;
         });
         d.question = Some(task.abort_handle());
     }
@@ -1280,7 +1288,7 @@ impl Daemon {
         match ev {
             net::Event::Up { peer, id, tx } => {
                 // A newer connection of the same device replaces the older.
-                self.nets.insert(peer, NetDev { id, tx, status: None, resting: false });
+                self.nets.insert(peer, NetDev { id, tx, status: None, sdk: None, resting: false });
             }
             net::Event::Status { peer, id, status } => {
                 let Some(n) = self.nets.get_mut(&peer).filter(|n| n.id == id) else {
@@ -1288,15 +1296,14 @@ impl Daemon {
                 };
                 n.status = Some(status);
                 self.resume_of(&peer);
-                let serials: Vec<String> = self
-                    .devs
-                    .values()
-                    .filter(|d| d.cfg.peer() == Some(&peer) && matches!(d.via, Via::Wifi { id: i, .. } if i == id))
-                    .map(|d| d.serial.clone())
-                    .collect();
-                for s in serials {
-                    self.query_size(&s);
-                }
+                self.query_sizes_over(&peer, id);
+            }
+            net::Event::Android { peer, id, sdk } => {
+                let Some(n) = self.nets.get_mut(&peer).filter(|n| n.id == id) else {
+                    return;
+                };
+                n.sdk = Some(sdk);
+                self.query_sizes_over(&peer, id);
             }
             net::Event::HidGone { peer, id, which } => {
                 let hit = self
@@ -1333,6 +1340,19 @@ impl Daemon {
             }
         }
         self.reroute = true;
+    }
+
+    /// What the devices on connection `id` said of themselves is to be looked at.
+    fn query_sizes_over(&mut self, peer: &str, id: u64) {
+        let serials: Vec<String> = self
+            .devs
+            .values()
+            .filter(|d| d.cfg.peer() == Some(peer) && matches!(d.via, Via::Wifi { id: i, .. } if i == id))
+            .map(|d| d.serial.clone())
+            .collect();
+        for s in serials {
+            self.query_size(&s);
+        }
     }
 
     /// Says something to a device on the sealed channel; `false` when it is
@@ -1503,12 +1523,14 @@ impl Daemon {
                 life,
                 size,
                 speed,
+                sdk,
             } => {
                 // Asked by a linking that is over: it says nothing of this one.
                 let Some(d) = self.devs.get_mut(&serial).filter(|d| d.life == life) else {
                     return;
                 };
                 let again = std::mem::replace(&mut d.asking, Asking::No) == Asking::OutAndAgain;
+                d.sdk = sdk.or(d.sdk);
                 self.size_known(&serial, size, speed).await;
                 // Not at once: a visit may have just begun.
                 if again && let Some(d) = self.devs.get_mut(&serial) {
@@ -1974,14 +1996,12 @@ impl Daemon {
         let Some(d) = self.devs.get_mut(serial) else {
             return;
         };
-        if speed.is_some() && speed != d.device_speed {
-            d.device_speed = speed;
-            let accel = d.cfg.accel(speed);
-            if let Some(c) = d.ctl.as_mut() {
-                c.set_accel(accel);
-            } else if let Some(s) = d.starting.as_mut() {
-                s.ctl.set_accel(accel);
-            }
+        d.device_speed = speed.or(d.device_speed);
+        let accel = d.cfg.accel(d.device_speed, d.sdk);
+        if let Some(c) = d.ctl.as_mut() {
+            c.set_accel(accel);
+        } else if let Some(s) = d.starting.as_mut() {
+            s.ctl.set_accel(accel);
         }
         let Some((w, h)) = size else {
             if d.ctl.is_some() || d.starting.is_some() {
@@ -2013,7 +2033,7 @@ impl Daemon {
             width: w,
             height: h,
             push: d.cfg.push_rule(),
-            accel: d.cfg.accel(d.device_speed),
+            accel,
             exact,
         });
         if exact {
@@ -2736,7 +2756,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell settings get system pointer_speed') echo $S >> \"$D/speeds\"; echo 0;;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
+                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell settings get system pointer_speed; getprop ro.build.version.sdk') echo $S >> \"$D/speeds\"; echo 0;;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
                 dir.display()
             ),
         )
@@ -3026,7 +3046,7 @@ mod tests {
                 width: 2560,
                 height: 1600,
                 push: dev.cfg.push_rule(),
-                accel: dev.cfg.accel(None),
+                accel: dev.cfg.accel(None, None),
                 exact: false,
             });
             c.connected(Duration::ZERO);
@@ -3068,6 +3088,25 @@ mod tests {
 
     fn drain(phone: &mut mpsc::Receiver<ToDevice>) -> Vec<ToDevice> {
         std::iter::from_fn(|| phone.try_recv().ok()).collect()
+    }
+
+    /// Placed by the rule of Android 14, the pointer came in at the bottom of an Android 16.
+    #[tokio::test]
+    async fn the_pointer_goes_by_the_curve_of_the_android_there_is() {
+        use crate::pointer::AccelParams;
+        let (mut d, _path, mut rx) = unit_daemon("android", PHONE);
+        d.devices_changed(cable(&["RXCT"])).await;
+        mice_up(&mut d);
+        d.size_known("RXCT", Some((2560, 1600)), Some(0)).await;
+        let accel = |d: &Daemon| d.devs["RXCT"].ctl.as_ref().unwrap().accel();
+        assert_eq!(accel(&d), AccelParams::of(34, 0), "not known: as it was");
+        let life = d.devs["RXCT"].life;
+        d.internal(Internal::Size { serial: "RXCT".into(), life, size: Some((2560, 1600)), speed: Some(0), sdk: Some(36) }).await;
+        assert_eq!(accel(&d), AccelParams::of(36, 0));
+        // Asked without it, or not answered: it is the same Android.
+        d.size_known("RXCT", Some((2560, 1600)), None).await;
+        assert_eq!(accel(&d), AccelParams::of(36, 0));
+        rx.close();
     }
 
     /// The size as the device said it; the keyboard layout comes from a thread
@@ -3209,7 +3248,7 @@ mod tests {
 
         d.size_known("RXCT", Some((2560, 1600)), Some(-7)).await;
         assert_eq!(d.devs["RXCT"].device_speed, Some(-7));
-        let told = d.devs["RXCT"].cfg.accel(Some(-7));
+        let told = d.devs["RXCT"].cfg.accel(Some(-7), None);
         assert_eq!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), told);
         // The visit's end asks by itself: no second question after it.
         d.from_comp(FromComp::Button { code: 0x110, pressed: true }).await;
@@ -3326,7 +3365,7 @@ mod tests {
         d.size_known("RXCT", Some((2560, 1600)), Some(3)).await;
         let accel = d.devs["RXCT"].ctl.as_ref().unwrap().accel();
         // One that was already on its way to the loop when the cable went.
-        let answer = |life, v| Internal::Size { serial: "RXCT".into(), life, size: Some((2560, 1600)), speed: Some(v) };
+        let answer = |life, v| Internal::Size { serial: "RXCT".into(), life, size: Some((2560, 1600)), speed: Some(v), sdk: None };
         d.internal(answer(old, -7)).await;
         assert_eq!(d.devs["RXCT"].device_speed, Some(3));
         assert_eq!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), accel);

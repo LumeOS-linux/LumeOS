@@ -300,13 +300,11 @@ impl DeviceLink {
         }
     }
 
-    /// The configured speed wins over the one read from the device.
-    pub fn accel(&self, device_speed: Option<i32>) -> AccelParams {
+    /// The configured speed wins over the one read from the device. An Android not known is taken
+    /// for one before 16.
+    pub fn accel(&self, device_speed: Option<i32>, sdk: Option<u8>) -> AccelParams {
         let speed = self.pointer_speed.or(device_speed).unwrap_or(0);
-        AccelParams {
-            scale: (speed.clamp(-7, 7) as f32 / 4.0).exp2(),
-            ..AccelParams::default()
-        }
+        AccelParams::of(sdk.unwrap_or(0), speed.clamp(-7, 7) as i8)
     }
 }
 
@@ -407,11 +405,11 @@ mod tests {
         // F61: a file without them gets the deliberate push.
         assert_eq!(cfg.devices[0].push(), (120, 150, 200));
         assert_eq!(cfg.devices[0].push_rule(), crate::session::PushRule::default());
-        assert_eq!(cfg.devices[0].accel(None).scale, 1.0);
-        assert_eq!(cfg.devices[3].accel(None).scale, 2.0);
+        assert_eq!(cfg.devices[0].accel(None, None).scale, 1.0);
+        assert_eq!(cfg.devices[3].accel(None, None).scale, 2.0);
         // Unset: what the device says; set: the configuration wins.
-        assert_eq!(cfg.devices[0].accel(Some(-4)).scale, 0.5);
-        assert_eq!(cfg.devices[3].accel(Some(-4)).scale, 2.0);
+        assert_eq!(cfg.devices[0].accel(Some(-4), None).scale, 0.5);
+        assert_eq!(cfg.devices[3].accel(Some(-4), None).scale, 2.0);
     }
 
     #[test]

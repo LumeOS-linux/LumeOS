@@ -126,6 +126,8 @@ pub enum Event {
     /// Device `peer` (its pairing id) proved itself on connection `id`.
     Up { peer: String, id: u64, tx: mpsc::Sender<ToDevice> },
     Status { peer: String, id: u64, status: Status },
+    /// Which Android it is (`Build.VERSION.SDK_INT`): from an app that takes datagrams.
+    Android { peer: String, id: u64, sdk: u8 },
     HidGone { peer: String, id: u64, which: Which },
     Down { peer: String, id: u64 },
 }
@@ -709,7 +711,7 @@ async fn talk(
                             }
                             motion = Some((m, sock));
                         }
-                        continue;
+                        Event::Android { peer: peer.into(), id, sdk }
                     }
                     None => continue,
                 };

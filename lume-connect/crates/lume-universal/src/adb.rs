@@ -149,11 +149,18 @@ pub fn parse_pointer_speed(text: &str) -> Option<i32> {
     }
 }
 
-/// Asked with `adb`, for at most `wait`.
-pub async fn pointer_speed(adb: &str, serial: &str, wait: Duration) -> Option<i32> {
-    let args = ["-s", serial, "shell", "settings", "get", "system", "pointer_speed"];
-    let out = output_in(wait, Command::new(adb).args(args)).await.filter(answered)?;
-    parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
+/// That, and which Android it is (`Build.VERSION.SDK_INT`): asked with `adb`, for at most `wait`.
+pub async fn pointer_speed(adb: &str, serial: &str, wait: Duration) -> (Option<i32>, Option<u8>) {
+    let args = ["-s", serial, "shell", "settings get system pointer_speed; getprop ro.build.version.sdk"];
+    match output_in(wait, Command::new(adb).args(args)).await.filter(answered) {
+        Some(out) => parse_speed_and_sdk(&String::from_utf8_lossy(&out.stdout)),
+        None => (None, None),
+    }
+}
+
+fn parse_speed_and_sdk(text: &str) -> (Option<i32>, Option<u8>) {
+    let mut lines = text.lines();
+    (lines.next().and_then(parse_pointer_speed), lines.next().and_then(|l| l.trim().parse().ok()))
 }
 
 /// How long a read-only query that a decision waits on may take (a device
@@ -298,5 +305,8 @@ mod tests {
         assert_eq!(parse_pointer_speed("null\n"), Some(0));
         assert_eq!(parse_pointer_speed(""), None);
         assert_eq!(parse_pointer_speed("12"), None);
+        assert_eq!(parse_speed_and_sdk("null\n36\n"), (Some(0), Some(36)));
+        assert_eq!(parse_speed_and_sdk("Failure calling service settings\n34\n"), (None, Some(34)));
+        assert_eq!(parse_speed_and_sdk("-3\n"), (Some(-3), None));
     }
 }
