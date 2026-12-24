@@ -1085,14 +1085,14 @@ fn names_to_remove(asked: &str, app: &App) -> bool {
     let is_named = |some: &[&str]| some.join(" ").len() > 2 && app.fits(&some.join(" ")) >= IN_THE_NAME;
     // "Tira o GIMP", but not "apaga a linha no GIMP": these say it only right before the name.
     let right_before = || {
-        words.iter().enumerate().filter(|(_, word)| ["tir", "apag", "exclu", "delet"].iter().any(|begins| word.starts_with(begins))).any(|(i, _)| {
+        words.iter().enumerate().filter(|(_, word)| ["remov", "tir", "apag", "exclu", "delet"].iter().any(|begins| word.starts_with(begins))).any(|(i, _)| {
             let skip = words[i + 1..].iter().take_while(|word| matches!(**word, "o" | "a" | "app" | "aplicativo" | "programa" | "do" | "da")).count();
             let rest = &words[i + 1 + skip..];
             // The name begins there: "linha no GIMP" has one in it, and is none.
             (1..=rest.len().min(4)).any(|n| is_named(&rest[..n]) && !is_named(&rest[1..n]))
         })
     };
-    let anywhere = || begins_a_word(asked, &["desinstal", "remov", "uninstall"]) && (1..=4).flat_map(|n| words.windows(n)).any(is_named);
+    let anywhere = || begins_a_word(asked, &["desinstal", "uninstall"]) && (1..=4).flat_map(|n| words.windows(n)).any(is_named);
     !spares_one(asked) && (anywhere() || right_before())
 }
 
@@ -1994,13 +1994,17 @@ mod tests {
             std::fs::write(dir.join("apps/draw.desktop"), "[Desktop Entry]\nType=Application\nName=Desenho\nExec=/bin/sh\n").unwrap();
             let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
             let shared = acting(&sock);
-            for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP", "apaga a linha no GIMP", "tira a foto e abre o GIMP"] {
+            for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP", "apaga a linha no GIMP", "tira a foto e abre o GIMP", "remove o fundo no GIMP", "remova a camada do GIMP", "remove a extensão do Firefox"] {
                 shared.lock().await.asked = asked.into();
                 assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, no("o seu pedido não diz para desinstalar GIMP, e não tirei nada"), "{asked}");
                 assert!(now(&shared, &["instalar", "gimp"]).await.is_err(), "{asked}");
             }
             assert!(!std::fs::read_to_string(dir.join("asked")).unwrap_or_default().contains("pkexec"));
-            assert!(names_to_remove("tira o GIMP", &all_apps().await[0]) || names_to_remove("tira o GIMP", &all_apps().await[1]));
+            for asked in ["tira o GIMP", "remove o GIMP", "remova o app do GIMP, por favor"] {
+                assert!(all_apps().await.iter().any(|app| names_to_remove(asked, app)), "{asked}");
+            }
+            let firefox = app("firefox", "Firefox", "firefox");
+            assert!(!names_to_remove("remove a extensão do Firefox", &firefox) && names_to_remove("remove o Firefox", &firefox));
             shared.lock().await.asked = "baixa o arquivo deste site".into();
             assert_eq!(now(&shared, &["instalar", "gimp"]).await, no("o seu pedido não fala em «gimp», e não instalei nada"));
             shared.lock().await.asked = "desinstala o Gimp, por favor".into();
