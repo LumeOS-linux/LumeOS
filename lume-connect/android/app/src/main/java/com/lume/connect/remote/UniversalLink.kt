@@ -17,6 +17,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
+import com.lume.connect.connection.HomeAddress
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.pair.PairFormat
 import com.lume.connect.pair.PairRecord
@@ -50,6 +51,10 @@ data class UniversalState(
     /** The desktop waits for this device: it sits beyond an edge there. */
     val wanted: Boolean = false,
     val connected: Boolean = false,
+    /** Connected by Tailscale, from another network. */
+    val far: Boolean = false,
+    /** The desktop is not on this network, and could be reached if Tailscale were on here. */
+    val tailscaleOff: Boolean = false,
     val inject: Inject = Inject.NONE,
 )
 
@@ -70,6 +75,8 @@ class UniversalLink(
     private var watching: Job? = null
     /** The Wi-Fi, cabled and VPN networks up: the desktop is on none of the others. */
     private val lan: MutableSet<Network> = ConcurrentHashMap.newKeySet()
+    /** Of them, the VPNs. */
+    private val vpns: MutableSet<Network> = ConcurrentHashMap.newKeySet()
 
     private val onDisplay = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -78,17 +85,19 @@ class UniversalLink(
             if (id == Display.DEFAULT_DISPLAY) scope.launch { session?.tellStatus() }
         }
     }
-    private val onNetwork = Networks()
-    private val onVpn = Networks()
+    private val onNetwork = Networks(vpn = false)
+    private val onVpn = Networks(vpn = true)
 
-    private inner class Networks : ConnectivityManager.NetworkCallback() {
+    private inner class Networks(private val vpn: Boolean) : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             lan += network
+            if (vpn) vpns += network else session?.homeAgain()
             kick.trySend(Unit)
         }
 
         override fun onLost(network: Network) {
             lan -= network
+            vpns -= network
         }
     }
 
@@ -152,6 +161,7 @@ class UniversalLink(
         runCatching { networks().unregisterNetworkCallback(onNetwork) }
         runCatching { networks().unregisterNetworkCallback(onVpn) }
         lan.clear()
+        vpns.clear()
         // Ends the read under way, and with it whatever was held.
         session?.close()
     }
@@ -202,7 +212,9 @@ class UniversalLink(
             }
             var refused = false
             var upMs: Long? = null
-            for (host in target.hosts) {
+            // Without a Wi-Fi or without Tailscale, what is only there is not waited for.
+            val atHome = (lan - vpns).isNotEmpty()
+            for (host in target.hosts.filter { if (HomeAddress.isTailnet(it)) vpns.isNotEmpty() else atHome }) {
                 val s = Session(host, target.port)
                 val why = runCatching { s.run(target.key, cfg.deviceId, cfg.deviceName) }.exceptionOrNull()
                 s.close()
@@ -216,6 +228,9 @@ class UniversalLink(
             }
             // The network and the desktop say when they change ([kick]). Away from any Wi-Fi
             // there is nothing to find by trying again.
+            _state.value = _state.value.copy(
+                tailscaleOff = upMs == null && vpns.isEmpty() && target.hosts.any(HomeAddress::isTailnet),
+            )
             val wait = redial.after(refused, upMs)
             val kicked = if (lan.isEmpty()) kick.receive() else withTimeoutOrNull(wait) { kick.receive() }
             if (kicked != null) redial.reset()
@@ -227,8 +242,12 @@ class UniversalLink(
         private var sealer: UniversalChannel.Sealer? = null
         private var out: OutputStream? = null
         private val hid = arrayOfNulls<OutputStream>(Which.entries.size)
+        @Volatile
         private var visiting = false
         private var resting = false
+        /** By Tailscale, and a Wi-Fi came up since: it may be home's. */
+        @Volatile
+        private var better = false
         private var motion: UniversalMotion? = null
         private val glide = Glide(System::nanoTime, Ballistics(Build.VERSION.SDK_INT)) { write(Which.MOUSE, it) }
         private var datagrams: DatagramChannel? = null
@@ -262,7 +281,7 @@ class UniversalLink(
                 session = this
                 // Stopped meanwhile, or the key went: nobody would close it.
                 if (job == null || key()?.contentEquals(key) != true) return
-                _state.value = _state.value.copy(connected = true)
+                _state.value = _state.value.copy(connected = true, far = HomeAddress.isTailnet(host), tailscaleOff = false)
                 Log.i(TAG, "sealed channel to ${host.hostAddress}")
                 tellStatus()
                 val moves = UniversalMotion(keys, SystemClock::elapsedRealtime, glide::way, ::take, ::inTurn)
@@ -392,6 +411,7 @@ class UniversalLink(
                 FromDesktop.Leave -> {
                     leave()
                     sock.soTimeout = idleSilence()
+                    if (better) close()
                 }
                 is FromDesktop.Rest -> {
                     resting = m.on
@@ -402,6 +422,13 @@ class UniversalLink(
                 is FromDesktop.HidClose -> shut(m.which)
                 is FromDesktop.Pointer, is FromDesktop.Text, is FromDesktop.Key -> PointerService.instance?.take(m)
             }
+        }
+
+        /** Home's network is quicker, and is dialled first. A visit goes on to its end. */
+        fun homeAgain() {
+            if (!HomeAddress.isTailnet(host)) return
+            better = true
+            if (!visiting) close()
         }
 
         private fun leave() {

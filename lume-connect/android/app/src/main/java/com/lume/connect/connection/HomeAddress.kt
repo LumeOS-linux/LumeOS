@@ -40,6 +40,9 @@ object HomeAddress {
         return n in TEN || n in B172 || n in C192 || (tailnet && n in TAILNET)
     }
 
+    /** One of Tailscale's: there only while it is on. */
+    fun isTailnet(address: InetAddress): Boolean = allowed(address, tailnet = true) && !allowed(address, tailnet = false)
+
     private fun inside(a: Int, b: Int, bits: Int): LongRange {
         val first = (a.toLong() shl 24) or (b.toLong() shl 16)
         return first + 1..first + (1L shl (32 - bits)) - 2

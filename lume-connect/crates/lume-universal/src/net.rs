@@ -3,7 +3,8 @@
 //!
 //! It listens only while the configuration has a device to wait for, only on the home network's
 //! own addresses (the private ones of the interfaces with a default route: never every
-//! interface, never a container's or a VPN's) and what comes in by that interface, and tells each of those devices where, over the
+//! interface, never a container's or another VPN's) and on Tailscale's, for what comes in by that
+//! interface from an address of its own, and tells each of those devices where, over the
 //! Lume Connect bus. A connection that has not proved the pairing within [`HANDSHAKE_WAIT`] is
 //! closed, and so is one of a device that is not waited for.
 //!
@@ -80,8 +81,8 @@ pub struct Options {
     /// Told to the devices instead of the addresses listened on (`LUME_UNIVERSAL_NET_ANNOUNCE`:
     /// an emulator has the host at another one).
     pub announce: Option<IpAddr>,
-    /// On this computer's Tailscale address too (`LUME_UNIVERSAL_NET_TAILNET=1`; off unless the
-    /// person said so): from another network, only by it, and with the same key.
+    /// On this computer's Tailscale address too, for a device on another network, with the same
+    /// key. `LUME_UNIVERSAL_NET_TAILNET=0`: at home only.
     pub tailnet: bool,
     /// `lumed`'s local socket, to tell the devices where to dial.
     pub lumed: PathBuf,
@@ -110,7 +111,7 @@ impl Options {
             port: var("LUME_UNIVERSAL_NET_PORT").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT),
             bind: var("LUME_UNIVERSAL_NET_BIND").and_then(|v| v.parse().ok()),
             announce: var("LUME_UNIVERSAL_NET_ANNOUNCE").and_then(|v| v.parse().ok()),
-            tailnet: var("LUME_UNIVERSAL_NET_TAILNET").is_some_and(|v| v == "1"),
+            tailnet: var("LUME_UNIVERSAL_NET_TAILNET").is_none_or(|v| v != "0"),
             lumed: var("LUME_SOCKET")
                 .map(PathBuf::from)
                 .or_else(|| var("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("lume-connect.sock")))
@@ -293,7 +294,21 @@ async fn addresses(tailnet: bool) -> BTreeSet<Place> {
     all
 }
 
-/// Its interface's alone, and only an address of its range (100.64.0.0/10).
+/// 100.64.0.0/10.
+fn is_tailnet(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64
+}
+
+/// Whether what listens at `here` may hear `from`: on Tailscale, only its own addresses, not a
+/// network that one of its machines passes on.
+fn may_come(here: IpAddr, from: IpAddr) -> bool {
+    match (here, from) {
+        (IpAddr::V4(h), IpAddr::V4(f)) if is_tailnet(h) => is_tailnet(f),
+        _ => true,
+    }
+}
+
+/// Its interface's alone, and only an address of its range.
 fn parse_tailnet(addrs: &Value) -> BTreeSet<Place> {
     const DEV: &str = "tailscale0";
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -302,7 +317,7 @@ fn parse_tailnet(addrs: &Value) -> BTreeSet<Place> {
         .filter(|a| a["ifname"] == DEV)
         .flat_map(|a| list(&a["addr_info"]))
         .filter_map(|i| i["local"].as_str()?.parse::<Ipv4Addr>().ok())
-        .filter(|ip| ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+        .filter(|ip| is_tailnet(*ip))
         .map(|ip| (IpAddr::V4(ip), Some(DEV.to_string())))
         .collect()
 }
@@ -370,6 +385,9 @@ async fn listen(l: TcpListener, shared: Arc<Shared>) {
         tokio::select! {
             got = l.accept() => match got {
                 Ok((s, addr)) => {
+                    if !s.local_addr().is_ok_and(|h| may_come(h.ip(), addr.ip())) {
+                        continue;
+                    }
                     let shared = shared.clone();
                     conns.spawn(async move {
                         if let Err(why) = connection(s, addr, &shared).await {
@@ -810,6 +828,12 @@ pub(crate) mod tests {
         assert_eq!(parse_tailnet(&addrs), BTreeSet::from([("100.85.137.118".parse().unwrap(), Some("tailscale0".into()))]));
         assert!(parse_tailnet(&json!([one("tailscale0", "8.8.8.8"), one("wlan0", "100.85.137.118")])).is_empty());
         assert!(parse_home(&Value::Null, &Value::Null).is_empty());
+        for (here, from, may) in [
+            ("192.168.0.102", "192.168.0.107", true), ("100.85.137.118", "100.70.1.2", true),
+            ("100.85.137.118", "192.168.7.7", false), ("100.85.137.118", "100.128.0.1", false),
+        ] {
+            assert_eq!(may_come(here.parse().unwrap(), from.parse().unwrap()), may, "{here} {from}");
+        }
     }
 
     /// The devices' keys: a byte each, which is its id too.
