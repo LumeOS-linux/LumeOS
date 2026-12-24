@@ -204,7 +204,7 @@ impl Video {
 
 /// Of a window there: it is shown and logged, so only what a name is made of.
 fn name(said: &[u8]) -> String {
-    let of_a_name = |c: &char| c.is_ascii_alphanumeric() || "._-/:$".contains(*c);
+    let of_a_name = |c: &char| c.is_ascii_alphanumeric() || " ._-/:$".contains(*c);
     String::from_utf8_lossy(said).chars().filter(of_a_name).take(200).collect()
 }
 
@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(status(&[5, 0, 1]), Some(Seen::StillLocked(Refusal::Wrong)));
         let not_asked = |name: &str| Some(Seen::StillLocked(Refusal::NotAsked(name.into())));
         assert_eq!(status(&[5, 0, 2]), not_asked(""));
-        assert_eq!(status(b"\x05\0\x02Sub Keyguard\n\xff"), not_asked("SubKeyguard"));
+        assert_eq!(status(b"\x05\0\x02Sub Keyguard\n\xff"), not_asked("Sub Keyguard"));
         assert!(parse([&(1u64 << 61).to_be_bytes()[..], &[5, 0]].concat()).is_err());
     }
 

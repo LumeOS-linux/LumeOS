@@ -608,7 +608,10 @@ public final class MirrorServer {
             CharBuffer secret = StandardCharsets.UTF_8.decode(msg);
             Arrays.fill(msg.array(), (byte) 0);
             if (isTrying || late > OLD_MS) {
-                if (!isTrying) still = 2;
+                if (!isTrying) {
+                    inTheWay = "";
+                    still = 2;
+                }
                 Arrays.fill(secret.array(), '\0');
                 return;
             }
@@ -755,8 +758,10 @@ public final class MirrorServer {
                     // mCurrentFocus=Window{9dfbca4 u0 NotificationShade}, the phone's own screen first
                     int at = line.indexOf("mCurrentFocus=Window{");
                     if (at < 0) continue;
-                    String[] words = line.substring(at).split("[ }]");
-                    front = words.length == 3 ? words[2] : line.trim();
+                    // All after the user, for a name may have spaces.
+                    String[] words = line.substring(at).split(" ", 3);
+                    int end = words[words.length - 1].lastIndexOf('}');
+                    front = words.length == 3 && end > 0 ? words[2].substring(0, end) : line.trim();
                     break;
                 }
                 return LOCKS.contains(front);
