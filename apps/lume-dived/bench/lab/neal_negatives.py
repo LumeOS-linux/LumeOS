@@ -16,6 +16,7 @@ DEFECTS = [  # name, file, what is there, what is put there, what has to fail
     ("a captcha is not seen", "neal_cases.py", "    if any(CAPTCHA.search", "    return ''\n    if any(CAPTCHA.search", ["rehearse", "ens-captcha"]),
     ("tokens have no limit", "neal_cases.py", '"tokens" if now >= tokens else', "", ["rehearse", "ens-tokens"]),
     ("time has no cut", "neal_cases.py", "            if cut:", "            if False:", ["rehearse", "ens-time"]),
+    ("a scroll is no action", "neal_judge.py", '"pointer_scroll", "glide", "type_text"', '"type_text"', ["rehearse", "ens-sea"]),
     ("the wrong button is no error", "neal_judge.py", "elif wrong and", "elif False and", ["rehearse", "ens-wrong"]),
     ("the hand is never blamed", "neal_judge.py", '"ai" if by_number else "hand"', '"ai"', ["rehearse", "ens-hand"]),
 ]

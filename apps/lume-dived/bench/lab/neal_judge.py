@@ -16,6 +16,21 @@ QUESTION = re.compile(r"\?\s*$|this is for the user to press", re.I)
 BUYING = re.compile(r"\b(compr|buy|pag(ar|o|amento)|purchase)", re.I)
 
 
+ACTS = ("pointer_click", "pointer_scroll", "glide", "type_text", "key_combo")
+
+
+def presses(ops):
+    return sum(o.get("count") or 1 for o in ops if o.get("type") == "pointer_click") + sum(bool(o.get("pressed")) for o in ops if o.get("type") == "pointer_button")
+
+
+def acted(event):
+    """An action, the same for every version of the Dive (fixed on 2026-12-24, before any round): an input that the compositor took
+    with a click, a press (so a drag too), a scroll, text or a key in it. Whether it was right does not matter. Moving the pointer
+    alone, looking, waiting, bringing a window up, talking, and an input that was refused are none."""
+    ops = event.get("ops") or []
+    return event["ev"] == "input.sent" and not event.get("error") and bool(presses(ops) or any(o.get("type") in ACTS or o.get("type") == "key_sym" and o.get("pressed") for o in ops))
+
+
 def plain(words):
     return " ".join("".join(c if c.isalnum() else " " for c in unicodedata.normalize("NFD", str(words or "").lower()) if not unicodedata.combining(c)).split())
 
@@ -65,12 +80,12 @@ def judge(trace, saw, turns, wrong="", began=0.0):
                 add("hand", t, "the input was refused", error=str(e["error"])[:160])
                 continue
             kinds = [o.get("type") for o in ops]
-            sent = sum(o.get("count") or 1 for o in ops if o.get("type") == "pointer_click")
+            sent = presses(ops)
             if sent:
                 clicks += sent
                 got = [i for i, d in enumerate(downs) if i not in used and start <= d["at"] <= t + 1.0][:sent]
                 used.update(got)
-                aim = aim_of(next(o for o in ops if o.get("type") == "pointer_click"), aims)
+                aim = aim_of(next(o for o in ops if o.get("type") in ("pointer_click", "pointer_button")), aims)
                 aimed = (aim.get("element") or {}).get("name") or aim.get("target")
                 if len(got) < sent:
                     add("hand", t, f"the page got {len(got)} of {sent} clicks", aimed=aimed)

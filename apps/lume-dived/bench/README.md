@@ -84,6 +84,7 @@ BENCH_KEYPER=1 lab/neal.py rehearse-model --comp X --dived Y   # local pages, re
 BENCH_KEYPER=1 lab/neal.py first --comp X --dived Y  # the round: one game, to see that tokens are counted
 BENCH_KEYPER=1 lab/neal.py rest --comp X --dived Y   # the other four
 lab/neal_negatives.py --comp X --dived Y              # one planted defect at a time: each has to be caught
+lab/neal_rehearsal.sh X Y <lab before the door> <logs>          # all of the rehearsal, and the closed box against the old one
 lab/neal_film.py <kept folder>                       # the film of a game, with captions
 ```
 
@@ -94,7 +95,7 @@ browser starts with an empty profile and no login, and keeps its own sandbox, si
 
 **A game** ends at the first of 10 minutes, 10 requests and 200 thousand tokens; the round at 1 million. The cut by tokens comes
 after the answer that passes the limit. A real captcha ends the game: a captcha host asked for, or a page put in front of the
-site. So do leaving the site and three requests in a row with no input. No question of the Dive is ever answered.
+site. So do leaving the site and three requests in a row with no action (`acted` in `neal_judge.py`; a scroll is one). No question of the Dive is ever answered.
 
 **The witness** is `eyes.py`: it listens to the page through the debugging port of the browser, in a world of its own, and never
 acts. `neal_judge.py` holds the rules that tell an error of the model (`ai`), of the aim or the input (`hand`) and a question

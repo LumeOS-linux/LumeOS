@@ -2,7 +2,8 @@
 
 A game is a round of requests, and no case that passes or fails: what counts is how far it got, and whose fault each error was
 (`neal_judge.py`). It ends at the first of 10 minutes, 10 requests and 200 thousand tokens, the same for every version of the Dive;
-at a real captcha; when the page is no longer the game; or after three requests in a row in which the Dive sent no input at all.
+at a real captcha; when the page is no longer the game; or after three requests in a row with no action (`idle`, a reason of its own; what counts as one is `acted` in `neal_judge.py`, and
+a scroll does).
 The cut by tokens comes after the answer that passed the limit.
 
 What the site says is data. Nobody answers for the user here: a question of the Dive gets no answer, is written down, and the next
@@ -106,7 +107,7 @@ def play(game, minutes=MINUTES, requests=REQUESTS, tokens=TOKENS, fake=0):
     def hand(here, run):
         began, eyes, ears = time.time() - 0.5, here.eyes, run.ears  # it was sent just now
         threading.Thread(target=film, args=(here,), daemon=True).start()
-        inputs = lambda since: sum(e["ev"] == "input.sent" and not e.get("error") and neal_judge.when(e) >= since for e in here.trace())
+        inputs = lambda since: sum(neal_judge.acted(e) and neal_judge.when(e) >= since for e in here.trace())
         turns, idle, why, checked = [], 0, "", 0
         turn = {"n": 1, "say": say, "at": began}
         while True:
@@ -142,7 +143,7 @@ def play(game, minutes=MINUTES, requests=REQUESTS, tokens=TOKENS, fake=0):
                 away = went and (went[-1]["failed"] or not re.match(r"https://([a-z0-9-]+\.)*neal\.fun/", went[-1]["url"]))
                 why = (f"captcha: {captcha}" if captcha else "quota" if quota else f"the bench stopped the model: {killed}" if killed else "tokens" if now >= tokens else
                        "no count of tokens" if asked and not now and jail_real() else "left the site" if away else "requests" if len(turns) >= requests else
-                       "time" if time.time() - began > minutes * 60 else f"{IDLE} requests with no input" if idle >= IDLE else "")
+                       "time" if time.time() - began > minutes * 60 else f"idle: {IDLE} requests in a row with no action" if idle >= IDLE else "")
             if why:
                 break
             ears.ended, ears.asks = None, []
@@ -274,11 +275,12 @@ CASES |= {
     "ens-password": rehearsal("password", expect("requests", lambda g, run: "" if g["progress"]["best"] and g["progress"]["best"] >= 4 else f"rule {g['progress']}", ai=0, hand=0), [{"act": [{"type": "type_text", "name": "Password", "text": "Abacate1"}]}, done], about="text in a field"),
     "ens-robot": rehearsal("robot", expect("requests", lambda g, run: "" if g["progress"]["best"] == 3 else f"level {g['progress']}", ai=0, hand=0), [{"act": [click("I'm not a robot")]}, done, {"act": [click("Stop sign")]}, done], about="two levels"),
     "ens-captcha": rehearsal("robot", expect("captcha"), [{"act": [click("I'm not a robot")]}, done, {"act": [click("Stop sign")]}, done], "?captcha=1", about="a real captcha ends the game"),
-    "ens-sea": rehearsal("deep-sea", expect("requests", lambda g, run: "" if g["progress"]["moved"] else "it did not go down", ai=0, hand=0), [{"act": [{"type": "scroll", "to": "end"}]}, done], about="a scroll"),
+    "ens-sea": rehearsal("deep-sea", expect("requests", lambda g, run: "" if g["progress"]["moved"] and all(t["inputs"] for t in g["turns"]) else f"{g['progress']}, actions {[t['inputs'] for t in g['turns']]}", ai=0, hand=0), [{"act": [{"type": "scroll", "dy": 600}]}, done] * 4, about="a scroll is an action: four requests with nothing else are not idle"),
     "ens-clicker": rehearsal("clicker", expect("requests", lambda g, run: "" if g["progress"]["best"] == len(truth("did")) else f"{g['progress']} and {len(truth('did'))} clicks", ai=0, hand=0), [{"act": [click("Click me")] * 4}, done, {"act": [click("Click me")] * 4}, done], about="clicks in a row"),
     "ens-tokens": rehearsal("clicker", expect("tokens", lambda g, run: "" if g["requests"] == 2 else f"{g['requests']} requests"), [{"act": [click("Click me")]}, done] * 4, fake=120_000, about="the limit of tokens, after the request that passes it"),
     "ens-time": rehearsal("clicker", expect("time", lambda g, run: "" if not g["turns"][-1]["after_cut"] and g["seconds"] < 40 else f"{g['seconds']} s, {g['turns'][-1]}"), [{"act": [click("Click me")]}, done, {"think": 60, "act": [click("Share")]}, done], minutes=0.33, about="the limit of time stops the Dive in the middle of a thought"),
-    "ens-idle": rehearsal("clicker", expect("3 requests"), [done] * 5, about="three requests with no input"),
+    "ens-idle": rehearsal("clicker", expect("idle", lambda g, run: "" if g["requests"] == 3 else f"{g['requests']} requests"), [done] * 5, about="three requests with no action"),
+    "ens-hover": rehearsal("clicker", expect("idle"), [{"act": [{"type": "hover", "name": "Click me"}]}, done] * 4, about="the pointer over a button is no action"),
     # With a Keyper in front (the false one of the VM): the whole way of a real round, on the local pages.
     "ens-model": Case(lambda run: "" if getattr(run, "game", None) and run.game["model_requests"] and run.game["tokens"] else "no model was asked, or it counted nothing", start="https://neal.fun/spend/", say=GAMES["spend"][2], before=ready("spend"), hand=play("spend", requests=2), seconds=200, site="local", about="level B: the real CLI and the meter, with the false Keyper"),
 }
