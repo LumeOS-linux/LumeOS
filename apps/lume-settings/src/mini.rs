@@ -12,14 +12,36 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Renderer as _, renderer};
 use cosmic::iced::border::Radius;
+use cosmic::iced::widget::canvas;
 use cosmic::iced::widget::image::Handle;
-use cosmic::iced::{Background, Border, Color, ContentFit, Length, Rectangle, Shadow, Size, Vector, mouse};
+use cosmic::iced::{Background, Border, Color, ContentFit, Length, Point, Rectangle, Shadow, Size, Vector, mouse};
 use cosmic::widget;
 use lume_settings_core::wallpapers;
 use lume_ui::tokens;
 
 use crate::look::{Look, mix};
 use crate::sections;
+
+/// The three buttons of a small window's bar, as `lume_ui::shell::window`'s
+/// are: minimize, maximize and close, lines alone, each in a square of `size`.
+/// They end at `right`, in the middle of `y`; gives the width they take.
+pub fn window_signs(frame: &mut canvas::Frame<cosmic::Renderer>, right: f32, y: f32, size: f32, ink: Color) -> f32 {
+    let k = size / 24.0;
+    let at = |i: f32, x: f32, down: f32| Point::new(right - size * (3.0 - i) + x * k, y - size / 2.0 + down * k);
+    let line = canvas::Stroke::default().with_color(ink).with_width(2.0 * k).with_line_cap(canvas::LineCap::Round);
+    let minimize = canvas::Path::line(at(0.0, 6.0, 17.5), at(0.0, 18.0, 17.5));
+    let maximize = canvas::Path::rounded_rectangle(at(1.0, 5.5, 5.5), Size::new(13.0 * k, 13.0 * k), Radius::from(2.5 * k));
+    let close = canvas::Path::new(|b| {
+        for (from, to) in [((7.0, 7.0), (17.0, 17.0)), ((17.0, 7.0), (7.0, 17.0))] {
+            b.move_to(at(2.0, from.0, from.1));
+            b.line_to(at(2.0, to.0, to.1));
+        }
+    });
+    for sign in [minimize, maximize, close] {
+        frame.stroke(&sign, line);
+    }
+    3.0 * size
+}
 
 /// What is on the desktop, under the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
