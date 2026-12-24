@@ -938,8 +938,8 @@ fn not_ended(said: &str, undone: &[Undone]) -> String {
 }
 
 const NOTHING_SINCE: &str = "done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n";
-const OTHER_SINCE: &str = "done does not count yet: a command failed earlier, and none like it ran since. Look at the new picture for what that one was for. \
-    If it is there, or the task does not need it, write done again. If it is missing, do it now.\n";
+const OTHER_SINCE: &str = "This does not end it yet: a command failed earlier, and none like it ran since. Look at the new picture for what that one was for. \
+    If it is there, or the task does not need it, write done again. If it is missing, do it now. If it cannot be done, or you need the user, use only say \"...\" and stop.\n";
 
 /// What one reply came to.
 #[derive(Default)]
@@ -1287,7 +1287,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             told.push_str("done came together with other commands, so it does not count yet: look at the new picture, and write it alone when all of the task is there.\n");
         } else if this.ran.is_empty() && this.broken.is_none() && this.wanted.is_none() {
             if let Some(said) = this.said.filter(|said| !said.trim().is_empty()) {
-                // An answer, or a question to the user.
+                // An answer, or a question to the user. Words that end it are looked at once like a `done`: the other way may have led there.
+                if !checked && !undone.is_empty() && undone.iter().all(|undone| undone.since == Since::Other) {
+                    checked = true;
+                    told.push_str(OTHER_SINCE);
+                    undone.clear();
+                    (seen, talk) = (Some(look.frame), Some(now));
+                    continue;
+                }
                 return if undone.is_empty() { ended(true, &said) } else { ended(false, &not_ended(&said, &undone)) };
             }
             told.push_str("Your last reply had no command that can be read.\n");

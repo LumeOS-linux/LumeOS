@@ -1272,8 +1272,14 @@ pub(crate) mod tests {
             ("lines-says-ask", vec![refused, &["say \"Pronto para enviar?\""]], 0, false, format!("{FAILED} Pronto para enviar?")),
             // the text went out after all
             ("lines-says-redone", vec![refused, &["type \"oi\""], says], 1, true, "Pronto.".to_string()),
-            // it did something else, and whether that was another way it does not say
-            ("lines-says-other", vec![in_part, &["click 30 40"], says], 2, false, OTHER.to_string()),
+            // another way that led there: it is asked once to look, and what it says then counts, in either form
+            ("lines-says-other", vec![in_part, &["click 30 40"], says, says], 2, true, "Pronto.".to_string()),
+            ("lines-says-other-done", vec![in_part, &["click 30 40"], says, &["done \"Escrevi o recado.\""]], 2, true, "Escrevi o recado.".to_string()),
+            ("lines-done-other-says", vec![in_part, &["click 30 40"], &["done \"Pronto.\""], says], 2, true, "Pronto.".to_string()),
+            // the picture shows it that the text is missing, and it cannot be typed
+            ("lines-says-other-fails", vec![in_part, &["click 30 40"], says, refused, says], 2, false, FAILED.to_string()),
+            // it was asked before
+            ("lines-says-other-later", vec![in_part, &["click 30 40"], says, refused, &["click 60 40"], says], 3, false, OTHER.to_string()),
             ("lines-says-waited", vec![refused, &["wait 10\nmove 30 40"], says], 1, false, FAILED.to_string()),
             // nothing failed
             ("lines-says-only", vec![says], 0, true, "Pronto.".to_string()),
