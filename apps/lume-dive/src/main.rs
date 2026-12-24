@@ -10,7 +10,7 @@ mod question;
 mod session;
 mod wire;
 
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -37,7 +37,7 @@ use cosmic::widget::{Canvas, Id, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{DiveConfig, DiveEngine};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::protocol::{Accessibility, Beside, ClientRequest, DaemonEvent, DivePhase, DiveStatus};
+use lume_dive_core::protocol::{Accessibility, Beside, ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus};
 use lume_ui::palette::Palette;
 use lume_wm::DiveMode;
 use tokio::sync::watch;
@@ -111,6 +111,8 @@ enum Told {
 /// How long a shortcut waits for a daemon that is there. One that is stopped (SIGSTOP) lets connections in until its line is
 /// full, and then `connect` waits for ever.
 const TAKES_IN: Duration = Duration::from_secs(1);
+/// How long it waits for the answer. Less than all of it: a request that went out is not one that was not taken.
+const ANSWERS_IN: Duration = Duration::from_millis(900);
 
 fn send_sync_cli_request(req: &ClientRequest) -> Told {
     let sock = session::daemon_socket();
@@ -138,7 +140,45 @@ fn tell_at(sock: &Path, line: &str) -> Told {
         Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Told::Nobody,
         Err(_) => return Told::Stuck,
     };
-    if stream.write_all(line.as_bytes()).is_ok() { Told::Sent } else { Told::Stuck }
+    if stream.write_all(line.as_bytes()).is_err() {
+        return Told::Stuck;
+    }
+    hear_out(&mut stream, Instant::now() + ANSWERS_IN);
+    Told::Sent
+}
+
+/// What the daemon says to the request that went out on `stream`, if it says it before `until`. A line that is no answer
+/// (an event) does not count as one. The daemon looks at who asks once it lets the connection in, and refuses a process that
+/// is gone: whoever leaves without this may not be heard.
+fn answer(stream: &mut StdUnixStream, until: Instant) -> Option<DaemonReply> {
+    let (mut said, mut chunk) = (Vec::<u8>::new(), [0u8; 4096]);
+    loop {
+        while let Some(end) = said.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = said.drain(..=end).collect();
+            if let Ok(reply) = serde_json::from_slice(&line) {
+                return Some(reply);
+            }
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        // Fails for no time at all, too.
+        stream.set_read_timeout(Some(left)).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(read) => said.extend_from_slice(&chunk[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Waits for the answer to what was sent, and says in the terminal why nothing came of it. The request went out: it is never
+/// sent again, whatever comes back. A second toggle would undo the first.
+fn hear_out(stream: &mut StdUnixStream, until: Instant) {
+    match answer(stream, until) {
+        Some(reply) if reply.ok => {}
+        Some(reply) => say_in_terminal(reply.error.as_deref().unwrap_or(NO_ANSWER)),
+        None => say_in_terminal(NO_ANSWER),
+    }
 }
 
 const SERVICES: [&str; 2] = ["lume-dived.service", "lume-dive.service"];
@@ -2481,6 +2521,65 @@ mod tests {
         // one that went away leaves its file there
         drop(listener);
         assert_eq!(tell_at(&sock, "x\n"), Told::Nobody);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shortcut_stays_until_it_is_answered_and_asks_only_once() {
+        use std::io::{BufRead, BufReader, ErrorKind};
+        let dir = std::env::temp_dir().join(format!("lume-dive-heard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lume-dive.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let asked = |listener: &std::os::unix::net::UnixListener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            assert_eq!(line, "x\n");
+            stream
+        };
+        for reply in [DaemonReply::ok(), DaemonReply::err("refused")] {
+            let ok = reply.ok;
+            let mut line = serde_json::to_string(&reply).unwrap();
+            line.push('\n');
+            std::thread::scope(|scope| {
+                let daemon = scope.spawn(|| {
+                    let mut stream = asked(&listener);
+                    // no answer yet
+                    stream.write_all(b"{\"event\":\"hud_visibility\",\"visible\":true}\n").unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                    stream.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+                    let there = stream.read(&mut [0; 1]).map_err(|err| err.kind());
+                    stream.write_all(line.as_bytes()).unwrap();
+                    there
+                });
+                assert_eq!(tell_at(&sock, "x\n"), Told::Sent, "{ok}");
+                assert_eq!(daemon.join().unwrap(), Err(ErrorKind::WouldBlock), "it was gone before the answer");
+            });
+        }
+        // the refusal gets to who says it
+        let (mut ours, mut theirs) = StdUnixStream::pair().unwrap();
+        theirs.write_all(b"{\"event\":\"x\"}\n{\"ok\":false,\"error\":\"no\"}\n").unwrap();
+        let reply = answer(&mut ours, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!((reply.ok, reply.error.as_deref()), (false, Some("no")));
+
+        // one that hangs up, and one that never says a thing: it was asked, and is not asked again
+        std::thread::scope(|scope| {
+            let daemon = scope.spawn(|| drop(asked(&listener)));
+            assert_eq!(tell_at(&sock, "x\n"), Told::Sent);
+            daemon.join().unwrap();
+        });
+        std::thread::scope(|scope| {
+            let daemon = scope.spawn(|| asked(&listener));
+            let began = Instant::now();
+            assert_eq!(tell_at(&sock, "x\n"), Told::Sent);
+            let took = began.elapsed();
+            assert!(took >= Duration::from_millis(800) && took < Duration::from_secs(5), "{took:?}");
+            drop(daemon.join().unwrap());
+        });
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().map(|_| ()).map_err(|err| err.kind()), Err(ErrorKind::WouldBlock));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
