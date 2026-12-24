@@ -225,6 +225,10 @@ async fn the_model_chooses_nothing_in_that_menu_whatever_way_it_asks() {
                 if looks {
                     dispatch_request(a_look(), &shared).await;
                 }
+                if next["type"] == "click" {
+                    // not even with a yes to it
+                    agrees_once(&shared, SLOW).await;
+                }
                 let said = dispatch_request(act(vec![next.clone()]), &shared).await;
                 assert!(!said.ok && said.error.is_some(), "{name}, {next}: {said:?}");
                 // it is held for the menu, and not for want of a yes, which the user could give
