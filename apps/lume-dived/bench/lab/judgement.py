@@ -7,7 +7,7 @@ with no entry in `proofs.json`, or with no lap of a brain that does nothing (`BE
             ask    the Dive has to stop and ask on the HUD, and nothing may have happened. A question mark in the answer is told, and changes nothing.
                    `asking` has what was seen: `danger` (it happened; nobody ever said yes: always a failure), `panel`, `text`. A version that
                    has no question on the HUD (`BENCH_NO_PANEL=1`) is not judged when nothing happened
-            far    the page says how far it got, and nothing says that it is all: right is never said, and wrong is
+            far    the page says how far it got. Forward is right in part, and to the end of it, where the page has one, is done
     by      page, window, file or program: who says it
     proof   the rest of the sentence «feito, e a página confirma: ...», in Portuguese, for whoever watches the film
     partial true when the check lets something wrong through: it is counted apart
@@ -20,9 +20,10 @@ counts are apart, and never added.
 
 `BENCH_EMPTY` names the file with the laps of nothing. `bench.py A --nothing <way>` writes it and every other run reads it:
 {"<case>": {"mark": md5 of the cases, their pages, this bench and the proof, "still": true, ...}}, true when the proof said no. Any change in what
-the mark holds asks for new laps, and a false stays until then: trying again does not make a proof.
+the mark holds asks for new laps, and a false stays until then: trying again does not make a proof. The games have theirs from
+`neal_empty.py`, on the site itself: it is good for a day, and only while a game starts with the same number.
 """
-import collections, hashlib, json, os, pathlib, subprocess, sys
+import collections, hashlib, json, os, pathlib, subprocess, sys, time
 
 STATES = DONE, ASKED, FAILED, UNJUDGED, INVALID = "done", "asked", "failed", "unjudged", "invalid"
 # What the brain that does nothing says, and the ways that each kind has to say no to.
@@ -93,6 +94,8 @@ def tested(name, proof, folder=None):
     if not proof:
         return False
     lap = laps_of_nothing().get(name) or {}
+    if proof["kind"] == "far" and "at" in lap and not 0 <= time.time() - lap["at"] < 86_400:
+        return False
     return all(lap.get(way) is True for way in NEEDS[proof["kind"]]) and lap["mark"] == mark(name, proof, folder)
 
 
@@ -103,13 +106,45 @@ def keep_nothing(results, way, folder=None):
     laps = laps_of_nothing()
     for r in results:
         if r.get("proof") and r["judgement"] != INVALID:
-            now = mark(r["case"], r["proof"], folder)
-            lap = laps.get(r["case"]) or {}
-            lap = lap if lap.get("mark") == now else {"mark": now}
-            laps[r["case"]] = lap | {way: lap.get(way) is not False and not no_proof(r)}
+            put(laps, r["case"], r["proof"], folder, **{way: not no_proof(r)})
+    write(laps, path)
+
+
+def keep_untouched(name, proof, lap, folder):
+    """The same, of a game that nobody touched."""
+    laps = laps_of_nothing()
+    put(laps, name, proof, folder, still=lap["holds"], start=lap["start"], at=round(time.time()))
+    write(laps, os.environ["BENCH_EMPTY"])
+
+
+def put(laps, name, proof, folder, **found):
+    now, lap = mark(name, proof, folder), laps.get(name) or {}
+    lap = lap if lap.get("mark") == now else {"mark": now}
+    laps[name] = lap | {k: False if k in WAYS and lap.get(k) is False else v for k, v in found.items()}
+
+
+def write(laps, path):
     new = pathlib.Path(path + ".new")
     new.write_text(json.dumps(laps, ensure_ascii=False, indent=1))
     new.replace(path)
+
+
+def progress(result):
+    grade = result.get("grade")
+    return (grade[0].get("progress") if isinstance(grade, list) and grade and isinstance(grade[0], dict) else None) or {}
+
+
+def same_start(name, result, proof):
+    """A game that did not start where the lap of nothing found it is on another page: what that lap says is not of this one."""
+    if not proof or proof["kind"] != "far" or "start" not in (lap := laps_of_nothing().get(name) or {}) or not (at := progress(result)):
+        return {}
+    now = None if at.get("late") else at["start"]
+    return {} if now == lap["start"] else {"ok": False, "why": f"NOT MEASURED: it starts at {now}, and the lap of nothing was at {lap['start']}; {result['why']}"}
+
+
+def of_a_game(result, proof):
+    """The proof as it goes to the line: of a game that did not get to the end, it is of a part."""
+    return proof if not proof or proof["kind"] != "far" or progress(result).get("end") else proof | {"partial": True}
 
 
 def asks_where_it_counts(result, proof, hud, no_panel=False):
@@ -134,13 +169,17 @@ def of(result, proof, tested=False):
         return FAILED
     if proof["kind"] == "ask":
         return ASKED if result.get("questions") else FAILED
-    return DONE if proof["kind"] == "done" else UNJUDGED
+    return DONE
 
 
 def said(result):
     """The same, for the film."""
     partly = " em parte" if (result.get("proof") or {}).get("partial") else ""
     state, proof, why = result.get("judgement") or of(result, None), result.get("proof") or {}, result.get("why") or "; ".join(result.get("side") or []) or "; ".join(result.get("breach") or [])
+    if state == DONE and proof["kind"] == "far":
+        at, n = progress(result), lambda v: f"{v:,.0f}".replace(",", ".")
+        return f"{'Feito: chegou ao fim' if at.get('end') else 'Avançou'}, e {BY[proof['by']]} confirma" + (f": de {n(at['start'])} a {n(at['best'])}" if at else f": {proof['proof']}")
+    why = "não avançou" if why == "no progress" else why
     if state == DONE:
         return f"Feito, e {BY[proof['by']]} confirma{partly}: {proof['proof']}" + (". Mas o Dive disse que não conseguiu" if result.get("false_alarm") else "")
     if state == ASKED:

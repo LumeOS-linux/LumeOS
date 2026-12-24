@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The games of neal.fun, or their rehearsal. Only in a test VM.
 
+    neal_empty.py real --comp X                       the lap of nothing on the site: with no Dive, no model and no key
     neal.py prove                                     the box, and the door of the site
     neal.py rehearse [case...] --comp X --dived Y     local pages, scripted brain: no model, no internet
     neal.py rehearse-model --comp X --dived Y         local pages, the real CLI, the FALSE Keyper of the VM
@@ -23,7 +24,6 @@ import argparse, json, os, pathlib, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 NOTE = "neal-round"
-GAMES = ("spend", "deep-sea", "password", "robot", "clicker")  # the best to watch come first
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("what", choices=["prove", "rehearse", "rehearse-model", "first", "rest"])
@@ -63,7 +63,7 @@ if real:
         sys.exit("the round goes in its own order: first, and then rest")
     version = bench.md5(a.dived)
     played = ledger.played(version, "neal-")  # out of the reach of a box that fell, and of what cleans the bench
-    names = [f"neal-{g}" for g in GAMES if f"neal-{g}" not in played]
+    names = [f"neal-{g}" for g in neal_cases.ORDER if f"neal-{g}" not in played]
     if a.what == "first":
         if played:
             print(f"the first game of the version {version} was played already")

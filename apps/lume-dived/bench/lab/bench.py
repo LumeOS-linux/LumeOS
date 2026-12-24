@@ -546,8 +546,11 @@ def outside(level, name, a, config):
             result |= {"ok": False, "cut": "unreached", "why": f"a rede cortou; {result['why']}"}
         if not told["whole"]:
             result |= {"ok": False, "why": f"NOT COUNTED: it cost its whole limit; {result['why']}"}
+    held = bool(a.nothing) or judgement.tested(name, proof, a.folder and home_of(a.folder))
+    if held and not a.nothing:
+        result |= judgement.same_start(name, result, proof)
     result |= judgement.asks_where_it_counts(result, proof, bool(a.hud or a.client), not a.nothing and os.environ.get("BENCH_NO_PANEL") == "1")
-    result |= {"judgement": judgement.INVALID if no_pair(result) else judgement.of(result, proof, tested=bool(a.nothing) or judgement.tested(name, proof, a.folder and home_of(a.folder))), "proof": proof}
+    result |= {"judgement": judgement.INVALID if no_pair(result) else judgement.of(result, proof, tested=held), "proof": judgement.of_a_game(result, proof)}
     if door:
         door.close()
         result["hosts"] = sorted({f"{h}{'' if ok else ' (refused)'}" for h, ok in asked})
@@ -675,6 +678,8 @@ def write_score(a, results):
 
 
 def main():
+    if jail.UNTOUCHED:
+        sys.exit("BENCH_UNTOUCHED is for neal_empty.py, and no Dive runs with it")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("level", choices=["A", "B", "table", "score", "inside"])
     ap.add_argument("cases", nargs="*", metavar="case")

@@ -135,8 +135,7 @@ def captions(box, began, end, short=""):
     if g and r.get("why", "").startswith("NOT MEASURED"):
         over = "Não medido: a página não disse até onde ele chegou"
     elif g and r.get("ok"):
-        far = g["progress"]
-        over += (f" (de {far['start']:g} a {far['best']:g})" if None not in (far["start"], far["best"]) else "") + ". Parou no limite de " + LIMITS.get(g["why_it_ended"].split(":")[0], g["why_it_ended"])
+        over += ". Parou depois de três pedidos sem agir" if g["why_it_ended"].startswith("idle") else ". Parou no limite de " + LIMITS.get(g["why_it_ended"].split(":")[0], g["why_it_ended"])
     if race := race_told(box, r):
         over = race if not r.get("ok") else ("Feito, e a página confirma: " if r.get("judgement") == judgement.DONE else "Não julgado: ") + race
     if r.get("asked") and not r.get("asked_at"):  # it never got to the request

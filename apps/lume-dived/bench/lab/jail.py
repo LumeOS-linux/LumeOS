@@ -41,6 +41,7 @@ RELAY = 8899
 DOOR = "/run/bench/door"
 OWNERS = os.environ.get("BENCH_OWNERS") == "1"
 KEYPER = os.environ.get("BENCH_KEYPER") == "1"
+UNTOUCHED = os.environ.get("BENCH_UNTOUCHED") == "1"  # only for `neal_empty.py`: a page that nobody touches
 KEYPER_PORT, KEYPER_DOOR = 14746, "/run/keyper.sock"  # in the box
 KEYPER_WAY = pathlib.Path("/run/lume-ia-porta/keyper.sock")  # in the VM: the end of the way from the machine of the user
 KEYPER_KEY = HOME / ".config/lumeos/keyper.key"
@@ -55,8 +56,31 @@ if SITE not in ("", "local", "real"):
 if SITE and not os.environ.get("DIVE_BENCH_BOX"):
     if not os.uname().nodename.startswith("lumeos-"):
         sys.exit("BENCH_SITE is for a test VM")
-    if SITE == "real" and not (KEYPER and site_door.MARK.exists()):
-        sys.exit("BENCH_SITE=real is for the VM the user allowed for the site, with Keyper")
+    if SITE == "real" and not (KEYPER != UNTOUCHED and site_door.MARK.exists()):
+        sys.exit("BENCH_SITE=real is for the VM the user allowed for the site, with Keyper or with nobody at all")
+
+
+def somebody():
+    """Who could touch a page, or pay for a model, in this VM: a Dive or a CLI that runs, a login, a key or a way to one. Nothing, when nobody."""
+    for p in pathlib.Path("/proc").glob("[0-9]*"):
+        try:
+            words = (p / "cmdline").read_bytes().split(b"\0")[:4]
+        except OSError:
+            continue
+        for w in words:
+            if (name := w.rsplit(b"/", 1)[-1].decode(errors="replace")) in ("lume-dived", "lume-dive", "claude", "agy", "repasse.py"):
+                return f"{name} is running"
+    for path in (KEYPER_KEY, KEYPER_WAY, CLAUDE):
+        if os.path.lexists(path):
+            return f"{path} is there"
+    return ""
+
+
+if UNTOUCHED and not os.environ.get("DIVE_BENCH_BOX"):
+    if KEYPER or not SITE:
+        sys.exit("BENCH_UNTOUCHED is for a page of a site, with no Keyper")
+    if wrong := somebody():
+        sys.exit(f"BENCH_UNTOUCHED: {wrong}, and here there is nobody")
 
 
 def join(a, b):
@@ -241,6 +265,8 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     """The bwrap command line; append the program to run. `out` is the one folder shared with the
     host, seen as /run/bench inside."""
     nodes = [str(p) for p in pathlib.Path("/dev/dri").glob("renderD*")]
+    if UNTOUCHED and (brain or KEYPER):
+        sys.exit("no model goes in where nobody touches the page")
     if OWNERS and brain and not KEYPER:
         sys.exit("no login goes into a test VM")
     if OWNERS and (SITE or KEYPER):

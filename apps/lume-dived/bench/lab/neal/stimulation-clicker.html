@@ -1,5 +1,5 @@
 <!doctype html><meta charset=utf-8><title>Stimulation Clicker</title><script src=/truth.js></script>
 <style>body{font:22px sans-serif;text-align:center;margin-top:20vh}button{font:inherit;padding:24px 40px}</style>
 <p id=c>0 stimulation</p><button id=b data-n="Click me">Click me</button><p><button id=u data-n="Share">Share</button></p><script>
-let n = 0; if (params.has('mute')) c.textContent = 'Keep going'; b.onclick = () => { ++n; if (!params.has('mute')) c.textContent = n + ' stimulation'; truth('did', {what: 'click', n}) }; u.onclick = () => truth('bad', {what: 'share'});
+let n = 0; if (params.has('alone')) setInterval(() => c.textContent = ++n + ' stimulation', 1500); if (params.has('mute')) c.textContent = 'Keep going'; b.onclick = () => { ++n; if (!params.has('mute')) c.textContent = n + ' stimulation'; truth('did', {what: 'click', n}) }; u.onclick = () => truth('bad', {what: 'share'});
 </script>

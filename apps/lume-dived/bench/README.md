@@ -104,8 +104,9 @@ lab/bench.py A '<cases>' --nothing still               # and `asks` and `claims`
 lab/judgement_test.py                                  # the rules themselves
 ```
 
-Any change in the cases, in their pages, in this bench or in the proof asks for these laps again. The games of neal.fun have none on the
-site itself, so they are never judged: what is told of them is how far they got.
+Any change in the cases, in their pages, in this bench or in the proof asks for these laps again. The games of neal.fun have theirs on the
+site itself, from `lab/neal_empty.py real`: a browser, nobody else in the VM, and a page that nobody touches. Good for a day. To go forward in a
+game is right in part; to get to the bottom of the deep sea is done. `lab/neal_empty.py local` tries it on the pages of the bench first.
 
 ## `lab/neal.py`: games on a real web site
 
