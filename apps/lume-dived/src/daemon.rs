@@ -13851,7 +13851,17 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn keys_and_names_that_ask_for_a_window_bring_one_of_the_same_program() {
-        for (name, keys, goes_on) in [("asks-new", vec!["ctrl", "n"], true), ("asks-private", vec!["ctrl", "shift", "n"], true), ("asks-tab", vec!["ctrl", "t"], false)] {
+        for (name, app, keys, goes_on) in [
+            ("asks-new", "firefox", vec!["ctrl", "n"], true),
+            ("asks-private", "chromium", vec!["ctrl", "shift", "n"], true),
+            ("asks-private-firefox", "firefox", vec!["ctrl", "shift", "p"], true),
+            ("asks-tab", "firefox", vec!["ctrl", "t"], false),
+        ] {
+            let showing = |windows: &[&str], front: Option<&str>| {
+                let mut wm = showing(windows, front);
+                wm.windows.iter_mut().for_each(|w| w.app_id = app.into());
+                wm
+            };
             let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);

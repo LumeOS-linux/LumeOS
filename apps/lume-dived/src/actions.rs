@@ -3078,6 +3078,23 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
     }
 }
 
+/// Whether these open a private window, in the browser that has them for it: Ctrl+Shift+N in those of the family of Chrome, and
+/// Ctrl+Shift+P in Firefox. By what lume-comp says the program is, whole, and never by a title: elsewhere the same keys make a
+/// folder or do what nobody here knows.
+fn opens_private(keys: &[String], app_id: &str) -> bool {
+    const CHROME: [&str; 10] = [
+        "google-chrome", "com.google.chrome", "chromium", "org.chromium.chromium", "brave-browser", "com.brave.browser", "vivaldi", "com.vivaldi.vivaldi",
+        "microsoft-edge", "com.microsoft.edge",
+    ];
+    const FIREFOX: [&str; 4] = ["firefox", "org.mozilla.firefox", "librewolf", "io.gitlab.librewolf-community"];
+    let app = app_id.to_lowercase();
+    // "google-chrome-beta" too, and no "chromium.fake" or "firefoxer"
+    let is = |known: &[&str]| known.iter().any(|name| app.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')));
+    let Some(names) = key_names(keys) else { return false };
+    let holds = |letter: &str| names.len() == 3 && ["ctrl", "shift", letter].iter().all(|key| names.iter().any(|name| name == key));
+    holds("n") && is(&CHROME) || holds("p") && is(&FIREFOX)
+}
+
 /// Whether these are Ctrl and that letter.
 fn has_letter(keys: &[String], letter: &str) -> bool {
     key_names(keys).is_some_and(|names| names.len() == 2 && names.iter().any(|k| k == "ctrl") && names.iter().any(|k| k == letter))
@@ -3500,6 +3517,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let use_of = |keys: &[String]| match use_of(keys, is_browser(&app), meant.by_user) {
         // To save writes over what was there: only for who asked for it.
         Use::Never if has_letter(keys, "s") && risk::saves(&asked) => Use::Anywhere,
+        Use::Never if opens_private(keys, &app) => Use::Anywhere,
         way => way,
     };
     let one = |key: &String| use_of(std::slice::from_ref(key));
@@ -7100,6 +7118,40 @@ pub(crate) mod tests {
                 }
                 desk.lock().unwrap().focus = Some(5);
                 assert_eq!(dispatch_ops(&shared, &enter).await.err(), None);
+            });
+        }
+
+        /// Triagem of 2026-12-24, G4. In Files the same keys make a folder, by its own rule.
+        #[test]
+        fn a_private_window_is_asked_for_only_in_a_browser_that_is_known() {
+            on("a_private_window_is_asked_for_only_in_a_browser_that_is_known", Desk::new(None, page()), async |shared, desk| {
+                let (n, p) = (["ctrl", "shift", "n"], ["ctrl", "shift", "p"]);
+                for (app, front, keys, goes) in [
+                    ("google-chrome", "1", n, true), ("Google-chrome", "1", n, true), ("google-chrome-beta", "1", n, true), ("chromium", "1", n, true),
+                    ("brave-browser", "1", n, true), ("microsoft-edge", "1", n, true), ("firefox", "1", p, true), ("firefox-esr", "1", p, true),
+                    // the other one of the two
+                    ("google-chrome", "1", p, false), ("firefox", "1", n, false),
+                    // a file manager, a terminal, and what nobody knows
+                    ("org.gnome.Nautilus", "1", n, false), ("lume-files", "1", n, false), ("foot", "1", n, false), ("kitty", "1", n, false),
+                    ("jogo", "1", n, false), ("", "1", n, false), ("chromium.fake", "1", n, false), ("not-google-chrome", "1", n, false), ("firefoxer", "1", p, false),
+                    // no window has the keyboard
+                    ("google-chrome", "", n, false),
+                    // the rest of the list is as closed as it was
+                    ("google-chrome", "1", ["ctrl", "shift", "w"], false), ("google-chrome", "1", ["ctrl", "shift", "Delete"], false),
+                    ("google-chrome", "1", ["ctrl", "alt", "n"], false), ("firefox", "1", ["ctrl", "shift", "q"], false),
+                ] {
+                    {
+                        let mut st = shared.lock().await;
+                        let mut desk = desk.lock().unwrap();
+                        // what a title says counts for nothing
+                        (desk.app, desk.front, desk.title) = (app, front, if goes { "Cadastro" } else { "Nova guia - Google Chrome" });
+                        desk.sent.clear();
+                        st.wm_state = desk.windows();
+                    }
+                    let keys = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                    let said = dispatch_ops(&shared, std::slice::from_ref(&keys)).await;
+                    assert_eq!((said.is_ok(), desk.lock().unwrap().sent.len()), (goes, usize::from(goes)), "{keys:?} in {app:?}, front {front:?}: {said:?}");
+                }
             });
         }
 
