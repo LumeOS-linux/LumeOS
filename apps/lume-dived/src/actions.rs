@@ -9446,6 +9446,48 @@ pub(crate) mod tests {
             });
         }
 
+        /// Seen in a typing race: 194 letters went out at once, and half a second later the field was empty, for the race had taken them. All
+        /// of them were typed a second time. An empty field never says that nothing came.
+        #[test]
+        fn a_field_that_is_empty_after_a_long_text_is_not_typed_into_again() {
+            let mut desk = Desk::new(Some(0), vec![widget("Corrida", ENTRY, ""), widget("0 palavras", BUTTON, "")]);
+            desk.reacts = |desk| {
+                // The first letter takes the place of what is selected.
+                if desk.widgets[0].text.chars().count() > 5 || desk.queue.is_empty() {
+                    desk.widgets[0].text.clear();
+                }
+                if desk.title == "muda" {
+                    desk.widgets[1].name = "38 palavras";
+                }
+            };
+            on("a_field_that_is_empty_after_a_long_text_is_not_typed_into_again", desk, async |shared, desk| {
+                let text = "o rato roeu a roupa do rei de roma ".repeat(6).chars().take(194).collect::<String>();
+                assert_eq!(text.chars().count(), 194);
+                for (before, page) in [("", "fica"), ("velho", "fica"), ("", "muda"), ("velho", "muda")] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        desk.sent.clear();
+                        desk.title = page;
+                        desk.widgets[0].text = before.into();
+                        desk.widgets[1].name = "0 palavras";
+                    }
+                    {
+                        let mut st = shared.lock().await;
+                        st.turn_guard = TurnGuard::default();
+                        st.text_is_unsure(false);
+                    }
+                    let report = run_at(&shared, &[types(&text)]).await;
+                    assert_eq!(typed(&report), [Known::Unchecked], "«{before}», {page}");
+                    let error = report.error.unwrap();
+                    assert!(error.starts_with(&format!("{GONE}is empty now")) && error.contains("the page may have taken it") && error.contains("do not type it again"), "{error}");
+                    let desk = desk.lock().unwrap();
+                    let selects = desk.sent.iter().filter(|op| op["type"] == "key_combo").count();
+                    // Only what was there before is selected, once, and before the text.
+                    assert_eq!((desk.texts(), selects), (1, usize::from(!before.is_empty())), "«{before}», {page}: {:?}", desk.sent);
+                }
+            });
+        }
+
         #[test]
         fn a_page_that_shows_nothing_yet_is_not_typed_into_again() {
             let mut desk = Desk::new(None, vec![widget("Código", ENTRY, "")]);
