@@ -562,8 +562,10 @@ fn back_and_forward_never_move() {
             ui.operate(&sim.renderer, &mut bar);
             sim.cache = ui.into_cache();
             // From left to right: whatever letter the symbols have here.
-            let [back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
+            let [first, back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
             let page = sim.app.content_x();
+            assert!(first.0 == "Favorites" && (first.1.x - 16.0).abs() < 1.0, "{w}: over the places is {first:?}");
+            assert!((first.1.center_y() - name.1.center_y()).abs() < 1.0, "{w}: {first:?} is not on the line of {name:?}");
             assert!((back.1.center_x() - page - 26.0).abs() < 1.0, "{w}: back is at {back:?}");
             assert!((forward.1.center_x() - page - 58.0).abs() < 1.0, "{w}: forward is at {forward:?}");
             let starts = page + 79.0;
