@@ -25,7 +25,7 @@ fn goes_by(name: &str, file: &Path, late: usize, names: Value) -> (PathBuf, Arc<
     let (sock, seen) = fake_comp(name, "ok");
     let mut all = BY_FILE.lock().unwrap();
     all.retain(|comp| comp.socket != sock);
-    all.push(ByFile { socket: sock.clone(), file: file.to_path_buf(), late, left: late, names });
+    all.push(ByFile { socket: sock.clone(), file: file.to_path_buf(), late, left: late, names, since: None });
     (sock, seen)
 }
 
@@ -91,8 +91,12 @@ async fn what_is_asked_while_it_comes_on_is_told_to_ask_again() {
 #[tokio::test]
 async fn the_first_request_after_it_came_on_is_carried_out() {
     let (shared, file, seen) = off_with("comes-first", 2, json!(NAMES)).await;
-    MIRRORED.lock().unwrap().push((shared.lock().await.comp.socket_path().to_path_buf(), Arc::downgrade(&shared)));
+    let socket = shared.lock().await.comp.socket_path().to_path_buf();
+    MIRRORED.lock().unwrap().push((socket.clone(), Arc::downgrade(&shared)));
     assert!(clicks(&shared, true).await.unwrap().ok);
+    let asked = Accepted::now().ms();
+    let since = BY_FILE.lock().unwrap().iter().find(|comp| comp.socket == socket).unwrap().since;
+    assert!(since.is_some_and(|since| since < asked), "in the same millisecond lume-comp turns it down: {since:?} {asked}");
     assert_eq!(saved(&file)["enabled"], true);
     let first = tokio::spawn({
         let shared = Arc::clone(&shared);
@@ -230,4 +234,47 @@ async fn a_dive_that_lume_comp_has_as_off_goes_off_and_asks_no_more() {
     let asked = asks(&seen);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!((asks(&seen), asked_to_act(&seen)), (asked, Vec::new()));
+}
+
+/// The daemon dies, or the computer goes off, after the file says on and before lume-comp listens. What comes up then is on
+/// only with a lume-comp that listens: until that says so nothing acts, and one that does not turns the Dive off.
+#[tokio::test]
+async fn a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off() {
+    for (name, late, stays) in [("comes-back", 0, true), ("comes-back-late", 2, true), ("comes-back-never", NEVER, false)] {
+        let (shared, file, _) = off_with(name, NEVER, json!(NAMES)).await;
+        let on = clicks(&shared, true);
+        is_waiting(&file).await;
+        on.abort();
+        assert!(on.await.unwrap_err().is_cancelled(), "{name}: it never got to say that it is on");
+        assert!(!shared.lock().await.config.enabled, "{name}");
+        drop(shared);
+
+        let shared = restarted(&file);
+        let (sock, seen) = goes_by(name, &file, late, json!(NAMES));
+        shared.lock().await.comp = LumeCompBackend::with_socket(&sock);
+        assert!(shared.lock().await.deaf, "{name}");
+        assert_eq!(carry_out(focus_on("1"), &shared).await.error.as_deref(), Some(DEAF), "{name}: nobody hears Esc yet");
+        let (tell, heard) = lume_wm::dive_feed();
+        let switch = shared.lock().await.switch.clone();
+        let listens = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { switch.while_on(listen(&shared, heard)).await }
+        });
+        tell.tell(DiveStreamEvent::State(alone("1", "firefox", PLACE)));
+        let settles = async {
+            loop {
+                {
+                    let st = shared.lock().await;
+                    if !st.deaf || !st.config.enabled {
+                        return (st.config.enabled, st.deaf, st.status.off_notice.is_some());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let is = tokio::time::timeout(LONG, settles).await.expect("one or the other, and soon");
+        assert_eq!((is, saved(&file)["enabled"] == true), ((stays, !stays, !stays), stays), "{name}");
+        assert_eq!(asked_to_act(&seen), Vec::<Value>::new(), "{name}");
+        listens.abort();
+    }
 }

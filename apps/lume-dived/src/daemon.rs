@@ -2030,6 +2030,8 @@ const OFF_IN_FILE: &str = "The Dive is off: its settings file (dive.json) said s
 /// How long lume-comp may take to begin to listen, and how soon it is asked again.
 const LISTENS_IN: Duration = Duration::from_secs(2);
 const LISTENS_YET: Duration = Duration::from_millis(50);
+/// lume-comp turns down what was asked in the very millisecond in which it began to listen: nobody knows which came first.
+const HEARD_FROM: Duration = Duration::from_millis(2);
 /// Asked for something while the Dive still comes on, or still reads the windows for the first time.
 const WAKING: &str = "O Dive ainda está começando. Tente de novo em alguns segundos.";
 const WAKES_IN: Duration = Duration::from_secs(4);
@@ -2686,7 +2688,10 @@ async fn begins_to_listen(shared: &Arc<Mutex<SharedState>>, socket: &Path, click
     let asks = async {
         loop {
             match DiveLeaseClient::serves_at(socket).await {
-                Ok(Serves::Listens) => return Ok(()),
+                Ok(Serves::Listens) => {
+                    tokio::time::sleep(HEARD_FROM).await;
+                    return Ok(());
+                }
                 Ok(Serves::TooOld) => return Err(NEEDS_UPDATE),
                 Ok(Serves::Off) | Err(_) => tokio::time::sleep(LISTENS_YET).await,
             }
@@ -2718,10 +2723,11 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
             return DaemonReply::ok_status(st.status.clone());
         }
         match able {
-            Ok(Serves::Listens) => {}
+            // One that a click before this one has just told may have begun this very moment.
+            Ok(Serves::Listens) if !st.coming_on => {}
             Ok(Serves::TooOld) => return stays_off(&mut st, NEEDS_UPDATE, None),
             Err(err) => return stays_off(&mut st, NOT_ASKED, Some(&err)),
-            Ok(Serves::Off) => {
+            Ok(Serves::Listens | Serves::Off) => {
                 // It begins to listen once the file says on, and the Dive is on only after that: nothing acts, and nobody
                 // reads that it is on, while Esc twice would stop nothing.
                 let mut config = st.config.clone();
@@ -8782,6 +8788,8 @@ pub(crate) mod tests {
         left: usize,
         /// What it can do, as the refusal names it.
         names: Value,
+        /// When it began to listen, as it counts.
+        since: Option<u64>,
     }
 
     fn off_by_file(socket: &Path) -> Option<Value> {
@@ -8789,8 +8797,9 @@ pub(crate) mod tests {
         let comp = all.iter_mut().find(|comp| comp.socket == socket)?;
         let on = fs::read_to_string(&comp.file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).is_some_and(|file| file["enabled"] == true);
         if !on {
-            comp.left = comp.late;
+            (comp.left, comp.since) = (comp.late, None);
         } else if comp.left == 0 {
+            comp.since.get_or_insert_with(lume_dive_core::clock::now_ms);
             return None;
         } else {
             comp.left -= 1;
