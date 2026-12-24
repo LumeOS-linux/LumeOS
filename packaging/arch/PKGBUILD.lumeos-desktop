@@ -138,6 +138,7 @@ sha256sums=('SKIP')
 _required_binaries=(
   lume-bar
   lume-calc
+  lume-routines
   lume-cosmic-theme
   lume-desktop
   lume-edit

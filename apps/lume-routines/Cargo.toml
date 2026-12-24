@@ -1,0 +1,21 @@
+[package]
+name = "lume-routines-app"
+description = "lume Routines: what the PC does by itself when something happens, made in three steps, on libcosmic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lume-routines"
+path = "src/main.rs"
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+lume-routines = { path = "../../crates/lume-routines" }
+lume-shell-core = { path = "../../crates/lume-shell-core" }
+tokio = { workspace = true, features = ["rt", "time", "net", "io-util"] }
+log.workspace = true
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

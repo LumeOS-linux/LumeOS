@@ -50,6 +50,7 @@ BINARIES=(
   lume-player
   lume-viewer
   lume-calc
+  lume-routines
   lume-cosmic-theme
   lume-greeter
   lume-lock
