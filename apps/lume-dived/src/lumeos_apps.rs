@@ -370,7 +370,7 @@ fn selects_a_piece(op: &DiveInputOp) -> bool {
 
 /// Whether what is selected in a text could be gone after `op`. A key that nobody knows counts.
 fn writes_over(op: &DiveInputOp) -> bool {
-    const KEEP: [&str; 17] = ["a", "c", "s", "o", "f", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", ""];
+    const KEEP: [&str; 18] = ["a", "c", "s", "o", "f", "h", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", ""];
     match op {
         DiveInputOp::TypeText { text } => !text.is_empty(),
         _ if goes_up(op) => false,
@@ -1636,7 +1636,7 @@ mod tests {
         }
         for (asked, goes) in [("cola aqui", true), ("", false), ("não cola nada", false)] {
             let said = judge(App::Editor, "notas.txt", asked, &[keys("ctrl+v")]);
-            assert!(if goes { said == Say::Go } else { asks(&said).contains("Ctrl+V") }, "{asked}: {said:?}");
+            assert!(if goes { said == Say::Go } else { asks(&said).contains("Ctrl+v") }, "{asked}: {said:?}");
         }
         for op in ["ctrl+End", "ctrl+Home", "ctrl+shift+Left"] {
             assert_eq!(judge(App::Editor, "notas.txt", "", &[keys(op), text("x")]), Say::Go, "{op}");
