@@ -27,7 +27,7 @@ use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, se
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::router::normalize_pt;
-use crate::scene::Scene;
+use crate::scene::{Element, Scene};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::{doing, keyper, refusal, sistema, trace};
@@ -40,10 +40,18 @@ const SHOWS: Duration = Duration::from_millis(250);
 const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
+/// A page comes to rest this long after the wheel turned.
+const ROLLS: Duration = Duration::from_millis(400);
+/// What moved less than this stayed where it was.
+const STAYS: f64 = 4.0;
 const MOST_LISTED: usize = 120;
 /// How long a window that listed something before is asked again when it lists nothing, and the least time that the last ask gets.
 const LISTS_LATE: Duration = Duration::from_millis(300);
 const LAST_ASK: Duration = Duration::from_millis(100);
+const SCROLLED: &str = "the page was scrolled since that picture, to show what an earlier line pressed, so this point is another place now: look at the new picture";
+const NOT_HERE: &str = "Parei: esta máquina não está mais liberada para o Dive direto.";
+/// Of those that fit what the model looks for.
+const MOST_FOUND: usize = 20;
 const LONGEST_WAIT: u64 = 10_000;
 /// What a line holds down is let go when no other line came for this long.
 const HOLDS: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(6) };
@@ -139,6 +147,8 @@ Element commands (when a turn lists the elements of the window as #N):
 press #N                  (press a button, link, checkbox, tab or menu item; on a text field it focuses it)
 type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
+find "words"              (the next turn lists only the elements that these words fit, at most {found}, also those out of view)
+- When what you need is not in the list, find it by the words on it instead of scrolling around. press #N brings an element that is out of view into view by itself.
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
 - Use coordinates only for things the list does not have. The numbers are only good for the turn that lists them.
 
@@ -185,7 +195,8 @@ Drawing (a picture, a diagram, a scheme; a drawing is judged by its looks, so he
 "##,
         sistema::ATOS.iter().map(|(line, does)| format!("{line}  ({does})")).collect::<Vec<_>>().join("\n"),
         most = lume_dive_lines::commands::MAX_TYPE_CHARS,
-        again = crate::before::AGAIN
+        again = crate::before::AGAIN,
+        found = MOST_FOUND
     )
 }
 
@@ -646,21 +657,58 @@ pub(crate) async fn list_again(shared: &Arc<Mutex<SharedState>>, had: &mut HashS
     scene
 }
 
-/// The elements that a line may name by a number: those of which the place is known.
-fn listed(scene: &Scene) -> impl Iterator<Item = &crate::scene::Element> {
-    scene.elements.iter().filter(|e| !e.offscreen && !e.menu && e.rect.w >= 1.0 && e.rect.h >= 1.0).take(MOST_LISTED)
+/// The elements that a line could name by a number: those that have a place, also out of view.
+fn named(scene: &Scene) -> impl Iterator<Item = &Element> {
+    scene.elements.iter().filter(|e| !e.menu && e.rect.w >= 1.0 && e.rect.h >= 1.0)
 }
 
-fn elements(scene: Option<&Scene>, scale: Scale) -> String {
-    let Some(scene) = scene else { return String::new() };
-    let lines: Vec<String> = listed(scene)
+/// Those that fit `wanted` in words, the best first.
+fn found<'a>(scene: &'a Scene, wanted: &str) -> Vec<&'a Element> {
+    let whole = normalize_pt(wanted);
+    let words: Vec<&str> = whole.split(' ').filter(|word| !word.is_empty()).collect();
+    let fits = |text: &str| words.iter().filter(|word| text.split(' ').any(|other| other == **word || word.len() > 2 && other.starts_with(**word))).count();
+    let mut all: Vec<_> = named(scene)
         .filter_map(|e| {
-            let (x, y) = scale.picture(e.rect.center())?;
-            Some(format!("#{} {} {:?} at {x:.0} {y:.0}\n", e.id, e.role, e.name))
+            let name = normalize_pt(&e.name);
+            let (by_name, by_role) = (fits(&name), fits(&normalize_pt(&e.role)));
+            let worth = (name == whole, name.contains(&whole), by_name, by_role, !e.offscreen);
+            (by_name > 0 || !words.is_empty() && by_role == words.len()).then_some((worth, e))
         })
         .collect();
-    let menu = if scene.menu_open() { "A menu is open: use coordinates for its entries.\n" } else { "" };
-    if lines.is_empty() { menu.into() } else { format!("Elements of the window in front:\n{}{menu}", lines.concat()) }
+    all.sort_by(|(a, _), (b, _)| b.cmp(a));
+    all.into_iter().take(MOST_FOUND).map(|(_, e)| e).collect()
+}
+
+/// The elements that a line of this turn may name by a number.
+fn listed<'a>(scene: Option<&'a Scene>, wanted: Option<&str>) -> Vec<&'a Element> {
+    let Some(scene) = scene else { return Vec::new() };
+    let found = wanted.map(|wanted| found(scene, wanted)).unwrap_or_default();
+    if found.is_empty() { named(scene).filter(|e| !e.offscreen).take(MOST_LISTED).collect() } else { found }
+}
+
+fn elements(scene: Option<&Scene>, scale: Scale, wanted: Option<&str>) -> String {
+    let Some(at_all) = scene else { return String::new() };
+    let listed = listed(scene, wanted);
+    let lines: Vec<String> = listed
+        .iter()
+        .map(|e| {
+            let at = scale.picture(e.rect.center()).filter(|_| !e.offscreen);
+            let at = at.map_or("out of view".into(), |(x, y)| format!("at {x:.0} {y:.0}"));
+            format!("#{} {} {:?} {at}\n", e.id, e.role, e.name)
+        })
+        .collect();
+    let menu = if at_all.menu_open() { "A menu is open: use coordinates for its entries.\n" } else { "" };
+    let head = match wanted {
+        Some(wanted) if found(at_all, wanted).is_empty() => format!("No element fits {wanted:?}: try other words, or use coordinates. "),
+        Some(wanted) => format!("Only what fits {wanted:?}. "),
+        None => String::new(),
+    };
+    if lines.is_empty() {
+        return format!("{head}{}{menu}", if head.is_empty() { "" } else { "\n" });
+    }
+    let more = named(at_all).count() - lines.len();
+    let more = if more > 0 { format!("{more} more are not listed: find \"words\" lists those that fit.\n") } else { String::new() };
+    format!("{head}Elements of the window in front:\n{}{more}{menu}", lines.concat())
 }
 
 // ---- the loop ----
@@ -720,19 +768,25 @@ struct Round {
     let_go: Option<String>,
     said: Option<String>,
     done: Option<String>,
+    /// What the next turn is to list.
+    wanted: Option<String>,
     /// What the system said of its own acts.
     of_the_system: Vec<String>,
     first_act: Option<Duration>,
     strokes: Strokes,
     /// The line that failed may have gone out all the same, whole or in part.
     in_doubt: bool,
+    /// It did not: it was turned down before anything was pressed.
+    untouched: bool,
+    /// The page was scrolled for one of its lines: the points of its picture count no more.
+    scrolled: bool,
 }
 
 impl Round {
     /// Whether `done` counts. Alone it does, and after nothing but acts of the system too: it told how each of them came out, and
     /// the screen has nothing to add.
     fn is_over(&self) -> bool {
-        self.done.is_some() && self.broken.is_none() && self.ran.len() == self.of_the_system.len()
+        self.done.is_some() && self.broken.is_none() && self.wanted.is_none() && self.ran.len() == self.of_the_system.len()
     }
 
     /// For the next question.
@@ -768,12 +822,13 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut strokes = Strokes::default();
     // Replies that repaired something since the last look at a drawing. `None`: there was no such look yet.
     let mut repairs: Option<usize> = None;
+    let mut wanted: Option<String> = None;
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
-            return ended(false, "Parei: esta máquina não está mais liberada para o Dive direto.");
+            return ended(false, NOT_HERE);
         }
         if round > 1 && (round - 1) % TELLS_EVERY == 0 {
             let stops = daemon::how_to_stop(shared).await;
@@ -786,7 +841,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             seen = None;
         }
         let looked = Instant::now();
-        let mut look = match look(shared, seen.as_ref()).await {
+        let mut look = match look(shared, seen.as_ref().filter(|_| wanted.is_none())).await {
             Ok(look) => look,
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
@@ -794,7 +849,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             look.scene = Some(list_again(shared, &mut listed_before, scene).await);
         }
         let picture_ms = looked.elapsed().as_millis() as u64;
-        let scale = Scale::of(&look.frame);
+        let mut scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
 
@@ -811,7 +866,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             },
         };
         // For the process that gets it: another one saw nothing yet.
-        let question = |fresh: bool| {
+        let question = |fresh: bool, look: &Look, scale: Scale| {
             let (width, height) = (look.frame.width, look.frame.height);
             let picture = if is_new || fresh {
                 format!("IMAGE={width}x{height}, the screen as it is now.\n")
@@ -824,7 +879,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             } else {
                 format!("Commands of this task that ran already, the latest last:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
             };
-            format!("{picture}Windows:\n{}{}{earlier}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
+            format!("{picture}Windows:\n{}{}{earlier}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale, wanted.as_deref()))
         };
         let mut again = false;
         let last_look = repairs.is_none() && strokes.draw(request);
@@ -840,9 +895,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         let answer = loop {
             let fresh = now.pictures == 0;
-            let text = question(fresh);
+            let text = question(fresh, &look, scale);
             let mut reader = Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height));
-            reader.items(look.scene.as_deref().into_iter().flat_map(listed).map(|e| (i64::from(e.id), true)));
+            reader.items(listed(look.scene.as_deref(), wanted.as_deref()).into_iter().map(|e| (i64::from(e.id), true)));
             let quiet: SharedQuiet = Arc::new(std::sync::Mutex::new(Quiet { since: Some(Instant::now()), most: Duration::ZERO }));
             let (out, mut pieces) = unbounded_channel();
             let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new || fresh), out, Arc::clone(&quiet), again, &mut spent));
@@ -926,6 +981,19 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     Ok(talk) => talk,
                     Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
                 };
+                // The other one was mute for so long that its picture tells little of the screen by now.
+                if Allowed::here().is_none() {
+                    return ended(false, NOT_HERE);
+                }
+                look = match self::look(shared, None).await {
+                    Ok(look) => look,
+                    Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                };
+                if let Some(scene) = look.scene.take() {
+                    look.scene = Some(list_again(shared, &mut listed_before, scene).await);
+                }
+                scale = Scale::of(&look.frame);
+                hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
                 continue;
             }
             // Of an answer that broke off the last line may be a half of one.
@@ -997,7 +1065,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             trace::emit("direct.last_look", json!({ "round": round, "drags": strokes.drags, "paths": strokes.paths }));
         } else if this.done.is_some() {
             told.push_str("done came together with other commands, so it does not count yet: look at the new picture, and write it alone when all of the task is there.\n");
-        } else if this.ran.is_empty() && this.broken.is_none() {
+        } else if this.ran.is_empty() && this.broken.is_none() && this.wanted.is_none() {
             if let Some(said) = this.said.filter(|said| !said.trim().is_empty()) {
                 // An answer, or a question to the user.
                 return ended(undone.is_none(), &said);
@@ -1016,7 +1084,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         seen = Some(look.frame).filter(|_| !looks_now);
         talk = Some(now);
-        tokio::time::sleep(SHOWS).await;
+        wanted = this.wanted.take();
+        // Nothing went out that the screen has to show.
+        if !this.ran.is_empty() || wanted.is_none() {
+            tokio::time::sleep(SHOWS).await;
+        }
     }
     unreachable!("the rounds have no last one")
 }
@@ -1051,6 +1123,10 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
             this.done = Some(text.clone());
             return;
         }
+        Act::Find { what } => {
+            this.wanted = Some(what.clone());
+            return;
+        }
         _ => {}
     }
     if let Some(shown) = shown(&line.act, scene) {
@@ -1081,15 +1157,21 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
             this.ran.push(line.said);
         }
         Err(why) => {
-            this.in_doubt = !surely_nothing(&why);
+            this.in_doubt = !this.untouched && may_have_acted(&line.act, &why);
             this.broken = Some(format!("{:?} failed: {why}", line.said));
         }
     }
 }
 
+/// Whether an act that failed for `why` may have done something. A text goes out in many parts, and so does an act on the system:
+/// what the last part says tells nothing of the ones before.
+fn may_have_acted(act: &Act, why: &str) -> bool {
+    matches!(act, Act::Type { .. } | Act::TypeItem { .. } | Act::Sys { .. }) || !surely_nothing(why)
+}
+
 /// Whether a line that failed for `why` did nothing at all. Anything else than these is a doubt.
 fn surely_nothing(why: &str) -> bool {
-    why.starts_with("não foi feito") || direct::reached_nobody(why) || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
+    why.starts_with("não foi feito") || why == SCROLLED || direct::reached_nobody(why) || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
 }
 
 /// What the user reads while the line runs. Never a text that is typed.
@@ -1116,10 +1198,47 @@ fn shown(act: &Act, scene: Option<&Scene>) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, this: &mut Round, epoch: u64) -> Result<(), String> {
-    let place = |x: i64, y: i64| scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"));
-    let item = |item: i64| {
-        let found = scene.into_iter().flat_map(listed).find(|e| i64::from(e.id) == item);
-        found.map(|e| e.rect.center()).ok_or_else(|| format!("#{item} is not in the list of this turn"))
+    let is_old = this.scrolled;
+    let place = |x: i64, y: i64| {
+        if is_old {
+            return Err(SCROLLED.to_string());
+        }
+        scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"))
+    };
+    // The reader took the number, so it was listed. Where it is by now: the list is as old as the thinking of the model.
+    let item = async |item: i64| {
+        let found = scene.and_then(|scene| Some((scene, named(scene).find(|e| i64::from(e.id) == item)?)));
+        let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
+        let look = || Box::pin(crate::actions::place_now(shared, scene, element));
+        let turns = async |middle: (f64, f64), by: f64| {
+            send(shared, vec![DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }, DiveInputOp::PointerScroll { dx: 0.0, dy: by }], Some(middle)).await?;
+            tokio::time::sleep(ROLLS).await;
+            Ok::<_, String>(())
+        };
+        let first = look().await?;
+        let Some(what) = first.under else { return Ok((first.at, first.scrolled)) };
+        // A bar or an advertisement that stays at the edge of the window is not in the middle of it.
+        let turn = { crate::actions::to_the_middle(&shared.lock().await.wm_state, first.at) }.filter(|_| element.page.is_some());
+        let Some((middle, by)) = turn else { return Err(format!("it is covered by {what:?}")) };
+        turns(middle, by).await?;
+        let mut now = look().await?;
+        let stayed = |at: (f64, f64)| (at.1 - first.at.1).abs() < STAYS;
+        if stayed(now.at) {
+            // It is no part of what the wheel moves, which may be a drawing or a map: that goes back to where it was.
+            turns(middle, -by).await?;
+            match look().await {
+                Ok(back) if stayed(back.at) => now = back,
+                // The page was at its end, and only the way back moved it.
+                _ => {
+                    turns(middle, by).await?;
+                    now = look().await?;
+                }
+            }
+        }
+        match now.under {
+            None => Ok((now.at, first.scrolled || now.scrolled || !stayed(now.at))),
+            Some(what) => Err(format!("it is covered by {what:?}, also after the page was scrolled: close that first, or press the key that the page shows for it")),
+        }
     };
     // A click is told by itself, in `Hands::click`.
     hands.volta.does(match act {
@@ -1134,7 +1253,16 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
-        Act::PressItem { item: n } | Act::FocusItem { item: n } => hands.click(shared, item(*n)?, DiveMouseButton::Left, 1).await,
+        Act::PressItem { item: n } | Act::FocusItem { item: n } => {
+            // Whatever it says, nothing was pressed yet.
+            let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            if scrolled {
+                this.scrolled = true;
+                // By the Dive and not by the model, but what was at a point is not there any more all the same.
+                hands.volta.does(Did::Scroll);
+            }
+            hands.click(shared, at, DiveMouseButton::Left, 1).await
+        }
         Act::Drag { x1, y1, x2, y2 } => hands.drag(shared, &[place(*x1, *y1)?, place(*x2, *y2)?]).await,
         Act::Path { points } => hands.drag(shared, &points.iter().map(|&(x, y)| place(x, y)).collect::<Result<Vec<_>, _>>()?).await,
         Act::Scroll { x, y, dx, dy } => {
@@ -1146,7 +1274,14 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
         Act::TypeItem { item: n, text, wpm } => {
-            hands.click(shared, item(*n)?, DiveMouseButton::Left, 1).await?;
+            // Whatever it says, nothing was pressed yet.
+            let (at, scrolled) = item(*n).await.inspect_err(|_| this.untouched = true)?;
+            if scrolled {
+                this.scrolled = true;
+                // By the Dive and not by the model, but what was at a point is not there any more all the same.
+                hands.volta.does(Did::Scroll);
+            }
+            hands.click(shared, at, DiveMouseButton::Left, 1).await.inspect_err(|why| this.untouched = surely_nothing(why))?;
             tokio::time::sleep(Duration::from_millis(80)).await;
             Box::pin(direct::write(shared, text, *wpm)).await
         }
@@ -1210,11 +1345,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Sys { name, fields } => {
             hands.let_go(shared).await;
-            let ato = sistema::Ato::of(name, fields)?;
+            let ato = sistema::Ato::of(name, fields).inspect_err(|_| this.untouched = true)?;
             this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
             Ok(())
         }
-        Act::Say { .. } | Act::Note { .. } | Act::Done { .. } => Ok(()),
+        Act::Say { .. } | Act::Note { .. } | Act::Done { .. } | Act::Find { .. } => Ok(()),
     }
 }
 
@@ -1303,6 +1438,29 @@ mod tests {
     }
 
     #[test]
+    fn what_fits_comes_first_also_out_of_view() {
+        let element = |id, role, name, offscreen| Element { id, role, ..crate::scene::tests::element(name, 10.0, 10.0, offscreen) };
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements = vec![element(1, "button", "Salvar como", false), element(2, "link", "Ajuda", false), element(3, "button", "Salvar", true), element(4, "button", "Não salvar", false)];
+        let ids = |wanted: &str| found(&scene, wanted).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids("salvar"), [3, 1, 4]);
+        assert_eq!(ids("NAO SALVAR"), [4, 1, 3]);
+        assert_eq!(ids("link"), [2]);
+        assert!(ids("imprimir").is_empty() && ids("").is_empty());
+        // of the common list the one out of view is no part, and it says so
+        let scale = Scale::of(&CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+        let all = elements(Some(&scene), scale, None);
+        assert!(!all.contains("#3") && all.contains("1 more are not listed"), "{all}");
+        let some = elements(Some(&scene), scale, Some("salvar"));
+        assert!(some.contains("#3 button \"Salvar\" out of view") && !some.contains("#2"), "{some}");
+        let none = elements(Some(&scene), scale, Some("imprimir"));
+        assert!(none.contains("No element fits") && none.contains("#2"), "{none}");
+        // many of them, and no more than the model is told
+        scene.elements = (0..50).map(|id| element(id, "button", "Salvar", false)).collect();
+        assert_eq!(found(&scene, "salvar").len(), MOST_FOUND);
+    }
+
+    #[test]
     fn nothing_typed_is_shown_while_it_runs() {
         for act in [Act::Type { text: "hunter2".into(), wpm: None }, Act::TypeItem { item: 3, text: "hunter2".into(), wpm: Some(80) }] {
             assert!(!shown(&act, None).unwrap().contains("hunter2"));
@@ -1354,7 +1512,7 @@ mod tests {
         let half = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 5" } }));
         let pings = format!("for i in 1 2 3 4 5 6 7 8; do {}; sleep 0.2; done", event(json!({ "type": "ping" })));
         for (name, first) in [("mute", ":"), ("mute-half", &half), ("mute-pings", &pings)] {
-            let (_cli, mind, at) = mute_at_first(name, first, "sys nada\ndone \"Pronto.\"\n");
+            let (_cli, mind, at) = mute_at_first(name, first, "done \"Pronto.\"\n");
             let (shared, seen, task) = direct::tests::turn_of(name, "desenha", mind).await;
             let (read, _, _) = ends(&shared, task).await;
             assert!(read.iter().any(|line| line.starts_with("A IA está demorando; Esc")), "{name}: {read:?}");
@@ -1421,6 +1579,45 @@ mod tests {
         }
     }
 
+    /// Ten seconds went by, and the screen is another one: what the second model says is of the picture that it got.
+    #[tokio::test]
+    async fn the_one_that_is_asked_again_gets_a_new_picture() {
+        crate::capture::AFTER_SHOT.set(Some(Box::new(|| {
+            crate::capture::PICTURE.set(Some(CapturedFrame { width: 200, height: 150, logical_width: 800, logical_height: 600, base64: "bm92YQ".into(), ..CapturedFrame::default() }));
+        })));
+        let (_cli, mind, at) = mute_at_first("mute-picture", ":", "click 100 50\n");
+        let (shared, seen, task) = direct::tests::turn_of("mute-picture", "desenha", mind).await;
+        let click = async {
+            loop {
+                let found = seen.lock().unwrap().iter().flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).find(|op| op["type"] == "pointer_click");
+                if let Some(click) = found {
+                    break click;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let click = tokio::time::timeout(Duration::from_secs(20), click).await.expect("the other one clicks");
+        assert_eq!((click["x"].as_f64(), click["y"].as_f64()), (Some(400.0), Some(200.0)));
+        let asked = std::fs::read_to_string(at.join("asked")).unwrap();
+        assert!(asked.contains("IMAGE=200x150, the screen as it is now") && asked.contains("bm92YQ"), "{asked}");
+        shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("a stop ends it").unwrap();
+        let _ = std::fs::remove_dir_all(at);
+    }
+
+    /// The mark of the machine went away while the model was mute.
+    #[tokio::test]
+    async fn no_other_is_asked_where_the_direct_dive_may_not_run_any_more() {
+        crate::capture::AFTER_SHOT.set(Some(Box::new(|| direct::tests::STANDS_IN.set(false))));
+        let (_cli, mind, at) = mute_at_first("mute-not-here", ":", "click 9 9\n");
+        let (shared, seen, task) = direct::tests::turn_of("mute-not-here", "desenha", mind).await;
+        let (read, ok, summary) = ends(&shared, task).await;
+        assert!(!ok && summary == NOT_HERE, "{summary}");
+        assert!(!at.join("asked").exists(), "{read:?}");
+        assert_eq!(daemon::tests::inputs(&seen), 0);
+        let _ = std::fs::remove_dir_all(at);
+    }
+
     #[tokio::test]
     async fn one_that_did_something_or_thinks_is_not_asked_again() {
         let acts = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 9 9\nclick 5" } }));
@@ -1460,6 +1657,11 @@ mod tests {
         for why in ["refused: the app did not confirm the input in time", "it broke off half way", "lume-comp closed", ""] {
             assert!(!surely_nothing(why), "{why}");
         }
+        // some of a text may be there already, whatever its next part says
+        let clicks = Act::Click { x: 5, y: 900, button: Button::Left, count: 1 };
+        let types = [Act::Type { text: "oi".into(), wpm: None }, Act::TypeItem { item: 7, text: "oi".into(), wpm: None }, Act::Sys { name: "fechar".into(), fields: Vec::new() }];
+        assert!(!may_have_acted(&clicks, direct::NOBODY_THERE));
+        assert!(types.iter().all(|act| may_have_acted(act, direct::NOBODY_THERE)));
     }
 
     #[tokio::test]

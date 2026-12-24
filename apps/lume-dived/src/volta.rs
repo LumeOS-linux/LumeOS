@@ -139,6 +139,10 @@ impl Volta {
                 self.led(None);
             }
         }
+        if did == Did::Scroll {
+            // What it listed is somewhere else now, so it gives no point its name.
+            self.scene = None;
+        }
         if matches!(did, Did::Scroll | Did::Work | Did::Leads) {
             // Another thing may be there now.
             self.wrong.retain(|click| click.from != self.place);
@@ -324,5 +328,22 @@ mod tests {
             volta.sees(&page, there(then));
             assert_eq!(volta.click(&page, AD, LEFT).is_err(), refused, "{then}");
         }
+    }
+
+    /// A button that a scroll brought there is not what the list had at that point, which may be a «Voltar».
+    #[test]
+    fn after_a_scroll_the_list_gives_no_point_its_name() {
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements = vec![crate::scene::tests::element("Voltar", 370.0, 735.0, false)];
+        let (mut volta, page) = (Volta::default(), wm("1", "Corrida"));
+        volta.sees(&page, Some(Arc::new(scene)));
+        assert_eq!(volta.name(AD).as_deref(), Some("voltar"));
+        volta.does(Did::Scroll);
+        assert_eq!(volta.name(AD), None);
+        volta.click(&page, AD, LEFT).unwrap();
+        volta.sees(&wm("1", "Oferta"), None);
+        volta.does(Did::Back);
+        volta.sees(&page, None);
+        assert!(volta.click(&page, AD, LEFT).is_err(), "it was a click like any other");
     }
 }
