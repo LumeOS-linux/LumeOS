@@ -4063,6 +4063,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (confirm::TAKEN_BACK, INTERRUPTED),
     (confirm::ASKING, "ainda espero a sua resposta de outra pergunta"),
     (confirm::CHANGED, "a tela mudou depois do seu sim"),
+    (confirm::MENU_CLOSED, "o menu fechou enquanto o Dive perguntava"),
     (confirm::WINDOW_GONE, "a janela não está mais aberta"),
     ("lume-comp refused the input: refused: session locked", "a tela está bloqueada"),
     ("lume-comp refused the scroll: refused: session locked", "a tela está bloqueada"),
@@ -7221,6 +7222,12 @@ async fn dispatch_once(
 ) -> Result<Try<&'static str>, NotSent> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
+    if let Some(yes) = yes.as_ref().filter(|yes| yes.in_menu())
+        && !crate::actions::has_a_menu_open(shared, yes.window()).await
+    {
+        // What stands at that point now is something else.
+        return Err(confirm::MENU_CLOSED.into());
+    }
     let last_act = shared.lock().await.last_act();
     // What does not go to its window does not ask for the controls.
     let brake = Brake::admit(shared, &Action::Aim { ops, only }).await?.brake;
@@ -7250,7 +7257,7 @@ async fn dispatch_once(
         let there = {
             let wm = &shared.lock().await.wm_state;
             // While a menu has the keyboard no window does, and the question was about an entry of it.
-            in_front(wm).or_else(|| crate::brake::menu_owner(wm).filter(|_| yes.in_menu())).is_some_and(|w| w.id == yes.window())
+            in_front(wm).is_some_and(|w| w.id == yes.window()) || yes.in_menu() && crate::brake::has_its_menu_open(wm, yes.window())
         };
         if !there {
             return_lease(shared, Some(lease)).await;
@@ -11256,7 +11263,7 @@ pub(crate) mod tests {
                 later(&mut *shared.lock().await, Duration::from_secs(4));
                 let read = last().await;
                 // a yes right as the question comes up does not count
-                tokio::time::sleep(Duration::from_millis(260)).await;
+                tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
                 answer.send(go).unwrap();
                 read
             };

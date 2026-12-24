@@ -146,6 +146,7 @@ pub mod pt {
     pub const TAKEN_BACK: &str = "Parei antes da sua resposta.";
     pub const CHANGED: &str = "Não fiz: a tela mudou depois do seu sim.";
     pub const WINDOW_GONE: &str = "Não fiz: a janela já fechou.";
+    pub const MENU_CLOSED: &str = "Não cliquei: o menu fechou enquanto eu perguntava. Peça de novo.";
     pub const LOSES: &str = "O que não foi salvo se perde.";
     pub const ASKING: &str = "Estou esperando a sua resposta.";
 

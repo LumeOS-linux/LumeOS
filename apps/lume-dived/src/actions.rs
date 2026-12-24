@@ -831,6 +831,17 @@ async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene
     scene
 }
 
+/// Whether the window `id` has a menu open now: lume-comp says so, or the app lists it while the window has the keyboard,
+/// as Chrome does.
+pub(crate) async fn has_a_menu_open(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
+    refresh_windows(shared).await;
+    let wm = shared.lock().await.wm_state.clone();
+    if crate::brake::has_its_menu_open(&wm, id) {
+        return true;
+    }
+    focused_window(&wm).is_some_and(|w| w.id == id) && read_scene(shared, &wm).await.menu_open()
+}
+
 async fn scene_of(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
     #[cfg(test)]
     if let Some(screen) = tests::screen() {
@@ -3364,7 +3375,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let element = match &meant.target {
                     // It came up over what was meant.
                     Some(_) if in_menu => return Err(MENU_OPEN.into()),
-                    None if meant.entry.is_some() && entry.is_none() => return Err(if again { confirm::CHANGED } else { TARGET_CHANGED }.into()),
+                    None if meant.entry.is_some() && entry.is_none() => return Err(if again { confirm::MENU_CLOSED } else { TARGET_CHANGED }.into()),
                     None if in_menu => entry,
                     // It was found on a page that goes on by itself: what is pressed is what it is now.
                     Some(was) if !again => match client.read_again(&scene, was).await {

@@ -128,6 +128,12 @@ pub(crate) fn menu_owner(wm: &WmState) -> Option<&WmWindow> {
     if in_front(wm).is_some() { None } else { wm.windows.iter().find(|w| w.id == *of) }
 }
 
+/// Whether lume-comp says, in `wm`, that a menu has the keyboard and is of the window `id`. Nothing else tells: a
+/// lume-comp that is silent about it, and the menu of any other window, are a no.
+pub(crate) fn has_its_menu_open(wm: &WmState, id: &str) -> bool {
+    menu_owner(wm).is_some_and(|owner| owner.id == id)
+}
+
 /// Why what is for the window `id` stays in while a menu has the keyboard.
 pub(crate) fn held_by_a_menu(st: &mut SharedState, id: Option<&str>) -> Option<&'static str> {
     let owner = menu_owner(&st.wm_state)?.id.clone();
