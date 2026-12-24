@@ -12,6 +12,7 @@
 //! let go of what it holds) and its field is back to Default.
 
 use cosmic::iced::Subscription;
+use lume_routines::state as routines;
 use lume_shell_core::*;
 
 macro_rules! services {
@@ -135,6 +136,8 @@ services! {
     // The lid: the internal panel off while an external is lit (energy).
     lidswitch: lidswitch @ deferred,
     airplane: airplane @ deferred,
+    // The phone's routines, as lumed tells of them.
+    routines: routines @ deferred,
     // The windows' recent-use order, for the window switcher.
     focus: focus @ deferred,
 }

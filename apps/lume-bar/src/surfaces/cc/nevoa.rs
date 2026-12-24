@@ -34,17 +34,17 @@ const LONE_SYMBOL: f32 = 22.0 / F7_SCALE;
 const CHIP_SYMBOL: f32 = 14.0 / F7_SCALE;
 
 /// The corners of a tile: those of the cards under the tiles.
-fn tile_radius() -> f32 {
+pub(super) fn tile_radius() -> f32 {
     tokens::now().sheet.card_radius
 }
 
 /// What the tiles, the music, Display and Sound are on: one card, for none of
 /// them to have a fill or a line of its own.
-fn on_card<'a>(look: &Look, content: impl Into<Element<'a, Msg>>) -> sheet::Card<'a, Msg> {
+pub(super) fn on_card<'a>(look: &Look, content: impl Into<Element<'a, Msg>>) -> sheet::Card<'a, Msg> {
     sheet::card(*look, |_| content)
 }
 
-fn control_radius() -> f32 {
+pub(super) fn control_radius() -> f32 {
     tokens::now().control.radius
 }
 
@@ -59,7 +59,7 @@ fn lit(id: TileId, look: &Look) -> (Color, Color) {
 
 /// Secondary words on a tile, in one ink at rest, under the pointer and
 /// pressed: over the dark glass only the whole one reads.
-fn sub_on_plate(look: &Look) -> Color {
+pub(super) fn sub_on_plate(look: &Look) -> Color {
     if look.dark && look.place != Place::Solid { look.fg } else { look.subtle_on(Plate::tile(look).pressed) }
 }
 
@@ -74,12 +74,12 @@ pub(in crate::surfaces) struct Plate {
 
 /// What a tile takes over its plate under the pointer, and pressed. On the dark
 /// theme both are of one ink, and the two are no more than a button's.
-fn tile_veils(look: &Look) -> [Color; 2] {
+pub(super) fn tile_veils(look: &Look) -> [Color; 2] {
     [look.control.hover, look.control.pressed].map(|veil| if look.dark { kit::more(veil, tile_ground(look)) } else { veil })
 }
 
 /// A tile's plate: that of the cards under it (`sheet::card`).
-fn tile_ground(look: &Look) -> Color {
+pub(super) fn tile_ground(look: &Look) -> Color {
     if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }
 }
 
@@ -176,7 +176,7 @@ pub(in crate::surfaces) fn veiled<'a, M: Clone + 'static>(
 }
 
 /// The same, with what is on it under the pointer and pressed.
-fn veiled_by<'a, M: Clone + 'static>(
+pub(super) fn veiled_by<'a, M: Clone + 'static>(
     look: &Look,
     content: impl Into<Element<'a, M>>,
     rest: Option<Color>,
@@ -231,8 +231,13 @@ fn labels<'a>(shared: &Shared<'a>, id: TileId) -> Element<'a, Msg> {
     if sub.is_empty() {
         sub = if tile_toggled(id, shared) { "On" } else { "Off" }.into();
     }
+    said(look, id.title().to_string(), sub, sub_on_plate(look))
+}
+
+/// A tile's title, and what is under it in `ink`.
+pub(super) fn said<'a>(look: &Look, title: String, sub: String, ink: Color) -> Element<'a, Msg> {
     container(widget::column::with_children(vec![
-        lined(text(id.title()), TITLE_LINE)
+        lined(text(title), TITLE_LINE)
             .size(lume_ui::text::px(11.0))
             .font(cosmic::font::bold())
             .width(Length::Fill)
@@ -240,7 +245,7 @@ fn labels<'a>(shared: &Shared<'a>, id: TileId) -> Element<'a, Msg> {
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
             .class(cosmic::style::Text::Color(look.fg))
             .into(),
-        kit::fitted_title(sub, 10.0, 9.0, cosmic::font::default(), sub_on_plate(look)),
+        kit::fitted_title(sub, 10.0, 9.0, cosmic::font::default(), ink),
     ]))
     .width(Length::Fill)
     .clip(true)
@@ -266,13 +271,17 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Option<Pl
         border: Border { radius: radius.into(), ..Default::default() },
         ..Default::default()
     })));
-    let row = widget::row::with_children(vec![disc.into(), labels(shared, slot.id)]).spacing(9).align_y(Alignment::Center);
-    let face = container(row)
-        .width(slot_width(slot.span))
+    (wide(disc.into(), labels(shared, slot.id)), None)
+}
+
+/// What is on a wide tile, its disc and its words.
+pub(super) fn wide<'a>(disc: Element<'a, Msg>, words: Element<'a, Msg>) -> Element<'a, Msg> {
+    container(widget::row::with_children(vec![disc, words]).spacing(9).align_y(Alignment::Center))
+        .width(slot_width(2))
         .height(tile_h())
         .align_y(Alignment::Center)
-        .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET });
-    (face.into(), None)
+        .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET })
+        .into()
 }
 
 /// A tile that is pressed whole.
@@ -403,20 +412,23 @@ pub(super) fn edit_controls<'a>(look: &Look, editing: bool) -> Element<'a, Msg> 
 
 /// A control that was taken away, to put back.
 pub(super) fn add_chip<'a>(shared: &Shared<'a>, key: &'static str) -> Element<'a, Msg> {
-    let look = &shared.look;
-    let label = text(control_label(key))
+    chip(&shared.look, control_icon(key, shared, CHIP_SYMBOL, shared.look.fg), control_label(key).to_string(), Msg::ShowControl(key))
+}
+
+pub(super) fn chip<'a>(look: &Look, symbol: Element<'a, Msg>, name: String, msg: Msg) -> Element<'a, Msg> {
+    let label = text(name)
         .size(lume_ui::text::px(11.0))
         .font(cosmic::font::semibold())
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(look.fg));
     let row = widget::row::with_children(vec![
-        control_icon(key, shared, CHIP_SYMBOL, look.fg),
+        symbol,
         label.into(),
         kit::icon("plus", 13.0, kit::check_ink(look, false)),
     ])
     .spacing(6)
     .align_y(Alignment::Center);
-    pressable(look, container(row).height(32).padding([0, 13]).align_y(Alignment::Center), Plate::button(look), control_radius(), Msg::ShowControl(key))
+    pressable(look, container(row).height(32).padding([0, 13]).align_y(Alignment::Center), Plate::button(look), control_radius(), msg)
 }
 
 /// Display's and Sound's card.

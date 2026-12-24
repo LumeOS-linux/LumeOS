@@ -26,6 +26,7 @@ pub fn widget_kind(k: Kind) -> WidgetKind {
         Kind::Calendar => WidgetKind::Calendar,
         Kind::System => WidgetKind::System,
         Kind::Battery => WidgetKind::Battery,
+        Kind::Routines => unreachable!("Settings knows of none"),
     }
 }
 

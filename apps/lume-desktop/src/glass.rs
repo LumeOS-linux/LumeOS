@@ -537,6 +537,7 @@ pub struct Words {
     on_battery: &'static str,
     full: &'static str,
     pub no_batteries: &'static str,
+    pub no_routines: &'static str,
     battery: &'static str,
     pt: bool,
 }
@@ -550,6 +551,7 @@ const PT: Words = Words {
     on_battery: "Na bateria",
     full: "Carregada",
     no_batteries: "Sem baterias",
+    no_routines: "Sem rotinas: conecte o celular",
     battery: "Bateria",
     pt: true,
 };
@@ -563,6 +565,7 @@ const EN: Words = Words {
     on_battery: "On battery",
     full: "Charged",
     no_batteries: "No batteries",
+    no_routines: "No routines: connect your phone",
     battery: "Battery",
     pt: false,
 };
@@ -586,6 +589,10 @@ impl Words {
             (Device::Pen, false) => "Pen",
             (Device::Other, _) => self.battery,
         }
+    }
+
+    pub fn routines(&self) -> &'static str {
+        if self.pt { "ROTINAS" } else { "ROUTINES" }
     }
 
     /// What the first battery says of itself, and whether it charges.
@@ -658,6 +665,25 @@ pub struct Own {
     pub full: bool,
 }
 
+/// A routine shown, and how it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Routine {
+    /// `<device>/<id>`: who is asked.
+    pub key: String,
+    pub icon: lume_routines::words::Icon,
+    pub name: String,
+    pub said: lume_routines::words::Said,
+    pub on: On,
+}
+
+/// What it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum On {
+    Phone,
+    Tablet,
+    Computer,
+}
+
 /// An event of the day.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Event {
@@ -686,6 +712,7 @@ pub struct Shown {
     pub history_min: u32,
     pub own: Option<Own>,
     pub devices: Vec<Cell>,
+    pub routines: Vec<Routine>,
     pub events: Vec<Event>,
 }
 
@@ -696,6 +723,7 @@ pub enum What {
     Calendar,
     System,
     Battery,
+    Routines,
 }
 
 /// The card: its shadow, its tint and the light on its edge, in a document
@@ -1066,6 +1094,13 @@ fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lan
                 s += &text(sx, sy + sh + 6.0, 14.0, p.body_px - 1.0, 600, TEXT, k.fg2, &format!("CPU · {} min", d.history_min), "", "");
             }
         }
+        // The gallery has them in `nevoa` alone: here, only what they say.
+        What::Routines => {
+            for (i, r) in d.routines.iter().take(4).enumerate() {
+                let words = format!("{}: {}", r.name, r.said.words);
+                s += &text(pad, pad + 28.0 * i as f64, 20.0, p.body_px, 500, TEXT, k.fg, &esc(&words), "", "");
+            }
+        }
         What::Battery => {
             s += &cap(pad, pad, t.bat, k.fg2, "");
             let col = |pct: u8| if pct <= LOW { k.red } else { k.bat };
@@ -1364,7 +1399,7 @@ mod tests {
                 Cell { device: Device::Mouse, pct: 100, name: "MX Anywhere 3S".into() },
                 Cell { device: Device::Keyboard, pct: 65, name: "K380".into() },
             ],
-            events: Vec::new(),
+            ..Default::default()
         }
     }
 
