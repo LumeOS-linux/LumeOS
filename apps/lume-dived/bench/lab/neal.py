@@ -6,6 +6,7 @@
     neal.py rehearse-model --comp X --dived Y         local pages, the real CLI, the FALSE Keyper of the VM
     neal.py first --comp X --dived Y                  the round, one game: stops the round if tokens are not counted or there is no quota
     neal.py rest --comp X --dived Y                   the other games
+    ... --before <lines>                              the lines of the games already played, when they are no longer in this VM
 
 The limits are written here and in `neal_cases.py`, and no option raises them: 10 minutes, 10 requests and 200 thousand tokens a game,
 1 million a round. What the earlier games spent is read from the lines of `--json`, so a round that was cut goes on with what is left.
@@ -22,6 +23,7 @@ ap.add_argument("cases", nargs="*")
 ap.add_argument("--comp", type=os.path.abspath)
 ap.add_argument("--dived", type=os.path.abspath)
 ap.add_argument("--json", dest="lines", type=os.path.abspath, default=str(pathlib.Path.home() / ".cache/lume-dive-bench/neal.jsonl"))
+ap.add_argument("--before", type=os.path.abspath)
 a = ap.parse_args()
 real = a.what in ("first", "rest")
 if real or a.what == "rehearse-model":
@@ -41,7 +43,10 @@ if not a.comp or not a.dived:
 import bench, neal_cases
 
 pathlib.Path(a.lines).parent.mkdir(parents=True, exist_ok=True)
-before = [r for r in map(json.loads, open(a.lines)) if r.get("note") == NOTE] if os.path.exists(a.lines) else []
+if a.before and not os.path.exists(a.before):
+    sys.exit(f"{a.before} is not there")  # or the round would start over with all its tokens
+lines = {l for f in (a.lines, a.before) if f and os.path.exists(f) for l in open(f) if l.strip()}  # a set: the same line may be in both
+before = [r for r in map(json.loads, lines) if r.get("note") == NOTE]
 left = neal_cases.ROUND - sum(map(bench.cost, before))
 played = {r["case"] for r in before if not r.get("lab")}
 if real:
