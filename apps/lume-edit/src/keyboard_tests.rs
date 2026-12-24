@@ -219,8 +219,14 @@ impl Window {
         self.click(at);
     }
 
+    /// The bar's, by its sign: the one of Apple's font, or what stands for it where there is no such font.
     fn press_sign(&mut self, sign: lume_ui::symbol::Symbol) {
-        self.press(&sign.char().to_string());
+        let mut words = Words::default();
+        self.with(|ui, renderer| ui.operate(renderer, &mut words));
+        let sign = [sign.char().to_string(), lume_ui::symbol::fallback_glyph(sign).to_owned()];
+        let drawn = sign.iter().find(|sign| words.0.iter().any(|(said, _)| said == *sign));
+        let drawn = drawn.unwrap_or_else(|| panic!("none of {sign:?} is there"));
+        self.press(drawn);
     }
 
     fn types(&mut self, letter: &str) {
