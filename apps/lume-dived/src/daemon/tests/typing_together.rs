@@ -745,6 +745,70 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
     }
 }
 
+/// A text that was there and is not of this request does not go to anybody. The hint of a field is none, and is gone with the
+/// first letter; what the request asks to go on with, or wrote itself, goes.
+#[tokio::test]
+async fn a_draft_that_nobody_asked_for_is_not_sent() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Old { Draft, Hint, Late }
+    const LINES: u64 = 1 << 17;
+    const KEPT: &str = "crescentei o texto ao que já estava escrito e não enviei. Confira antes de mandar.";
+    let write = |text: &str, submit: bool| json!({ "type": "type_text", "text": text, "submit": submit });
+    let sends = |prompt, old, kind, lines| (prompt, old, kind, lines, vec![write("até já", true)]);
+    let enter = json!({ "type": "key", "key": "Return" });
+    for (name, (prompt, old, kind, lines, steps), sent, told) in [
+        ("draft-kept", sends("manda até já", "oi, tudo bem?", Old::Draft, LINES), 0, KEPT),
+        ("draft-emoji", sends("manda até já", "👍", Old::Draft, LINES), 0, KEPT),
+        ("draft-said", sends("manda: já terminei, até já", "oi, tudo bem?", Old::Draft, LINES), 0, KEPT),
+        // one line of a program that says nothing of its lines: what is there is neither erased nor sent
+        ("draft-qt", sends("manda até já", "oi, tudo bem?", Old::Draft, 0), 0, KEPT),
+        ("draft-key", ("manda até já", "oi, tudo bem?", Old::Draft, LINES, vec![write("até já", false), enter]), 0, KEPT),
+        // what is to be written speaks of a text that is there, and the request does not
+        ("draft-words", ("manda: está escrito", "oi, tudo bem?", Old::Draft, LINES, vec![write("está escrito", true)]), 0, KEPT),
+        ("draft-asked", sends("completa a mensagem com até já e manda", "oi, tudo bem?", Old::Draft, LINES), 1, "junto com o que já estava escrito"),
+        ("draft-own", ("manda oi e até já", "", Old::Draft, LINES, vec![write("oi", false), write("até já", true)]), 1, "nviei o texto"),
+        ("draft-hint", sends("manda até já", "Digite uma mensagem", Old::Hint, LINES), 1, "nviei o texto"),
+        ("draft-empty", sends("manda até já", "", Old::Draft, LINES), 1, "nviei o texto"),
+        ("draft-whom", sends("responde o comentário com até já", "@ana ", Old::Draft, LINES), 1, "nviei o texto"),
+        ("draft-search", sends("procura até já", "receita de bolo ", Old::Draft, LINES), 1, "crescentei o texto"),
+        // what could not be read before may be a draft: it stays
+        ("draft-late", sends("manda até já", "oi, tudo bem?", Old::Late, LINES), 0, "não enviei"),
+    ] {
+        let typing = Typing::into_an(SLOW, name);
+        let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+        let mut field = Element { id: 8, role: "entry", states: 1 << 7 | 1 << 12 | lines, ..element(if name == "draft-search" { "Buscar" } else { "Mensagem" }, 80.0, 200.0, false) };
+        field.rect.h = 24.0;
+        scene.elements = vec![field];
+        describe_screen(Some(scene));
+        let seen = Arc::clone(&typing.seen);
+        FIELD.set(Some(Box::new(move || {
+            let new = typed(&seen).concat();
+            if enters(&seen) > 0 {
+                return Some(String::new());
+            }
+            match kind {
+                Old::Late if new.is_empty() => None,
+                Old::Hint if !new.is_empty() => Some(new),
+                _ => Some(format!("{old}{new}")),
+            }
+        })));
+        let claude = FakeCli::saying(name, &format!("while read -r l; do {}done", line_of(json!({ "ops": steps, "done": true }))));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
+        let (_, said) = finished(&mut events).await;
+        FIELD.set(None);
+        describe_screen(None);
+        let erased = batches(&typing.seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["ctrl","a"]"#));
+        assert_eq!((typing.enters(), erased), (sent, false), "{name}: {said}");
+        assert!(said.contains(told), "{name}: {said}");
+    }
+}
+
 /// C2: an Enter that is a step of its own does not go after a text that the page took either.
 #[tokio::test]
 async fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {
@@ -793,6 +857,47 @@ async fn an_enter_that_waited_for_the_window_goes_only_after_the_same_text() {
     let reply = typing.does(vec![json!({ "type": "key", "key": "Return" })]).await;
     assert!(!reply.ok && typing.enters() == 1, "{:?}", reply.error);
     assert!(in_plain_words(crate::actions::CHANGED_IN_HAND).starts_with("não apertei Enter"));
+}
+
+/// A field that has something already. One line of a program of its own that says nothing of its lines, as Qt does, gets the
+/// new value alone. A document, a field of a page and a draft are never emptied, and what stuck to them is told so.
+#[tokio::test]
+async fn a_text_that_was_added_is_not_told_as_the_only_one() {
+    const LINE: u64 = 1 << 26;
+    const LINES: u64 = 1 << 17;
+    for (name, lines, high, page, old, replaced) in [
+        ("fill-line", LINE, 20.0, Some(1.0), "Toninho", true), ("fill-qt", 0, 24.0, None, "Toninho", true),
+        ("fill-draft", LINES, 24.0, None, "oi, tudo bem?", false), ("fill-both", LINES | LINE, 24.0, None, "oi", false), ("fill-document", 0, 300.0, None, "Querida Ana", false),
+        ("fill-chat-page", 0, 24.0, Some(1.0), "oi, tudo bem?", false), ("fill-rows", 0, 24.0, None, "a\nb", false), ("fill-sheet", 0, 24.0, None, "1200", false),
+    ] {
+        let typing = Typing::into_an(SLOW, name);
+        let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+        crate::scene::tests::TABLE.set(Some(name == "fill-sheet"));
+        let mut field = Element { id: 8, role: "entry", states: 1 << 7 | 1 << 12 | lines, page, ..element("Apelido", 80.0, 200.0, false) };
+        field.rect.h = high;
+        scene.elements = vec![field];
+        describe_screen(Some(scene));
+        let sent = Arc::clone(&typing.seen);
+        let selects = |seen: &std::sync::Mutex<Vec<Value>>| batches(seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["ctrl","a"]"#));
+        FIELD.set(Some(Box::new(move || {
+            let new = typed(&sent).concat();
+            Some(if new.is_empty() { old.to_string() } else if selects(&sent) { new } else { format!("{old}{new}") })
+        })));
+        let claude = FakeCli::saying(name, &format!("while read -r l; do {}done", line_of(json!({ "ops": [{ "type": "type_text", "text": "Vô Tonho" }] }))));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, "troca o apelido pra Vô Tonho".into(), None, None).await.ok);
+        let (_, said) = finished(&mut events).await;
+        FIELD.set(None);
+        describe_screen(None);
+        let added = said.to_lowercase().contains("acrescentei o texto ao que já estava escrito");
+        assert_eq!((typed(&typing.seen).len(), selects(&typing.seen), added), (1, replaced, !replaced), "{name}: {said}");
+        assert_eq!(said.to_lowercase().contains("troquei o que estava escrito"), replaced, "{name}: {said}");
+    }
 }
 
 /// What is left is the first box of a code, a mask, or a word that the text also begins with.

@@ -209,6 +209,9 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
+    /// The request, when it is to tell somebody something, and every text that was typed for it.
+    message: Option<String>,
+    texts: Vec<String>,
     /// The user asked for something that is not undone: see [`asks_for_a_deed`].
     sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
@@ -394,6 +397,8 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
+            message: None,
+            texts: Vec::new(),
             sends: false,
             unsure_text: false,
             unsettled: None,
@@ -603,6 +608,38 @@ impl SharedState {
     /// Whether the next click may send something: the user asked for it, or there is a text that it may send.
     fn may_send(&self) -> bool {
         self.sends || self.ran_once.iter().any(|once| matches!(once, Once::Text { .. }))
+    }
+
+    pub(crate) fn is_message(&self) -> bool {
+        self.message.is_some()
+    }
+
+    pub(crate) fn wrote(&mut self, text: &str) {
+        self.texts.push(crate::router::normalize_pt(text));
+    }
+
+    /// Whether what a field `shows` besides `text` is a draft of the user that this request does not speak of: sent along,
+    /// it would tell somebody what nobody asked for. Not what the request wrote itself, nor the name of whom one answers.
+    pub(crate) fn leaves_draft(&self, shows: &str, text: &str) -> bool {
+        const GOES_ON: &[&str] = &[
+            "completa", "complete", "completar", "termina", "termine", "terminar", "continua", "continue", "continuar", "acrescenta", "acrescente", "acrescentar", "adiciona", "adicione", "adicionar",
+            "rascunho", "escrito", "escrita", "escrevi", "digitei", "digitado", "draft", "finish", "typed", "wrote", "written",
+        ];
+        let Some(asked) = &self.message else { return false };
+        let plain = crate::router::normalize_pt;
+        // What is to be written is no word about it.
+        let asked = asked.replacen(&plain(text), " ", 1);
+        if asked.split_whitespace().any(|word| GOES_ON.contains(&word)) || shows.split_whitespace().all(|word| word.starts_with('@')) {
+            return false;
+        }
+        let mut left = plain(shows);
+        if left.is_empty() {
+            return true;
+        }
+        for ours in self.texts.iter().filter(|ours| !ours.is_empty()) {
+            left = left.replacen(ours.as_str(), " ", 1);
+        }
+        !left.trim().is_empty()
     }
 
     /// Whether this request clicked there already, on the same page.
@@ -3863,6 +3900,8 @@ pub(crate) async fn start_prompt_turn(
         st.given = None;
         st.ran_once.clear();
         st.sends = asks_for_a_deed(&prompt);
+        st.message = asks_to_send(&prompt).then(|| crate::router::normalize_pt(&prompt));
+        st.texts.clear();
         st.unsure_text = false;
         st.asked = prompt.clone();
         st.asked_in = None;
@@ -4319,6 +4358,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("the first line was typed, and the field does not show it", "a primeira linha pode ter sido enviada sozinha, então não escrevi o resto"),
     (crate::actions::WRITTEN_UNSEEN, "escrevi, mas não enviei"),
     (crate::actions::CHANGED_IN_HAND, DRAGGED_BEFORE),
+    (crate::actions::DRAFT_LEFT, DRAFT_KEPT),
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (GO_FIRST, "o próximo passo seria em outra janela"),
@@ -4413,6 +4453,7 @@ const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez na
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const DRAGGED_BEFORE: &str = "não apertei Enter, porque você arrastou a janela e o texto mudou, ou não deu para ler o campo";
+const DRAFT_KEPT: &str = "acrescentei o texto ao que já estava escrito e não enviei";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 /// What is told of a step that another one of the request may have done already.
 const LIKE_BEFORE: &str = "o passo seguinte parecia repetir o que já foi feito; se é outro, peça só ele";
@@ -4559,6 +4600,9 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
+    }
+    if why == DRAFT_KEPT {
+        return format!("{}. Confira antes de mandar.", first_up(why));
     }
     if [LEFT_WRITTEN, NOT_WHOLE, DRAGGED_BEFORE].contains(&why) {
         // It is the user's now: nothing presses Enter on it later.
@@ -4856,6 +4900,11 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
     } else if let Some(app) = line.strip_prefix(crate::actions::UNSEEN_IN) {
         let app = app.split(',').next().unwrap_or(app);
         format!("escrevi em {app}, sem conseguir ver o campo")
+    } else if line.ends_with(crate::actions::ADDED) {
+        let enter = if line.starts_with("typed the text and pressed Enter") { " e apertei Enter" } else { "" };
+        format!("acrescentei o texto ao que já estava escrito{enter}")
+    } else if line.ends_with(crate::actions::REPLACED) {
+        "troquei o que estava escrito".into()
     } else if line.starts_with("typed the text") {
         match (line.starts_with("typed the text and pressed Enter"), read) {
             (true, true) => "digitei o texto e apertei Enter".into(),
@@ -4885,6 +4934,8 @@ struct Page {
     /// The window and its title, empty when nobody knows.
     window: String,
     title: String,
+    /// What there was to press and to fill in.
+    parts: Vec<String>,
     /// What the tree says that is there, which a model may call otherwise.
     presses: Option<Presses>,
     /// What the page is about. `None` until it was asked, right before the press.
@@ -5078,6 +5129,7 @@ impl Once {
             on: Page {
                 window: scene.window_id.clone(),
                 title: scene.title.clone(),
+                parts: scene.parts(),
                 presses: element.map(|e| if e.menu && e.may_open_a_menu() { Presses::Opens } else { Presses::of(e.role, &e.name) }),
                 menu,
                 opener: element.is_some_and(|e| e.role == "menu" || e.menu && e.may_open_a_menu()),
@@ -5107,6 +5159,7 @@ impl Once {
         *on = Page {
             window: aim.window.clone(),
             title: aim.page.clone(),
+            parts: aim.parts.clone(),
             presses: known.map(|_| aim.presses()).or(on.presses),
             about: Some(aim.about.clone().unwrap_or_default()),
             among: aim.among,
@@ -5153,7 +5206,7 @@ impl Once {
         let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
         let free = match on.presses {
             // "Arquivo" once more, when its menu is closed.
-            Some(Presses::Opens) => another_page || on.passed || on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
+            Some(Presses::Opens) => another_page || on.passed || there.is_some_and(|(_, _, next)| crate::scene::is_next_page(&on.parts, &next.parts)) || on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
             Some(Presses::Leaves) => on.passed,
             // The page is asked what it is about right before the press, and this is called again then.
             Some(Presses::Adds) => there.is_some_and(|(_, _, next)| next.about.is_none() || on.is_of_another_thing(next)),
@@ -6019,6 +6072,7 @@ async fn run_plan(
             let message = matches!(&steps[steps_behind(i, &steps)], Step::Type { text, .. } if asks_to_send(prompt) && !is_an_address(text));
             log.done.push(match (nowhere, sent && message) {
                 (true, _) => format!("mandei o texto, mas {NOWHERE}"),
+                (_, true) if line.ends_with(crate::actions::ADDED) => "enviei o texto junto com o que já estava escrito".into(),
                 (_, true) => "enviei o texto".into(),
                 _ if report.saw.get(i).is_some_and(|saw| saw.idle) => format!("{}, mas não vi nada aparecer", told(line, read, prompt)),
                 _ => told(line, read, prompt),
@@ -6146,6 +6200,12 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
             for old in &mut st.ran_once {
                 if let Once::Click { on, .. } = old {
                     on.reopened |= on.menu && !here.menu && !on.is_not_in(&here.window);
+                }
+                if let Once::Click { on, .. } = old
+                    && on.presses == Some(Presses::Opens)
+                    && !on.is_not_in(&here.window)
+                {
+                    on.passed |= crate::scene::is_next_page(&on.parts, &here.parts);
                 }
                 if let Once::Click { on, .. } = old
                     && on.window == here.window
@@ -11524,6 +11584,22 @@ pub(crate) mod tests {
             shared.lock().await.heard("fecha a janela");
             assert!(Brake::admit(&shared, &action).await.is_ok(), "{name}");
             assert_eq!(snapshots(&seen), 2, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_is_not_ended_by_the_model_nor_by_a_shortcut() {
+        let leave = lume_wm::WmAction::EndSession;
+        for (name, action) in [("window", Action::Window(&leave, None)), ("shortcut", Action::Shortcut(&leave, None))] {
+            let (sock, seen) = fake_comp(&format!("act-leaves-{name}"), "ok");
+            let shared = acting(&sock);
+            let said = Brake::admit(&shared, &action).await.unwrap_err();
+            assert!(said.contains("the Dive only focuses"), "{name}: {said}");
+            let acted = asked_to_act(&seen);
+            assert!(acted.is_empty() && shared.lock().await.lease.is_none(), "{name}: not even the controls: {acted:?}");
+            // The same door lets through what a shortcut may do.
+            let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+            assert!(Brake::admit(&shared, &Action::Shortcut(&close, None)).await.is_ok(), "{name}");
         }
     }
 
@@ -17141,6 +17217,10 @@ sys.stdin.read()
         assert!(!is_allowed_window_action(&exec));
         assert!(!is_allowed_window_action(&A::SetBlur { enabled: true }));
         assert!(!is_allowed_window_action(&A::SetOutputs { outputs: vec![] }));
+        // Everything that is not saved goes with the session.
+        let leave: A = serde_json::from_value(json!({ "type": "end_session" })).unwrap();
+        assert_eq!(leave, A::EndSession);
+        assert!(!is_allowed_window_action(&leave));
         for ok in [
             A::FocusWindow { id: "1".into() },
             A::CloseWindow { id: "1".into() },

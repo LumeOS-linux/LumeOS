@@ -631,6 +631,8 @@ pub struct Aim {
     pub right: bool,
     /// What is there takes a text.
     pub editable: bool,
+    /// What there was to press and to fill in there. Empty where nobody knows.
+    pub parts: Vec<String>,
     /// What the page is about, and which one it is of how many of the same name. Read only for what [`Presses::Adds`].
     pub about: Option<About>,
     pub among: Option<(usize, usize)>,
@@ -673,6 +675,8 @@ struct Hand {
     in_front_of_menu: bool,
     /// An Enter goes after the text of this step, with it or as the next one.
     enters: bool,
+    /// The last text was added to a draft that nobody asked to send.
+    draft: bool,
 }
 
 #[derive(Debug)]
@@ -750,6 +754,7 @@ impl Hand {
             page: wm.windows.iter().find(|w| w.id == aimed.window.id).map(|w| w.title.clone()).unwrap_or_default(),
             under: under.map(|e| (e.role, e.name.clone(), e.rect)),
             editable: element.or(under).is_some_and(Element::is_editable),
+            parts: scene.map(Scene::parts).unwrap_or_default(),
             about: None,
             among: None,
             menu,
@@ -2222,6 +2227,16 @@ async fn type_all(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
     Ok(())
 }
 
+/// Whether a field is of a single line though it does not say so.
+///
+/// Qt says neither of its fields. One in a program of its own, as high as a line and with no line break in what it `shows`,
+/// is of a single line too. In a page it may be the draft of a conversation, and so it may wherever the request `sends`.
+fn looks_like_one_line(element: &Element, shows: Option<&str>, sends: bool) -> bool {
+    const A_LINE: f64 = 44.0;
+    let many = element.states >> STATE_MULTI_LINE & 1 == 1;
+    !many && !sends && element.page.is_none() && element.role == "entry" && element.rect.h <= A_LINE && shows.is_some_and(|shows| !has_lines(shows))
+}
+
 /// Whether a field that shows `shown` holds `text` and nothing else.
 fn is_alone(shown: &str, text: &str) -> bool {
     shown.split_whitespace().eq(text.split_whitespace())
@@ -2268,6 +2283,38 @@ async fn ask_to_cut(shared: &Arc<Mutex<SharedState>>, front: Option<&WmWindow>, 
     Ok(true)
 }
 
+fn has_letters(shown: &str) -> bool {
+    shown.contains(char::is_alphanumeric)
+}
+
+/// A text of signs alone, as an emoji. Not the ones of a mask.
+fn has_signs(shown: &str) -> bool {
+    shown.chars().any(|c| c >= '\u{2190}' && !c.is_whitespace() && c != '\u{feff}' && c != '\u{fffc}')
+}
+
+/// What a field shows with the text in it.
+struct Written {
+    shown: String,
+    /// Something else is there too: `Some` with what was there before, where that could be read.
+    added: bool,
+    before: Option<String>,
+    /// It took the place of whatever was there.
+    replaced: bool,
+}
+
+impl Written {
+    /// `text` went into a field that showed `before`, and now it is `shown`.
+    fn of(shown: String, before: Option<String>, text: &str, replace: bool) -> Self {
+        let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let (now, all) = (letters(&shown), letters(text).chars().count());
+        // The hint of a field is gone with the first letter: what is still there is a text.
+        let still = |old: &str| if has_letters(old) { now.contains(&letters(old)) && now.chars().count() > all } else { has_signs(old) && shown.contains(old.trim()) };
+        let added = !replace && before.as_deref().map_or(now.chars().count() > all, still);
+        let replaced = replace && before.as_deref().is_none_or(|before| !before.is_empty());
+        Self { shown, added, before, replaced }
+    }
+}
+
 /// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Gives what the field
 /// shows, with the text in it, or nothing when nobody can say. `wrote` tells whether any of it may have gone out.
 async fn type_into(
@@ -2277,11 +2324,9 @@ async fn type_into(
     text: &str,
     enters: bool,
     wrote: &mut bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Written>, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
-    // Old text is replaced in single-line fields only. Never select-all in an editor.
-    let replace = takes_one_line(element);
     if text.split('\n').any(has_keys) || !takes_many_lines(element) && text.contains('\n') {
         return Err(ONE_FIELD_PER_STEP.into());
     }
@@ -2295,6 +2340,11 @@ async fn type_into(
         return Err(LINE_BREAK.into());
     }
     let empty = before.as_deref().is_some_and(str::is_empty);
+    // Old text is replaced in fields of one line only. Never select-all in an editor.
+    let looks_so = !takes_one_line(element) && !empty && looks_like_one_line(element, before.as_deref(), enters || shared.lock().await.is_message());
+    // The value of a cell is more than what one asks to be typed into it.
+    let replace = takes_one_line(element) || looks_so && !client.in_a_table(element).await;
+    let first_there = before.clone();
     // Reading took a moment, in which the page may have moved the focus.
     if !client.wait_focused(element, Duration::ZERO).await {
         return Err(format!("\"{}\" did not receive keyboard focus", element.name));
@@ -2365,7 +2415,7 @@ async fn type_into(
         let shown = match field {
             Field::Holds(shown) => {
                 checked(Some(true), "holds", retried, None);
-                return Ok(Some(shown));
+                return Ok(Some(Written::of(shown, first_there, text, replace)));
             }
             Field::Differs(shown) | Field::Gone(shown) | Field::Begins(shown) => shown,
             // It is still coming in, or it does not say: typing again would double it.
@@ -2500,6 +2550,13 @@ async fn is_ruled(shared: &Arc<Mutex<SharedState>>, window: &str) -> bool {
     shared.lock().await.wm_state.windows.iter().any(|w| w.id == window && has_rule(w))
 }
 
+/// The end of the line of a text that did not take the place of what was there.
+pub(crate) const ADDED: &str = ", added to what was written there already";
+/// The same for one that did.
+pub(crate) const REPLACED: &str = ", in the place of what was written there";
+/// A text of the user is in the field too, and nobody asked for that one to go.
+pub(crate) const DRAFT_LEFT: &str = "the text was added to a draft that was in the field already, so Enter was not pressed: the user has to look at it and send it";
+
 fn typed_line(submit: bool, read: bool) -> String {
     let done = if submit { "typed the text and pressed Enter" } else { "typed the text" };
     if read { done.into() } else { format!("{done}, but it was not read back: check with dive_look") }
@@ -2512,7 +2569,7 @@ fn has_lines(text: &str) -> bool {
 /// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
 /// have been an Enter.
 fn only_enter_is_missing(err: &str, text: &str) -> bool {
-    let left = [CHECK_BEFORE_ENTER, CHANGED_IN_HAND, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
+    let left = [CHECK_BEFORE_ENTER, CHANGED_IN_HAND, DRAFT_LEFT, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
     left && !has_lines(text)
 }
 
@@ -4208,7 +4265,12 @@ async fn steps_now(
             report.error = Some(NOBODY_LOOKED.into());
         }
     }
-    let before_window = before.window_id.clone();
+    // The next page of an assistant: in the same window, also under the same title, or in one of its own.
+    let moved_on = if after.window_id == before.window_id {
+        changed.starts_with("the page changed") || crate::scene::is_next_page(&before.parts(), &after.parts())
+    } else {
+        !before.window_id.is_empty() && !after.window_id.is_empty()
+    };
     let opens = |(step, saw): (&Step, &Saw)| {
         matches!(step, Step::Click { button: DiveMouseButton::Left, count: 1, .. }) && saw.aim.as_ref().is_some_and(|aim| aim.presses() == Presses::Opens)
     };
@@ -4250,7 +4312,7 @@ async fn steps_now(
         guard.record(LastBatch {
             intent,
             screen: after.signature(),
-            moved_on: after.window_id == before_window && changed.starts_with("the page changed") && only_opens,
+            moved_on: only_opens && moved_on,
             error: report.error.clone(),
         });
     }
@@ -4666,8 +4728,21 @@ async fn run_step(
                         // Nobody asked for an Enter: that it was not pressed is no news.
                         let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
                         hand.saw.read = shown.is_some();
-                        hand.wrote = shown.clone().map(|shown| (element.clone(), shown));
-                        let alone = shown.is_some_and(|shown| takes_one_line(&element) || is_alone(&shown, text));
+                        hand.wrote = shown.as_ref().map(|written| (element.clone(), written.shown.clone()));
+                        let (added, replaced) = shown.as_ref().map_or((false, false), |written| (written.added, written.replaced));
+                        let alone = shown.as_ref().is_some_and(|written| takes_one_line(&element) || written.replaced || is_alone(&written.shown, text));
+                        let draft = {
+                            let mut st = shared.lock().await;
+                            let old = shown.and_then(|written| written.before).filter(|_| added && actor == Actor::Voice);
+                            let draft = old.is_some_and(|old| st.leaves_draft(&old, text));
+                            st.wrote(text);
+                            draft
+                        };
+                        hand.draft = draft;
+                        if draft && *submit {
+                            shared.lock().await.text_is_unsure(true);
+                            return Err(DRAFT_LEFT.into());
+                        }
                         let typed = Typed { read: hand.saw.read, alone, ruled: false, letters };
                         let whole = typed.read && !text.trim().is_empty();
                         let (sent, title) = {
@@ -4683,7 +4758,13 @@ async fn run_step(
                             sent,
                             words,
                         });
-                        Ok(typed_line(*submit, hand.saw.read) + left_out)
+                        if draft {
+                            hand.unsure_text = true;
+                            shared.lock().await.text_is_unsure(true);
+                        }
+                        // The end of the line says it, see `told`.
+                        let what = if added { ADDED } else if replaced && !hand.enters { REPLACED } else { "" };
+                        Ok(typed_line(*submit, hand.saw.read) + left_out + what)
                     };
                     return meaning(Meant::keys_to(&element), work).await;
                 }
@@ -4710,6 +4791,9 @@ async fn run_step(
                 {
                     return Err(format!("{}. {why}", if hand.typed || hand.unsure_text { WRITTEN_UNSEEN } else { NO_PAGE }));
                 }
+            }
+            if enters && hand.draft {
+                return Err(DRAFT_LEFT.into());
             }
             if enters && (hand.unsure_text || shared.lock().await.holds_enter()) {
                 return Err(CHECK_BEFORE_ENTER.into());

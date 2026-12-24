@@ -190,6 +190,33 @@ async fn next_is_pressed_on_the_next_page_however_it_is_asked_for() {
     }
 }
 
+/// Most assistants keep the title of their window. The next page has other things to fill in; the same one with a notice, a
+/// clock or another advertisement is still the same.
+#[tokio::test]
+async fn next_is_pressed_on_the_next_page_of_the_same_title() {
+    type Parts = Vec<(&'static str, &'static str)>;
+    let page = |button: &'static str, parts: Parts| {
+        let rest = parts.into_iter().zip(0u8..).map(|((role, name), i)| (role, name, 200.0, 100.0 + 50.0 * f64::from(i)));
+        ("Cadastro", std::iter::once(("button", button, 200.0, 500.0)).chain(rest).collect::<Vec<_>>())
+    };
+    let pages = |button| vec![page(button, vec![("entry", "Nome")]), page(button, vec![("entry", "Rua")]), page(button, vec![("check box", "Aceito")]), page(button, vec![("button", "Imprimir")])];
+    let still = |then: Parts| vec![page("Avançar", vec![("entry", "Nome"), ("button", "Faltam 9 min"), ("link", "Oferta de tênis")]), page("Avançar", then)];
+    let clock: Parts = vec![("entry", "Nome"), ("button", "Faltam 8 min"), ("link", "Oferta de bolsa")];
+    let notice: Parts = vec![("entry", "Nome"), ("button", "Faltam 9 min"), ("link", "Oferta de tênis"), ("button", "Preencha o nome")];
+    for (name, button, pages, times) in [
+        ("same-title", "Avançar", pages("Avançar"), 3),
+        ("same-title-page", "Avançar", still(vec![("entry", "Nome"), ("button", "Faltam 9 min"), ("link", "Oferta de tênis")]), 1),
+        ("same-title-clock", "Avançar", still(clock), 1),
+        ("same-title-notice", "Avançar", still(notice), 1),
+        ("same-title-goes-on", "Continuar", pages("Continuar"), 1),
+        ("same-title-buys", "Comprar", pages("Comprar"), 1),
+        ("same-title-sends", "Enviar", pages("Enviar"), 1),
+    ] {
+        let (pressed, said) = clicks(name, "avança até o fim", pages, &[target(button), target(button), target(button)]).await;
+        assert_eq!(pressed.len(), times, "{name}: {said}");
+    }
+}
+
 /// M5: the title says that it was added, and the button is still there. A model that insists adds nothing more.
 #[tokio::test]
 async fn one_thing_goes_into_the_cart_once() {
@@ -441,6 +468,8 @@ async fn pressed_in(name: &str, prompt: &str, button: &'static str, held: WmStat
         while presses(&log).is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        // A page that is there as the Dive looks for the first time would be the screen that the click left: the same button on it,
+        // one that buys, is turned down as done, here and on the main branch before.
         tokio::time::sleep(Duration::from_millis(300)).await;
         for (after, wm) in news.into_iter().filter(|_| !at_once) {
             later(&mut *there.lock().await, Duration::from_secs(after - 1));
@@ -507,6 +536,47 @@ async fn a_window_that_was_dragged_has_the_same_buttons() {
     ] {
         let (pressed, said) = pressed_in(name, "compra o livro", "Comprar", at(FIRST, "Pedido"), news, goes, true).await;
         assert_eq!((pressed, said.contains("parecia repetir")), (times, times == 1), "{name}: {said}");
+    }
+}
+
+/// An assistant with a window for each page, which is there before the Dive looks: what goes on does, and what buys does not.
+#[tokio::test]
+async fn next_is_pressed_in_the_next_window_that_comes_at_once() {
+    for (name, prompt, button, times) in [("window-next", "avança até o fim", "Avançar", 2), ("window-buys", "compra o livro", "Comprar", 1)] {
+        let [mut held, _, mut dropped] = dragged("behind");
+        (held.windows[0].title, dropped.windows[0].title) = ("Passo".into(), "Pagamento".into());
+        let page = |wm: &WmState, x: f64| {
+            let mut scene = Scene::empty(1, Some(&wm.windows[0]), "");
+            scene.elements = vec![Element { id: 1, ..element(button, x, 150.0, false) }];
+            scene
+        };
+        let (sock, seen) = fake_comp_showing(&format!("again-{name}"), "ok", vec![Some(held.clone())]);
+        let shared = acting(&sock);
+        shared.lock().await.wm_state = held.clone();
+        describe_screen(Some(page(&held, 150.0)));
+        let then = page(&dropped, 550.0);
+        after_inputs(&sock, 1, dropped);
+        let log = Arc::clone(&seen);
+        let turns = tokio::spawn(async move {
+            while presses(&log).is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            describe_screen(Some(then));
+        });
+        let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
+        let asks = line(json!({ "ops": [target(button)], "continue_loop": true }));
+        let claude = FakeCli::saying(&format!("again-{name}"), &format!("read -r l\n{asks}read -r l\n{asks}while read -r l; do\n{}done", line(json!({ "say": "Parei.", "done": true }))));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&shared).await;
+        assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+        let (_, said) = finished(&mut events).await;
+        turns.abort();
+        describe_screen(None);
+        assert_eq!(presses(&seen).len(), times, "{name}: {said}");
     }
 }
 
