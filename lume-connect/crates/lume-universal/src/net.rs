@@ -1078,7 +1078,8 @@ pub(crate) mod tests {
         for (who, key) in [("phone", [9; 32]), ("stranger", [8; 32])] {
             let (mut far, near) = pair();
             let sh = shared(etx.clone());
-            let (_, r) = tokio::join!(channel::dial(&mut far, &key, &hello(who)), connection(near, "bt", &sh));
+            let who_says = hello(who);
+            let (_, r) = tokio::join!(channel::dial(&mut far, &key, &who_says), connection(near, "bt", &sh));
             assert!(r.is_err(), "{who}");
         }
         assert!(events.try_recv().is_err());
@@ -1120,7 +1121,7 @@ pub(crate) mod tests {
             let (etx, _events) = mpsc::channel(16);
             let bind = Some("127.0.0.1".parse().unwrap());
             let opts = Options { keys: None, port, bind, ..Options::from_env() };
-            tokio::time::timeout(Duration::from_secs(1), serve(opts, prx, etx)).await.expect("over at once");
+            tokio::time::timeout(Duration::from_secs(1), serve(opts, prx, watch::channel(true).1, etx)).await.expect("over at once");
             assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
         }
     }
