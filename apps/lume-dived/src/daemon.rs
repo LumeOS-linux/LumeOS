@@ -4408,6 +4408,8 @@ struct Page {
     title: String,
     /// The ids that the window got since.
     later: Vec<String>,
+    /// What there was to press and to fill in.
+    parts: Vec<String>,
     /// What the tree says that is there, which a model may call otherwise.
     presses: Option<Presses>,
     /// The window says nothing of what it shows.
@@ -4617,6 +4619,7 @@ impl Once {
             on: Page {
                 window: scene.window_id.clone(),
                 title: scene.title.clone(),
+                parts: scene.parts(),
                 presses: element.map(|e| if e.menu && e.may_open_a_menu() { Presses::Opens } else { Presses::of(e.role, &e.name) }),
                 blank: scene.elements.is_empty() && !menu,
                 menu,
@@ -4694,7 +4697,7 @@ impl Once {
         let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
         let free = match on.presses {
             // "Arquivo" once more, when its menu is closed.
-            Some(Presses::Opens) => another_page || on.passed || on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
+            Some(Presses::Opens) => another_page || on.passed || there.is_some_and(|(_, _, next)| crate::scene::is_next_page(&on.parts, &next.parts)) || on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
             Some(Presses::Leaves) => on.passed,
             // The page is asked what it is about right before the press, and this is called again then.
             Some(Presses::Adds) => there.is_some_and(|(_, _, next)| next.about.is_none() || on.is_of_another_thing(next)),
@@ -5671,6 +5674,12 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
             for old in &mut st.ran_once {
                 if let Once::Click { on, .. } = old {
                     on.reopened |= on.menu && !here.menu && !on.is_not_in(&here.window);
+                }
+                if let Once::Click { on, .. } = old
+                    && on.presses == Some(Presses::Opens)
+                    && !on.is_not_in(&here.window)
+                {
+                    on.passed |= crate::scene::is_next_page(&on.parts, &here.parts);
                 }
                 if let Once::Click { on, .. } = old
                     && (on.window == here.window || on.later.contains(&here.window))

@@ -362,6 +362,13 @@ pub fn travel(
     Some(moved.get(moved.len() / 2).copied().unwrap_or(0.0))
 }
 
+/// Whether another page took the place of the one with the parts `before`: something is gone, and something else is there. What
+/// only came is a notice, and what only went was one.
+pub(crate) fn is_next_page(before: &[String], now: &[String]) -> bool {
+    let without = |a: &[String], b: &[String]| a.iter().any(|part| !b.contains(part));
+    without(before, now) && without(now, before)
+}
+
 impl Scene {
     /// The app of the window has no tree, or no app at all has one.
     pub(crate) fn is_blind(&self) -> bool {
@@ -534,6 +541,19 @@ impl Scene {
                 let place = [m.content.x, m.content.y - m.titlebar, m.content.w, m.content.h + m.titlebar];
                 place.iter().zip([w.x, w.y, w.width, w.height]).all(|(then, now)| (then - f64::from(now)).abs() < 0.5)
             })
+    }
+
+    /// What there is to press and to fill in, which tells a page from the next one under the same title. No link, for
+    /// advertisements are, and no digit: a clock and a count go on by themselves.
+    pub(crate) fn parts(&self) -> Vec<String> {
+        let named = self.elements.iter().filter(|e| !e.menu && e.role != "link").map(|e| {
+            let name: String = e.name.chars().filter(|c| !c.is_ascii_digit()).collect();
+            (e.role, name.trim().to_lowercase())
+        });
+        let mut parts: Vec<String> = named.filter(|(_, name)| name.chars().any(char::is_alphabetic)).map(|(role, name)| format!("{role} {name}")).collect();
+        parts.sort();
+        parts.dedup();
+        parts
     }
 
     /// Which one it is of those that are called the same, and how many there are.
