@@ -209,12 +209,17 @@ pub fn stage<'a>(p: Preview<'_>, height: f32) -> Element<'a, Event> {
     // The bar's dim (its own surface there): black, from under the top bar
     // down, faded in with the card.
     let scrim_a = p.profile.scrim_alpha();
+    // Over the user's own desktop it ends at that picture's foot, round there
+    // as the picture is.
+    let foot = if p.desktop.is_some() { lume_ui::tokens::now().control.radius } else { 0.0 };
+    let foot = cosmic::iced::border::Radius { bottom_right: foot, bottom_left: foot, ..Default::default() };
     let scrim: Element<'a, Event> = container(demo::moving(
         container(widget::Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: (scrim_a > 0.001).then(|| Background::Color(Color::from_rgba(0.0, 0.0, 0.0, scrim_a))),
+                border: Border { radius: foot, ..Default::default() },
                 ..Default::default()
             }))),
         entrance,
