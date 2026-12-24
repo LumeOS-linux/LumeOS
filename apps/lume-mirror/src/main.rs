@@ -1196,6 +1196,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_window_that_was_made_larger_asks_the_phone_for_more() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let all = Size::new(2864.0, 1518.0);
+        assert_eq!((app.zoom, app.fine, app.fineness()), (1.0, 1600, 1600));
+        for scale in [1.0, 1.25, 4.0 / 3.0, 1.6, 2.0] {
+            app.room = Some(room::Room::new(all, all, scale));
+            for zoom in [0.7, 1.0] {
+                app.zoom = zoom;
+                assert_eq!(app.fineness(), 1600, "{zoom} at {scale}");
+            }
+        }
+        app.room = Some(room::Room::new(all, all, 4.0 / 3.0));
+        (app.zoom, app.shape) = (1.9, (SHAPE.1, SHAPE.0));
+        assert!((1976..=1984).contains(&app.fineness()), "{}", app.fineness());
+    }
+
+    #[test]
     fn a_pixel_of_the_encoder_is_no_other_shape() {
         assert!(is_same_shape(SHAPE, (744, 1600)));
         assert!(is_same_shape(SHAPE, (968, 2080)));
