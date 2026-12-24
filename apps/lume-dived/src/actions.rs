@@ -3195,11 +3195,16 @@ fn click_unnamed(around: &Around<'_>) -> Result<Kind, String> {
     }
 }
 
+pub(crate) const SENT_AS_ORDERED: &str = "what the user ordered to send";
+/// Kept in `told` while a draft of the user is in a field with the text of the request, see `leaves_draft`. Their order is
+/// for the text, so whatever sends both is asked about.
+const WITH_A_DRAFT: &str = "a draft of the user would go along";
+
 /// What an order of the user lets out once in a request, by whatever is pressed for it: an Enter, and then the button that
 /// sends the same message. Kept in `told`.
 fn order_to(kind: Kind) -> Option<&'static str> {
     match kind {
-        Kind::Send => Some("what the user ordered to send"),
+        Kind::Send => Some(SENT_AS_ORDERED),
         Kind::Erase => Some("what the user ordered to erase"),
         _ => None,
     }
@@ -3220,7 +3225,8 @@ fn once_for_all((asked_for, agreed): (Option<Kind>, bool), kind: impl FnOnce() -
     let kind = asked_for.or_else(|| if agreed { kind() } else { None });
     let spends = kind.and_then(order_to);
     let already = spends.is_some_and(|order| told.iter().any(|told| told == order));
-    if agreed && already && !same_act {
+    let with_a_draft = kind == Some(Kind::Send) && told.iter().any(|told| told == WITH_A_DRAFT);
+    if agreed && (already || with_a_draft) && !same_act {
         return Ordered { asked_for: kind, agreed: false, spends, already };
     }
     Ordered { asked_for, agreed, spends, already }
@@ -4804,8 +4810,12 @@ async fn run_step(
                         let alone = shown.as_ref().is_some_and(|written| takes_one_line(&element) || written.replaced || is_alone(&written.shown, text));
                         let draft = {
                             let mut st = shared.lock().await;
-                            let old = shown.and_then(|written| written.before).filter(|_| added && actor == Actor::Voice);
-                            let draft = old.is_some_and(|old| st.leaves_draft(&old, text));
+                            let old = shown.and_then(|written| written.before).filter(|_| added);
+                            let there = old.is_some_and(|old| st.leaves_draft(&old, text));
+                            if there {
+                                st.turn_guard.told.push(WITH_A_DRAFT.into());
+                            }
+                            let draft = there && actor == Actor::Voice;
                             st.wrote(text);
                             draft
                         };
@@ -8551,6 +8561,26 @@ pub(crate) mod tests {
                     let by = |name: &str| json!([on_button(name)]);
                     let prompt = "compara os dois projetos e exclui o relatório";
                     goes_once(&shared, &desk, prompt, (by("Excluir"), by("Apagar")), ["clicked Excluir", "clicked Apagar"], "Algo já foi apagado neste pedido.").await;
+                });
+            }
+
+            /// The order is for the text of the request. A draft of the user that is in the field too goes only with a yes, by
+            /// the button as well, and the user reads all that would go. Nothing was sent yet, and nobody says that it was.
+            #[test]
+            fn a_draft_of_the_user_goes_by_no_button_without_a_yes() {
+                let field = Widget { one_line: false, ..widget("Chat", ENTRY, "já volto ") };
+                let desk = Desk { widgets: vec![field.clone(), widget("Enviar", BUTTON, "")], ..chat(0, "") };
+                on("asked::a_draft_of_the_user_goes_by_no_button_without_a_yes", desk, async |shared, desk| {
+                    for (user, says) in [("draft-no", Some(false)), ("draft-yes", Some(true))] {
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            (desk.widgets[0], desk.focus) = (field.clone(), Some(0));
+                        }
+                        let (acted, asked) = does_by_two(&shared, &desk, user, MANDA, &json!([types("oi")]), &json!([on_button("Enviar")]), says).await;
+                        let went = if says == Some(true) { vec!["clicked Enviar"] } else { vec![] };
+                        assert_eq!((acted, asked.len()), (went.into_iter().map(String::from).collect::<Vec<_>>(), 1), "{user}: {asked:?}");
+                        assert!(asked[0].contains("já volto oi") && !asked[0].contains(SENT), "{user}: {asked:?}");
+                    }
                 });
             }
 

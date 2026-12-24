@@ -805,6 +805,8 @@ async fn a_draft_that_nobody_asked_for_is_not_sent() {
         describe_screen(None);
         let erased = batches(&typing.seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["ctrl","a"]"#));
         assert_eq!((typing.enters(), erased), (sent, false), "{name}: {said}");
+        let spent = typing.shared.lock().await.turn_guard.told.iter().any(|told| told == crate::actions::SENT_AS_ORDERED);
+        assert!(sent > 0 || !spent, "{name}: what was held back for the draft spends no order");
         assert!(said.contains(told), "{name}: {said}");
     }
 }
