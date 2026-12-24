@@ -220,7 +220,7 @@ pub(crate) struct SharedState {
     /// see [`Self::menu_in_doubt`].
     menus_in_doubt: Vec<(u64, String)>,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
-    unsettled: Option<(String, Instant)>,
+    pub(crate) unsettled: Option<(String, Instant)>,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
     pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,

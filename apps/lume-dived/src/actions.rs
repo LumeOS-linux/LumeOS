@@ -9178,6 +9178,37 @@ pub(crate) mod tests {
                 });
             }
 
+            /// The user orders the Enter where it sends a message, says yes to the question, and lume-comp never says what came of it:
+            /// they are told once, and the next request knows.
+            #[test]
+            fn an_enter_after_a_yes_that_nobody_confirmed_is_told_once() {
+                let field = Widget { one_line: false, ..widget("Mensagem", ENTRY, "até já") };
+                let desk = Desk { title: "Conversa", paged: true, tells: Tells::Nothing, address: Address::Told("https://chat.exemplo.com/ana"), ..Desk::new(Some(0), vec![field, widget("Enviar", BUTTON, "")]) };
+                on("asked::an_enter_after_a_yes_that_nobody_confirmed_is_told_once", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let mut ends = shared.lock().await.events_tx.subscribe();
+                    let order = async {
+                        let _ = crate::daemon::start_prompt_turn(&shared, "aperta enter".into(), None, None).await;
+                        let mut told = Vec::new();
+                        // the first one, and whatever comes in the second after it
+                        let mut left = Duration::from_secs(20);
+                        while let Ok(event) = tokio::time::timeout(left, ends.recv()).await {
+                            if let Ok(DaemonEvent::TurnFinished { ok, summary }) = event {
+                                told.push((ok, summary));
+                                left = Duration::from_secs(1);
+                            }
+                        }
+                        told
+                    };
+                    let (told, asked) = tokio::join!(order, user(&mut hud, vec![(true, nothing())]));
+                    assert!(asked[0].line().contains("Mensagem"), "{}", asked[0].line());
+                    assert_eq!(desk.lock().unwrap().acted, ["sent até já"], "{told:?}");
+                    let lost = "Perdi o controle da tela antes de confirmar isto: apertar Enter. Confira na tela antes de pedir de novo.";
+                    assert_eq!(told, [(false, lost.to_string())]);
+                    assert!(shared.lock().await.unsettled.is_some(), "the next request knows");
+                });
+            }
+
             /// How it is now, side by side, in a conversation that is open: with an order that names nobody, "Enviar" goes out at
             /// once and Enter asks first. Which of the two is right is for the user to say; this only holds what is so.
             #[test]
