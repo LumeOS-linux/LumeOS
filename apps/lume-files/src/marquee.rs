@@ -1683,9 +1683,7 @@ mod tests {
 
     mod dnd_tests {
         use super::super::*;
-        use lume_ui::shell::melt;
-
-use crate::dnd::{DropTo, Payload};
+        use crate::dnd::{DropTo, Payload};
         use cosmic::iced::core::renderer::Headless;
         use cosmic::iced::runtime::user_interface::{Cache, State as UiState, UserInterface};
         use cosmic::widget;
