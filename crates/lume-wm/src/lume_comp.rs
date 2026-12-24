@@ -1924,6 +1924,17 @@ mod tests {
             (r#"{"ok":true,"lease_id":7}"#, Some(false)),
             (r#"{"ok":false,"error":"invalid request: unknown variant `dive_acquire`"}"#, Some(false)),
             (r#"{"ok":false,"error":"refused: session locked"}"#, None),
+            // off, it says what it can do as it turns the Dive down
+            (OFF_AND_ABLE, Some(true)),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since"]}"#, Some(false)),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":[]}"#, Some(false)),
+            // to one that is not the installed one, or from one that does not say, it is not known
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json"}"#, None),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":null}"#, None),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":"pinned_target"}"#, None),
+            (r#"{"ok":false,"error":"refused: not the installed lume-dived"}"#, None),
+            // no other refusal is made up for by the names
+            (r#"{"ok":false,"error":"refused: session locked","features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#, None),
             ("nonsense", None),
         ]
         .into_iter()
@@ -1934,6 +1945,23 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
         }
         assert!(DiveLeaseClient::can_act_at(&temp_sock("can-act-nobody")).await.is_err());
+    }
+
+    /// As lume-comp says it, word by word.
+    const OFF_AND_ABLE: &str = r#"{"ok":false,"error":"refused: dive is off in dive.json","features":["pinned_target","dive_turn","pointer_confirmed","popup_window","pointer_settled","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#;
+
+    /// What it can do is no lease: whoever wants to act was turned down.
+    #[tokio::test]
+    async fn a_refusal_that_names_all_gives_no_lease() {
+        let with_id = OFF_AND_ABLE.replacen("{", r#"{"lease_id":7,"#, 1);
+        for (i, answer) in [OFF_AND_ABLE.to_string(), with_id].into_iter().enumerate() {
+            for (mode, turn) in [(DiveMode::Act, None), (DiveMode::Act, Some(3)), (DiveMode::Guide, None)] {
+                let (sock, _) = comp_answering(&format!("off-no-lease{i}-{mode:?}-{turn:?}"), answer.clone().leak());
+                let err = DiveLeaseClient::acquire_for(&sock, mode, "test-dive", turn).await.err().expect("no lease");
+                assert_eq!(classify_dive_error(&err), DiveFailure::Refused("dive is off in dive.json".into()));
+                let _ = std::fs::remove_file(&sock);
+            }
+        }
     }
 
     /// "Turn on" waits for it: 2 s for the way there, 2 s for the answer and 2 s for the way back were 6 s of nothing.

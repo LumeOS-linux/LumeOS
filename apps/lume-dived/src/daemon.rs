@@ -8677,6 +8677,39 @@ pub(crate) mod tests {
 
     mod another_comp;
 
+    mod comes_on;
+
+    /// The fake lume-comps that turn the Dive down while its file says off. See `comes_on`.
+    static BY_FILE: std::sync::Mutex<Vec<ByFile>> = std::sync::Mutex::new(Vec::new());
+
+    struct ByFile {
+        socket: PathBuf,
+        file: PathBuf,
+        /// How many asks it turns down after the file says on, and how many of these are left.
+        late: usize,
+        left: usize,
+        /// What it can do, as the refusal names it.
+        names: Value,
+    }
+
+    fn off_by_file(socket: &Path) -> Option<Value> {
+        let mut all = BY_FILE.lock().unwrap();
+        let comp = all.iter_mut().find(|comp| comp.socket == socket)?;
+        let on = fs::read_to_string(&comp.file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).is_some_and(|file| file["enabled"] == true);
+        if !on {
+            comp.left = comp.late;
+        } else if comp.left == 0 {
+            return None;
+        } else {
+            comp.left -= 1;
+        }
+        let mut refusal = json!({ "ok": false, "error": "refused: dive is off in dive.json" });
+        if !comp.names.is_null() {
+            refusal["features"] = comp.names.clone();
+        }
+        Some(refusal)
+    }
+
     mod hidden_menu;
 
     mod menu_in_doubt;
@@ -8784,7 +8817,9 @@ pub(crate) mod tests {
                         if req["op"] == "dive_input" && enter() && SILENT_ENTER.lock().unwrap().contains(&socket) {
                             tokio::time::sleep(Duration::from_secs(30)).await;
                         }
+                        let off = req["op"].as_str().filter(|op| ["dive_acquire", "dive_turn", "dive_turn_check", "dive_input"].contains(op)).and_then(|_| off_by_file(&socket));
                         let reply = match req["op"].as_str() {
+                            _ if off.is_some() => off.unwrap(),
                             Some("snapshot") => match screen {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
