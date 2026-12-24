@@ -6411,6 +6411,8 @@ pub(crate) mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 let said = String::from_utf8_lossy(&out.stdout);
                 assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+                // what it says of itself is for the log of a run that shows it
+                said.lines().filter(|line| line.starts_with("SIDE BY SIDE")).for_each(|line| println!("{line}"));
                 return;
             };
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
