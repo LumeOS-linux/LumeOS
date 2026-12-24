@@ -4765,8 +4765,8 @@ pub(crate) async fn how_to_stop(shared: &Arc<Mutex<SharedState>>) -> &'static st
     if shared.lock().await.status.one_escape { "Esc para" } else { "Esc duas vezes para" }
 }
 
-/// Sends one batch of the direct Dive to the window `id`, with nothing asked and nothing looked at first. Also whether lume-comp
-/// turned it down because the point is of another window: then nothing went out.
+/// Sends one batch of the direct Dive to `id`, a window or [`crate::direct::SCREEN`], with nothing asked and nothing looked at first. Also whether lume-comp
+/// turned it down because the point or the keyboard is of something else: then nothing was pressed.
 pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, id: &str) -> (Result<(), String>, bool) {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
@@ -4779,9 +4779,25 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
     if sent.is_ok() {
         times::mine(shared).await.acted(sent_at);
     }
-    let elsewhere = sent.as_ref().err().and_then(InputRefused::reason_of) == Some(DiveReason::PointerElsewhere);
+    let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id));
     settle_lease(shared, lease, &sent).await;
-    (sent.map_err(|err| err.to_string()), elsewhere)
+    (sent.map_err(|err| why_not(&err, id, elsewhere)), elsewhere)
+}
+
+/// Whether what was turned down for `id` may be for something else that is there. Of keys only when none went out.
+fn is_elsewhere(err: &io::Error, id: &str) -> bool {
+    let Some(refused) = InputRefused::of(err) else { return false };
+    match refused.reason {
+        Some(DiveReason::PointerElsewhere) => true,
+        Some(DiveReason::FocusElsewhere) => refused.counted && refused.ops_done == 0 && refused.typed == 0,
+        // This lume-comp has windows and nothing else.
+        Some(DiveReason::TargetGone) => id == crate::direct::SCREEN,
+        _ => false,
+    }
+}
+
+fn why_not(err: &io::Error, id: &str, elsewhere: bool) -> String {
+    if elsewhere && id == crate::direct::SCREEN { crate::direct::NOBODY_THERE.into() } else { err.to_string() }
 }
 
 /// The same for a drag, which has the lease for itself while it lasts. One that breaks off ends its lease, and the next act takes
@@ -4811,12 +4827,12 @@ pub(crate) async fn drag_direct(
         Ok(client) => (Some(client).filter(|_| st.may_act(epoch)), Ok(()), false),
         Err(broke) => {
             st.leased_turn = None;
-            let elsewhere = matches!(&broke, Broke::NotBegun(err) if InputRefused::reason_of(err) == Some(DiveReason::PointerElsewhere));
+            let elsewhere = matches!(&broke, Broke::NotBegun(err) if is_elsewhere(err, id));
             let why = match broke {
                 Broke::Nowhere => "the points are too close to each other for a drag".into(),
                 Broke::Stopped => STOPPED.into(),
                 Broke::TooLong => "the drag took too long and was let go".into(),
-                Broke::NotBegun(err) => err.to_string(),
+                Broke::NotBegun(err) => why_not(&err, id, elsewhere),
                 Broke::Failed(err) => format!("it broke off half way, and what moved until then stays: {err}"),
             };
             (None, Err(why), elsewhere)
@@ -9462,6 +9478,10 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("settled-")) => {
                                 json!({ "ok": true, "settled": req["target_window_id"] == "settled-yes" })
                             }
+                            // it has windows only, or nothing but a window is there
+                            Some("dive_input") if req["target_window_id"] == crate::direct::SCREEN && !socket.to_string_lossy().contains("has-screen") => {
+                                json!({ "ok": false, "error": "refused: the target window is gone", "reason": "target_gone", "ops_done": 0, "typed": 0 })
+                            }
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
                             }
@@ -9513,6 +9533,10 @@ pub(crate) mod tests {
                             // the user goes elsewhere after three batches
                             Some("dive_input") if req["target_window_id"] == "loses-focus" && inputs(&log) > 3 => {
                                 json!({ "ok": false, "error": "refused: the target window has no keyboard focus", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // the keyboard went away in the middle of it
+                            Some("dive_input") if req["target_window_id"] == "half-typed" => {
+                                json!({ "ok": false, "error": "refused: the target window has no keyboard focus", "reason": "focus_elsewhere", "ops_done": 1, "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
                                 json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
