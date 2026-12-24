@@ -1626,6 +1626,18 @@ impl Overlay for Selector {
             size_chip_info = Some((size_text, scale_text, est_w, slot));
         }
 
+        // The loupe and the size chip, neither on the other.
+        let loupe_at = pointer.filter(|_| session.loupe_visible_on(output, self.magnifier)).map(|p| {
+            let Some(chip) = floating_size_rect.filter(|_| kit::nevoa()) else { return (p, loupe::loupe_pos(p, w, h)) };
+            let above = chip_fits(ChipSlot::Above, hole, w, h, chip.w, CHIP_H).then(|| {
+                let a = chip_pos(ChipSlot::Above, hole, w, h, chip.w, CHIP_H);
+                Rect::new(a.x.round(), a.y.round(), chip.w, CHIP_H)
+            });
+            let (at, chip) = loupe::beside_chip(p, w, h, chip, above);
+            floating_size_rect = Some(chip);
+            (p, at)
+        });
+
         // Compute toolbar slot `y` (moves to top slot only while a selection is up
         // that it would cover at the bottom and not at the top, `SelectorWindow.qml:726`).
         let slot_t = frame.ui.slot_open.value(now);
@@ -1644,8 +1656,8 @@ impl Overlay for Selector {
         {
             let takes = adjusting && !size_docked;
             let chip = size_chip(&size_text, &scale_text, takes, session.take_armed, &look);
-            let pos = match slot {
-                Some(s) => chip_pos(s, hole, w, h, est_w, CHIP_H),
+            let pos = match floating_size_rect.filter(|_| slot.is_some()) {
+                Some(chip) => Point::new(chip.x, chip.y),
                 None => Point::new(tb_x + (tb_w - est_w) / 2.0, tb_y + (TOOLBAR_H - CHIP_H) / 2.0),
             };
             pin(chip).x(pos.x.round()).y(pos.y.round()).into()
@@ -1663,11 +1675,10 @@ impl Overlay for Selector {
         };
 
         // 15 × 15 capture-px loupe + coords (`SelectorWindow.qml:627-689`).
-        let loupe_layer: Element<'a, Msg> = if session.loupe_visible_on(output, self.magnifier)
-            && let Some(p) = pointer
+        let loupe_layer: Element<'a, Msg> = if let Some((p, at)) = loupe_at
             && let image::Handle::Rgba { pixels, .. } = &frame.handle
         {
-            loupe::view(pixels.as_ref(), frame.width, frame.height, k, p, w, h, &look)
+            loupe::view(pixels.as_ref(), frame.width, frame.height, k, p, at, &look)
         } else {
             widget::Space::new().into()
         };
@@ -2472,6 +2483,39 @@ mod tests {
         assert_eq!(lp_normal, Point::new(124.0, 124.0));
         let lp_flip = loupe::loupe_pos(Point::new(1850.0, 1000.0), 1920.0, 1080.0);
         assert_eq!(lp_flip, Point::new(1850.0 - 24.0 - 120.0, 1000.0 - 24.0 - 148.0));
+    }
+
+    /// The two of them never cover each other: the chip goes above, or the
+    /// loupe crosses the pointer.
+    #[test]
+    fn the_loupe_and_the_size_chip_keep_clear() {
+        let (sw, sh, chip_w) = (1920.0, 1080.0, 150.0);
+        let chip = |slot, hole| {
+            let p = chip_pos(slot, hole, sw, sh, chip_w, CHIP_H);
+            Rect::new(p.x, p.y, chip_w, CHIP_H)
+        };
+        let met = |at: Point, c: Rect| {
+            let z = Zone { x0: at.x, y0: at.y, x1: at.x + loupe::LOUPE_BOX, y1: at.y + loupe::LOUPE_TOTAL_H };
+            meets(c.x, c.y, c.x + c.w, c.y + c.h, z)
+        };
+        // A small one, drawn down and right: the chip under it met the loupe.
+        let small = Rect::new(400.0, 300.0, 60.0, 40.0);
+        let p = Point::new(460.0, 340.0);
+        let (below, above) = (chip(ChipSlot::Below, small), chip(ChipSlot::Above, small));
+        assert!(met(loupe::loupe_pos(p, sw, sh), below));
+        assert_eq!(loupe::beside_chip(p, sw, sh, below, Some(above)), (loupe::loupe_pos(p, sw, sh), above));
+        // No room above: the chip stays and the loupe crosses over.
+        let high = Rect::new(400.0, 4.0, 60.0, 40.0);
+        let p = Point::new(460.0, 44.0);
+        let below = chip(ChipSlot::Below, high);
+        let (at, stays) = loupe::beside_chip(p, sw, sh, below, None);
+        assert_eq!(stays, below);
+        assert!(at != loupe::loupe_pos(p, sw, sh) && !met(at, below), "{at:?}");
+        // A wide one: nothing moves.
+        let wide = Rect::new(400.0, 300.0, 600.0, 400.0);
+        let p = Point::new(1000.0, 700.0);
+        let below = chip(ChipSlot::Below, wide);
+        assert_eq!(loupe::beside_chip(p, sw, sh, below, None), (loupe::loupe_pos(p, sw, sh), below));
     }
 
     #[test]

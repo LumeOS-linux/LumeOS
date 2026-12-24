@@ -12,6 +12,8 @@ use cosmic::widget::container;
 
 use super::Msg;
 use super::skin::{Say, Skin};
+use super::toolbar::{Zone, meets};
+use lume_shell_core::shot::Rect;
 use crate::Look;
 
 /// Capture pixels sampled per axis (`SelectorWindow.qml:629`).
@@ -69,6 +71,34 @@ pub(super) fn loupe_pos(pointer: Point, sw: f32, sh: f32) -> Point {
     Point::new(x.round(), y.round())
 }
 
+/// What the loupe at `pos` covers, its coords pill with it.
+fn covers(pos: Point) -> Zone {
+    Zone { x0: pos.x, y0: pos.y, x1: pos.x + LOUPE_BOX, y1: pos.y + LOUPE_TOTAL_H }
+}
+
+/// [`loupe_pos`] and where the size chip goes, neither on the other: when they
+/// meet the chip goes `above` the selection, if it may; else the loupe takes
+/// the pointer's other side.
+pub(super) fn beside_chip(pointer: Point, sw: f32, sh: f32, chip: Rect, above: Option<Rect>) -> (Point, Rect) {
+    let clear = |pos: Point, c: Rect| !meets(c.x, c.y, c.x + c.w, c.y + c.h, covers(pos));
+    let pos = loupe_pos(pointer, sw, sh);
+    if clear(pos, chip) {
+        return (pos, chip);
+    }
+    if let Some(above) = above.filter(|&a| clear(pos, a)) {
+        return (pos, above);
+    }
+    // The far side of the pointer from `at`, across it or up and down.
+    let over = |at: f32, p: f32, size: f32| (if at > p { p - LOUPE_OFFSET - size } else { p + LOUPE_OFFSET }).round();
+    let (px, py) = (pointer.x.clamp(0.0, sw), pointer.y.clamp(0.0, sh));
+    let (x, y) = (over(pos.x, px, LOUPE_BOX), over(pos.y, py, LOUPE_TOTAL_H));
+    let on_screen = |z: Zone| z.x0 >= LOUPE_EDGE && z.y0 >= LOUPE_EDGE && z.x1 <= sw - LOUPE_EDGE && z.y1 <= sh - LOUPE_EDGE;
+    let other = [Point::new(x, pos.y), Point::new(pos.x, y), Point::new(x, y)]
+        .into_iter()
+        .find(|&to| on_screen(covers(to)) && clear(to, chip));
+    (other.unwrap_or(pos), chip)
+}
+
 /// Builds the positioned loupe + coords pill layer (`SelectorWindow.qml:627-689`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn view<'a>(
@@ -77,12 +107,10 @@ pub(super) fn view<'a>(
     frame_h: u32,
     k: f32,
     pointer: Point,
-    sw: f32,
-    sh: f32,
+    pos: Point,
     look: &Look,
 ) -> Element<'a, Msg> {
     let (cx, cy) = capture_center(pointer, k, frame_w, frame_h);
-    let pos = loupe_pos(pointer, sw, sh);
     let skin = Skin::of(look);
 
     let canvas: Element<'a, Msg> = Element::new(LoupeCanvas {
