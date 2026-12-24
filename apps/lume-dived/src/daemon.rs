@@ -3220,6 +3220,14 @@ async fn execute_mcp_open(
         Ok(chosen) => chosen,
         Err(err) => {
             trace::emit("open.refused", json!({ "app": app, "error": err }));
+            // The user may have said it in other words, and a model that goes on would write in the text in front.
+            if let Some(file) = app.as_deref().and_then(crate::named::like_a_file) {
+                let mut st = shared.lock().await;
+                if st.may_act(epoch) {
+                    let typed = st.typed.clone().did_not_open(epoch, file, &st.titles_of_the_editor());
+                    st.typed = typed;
+                }
+            }
             return DaemonReply::err(err);
         }
     };
@@ -16595,6 +16603,13 @@ sys.stdin.read()
             let typed = shared.lock().await.typed_now(epoch);
             assert_eq!((refused(&typed, title), typed.still_comes(title)), (Some(why), None));
             assert_eq!(refused(&shared.lock().await.typed_now(epoch + 1), title), None, "another request is another");
+        }
+        // The same when the user did not say it as it is written, so that it is no program and nobody looked for it.
+        for (named, waits) in [("dados.csv", true), ("dados csv", true), ("/x/dados.csv", true), ("programa que não existe", false)] {
+            let (shared, epoch) = in_front("notas.txt").await;
+            shared.lock().await.asked = "abre o dados csv, apaga tudo, escreve oi e salva".into();
+            assert!(!execute_mcp_open(&shared, None, Some(named.into()), vec![]).await.ok);
+            assert_eq!(refused(&shared.lock().await.typed_now(epoch), "notas.txt"), waits.then_some(lumeos_apps::NOT_OPEN), "{named}");
         }
         HOME.set(None);
     }

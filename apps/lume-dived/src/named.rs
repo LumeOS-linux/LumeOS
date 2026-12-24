@@ -1211,6 +1211,18 @@ const TYPES: [(&str, &str); 46] = [
     ("ics", "text/calendar"), ("vcf", "text/vcard"),
 ];
 
+/// The name of the file that `name` looks like, if it does: "dados.csv", "~/caso/dados.csv", and "dados csv" of who says it aloud.
+pub(crate) fn like_a_file(name: &str) -> Option<String> {
+    let name = bare(name);
+    let last = Path::new(name).file_name()?.to_string_lossy().into_owned();
+    if name.starts_with('/') || name.starts_with("~/") || has_known_end(&last) {
+        return Some(last);
+    }
+    let (stem, end) = last.trim().rsplit_once(char::is_whitespace)?;
+    let file = format!("{}.{end}", stem.trim_end());
+    has_known_end(&file).then_some(file)
+}
+
 /// Whether a name ends as one of the documents does.
 pub(crate) fn has_known_end(name: &str) -> bool {
     low(name).rsplit_once('.').is_some_and(|(_, end)| TYPES.iter().any(|(known, _)| *known == end))
@@ -2015,6 +2027,16 @@ mod tests {
             assert!(matches!(next("shut", &home.all("shut", Wanted::Folder), &home.0), Next::Say(why) if why.contains("Não achei")));
         }
         assert!(is_said_to_the_user(&not_read("/x/dados.csv", LOCKED)));
+    }
+
+    #[test]
+    fn a_name_that_is_no_program_may_look_like_a_file() {
+        for (name, file) in [
+            ("dados.csv", Some("dados.csv")), ("~/caso/dados.csv", Some("dados.csv")), ("/x/README", Some("README")), ("dados csv", Some("dados.csv")), ("plano de aula txt", Some("plano de aula.txt")),
+            ("dados", None), ("csv", None), ("Google Chrome", None), ("org.lumeos.Edit", None), ("", None),
+        ] {
+            assert_eq!(like_a_file(name).as_deref(), file, "{name}");
+        }
     }
 
     #[tokio::test]
