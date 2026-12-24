@@ -378,8 +378,7 @@ async fn an_old_answer_of_lume_comp_lets_nothing_out() {
     let said = late.touch(async { touched.store(true, Ordering::Release) }).await;
     assert_eq!((said, touched.load(Ordering::Acquire)), (Err(TOO_LATE.to_string()), false));
     // it is not there, and to start it would say so
-    let nowhere = std::env::temp_dir().join("lume-dived-not-there/lume-dive");
-    let mut nothing = app_command(nowhere.to_str().unwrap()).unwrap();
+    let mut nothing = to_nowhere();
     assert!(later.is_late());
     assert_eq!(later.start(&mut nothing).err().as_deref(), Some(TOO_LATE));
 }
