@@ -23,6 +23,8 @@ use cosmic::iced::advanced::{Clipboard, InputMethod, Renderer as _, Shell, mouse
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::{Background, Border, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
 
+use lume_ui::shell::melt;
+
 use crate::dnd::{DropTo, Dropped, Payload};
 
 /// Minimum pointer travel (logical px) before a press turns into a marquee drag.
@@ -279,7 +281,7 @@ pub struct Marquee<'a, M> {
     on_empty_click: Box<dyn Fn() -> M + 'a>,
     parked: Option<&'a Cell<Option<Parked>>>,
     lid: bool,
-    melt: f32,
+    melts: bool,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
     on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
@@ -340,10 +342,10 @@ impl<'a, M> Marquee<'a, M> {
         self
     }
 
-    /// How far down what is scrolled melts into the page, from where it is
-    /// first seen: nothing at the top, and more as it goes, up to all of it.
-    pub fn melt(mut self, height: f32) -> Self {
-        self.melt = height;
+    /// What is scrolled goes into the page where it is first seen
+    /// ([`lume_ui::shell::melt`]).
+    pub fn melts(mut self, melts: bool) -> Self {
+        self.melts = melts;
         self
     }
 
@@ -409,7 +411,7 @@ pub fn marquee<'a, M: 'a>(
         on_pinch: None,
         parked: None,
         lid: false,
-        melt: 0.0,
+        melts: false,
     }
 }
 
@@ -1239,32 +1241,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             viewport,
         );
 
-        // Both go a px past where they show, which is clipped: on a scale where
-        // that is a part of a px, all of that px is covered.
         let bounds = layout.bounds();
         let bg = crate::view::content_bg(theme);
-        let mut cover = |top: f32, height: f32, shown: Rectangle, with: Background| {
-            if let Some(clip) = shown.intersection(viewport) {
-                let bounds = Rectangle { y: top - 1.0, height: height + 1.0, ..bounds };
-                renderer.with_layer(clip, |renderer| {
-                    renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, with);
-                });
-            }
-        };
         if self.lid {
-            cover(bounds.y, self.sticky_top + 1.0, Rectangle { height: self.sticky_top, ..bounds }, Background::Color(bg));
+            melt::cover(renderer, Rectangle { height: self.sticky_top, ..bounds }, self.sticky_top + 1.0, Background::Color(bg), viewport);
         }
-        let whole = if self.melt > 0.0 { (state.scroll.effective_y(self.scope, self.scroll_y) / self.melt).clamp(0.0, 1.0) } else { 0.0 };
-        if whole > 0.0 {
-            let veil = Rectangle { y: bounds.y + self.sticky_top, height: self.melt, ..bounds };
-            let at = |a: f32| bg.scale_alpha(whole * a);
-            // Whole for the px over it and its own first one, and then eased at
-            // both ends: no edge of its own.
-            let grad = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
-                cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)).add_stop(0.0, at(1.0)),
-                |grad, t| grad.add_stop((2.0 + (self.melt - 1.0) * t) / (1.0 + self.melt), at(1.0 - t * t * (3.0 - 2.0 * t))),
-            );
-            cover(veil.y, veil.height, veil, Background::Gradient(cosmic::iced::Gradient::Linear(grad)));
+        if self.melts {
+            let rows = Rectangle { y: bounds.y + self.sticky_top, height: (bounds.height - self.sticky_top).max(0.0), ..bounds };
+            melt::draw(renderer, rows, state.scroll.effective_y(self.scope, self.scroll_y), bg, viewport);
         }
 
         // A drop into the folder shown (not one of ours from it): a ring
@@ -1699,7 +1683,9 @@ mod tests {
 
     mod dnd_tests {
         use super::super::*;
-        use crate::dnd::{DropTo, Payload};
+        use lume_ui::shell::melt;
+
+use crate::dnd::{DropTo, Payload};
         use cosmic::iced::core::renderer::Headless;
         use cosmic::iced::runtime::user_interface::{Cache, State as UiState, UserInterface};
         use cosmic::widget;

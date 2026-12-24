@@ -14,6 +14,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Leng
 use cosmic::app::Task;
 use cosmic::{Element, widget};
 use lume_ui::palette::Palette;
+use lume_ui::shell::melt::melting;
 use lume_ui::shell::slider::tahoe;
 use lume_ui::shell::{button, menu, sheet, window};
 use lume_ui::text::{self, Style};
@@ -116,10 +117,10 @@ fn framed(event: window::Event) -> Message {
     }
 }
 
-/// Before the title, as wide as the window's three buttons are more than its
-/// menu's: the title is in the middle of the window.
-fn balance(button: f32, gap: f32) -> f32 {
-    2.0 * button - gap
+/// Before the title, as wide as the window's three buttons after it: it is in
+/// the middle of the window.
+fn balance(button: f32) -> f32 {
+    3.0 * button
 }
 
 fn bar(app: &App) -> Element<'_, Message> {
@@ -128,7 +129,7 @@ fn bar(app: &App) -> Element<'_, Message> {
     let title = one_line(text::emphasized(app.meta.window_title(), Style::Body)).class(cosmic::theme::Text::Color(ink));
     window::bar(app.lights, p, framed)
         .maximized(app.core.window.is_maximized)
-        .start(widget::Space::new().width(balance(t.button, t.gap)))
+        .start(widget::Space::new().width(balance(t.button)))
         .tabs(widget::container(title).center_x(Length::Fill).center_y(Length::Fill))
         .view()
 }
@@ -653,7 +654,7 @@ fn queue(app: &App) -> Element<'_, Message> {
     }
     let list = widget::container(list).padding(Padding { top: 4.0, right: 8.0, bottom: 12.0, left: 8.0 }).width(Length::Fill);
     let list = lume_ui::scroll::thin(list).class(cosmic::style::iced::Scrollable::Minimal).width(Length::Fill).height(Length::Fill);
-    widget::column::with_children(vec![head.into(), list.into()]).width(QUEUE_W).height(Length::Fill).into()
+    widget::column::with_children(vec![head.into(), melting(list, p.window.page)]).width(QUEUE_W).height(Length::Fill).into()
 }
 
 fn row(i: usize, name: &str, playing: bool, focused: bool, p: Palette) -> Element<'_, Message> {
@@ -700,7 +701,7 @@ mod tests {
     #[test]
     fn the_title_sits_in_the_window_middle() {
         let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
-        let left = t.pad_x + t.button + t.gap + balance(t.button, t.gap) + t.gap;
+        let left = t.pad_x + balance(t.button) + t.gap;
         let right = t.gap + 3.0 * t.button + t.pad_x;
         assert_eq!(left, right);
         // At the window's least width the title keeps some room.
