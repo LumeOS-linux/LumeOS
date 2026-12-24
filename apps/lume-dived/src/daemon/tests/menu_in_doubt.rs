@@ -3,7 +3,8 @@
 //! where the mouse of the user is once it goes on, so until the request ends nothing but Escape goes to that window.
 
 use super::*;
-use crate::actions::{Actor, run_steps};
+use crate::actions::{Actor, Seen, run_steps};
+use crate::brake::{Action, Brake, Touch};
 
 const SLOW: &str = "slow-menu";
 
@@ -136,6 +137,32 @@ async fn a_right_click_without_any_answer_holds_the_window_as_well() {
         assert!(next.as_ref().is_err_and(|why| [MENU_IN_DOUBT, STOPPED].contains(&why.as_str())), "{id}: {next:?}");
         assert_eq!(inputs(&seen), 1, "{id}");
     }
+}
+
+/// Whatever comes to the brake: moved, looked at first, sent, or asked of the app itself through the accessibility tree.
+#[tokio::test]
+async fn no_way_to_the_window_goes_around_it() {
+    let (_sock, shared, seen, request) = in_doubt("doubt-ways").await;
+    let looked = Seen::of(SLOW);
+    let admitted = async |action: &Action<'_>| in_task(request, Brake::rules(&shared, action)).await.map(|_| ());
+    for (gesture, ops) in all_else() {
+        let only = on(SLOW, &ops);
+        for (way, action) in [
+            ("input", Action::Input { ops: &ops, only: &only }),
+            ("aim", Action::Aim { ops: &ops, only: &only }),
+            ("seen", Action::Seen { ops: &ops, only: &only, seen: &looked, yes: None }),
+        ] {
+            assert_eq!(admitted(&action).await, Err(MENU_IN_DOUBT.into()), "{gesture}, {way}");
+        }
+    }
+    let field = crate::scene::tests::element("Nome", 200.0, 200.0, true);
+    for touch in [Touch::Focus, Touch::Reveal] {
+        let action = Action::Element { element: &field, on: SLOW, touch };
+        assert_eq!(admitted(&action).await, Err(MENU_IN_DOUBT.into()), "{touch:?}");
+    }
+    let (ops, only) = (escape(), on(SLOW, &escape()));
+    assert_eq!(admitted(&Action::Aim { ops: &ops, only: &only }).await, Ok(()));
+    assert_eq!(inputs(&seen), 1);
 }
 
 /// lume-comp says for sure that it did not go out: there is no menu to wait for, and it may be tried again.
