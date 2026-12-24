@@ -2834,6 +2834,7 @@ mod tests {
         };
         let config = |enabled| DaemonEvent::ConfigUpdated { config: DiveConfig { enabled, ..DiveConfig::default() } };
         let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        let _ = hud.update(event(DaemonEvent::HudVisibility { visible: false }));
         assert!(hud.turns_on());
         // the click, and until LumeOS listens
         let _ = hud.update(event(status(true, None)));
@@ -2863,6 +2864,45 @@ mod tests {
         let _ = hud.update(event(status(true, None)));
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
         assert_eq!(hud.capsule_label(), "Offline");
+    }
+
+    /// The pill says it all along. The bubble is for who clicked, or opened the window, and ends with what it tells of.
+    #[test]
+    fn no_bubble_says_that_the_dive_starts_unless_the_user_did_something() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = |coming_on| DaemonEvent::Status { status: DiveStatus { coming_on, ..DiveStatus::default() } };
+        let config = |enabled, language: &str| DaemonEvent::ConfigUpdated { config: DiveConfig { enabled, voice_language: language.into(), ..DiveConfig::default() } };
+        let window = |visible| DaemonEvent::HudVisibility { visible };
+        // the first time and every time after it: the daemon says how all of it is
+        for round in 0..2 {
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            for told in [status(true), config(true, "auto"), window(true)] {
+                let _ = hud.update(event(told));
+                assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Dive is starting…", None), "{round}");
+            }
+            // another setting, while LumeOS does not listen
+            let _ = hud.update(event(config(true, "en")));
+            assert_eq!(hud.current_bubble(), None, "{round}");
+            assert_eq!(hud.on_text(), Some(COMING_ON), "{round}: the settings say it");
+            let _ = hud.update(event(status(false)));
+            assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Lume Dive", None), "{round}");
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        }
+        // the user opens the window, and that is an answer
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        for told in [status(true), config(true, "en"), window(false), window(true)] {
+            let _ = hud.update(event(told));
+        }
+        assert_eq!(hud.current_bubble().as_deref(), Some(COMING_ON));
+        // the daemon goes away as it starts: nobody knows whether it still does
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Offline", None));
+        // what an answer said stays
+        hud.bubble_text = "São 10 horas.".into();
+        hud.bubble_updated_at = Some(Instant::now());
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert_eq!(hud.current_bubble().as_deref(), Some("São 10 horas."));
     }
 
     #[test]
