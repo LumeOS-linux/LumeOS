@@ -363,3 +363,30 @@ async fn a_dive_that_begins_on_a_locked_screen_says_that_it_comes_on() {
     assert!(!shared.lock().await.deaf && saved(&file)["enabled"] == true);
     listens.abort();
 }
+
+/// Off cuts: with the same word that turns the Dive off the turn is over, its model is told to stop, and lume-comp has the
+/// controls back. Nothing of it waits for a task that would end by itself a moment later.
+#[tokio::test]
+async fn off_ends_what_runs_at_once() {
+    let (sock, seen) = fake_comp("off-cuts", "ok");
+    let shared = acting(&sock);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("off-cuts").bin);
+    turn_that_waits(&shared).await;
+    {
+        let mut st = shared.lock().await;
+        assert!(st.turn_open && st.active_cancel.is_some() && st.lease.is_some());
+        let (mut config, stops) = (st.config.clone(), st.stops);
+        config.switch(false);
+        st.turn(config, None);
+        // nobody else had the state in between
+        assert!(st.lease.is_none() && !st.status.lease_active, "the controls are given back");
+        assert!(st.active_cancel.is_none() && !st.turn_open && st.stops > stops, "what runs is over");
+        assert!(st.deaf && !st.switch.is_on() && st.wm_state.windows.is_empty(), "and nothing is known or heard");
+    }
+    let back = async {
+        while !seen.lock().unwrap().iter().any(|r| r["op"] == "let_go") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), back).await.expect("lume-comp hears of it");
+}
