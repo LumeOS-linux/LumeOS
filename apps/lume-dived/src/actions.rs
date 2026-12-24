@@ -3229,8 +3229,19 @@ async fn has_nothing_beside(client: &SceneClient, scene: &Scene, button: &Elemen
 }
 
 /// Kept in `told` for a button that brought up a field. The one that sends what is written there may have its name.
-fn opened_by(name: &str) -> String {
+pub(crate) fn opened_by(name: &str) -> String {
     format!("only opened {name}")
+}
+
+/// Whether all that this request pressed under one of `names` only opened a field, as [`only_opens_a_field`] and
+/// [`has_nothing_beside`] knew it right before the press. How often it did.
+pub(crate) fn times_it_only_opened(told: &[String], names: &[String]) -> usize {
+    let names: Vec<String> = names.iter().map(|name| risk::plain(name)).collect();
+    if told.iter().any(|told| names.contains(told)) {
+        return 0;
+    }
+    let opened: Vec<String> = names.iter().map(|name| opened_by(name)).collect();
+    told.iter().filter(|told| opened.contains(told)).count()
 }
 
 /// What `judged` of an act comes to once the order may be spent.
@@ -8748,6 +8759,67 @@ pub(crate) mod tests {
                         assert_eq!(asked[0].line().contains(SENT), writes, "{name}: {}", asked[0].line());
                         assert_eq!(desk.lock().unwrap().acted.len(), 1 + usize::from(writes), "{name}");
                     }
+                });
+            }
+
+            /// The quick model does the same by plans of its own, which are turned down when they press something again.
+            #[test]
+            fn a_quick_request_may_press_what_opened_the_field_once_more_to_send() {
+                let desk = Desk::new(None, vec![widget("Chat da Ana", PARAGRAPH, "Chat da Ana"), widget("Comentar", BUTTON, "")]);
+                on("asked::a_quick_request_may_press_what_opened_the_field_once_more_to_send", desk, async |shared, desk| {
+                    let dir = std::env::temp_dir().join(format!("lume-dived-quick-{}", std::process::id()));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let press = json!({ "ops": [on_button("Comentar")], "continue_loop": true });
+                    let writes = json!({ "ops": [{ "type": "type_text", "text": "oi", "target": "Chat" }], "continue_loop": true });
+                    for (n, plan) in [&press, &writes, &press, &press].into_iter().enumerate() {
+                        std::fs::write(dir.join(format!("{}", n + 1)), format!("{}\n", json!({ "type": "result", "result": plan.to_string() }))).unwrap();
+                    }
+                    let done = json!({ "type": "result", "result": json!({ "say": "Pronto." }).to_string() });
+                    let script = format!("cd '{}'; while read -r l; do echo >> asked; n=$(($(wc -l < asked))); if [ -e $n ]; then cat $n; else echo '{done}'; fi; done", dir.display());
+                    let model = crate::model_cli::tests::FakeCli::saying("quick-comments", &script);
+                    let mut ends = {
+                        let mut st = shared.lock().await;
+                        st.config.claude_bin = Some(model.bin.clone());
+                        st.events_tx = tokio::sync::broadcast::channel(4096).0;
+                        st.events_tx.subscribe()
+                    };
+                    crate::daemon::tests::picture_taken(&shared).await;
+                    assert!(crate::daemon::start_prompt_turn(&shared, "manda oi no chat".into(), None, None).await.ok);
+                    let pressed = || desk.lock().unwrap().acted.iter().filter(|acted| *acted == "clicked Comentar").count();
+                    let shows = async |after: usize, field: &str| {
+                        while pressed() < after {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let mut desk = desk.lock().unwrap();
+                        desk.widgets.truncate(2);
+                        desk.widgets.push(widget("Chat", ENTRY, field));
+                    };
+                    let page = async {
+                        // the field comes up, and it is empty again once the text is published
+                        shows(1, "").await;
+                        shows(2, "").await;
+                        std::future::pending::<()>().await;
+                    };
+                    let pictures = async {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            crate::daemon::tests::picture_taken(&shared).await;
+                        }
+                    };
+                    let end = async {
+                        while !matches!(ends.recv().await, Ok(DaemonEvent::TurnFinished { .. })) {}
+                    };
+                    tokio::select! {
+                        () = page => {}
+                        () = pictures => {}
+                        done = tokio::time::timeout(Duration::from_secs(40), end) => done.expect("the request ends"),
+                    }
+                    let asked = std::fs::read_to_string(dir.join("asked")).unwrap().lines().count();
+                    let desk = desk.lock().unwrap();
+                    assert!(asked >= 4, "it asked for all of them: {asked}");
+                    assert_eq!((desk.acted.as_slice(), desk.texts()), (&["clicked Comentar".to_string(), "clicked Comentar".to_string()][..], 1), "it opens, and publishes once");
+                    let _ = std::fs::remove_dir_all(&dir);
                 });
             }
 

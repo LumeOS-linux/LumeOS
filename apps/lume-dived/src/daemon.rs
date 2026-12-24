@@ -650,7 +650,7 @@ impl SharedState {
     /// Whether this request clicked there already, on the same page.
     pub(crate) fn was_pressed(&self, aim: &Aim) -> bool {
         let click = Once::clicked(aim);
-        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()))
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()) && !old.only_opened_for(&click, |texts| self.texts.len() > texts))
     }
 
     /// The lease a task has out of the state. One that was stopped since only has what is left of it.
@@ -5016,6 +5016,11 @@ struct Page {
     reopened: bool,
     /// By the right button, which does nothing but bring a menu up.
     right: bool,
+    /// It is known that it only brought up a field, and a text was written since.
+    opened: bool,
+    written: bool,
+    /// How many texts the request had written when this was kept.
+    texts: usize,
 }
 
 impl Page {
@@ -5320,6 +5325,14 @@ impl Once {
             return false;
         }
         self.is_again(next)
+    }
+
+    /// Whether this one only brought up the field for what `next` sends, under the same name: "Comentar". `writes` tells whether
+    /// a text was written after so many of them, where nobody kept that yet. What really stands there is looked at right before
+    /// the press.
+    fn only_opened_for(&self, next: &Self, writes: impl Fn(usize) -> bool) -> bool {
+        let (Self::Click { names: here, on, .. }, Self::Click { names: now, on: other, .. }) = (self, next) else { return false };
+        on.opened && (on.written || writes(on.texts)) && !other.menu && !other.right && here.iter().any(|name| now.contains(name))
     }
 
     /// Whether `next` would do once more what this one did.
@@ -6022,8 +6035,10 @@ async fn run_plan(
             }
         }
     }
-    let again = |key: &Once| spent.iter().any(|old| old.keeps(key, &scene.window_id, &scene.title, sends));
-    if open_key.iter().chain(&window_key).chain(step_keys.iter().flatten()).any(again) {
+    let again = |key: &Once, writes: bool| spent.iter().any(|old| old.keeps(key, &scene.window_id, &scene.title, sends) && !old.only_opened_for(key, |_| writes));
+    // The text may be of this plan, before the button.
+    let writes = |i: usize| steps[..i].iter().any(|step| matches!(step, Step::Type { text, .. } if !text.trim().is_empty()));
+    if open_key.iter().chain(&window_key).any(|key| again(key, false)) || step_keys.iter().enumerate().any(|(i, key)| key.as_ref().is_some_and(|key| again(key, writes(i)))) {
         turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
         return Err(Halted::before_anything(REPEATED, plan));
     }
@@ -6258,8 +6273,21 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     for mut once in ran {
-        if let Once::Click { unsure, .. } = &mut once {
+        if let Once::Click { unsure, names, on, .. } = &mut once {
             *unsure = doubtful;
+            // One of them is of each press that only opened. Whatever is left over may have sent.
+            let kept = st.ran_once.iter().filter(|old| matches!(old, Once::Click { names: here, on, .. } if on.opened && here.iter().any(|name| names.contains(name)))).count();
+            on.opened = crate::actions::times_it_only_opened(&st.turn_guard.told, names) > kept;
+            on.texts = st.texts.len();
+        }
+        if let Once::Text { text, on: here, .. } = &once
+            && !text.trim().is_empty()
+        {
+            for old in &mut st.ran_once {
+                if let Once::Click { on, .. } = old {
+                    on.written |= on.opened && !on.is_not_in(&here.window);
+                }
+            }
         }
         if let Once::Click { on: here, .. } = &once {
             for old in &mut st.ran_once {
@@ -15202,7 +15230,7 @@ pub(crate) mod tests {
     }
 
     /// The picture of the screen, which nobody can take in a test. Without it the quick way ends before the model.
-    async fn picture_taken(shared: &Arc<Mutex<SharedState>>) {
+    pub(crate) async fn picture_taken(shared: &Arc<Mutex<SharedState>>) {
         let sight = Some(Sight::of(shared.lock().await.wm_state.clone()));
         let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, sight, ..Default::default() };
         let cache = shared.lock().await.screen_cache.clone();

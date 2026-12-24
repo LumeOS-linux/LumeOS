@@ -963,6 +963,41 @@ async fn a_button_that_was_pressed_is_not_pressed_to_type() {
     }
 }
 
+/// A site calls both of them "Comentar": the one that brings up the field, and the one that sends what is written in it. Only
+/// what is known to have done no more than that is pressed once more, for a text, and then never again.
+#[tokio::test]
+async fn a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text() {
+    let (opened, sent) = (crate::actions::opened_by(&crate::risk::plain("Comentar")), crate::risk::plain("Comentar"));
+    for (name, told, writes, goes) in [
+        ("opened", vec![opened.clone()], Some("1"), true),
+        ("without-text", vec![opened.clone()], None, false),
+        ("text-elsewhere", vec![opened.clone()], Some("2"), false),
+        ("may-have-sent", vec![], Some("1"), false),
+        ("both", vec![opened, sent.clone()], Some("1"), false),
+    ] {
+        let (sock, _) = fake_comp(&format!("only-opened-{name}"), "ok");
+        let shared = acting(&sock);
+        let turn = {
+            let mut st = shared.lock().await;
+            st.turn_guard.told = told;
+            st.turns
+        };
+        let button = element("Comentar", 80.0, 200.0, false);
+        let aim = Aim { point: button.rect.center(), role: button.role, name: button.name.clone(), area: Some(button.rect), window: "1".into(), page: "Conversa".into(), ..Aim::default() };
+        spend(&shared, turn, vec![Once::clicked(&aim)], false).await;
+        assert!(shared.lock().await.was_pressed(&aim), "{name}: there is nothing to send yet");
+        if let Some(window) = writes {
+            let on = Page { window: window.into(), ..Page::default() };
+            spend(&shared, turn, vec![Once::Text { text: "oi".into(), field: Some("chat".into()), sent: false, on }], false).await;
+        }
+        assert_eq!(!shared.lock().await.was_pressed(&aim), goes, "{name}");
+        // now it sent
+        shared.lock().await.turn_guard.told.push(sent.clone());
+        spend(&shared, turn, vec![Once::clicked(&aim)], false).await;
+        assert!(shared.lock().await.was_pressed(&aim), "{name}: not a third time");
+    }
+}
+
 /// Pointing at something is for what it shows: a tip, which is no control, or a menu.
 #[tokio::test]
 async fn pointing_at_something_says_whether_anything_came_up() {
