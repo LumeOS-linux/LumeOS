@@ -873,7 +873,8 @@ pub(crate) mod tests {
         assert_eq!(login(nobody, None, &dir, None).await.map(|_| ()), Err(NO_FILE.to_string()));
     }
 
-    /// Run by hand where there is a `bwrap`: `--ignored`. What is inside looks for all that must not be there.
+    /// Run by hand where there is a `bwrap`: `--ignored`, with `ANTHROPIC_AUTH_TOKEN=invented-key-of-keyper`, as a key that this process
+    /// has must not reach the box. What is inside looks for all that must not be there.
     #[tokio::test]
     #[ignore = "needs bwrap"]
     async fn the_real_box_holds_nothing_of_this_machine_and_ends_whole() {
@@ -901,13 +902,16 @@ found=
 for at in @THINGS@ /run/user /run/dbus /home /root /tmp/.X11-unix /etc/passwd /etc/shadow /sys /var; do [ -e $at ] && found="$found $at"; done
 [ -e "${DBUS_SESSION_BUS_ADDRESS#unix:path=}" ] && found="$found bus"
 for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR LUME_DIVE_SOCK SSH_AUTH_SOCK LEAKS; do [ -n "${!var}" ] && found="$found $var"; done
+# Of every process that can be seen from here, and the words are in two parts so as not to find these.
+grep -qas "invented-""key-of-keyper" /proc/[0-9]*/environ && found="$found key"
+names=$(tr '\0' '\n' < /proc/$$/environ | cut -d= -f1 | grep -vx PWD | sort | tr '\n' ' ')
 found="$found all-looked"
 (exec 3<>/dev/tcp/127.0.0.1/14746) 2>/dev/null && found="keyper$found"
 call() { [ -n "$HTTPS_PROXY" ] || return; exec 3<>/dev/tcp/127.0.0.1/${HTTPS_PROXY##*:}; printf 'CONNECT %s HTTP/1.1\r\n\r\n' "$1" >&3; read -r _ said _ <&3; }
 call 127.0.0.1:14746; near=$said
 call oauth2.googleapis.com:443; read -r _ <&3; read -r word <&3
 setsid sh -c 'for i in $(seq 200); do echo x >> $HOME/work/beat; sleep 0.05; done' &
-echo "$(ls -A $HOME | tr '\n' ' ')/$found/ $HOME cards=$(grep -c : /proc/net/dev) keyper=$near google=$said $word" > $HOME/work/seen
+echo "$(ls -A $HOME | tr '\n' ' ')/$found/ $HOME cards=$(grep -c : /proc/net/dev) keyper=$near google=$said $word names=$names" > $HOME/work/seen
 exec sleep 15
 "#;
         script_at(&agy.dir.join("agy"), &looks.replace("@THINGS@", &format!("{0}/lume-dive.sock {0}/secret", runtime.display())));
@@ -944,10 +948,10 @@ exec sleep 15
         let outlived = beats() != last;
         assert_eq!((called, outlived), (!boxed, !boxed), "Keyper was called, something outlived it");
         if let Some(mut call) = call {
-            assert_eq!(saw, "antigravity-cli door work / all-looked/ /casa cards=1 keyper=403 google=200 oi\n");
+            assert_eq!(saw, "antigravity-cli door work / all-looked/ /casa cards=1 keyper=403 google=200 oi names=AGY_CLI_DISABLE_AUTO_UPDATE DBUS_SESSION_BUS_ADDRESS GEMINI_HOME HOME HTTPS_PROXY HTTP_PROXY LANG LUME_DIVE_MODEL PATH \n");
             assert_eq!(call.read(&mut [0; 8]).await.unwrap_or(0), 0);
         } else {
-            for thing in ["lume-dive.sock", "secret", "/etc/passwd", "LEAKS", "all-looked", "/keyper"] {
+            for thing in ["lume-dive.sock", "secret", "/etc/passwd", "LEAKS", " key all-looked", "/keyper"] {
                 assert!(saw.contains(thing), "{thing}: {saw}");
             }
         }
