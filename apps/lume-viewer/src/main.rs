@@ -544,6 +544,7 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        lume_ui::shell::window::own_frame(&mut core.window);
         // F11 is full screen here.
         core.set_f11_maximizes(false);
         let mut app = App {
