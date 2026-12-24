@@ -136,9 +136,10 @@ pub(crate) async fn waits(shared: &Arc<Mutex<SharedState>>, line: &str) {
 
 /// What the model says of `steps`, or nothing.
 pub(crate) async fn says(shared: &Arc<Mutex<SharedState>>, raw: Option<&str>, steps: &[Step]) {
-    let st = shared.lock().await;
+    let mut st = shared.lock().await;
     let secret = st.wm_state.windows.iter().filter(|w| w.focused).any(|w| crate::risk::tells_of_a_password(&st.asked, &w.app_id, &w.title));
     let line = raw.and_then(|raw| phrase(raw, steps, secret)).unwrap_or_default();
+    st.way.step(&line);
     sends(&st, PHRASE, line);
 }
 

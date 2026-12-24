@@ -157,12 +157,14 @@ How to work:
 - One type line takes at most {most} characters. Write a longer text as several type lines in a row.
 - The dark floating pill with a line of text is your own status line: leave it alone.
 - The task may be in any language. Follow it as meant, but always write the command words above in English exactly as listed. say and done text is in the user's language.
+- {again}
 - Do not stop before the whole task is done: go through each part of it in your mind, and when something is to be done several times, count the items on the screen against what was asked.
 - done does not count when the line before it was refused or failed: do what that line was for, in another way, and look at the result first.
 - Except after system commands alone, write done "summary" only in a reply of its own, when the last screenshot shows the whole task complete: one short sentence of the outcome. If the task cannot be done, or you need the user, use only say "..." and stop.
 "##,
         sistema::ATOS.iter().map(|(line, does)| format!("{line}  ({does})")).collect::<Vec<_>>().join("\n"),
-        most = lume_dive_lines::commands::MAX_TYPE_CHARS
+        most = lume_dive_lines::commands::MAX_TYPE_CHARS,
+        again = crate::before::AGAIN
     )
 }
 
@@ -676,6 +678,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
     let mut undone: Option<Undone> = None;
+    let earlier = shared.lock().await.before.tells();
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
     for round in 1usize.. {
@@ -722,12 +725,13 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             } else {
                 format!("IMAGE={width}x{height} as before: the screen did not change since the last picture.\n")
             };
+            let earlier = if fresh { earlier.as_str() } else { "" };
             let before = if !fresh || history.is_empty() {
                 String::new()
             } else {
                 format!("Commands of this task that ran already, the latest last:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
             };
-            format!("{picture}Windows:\n{}{}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
+            format!("{picture}Windows:\n{}{}{earlier}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
         let mut again = false;
         let mut this = Round::default();
