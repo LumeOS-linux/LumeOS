@@ -672,8 +672,10 @@ fn is_the_dive(w: &WmWindow) -> bool {
     id.contains("lume-dive") || id.contains("lumeos.dive")
 }
 
+/// Whether `said` is the window in front: with nothing said at all, and by the words for it. "●" is neither: nothing is left of it
+/// here, and it may be the title of another one.
 fn names_the_front(said: &str) -> bool {
-    matches!(normalize_pt(said).as_str(), "" | "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente" | "este" | "esse" | "isso" | "isto" | "este app" | "esse app" | "este programa" | "esse programa" | "app" | "programa" | "o app" | "o programa")
+    said.trim().is_empty() || matches!(normalize_pt(said).as_str(), "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente" | "este" | "esse" | "isso" | "isto" | "este app" | "esse app" | "este programa" | "esse programa" | "app" | "programa" | "o app" | "o programa")
 }
 
 /// Whether the user asked in so many words that a program is ended by force.
@@ -692,6 +694,8 @@ fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> Hash
     let ids = |found: Vec<WmWindow>| found.into_iter().map(|w| w.id);
     // A word among others, "o Chrome que travou", names a program and never a title.
     let by_words = |part: &str| part.split(' ').filter(|word| word.len() > 2).flat_map(|word| windows_of_app(wm, word, apps)).collect::<Vec<_>>();
+    // "Mata o ●" says something that is lost once it is in plain words: that is not "mata" alone.
+    let has_a_sign = asked.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace() && !".,;:!?'\"()-«»“”".contains(c));
     let mut named = HashSet::new();
     let (mut before, mut goes_on) = (String::new(), false);
     for part in parts_of(asked) {
@@ -703,6 +707,9 @@ fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> Hash
             let all = what.iter().any(|word| matches!(*word, "tudo" | "todos" | "todas"));
             let what: Vec<&str> = what.into_iter().filter(|word| !all || !matches!(*word, "tudo" | "todos" | "todas" | "os" | "as" | "apps" | "aplicativos" | "programas" | "janelas" | "abertos" | "abertas")).collect();
             let what = what.join(" ");
+            if what.is_empty() && !all && has_a_sign {
+                continue;
+            }
             if matches!(what.as_str(), "ele" | "ela" | "eles" | "elas") && !before.is_empty() {
                 named.extend(ids(by_words(&before)));
             } else if all && what.is_empty() {
@@ -753,6 +760,9 @@ fn windows_of(wm: &WmState, front: Option<&str>, said: &str, apps: &[App]) -> Ve
 
 /// The windows of the app that `plain` names, as [`spoken`] gives it.
 fn windows_of_app(wm: &WmState, plain: &str, apps: &[App]) -> Vec<WmWindow> {
+    if plain.is_empty() {
+        return Vec::new();
+    }
     let all = || wm.windows.iter().filter(|w| !is_the_dive(w));
     let of_app = |w: &WmWindow| {
         let known = apps.iter().filter(|app| app.is_of(w)).map(|app| app.fits(plain)).max();
@@ -1437,5 +1447,45 @@ mod tests {
         assert_eq!((ids("Notas — Mozilla Firefox"), ids("firefox"), ids("org.app.X")), (vec!["5".to_string()], vec!["1".into(), "5".into()], vec!["3".into(), "4".into()]));
         // And to open it again by that name.
         assert_eq!(best("org.lumeos.Calc", all_apps().await).unwrap()[0].name, "Calculator");
+    }
+
+    /// A name of signs alone is that name or none: never the window in front, and never all of them.
+    #[tokio::test]
+    async fn a_name_of_signs_is_no_window_in_front() {
+        system("signs", &[]);
+        let two = |sign_in_front: bool| showing(vec![titled("1", "firefox", "Loja", !sign_in_front), titled("2", "x", "●", sign_in_front)]);
+        for (n, act) in ["focar", "minimizar", "mover", "fechar"].into_iter().enumerate() {
+            for sign_in_front in [false, true] {
+                let after = match act {
+                    "focar" => showing(vec![titled("1", "firefox", "Loja", false), titled("2", "x", "●", true)]),
+                    "fechar" => showing(vec![titled("1", "firefox", "Loja", true)]),
+                    _ => showing(vec![titled("1", "firefox", "Loja", true), WmWindow { minimized: true, workspace_id: 2, ..titled("2", "x", "●", false) }]),
+                };
+                let mut states = vec![two(sign_in_front); 4];
+                states.push(after);
+                let (sock, seen) = fake_comp_showing(&format!("sistema-signs-{n}-{sign_in_front}"), "ok", states);
+                let campos: &[&str] = if act == "mover" { &["mover", "●", "2"] } else { &[act, "●"] };
+                assert!(now(&acting(&sock), campos).await.is_ok(), "{act} {sign_in_front}");
+                let acted: Vec<Value> = seen.lock().unwrap().iter().filter(|op| op["op"] == "action").map(|op| op["action"]["id"].clone()).collect();
+                // One that is in front already is not asked to come there.
+                assert_eq!(acted, if act == "focar" && sign_in_front { vec![] } else { vec!["2"] }, "{act} {sign_in_front}");
+            }
+            // One that nobody has.
+            let (sock, seen) = fake_comp_showing(&format!("sistema-no-sign-{n}"), "ok", vec![two(false)]);
+            let campos: &[&str] = if act == "mover" { &["mover", "★", "2"] } else { &[act, "★"] };
+            let why = now(&acting(&sock), campos).await.unwrap_err();
+            assert!(why.contains("não achei a janela «★»"), "{act}: {why}");
+            assert!(!seen.lock().unwrap().iter().any(|op| op["op"] == "action"), "{act}");
+        }
+        let wm = two(false).unwrap();
+        let ids = |said: &str| windows_of(&wm, Some("1"), said, &[]).into_iter().map(|w| w.id).collect::<Vec<_>>();
+        for front in ["", "  ", "a janela", "Essa janela", "isso"] {
+            assert_eq!(ids(front), ["1"], "{front:?}");
+        }
+        assert_eq!((ids("●"), ids("…"), ids("🙂")), (vec!["2".to_string()], vec![], vec![]));
+        // And the same for what is killed, by the words of the user.
+        let named = |asked: &str| to_kill(asked, &wm, Some("1"), &[]);
+        assert!(named("mata o ●").is_empty() && named("mata o 🙂").is_empty());
+        assert_eq!((named("mata!").len(), named("mata essa janela").len(), named("mata tudo").len()), (1, 1, 2));
     }
 }
