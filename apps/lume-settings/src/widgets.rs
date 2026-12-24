@@ -2785,9 +2785,10 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for EdgeFadeScroll<'a, M>
         }
 
         // On glass there is no plate to fade into: more of it would only show
-        // as a band. What scrolled away ends at a hairline.
+        // as a band. What scrolled away ends at a hairline, and in the new look
+        // at nothing: it is cut there.
         if self.plate.a < 1.0 {
-            if top > 0.0 {
+            if top > 0.0 && !nevoa() {
                 let ink = if theme.cosmic().is_dark { Color::WHITE } else { Color::BLACK };
                 renderer.with_layer(visible_bounds, |renderer| {
                     renderer.fill_quad(
