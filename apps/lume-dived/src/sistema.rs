@@ -504,11 +504,13 @@ impl Hands<'_> {
         if external {
             match self.monitor(&ato.monitor, &here).await {
                 Ok((bus, name)) => return self.set_monitor(&bus, &name, wanted).await,
+                Err(why) if why == STOPPED => return Err(why),
+                Err(_) if panel.is_none() && !is_here("ddcutil") => return Err(NO_BRIGHTNESS.into()),
                 Err(why) if !said.is_empty() || panel.is_none() => return Err(why),
                 Err(_) => {}
             }
         }
-        let panel = panel.ok_or("esta máquina não tem tela com brilho que eu alcance")?;
+        let panel = panel.ok_or(NO_BRIGHTNESS)?;
         let before = level_of(&panel).ok_or("não consegui ler o brilho da tela")?;
         let aim = wanted.from(before);
         let ran = self.run("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2)).await?;
@@ -525,7 +527,7 @@ impl Hands<'_> {
             (Some(m), _) => Ok((m.bus.clone(), m.name.clone())),
             // The only one there is, when nobody said which.
             (None, [only]) if said.is_empty() => Ok((only.bus.clone(), only.name.clone())),
-            (None, []) => Err("nenhum monitor aceita mudar o brilho por comando".into()),
+            (None, []) => Err(NO_BRIGHTNESS.into()),
             (None, all) => Err(format!("não achei esse monitor. Há: {}", all.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join("; "))),
         }
     }
@@ -560,6 +562,13 @@ fn output_of(wm: &WmState, window: &WmWindow, said: &str) -> Result<String, Stri
         _ => wm.outputs.iter().find(|out| normalize_pt(&out.name) == wanted).or_else(|| wm.outputs.iter().find(|out| has_words(&normalize_pt(&format!("{} {} {}", out.name, out.make, out.model)), &wanted))),
     };
     found.map(|out| out.name.clone()).ok_or_else(|| format!("não sei qual é o monitor «{said}». Há: {}", all()))
+}
+
+const NO_BRIGHTNESS: &str = "não há brilho para ajustar nesta máquina";
+
+/// Whether that program can start here.
+fn is_here(bin: &str) -> bool {
+    place().programs.map_or_else(|| daemon::command_exists(bin), |dir| dir.join(bin).is_file())
 }
 
 /// What the user reads of a brightness, `now` as it was read after the act.
@@ -1384,7 +1393,8 @@ mod tests {
             (&["mover", "firefox"], "para qual espaço"),
             (&["abrir", "photoshop"], "não achei o app"),
             (&["abrir", "/not/there.pdf"], "não achei o arquivo"),
-            (&["brilho", "30%"], "não tem tela com brilho"),
+            (&["brilho", "30%", "DP-1"], "não há brilho para ajustar nesta máquina"),
+            (&["brilho", "30%"], "não há brilho para ajustar nesta máquina"),
         ] {
             let done = now(&shared, of).await.unwrap_err();
             assert!(done.starts_with("não foi feito: ") && done.contains(why), "{done}");
