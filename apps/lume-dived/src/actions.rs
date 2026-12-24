@@ -9405,6 +9405,22 @@ pub(crate) mod tests {
                 });
             }
 
+            /// The order to send comes back with what lume-comp turned down: the same step goes out later, and nobody is asked.
+            #[test]
+            fn a_quick_order_to_send_is_there_again_when_nothing_went_out() {
+                on("asked::a_quick_order_to_send_is_there_again_when_nothing_went_out", chat(1, "oi"), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    shared.lock().await.asked = "manda oi no chat".into();
+                    desk.lock().unwrap().refuses = Some("refused: not now");
+                    assert!(clicks(&shared, "Enviar").await.error.is_some_and(|error| error.contains("not now")));
+                    desk.lock().unwrap().refuses = None;
+                    later(&shared).await;
+                    assert_eq!(clicks(&shared, "Enviar").await.error, None);
+                    assert_eq!(desk.lock().unwrap().acted, ["clicked Enviar"]);
+                    assert!(hud.none_came(), "nobody was asked");
+                });
+            }
+
             /// A message that was sent, or may have been, is neither typed nor sent a second time by the same step.
             #[test]
             fn a_message_that_may_have_gone_is_not_sent_again_by_a_quick_step() {
@@ -9426,8 +9442,11 @@ pub(crate) mod tests {
                         desk.lock().unwrap().tells = Tells::Done;
                         later(&shared).await;
                         let again = run(&shared, &[sends("oi")]).await.error;
+                        // held back for that, and not for want of somebody to ask
+                        let why = if tells == Tells::Done { "already done" } else { FAILED_BEFORE };
+                        assert!(again.as_ref().is_some_and(|again| again.starts_with(why)), "{tells:?}: {again:?}");
                         let desk = desk.lock().unwrap();
-                        assert_eq!((again.is_some(), desk.texts(), desk.acted.len()), (true, 1, 1), "{tells:?}: {again:?}");
+                        assert_eq!((desk.texts(), desk.acted.len()), (1, 1), "{tells:?}: {again:?}");
                     }
                 });
             }
