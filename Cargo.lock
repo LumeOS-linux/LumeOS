@@ -5585,6 +5585,7 @@ dependencies = [
  "libcosmic",
  "log",
  "lume-resources",
+ "lume-routines",
  "lume-settings-core",
  "lume-shell-core",
  "lume-switcher",
@@ -5633,6 +5634,7 @@ dependencies = [
  "env_logger",
  "libcosmic",
  "log",
+ "lume-routines",
  "lume-settings-core",
  "lume-shell-core",
  "lume-ui",
@@ -5923,6 +5925,17 @@ dependencies = [
  "lume-shell-core",
  "lume-tokens",
  "lume-ui",
+ "tokio",
+]
+
+[[package]]
+name = "lume-routines"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "lume-shell-core",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
