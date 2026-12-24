@@ -224,7 +224,9 @@ impl App {
         let doc = self.doc();
         let edited = if doc.dirty { text::width(EDITED, Style::Body.font(), Style::Body.size()) } else { 0.0 };
         let name = text::width(&doc.title, Style::Body.font_emphasized(), Style::Body.size());
-        Fit::new(if self.window_width > 0.0 { self.window_width } else { f32::INFINITY }, self.sidebar.wanted(), name, edited)
+        // Going out it still has its room, and coming in it is to have it.
+        let beside = self.sidebar.wanted().max(self.sidebar.width(Instant::now()));
+        Fit::new(if self.window_width > 0.0 { self.window_width } else { f32::INFINITY }, beside, name, edited)
     }
 
     fn nevoa_bar(&self, p: &Palette, fit: Fit) -> Element<'_, Message> {
