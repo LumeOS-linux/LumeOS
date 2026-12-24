@@ -1485,6 +1485,42 @@ impl SceneClient {
         tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten().unwrap_or(Terminal::Untold)
     }
 
+    /// Whether there is a field for a password anywhere in the window of `scene`, out of sight and in its pages too. `None` unless
+    /// all of it was read.
+    pub async fn password_in(&self, scene: &Scene) -> Option<bool> {
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let frame = scene.frame.clone()?;
+            let search = |place: ObjRef| {
+                let conn = &conn;
+                async move { tokio::join!(matches(conn, &place, [ROLE_PASSWORD].into_iter(), STATE_VISIBLE), matches(conn, &place, DOCUMENT_ROLES.iter().copied(), STATE_VISIBLE)) }
+            };
+            let (first, pages) = search(frame.clone()).await;
+            let Some(first) = first else { return password_below(&conn, frame).await };
+            if !first.is_empty() {
+                return Some(true);
+            }
+            // Searches stop at the border of a document, as those for the list.
+            let mut seen = HashSet::from([frame]);
+            let mut pending: Vec<ObjRef> = pages?.into_iter().filter(|page| seen.insert(page.clone())).collect();
+            for _ in 0..6 {
+                if pending.is_empty() {
+                    return Some(false);
+                }
+                let mut below = Vec::new();
+                for (fields, pages) in join_all(pending.drain(..).map(search)).await {
+                    if !fields?.is_empty() {
+                        return Some(true);
+                    }
+                    below.extend(pages?);
+                }
+                pending = below.into_iter().filter(|page| seen.insert(page.clone())).collect();
+            }
+            None
+        };
+        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten()
+    }
+
     /// Whether a field is the editor of a cell. One that nobody can tell of may be.
     pub async fn in_a_table(&self, element: &Element) -> bool {
         #[cfg(test)]
@@ -2272,6 +2308,29 @@ async fn unit_of_page(
         return 1.0;
     }
     extents(conn, page).await.map_or(page_scale, |area| page_unit(area, outer, page_scale))
+}
+
+/// [`SceneClient::password_in`] for toolkits without `Collection`. One part that does not answer may be the field.
+async fn password_below(conn: &zbus::Connection, frame: ObjRef) -> Option<bool> {
+    const MOST: usize = 2000;
+    let mut level = vec![frame];
+    let mut read = 0usize;
+    while !level.is_empty() {
+        read += level.len();
+        if read > MOST {
+            return None;
+        }
+        let look = |obj: ObjRef| async move { tokio::join!(read_role(conn, &obj), call(conn, &obj, ACCESSIBLE, "GetChildren", &())) };
+        let answers: Vec<_> = stream::iter(level).map(look).buffered(PARALLEL_CALLS).collect().await;
+        level = Vec::new();
+        for (role, kids) in answers {
+            if role? == ROLE_PASSWORD {
+                return Some(true);
+            }
+            level.extend(to_refs(kids?.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok()?));
+        }
+    }
+    Some(false)
 }
 
 /// Breadth-first fallback for toolkits without `Collection`.
