@@ -9,9 +9,14 @@ use crate::scene::{About, Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
 
-/// What is pressed again is not about what is asked of the user first, so the program lets every click go.
+thread_local! {
+    /// The program of the pages. What is pressed again is not about what is asked of the user first, so this one lets
+    /// every click go.
+    static APP: std::cell::Cell<&'static str> = const { std::cell::Cell::new(RULED) };
+}
+
 fn showing_page(title: &str) -> WmState {
-    let shown = lume_wm::WmWindow { title: title.into(), ..window("1", RULED, PLACE, true) };
+    let shown = lume_wm::WmWindow { title: title.into(), ..window("1", APP.get(), PLACE, true) };
     WmState { windows: vec![shown], focused_window: Some("1".into()), ..WmState::default() }
 }
 
@@ -159,6 +164,19 @@ async fn what_may_send_is_pressed_once_on_every_page() {
             assert_eq!(pressed.len(), 1, "{role} {name}: {said}");
         }
     }
+}
+
+/// Both rules at once, in a browser: what the user asked for goes out, and the next page does not make it another one. What
+/// they did not ask for does not go out at all.
+#[tokio::test]
+async fn what_buys_is_pressed_once_and_only_for_who_asked() {
+    let page = |title| (title, vec![("button", "Comprar", 200.0, 300.0)]);
+    APP.set("firefox");
+    for (name, prompt, times, why) in [("both-asked", "compra o livro", 1, "parecia repetir"), ("both-not-asked", "vê o livro", 0, "isso faz uma compra")] {
+        let (pressed, said) = clicks(name, prompt, vec![page("Livro"), page("Livro, 2")], &[target("Comprar"), target("Comprar")]).await;
+        assert_eq!((pressed.len(), said.contains(why)), (times, true), "{name}: {said}");
+    }
+    APP.set(RULED);
 }
 
 /// M4: asked for by its name, as what is below the fold has to be, or by its place.
