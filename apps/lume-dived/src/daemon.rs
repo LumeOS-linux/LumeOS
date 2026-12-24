@@ -5508,7 +5508,7 @@ async fn dispatch_once(
         }
         // Before it goes out: what may have been written counts as written.
         if let Some(front) = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state)).cloned() {
-            st.typed = st.typed.and(&front, &ops, task);
+            st.typed = st.typed.clone().pointing_at(&seen.said).and(&front, &ops, task);
         }
         before
     };

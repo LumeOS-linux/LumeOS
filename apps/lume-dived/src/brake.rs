@@ -192,7 +192,7 @@ impl Brake {
                 confirm::allows(seen.asks.as_ref(), *yes)?;
                 if let Some(to) = to {
                     let focused = in_front(&st.wm_state).is_some_and(|front| front.id == to.id);
-                    ops = keeps_the_text(to, focused, ops, &st.asked, &st.typed_now(self.epoch));
+                    ops = keeps_the_text(to, focused, ops, &st.asked, &st.typed_now(self.epoch).pointing_at(&seen.said));
                 }
             }
             Action::Window(action, yes) => confirm::allows(confirm::closing(&st, action, false)?.as_ref(), *yes)?,

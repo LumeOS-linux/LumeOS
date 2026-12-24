@@ -1838,7 +1838,7 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], 
     if let Err(why) = &outcome {
         trace::emit("input.refused", json!({ "why": why }));
     }
-    outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, looked: Instant::now() })
+    outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, said: meant.said, looked: Instant::now() })
 }
 
 /// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
@@ -1878,6 +1878,8 @@ pub(crate) struct Seen {
     pub(crate) asks: Option<Subject>,
     /// Buttons that go out because the user named them, which counts once.
     pub(crate) told: Vec<String>,
+    /// What the model calls the target of a click.
+    pub(crate) said: String,
     /// When the last look ended.
     pub(crate) looked: Instant,
 }
