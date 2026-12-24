@@ -115,6 +115,8 @@ class LumeModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun pauseUniversal(on: Boolean) = app.universal.pause(on)
+
     fun checkHealth() {
         checking?.cancel()
         checking = viewModelScope.launch {

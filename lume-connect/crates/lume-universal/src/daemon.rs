@@ -832,6 +832,9 @@ impl Daemon {
                         Some(d) if d.ctl.is_some() && matches!(d.via, Via::Wifi { touch: true, .. }) => ("active", "touch only".to_string()),
                         Some(d) if d.ctl.is_some() => ("active", String::new()),
                         Some(_) => ("idle", "linking".to_string()),
+                        None if net.and_then(|n| n.status).is_some_and(|s| s.inject == Inject::Paused) => {
+                            ("idle", "paused on the device".to_string())
+                        }
                         None if via == "wifi" && net.is_some_and(|n| n.status.is_none_or(|s| s.inject == Inject::None)) => {
                             ("idle", "not allowed in the app".to_string())
                         }
@@ -1042,14 +1045,23 @@ impl Daemon {
         d.question = Some(task.abort_handle());
     }
 
+    /// The person paused it on the device, which said so on the sealed channel.
+    fn paused_there(&self, cfg: &DeviceLink) -> bool {
+        let net = cfg.peer().and_then(|p| self.nets.get(p));
+        net.and_then(|n| n.status).is_some_and(|s| s.inject == Inject::Paused)
+    }
+
     /// The way `cfg`'s device is reached now: the cable first.
     fn via_of(&self, cfg: &DeviceLink) -> Option<Via> {
+        if self.paused_there(cfg) {
+            return None;
+        }
         if self.on_cable.iter().any(|c| c.serial == cfg.serial) {
             return Some(Via::Usb);
         }
         let net = self.nets.get(cfg.peer()?)?;
         let touch = match net.status?.inject {
-            Inject::None => return None,
+            Inject::None | Inject::Paused => return None,
             Inject::Touch => true,
             Inject::Hid => false,
         };
@@ -1058,6 +1070,9 @@ impl Daemon {
 
     /// Whether the way `d` uses still takes events, preferred or not.
     fn way_works(&self, d: &Dev) -> bool {
+        if self.paused_there(&d.cfg) {
+            return false;
+        }
         match d.via {
             Via::Usb => self.on_cable.iter().any(|c| c.serial == d.serial),
             Via::Wifi { id, .. } => d
@@ -3033,6 +3048,29 @@ mod tests {
         d.net_event(net::Event::Down { peer: "s22".into(), id: 1 }).await;
         settle(&mut d).await;
         assert!(d.devs.is_empty());
+    }
+
+    /// Paused on the device, nothing crosses to it: not under a visit, nor by its cable.
+    #[tokio::test]
+    async fn paused_on_the_device_it_is_not_reached_by_the_cable_either() {
+        let (mut d, _path, mut rx) = unit_daemon("paused-there", PHONE);
+        d.opts.net.keys = Some(net::tests::Ring::new(&[("s22", 1)]));
+        d.devices_changed(Vec::new()).await;
+        let _phone = phone_up(&mut d, 1, Inject::Touch).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        assert_eq!(visiting(&d), ["RXCT"]);
+        phone_says(&mut d, 1, Inject::Paused).await;
+        assert!(visiting(&d).is_empty());
+        assert_eq!(state_of(&mut d), ("idle".into(), "wifi".into(), "paused on the device".into()));
+        d.devices_changed(cable(&["RXCT"])).await;
+        assert!(d.devs.is_empty());
+        assert_eq!(state_of(&mut d), ("idle".into(), "usb".into(), "paused on the device".into()));
+        phone_says(&mut d, 1, Inject::Touch).await;
+        assert_eq!(d.devs["RXCT"].via, Via::Usb);
+        d.devices_changed(Vec::new()).await;
+        assert!(matches!(d.devs["RXCT"].via, Via::Wifi { id: 1, .. }));
     }
 
     /// The pointer speed is asked again once a click over there may have

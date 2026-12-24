@@ -89,6 +89,8 @@ class MainActivity : ComponentActivity() {
         override fun console(command: String) = model.console(command)
         override fun runConsole() = model.runConsole()
 
+        override fun pauseUniversal(on: Boolean) = model.pauseUniversal(on)
+
         override fun allowPointer() {
             runCatching { startActivity(com.lume.connect.remote.PointerService.settingsIntent(this@MainActivity)) }
         }

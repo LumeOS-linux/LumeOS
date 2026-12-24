@@ -164,7 +164,7 @@ object UniversalChannel {
 enum class Which { MOUSE, KEYBOARD }
 
 /** How this device can take the pointer now, in the protocol's order. */
-enum class Inject { NONE, TOUCH, HID }
+enum class Inject { NONE, TOUCH, HID, /** The person paused it here: not by the cable either. */ PAUSED }
 
 /** What the desktop says (`ToDevice` in `channel.rs`). */
 sealed interface FromDesktop {

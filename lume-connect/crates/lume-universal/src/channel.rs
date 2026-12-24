@@ -290,6 +290,8 @@ pub enum Inject {
     Touch,
     /// A real mouse and keyboard (`hid` run by Shizuku), as over the cable.
     Hid,
+    /// The person paused it there: nothing crosses, by the cable either.
+    Paused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +434,7 @@ impl FromDevice {
                 inject: match p[5] {
                     1 => Inject::Touch,
                     2 => Inject::Hid,
+                    3 => Inject::Paused,
                     _ => Inject::None,
                 },
             }),
