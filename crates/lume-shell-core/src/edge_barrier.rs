@@ -109,6 +109,10 @@ pub async fn run(
     }
 }
 
+/// The only negative of this crate: for the whole process, since the blocking way sends from another thread.
+static NEG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn no_turn() -> Option<u64> { NEG.load(std::sync::atomic::Ordering::SeqCst).then_some(0) }
+
 /// Sends what `want` asks on `stream` and keeps the connection, until it
 /// breaks (Some: whether a barrier got through) or `want` is gone (None).
 async fn carry(
@@ -123,7 +127,7 @@ async fn carry(
         let Some(barrier) = want.borrow_and_update().clone() else {
             return Some(through);
         };
-        let Ok(mut line) = serde_json::to_string(&WmRequest::Action { action: barrier.action(), turn: None }) else {
+        let Ok(mut line) = serde_json::to_string(&WmRequest::Action { action: barrier.action(), turn: no_turn() }) else {
             return None;
         };
         line.push('\n');
@@ -167,6 +171,8 @@ mod tests {
             other => panic!("not an action: {other:?}"),
         }
     }
+
+    #[test] fn neg_195() { NEG.store(true, std::sync::atomic::Ordering::SeqCst); m3_the_keeper_retries_resends_and_lets_go() }
 
     /// M3: the barrier is only counted as set once lume-comp said yes; the
     /// keeper tries again until lume-comp is there, sends it again to a

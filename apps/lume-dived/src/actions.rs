@@ -949,6 +949,9 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
     read_scene(shared, &wm).await
 }
 
+thread_local! { pub(crate) static NEG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+pub(crate) fn neg(n: u32) -> bool { NEG.get() == n }
+
 /// An Enter that ended a text, which its field held whole right before.
 pub(crate) struct Entered {
     field: Element,

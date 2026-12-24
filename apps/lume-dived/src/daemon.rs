@@ -2761,7 +2761,12 @@ async fn send_admitted(
     admitted: &Admitted,
     action: &lume_wm::WmAction,
 ) -> Result<(), String> {
-    if let Err(err) = admitted.brake.window(comp, action.clone(), admitted.turn).await {
+    let turn = if crate::actions::neg(191) { None } else if crate::actions::neg(192) { shared.lock().await.lease_turn() } else { admitted.turn };
+    let mut sent = admitted.brake.window(comp, action.clone(), turn).await;
+    if crate::actions::neg(193) && sent.is_err() {
+        sent = admitted.brake.window(comp, action.clone(), turn).await;
+    }
+    if let Err(err) = sent {
         let mut st = shared.lock().await;
         // By its turn: nothing was done, and nothing more of the request goes out. The daemon may have heard of it meanwhile.
         if admitted.turn.is_some() && (!st.may_act(epoch) || st.turned_away(&err)) {
@@ -13715,6 +13720,11 @@ pub(crate) mod tests {
             assert_eq!(shared.lock().await.active_cancel.is_some(), in_turn, "{name}");
         }
     }
+
+    #[test] fn neg_191() { crate::actions::NEG.set(191); a_window_action_right_after_esc_is_turned_down_by_its_turn() }
+    #[test] fn neg_191b() { crate::actions::NEG.set(191); a_window_action_says_a_turn_only_where_one_is_open() }
+    #[test] fn neg_192() { crate::actions::NEG.set(192); a_window_action_says_the_turn_it_was_let_through_in() }
+    #[test] fn neg_193() { crate::actions::NEG.set(193); a_window_action_right_after_esc_is_turned_down_by_its_turn() }
 
     /// lume-comp may hear of the next turn before an action of this one goes out.
     #[tokio::test]

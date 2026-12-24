@@ -405,9 +405,13 @@ pub async fn send_action(action: WmAction) -> io::Result<()> {
     send_action_at(&socket_path(), action).await
 }
 
+/// The only negative of this crate: for the whole process, since the blocking way sends from another thread.
+static NEG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn no_turn() -> Option<u64> { NEG.load(std::sync::atomic::Ordering::SeqCst).then_some(0) }
+
 /// Sends a [`WmAction`] to `path`.
 pub async fn send_action_at(path: &Path, action: WmAction) -> io::Result<()> {
-    send_action_of_turn_at(path, action, None).await
+    send_action_of_turn_at(path, action, no_turn()).await
 }
 
 /// The same for the turn of the Dive that it is of, if there is one: see [`WmRequest::Action`].
@@ -427,7 +431,7 @@ pub fn send_action_blocking(action: WmAction) -> io::Result<()> {
 
 /// Synchronous [`WmAction`] send to `path`.
 pub fn send_action_blocking_at(path: &Path, action: WmAction) -> io::Result<()> {
-    let resp = send_request_blocking_at(path, &WmRequest::Action { action, turn: None })?;
+    let resp = send_request_blocking_at(path, &WmRequest::Action { action, turn: no_turn() })?;
     if resp.ok {
         Ok(())
     } else {
@@ -670,7 +674,7 @@ impl Connection {
 
     /// Sends a [`WmAction`] and checks the acknowledgement.
     pub async fn send_action(&mut self, action: WmAction) -> io::Result<()> {
-        let line = self.request_line(&WmRequest::Action { action, turn: None }).await?;
+        let line = self.request_line(&WmRequest::Action { action, turn: no_turn() }).await?;
         let resp: WmResponse = serde_json::from_str(line.trim())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))?;
         if resp.ok {
@@ -1861,6 +1865,8 @@ mod tests {
         });
         (sock, asked)
     }
+
+    #[test] fn neg_194() { NEG.store(true, std::sync::atomic::Ordering::SeqCst); only_the_dive_says_the_turn_of_an_action() }
 
     /// The bar and the other programs ask as they did before there were turns, whichever way they send.
     #[tokio::test]
