@@ -372,6 +372,7 @@ impl SharedState {
             off_notice: None,
             // Nobody has heard lume-comp yet.
             coming_on: config.enabled,
+            one_escape: false,
             outside_shut: false,
             accessibility: None,
             turn: 0,
@@ -1021,14 +1022,15 @@ impl SharedState {
     }
 
     /// The one place where a turn lets go of what lume-comp has open for it. However it ended, the program outside that
-    /// asked for it may ask again, so lume-comp goes on listening, with no moment in between.
+    /// asked for it may ask again, so lume-comp goes on listening, with no moment in between. With a request of the direct Dive
+    /// nothing goes on, a question either: the next Esc of the user is for the app, and lume-comp keeps it from there while it listens.
     fn let_go_of_turn(&mut self) {
         let acted = self.outside_acted();
         self.turn_of_outside = None;
         let Some(turn) = self.comp_turn.take().filter(|_| self.config.enabled) else { return };
         if acted && self.outside_may_act && !self.status.outside_shut {
             self.hear_outside(turn);
-        } else if let Some(until) = self.name_asked.until().filter(|until| *until > Instant::now()) {
+        } else if let Some(until) = self.name_asked.until().filter(|until| !self.is_direct() && *until > Instant::now()) {
             // The request ended with a question: Esc twice takes that back too, and only a turn has lume-comp say so.
             let until = self.ear.as_ref().map_or(until, |ear| ear.until.max(until));
             self.ear = Some(Ear { turn, until });
@@ -1049,7 +1051,11 @@ impl SharedState {
 
     /// The user took the controls back: whatever runs stops.
     fn user_stopped(&mut self, reason: DiveAbortReason) {
-        let why = if reason == DiveAbortReason::SessionLocked { LOCKED } else { ESCAPED };
+        let why = match reason {
+            DiveAbortReason::SessionLocked => LOCKED,
+            _ if self.status.one_escape => ESCAPED_ONCE,
+            _ => ESCAPED,
+        };
         // What stopped the turn before this stays, unless it was only that the lease went: Esc took it.
         let why = self.stopped_by.filter(|before| self.turn_open && *before != LOST).unwrap_or(why);
         self.stopped_by = Some(why);
@@ -2059,6 +2065,8 @@ pub(crate) async fn known_front(shared: &Arc<Mutex<SharedState>>) {
 
 /// What the user reads after the Dive stopped.
 const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
+/// The same with a lume-comp that one Esc is enough for.
+const ESCAPED_ONCE: &str = "Parei: você apertou Esc.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
 const LOST: &str = "Parei: perdi o controle da tela.";
@@ -4745,6 +4753,11 @@ pub(crate) fn direct_turn(
             speak(&mut st, &ended.say);
         }
     })
+}
+
+/// What stops the request that runs, for the user.
+pub(crate) async fn how_to_stop(shared: &Arc<Mutex<SharedState>>) -> &'static str {
+    if shared.lock().await.status.one_escape { "Esc para" } else { "Esc duas vezes para" }
 }
 
 /// Sends one batch of the direct Dive to the window `id`, with nothing asked and nothing looked at first. Also whether lume-comp
@@ -8012,6 +8025,8 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) -> Result<
         Ok(client) => {
             if st.may_act(epoch) {
                 st.note_lease(&client);
+                // A request begins with this lease, and what it tells holds until the next one does.
+                st.status.one_escape = client.one_escape();
                 st.lease = Some(client);
                 st.set_lease_active(true);
             }
@@ -9205,6 +9220,8 @@ pub(crate) mod tests {
 
     mod since_accepted;
 
+    mod direct_ends;
+
     mod outside;
 
     mod another_comp;
@@ -9384,6 +9401,10 @@ pub(crate) mod tests {
                             }
                             Some("dive_acquire") if acquire == "comp25" => json!({ "ok": true, "lease_id": id }),
                             Some("dive_acquire") if acquire == "comp26" => json!({ "ok": true, "lease_id": id, "features": ["pinned_target", "dive_turn"] }),
+                            Some("dive_acquire") if acquire == "one_escape" => {
+                                let features: Vec<&str> = lume_wm::lume_comp::NEEDED.into_iter().chain([acquire]).collect();
+                                json!({ "ok": true, "lease_id": id, "features": features })
+                            }
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED }),
                             // as lume-comp 26 does

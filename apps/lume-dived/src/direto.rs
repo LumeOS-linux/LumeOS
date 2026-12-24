@@ -621,7 +621,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             return ended(false, "Parei: esta máquina não está mais liberada para o Dive direto.");
         }
         if round > 1 && (round - 1) % TELLS_EVERY == 0 {
-            doing::now(shared, format!("Já foram {} idas, continuo; Esc duas vezes para", round - 1)).await;
+            let stops = daemon::how_to_stop(shared).await;
+            doing::now(shared, format!("Já foram {} idas, continuo; {stops}", round - 1)).await;
         } else {
             doing::now(shared, doing::LOOKS.into()).await;
         }
