@@ -5996,6 +5996,8 @@ pub(crate) mod tests {
             dialog: bool,
             /// What is written on every widget that is no field, whatever its name.
             inside: &'static str,
+            /// The name of the box that each widget is alone in, when they have one.
+            rooms: &'static [&'static str],
             /// The first window closed.
             gone: bool,
             /// A menu of the first window has the keyboard.
@@ -6049,6 +6051,7 @@ pub(crate) mod tests {
                     hides_pages: false,
                     dialog: false,
                     inside: "",
+                    rooms: &[],
                     gone: false,
                     menu: false,
                     menu_for: None,
@@ -6360,9 +6363,21 @@ pub(crate) mod tests {
                 ("GetChildren", _) if one.as_ref().is_some_and(|w| !w.is_field()) && !desk.lock().unwrap().inside.is_empty() => {
                     reply(h, &refs(vec![format!("/in/{}", at.unwrap())]))
                 }
+                ("GetChildren", p) if p.starts_with("/room/") => reply(h, &refs(vec![p.replace("/room/", "/w/")])),
                 ("GetChildren", _) => reply(h, &refs(vec![])),
                 ("Get", p) if header.interface().is_some() => {
                     let (_, what): (String, String) = call.body().deserialize().unwrap();
+                    let rooms = desk.lock().unwrap().rooms;
+                    if what == "Parent" && at.is_some_and(|i| i < rooms.len()) {
+                        return reply(h, &Variant::from(refs(vec![format!("/room/{}", at.unwrap())]).remove(0)));
+                    }
+                    if let Some(room) = p.strip_prefix("/room/") {
+                        return match what.as_str() {
+                            "Parent" => reply(h, &Variant::from(refs(vec!["/frame".into()]).remove(0))),
+                            "Name" => reply(h, &Variant::from(rooms[room.parse::<usize>().unwrap()])),
+                            _ => refuse(h),
+                        };
+                    }
                     if what == "Parent" && at.is_some() {
                         let frame = refs(vec![if wrap.is_some() { "/wrap".into() } else if floats { "/menu".into() } else if paged { "/page".into() } else { "/frame".into() }]).remove(0);
                         return reply(h, &Variant::from(frame));
@@ -6400,11 +6415,13 @@ pub(crate) mod tests {
                 ("GetRole", "/page") => reply(h, &PAGE),
                 ("GetRole", "/wrap") if desk.lock().unwrap().dialog => reply(h, &DIALOG),
                 ("GetRole", "/wrap") => reply(h, &FILLER),
+                ("GetRole", p) if p.starts_with("/room/") => reply(h, &FILLER),
                 ("GetRole", p) if p.starts_with("/in/") => reply(h, &PARAGRAPH),
                 ("GetAttributes", "/wrap") if wrap != Some(SILENT) => {
                     let about: std::collections::HashMap<&str, &str> = wrap.unwrap_or_default().iter().copied().collect();
                     reply(h, &about)
                 }
+                ("GetAttributes", p) if p.starts_with("/room/") => reply(h, &std::collections::HashMap::<&str, &str>::new()),
                 ("GetRole", "/under") => reply(h, &PARAGRAPH),
                 ("GetExtents", "/menu") => reply(h, &((100, 100, 300, 400),)),
                 ("GetRole", _) => reply(h, &one.map_or(23, |w| w.role)),
@@ -6801,6 +6818,142 @@ pub(crate) mod tests {
         /// How many pictures the model of [`finds_at`] was asked about.
         fn looks(model: &crate::model_cli::tests::FakeCli) -> usize {
             std::fs::read_to_string(Path::new(&model.bin).with_file_name("asked")).map_or(0, |n| n.trim().parse().unwrap())
+        }
+
+        const DOUBT: &str = "more than one thing on this window has that name";
+
+        /// Two of the same name in the rows 0 and 2, with another one between them.
+        fn two_alike() -> Desk {
+            Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Cancelar", BUTTON, ""), widget("Próximo", BUTTON, "")])
+        }
+
+        /// Asks for `target` with the words `asked`, while the eyes point at the row `seen`. Gives back what failed and
+        /// the row that was clicked.
+        async fn clicks(shared: &Arc<Mutex<SharedState>>, desk: &Shared, asked: &str, target: &Value, seen: i32) -> (Option<String>, Option<usize>) {
+            let found = json!({ "type": "result", "result": json!({ "found": true, "x": 150, "y": 115 + 40 * seen }).to_string() });
+            // One model for all of a test, whose worker may be ready from the time before: what it finds is in a file.
+            let place = std::env::temp_dir().join(format!("lume-alike-{}", std::process::id()));
+            std::fs::write(&place, format!("{found}\n")).unwrap();
+            if shared.lock().await.config.claude_bin.as_ref().is_none_or(|bin| !bin.contains("alike")) {
+                std::mem::forget(finds_at(shared, "alike-first", &[0]).await);
+                let model = crate::model_cli::tests::FakeCli::saying("alike", &format!("while read -r l; do cat '{}'\ndone", place.display()));
+                shared.lock().await.config.claude_bin = Some(model.bin.clone());
+                std::mem::forget(model);
+            }
+            {
+                let mut st = shared.lock().await;
+                (st.turn_guard, st.asked) = (TurnGuard::default(), asked.into());
+            }
+            later(shared).await;
+            {
+                let mut desk = desk.lock().unwrap();
+                desk.acted.clear();
+                desk.focus = None;
+            }
+            let error = run(shared, std::slice::from_ref(target)).await.error;
+            let desk = desk.lock().unwrap();
+            assert_eq!(desk.acted.is_empty(), desk.focus.is_none(), "{:?}", desk.acted);
+            (error, desk.focus)
+        }
+
+        /// Nobody but the user says which one: not the eyes, and not how the model describes it.
+        #[test]
+        fn of_two_with_one_name_none_is_clicked_until_the_user_tells() {
+            on("of_two_with_one_name_none_is_clicked_until_the_user_tells", two_alike(), async |shared, desk| {
+                for asked in ["clica em Próximo", "clica no botão Próximo da janela", "não clica no Próximo de baixo", "clica nos dois Próximo", "primeiro clica em Próximo", "vai no final da página e clica em Próximo", ""] {
+                    for target in ["Próximo", "o botão Próximo de baixo", "the second Próximo"] {
+                        for seen in [0, 2] {
+                            let (error, row) = clicks(&shared, &desk, asked, &json!({ "type": "click", "target": target }), seen).await;
+                            assert!(error.as_ref().is_some_and(|error| error.contains(DOUBT)), "{asked:?} {target:?} {seen}: {error:?}");
+                            assert_eq!(row, None, "{asked:?} {target:?} {seen}");
+                        }
+                    }
+                }
+                // the one that has its name alone is clicked as ever
+                assert_eq!(clicks(&shared, &desk, "clica em Cancelar", &json!({ "type": "click", "target": "Cancelar" }), 0).await, (None, Some(1)));
+            });
+        }
+
+        /// The model was told that it is in doubt, and picks one by its number or by its place.
+        #[test]
+        fn after_the_doubt_no_other_way_leads_to_one_of_the_two() {
+            on("after_the_doubt_no_other_way_leads_to_one_of_the_two", two_alike(), async |shared, desk| {
+                let (error, _) = clicks(&shared, &desk, "clica em Próximo", &json!({ "type": "click", "target": "Próximo" }), 2).await;
+                assert!(error.unwrap().contains(DOUBT));
+                let id = scene_now(&shared).await.elements.iter().rfind(|e| e.name == "Próximo").unwrap().id;
+                for step in [json!({ "type": "click", "element": id }), click_at(2)] {
+                    later(&shared).await;
+                    let error = run_at(&shared, std::slice::from_ref(&step)).await.error;
+                    assert!(error.as_ref().is_some_and(|error| error.contains(DOUBT)), "{step} {error:?}");
+                    assert!(desk.lock().unwrap().acted.is_empty(), "{step}");
+                }
+                // what the user says next tells
+                shared.lock().await.asked = "o de baixo".into();
+                later(&shared).await;
+                assert_eq!(run(&shared, &[json!({ "type": "click", "element": id })]).await.error, None);
+                assert_eq!(desk.lock().unwrap().focus, Some(2));
+            });
+        }
+
+        /// By where it is. The eyes have to come to the same one.
+        #[test]
+        fn the_user_tells_which_of_the_two_by_its_place() {
+            on("the_user_tells_which_of_the_two_by_its_place", two_alike(), async |shared, desk| {
+                let click = json!({ "type": "click", "target": "Próximo" });
+                for (asked, meant) in [
+                    ("clica no Próximo de baixo", 2),
+                    ("clica no segundo Próximo", 2),
+                    ("clica no último Próximo e me avisa", 2),
+                    ("o de baixo", 2),
+                    ("clica no Próximo, o de cima", 0),
+                    ("clica no primeiro Próximo", 0),
+                ] {
+                    assert_eq!(clicks(&shared, &desk, asked, &click, meant).await, (None, Some(meant as usize)), "{asked}");
+                    for elsewhere in [2 - meant, 1, 5] {
+                        let (error, row) = clicks(&shared, &desk, asked, &click, elsewhere).await;
+                        assert!(error.as_ref().is_some_and(|error| error.contains(DOUBT)), "{asked} {elsewhere}: {error:?}");
+                        assert_eq!(row, None, "{asked} {elsewhere}");
+                    }
+                }
+                // a colour only the eyes can tell, and they still have to come to one of the two
+                assert_eq!(clicks(&shared, &desk, "clica no Próximo verde", &click, 2).await, (None, Some(2)));
+                assert_eq!(clicks(&shared, &desk, "clica no Próximo verde", &click, 1).await.1, None);
+            });
+        }
+
+        /// By what stands around it, and only around it.
+        #[test]
+        fn the_user_tells_which_of_the_two_by_what_is_around_it() {
+            let mut desk = two_alike();
+            desk.rooms = &["Dados da conta", "Aviso", "Imprimir a conta"];
+            on("the_user_tells_which_of_the_two_by_what_is_around_it", desk, async |shared, desk| {
+                let click = json!({ "type": "click", "target": "Próximo" });
+                for (asked, meant) in [("clica no Próximo da janela de impressão", 2), ("clica no Próximo dos dados", 0)] {
+                    assert_eq!(clicks(&shared, &desk, asked, &click, meant).await, (None, Some(meant as usize)), "{asked}");
+                    let (error, row) = clicks(&shared, &desk, asked, &click, 2 - meant).await;
+                    assert!(error.as_ref().is_some_and(|error| error.contains(DOUBT)) && row.is_none(), "{asked}: {error:?}");
+                }
+                for asked in ["clica no Próximo da conta", "clica no Próximo do aviso", "preenche os dados e clica em Próximo"] {
+                    let (error, row) = clicks(&shared, &desk, asked, &click, 2).await;
+                    assert!(error.as_ref().is_some_and(|error| error.contains(DOUBT)) && row.is_none(), "{asked}: {error:?}");
+                }
+            });
+        }
+
+        /// The eyes find what was asked for, and the app says that another thing is on top of it there.
+        #[test]
+        fn what_is_on_top_is_not_clicked_for_what_is_under_it() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Fechar aviso", BUTTON, "")]);
+            desk.rows = vec![0, 0];
+            on("what_is_on_top_is_not_clicked_for_what_is_under_it", desk, async |shared, desk| {
+                for target in ["Próximo", "o botão Próximo"] {
+                    let (error, row) = clicks(&shared, &desk, "clica em Próximo", &json!({ "type": "click", "target": target }), 0).await;
+                    assert!(error.as_ref().is_some_and(|error| error.starts_with("\"Próximo\" is covered by \"")), "{target}: {error:?}");
+                    assert_eq!(row, None, "{target}");
+                }
+                // and the one on top is there for who wants that one
+                assert_eq!(clicks(&shared, &desk, "fecha o aviso", &json!({ "type": "click", "target": "o x do aviso" }), 0).await, (None, Some(1)));
+            });
         }
 
         /// The model gives the number that it read, and the menu was scrolled or filled in while it thought.
