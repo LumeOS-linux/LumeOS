@@ -942,16 +942,14 @@ impl App {
         use iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         use lume_ui::symbol::{sym, symbol};
         let p = self.ctx.look.palette;
-        // What is written on the bar; the bar and the page make their own.
-        let ink = self.ctx.look.on_glass().palette;
         let t = lume_ui::tokens::now();
         let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
-            let color = if on { ink.fg } else { ink.off(ink.fg, t.control.disabled) };
+            let color = if on { p.fg } else { p.off(p.fg, t.control.disabled) };
             let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(NAV_BTN);
             if !on {
                 return glyph.into();
             }
-            widget::mouse_area(widgets::hover_bg(glyph, ink.control.fill_2, t.control.radius_small))
+            widget::mouse_area(widgets::hover_bg(glyph, p.control.fill_2, t.control.radius_small))
                 .interaction(iced::mouse::Interaction::Pointer)
                 .on_press(message)
                 .into()
@@ -967,14 +965,14 @@ impl App {
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(color))
         };
-        let here = name(self.section, if self.frame_lights().active { ink.fg } else { ink.fg_subtle }, true);
+        let here = name(self.section, if self.frame_lights().active { p.fg } else { p.fg_subtle }, true);
         let title: Vec<Element<'_, Message>> = match self.section.parent() {
             Some(parent) => vec![
-                widget::mouse_area(name(parent, ink.fg_subtle, false))
+                widget::mouse_area(name(parent, p.fg_subtle, false))
                     .interaction(iced::mouse::Interaction::Pointer)
                     .on_press(Message::Select(parent))
                     .into(),
-                symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(ink.fg_subtle)).into(),
+                symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(p.fg_subtle)).into(),
                 here.into(),
             ],
             None => vec![here.into()],
