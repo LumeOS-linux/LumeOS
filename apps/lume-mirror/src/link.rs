@@ -521,6 +521,56 @@ mod tests {
         }
     }
 
+    /// With a phone, or an emulator, that `lumed` reaches and no cable to it.
+    /// `LUME_PROOF_DEVICE` is its id in Lume Connect; `LUME_PROOF_OUT`, where to
+    /// leave what came, as it came. Without that one, it is to be refused.
+    #[test]
+    #[ignore = "needs a phone on Lume Connect"]
+    fn the_picture_comes_without_a_cable() {
+        use crate::phone::{Pick, Wanted, find};
+        let id = std::env::var("LUME_PROOF_DEVICE").expect("LUME_PROOF_DEVICE");
+        let found = find(&Wanted::Device(id.clone()), &Pick::Usual);
+        let Some(out) = std::env::var_os("LUME_PROOF_OUT") else {
+            assert_eq!(found, Err(Trouble::NoKey));
+            println!("REFUSED");
+            return;
+        };
+        let phone = found.unwrap();
+        assert_eq!(phone.way, Way::Connect(id));
+        let since = Instant::now();
+        let Link { mut video, control: _control, hangup } =
+            connect(&phone, Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY }).unwrap();
+        println!("CONNECTED after {} ms", since.elapsed().as_millis());
+        // Nothing may wait for ever.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            drop(hangup);
+        });
+        let (mut all, mut pictures, mut keys, mut size) = (Vec::new(), 0, 0, None);
+        while pictures < 30 {
+            match video.next() {
+                Ok(Seen::Size(width, height)) => size = Some((width, height)),
+                Ok(Seen::Config(data)) => all.extend(data),
+                Ok(Seen::Picture { key, data }) => {
+                    if pictures == 0 {
+                        println!("FIRST after {} ms", since.elapsed().as_millis());
+                    }
+                    pictures += 1;
+                    keys += u32::from(key);
+                    all.extend(data);
+                }
+                Ok(other) => println!("{other:?}"),
+                Err(e) => {
+                    println!("over: {e}");
+                    break;
+                }
+            }
+        }
+        println!("PICTURES {pictures}, of them whole {keys}, {size:?}, {} bytes", all.len());
+        std::fs::write(out, all).unwrap();
+        assert!(keys > 0 && size.is_some());
+    }
+
     #[test]
     fn only_our_own_server_is_run() {
         use std::os::unix::fs::{PermissionsExt, symlink};
