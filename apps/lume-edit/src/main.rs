@@ -35,6 +35,8 @@ mod popup;
 mod portal;
 mod recent;
 mod find;
+#[cfg(test)]
+mod keyboard_tests;
 mod lines;
 mod session;
 mod sidebar;
@@ -862,6 +864,34 @@ fn undrafted_notice(kind: std::io::ErrorKind) -> String {
     format!("What you type isn’t kept if the app stops, until you save: {}.", why_not(&kind.into()))
 }
 
+/// What the app is told of `event` in the window `window_id`, past what the widgets do with it.
+fn heard(event: Event, status: event::Status, window_id: window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
+            Some(Message::Key(modifiers, key))
+        }
+        // The find bar's fields keep all that is typed in them.
+        Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
+            Some(Message::FieldKey(modifiers, key))
+        }
+        Event::Window(window::Event::CloseRequested) => {
+            Some(Message::Close(close::Msg::WindowClose(window_id)))
+        }
+        Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
+            Some(Message::Find(find::Message::Modifiers(modifiers)))
+        }
+        Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+            Some(Message::WindowWidth(window_id, size.width))
+        }
+        Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
+            event::wayland::PopupEvent::Done,
+            _,
+            id,
+        ))) => Some(Message::PopupDone(id)),
+        _ => None,
+    }
+}
+
 /// What to say when quitting would lose what is not saved.
 fn unkept_notice(kind: std::io::ErrorKind, saving: bool) -> String {
     use std::io::ErrorKind;
@@ -1188,30 +1218,7 @@ impl Application for App {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            event::listen_with(|event, status, window_id| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
-                    Some(Message::Key(modifiers, key))
-                }
-                // The find bar's fields keep all that is typed in them.
-                Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
-                    Some(Message::FieldKey(modifiers, key))
-                }
-                Event::Window(window::Event::CloseRequested) => {
-                    Some(Message::Close(close::Msg::WindowClose(window_id)))
-                }
-                Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
-                    Some(Message::Find(find::Message::Modifiers(modifiers)))
-                }
-                Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
-                    Some(Message::WindowWidth(window_id, size.width))
-                }
-                Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
-                    event::wayland::PopupEvent::Done,
-                    _,
-                    id,
-                ))) => Some(Message::PopupDone(id)),
-                _ => None,
-            }),
+            event::listen_with(heard),
             watch::subscription().map(Message::Watch),
             lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette), Box::new(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),

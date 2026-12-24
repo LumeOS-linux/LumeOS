@@ -152,6 +152,11 @@ impl Find {
         self.mode != Mode::Closed
     }
 
+    #[cfg(test)]
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
     /// Whether what is open is the search, and not where to go to a line.
     pub fn is_find_open(&self) -> bool {
         matches!(self.mode, Mode::Find | Mode::Replace)
