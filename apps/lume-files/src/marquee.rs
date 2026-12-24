@@ -1257,7 +1257,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let whole = if self.melt > 0.0 { (state.scroll.effective_y(self.scope, self.scroll_y) / self.melt).clamp(0.0, 1.0) } else { 0.0 };
         if whole > 0.0 {
             let veil = Rectangle { y: bounds.y + self.sticky_top, height: self.melt, ..bounds };
-            let at = |a: f32| Color { a: bg.a * whole * a, ..bg };
+            let at = |a: f32| bg.scale_alpha(whole * a);
             // Eased at both ends: no edge of its own.
             let grad = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
                 cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)).add_stop(0.0, at(1.0)),
