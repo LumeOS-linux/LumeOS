@@ -273,6 +273,8 @@ pub(crate) struct SharedState {
     pub(crate) menu_came: Option<Instant>,
     /// The turn that runs, as lume-comp knows it. `None` with a lume-comp of before `dive_turn`.
     comp_turn: Option<CompTurn>,
+    /// When the user last pressed Stop. What they asked for up to then does not begin, whichever of the two is read first.
+    stop_pressed: Option<Accepted>,
     /// When the request of the turn that runs was taken.
     accepted: Option<Accepted>,
     /// Nothing goes out without a turn that lume-comp listens for. Always so, but for the tests that say nothing of Esc.
@@ -426,6 +428,7 @@ impl SharedState {
             looked_under: None,
             lease_before_turn: 0,
             comp_turn: None,
+            stop_pressed: None,
             accepted: None,
             needs_a_turn: NEEDS_A_TURN && !cfg!(test),
             menu_came: None,
@@ -1083,6 +1086,11 @@ impl SharedState {
     /// Whether a task started under `epoch` may still act: nothing stopped it and the mode is Act.
     pub(crate) fn may_act(&self, epoch: u64) -> bool {
         self.mode() == DiveMode::Act && self.halt.load(Ordering::Acquire) == epoch
+    }
+
+    /// Whether the user pressed Stop at that moment or later.
+    fn was_stopped_after(&self, asked: Accepted) -> bool {
+        self.stop_pressed.is_some_and(|pressed| asked <= pressed)
     }
 
     /// Whether window actions and the reflexes that focus or open apps may run: Act mode, and the
@@ -2373,6 +2381,11 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             continue;
         }
         let asked = Arc::new(Asked::new(at, stops, Beside::of(trimmed)));
+        // A prompt says so itself, on the HUD.
+        if outside && takes_controls(&req) && shared.lock().await.was_stopped_after(asked.at) {
+            send_reply(&mut write_half, &DaemonReply::err(STOPPED)).await?;
+            continue;
+        }
 
         if matches!(req, ClientRequest::Subscribe) {
             let hud = peer == Peer::Hud;
@@ -2741,9 +2754,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::Stop => {
             let mut st = shared.lock().await;
-            if crate::accept::request().and_then(|asked| asked.beside.of_turn).is_some_and(|turn| turn != st.turns) {
+            let asked = crate::accept::request();
+            match asked.as_ref().and_then(|asked| asked.beside.of_turn) {
                 // Of a turn that another one took the place of.
-                return DaemonReply::ok_status(st.status.clone());
+                Some(turn) if turn != st.turns => return DaemonReply::ok_status(st.status.clone()),
+                // That one again, and nothing that was asked for since.
+                Some(_) => {}
+                None => st.stop_pressed = st.stop_pressed.max(Some(asked.map_or_else(Accepted::now, |asked| asked.at))),
             }
             st.stopped_by = Some(ASKED);
             st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(ASKED.into()));
@@ -3859,8 +3876,8 @@ pub(crate) async fn start_prompt_turn(
             None if st.needs_a_turn => return DaemonReply::err(crate::accept::NOT_HEARD),
             None => Accepted::now(),
         };
-        if asked.as_ref().is_some_and(|asked| asked.stops != st.stops) {
-            // Stopped while it waited, and maybe another one began since: that one is not touched.
+        if asked.as_ref().is_some_and(|asked| asked.stops != st.stops || st.was_stopped_after(asked.at)) {
+            // Stopped while it waited or was on its way, and maybe another one began since: that one is not touched.
             trace::emit("prompt.stopped", json!({ "another": st.turn_open }));
             if !st.turn_open {
                 let why = st.stopped_by.take().map_or_else(|| not_done(STOPPED, None), String::from);

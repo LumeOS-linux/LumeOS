@@ -148,6 +148,8 @@ async fn only_what_went_out_is_listened_after_and_no_program_ends_it() {
         assert_eq!(until().await, first, "{req:?}");
     }
     assert!(turns(&seen).1.is_empty());
+    // what is asked for in the same moment as the stop would be stopped too
+    tokio::time::sleep(Duration::from_millis(5)).await;
     // each thing that acts
     for act in [
         ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWindow { id: "1".into() } },

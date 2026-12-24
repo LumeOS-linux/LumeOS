@@ -795,7 +795,9 @@ impl DiveApp {
     /// Asks the daemon to end the prompt `written` tells of, or only what runs in `turn`.
     fn ends(&self, written: Option<watch::Receiver<bool>>, asks: Vec<ClientRequest>, turn: Option<u64>) -> Task<Msg> {
         let daemon = self.daemon.clone();
-        cosmic::task::future(async move { Msg::RequestResult(wire::end(&daemon, written, asks, turn).await) })
+        // Pressed now, however long it waits for the prompt.
+        let beside = Beside { asked_ms: Some(lume_dive_core::clock::now_ms()), of_turn: turn };
+        cosmic::task::future(async move { Msg::RequestResult(wire::end(&daemon, written, asks, beside).await) })
     }
 
     /// How to stop it. Esc twice reaches only what may act: lume-comp follows no turn that only looks.
@@ -1530,8 +1532,9 @@ impl Application for DiveApp {
                 self.settings_open = false;
                 self.drag = None;
                 let (daemon, written) = (self.daemon.clone(), self.lets_go());
+                let beside = Beside { asked_ms: Some(lume_dive_core::clock::now_ms()), of_turn: None };
                 return cosmic::task::future(async move {
-                    let _ = wire::end(&daemon, written, vec![ClientRequest::VoiceStop, ClientRequest::Stop], None).await;
+                    let _ = wire::end(&daemon, written, vec![ClientRequest::VoiceStop, ClientRequest::Stop], beside).await;
                     if let Err(refused) = session::reach() {
                         return Msg::RequestResult(Err(refused));
                     }
@@ -2662,10 +2665,12 @@ mod tests {
             let prompt = tokio::spawn(carried_out(prompt));
             let (first, beside, waits) = next().await;
             assert!(matches!(first, ClientRequest::Prompt { .. }), "{name}: {first:?}");
-            assert!(beside.asked_ms.is_some_and(|ms| ms <= lume_dive_core::clock::now_ms()), "{name}: when the user asked goes along");
+            let asked_ms = beside.asked_ms.expect("when the user asked goes along");
+            assert!(asked_ms <= lume_dive_core::clock::now_ms(), "{name}");
             for ask in asks {
                 let (said, beside, _) = next().await;
                 assert_eq!((said, beside.of_turn), (ask, None), "{name}");
+                assert!(beside.asked_ms.is_some_and(|ms| ms >= asked_ms), "{name}: when it was pressed goes along");
             }
             press.await.unwrap();
             // the daemon read the stop first, and the prompt began all the same: it is told again

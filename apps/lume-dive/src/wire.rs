@@ -45,14 +45,15 @@ pub(crate) async fn ask(sock: &Path, req: &ClientRequest, beside: Beside, writte
 }
 
 /// Sends what ends a prompt, one after the other, and only once that prompt was written or will not be: each goes by a
-/// connection of its own, and a stop that is read before the prompt stops nothing. With `turn` they are for that turn alone.
-pub(crate) async fn end(sock: &Path, prompt: Option<watch::Receiver<bool>>, asks: Vec<ClientRequest>, turn: Option<u64>) -> Result<(), String> {
+/// connection of its own, and a stop that is read before the prompt stops nothing. `beside` says when the button was pressed, or
+/// for which turn alone they are.
+pub(crate) async fn end(sock: &Path, prompt: Option<watch::Receiver<bool>>, asks: Vec<ClientRequest>, beside: Beside) -> Result<(), String> {
     if let Some(mut prompt) = prompt {
         let _ = tokio::time::timeout(WRITTEN_WITHIN, prompt.wait_for(|written| *written)).await;
     }
     let mut said = Ok(());
     for ask in asks {
-        said = said.and(write(sock, &ask, Beside { asked_ms: None, of_turn: turn }).await.map(drop));
+        said = said.and(write(sock, &ask, beside).await.map(drop));
     }
     said
 }
@@ -110,18 +111,18 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let (written, was) = watch::channel(false);
         let there = sock.clone();
-        let stop = tokio::spawn(async move { end(&there, Some(was), vec![ClientRequest::Stop], Some(9)).await });
+        let stop = tokio::spawn(async move { end(&there, Some(was), vec![ClientRequest::Stop], Beside { asked_ms: Some(5), of_turn: Some(9) }).await });
         assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "it waits");
         written.send_replace(true);
         let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("then it goes").unwrap();
         let line = BufReader::new(stream).lines().next_line().await.unwrap().unwrap();
-        assert!(line.contains("\"op\":\"stop\"") && line.contains("\"of_turn\":9"), "{line}");
+        assert!(line.contains("\"op\":\"stop\"") && line.contains("\"of_turn\":9") && line.contains("\"asked_ms\":5"), "{line}");
         assert_eq!(stop.await.unwrap(), Ok(()));
         // a prompt that will never be written keeps nobody waiting
         let (written, was) = watch::channel(false);
         drop(written);
         let began = std::time::Instant::now();
-        assert_eq!(end(&sock, Some(was), vec![ClientRequest::Stop], None).await, Ok(()));
+        assert_eq!(end(&sock, Some(was), vec![ClientRequest::Stop], Beside::default()).await, Ok(()));
         assert!(began.elapsed() < WRITTEN_WITHIN);
         let _ = std::fs::remove_file(&sock);
     }

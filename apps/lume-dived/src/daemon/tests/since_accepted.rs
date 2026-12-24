@@ -180,6 +180,8 @@ async fn a_stopped_request_takes_the_place_of_nobody() {
     let (at, stops) = (Accepted::now(), shared.lock().await.stops);
     assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
     assert_ne!(shared.lock().await.stops, stops);
+    // what is asked for in the same moment as the stop would be stopped too
+    tokio::time::sleep(Duration::from_millis(5)).await;
     let first = begins(&shared).await;
     let mut events = shared.lock().await.events_tx.subscribe();
     let late = asked(at, stops, Beside::default());
@@ -207,5 +209,44 @@ async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
         let said: DaemonReply = serde_json::from_str(&answer(&mut lines).await).unwrap();
         assert!(said.ok);
         assert_eq!(shared.lock().await.active_cancel.is_some(), goes_on, "{of_turn}");
+    }
+}
+
+/// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.
+#[tokio::test]
+async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {
+    let (shared, seen, _) = strict("turn-since-stop-first").await;
+    let ask = async |beside: Beside, req: ClientRequest| {
+        let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+        write.write_all((beside.line(&req).unwrap() + "\n").as_bytes()).await.unwrap();
+        serde_json::from_str::<DaemonReply>(&answer(&mut lines).await).unwrap()
+    };
+    let when = |ms| Beside { asked_ms: Some(ms), of_turn: None };
+    let scrolls = || a_prompt("rola pra baixo");
+    // This one is there already, and is gone to. One that is not would start, which no test does: there only the hold is seen.
+    let opens = || a_prompt("abre o firefox");
+    let pressed = Accepted::now().ms() - 100;
+    assert!(ask(when(pressed), ClientRequest::Stop).await.ok);
+    // the last one in the very same moment
+    for (name, prompt, ms) in [("scroll", scrolls(), pressed - 50), ("open", opens(), pressed - 50), ("launch", a_prompt("abre a calculadora"), pressed - 50), ("tie", scrolls(), pressed)] {
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let said = ask(when(ms), prompt).await;
+        assert!(said.ok && said.turn.is_none(), "{name}: {:?}", said.error);
+        assert!(!finished(&mut events).await.0, "{name}: the window says that it did not go on");
+    }
+    assert_eq!(ask(when(pressed - 50), focus_on("1")).await.error.as_deref(), Some(STOPPED));
+    assert!(carried_out(&seen).is_empty() && turns(&seen).is_empty(), "{:?}", seen.lock().unwrap());
+    // one that comes late and was pressed earlier takes nothing back, and one that is repeated for a turn says nothing of the next
+    assert!(ask(when(pressed - 80), ClientRequest::Stop).await.ok);
+    let turn = shared.lock().await.turns;
+    assert!(ask(Beside { asked_ms: None, of_turn: Some(turn) }, ClientRequest::Stop).await.ok);
+    assert_eq!(shared.lock().await.stop_pressed.map(Accepted::ms), Some(pressed));
+    // what the user asks for after it goes on
+    for (name, prompt) in [("scroll", scrolls()), ("open", opens())] {
+        let before = carried_out(&seen).len();
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(ask(when(pressed + 1), prompt).await.turn.is_some(), "{name}");
+        let (ok, summary) = finished(&mut events).await;
+        assert!(ok && carried_out(&seen).len() > before, "{name}: {summary}");
     }
 }

@@ -31,7 +31,7 @@ async fn the_stop_button_ends_a_prompt_that_waits_for_the_dive_to_wake_up() {
         waits_to_wake(&shared).await;
         if pressed {
             let stops = shared.lock().await.stops;
-            assert_eq!(wire::end(&ours, Some(written), vec![ClientRequest::Stop], None).await, Ok(()));
+            assert_eq!(wire::end(&ours, Some(written), vec![ClientRequest::Stop], Beside::default()).await, Ok(()));
             let heard = async {
                 while shared.lock().await.stops == stops {
                     tokio::time::sleep(Duration::from_millis(2)).await;
