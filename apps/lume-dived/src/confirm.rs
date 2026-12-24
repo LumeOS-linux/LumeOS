@@ -979,17 +979,19 @@ fn which(st: &SharedState, window: &WmWindow) -> Option<Which> {
     let front = crate::daemon::in_front(wm).map(|w| w.id.clone()).or_else(|| st.confirm.inner().front.clone());
     let place = match front {
         _ if window.minimized => Some(Place::Minimized),
-        Some(front) if front == window.id => Some(Place::Front),
+        // Before the front: on an empty desktop nobody is there, and the last one that was is on the desktop they left.
         _ if is_elsewhere(wm, window) => Some(Place::Elsewhere),
+        Some(front) if front == window.id => Some(Place::Front),
         Some(_) => Some(Place::Behind),
         None => None,
     };
     Some(Which { program: short_name(&window.app_id), private, place })
 }
 
-/// Whether `window` is on a desktop that no screen shows. Not when the compositor does not tell.
+/// Whether `window` is on a desktop that its screen does not show. Not when the compositor does not tell. Each screen
+/// counts its desktops from 1, so the number alone says nothing.
 fn is_elsewhere(wm: &WmState, window: &WmWindow) -> bool {
-    let mut shown = wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).peekable();
+    let mut shown = wm.workspaces.iter().filter(|ws| ws.active && ws.output == window.output).map(|ws| ws.id).peekable();
     window.workspace_id > 0 && shown.peek().is_some() && shown.all(|id| id != window.workspace_id)
 }
 
@@ -2138,8 +2140,8 @@ pub(crate) mod tests {
         untitled(&room, ["org.example.Reader", "org.example.Editor", "org.example.Reader"]).await;
         for (id, line) in [
             ("1", "Fecho a janela sem título de «Reader», a que está na frente?"),
-            ("2", "Fecho a janela sem título de «Editor», a que está atrás?"),
-            ("3", "Fecho a janela sem título de «Reader», a que está atrás?"),
+            ("2", "Fecho a janela sem título de «Editor», a que não está na frente?"),
+            ("3", "Fecho a janela sem título de «Reader», a que não está na frente?"),
         ] {
             let user = async {
                 let (ask, answer) = room.asked().await;
@@ -2158,7 +2160,7 @@ pub(crate) mod tests {
         shared.lock().await.wm_state.windows[2].title = "Notícias".into();
         let user = async {
             let (ask, answer) = room.asked().await;
-            assert_eq!(ask.line(), "Fecho a janela sem título de «Reader», a que está atrás?");
+            assert_eq!(ask.line(), "Fecho a janela sem título de «Reader», a que não está na frente?");
             answer.send(true).unwrap();
         };
         let (done, ()) = tokio::join!(window_action(&shared, close("2"), false), user);
@@ -2177,9 +2179,9 @@ pub(crate) mod tests {
         }
         for (id, desktop, line) in [
             ("1", 1, "Fecho a janela «Contas» de «Reader», a que está na frente?"),
-            ("2", 1, "Fecho a janela «Contas» de «Reader», a que está atrás?"),
+            ("2", 1, "Fecho a janela «Contas» de «Reader», a que não está na frente?"),
             ("2", 2, "Fecho a janela «Contas» de «Reader», a que está em outra área de trabalho?"),
-            ("3", 1, "Fecho a janela «Contas» de «Editor», a que está atrás?"),
+            ("3", 1, "Fecho a janela «Contas» de «Editor», a que não está na frente?"),
         ] {
             shared.lock().await.wm_state.windows[1].workspace_id = desktop;
             let user = async {
@@ -2196,6 +2198,41 @@ pub(crate) mod tests {
         let st = shared.lock().await;
         let asks = closing(&st, &WmAction::CloseWindow { id: "3".into() }, false).unwrap().unwrap();
         assert_eq!(line(&asks), "Fecho a janela «Notas»?");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_no_screen_shows_is_said_to_be_on_another_desktop() {
+        let mut room = room("close-desktops").await;
+        let shared = Arc::clone(&room.shared);
+        // the screen on the left shows its desktop 2, and the one on the right its desktop 1
+        let desktop = |output: &str, id, active| lume_wm::WmWorkspace { id, output: output.into(), active, ..Default::default() };
+        let two = vec![desktop("DP-1", 1, false), desktop("DP-1", 2, true), desktop("DP-2", 1, true)];
+        const ELSEWHERE: &str = "Fecho a janela sem título de «Editor», a que está em outra área de trabalho?";
+        for (name, (output, id), desktops, front, line) in [
+            ("hidden on the left", ("DP-1", 1), two.clone(), Some("1"), ELSEWHERE),
+            ("shown on the right", ("DP-2", 1), two, Some("1"), "Fecho a janela sem título de «Editor», a que não está na frente?"),
+            // it was the last one in front, and the desktop that they went to has no window
+            ("left for an empty desktop", ("DP-1", 1), vec![desktop("DP-1", 1, false), desktop("DP-1", 2, true)], None, ELSEWHERE),
+        ] {
+            untitled(&room, ["org.example.Reader", "org.example.Editor", "org.example.Viewer"]).await;
+            brings_to_the_front(&shared, "2").await;
+            refresh_windows(&shared).await;
+            {
+                let mut st = shared.lock().await;
+                st.wm_state.workspaces = desktops;
+                st.wm_state.windows.iter_mut().for_each(|w| (w.output, w.workspace_id, w.focused) = ("DP-1".into(), 2, Some(w.id.as_str()) == front));
+                st.wm_state.focused_window = front.map(Into::into);
+                (st.wm_state.windows[1].output, st.wm_state.windows[1].workspace_id) = (output.into(), id);
+            }
+            let user = async {
+                let (ask, answer) = room.asked().await;
+                assert_eq!(ask.line(), line, "{name}");
+                answer.send(false).unwrap();
+            };
+            let (done, ()) = tokio::join!(window_action(&shared, WmAction::CloseWindow { id: "2".into() }, false), user);
+            assert_eq!(done, Err(SAID_NO.into()), "{name}");
+            shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// The refusal says to bring the right one to the front, and that has to be enough: with a title or without one, and
@@ -2235,7 +2272,7 @@ pub(crate) mod tests {
         let shared = Arc::clone(&room.shared);
         let close = || window_action(&shared, WmAction::CloseWindow { id: "1".into() }, false);
         const FRONT: &str = "Fecho a janela sem título de «Reader», a que está na frente?";
-        const BEHIND: &str = "Fecho a janela sem título de «Reader», a que está atrás?";
+        const BEHIND: &str = "Fecho a janela sem título de «Reader», a que não está na frente?";
         for go in [false, true] {
             untitled(&room, ["org.example.Reader", "org.example.Editor", "org.example.Viewer"]).await;
             let user = async {
@@ -2313,7 +2350,7 @@ pub(crate) mod tests {
         assert!(line(&keys).starts_with("Aperto Ctrl+W e fecho «*ata.md»? O que não foi salvo se perde."), "{}", line(&keys));
         let which = Some(Which { program: "KeePassXC".into(), private: true, place: Some(Place::Behind) });
         let hidden = Subject { private: true, which, keys: None, role: "window".into(), ..keys.clone() };
-        assert!(line(&hidden).starts_with("Fecho a janela privada de «KeePassXC», a que está atrás? O que não foi salvo se perde."), "{}", line(&hidden));
+        assert!(line(&hidden).starts_with("Fecho a janela privada de «KeePassXC», a que não está na frente? O que não foi salvo se perde."), "{}", line(&hidden));
         assert!(!line(&Subject { title: "ata.md".into(), ..keys }).contains("se perde"));
         // the button that throws it away, and no button of another box
         for (kind, near, name, told) in [

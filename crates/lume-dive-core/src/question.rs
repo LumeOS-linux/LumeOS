@@ -79,6 +79,7 @@ pub struct Deal {
 #[serde(rename_all = "snake_case")]
 pub enum Place {
     Front,
+    /// Without the focus. It may be in full view beside the one that has it, so it is not called behind.
     Behind,
     Minimized,
     /// On a desktop that is not shown now.
@@ -264,7 +265,7 @@ pub mod pt {
         format!("{act}{near}?{already}{loses}{unseen}{site}")
     }
 
-    /// "sem título de «Firefox», a que está atrás", or "«Contas» de «Firefox», …". Never that it is in front when it is not.
+    /// "sem título de «Firefox», a que não está na frente", or "«Contas» de «Firefox», …". Never that it is in front when it is not.
     fn which(what: &str, window: &Which) -> String {
         let kind = match window.private {
             true => "privada".into(),
@@ -275,7 +276,7 @@ pub mod pt {
         let of = if program.is_empty() { String::new() } else { format!(" de «{program}»") };
         let place = match window.place {
             Some(Place::Front) => ", a que está na frente",
-            Some(Place::Behind) => ", a que está atrás",
+            Some(Place::Behind) => ", a que não está na frente",
             Some(Place::Minimized) => ", a que está minimizada",
             Some(Place::Elsewhere) => ", a que está em outra área de trabalho",
             None => "",
@@ -431,9 +432,9 @@ mod tests {
         // one without a title is told by its program and by where it is
         for (program, private, place, line) in [
             ("Firefox", false, Some(Place::Front), "Fecho a janela sem título de «Firefox», a que está na frente?"),
-            ("Firefox", false, Some(Place::Behind), "Fecho a janela sem título de «Firefox», a que está atrás?"),
+            ("Firefox", false, Some(Place::Behind), "Fecho a janela sem título de «Firefox», a que não está na frente?"),
             ("KeePassXC", true, Some(Place::Minimized), "Fecho a janela privada de «KeePassXC», a que está minimizada?"),
-            ("a», a que está na frente", false, Some(Place::Behind), "Fecho a janela sem título de «a, a que está na frente», a que está atrás?"),
+            ("a», a que está na frente", false, Some(Place::Behind), "Fecho a janela sem título de «a, a que está na frente», a que não está na frente?"),
             ("", false, None, "Fecho a janela sem título?"),
         ] {
             let which = Some(Which { program: program.into(), private, place });
