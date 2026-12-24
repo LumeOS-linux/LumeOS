@@ -1,8 +1,9 @@
 //! Asked before the session ends, always: Log Out, Restart and Shut Down, in the System Menu and in
-//! the power menu. Nothing asks the windows to close first. When a program says that it couldn't
-//! save something ([`unsaved`]) the card says whose work would be lost. The card
-//! of the tray's quit (`trayquit`), in the middle of the screen; Cancel is the default, Enter and
-//! Escape press it. Super+Shift+E logs out at once, or opens this when something is unsaved.
+//! the power menu. Super+Shift+E is asked by the power menu itself, which it opens with Log Out
+//! chosen: from there it logs out at once, or opens this when something is unsaved. Nothing asks the
+//! windows to close first. When a program says that it couldn't save something ([`unsaved`]) the card
+//! says whose work would be lost. The card of the tray's quit (`trayquit`), in the middle of the
+//! screen; Cancel is the default, Enter and Escape press it.
 //!
 //! Confirmed, it asks the compositor to end the session ([`hypr::end_session`]), or logind for the
 //! others; a compositor that cannot (an older lume-comp) says why on the card, which stays open.
@@ -152,6 +153,11 @@ impl Way {
     }
 }
 
+/// Logs out from the power menu that Super+Shift+E opened: the card only if something is unsaved.
+pub(super) fn log_out_now(cx: &mut Cx<'_, '_>) {
+    cx.send(Message::Surfaces(Event::Ipc("leave".into(), "now".into())));
+}
+
 /// Asks to leave this way, from another surface, which closes.
 pub(super) fn leave(way: Way, cx: &mut Cx<'_, '_>) {
     let way = match way {
@@ -192,6 +198,10 @@ fn of<'a>(all: &'a [Unsaved], app: &str) -> Vec<&'a str> {
 pub enum Msg {
     /// Asked for from another surface or the socket.
     Leave(Way),
+    /// Log out, asked and answered elsewhere: the card opens only if something is unsaved.
+    Straightaway,
+    /// What is unsaved, before the session ends without the card.
+    Straight(Vec<Unsaved>),
     /// What is unsaved, before the card opens.
     First(Way, Vec<Unsaved>),
     /// And while it is open; without an answer the card says what it said.
@@ -281,6 +291,14 @@ impl Surface for LogOut {
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         match msg {
             Msg::Leave(way) => return cosmic::task::future(async move { Msg::First(way, read().await) }),
+            Msg::Straightaway => return cosmic::task::future(async { Msg::Straight(read().await) }),
+            Msg::Straight(unsaved) => {
+                // The card is there, for Restart maybe: it asks.
+                if !unsaved.is_empty() || self.open {
+                    return self.update(Msg::First(Way::LogOut, unsaved), cx);
+                }
+                return cosmic::task::future(async { Msg::Ended(hypr::end_session().await) });
+            }
             Msg::First(way, unsaved) => {
                 if self.first(way, unsaved, Instant::now()) {
                     cx.open();
@@ -320,6 +338,10 @@ impl Surface for LogOut {
                     Ok(()) => cx.close(),
                     Err(err) => {
                         log::warn!("log out: {err}");
+                        // Asked for without the card: it opens to say so.
+                        if !self.open && self.first(Way::LogOut, Vec::new(), Instant::now()) {
+                            cx.open();
+                        }
                         self.error = Some(err);
                     }
                 }
@@ -422,6 +444,7 @@ impl Surface for LogOut {
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
         match (verb, arg) {
             ("leave", "log-out") | ("open" | "toggle", "logout") => Some(Msg::Leave(Way::LogOut)),
+            ("leave", "now") => Some(Msg::Straightaway),
             ("leave", "restart") => Some(Msg::Leave(Way::Restart)),
             ("leave", "shut-down") => Some(Msg::Leave(Way::ShutDown)),
             _ => None,
