@@ -121,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_file: args
             .state_file
             .unwrap_or_else(|| rt.join("lume-devices.json")),
-        pair_keys: keys,
+        pair_keys: std::sync::Arc::new(pair_keys::PairKeys::open(keys)),
         headset_mac: args.headset_mac.filter(|s| !s.trim().is_empty()),
         enable_clipboard_watcher: true,
         came_online: std::sync::Arc::default(),
@@ -132,8 +132,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // signal: no adb server is started behind the user's back, and the signal
     // never kills lumed.
     let mut universal = lume_universal::Options::default();
-    // Without the cable it needs a key the relay does not have (`net.pair_key`). The pairing
-    // token is not one: the relay checks it, and could be this desktop to the phone.
+    // Without the cable only with a device that has its own key. The pairing token is not one:
+    // the relay checks it, and could be this desktop to the phone.
+    universal.net.keys = Some(cfg.pair_keys.clone());
     universal.net.lumed = cfg.socket_path.clone();
     universal.net.online = cfg.came_online.clone();
     if std::env::var("LUME_UNIVERSAL").as_deref() != Ok("0") {

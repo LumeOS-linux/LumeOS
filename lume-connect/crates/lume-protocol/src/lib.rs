@@ -506,6 +506,22 @@ pub enum LocalRequest {
         #[serde(default = "default_shell_timeout")]
         timeout_ms: u64,
     },
+    /// Agrees over the USB cable on the device's own key.
+    PairStart {
+        device: String,
+    },
+    PairStatus {
+        device: String,
+    },
+    /// Whether the codes of the two screens are the same; `code` is the one looked at.
+    PairAnswer {
+        device: String,
+        code: String,
+        same: bool,
+    },
+    PairCancel {
+        device: String,
+    },
     PhoneStatus {
         device: String,
     },

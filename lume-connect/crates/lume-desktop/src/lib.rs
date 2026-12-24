@@ -1,6 +1,7 @@
 pub mod clipboard;
 mod image_head;
 pub mod pair_keys;
+mod pairing;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -41,7 +42,7 @@ pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub state_file: PathBuf,
     /// The devices' own keys ([`pair_keys`]).
-    pub pair_keys: PathBuf,
+    pub pair_keys: Arc<PairKeys>,
     pub headset_mac: Option<String>,
     pub enable_clipboard_watcher: bool,
     /// Told each time a paired device comes online (Universal Control waits for it).
@@ -68,6 +69,7 @@ pub struct DaemonState {
     /// for it to be said again.
     hosts: Arc<RwLock<HashMap<(String, Option<String>), Message>>>,
     keys: Arc<PairKeys>,
+    pairing: pairing::Pairing,
 }
 
 impl DaemonState {
@@ -78,7 +80,8 @@ impl DaemonState {
             .map(PathBuf::from)
             .unwrap_or_else(default_runtime_dir);
         let self_device_id = cfg.device_id.clone();
-        let keys = Arc::new(PairKeys::open(cfg.pair_keys.clone()));
+        let pc = cfg.device_id.clone();
+        let keys = cfg.pair_keys.clone();
         Self {
             cfg: Arc::new(cfg),
             direct_peers: Arc::new(RwLock::new(HashMap::new())),
@@ -88,6 +91,7 @@ impl DaemonState {
             next_conn_id: Arc::new(AtomicU64::new(1)),
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
             hosts: Arc::new(RwLock::new(HashMap::new())),
+            pairing: pairing::Pairing::new(&pc, keys.clone()),
             keys,
         }
     }
@@ -481,6 +485,9 @@ impl DaemonState {
     /// Whether a command may go to `device` as it always went, for anyone on the way to read and
     /// change.
     fn may_exec(&self, device: &str) -> Result<(), LocalResponse> {
+        if self.pairing.running(device) {
+            return Err(LocalResponse::refuse("no_pair_key", format!("'{device}' is agreeing on its key")));
+        }
         match self.keys.standing(device) {
             Standing::Old => Ok(()),
             Standing::Keyed => Err(LocalResponse::refuse(
@@ -505,6 +512,10 @@ impl DaemonState {
             LocalRequest::Devices => LocalResponse::ok(json!({
                 "online": self.online_devices().await,
             })),
+            LocalRequest::PairStart { device } => self.pairing.start(&device).await,
+            LocalRequest::PairStatus { device } => self.pairing.status(&device),
+            LocalRequest::PairAnswer { device, code, same } => self.pairing.answer(&device, &code, same),
+            LocalRequest::PairCancel { device } => self.pairing.cancel(&device),
             LocalRequest::Exec {
                 device,
                 command,
@@ -1067,7 +1078,7 @@ mod tests {
             relay_url: Some(format!("ws://{relay_addr}")),
             socket_path: sock.clone(),
             state_file,
-            pair_keys,
+            pair_keys: Arc::new(PairKeys::open(pair_keys)),
             headset_mac: None,
             enable_clipboard_watcher: false,
             came_online: Arc::default(),
@@ -1180,7 +1191,7 @@ mod tests {
             relay_url: None,
             socket_path: sock.clone(),
             state_file: tmp_dir.join("lume-devices.json"),
-            pair_keys: tmp_dir.join("pair-keys.json"),
+            pair_keys: Arc::new(PairKeys::open(tmp_dir.join("pair-keys.json"))),
             headset_mac: None,
             enable_clipboard_watcher: false,
             came_online: Arc::default(),
@@ -1257,7 +1268,7 @@ mod tests {
             relay_url: None,
             socket_path: dir.join("lume.sock"),
             state_file: dir.join("lume-devices.json"),
-            pair_keys: dir.join("pair-keys.json"),
+            pair_keys: Arc::new(PairKeys::open(dir.join("pair-keys.json"))),
             headset_mac: None,
             enable_clipboard_watcher: false,
             came_online: Arc::default(),

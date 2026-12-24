@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use lume_secure::pair::{Bytes32, PairKey, Use};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::watch;
 
 /// The settings that name a device, written by no program of ours.
 const LEGACY_IDS: [&str; 2] = ["phone_device_id", "tablet_device_id"];
@@ -226,6 +227,8 @@ fn put(
 pub struct PairKeys {
     path: PathBuf,
     devices: Mutex<Devices>,
+    /// Counts what changed; told after it did.
+    changed: watch::Sender<u64>,
 }
 
 impl PairKeys {
@@ -248,6 +251,7 @@ impl PairKeys {
         Self {
             path,
             devices: Mutex::new(devices),
+            changed: watch::channel(0).0,
         }
     }
 
@@ -288,6 +292,11 @@ impl PairKeys {
         Some((k.id, k.key.for_use(what)))
     }
 
+    /// `device`'s key itself, only to agree on another or prove it: every use has its own.
+    pub(crate) fn key(&self, device: &str) -> Option<Keyed> {
+        self.lock().get(device)?.key.clone()
+    }
+
     /// Whether `device`'s key is still the one of `id`.
     pub fn is_current(&self, device: &str, id: &KeyId) -> bool {
         self.lock()
@@ -314,6 +323,8 @@ impl PairKeys {
             fs::rename(tmp, path)
         })?;
         *devices = next;
+        drop(devices);
+        self.changed.send_modify(|n| *n += 1);
         Ok(done)
     }
 
@@ -359,7 +370,24 @@ impl PairKeys {
         let kept = put(&self.path, &written(&devices), |tmp, path| {
             fs::rename(tmp, path)
         });
+        drop(devices);
+        self.changed.send_modify(|n| *n += 1);
         (was, kept)
+    }
+}
+
+/// What Universal Control asks at each handshake, and what ends its sessions.
+impl lume_universal::net::Keys for PairKeys {
+    fn key(&self, peer: &str) -> Option<(KeyId, Bytes32)> {
+        self.for_use(peer, Use::Universal)
+    }
+
+    fn is_current(&self, peer: &str, id: &KeyId) -> bool {
+        PairKeys::is_current(self, peer, id)
+    }
+
+    fn changed(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 }
 
