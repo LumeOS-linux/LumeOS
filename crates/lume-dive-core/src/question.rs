@@ -100,6 +100,9 @@ pub struct Question {
     /// `what` is only what the model calls it.
     #[serde(default)]
     pub guess: bool,
+    /// It is an entry of an open menu.
+    #[serde(default)]
+    pub in_menu: bool,
     /// Whether this is in a web page, and its hosts, whole: a frame of another site first, the page last.
     #[serde(default)]
     pub in_page: bool,
@@ -145,6 +148,7 @@ pub mod pt {
     pub const TAKEN_BACK: &str = "Parei antes da sua resposta.";
     pub const CHANGED: &str = "Não fiz: a tela mudou depois do seu sim.";
     pub const WINDOW_GONE: &str = "Não fiz: a janela já fechou.";
+    pub const MENU_CLOSED: &str = "Não cliquei: o menu fechou enquanto eu perguntava. Peça de novo.";
     pub const LOSES: &str = "O que não foi salvo se perde.";
     pub const ASKING: &str = "Estou esperando a sua resposta.";
 
@@ -173,6 +177,8 @@ pub mod pt {
                 _ => format!("Envio o que está em {}", named("um campo sem nome")),
             },
             (_, Some(keys)) => format!("Aperto {keys} em {}", named("algo sem nome")),
+            (_, None) if question.guess && question.in_menu && what.is_empty() => "Clico num ponto do menu aberto".into(),
+            (_, None) if question.guess && question.in_menu => format!("Clico na entrada do menu que o modelo chama de «{what}»"),
             (_, None) if question.guess && what.is_empty() => "Clico num ponto da tela".into(),
             (_, None) if question.guess => format!("Clico no que o modelo chama de «{what}»"),
             (does, None) => {
@@ -205,7 +211,11 @@ pub mod pt {
             [site] => format!(" · {}", host(site)),
             [frame, .., page] => format!(" · {}, dentro de {}", host(frame), host(page)),
         };
-        let unseen = if question.guess { " Não sei o nome do botão." } else { "" };
+        let unseen = match (question.guess, question.in_menu) {
+            (true, true) => " Não sei o nome da entrada.",
+            (true, false) => " Não sei o nome do botão.",
+            (false, _) => "",
+        };
         let loses = if question.loses { format!(" {LOSES}") } else { String::new() };
         format!("{act}{near}?{loses}{unseen}{site}")
     }
@@ -329,6 +339,7 @@ mod tests {
             deal: Deal::default(),
             gains: Vec::new(),
             guess: false,
+            in_menu: false,
             loses: false,
             in_page: true,
             site: vec!["loja.exemplo.com".into()],

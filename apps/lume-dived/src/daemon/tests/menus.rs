@@ -1468,6 +1468,49 @@ async fn an_entry_that_nobody_lists_is_judged_by_what_it_is_called() {
     }
 }
 
+/// Nobody knows the name of such an entry, and the question says so. The yes is for the menu that was open: once it is
+/// closed the click would land on what was under it, and the menu of another window is another menu.
+#[tokio::test]
+async fn a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open() {
+    let two = |of: &str| {
+        let mut wm = gtk();
+        wm.windows.push(window("2", "gimp", (900, 0, 300, 600), false));
+        WmState { popup_window: Some(Some(of.into())), ..wm }
+    };
+    // what is there once the user said yes
+    for (name, then, by_model, error) in [
+        ("stays", two("1"), Some("Excluir"), None),
+        ("stays-unnamed", two("1"), None, None),
+        ("closes", here(), Some("Excluir"), Some(confirm::MENU_CLOSED)),
+        ("of-another", two("2"), Some("Excluir"), Some(confirm::CHANGED)),
+        ("untold", WmState { popup_window: None, ..two("1") }, Some("Excluir"), Some(confirm::CHANGED)),
+    ] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-asked-{name}"), "ok", vec![Some(two("1"))]);
+        let shared = acting(&sock);
+        a_picture();
+        describe_screen(Some(listed(vec![element("Ver detalhes", 185.0, 185.0, false)])));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        only_asks(&shared, "exporta o relatório").await;
+        let mut hud = confirm::tests::cards(&*shared.lock().await);
+        let mut click = json!({ "type": "click", "x": 200, "y": 200 });
+        if let Some(name) = by_model {
+            click["name"] = json!(name);
+        }
+        let user = async {
+            let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
+            let called = by_model.map_or("Clico num ponto do menu aberto?".into(), |name| format!("Clico na entrada do menu que o modelo chama de «{name}»?"));
+            assert!(question.line().starts_with(&called) && question.line().contains("Não sei o nome da entrada."), "{}", question.line());
+            after_inputs(&sock, 0, then);
+            tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+            answer.send(true).unwrap();
+        };
+        let (reply, ()) = tokio::join!(steps_of(&shared, vec![click]), user);
+        assert_eq!((reply.error.as_deref(), acts(&seen).len()), (error, usize::from(error.is_none())), "{name}");
+        assert!(hud.none_came(), "{name}: asked once");
+        describe_screen(None);
+    }
+}
+
 /// An entry that the app lists is judged by its name, as any button is.
 #[tokio::test]
 async fn an_entry_that_is_listed_is_judged_by_its_name() {

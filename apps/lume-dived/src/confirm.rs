@@ -34,7 +34,7 @@ use crate::{deal, trace};
 
 const TTL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// A click that was already on its way when the question came up is no answer. The HUD waits longer.
-const TOO_SOON: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
+pub(crate) const TOO_SOON: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
 /// Looks, [`CHECK_EVERY`] apart, for the window to be in front.
 const WINDOW_COMES_BACK: usize = 6;
 const CHECK_EVERY: Duration = Duration::from_millis(50);
@@ -61,6 +61,8 @@ pub const TAKEN_BACK: &str = "refused: stopped by the user before the answer";
 pub const CHANGED: &str = "refused: the screen changed after the user's click, so it was not done";
 
 pub const WINDOW_GONE: &str = "refused: that window is gone";
+/// The entry that the user said yes to was in it, and another menu may have the same name for another thing.
+pub const MENU_CLOSED: &str = "refused: the menu closed while the user was asked, so nothing was pressed in it. They have to ask again";
 
 /// The end of a refusal that a question could have been, see [`left_for_them`].
 pub const OPEN_IT: &str = ". With Lume Dive open they could also be asked";
@@ -109,6 +111,8 @@ pub struct Subject {
     pub text: Text,
     /// `name` is what the model calls it: nothing on the screen says what it is.
     pub guess: bool,
+    /// It is an entry of an open menu.
+    pub in_menu: bool,
     /// `text` is what is left without the signs that this program would change.
     pub cut: bool,
     /// For an app of LumeOS, and for a file that may run.
@@ -170,6 +174,7 @@ impl Subject {
             again: false,
             text: Text::None,
             guess: false,
+            in_menu: false,
             cut: false,
             app: None,
         }
@@ -277,12 +282,14 @@ pub struct Setting<'a> {
     pub alike: bool,
     /// What the model calls it, when nobody knows what it is.
     pub guess: Option<&'a str>,
+    /// It is an entry of an open menu.
+    pub in_menu: bool,
 }
 
 impl<'a> Setting<'a> {
     /// Something that nobody describes.
     pub fn new(kind: Kind, window: &'a WmWindow, scene: &'a Scene) -> Self {
-        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: None }
+        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: None, in_menu: false }
     }
 
     /// Of the text around, what tells why this is asked.
@@ -373,6 +380,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         alike: at.alike,
         text,
         guess: at.element.is_none() && at.guess.is_some(),
+        in_menu: at.in_menu,
         cut: false,
         app: None,
     })
@@ -699,7 +707,7 @@ impl Desk {
 /// Whether a refusal ends the request there: nobody tries again, nor another way.
 pub fn is_final(why: &str) -> bool {
     let (why, _) = after_the_text(why);
-    [SAID_NO, NO_ANSWER, NO_HUD, ENOUGH, TAKEN_BACK, TOO_LONG, NOT_ASKED].contains(&why) || why.ends_with(OPEN_IT) || why.starts_with(PAY_IS_YOURS)
+    [SAID_NO, NO_ANSWER, NO_HUD, ENOUGH, TAKEN_BACK, TOO_LONG, NOT_ASKED, MENU_CLOSED].contains(&why) || why.ends_with(OPEN_IT) || why.starts_with(PAY_IS_YOURS)
 }
 
 /// `why` by itself, when it is why the Enter of a text was not pressed, and whether it was.
@@ -727,6 +735,7 @@ fn in_portuguese(why: &str) -> Option<&'static str> {
         TAKEN_BACK => pt::TAKEN_BACK,
         CHANGED => pt::CHANGED,
         WINDOW_GONE => pt::WINDOW_GONE,
+        MENU_CLOSED => pt::MENU_CLOSED,
         ASKING => pt::ASKING,
         _ => return None,
     })
@@ -847,6 +856,11 @@ impl Yes {
 
     pub fn window(&self) -> &str {
         &self.0.window
+    }
+
+    /// Whether it was about an entry of an open menu.
+    pub fn in_menu(&self) -> bool {
+        self.0.in_menu
     }
 }
 
@@ -993,7 +1007,11 @@ async fn in_front(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
 async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Option<String>) -> Result<(), String> {
     // The HUD lets go of the keyboard with the answer, and then the window comes back by itself.
     let there = async || {
-        let now = in_front(shared).await;
+        let mut now = in_front(shared).await;
+        if now.is_none() && asked.in_menu {
+            // Its menu is still open, and has the keyboard: to bring the window back would close it.
+            now = crate::brake::has_its_menu_open(&shared.lock().await.wm_state, &asked.window).then(|| asked.window.clone());
+        }
         // A stop ends the wait too.
         Brake::admit(shared, &Action::Lease).await?;
         if !shared.lock().await.wm_state.windows.iter().any(|w| w.id == asked.window) {
@@ -1139,6 +1157,7 @@ fn bare(id: u64, subject: &Subject) -> Question {
         inside: String::new(),
         near: String::new(),
         guess: false,
+        in_menu: false,
         loses: subject.loses(),
         dialog: false,
         keys: subject.keys.clone(),
@@ -1174,6 +1193,7 @@ fn question(id: u64, subject: &Subject) -> Question {
             _ => Does::Press,
         },
         guess: subject.guess,
+        in_menu: subject.in_menu,
         what: match closes {
             _ if subject.cut => program_of(&subject.app_id).into(),
             true if subject.private => String::new(),
@@ -1281,6 +1301,7 @@ pub(crate) mod tests {
             alike: false,
             again: false,
             guess: false,
+            in_menu: false,
             cut: false,
             app: None,
         }
@@ -1594,7 +1615,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_user_reads_every_refusal_in_portuguese() {
-        for why in [NO_ANSWER, SAID_NO, NOT_ASKED, NO_HUD, ENOUGH, TOO_LONG, PAGE_SILENT, TAKEN_BACK, CHANGED, WINDOW_GONE, ASKING] {
+        for why in [NO_ANSWER, SAID_NO, NOT_ASKED, NO_HUD, ENOUGH, TOO_LONG, PAGE_SILENT, TAKEN_BACK, CHANGED, WINDOW_GONE, MENU_CLOSED, ASKING] {
             let said = for_the_user(why).expect(why);
             assert!(said.chars().count() <= 70 && !said.contains("refused"), "{said}");
         }
