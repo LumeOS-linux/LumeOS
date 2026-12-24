@@ -1390,6 +1390,9 @@ fn a_title_of_two_letters_is_none() {
     if !look::nevoa() || !crate::test_home::alone("tab_scroll_tests::a_title_of_two_letters_is_none") {
         return;
     }
+    // Narrower than one can make it: with what the window's buttons take, there
+    // is room for a short name in the narrowest there is.
+    const NARROW: f32 = 491.0;
     let mut sim = sim(View::List);
     let was = lume_ui::text::scale();
     let width = |title: &str| view::label_w(title, lume_ui::text::Style::Title3, true);
@@ -1398,7 +1401,7 @@ fn a_title_of_two_letters_is_none() {
         lume_ui::text::set_scale(size / 13.0);
         for title in ["Many", "A folder of a name so long that it does not fit in the bar with the rest"] {
             sim.app.tab_mut().title = title.into();
-            for w in (520..=1400).step_by(20).map(|w| w as f32) {
+            for w in std::iter::once(NARROW).chain((520..=1400).step_by(20).map(|w| w as f32)) {
                 sim.app.window_w = w;
                 let (said, fit) = (sim.app.bar_title(), sim.app.bar_fit());
                 let room = sim.app.bar_room() - fit.tools(sim.app.search_w());
@@ -1416,7 +1419,7 @@ fn a_title_of_two_letters_is_none() {
     lume_ui::text::set_scale(18.0 / 13.0);
     let bar = |sim: &mut Sim, title: &str| {
         sim.app.tab_mut().title = title.into();
-        let words = words(sim, 520.0);
+        let words = words(sim, NARROW);
         let bar = words.into_iter().filter(|(text, at)| at.y + at.height <= look::bar_h() && !text.is_empty() && text != title);
         (sim.app.bar_title(), sim.app.bar_fit(), bar.map(|(text, at)| (text, at.x, at.width)).collect::<Vec<_>>())
     };
@@ -1424,7 +1427,7 @@ fn a_title_of_two_letters_is_none() {
     assert_eq!((none.0.as_str(), one.0.as_str()), ("", "M"));
     assert!(none.2.len() >= 5, "{none:?}");
     assert_eq!((none.1, none.2), (one.1, one.2));
-    assert!(gone.contains(&(18.0, 4, 520.0)) && !gone.iter().any(|&(size, len, _)| size < 13.0 && len == 4), "{gone:?}");
+    assert!(gone.contains(&(18.0, 4, NARROW)) && !gone.iter().any(|&(size, len, _)| size < 13.0 && len == 4), "{gone:?}");
     lume_ui::text::set_scale(was);
 }
 

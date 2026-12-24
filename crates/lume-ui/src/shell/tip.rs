@@ -532,7 +532,9 @@ mod tests {
         let one = shown("Speakers", false);
         let words = "Built-in Audio Analog Stereo Speakers of the Living Room, ";
         for (name, what) in [(words.to_string(), "words"), ("x9".repeat(28), "no space"), (words.repeat(9), "nine times that")] {
-            assert!(shown(&name, false).width > 320.0, "{what}: of no use to the test");
+            // On one line, one wider than the window is nowhere.
+            let alone = shown(&name, false).width;
+            assert!(if what == "nine times that" { alone == 0.0 } else { alone > 320.0 }, "{what}: of no use to the test, {alone}");
             let at = shown(&name, true);
             assert!((at.height - one.height - line).abs() < 1.0, "{what}: {at:?}, one line is {one:?}, each {line}");
             assert!(at.x >= 250.0 && at.x + at.width <= 570.5, "{what}: {at:?}");
