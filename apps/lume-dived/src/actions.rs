@@ -5190,20 +5190,25 @@ pub(crate) mod tests {
     async fn a_short_text_waits_no_longer_than_before() {
         let short = Patience::of("bom dia");
         assert_eq!((short.still, short.most), (TEXT_TIMEOUT, TEXT_TIMEOUT));
-        // it is there at once
-        let began = Instant::now();
-        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short, false, "bom dia").await, Field::Holds(_)));
-        assert!(began.elapsed() < Duration::from_millis(15));
+        // it is there at once: one look, and no wait at all, however slow the machine is
+        let looks = std::cell::Cell::new(0);
+        let there = || {
+            looks.set(looks.get() + 1);
+            async { Some("bom dia".to_string()) }
+        };
+        let at_once = futures_util::FutureExt::now_or_never(watch_field(&there, &|s: &String| s == "bom dia", &|| false, &short, false, "bom dia"));
+        assert!(matches!(at_once, Some(Field::Holds(_))) && looks.get() == 1, "{at_once:?} after {} looks", looks.get());
         // it grows for ever: the limit is the one it had, and what it holds is wrong
-        let reads = std::cell::Cell::new(0);
+        let looks = std::cell::RefCell::new(Vec::new());
         let grows = || {
-            reads.set(reads.get() + 1);
-            let shown = "x".repeat(reads.get());
+            looks.borrow_mut().push(Instant::now());
+            let shown = "x".repeat(looks.borrow().len());
             async move { Some(shown) }
         };
-        let began = Instant::now();
         assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short, false, "bom dia").await, Field::Differs(_)));
-        assert!(began.elapsed() < TEXT_TIMEOUT + Duration::from_millis(100), "{:?}", began.elapsed());
+        // The one that finds the time over is the last. A slow machine only makes them fewer.
+        let since: Vec<Duration> = looks.borrow().iter().map(|at| at.duration_since(looks.borrow()[0])).collect();
+        assert!(since.iter().filter(|since| **since >= TEXT_TIMEOUT).count() <= 1, "{since:?}");
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
