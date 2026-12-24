@@ -972,7 +972,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
 
 /// Whether a line that failed for `why` did nothing at all. Anything else than these is a doubt.
 fn surely_nothing(why: &str) -> bool {
-    why.starts_with("não foi feito") || why == direct::NOBODY_THERE || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
+    why.starts_with("não foi feito") || direct::reached_nobody(why) || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
 }
 
 /// What the user reads while the line runs. Never a text that is typed.
@@ -1271,7 +1271,7 @@ mod tests {
 
     #[test]
     fn only_what_surely_did_nothing_is_no_doubt() {
-        for why in ["não foi feito: não achei a janela", direct::NOBODY_THERE, "5 900 is outside of the picture", "#7 is not in the list of this turn"] {
+        for why in ["não foi feito: não achei a janela", direct::NOBODY_THERE, direct::NO_KEYBOARD, direct::NOT_FOR_DIVE, "5 900 is outside of the picture", "#7 is not in the list of this turn"] {
             assert!(surely_nothing(why), "{why}");
         }
         for why in ["refused: the app did not confirm the input in time", "it broke off half way", "lume-comp closed", ""] {
