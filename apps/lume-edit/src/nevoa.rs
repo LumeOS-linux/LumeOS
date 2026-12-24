@@ -13,6 +13,7 @@ use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container};
+use cosmic_text::Edit as _;
 use lume_ui::HeaderTab;
 use lume_ui::palette::Palette;
 use lume_ui::shell::button::{self, Kind as Means, Size, button, icon_button};
