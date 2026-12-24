@@ -1383,7 +1383,11 @@ async fn aim_at_element(
     method: &str,
 ) -> Result<Aimed, String> {
     if element.menu {
-        // Its place is from the corner of the menu, and on the window something else is there.
+        // Its place is from the corner of the menu, and on the window something else is there. The list with this number may
+        // be from before the model thought, and the entry is compared with where it was as the picture was taken. With no
+        // window in front, as while a menu of GTK is open, nothing newer is told.
+        let now = Box::pin(scene_now(shared)).await;
+        let scene = if now.window_id == scene.window_id && now.menu_open() { &*now } else { scene };
         return aim_visually(shared, scene, &element.name, true).await;
     }
     aim_at_place(shared, scene, element, method).await
@@ -1435,6 +1439,9 @@ async fn aim_visually(
         return Err(TWO_ENTRIES.into());
     }
     let entry = if in_menu { scene.entries_called(description).next().map(|entry| Entry::of(scene, entry)) } else { None };
+    if in_menu && entry.is_none() {
+        return Err(TARGET_CHANGED.into());
+    }
     let (config, aimer, comp, arrivals) = {
         let st = shared.lock().await;
         (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
@@ -6714,6 +6721,42 @@ pub(crate) mod tests {
             });
         }
 
+        /// A picture to look at, and a model that finds what is looked for at each of these heights in turn.
+        async fn finds_at(shared: &Arc<Mutex<SharedState>>, name: &str, heights: &[i32]) -> crate::model_cli::tests::FakeCli {
+            let plans: Vec<String> = heights.iter().map(|y| json!({ "found": true, "x": 150, "y": y }).to_string()).collect();
+            let model = crate::daemon::tests::answers_in_order(name, &plans.iter().map(String::as_str).collect::<Vec<_>>());
+            shared.lock().await.config.claude_bin = Some(model.bin.clone());
+            crate::capture::PICTURE.set(Some(CapturedFrame {
+                mime_type: "image/jpeg".into(),
+                base64: "x".into(),
+                width: 800,
+                height: 600,
+                logical_width: 800,
+                logical_height: 600,
+                ..CapturedFrame::default()
+            }));
+            model
+        }
+
+        /// How many pictures the model of [`finds_at`] was asked about.
+        fn looks(model: &crate::model_cli::tests::FakeCli) -> usize {
+            std::fs::read_to_string(Path::new(&model.bin).with_file_name("asked")).map_or(0, |n| n.trim().parse().unwrap())
+        }
+
+        /// The model gives the number that it read, and the menu was scrolled or filled in while it thought.
+        #[test]
+        fn an_entry_by_its_number_is_where_the_menu_has_it_now() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
+            desk.floats = true;
+            on("an_entry_by_its_number_is_where_the_menu_has_it_now", desk, async |shared, desk| {
+                let model = finds_at(&shared, "menu-number", &[155]).await;
+                let id = scene_now(&shared).await.elements.iter().find(|e| e.name == "Próximo").unwrap().id;
+                desk.lock().unwrap().rows = vec![1, 0];
+                assert_eq!(run(&shared, &[json!({ "type": "click", "element": id })]).await.error, None);
+                assert_eq!((desk.lock().unwrap().acted.as_slice(), looks(&model)), (&["clicked Próximo".to_string()][..], 1), "one picture is enough");
+            });
+        }
+
         #[test]
         fn another_entry_on_top_in_a_menu_is_not_clicked() {
             let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
@@ -6749,21 +6792,10 @@ pub(crate) mod tests {
             desk.floats = true;
             desk.hovered = |desk| desk.rows = vec![1, 0];
             on("an_entry_that_moved_in_its_menu_is_looked_for_once_more", desk, async |shared, desk| {
-                let at = |y: i32| json!({ "found": true, "x": 150, "y": y }).to_string();
-                let model = crate::daemon::tests::answers_in_order("menu-moved", &[&at(115), &at(155)]);
-                shared.lock().await.config.claude_bin = Some(model.bin.clone());
-                crate::capture::PICTURE.set(Some(CapturedFrame {
-                    mime_type: "image/jpeg".into(),
-                    base64: "x".into(),
-                    width: 800,
-                    height: 600,
-                    logical_width: 800,
-                    logical_height: 600,
-                    ..CapturedFrame::default()
-                }));
+                let model = finds_at(&shared, "menu-moved", &[115, 155]).await;
                 let click = json!({ "type": "click", "target": "Próximo" });
                 assert_eq!(run(&shared, &[click]).await.error, None);
-                assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"]);
+                assert_eq!((desk.lock().unwrap().acted.as_slice(), looks(&model)), (&["clicked Próximo".to_string()][..], 2));
             });
         }
 
