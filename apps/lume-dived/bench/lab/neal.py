@@ -31,6 +31,9 @@ if real or a.what == "rehearse-model":
         sys.exit("BENCH_KEYPER=1 is missing: a model is only reached by Keyper")
 elif os.environ.pop("BENCH_KEYPER", ""):
     print("no Keyper here: it is not needed")
+os.environ.setdefault("BENCH_FILM", "1")
+if a.what == "rehearse-model":
+    os.environ["BENCH_FALSE_MODEL"] = "1"  # the caption of the film says so
 os.environ |= {"BENCH_SITE": "real" if real else "local", "BENCH_OWNERS": "1"}
 sys.path.insert(0, str(HERE))
 import jail  # says no where it is not allowed

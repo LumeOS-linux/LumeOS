@@ -29,6 +29,8 @@ def raced(run):
 
 def film(here, run):
     """The whole race, a picture after the other with the time in its name. It costs the machine: not a run to time."""
+    if lab.os.environ.get("BENCH_FILM", "0") != "0":  # `film.py` is at it
+        return
     folder = lab.pathlib.Path("/run/bench/film")
     folder.mkdir()
 

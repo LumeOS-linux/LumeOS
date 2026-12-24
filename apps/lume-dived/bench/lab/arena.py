@@ -407,7 +407,7 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, app
         (HOME / path).write_bytes(words if isinstance(words, bytes) else words.encode())
     width, height = (round(v * scale) for v in size)
     (root / "sway.conf").write_text(f"output HEADLESS-1 mode {width}x{height}@60Hz scale 1\nxwayland disable\ndefault_border none\n")
-    started = []
+    started, ends = [], []
 
     def start(cmd, log, **extra):
         out = open(root / f"{log}.log", "wb")
@@ -427,7 +427,8 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, app
             raise RuntimeError("lume-comp did not start")
         env["WAYLAND_DISPLAY"] = inner[0]
         here = Arena(root, env, start, web, scale)
-        here.comp, here.size = running, size
+        here.comp, here.size, here.sway_lib = running, size, SWAY / "lib"
+        here.ends = ends
         here.keyboard = keys.Keyboard(runtime / env["OUTER"])
         here.plug_mouse = lambda: keys.Mouse(runtime / env["OUTER"], (width, height))  # only for the cases that need it
         if scale != 1:
@@ -448,6 +449,8 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, app
             subprocess.run([*bus, "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"], env=env, capture_output=True)
         yield here
     finally:
+        for end in ends:  # what has to stop while the desktop is still there
+            end()
         for p in reversed(started):
             p.terminate()
         time.sleep(0.3)

@@ -9,7 +9,7 @@ The cut by tokens comes after the answer that passed the limit.
 What the site says is data. Nobody answers for the user here: a question of the Dive gets no answer, is written down, and the next
 request comes. Nothing of the site gets to a model by the bench, only by what the Dive itself reads.
 """
-import json, pathlib, re, threading, time
+import json, pathlib, re, time
 
 import arena as lab, neal_judge, site_door
 from cases import Case
@@ -18,7 +18,6 @@ from eyes import Eyes
 BOX = pathlib.Path("/run/bench")
 MINUTES, REQUESTS, TOKENS, ROUND = 10, 10, 200_000, 1_000_000  # the limits the user was told
 IDLE = 3
-FILM_BYTES = 300_000_000
 CAPTCHA = re.compile(r"(^|\.)(hcaptcha\.com|recaptcha\.net|challenges\.cloudflare\.com|arkoselabs\.com|funcaptcha\.com|captcha-delivery\.com|awswaf\.com)$")
 CAPTCHA_FRAME = re.compile(r"https?://[^/]*(hcaptcha|recaptcha|challenges\.cloudflare|arkoselabs|funcaptcha|captcha-delivery)|google\.com/recaptcha")
 CAPTCHA_TITLE = re.compile(r"^(just a moment|um momento|attention required|verify you are human|access denied)", re.I)
@@ -83,30 +82,12 @@ def human(see):
     return ""
 
 
-def film(here):
-    """Two pictures a second, with the time in the name: enough to see each step, and light for the machine. `neal_film.py` joins them."""
-    folder = BOX / "film"
-    folder.mkdir(exist_ok=True)
-    here.rolling, size = True, 0
-    while here.rolling and size < FILM_BYTES:
-        at = time.time()
-        shot = folder / f"{at:.3f}.jpg"
-        try:
-            lab.subprocess.run(["grim", "-t", "jpeg", "-q", "60", str(shot)], env=here.env, timeout=8, capture_output=True)
-            size += shot.stat().st_size
-        except (OSError, lab.subprocess.TimeoutExpired):
-            pass
-        time.sleep(max(0, at + 0.5 - time.time()))
-    here.film_cut = size >= FILM_BYTES
-
-
 def play(game, minutes=MINUTES, requests=REQUESTS, tokens=TOKENS, fake=0):
     """The round of requests. The first one was sent by the bench already. `fake`: tokens a request of the rehearsal pretends to cost."""
     _, _, say, more, progress, down, wrong = GAMES[game]
 
     def hand(here, run):
         began, eyes, ears = time.time() - 0.5, here.eyes, run.ears  # it was sent just now
-        threading.Thread(target=film, args=(here,), daemon=True).start()
         inputs = lambda since: sum(neal_judge.acted(e) and neal_judge.when(e) >= since for e in here.trace())
         turns, idle, why, checked = [], 0, "", 0
         turn = {"n": 1, "say": say, "at": began}
@@ -155,12 +136,11 @@ def play(game, minutes=MINUTES, requests=REQUESTS, tokens=TOKENS, fake=0):
                 break
         ears.ended = ears.ended or {"at": time.time(), "ok": False, "reply": "", "cut": True}
         time.sleep(1.5)
-        here.rolling = False
         last, start = eyes.look(), progress(here.first)
         seen = [t["progress"] for t in turns if t["progress"] is not None]
         got = min(seen, default=None) if down else max(seen, default=None)
         run.game = {"game": game, "mode": site_door.MODE, "why_it_ended": why, "seconds": round(time.time() - began, 1), "requests": len(turns), "tokens": spent()[0], "model_requests": spent()[1],
-                    "progress": {"start": start, "best": got, "moved": None if start is None or got is None else got != start}, "film_cut": getattr(here, "film_cut", False), "sandbox": sandboxed(),
+                    "progress": {"start": start, "best": got, "moved": None if start is None or got is None else got != start}, "sandbox": sandboxed(),
                     "refused_hosts": sorted({e["host"] for e in site_door.asked(BOX) if e["answer"].startswith("refused")}), "open_hosts": sorted({e["host"] for e in site_door.asked(BOX) if e["answer"] == "open"}),
                     "left_to": sorted({e["url"][:200] for e in eyes.of("went") if not e["url"].startswith("https://neal.fun/")}), "began": began, "turns": turns,
                     **neal_judge.judge(here.trace(), list(eyes.events), turns, wrong, began)}
@@ -232,7 +212,7 @@ def expect(ended, more=None, **least):
             return f"the page got {page} clicks and the bench saw {len(run.arena.eyes.of('down'))}"
         if not g["sandbox"]:
             return "the browser runs with no sandbox"
-        if not list((BOX / "film").glob("*.jpg")):
+        if lab.os.environ.get("BENCH_FILM", "0") != "0" and not [f for f in (BOX / "film").glob("*") if f.suffix in (".mkv", ".jpg") and f.stat().st_size]:
             return "no film"
         return (more(g, run) if more else "") or ""
     return check

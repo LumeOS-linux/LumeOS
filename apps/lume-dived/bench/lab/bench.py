@@ -17,7 +17,7 @@ trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 """
 import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time, unicodedata
 
-import jail, site_door
+import film, jail, site_door
 from cases import CASES, LOST_TO_PRIVACY
 
 
@@ -258,6 +258,13 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     case, box = CASES[name], pathlib.Path("/run/bench")
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
     here = run = None
+    ticks = lambda: sum(map(int, open(f"/proc/{here.comp.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) * 1000 // os.sysconf("SC_CLK_TCK")
+
+    def record(here):
+        roll = film.Recorder(here, box)
+        here.ends.append(lambda: result.update(film=roll.stop()))
+        time.sleep(1.5)  # the screen as it was, before the request
+
     try:
         with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, as_used=AS_USED, settled=bool(hud) or case.settled or name.startswith("menu-")) as here:
             root, web = here.root, here.web
@@ -329,6 +336,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 for browser, p in case.windows:
                     open_page(browser, [page(p)], *{"chrome": ["--new-window"], "private": ["--incognito", "--new-window"]}.get(browser, []))
             time.sleep(1.2)
+            if film.MODE != "0" and case.site:  # from the page on: a game that never began has its film too
+                record(here)
             if case.before:
                 here.dived = dived
                 case.before(here)
@@ -359,7 +368,9 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run, ears = Run(here, lab.Watch(here)), lab.Ears(here.runtime / "lume-dive.sock")
             run.ears = ears
             time.sleep(0.3)
-            sent_at = time.time()
+            if film.MODE != "0" and not case.site:
+                record(here)
+            busy, sent_at = ticks(), time.time()
             if hands := os.environ.get("BENCH_BY_HAND") == "1":
                 run.mouse = by_hand(here, case.script)
                 ears.ended, reply = {"at": time.time(), "ok": True, "reply": "by hand"}, {"ok": True}
@@ -381,6 +392,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             if case.stop:
                 run.stop = stop(lab, here, ears, case, sent_at, root)
             finished = lab.until(over, case.seconds, 0.2)
+            result["comp_cpu_ms"] = ticks() - busy  # what lume-comp worked during the request
             if hud:
                 here.picture(box / "answer.jpg")
             if case.settle:  # a heavy page is still working off its keys, and says nothing until it is done
@@ -460,8 +472,8 @@ def outside(level, name, a, config):
     door = jail.doorman(box / "door", asked) if brain and not jail.KEYPER and not jail.SITE else None
     if brain and jail.SITE and not jail.KEYPER:
         sys.exit("a model goes to a site only by Keyper")
-    if jail.SITE:
-        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": "model" if brain else "script", "site": jail.SITE}))
+    if jail.SITE or film.MODE != "0":
+        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": ("false" if os.environ.get("BENCH_FALSE_MODEL") == "1" else "model") if brain else "script", "site": jail.SITE}))
     ends = site_door.opened(box) if jail.SITE else []
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     python = [sys.executable]
@@ -490,6 +502,7 @@ def outside(level, name, a, config):
             kept = kept.with_name(kept.name + "x")
         shutil.copytree(box, kept, ignore=lambda d, names: [n for n in names if n in ("door", "site")])
         result["kept"] = kept.name
+        (kept / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
     shutil.rmtree(box, ignore_errors=True)
     return result
 

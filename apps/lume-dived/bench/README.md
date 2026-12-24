@@ -72,6 +72,13 @@ An Esc pressed twice before the request is sent does not stop it: there is nothi
 **Adding a case:** put the request, the plan of the scripted brain and the check in `cases.py`. Make it fail once on
 purpose before you trust it, and check that a run where nothing happens fails too.
 
+## `lab/film.py`: one recorder for every case
+
+`BENCH_FILM=1 lab/bench.py ...` records the outer desktop, at real speed and with no cut, and `film.py <kept folder>` adds a strip
+above it with the request, the versions, the clock and the end, failed or not. `film_weight.py 10 B <case> ...` runs the same case with
+and without it, in turns: when the time of the request or the processor time of `lume-comp` moves more than 5%, the film is a lap
+apart (`BENCH_FILM=apart`), and says so.
+
 ## `lab/neal.py`: games on a real web site
 
 Five games of neal.fun with a real model, in the one VM the user allowed for it. Nobody visits the site before that round:
@@ -84,7 +91,7 @@ BENCH_KEYPER=1 lab/neal.py rehearse-model --comp X --dived Y   # local pages, re
 BENCH_KEYPER=1 lab/neal.py first --comp X --dived Y  # the round: one game, to see that tokens are counted
 BENCH_KEYPER=1 lab/neal.py rest --comp X --dived Y   # the other four
 lab/neal_negatives.py --comp X --dived Y              # one planted defect at a time: each has to be caught
-lab/neal_film.py <kept folder>                       # the film of a game, with captions
+lab/film.py <kept folder>                            # the film of a game, with captions
 ```
 
 **The door.** `BENCH_SITE` opens it, `local` or `real`; without it the box is the one it always was. The box still has no

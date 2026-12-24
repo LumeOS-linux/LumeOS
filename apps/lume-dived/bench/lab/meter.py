@@ -5,7 +5,7 @@ Writes one line per answer with its tokens and one with the tools the CLI says i
 what was said. It stops the CLI after `BENCH_MOST` requests, or when all the CLIs of the case together
 spent `BENCH_TOKENS`, cache included: with tools, one request goes to the model many times.
 """
-import json, os, re, subprocess, sys, threading
+import json, os, re, subprocess, sys, threading, time
 
 log, program, *args = sys.argv[1:]
 most = int(os.environ.get("BENCH_MOST", "0"))
@@ -16,7 +16,7 @@ asked, counted = 0, set()
 
 def note(**line):
     with open(log, "a") as f:
-        f.write(json.dumps({"cli": os.path.basename(program), "model": args[args.index("--model") + 1] if "--model" in args else "", **line}) + "\n")
+        f.write(json.dumps({"at": round(time.time(), 3), "cli": os.path.basename(program), "model": args[args.index("--model") + 1] if "--model" in args else "", **line}) + "\n")
 
 
 # How it was started: the options, and the values that say what it may do. Never the prompts.

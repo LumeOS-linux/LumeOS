@@ -186,7 +186,7 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     keep = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "LOGNAME", "TERM")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env |= {"DIVE_BENCH_BOX": "1", "SHELL": "/bin/sh"}
-    env |= {k: os.environ[k] for k in ("BENCH_BY_HAND",) if k in os.environ}
+    env |= {k: os.environ[k] for k in ("BENCH_BY_HAND", "BENCH_FILM") if k in os.environ}
     if SITE:  # its door is a socket in `out`
         env["BENCH_SITE"] = SITE
     if TOOLS.exists():  # grim, wtype and PIL for a machine that has none
