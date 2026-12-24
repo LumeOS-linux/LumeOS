@@ -124,6 +124,8 @@ pub(crate) struct Lapis {
     drew: usize,
     /// The shape that goes out goes corner by corner.
     by_corners: bool,
+    /// Where the last click that took something off was, and when. Nothing was drawn since.
+    removed: Option<(Point, Instant)>,
 }
 
 impl Lapis {
@@ -135,7 +137,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, drew: 0, by_corners: false })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, drew: 0, by_corners: false, removed: None })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -208,7 +210,7 @@ impl Lapis {
     pub(crate) async fn draw(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape, area: &Area) -> Result<(), Missed> {
         let began = Instant::now();
         let mut ready = None;
-        self.by_corners = false;
+        (self.by_corners, self.removed) = (false, None);
         let went = Box::pin(self.draws(shared, shape, area, &mut ready)).await;
         self.drew = match &went {
             // Excalidraw writes down every corner by itself (`scheduleCapture` as the pointer leaves one): an undo would take the last
@@ -304,8 +306,36 @@ impl Lapis {
     }
 
     /// So many of the last shapes can be taken back, each by one undo.
-    pub(crate) fn takes_back(&self) -> usize {
+    #[cfg(test)]
+    fn takes_back(&self) -> usize {
         self.drew
+    }
+
+    /// Takes off what is in front at `at`, a point of the screen: a click with the tool that chooses, and the key that deletes. Only for a
+    /// board where all that is seen is of this drawing.
+    pub(crate) async fn removes(&mut self, shared: &Arc<Mutex<SharedState>>, at: Point) -> Result<(), Missed> {
+        /// Two clicks at about one place within this time are a double click, which opens a text.
+        const APART: Duration = Duration::from_millis(550);
+        const ONE_PLACE: f64 = 24.0;
+        // In a line that is open no key chooses a tool, and the click would be one more corner.
+        closes_what_was_left(shared).await.map_err(before)?;
+        self.takes(shared, Tool::Selection).await?;
+        // What is chosen may show other colours, and an undo would not be of a shape any more.
+        (self.fill, self.line, self.size, self.drew) = (None, None, None, 0);
+        if let Some((last, when)) = self.removed.take()
+            && far(last, at) < ONE_PLACE
+        {
+            tokio::time::sleep(APART.saturating_sub(when.elapsed())).await;
+        }
+        self.send(shared, vec![click(at)]).await.map_err(before)?;
+        self.removed = Some((at, Instant::now()));
+        self.keys(shared, "delete").await
+    }
+
+    /// Brings back what [`Self::removes`] took off right before.
+    pub(crate) async fn restores(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        self.removed.take().ok_or_else(|| before("nothing was taken off right before"))?;
+        self.keys(shared, "ctrl+z").await
     }
 
     /// One undo of the app, at most once for each shape that went out. That it went out does not tell that the app took it: when the shape was
@@ -770,6 +800,35 @@ pub(crate) mod tests {
         lapis.eyes = Eyes::Told(Box::new(move |sign| !matches!(sign, Sign::Is(["Keep selected tool active after drawing", ..])) && board(&sees, sign)));
         daemon::as_task(&shared, lapis.ends(&shared)).await;
         assert_eq!(locks(&seen), 1);
+    }
+
+    #[tokio::test]
+    async fn a_shape_is_taken_off_by_a_click_and_a_key_and_comes_back_once() {
+        let (shared, seen, mut lapis) = taken("removes").await;
+        daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
+        let from = ops(&seen).len();
+        assert!(daemon::as_task(&shared, lapis.restores(&shared)).await.is_err(), "nothing was taken off");
+        daemon::as_task(&shared, lapis.removes(&shared, (340.0, 330.0))).await.unwrap();
+        assert_eq!(told(&seen, from), ["v", "click 340.0 330.0", "delete"]);
+        daemon::as_task(&shared, lapis.restores(&shared)).await.unwrap();
+        assert!(daemon::as_task(&shared, lapis.restores(&shared)).await.is_err());
+        assert!(daemon::as_task(&shared, lapis.undo(&shared)).await.is_err(), "nobody knows what an undo would take now");
+        // The next shape chooses its tool and its colours again.
+        let from = ops(&seen).len();
+        daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
+        let sent = told(&seen, from);
+        assert!(sent[0] == "r" && sent.contains(&"g".into()) && sent.contains(&"s".into()), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_open_is_closed_before_a_shape_is_taken_off() {
+        let (shared, seen, mut lapis) = taken("removes-open").await;
+        left_open(&shared, &lapis.window).await;
+        let from = ops(&seen).len();
+        daemon::as_task(&shared, lapis.removes(&shared, (340.0, 330.0))).await.unwrap();
+        let sent = told(&seen, from);
+        assert!(sent[0] == "escape" && sent.ends_with(&["click 340.0 330.0".into(), "delete".into()]), "{sent:?}");
+        assert!(shared.lock().await.open_line.is_none());
     }
 
     /// With another tool the stroke would drag away what the user drew.
