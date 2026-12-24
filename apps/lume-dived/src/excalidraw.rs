@@ -15,7 +15,7 @@ use std::time::Duration;
 use lume_wm::DiveInputOp;
 use serde_json::{Value, json};
 
-use crate::canvas_photo::{ABOVE, BELOW, Photo, seen, size_of};
+use crate::canvas_photo::{ABOVE, AROUND, BELOW, LEFT, Photo, seen, size_of};
 use crate::diagram::{FONT, Form, Placed};
 use crate::scene::page_focus::Place;
 
@@ -127,14 +127,20 @@ impl From<Place> for Focus {
     }
 }
 
-/// Brings what is selected into view, at 100% or less. It is in no undo and changes no drawing. The only key of
-/// the drawing beside the paste, which goes out with its text.
+/// The keys of the drawing, beside the paste that goes out with its text. All of them only change how the canvas is
+/// looked at: they are in no undo and change no drawing. Written with Shift, for with Ctrl the browser has them too.
+///
+/// Brings what is selected into view, at 100% or less.
 const SHOW: [&str; 2] = ["shift", "2"];
+/// Back to 100%, with the middle of the page where it is.
+const FULL: [&str; 2] = ["shift", "0"];
+/// 10% less, the same way.
+const LESS: [&str; 2] = ["shift", "minus"];
 
 /// Whether `op` is something the drawing sends. Whoever puts the hands to work refuses the rest.
 pub(crate) fn may_send(op: &DiveInputOp) -> bool {
     match op {
-        DiveInputOp::KeyCombo { keys } => keys.as_slice() == SHOW,
+        DiveInputOp::KeyCombo { keys } => [SHOW, FULL, LESS].iter().any(|key| keys.as_slice() == key),
         DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => true,
         DiveInputOp::PointerClick { button, count, .. } => *button == lume_wm::DiveMouseButton::Left && *count == 1,
         _ => false,
@@ -155,6 +161,16 @@ impl View {
     /// empty canvas has a menu there, and Excalidraw pastes nothing while the pointer is on a button.
     fn free(self) -> (f64, f64) {
         (self.x + self.w * 2.0 / 3.0, self.y + f64::midpoint(ABOVE, self.h - BELOW))
+    }
+
+    /// How often to press [`LESS`] to see all that a diagram of the size of `whole` may cover at 100%, wherever in the
+    /// window it is pasted: the browser may see the pointer where the user has it. That is half of the diagram more
+    /// than the page on each side. `None` when it would be so small that thin lines are not seen any more.
+    fn away(self, whole: [f64; 4], scale: f64) -> Option<usize> {
+        let part = |window: f64, before: f64, size: f64| (window - 2.0 * before) / (window + size + AROUND);
+        let zoom = part(self.w, LEFT, whole[2] - whole[0]).min(part(self.h, ABOVE, whole[3] - whole[1]));
+        let tenths = (zoom * 10.0).floor().min(9.0);
+        (tenths / 10.0 * scale >= LEAST).then(|| 10 - tenths as usize)
     }
 }
 
@@ -196,6 +212,8 @@ pub(crate) const fn says(end: &Result<Shown, Failed>) -> &'static str {
 
 /// The smallest letter that is read without effort, in pixels of the window.
 const READS: f64 = 12.0;
+/// A line of one pixel is seen down to this size.
+const LEAST: f64 = 0.3;
 /// How many times the canvas is moved to find an empty view.
 const MOVES: usize = 4;
 /// How many pictures are waited for the diagram in.
@@ -208,9 +226,18 @@ fn moment() -> Duration {
 
 /// Puts `placed` on the canvas, at most once, and says what is seen of it.
 pub(crate) async fn draw<H: Hands>(hands: &mut H, view: View, placed: &Placed) -> Result<Shown, Failed> {
-    let at = view.free();
+    let (at, whole) = (view.free(), bounds(placed));
     on_the_canvas(hands, at).await.map_err(Failed::Stopped)?;
-    let empty = empty_view(hands, view).await?;
+    let first = hands.photo().await.map_err(Failed::Stopped)?;
+    // Empty as far as the diagram can get, or at least as far as the window shows.
+    let around = match view.away(whole, first.scale) {
+        Some(steps) => empty_around(hands, view, steps).await?,
+        None => None,
+    };
+    let (empty, mut clear) = match around {
+        Some(empty) => (empty, true),
+        None => (empty_view(hands, view).await?.ok_or(Failed::NoRoom)?, false),
+    };
     // Finding it took a while.
     if hands.focus().await.map_err(Failed::Stopped)? != Focus::Canvas {
         return Err(Failed::Stopped("the canvas lost the focus".into()));
@@ -222,21 +249,40 @@ pub(crate) async fn draw<H: Hands>(hands: &mut H, view: View, placed: &Placed) -
     }
 
     // From here on it may be there, so that a picture that fails is a diagram that was not seen.
-    let there = arrived(hands, &empty).await.ok_or(Failed::NotSeen)?;
-    let whole = bounds(placed);
-    // What goes past the view that was empty may be over something.
-    let clear = size_of(there, &empty, whole).is_some();
-    if !matches!(hands.focus().await, Ok(Focus::Canvas)) || hands.send(vec![DiveInputOp::KeyCombo { keys: SHOW.map(Into::into).to_vec() }]).await.is_err() {
-        return Ok(Shown::Unsure);
+    let there = arrived(hands, &empty).await;
+    clear |= there.is_some_and(|there| size_of(there, &empty, whole).is_some());
+    let mut size = None;
+    if press(hands, &[SHOW]).await.is_ok()
+        && let Ok(now) = hands.photo().await
+    {
+        size = seen(&now, Some(&empty)).and_then(|there| size_of(there, &now, whole));
     }
+    match size {
+        // It may have come under the panel, where it was not seen before.
+        None if there.is_none() => Err(Failed::NotSeen),
+        Some(size) if clear => Ok(if size * FONT < READS { Shown::TooSmall } else { Shown::Whole }),
+        _ => Ok(Shown::Unsure),
+    }
+}
+
+/// Presses `keys` one after the other, with the canvas seen in focus right before.
+async fn press<H: Hands>(hands: &mut H, keys: &[[&str; 2]]) -> Result<(), String> {
+    if hands.focus().await? != Focus::Canvas {
+        return Err("the canvas lost the focus".into());
+    }
+    hands.send(keys.iter().map(|key| DiveInputOp::KeyCombo { keys: key.map(Into::into).to_vec() }).collect()).await?;
     tokio::time::sleep(moment() * 2).await;
-    let Ok(now) = hands.photo().await else { return Ok(Shown::Unsure) };
-    let size = seen(&now, Some(&empty)).and_then(|there| size_of(there, &now, whole));
-    Ok(match size.filter(|_| clear) {
-        None => Shown::Unsure,
-        Some(size) if size * FONT < READS => Shown::TooSmall,
-        Some(_) => Shown::Whole,
-    })
+    Ok(())
+}
+
+/// Finds a place that is empty in the window and around it, `steps` away, and gives the picture of it at 100%.
+async fn empty_around<H: Hands>(hands: &mut H, view: View, steps: usize) -> Result<Option<Photo>, Failed> {
+    press(hands, &[&[FULL][..], vec![LESS; steps].as_slice()].concat()).await.map_err(Failed::Stopped)?;
+    let away = empty_view(hands, view).await?;
+    press(hands, &[FULL]).await.map_err(Failed::Stopped)?;
+    let now = hands.photo().await.map_err(Failed::Stopped)?;
+    // What was too thin to be seen from away is seen now.
+    Ok(away.filter(|away| seen(&now, Some(away)).is_none()).map(|_| now))
 }
 
 /// Gives the canvas the focus with one click, if nothing has it.
@@ -258,11 +304,12 @@ async fn on_the_canvas<H: Hands>(hands: &mut H, at: (f64, f64)) -> Result<(), St
     Err("the canvas of Excalidraw did not take the focus".into())
 }
 
-/// A picture of the canvas with none of the drawing in it, after it was moved there if it had to be.
-async fn empty_view<H: Hands>(hands: &mut H, view: View) -> Result<Photo, Failed> {
+/// A picture of the canvas with none of the drawing in it, after it was moved there if it had to be. `None` when
+/// there is no such place near.
+async fn empty_view<H: Hands>(hands: &mut H, view: View) -> Result<Option<Photo>, Failed> {
     let mut last = hands.photo().await.map_err(Failed::Stopped)?;
     if seen(&last, None).is_none() {
-        return Ok(last);
+        return Ok(Some(last));
     }
     let (x, y) = view.free();
     // Both ways, or a long line would look as if it were a part of the page that stays.
@@ -273,11 +320,11 @@ async fn empty_view<H: Hands>(hands: &mut H, view: View) -> Result<Photo, Failed
         let now = hands.photo().await.map_err(Failed::Stopped)?;
         // What did not move along is of the page: the menu and the hints of an empty canvas.
         if seen(&now, Some(&last)).is_none() {
-            return Ok(now);
+            return Ok(Some(now));
         }
         last = now;
     }
-    Err(Failed::NoRoom)
+    Ok(None)
 }
 
 /// Where the diagram is once two pictures show it the same.
@@ -340,6 +387,14 @@ pub(crate) mod tests {
                 assert!(may_send(&op), "{op:?}");
                 match &op {
                     DiveInputOp::PointerScroll { dx, dy } => self.pan = (self.pan.0 + dx / self.zoom, self.pan.1 + dy / self.zoom),
+                    DiveInputOp::KeyCombo { keys } if keys[1] != "2" => {
+                        let zoom = if keys[1] == "0" { 1.0 } else { ((self.zoom - 0.1) * 10.0).round() / 10.0 };
+                        // the middle of the page stays where it is
+                        let stays = |pan: f64, middle: f64| pan + middle / self.zoom - middle / zoom;
+                        self.pan = (stays(self.pan.0, 640.0), stays(self.pan.1, 515.0));
+                        self.zoom = zoom;
+                    }
+                    DiveInputOp::KeyCombo { .. } if self.drawn.is_empty() => {}
                     DiveInputOp::KeyCombo { .. } => {
                         // in the middle of the page, in steps of 10%
                         let [l, t, r, b] = *self.drawn.last().unwrap();
@@ -426,7 +481,7 @@ pub(crate) mod tests {
     async fn an_empty_canvas_takes_it_at_once() {
         let (end, canvas) = drawn(Canvas::default()).await;
         assert_eq!(end, Ok(Shown::Whole));
-        assert_eq!((canvas.pasted, canvas.sent.len()), (1, 1), "the key that shows it alone");
+        assert!(canvas.pasted == 1 && canvas.sent.iter().all(|op| matches!(op, DiveInputOp::KeyCombo { .. })), "it was not moved");
         assert_eq!(says(&end), "Desenhei. Confira as ligações.");
     }
 
@@ -457,7 +512,7 @@ pub(crate) mod tests {
     async fn a_paste_that_is_not_seen_is_said_and_left_alone() {
         for answer in [Ok(()), Err(NotPasted::Unread)] {
             let (end, canvas) = drawn(Canvas { pastes: |_| None, answer, ..Canvas::default() }).await;
-            assert_eq!((end, canvas.pasted, canvas.sent.len()), (Err(Failed::NotSeen), 1, 0));
+            assert_eq!((end, canvas.pasted), (Err(Failed::NotSeen), 1));
         }
         // it was read late, and it is there
         let (end, _) = drawn(Canvas { answer: Err(NotPasted::Unread), ..Canvas::default() }).await;
@@ -473,17 +528,41 @@ pub(crate) mod tests {
         }
     }
 
-    /// Where the user has the pointer the diagram may go past the view that was empty.
+    /// Wherever the user has the pointer, for the browser may paste there: with things all around right behind the
+    /// edges of the window, where a view that is empty does not show them.
     #[tokio::test]
-    async fn what_goes_past_the_empty_view_is_not_called_whole() {
-        let (end, _) = drawn(Canvas { pointer: Some((1270.0, 500.0)), ..Canvas::default() }).await;
-        assert_eq!(end, Ok(Shown::Unsure));
+    async fn it_goes_over_nothing_wherever_the_pointer_of_the_user_is() {
+        let around = [[-120.0, 0.0, -20.0, 930.0], [1300.0, 0.0, 1400.0, 930.0], [0.0, -120.0, 1280.0, -20.0], [0.0, 950.0, 1280.0, 1050.0]];
+        for pointer in [(260.0, 240.0), (1250.0, 240.0), (260.0, 840.0), (1250.0, 840.0), (640.0, 540.0), (20.0, 500.0)] {
+            let (end, canvas) = drawn(Canvas { drawn: around.to_vec(), pointer: Some(pointer), ..Canvas::default() }).await;
+            assert_eq!(end, Ok(Shown::Whole), "{pointer:?}");
+            assert!(around.iter().all(|old| !overlaps(old, canvas.drawn.last().unwrap())), "{pointer:?}");
+        }
+    }
+
+    /// Lines so far apart that a window fits between them, and nothing bigger does.
+    #[tokio::test]
+    async fn without_room_around_what_goes_past_the_view_is_not_called_whole() {
+        let lines: Vec<Area> = (-40..40).map(|n| [-90_000.0, f64::from(n) * 1500.0, 90_000.0, f64::from(n) * 1500.0 + 1.0]).collect();
+        let (end, canvas) = drawn(Canvas { drawn: lines.clone(), pointer: Some((1250.0, 540.0)), ..Canvas::default() }).await;
+        assert_eq!((end, canvas.pasted), (Ok(Shown::Unsure), 1));
+        let (end, _) = drawn(Canvas { drawn: lines, ..Canvas::default() }).await;
+        assert_eq!(end, Ok(Shown::Whole));
+    }
+
+    #[test]
+    fn how_far_to_go_away_is_known_before() {
+        let steps = |w, h, scale| View { x: 0.0, y: 0.0, w, h }.away([0.0, 0.0, 420.0, 540.0], scale);
+        assert_eq!((steps(2880.0, 1620.0, 0.89), steps(1920.0, 1200.0, 1.0), steps(1280.0, 930.0, 1.0)), (Some(5), Some(6), Some(7)));
+        // too small a window, too big a diagram, and too small a picture
+        assert_eq!((steps(1280.0, 700.0, 1.0), steps(1920.0, 1200.0, 0.6), steps(400.0, 300.0, 1.0)), (None, None, None));
+        assert_eq!(View { x: 0.0, y: 0.0, w: 1920.0, h: 1200.0 }.away([0.0, 0.0, 3000.0, 400.0], 1.0), None);
     }
 
     #[tokio::test]
     async fn a_copy_of_the_same_browser_stops_it_before_anything_is_drawn() {
         let (end, canvas) = drawn(Canvas { answer: Err(NotPasted::CopiedHere), ..Canvas::default() }).await;
-        assert_eq!((&end, canvas.drawn.len(), canvas.sent.len()), (&Err(Failed::CopiedHere), 0, 0));
+        assert_eq!((&end, canvas.drawn.len()), (&Err(Failed::CopiedHere), 0));
         assert!(says(&end).starts_with("Você copiou algo neste navegador"));
     }
 
@@ -491,12 +570,17 @@ pub(crate) mod tests {
     async fn without_the_focus_nothing_is_pasted_and_nothing_pressed() {
         let (end, canvas) = drawn(Canvas { focus: vec![Focus::Elsewhere], ..Canvas::default() }).await;
         assert!(matches!(end, Err(Failed::Stopped(_))) && canvas.pasted == 0 && canvas.sent.is_empty());
-        // it left while the view was looked for
-        let (end, canvas) = drawn(Canvas { focus: vec![Focus::Canvas, Focus::Elsewhere], ..Canvas::default() }).await;
+        // it left before the first key, and while the view was looked for
+        let left_after = |looks: usize| Canvas { focus: [vec![Focus::Canvas; looks], vec![Focus::Elsewhere]].concat(), ..Canvas::default() };
+        let (end, canvas) = drawn(left_after(1)).await;
         assert!(matches!(end, Err(Failed::Stopped(_))) && canvas.pasted == 0 && canvas.sent.is_empty());
+        for looks in [2, 3] {
+            let (end, canvas) = drawn(left_after(looks)).await;
+            assert!(matches!(end, Err(Failed::Stopped(_))) && canvas.pasted == 0, "{looks}");
+        }
         // and after the paste: it is there, and is not brought into view
-        let (end, canvas) = drawn(Canvas { focus: vec![Focus::Canvas, Focus::Canvas, Focus::Elsewhere], ..Canvas::default() }).await;
-        assert_eq!((end, canvas.pasted, canvas.sent.len()), (Ok(Shown::Unsure), 1, 0));
+        let (end, canvas) = drawn(left_after(4)).await;
+        assert_eq!((end, canvas.pasted), (Ok(Shown::Unsure), 1));
         // one click when nothing has it, however long the tree takes to say so
         let (end, canvas) = drawn(Canvas { focus: vec![Focus::Nowhere, Focus::Nowhere, Focus::Canvas], ..Canvas::default() }).await;
         assert_eq!(end, Ok(Shown::Whole));
@@ -507,15 +591,17 @@ pub(crate) mod tests {
     async fn no_picture_means_no_diagram_or_one_that_was_not_seen() {
         let (end, canvas) = drawn(Canvas { photos_left: 0, ..Canvas::default() }).await;
         assert!(matches!(end, Err(Failed::Stopped(_))) && canvas.pasted == 0);
-        let (end, canvas) = drawn(Canvas { photos_left: 1, ..Canvas::default() }).await;
+        let (end, canvas) = drawn(Canvas { photos_left: 3, ..Canvas::default() }).await;
         assert_eq!((end, canvas.pasted), (Err(Failed::NotSeen), 1));
     }
 
     #[test]
-    fn only_the_key_that_shows_it_may_go_out() {
+    fn only_the_keys_that_change_the_view_may_go_out() {
         let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(ToString::to_string).collect() };
-        assert!(may_send(&combo(&SHOW)));
-        let others: [&[&str]; 9] = [&["ctrl", "a"], &["ctrl", "c"], &["ctrl", "x"], &["ctrl", "v"], &["ctrl", "z"], &["ctrl", "shift", "z"], &["shift", "1"], &["2"], &[]];
+        for key in [SHOW, FULL, LESS] {
+            assert!(may_send(&combo(&key)));
+        }
+        let others: [&[&str]; 11] = [&["ctrl", "0"], &["ctrl", "minus"], &["ctrl", "a"], &["ctrl", "c"], &["ctrl", "x"], &["ctrl", "v"], &["ctrl", "z"], &["ctrl", "shift", "z"], &["shift", "1"], &["2"], &[]];
         for keys in others {
             assert!(!may_send(&combo(keys)), "{keys:?}");
         }

@@ -21,14 +21,14 @@ pub(crate) struct Photo {
 /// What the page has before the canvas, at most, in pixels of the window: the bars of the browser and the tools
 /// above, the panel at the left, the buttons below. A list that is open at the right is not known here.
 pub(crate) const ABOVE: f64 = 226.0;
-const LEFT: f64 = 247.0;
+pub(crate) const LEFT: f64 = 247.0;
 const RIGHT: f64 = 24.0;
 pub(crate) const BELOW: f64 = 76.0;
 
 /// Colors as close as this are the same: a picture is compressed.
 const SAME: u8 = 40;
 /// What Excalidraw draws around what is selected, both sides together.
-const AROUND: f64 = 48.0;
+pub(crate) const AROUND: f64 = 48.0;
 
 fn same(a: [u8; 3], b: [u8; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= SAME)
