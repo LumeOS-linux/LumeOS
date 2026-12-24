@@ -878,6 +878,9 @@ impl DiveApp {
         if !self.daemon_connected {
             return "Offline".into();
         }
+        if self.comes_on() {
+            return "Dive is starting…".into();
+        }
         if !self.config.enabled {
             return "Dive is off".into();
         }
@@ -910,9 +913,19 @@ impl DiveApp {
         answer_height(&said) + if self.offers_control() { TURN_ON_H * if self.offers_a11y_off() { 2.0 } else { 1.0 } } else { 0.0 }
     }
 
+    /// Whether the Dive is to be on and nothing acts yet, for LumeOS did not say that it listens for Esc twice.
+    fn comes_on(&self) -> bool {
+        self.daemon_connected && self.status.coming_on
+    }
+
+    /// What the button of the Dive asks for. While it comes on that is to end it.
+    fn turns_on(&self) -> bool {
+        !self.config.enabled && !self.comes_on()
+    }
+
     /// What the user reads while the Dive is off, and why it is when they did not turn it off.
     fn off_text(&self) -> Option<String> {
-        let off = self.daemon_connected && !self.config.enabled;
+        let off = self.daemon_connected && self.turns_on();
         off.then(|| {
             let why = self.status.off_notice.as_deref();
             [Some(DIVE_OFF), why, self.status.accessibility.and_then(a11y_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")
@@ -921,27 +934,48 @@ impl DiveApp {
 
     /// Whether the user may take back the accessibility that the Dive turned on.
     fn offers_a11y_off(&self) -> bool {
-        self.daemon_connected && !self.config.enabled
+        self.daemon_connected && self.turns_on()
             && matches!(self.status.accessibility, Some(Accessibility::StillOn | Accessibility::SettingOn | Accessibility::NotOff))
     }
 
     /// What the user reads while the Dive is on and something about it is not as it should be.
     fn on_text(&self) -> Option<&'static str> {
         let no_way_back = self.daemon_connected && self.config.enabled && self.status.accessibility == Some(Accessibility::NoWayBack);
-        self.outside_text().or(no_way_back.then_some(A11Y_NO_WAY_BACK))
+        self.outside_text().or(self.comes_on().then_some(COMING_ON)).or(no_way_back.then_some(A11Y_NO_WAY_BACK))
     }
 
     /// The button that turns it on, and what comes back with it.
     fn turn_on_label(&self) -> &'static str {
+        if self.comes_on() {
+            return "Starting… click to turn it off";
+        }
         match self.status.mode {
             DiveMode::Act => "Turn on: it clicks and types for you",
             DiveMode::Guide => "Turn on: it only looks",
         }
     }
 
+    /// The same button in the settings, where it stays when the Dive is on.
+    fn control_label(&self) -> &'static str {
+        if self.config.enabled && !self.comes_on() { "On" } else { self.turn_on_label() }
+    }
+
     /// Whatever the bubble says while the Dive is off, the button that turns it on is under it.
     fn offers_control(&self) -> bool {
-        self.off_text().is_some() && self.current_bubble().is_some()
+        let waits = self.comes_on() && !self.config.enabled;
+        (self.off_text().is_some() || waits) && self.current_bubble().is_some()
+    }
+
+    /// The bubble says that the Dive comes on once the user clicked, and not at every login; and no longer than it is so.
+    fn tell_coming_on(&mut self, was: bool) {
+        if self.comes_on() {
+            if !was && !self.config.enabled {
+                self.tell_off();
+            }
+        } else if self.bubble_text == COMING_ON {
+            self.bubble_text.clear();
+            self.tell_off();
+        }
     }
 
     fn tell_off(&mut self) {
@@ -1007,6 +1041,9 @@ impl DiveApp {
 
 const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twice, the screen was locked, or Dive lost it and cannot tell. \
      Write a request here, or turn Control off and on, to let them.";
+
+const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc twice, which stops it, and does nothing in your windows until then.\n\
+     If this stays, restart the computer.";
 
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.\nTurning it on also turns on accessibility: apps then \
      describe what their windows show, and every program of your account can read that.";
@@ -1217,6 +1254,7 @@ impl Application for DiveApp {
                     if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut || a11y {
                         self.tell_off();
                     }
+                    self.tell_coming_on(was.coming_on);
                     if self.is_busy() {
                         self.heard_of_turn();
                     } else if was_busy && self.sent.is_none() {
@@ -1535,7 +1573,7 @@ impl Application for DiveApp {
             }
             Msg::ToggleEnabled => {
                 // The daemon answers with the settings: until then nothing is on.
-                let on = !self.config.enabled;
+                let on = self.turns_on();
                 return cosmic::task::future(async move {
                     Msg::RequestResult(send_request(ClientRequest::SetControl { on }).await)
                 });
@@ -2154,7 +2192,7 @@ impl DiveApp {
         // `enabled`. Off is the daemon's to keep; here it is only shown.
         // Without the daemon a button would turn nothing on.
         let control: Element<'_, Msg> = if self.daemon_connected {
-            chip(if self.config.enabled { "On" } else { self.turn_on_label() }, self.config.enabled, Msg::ToggleEnabled)
+            chip(self.control_label(), self.config.enabled && !self.comes_on(), Msg::ToggleEnabled)
         } else {
             text(NOT_RUNNING).size(12.0).class(cosmic::theme::Text::Color(muted)).into()
         };
@@ -2785,6 +2823,46 @@ mod tests {
         assert!(hud.says_it_outside(&open) && !hud.says_it_outside(&shut));
         let _ = hud.update(event(status(false)));
         assert_eq!(hud.outside_text(), None);
+    }
+
+    #[test]
+    fn a_dive_that_comes_on_says_so_and_its_button_ends_it() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = |coming_on, notice: Option<&str>| DaemonEvent::Status {
+            status: DiveStatus { coming_on, off_notice: notice.map(Into::into), ..DiveStatus::default() },
+        };
+        let config = |enabled| DaemonEvent::ConfigUpdated { config: DiveConfig { enabled, ..DiveConfig::default() } };
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        assert!(hud.turns_on());
+        // the click, and until LumeOS listens
+        let _ = hud.update(event(status(true, None)));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble().as_deref()), ("Dive is starting…", Some(COMING_ON)));
+        assert!(hud.offers_control() && !hud.turns_on() && hud.off_text().is_none(), "the same button ends it");
+        assert!(hud.turn_on_label().contains("turn it off") && hud.control_label() == hud.turn_on_label());
+        // on, but not heard of yet, and then it is
+        let _ = hud.update(event(config(true)));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble(), hud.offers_control()), ("Dive is starting…", None, false));
+        assert_ne!(hud.control_label(), "On", "nothing acts yet");
+        let _ = hud.update(event(status(false, None)));
+        assert_eq!((hud.capsule_label().as_str(), hud.control_label(), hud.on_text()), ("Lume Dive", "On", None));
+        assert!(!hud.turns_on());
+        // LumeOS went away, or the session begins locked: the pill and the settings say it, and no bubble comes up
+        let _ = hud.update(event(status(true, None)));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble(), hud.on_text()), ("Dive is starting…", None, Some(COMING_ON)));
+        // it did not come on, for the same reason as the last time: the bubble does not go on saying that it does
+        for (last, notice) in [(None, None), (Some("why"), Some("why"))] {
+            let _ = hud.update(event(config(false)));
+            let _ = hud.update(event(status(false, last)));
+            let _ = hud.update(event(status(true, last)));
+            assert_eq!(hud.current_bubble().as_deref(), Some(COMING_ON));
+            let _ = hud.update(event(status(false, notice)));
+            assert!(hud.current_bubble().is_some_and(|said| said.starts_with(DIVE_OFF) && said.ends_with(notice.unwrap_or(DIVE_OFF))));
+            assert!(hud.offers_control() && hud.turns_on());
+        }
+        let _ = hud.update(event(status(true, None)));
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert_eq!(hud.capsule_label(), "Offline");
     }
 
     #[test]
