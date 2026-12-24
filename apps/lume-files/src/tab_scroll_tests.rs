@@ -1259,6 +1259,44 @@ fn a_search_says_where_with_no_room_for_the_column() {
     lume_ui::text::set_scale(was);
 }
 
+/// The column it is sorted by stays where there is room for just one, with
+/// large letters too.
+#[test]
+fn the_sorted_column_stays_with_large_letters() {
+    use viewprefs::{Column, Place, SortBy};
+    if !crate::test_home::alone("tab_scroll_tests::the_sorted_column_stays_with_large_letters") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    say_long(&mut sim);
+    let tab = sim.app.tab_mut();
+    tab.tree_pref = true;
+    for date in &mut tab.modified {
+        *date = "Today, 03:40".into();
+    }
+    let was = lume_ui::text::scale();
+    for (size, w, by, want) in [
+        (12.5_f32, 680.0, SortBy::Modified, &[Column::Size, Column::Modified][..]),
+        (12.5, 520.0, SortBy::Modified, &[Column::Modified]),
+        (18.0, 680.0, SortBy::Name, &[Column::Size]),
+        (18.0, 680.0, SortBy::Modified, &[Column::Modified]),
+        (18.0, 520.0, SortBy::Modified, &[]),
+    ] {
+        lume_ui::text::set_scale(size / 13.0);
+        sim.app.tab_mut().sort.by = by;
+        let words = words(&mut sim, w);
+        let (app, seen) = (&sim.app, sim.app.columns_seen());
+        let room = view::columns_room(app.tab(), &app.effective_layout(), app.content_w());
+        let all = view::sized_columns(app.tab(), viewprefs::Columns::default(), app.tab().sort);
+        let what = format!("letters of {size}, {w} wide, by {by:?}: room for {room}, Size {}, Modified {}", all.width(Column::Size), all.width(Column::Modified));
+        assert_eq!(seen.shown(Place::Folder), want, "{what}");
+        for col in [Column::Size, Column::Modified] {
+            assert_eq!(words.iter().any(|(text, _)| text == col.label()), want.contains(&col), "{what}: {}", col.label());
+        }
+    }
+    lume_ui::text::set_scale(was);
+}
+
 /// A column that is dragged stops where the names would have less than theirs,
 /// and none goes or comes back until it is let go.
 #[test]
