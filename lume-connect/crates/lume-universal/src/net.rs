@@ -1058,6 +1058,59 @@ pub(crate) mod tests {
         assert!(matches!(b.event().await, Event::Down { id: i, .. } if i == id));
     }
 
+    /// What BlueZ hands over is one more stream: it proves the same key, and takes a visit.
+    #[tokio::test]
+    async fn by_bluetooth_it_is_the_same_channel() {
+        let shared = |events| Shared {
+            keys: Ring::new(&[("phone", 7), ("stranger", 8)]),
+            peers: watch::channel(BTreeSet::from(["phone".to_string()])).1,
+            events,
+            pending: Semaphore::new(MAX_PENDING),
+            next: AtomicU64::new(1),
+        };
+        let (etx, mut events) = mpsc::channel(16);
+        let pair = || {
+            let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+            a.set_nonblocking(true).unwrap();
+            (UnixStream::from_std(a).unwrap(), Line::bluetooth(b.into()).unwrap())
+        };
+        for (who, key) in [("phone", [9; 32]), ("stranger", [8; 32])] {
+            let (mut far, near) = pair();
+            let sh = shared(etx.clone());
+            let (_, r) = tokio::join!(channel::dial(&mut far, &key, &hello(who)), connection(near, "bt", &sh));
+            assert!(r.is_err(), "{who}");
+        }
+        assert!(events.try_recv().is_err());
+        let (mut far, near) = pair();
+        let sh = shared(etx);
+        let device = async {
+            let keys = channel::dial(&mut far, &[7; 32], &hello("phone")).await.unwrap();
+            let Some(Event::Up { by: By::Bluetooth, tx, .. }) = events.recv().await else { panic!() };
+            let mut reader = Reader::new(&mut far, &keys.desktop);
+            tx.send(ToDevice::Enter).await.unwrap();
+            tx.send(ToDevice::Text("senha".into())).await.unwrap();
+            let mut got = Vec::new();
+            while got.last() != Some(&ToDevice::Text("senha".into())) {
+                got.extend(ToDevice::decode(&reader.next().await.unwrap()));
+            }
+            assert!(got.contains(&ToDevice::Enter), "{got:?}");
+        };
+        // It ends with the stream.
+        let (r, ()) = tokio::join!(connection(near, "bt", &sh), async {
+            device.await;
+            drop(far);
+        });
+        assert!(r.is_ok());
+        assert!(matches!(events.recv().await, Some(Event::Down { .. })));
+    }
+
+    #[test]
+    fn the_bluetooth_address_is_told_only_when_there_is_one() {
+        assert!(payload(&BTreeSet::new(), &BTreeSet::new(), 1).get("bluetooth").is_none());
+        let radio = BTreeSet::from(["74:97:79:0A:1B:2C".to_string()]);
+        assert_eq!(payload(&BTreeSet::new(), &radio, 1)["bluetooth"], json!(["74:97:79:0A:1B:2C"]));
+    }
+
     /// As `lumed` starts it: nothing listens, and no device is told anything.
     #[tokio::test]
     async fn without_a_key_of_their_own_nothing_listens() {
