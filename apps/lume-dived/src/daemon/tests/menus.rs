@@ -1292,8 +1292,10 @@ async fn a_menu_and_a_file_of_one_name_are_asked_about() {
     assert!(question.contains("1) menu.txt em ~/Documents; 2) o menu ou programa"), "{question}");
     let before = asked();
     assert!(start_prompt_turn(&shared, "o menu".into(), None, Some(DiveEngine::Claude)).await.ok);
+    // now, for the request is forgotten once it ends
+    assert_eq!(shared.lock().await.asked, "open the File menu");
     let (_, answer) = finished(&mut events).await;
-    assert_eq!((shared.lock().await.asked.as_str(), asked() > before, inputs(&seen)), ("open the File menu", true, 0), "{answer}");
+    assert_eq!((asked() > before, inputs(&seen)), (true, 0), "{answer}");
     HOME.set(None);
     describe_screen(None);
     let _ = fs::remove_dir_all(home);
