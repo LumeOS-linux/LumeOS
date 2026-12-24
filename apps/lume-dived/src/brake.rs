@@ -753,13 +753,15 @@ mod tests {
 
     /// What may start a process, by file and how many times. Which programs they are is for
     /// `nothing_else_in_dive_starts_a_model`; the apps the user asks for start here, in `Clear::start`.
-    const SPAWNS: [(&str, usize); 10] = [
+    const SPAWNS: [(&str, usize); 12] = [
         ("aim.rs", 1),
         ("brain.rs", 1),
         ("brake.rs", 1),
         ("direto.rs", 1),
         ("ears.rs", 2),
         ("engine.rs", 1),
+        ("neon.rs", 1),
+        ("neon_door.rs", 1),
         ("review.rs", 1),
         ("speaker.rs", 1),
         ("tray.rs", 1),

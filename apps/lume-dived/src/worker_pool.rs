@@ -263,6 +263,7 @@ impl Drop for Trip {
 /// Thread-safe persistent warm worker manager for Fast-tier turns.
 #[derive(Clone)]
 pub struct WarmWorkerPool {
+    neon: crate::neon::Neon,
     inner: Arc<Mutex<Hands>>,
     warming: Arc<AtomicBool>,
     switch: Switch,
@@ -274,6 +275,7 @@ pub struct WarmWorkerPool {
 impl WarmWorkerPool {
     pub(crate) fn new(switch: Switch) -> Self {
         Self {
+            neon: crate::neon::Neon::new(switch.clone()),
             inner: Arc::default(),
             warming: Arc::new(AtomicBool::new(false)),
             switch,
@@ -283,8 +285,13 @@ impl WarmWorkerPool {
         }
     }
 
+    pub(crate) fn neon(&self) -> crate::neon::Neon {
+        self.neon.clone()
+    }
+
     /// Ends the warm workers: the Dive was turned off.
     pub(crate) async fn rest(&self) {
+        self.neon.rest().await;
         crate::direto::rest().await;
         let all: Vec<_> = self.inner.lock().await.all().collect();
         for worker in all {
@@ -314,6 +321,10 @@ impl WarmWorkerPool {
 
     /// Spawns a background pre-warm task (non-blocking) so that a process nobody asked anything is hot before you speak.
     pub fn prewarm_in_background(&self, config: DiveConfig) {
+        // Only where it is the one that answers: everywhere else it is Claude, whatever the settings say.
+        if config.uses_neon() && crate::direct::Allowed::here().is_some() {
+            return self.neon.warm(&config);
+        }
         crate::direto::warm(&config);
         let spec = WorkerSpec::for_fast(&config);
         let pool = self.clone();
@@ -353,6 +364,7 @@ impl WarmWorkerPool {
     pub fn recycle_and_prewarm(&self, config: DiveConfig) {
         let pool = self.clone();
         tokio::spawn(async move {
+            pool.neon.rest().await;
             {
                 let mut guard = pool.inner.lock().await;
                 for old in guard.all() {

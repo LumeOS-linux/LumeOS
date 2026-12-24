@@ -360,7 +360,7 @@ impl SharedState {
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
-            engine: config.engine.answering().0,
+            engine: who_answers(&config, config.engine).0,
             mode: config.default_mode,
             compositor_connected: false,
             lease_active: false,
@@ -2710,7 +2710,7 @@ fn read_again(st: &mut SharedState) -> bool {
     }
     st.config = DiveConfig { enabled: false, ..config };
     st.status.mode = st.config.default_mode;
-    st.status.engine = st.config.engine.answering().0;
+    st.status.engine = who_answers(&st.config, st.config.engine).0;
     st.status.voice_reply = st.config.voice_reply;
     st.status.off_notice = notice;
     st.broadcast_status();
@@ -2936,11 +2936,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 return DaemonReply::err(why);
             }
             config.keep_switch_of(&st.config);
-            let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
+            let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin
+                || st.config.uses_neon() != config.uses_neon()
+                || config.uses_neon() && st.config.agy_bin != config.agy_bin;
             if st.config.engine != config.engine {
                 st.engine_notice_given = false;
             }
-            st.status.engine = config.engine.answering().0;
+            st.status.engine = who_answers(&config, config.engine).0;
             st.status.voice_reply = config.voice_reply;
             st.allow(config.default_mode, config.enabled);
             if !config.voice_reply
@@ -2982,10 +2984,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::SetEngine { engine } => {
             let mut st = shared.lock().await;
-            let (answers, why) = engine.answering();
+            let (answers, why) = who_answers(&st.config, engine);
             st.status.engine = answers;
             st.config.engine = engine;
             st.engine_notice_given = false;
+            if st.config.neon {
+                st.worker_pool.recycle_and_prewarm(st.config.clone());
+            }
             st.save_settings();
             if let Some(why) = why {
                 st.status.last_message = Some(why.into());
@@ -4253,7 +4258,7 @@ pub(crate) async fn start_prompt_turn(
         let (prompt, is_other) = (other.clone().unwrap_or(prompt), other.is_some());
         // The one before, when it did not end.
         tell_times(&mut st, End::Replaced);
-        let engine = st.config.engine.answering().0;
+        let engine = who_answers(&st.config, st.config.engine).0;
         st.times.start(entered, engine);
         // What the turn before still does ends here, before this one is allowed anything.
         st.halt_motion();
@@ -4591,7 +4596,7 @@ pub(crate) async fn start_prompt_turn(
                 detail: prompt.clone(),
             },
         });
-        let why = st.config.engine.answering().1.or(engine_override.and_then(|e| e.answering().1));
+        let why = who_answers(&st.config, st.config.engine).1.or(engine_override.and_then(|e| who_answers(&st.config, e).1));
         if let Some(why) = why
             && !std::mem::replace(&mut st.engine_notice_given, true)
         {
@@ -4724,7 +4729,8 @@ pub(crate) fn direct_turn(
             () = halted(&shared, epoch) => crate::direct::Ended { ok: false, say: not_done(STOPPED, None) },
             ended = async {
                 match &mind {
-                    crate::direct::Mind::Lines { config } => Box::pin(crate::direto::run(&shared, config, &prompt, epoch, allowed)).await,
+                    crate::direct::Mind::Lines { config } => Box::pin(crate::direto::run(&shared, config, None, &prompt, epoch, allowed)).await,
+                    crate::direct::Mind::Neon { neon, config } => Box::pin(crate::direto::run(&shared, config, Some(neon), &prompt, epoch, allowed)).await,
                     mind => Box::pin(crate::direct::run(&shared, mind, &prompt, epoch, allowed)).await,
                 }
             } => ended,
@@ -5413,7 +5419,15 @@ fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
 }
 
 /// Why the model's own process failed, in the user's words. What it wrote goes to the log.
+/// The engine that answers when `engine` is chosen, and what to tell the user when it is another. Neon has only the direct Dive.
+fn who_answers(config: &DiveConfig, engine: DiveEngine) -> (DiveEngine, Option<&'static str>) {
+    if crate::direct::Allowed::here().is_some() { config.answers(engine) } else { engine.answering() }
+}
+
 fn why_no_answer(error: &str) -> String {
+    if let Some(words) = crate::neon::in_words(error) {
+        return words.into();
+    }
     if error == crate::engine::NO_ANSWER {
         return in_plain_words(error).into();
     }

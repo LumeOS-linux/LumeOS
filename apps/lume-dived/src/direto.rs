@@ -25,6 +25,7 @@ use crate::daemon::{self, SharedState, refresh_windows};
 use crate::direct::{Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, typing, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
+use crate::neon::{self, Neon};
 use crate::scene::Scene;
 use crate::times::{self, Part, Spent};
 use crate::{doing, keyper, refusal, trace};
@@ -86,6 +87,8 @@ fn longest_edge(width: f64, height: f64) -> u32 {
 
 /// How it names a place. Another model may count otherwise.
 pub(crate) const PIXELS: &str = "coordinates are whole pixels of the last picture, origin top-left";
+/// The words of Freefall for it (`GRID_NOTE`).
+pub(crate) const GRID: &str = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right";
 
 pub(crate) fn rules(places: &str) -> String {
     format!(
@@ -188,13 +191,10 @@ impl Talk {
         let fresh = self.pictures == 0;
         self.pictures += u32::from(picture.is_some());
         self.picture_bytes += bytes;
-        let mut trip = Trip {
-            asked: Instant::now(),
-            told: json!({
+        let mut trip = Trip::new(json!({
                 "path": "direct", "worker": if fresh { "new" } else { "same" }, "age_ms": self.started.elapsed().as_millis() as u64, "text_bytes": text.len(),
                 "picture_bytes": bytes, "pictures": self.pictures, "all_pictures_bytes": self.picture_bytes, "end": "dropped",
-            }),
-        };
+        }));
         let image = picture.map(|frame| json!({ "type": "image", "source": { "type": "base64", "media_type": frame.mime_type, "data": frame.base64 } }));
         let content: Vec<Value> = image.into_iter().chain([json!({ "type": "text", "text": text })]).collect();
         let line = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content } }));
@@ -247,13 +247,17 @@ impl Talk {
 }
 
 /// One question, for the record: numbers and classes, and no word of the user, the screen or the model.
-struct Trip {
+pub(crate) struct Trip {
     asked: Instant,
     told: Value,
 }
 
 impl Trip {
-    fn first_byte(&mut self) {
+    pub(crate) fn new(told: Value) -> Self {
+        Self { asked: Instant::now(), told }
+    }
+
+    pub(crate) fn first_byte(&mut self) {
         if self.told["first_byte_ms"].is_null() {
             self.told["first_byte_ms"] = json!(self.asked.elapsed().as_millis() as u64);
         }
@@ -264,6 +268,46 @@ impl Drop for Trip {
     fn drop(&mut self) {
         self.told["total_ms"] = json!(self.asked.elapsed().as_millis() as u64);
         trace::emit("model.trip", self.told.take());
+    }
+}
+
+/// Who writes the lines.
+enum Writer {
+    /// One conversation, which holds what it was told and shown before.
+    Claude(Box<Talk>),
+    /// A session for each question, so all that it is to know goes along, and the picture always.
+    Neon(Neon),
+}
+
+impl Writer {
+    async fn take(config: &DiveConfig, neon: Option<&Neon>) -> Result<Self, String> {
+        match neon {
+            Some(neon) => Ok(Self::Neon(neon.clone())),
+            None => Talk::take(config).await.map(|talk| Self::Claude(Box::new(talk))),
+        }
+    }
+
+    /// The ones it still knows of.
+    fn pictures(&self) -> u32 {
+        match self {
+            Self::Claude(talk) => talk.pictures,
+            Self::Neon(_) => 0,
+        }
+    }
+
+    async fn ask(&mut self, config: &DiveConfig, text: &str, frame: &CapturedFrame, is_new: bool, out: UnboundedSender<String>, spent: &mut Spent) -> Result<(), String> {
+        match self {
+            Self::Claude(talk) => talk.ask(text, Some(frame).filter(|_| is_new), out, spent).await,
+            Self::Neon(neon) => {
+                let rules = rules(GRID);
+                let mut trip = Trip::new(json!({
+                    "path": "neon", "text_bytes": rules.len() + text.len(), "picture_bytes": frame.base64.len(), "pictures": 1, "end": "dropped",
+                }));
+                let answer = neon.stream(config, &rules, text, frame, out, spent, &mut trip).await;
+                trip.told["end"] = json!(answer.as_ref().err().map_or("answered", |err| neon::class(err)));
+                answer
+            }
+        }
     }
 }
 
@@ -531,11 +575,11 @@ impl Round {
 }
 
 /// Works on `request` until the model says that it is done. Whoever calls drops this future for a stop: the process of the model
-/// goes with it, and no line that comes later runs.
-pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, request: &str, epoch: u64, _: Allowed) -> Ended {
+/// goes with it, and no line that comes later runs. With `neon` that one writes the lines, and else Claude.
+pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, neon: Option<&Neon>, request: &str, epoch: u64, _: Allowed) -> Ended {
     let ended = |ok, say: &str| Ended { ok, say: say.into() };
     let mut hands = Hands::default();
-    let mut talk: Option<Talk> = None;
+    let mut talk: Option<Writer> = None;
     let mut seen: Option<CapturedFrame> = None;
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
@@ -549,7 +593,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         } else {
             doing::now(shared, doing::LOOKS.into()).await;
         }
-        talk = talk.filter(|talk| talk.pictures < PICTURES);
+        talk = talk.filter(|talk| talk.pictures() < PICTURES);
         if talk.is_none() {
             seen = None;
         }
@@ -559,52 +603,58 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
         let picture_ms = looked.elapsed().as_millis() as u64;
-        let scale = Scale::of(&look.frame);
+        let scale = if neon.is_some() { Scale::grid(&look.frame) } else { Scale::of(&look.frame) };
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
 
         doing::waits(shared, doing::FOR_THE_MODEL).await;
         let asked = Instant::now();
         let mut now = match talk.take() {
             Some(talk) => talk,
-            None => match Talk::take(config).await {
+            None => match Writer::take(config, neon).await {
                 Ok(talk) => talk,
                 Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
             },
         };
-        let picture = if is_new {
+        let picture = if neon.is_some() {
+            // Its size would be one more way to tell a place.
+            format!("The attached picture is the screen as it is now{}.\n", if is_new { "" } else { ", and it did not change since the last commands" })
+        } else if is_new {
             format!("IMAGE={}x{}, the screen as it is now.\n", look.frame.width, look.frame.height)
         } else {
             format!("IMAGE={}x{} as before: the screen did not change since the last picture.\n", look.frame.width, look.frame.height)
         };
-        let before = if now.pictures > 0 || history.is_empty() {
+        let before = if now.pictures() > 0 || history.is_empty() {
             String::new()
         } else {
             format!("Commands of this task that ran already, the latest last:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
         };
         let text = format!("{picture}Windows:\n{}{}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale));
-        let mut reader = Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height));
+        let mut reader = if neon.is_some() { Reader::grid() } else { Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height)) };
         reader.items(look.scene.as_deref().into_iter().flat_map(listed).map(|e| (i64::from(e.id), true)));
 
         let mut this = Round::default();
         let mut spent = Spent::default();
         let answer = {
             let (out, mut pieces) = unbounded_channel();
-            let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new), out, &mut spent));
+            let mut ask = Box::pin(now.ask(config, &text, &look.frame, is_new, out, &mut spent));
             let mut answer: Option<Result<(), String>> = None;
             let mut model = Some(times::part(shared, Part::Model).await);
             loop {
                 let due = hands.due();
                 let reads = tokio::select! {
                     biased;
-                    // It ends with the answer, which holds the other end.
-                    piece = pieces.recv() => match piece {
-                        Some(piece) => reader.feed(&piece),
-                        None => break,
-                    },
+                    // First, so that an answer that failed is known of before its last lines are.
                     said = &mut ask, if answer.is_none() => {
                         answer = Some(said);
                         continue;
                     }
+                    // It ends with the answer, which holds the other end.
+                    piece = pieces.recv() => match piece {
+                        // It tried a tool, or broke: what came with that is not acted on.
+                        Some(_) if neon.is_some() && matches!(answer, Some(Err(_))) => continue,
+                        Some(piece) => reader.feed(&piece),
+                        None => break,
+                    },
                     () = async { tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()).await }, if due.is_some() => {
                         this.let_go = hands.let_go(shared).await.or(this.let_go.take());
                         continue;
@@ -616,6 +666,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 drop(model.take());
                 let _time = times::part(shared, Part::Hands).await;
                 for read in reads {
+                    if answer.is_none()
+                        && let std::task::Poll::Ready(said) = futures_util::poll!(&mut ask)
+                    {
+                        answer = Some(said);
+                    }
+                    if neon.is_some() && matches!(answer, Some(Err(_))) {
+                        break;
+                    }
                     carry_out(shared, read, &mut this, &mut hands, scale, look.scene.as_deref(), asked).await;
                 }
                 drop(_time);
@@ -644,7 +702,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             json!({
                 "round": round, "way": "lines", "picture_ms": picture_ms, "new_picture": is_new, "total_ms": asked.elapsed().as_millis() as u64,
                 "first_act_ms": this.first_act.map(|took| took.as_millis() as u64), "ran": this.ran.len(), "skipped": this.skipped,
-                "failed": this.broken.is_some(), "let_go": this.let_go.is_some(), "done": this.done.is_some(), "end": failed.as_deref().map(refusal::class),
+                "failed": this.broken.is_some(), "let_go": this.let_go.is_some(), "done": this.done.is_some(), "end": failed.as_deref().map(|why| if neon.is_some() { neon::class(why) } else { refusal::class(why) }),
             }),
         );
         history.append(&mut this.ran.clone());
@@ -654,7 +712,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if let Some(why) = failed {
             failures += 1;
             // What ran is in `history`, so another process may go on.
-            if !refusal::may_pass(&why) || failures >= FAILED {
+            if !(refusal::may_pass(&why) || neon.is_some() && neon::may_pass(&why)) || failures >= FAILED {
                 return ended(false, &daemon::long_failure(&why, !history.is_empty()));
             }
             told = this.told();

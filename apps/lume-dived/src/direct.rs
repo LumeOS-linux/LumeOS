@@ -188,6 +188,8 @@ pub(crate) struct NoAnswer {
 /// of the picture before they leave `ask`. To stop it, drop the future: whatever it started has to end with it.
 pub(crate) enum Mind {
     Claude { pool: WarmWorkerPool, config: DiveConfig },
+    /// Gemini 4 Neon, in the loop by lines.
+    Neon { neon: crate::neon::Neon, config: DiveConfig },
     /// Claude too, one act per line and each at once: it has a loop of its own, `direto.rs`.
     Lines { config: DiveConfig },
     #[cfg(test)]
@@ -196,7 +198,11 @@ pub(crate) enum Mind {
 
 impl Mind {
     /// The one that the mark of this machine names: "json" for a whole list of acts at a time. Any other word, or none, is by lines.
+    /// Neon where the settings choose it.
     pub(crate) fn of_here(pool: WarmWorkerPool, config: DiveConfig) -> Self {
+        if config.uses_neon() {
+            return Self::Neon { neon: pool.neon(), config };
+        }
         let named = std::fs::read_to_string(daemon::home().join(MARK)).unwrap_or_default();
         if named.trim() == "json" { Self::Claude { pool, config } } else { Self::Lines { config } }
     }
@@ -206,6 +212,7 @@ impl Mind {
         match self {
             Self::Claude { pool, config } => pool.prewarm_in_background(config.clone()),
             Self::Lines { config } => crate::direto::warm(config),
+            Self::Neon { neon, config } => neon.warm(config),
             #[cfg(test)]
             Self::Script(_) => {}
         }
@@ -216,6 +223,7 @@ impl Mind {
         match self {
             Self::Claude { pool, .. } => pool.rest().await,
             Self::Lines { .. } => crate::direto::rest().await,
+            Self::Neon { neon, .. } => neon.rest().await,
             #[cfg(test)]
             Self::Script(_) => {}
         }
@@ -229,7 +237,7 @@ impl Mind {
                 let raw = Box::pin(pool.ask_once(config, &text, picture, spent)).await;
                 raw.map_err(|error| NoAnswer { class: refusal::class(&error), may_pass: refusal::may_pass(&error), error }).and_then(|raw| read(&raw))
             }
-            Self::Lines { .. } => Err(NoAnswer { class: "unreadable", error: "the lines have a loop of their own".into(), may_pass: false }),
+            Self::Lines { .. } | Self::Neon { .. } => Err(NoAnswer { class: "unreadable", error: "the lines have a loop of their own".into(), may_pass: false }),
             #[cfg(test)]
             Self::Script(answers) => {
                 let next = answers.lock().unwrap().pop_front();
@@ -306,14 +314,22 @@ pub(crate) struct Scale {
     of: (f64, f64),
     at: (f64, f64),
     size: (f64, f64),
+    /// The last place counts too: a grid from 0 to 1000 has it at the far edge.
+    to_the_edge: bool,
 }
 
 impl Scale {
+    /// The same screen on a grid from 0 to 1000, whatever the size of the picture.
+    pub(crate) fn grid(frame: &CapturedFrame) -> Self {
+        Self { of: (1000.0, 1000.0), to_the_edge: true, ..Self::of(frame) }
+    }
+
     pub(crate) fn of(frame: &CapturedFrame) -> Self {
         Self {
             of: (f64::from(frame.width), f64::from(frame.height)),
             at: (f64::from(frame.logical_x), f64::from(frame.logical_y)),
             size: (f64::from(frame.logical_width), f64::from(frame.logical_height)),
+            to_the_edge: false,
         }
     }
 
@@ -325,6 +341,9 @@ impl Scale {
 
     /// `None` for a point outside of the picture.
     pub(crate) fn screen(self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+        // Half a place before it, which is on the screen still.
+        let near = |at: f64, end: f64| if self.to_the_edge && at == end { end - 0.5 } else { at };
+        let (x, y) = (near(x, self.of.0), near(y, self.of.1));
         let inside = (0.0..self.of.0).contains(&x) && (0.0..self.of.1).contains(&y);
         inside.then(|| (self.at.0 + x * self.size.0 / self.of.0, self.at.1 + y * self.size.1 / self.of.1))
     }
@@ -771,6 +790,52 @@ mod tests {
         assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::StepLog { step } if step.kind == doing::PHRASE && step.detail == "Abrindo o menu")), "{told:?}");
         assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: true, summary } if summary == "Está desenhado.")), "{told:?}");
         drop(cli);
+    }
+
+    fn neon(agy: &crate::neon::tests::FakeAgy) -> Mind {
+        Mind::Neon { neon: crate::neon::Neon::new(crate::switch::Switch::new(true)), config: DiveConfig { enabled: true, ..agy.config.clone() } }
+    }
+
+    fn piece(text: &str) -> String {
+        let text = text.replace('"', "\\\"").replace('\n', "\\n");
+        format!(r#"printf '%s\n' '{{"method":"session/update","params":{{"sessionId":"'$s'","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}'"#)
+    }
+
+    const ENDS: &str = r#"echo '{"id":'$id',"result":{"stopReason":"end_turn"}}'"#;
+
+    /// The same loop with Neon, which tells places from 0 to 1000 and gets a session and a picture for each round.
+    #[tokio::test]
+    async fn neon_acts_by_lines_on_its_own_grid() {
+        let first = piece("click 500 250\nclick 1000 1000\nclick 1001 5");
+        let agy = crate::neon::tests::FakeAgy::new("direct", &format!("q=$((q+1)); if [ $q = 1 ]; then {first}\nelse {}\nfi\n{ENDS}", piece("done \"Pronto mesmo.\"")));
+        let (shared, seen, task) = turn_of("neon-lines", neon(&agy)).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        let places: Vec<_> = sent(&seen).iter().map(|op| (op["x"].as_f64().unwrap(), op["y"].as_f64().unwrap())).collect();
+        assert_eq!(places, [(400.0, 150.0), (799.6, 599.7)], "of a screen of 800x600");
+        let told: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: true, summary } if summary == "Pronto mesmo.")), "{told:?}");
+        let prompts: Vec<_> = agy.heard().into_iter().filter(|line| line.contains("session/prompt")).collect();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts.iter().all(|prompt| prompt.contains(crate::direto::GRID) && prompt.contains("\"image\"") && !prompt.contains("whole pixels")), "{prompts:?}");
+        assert!(prompts[1].contains("Commands of this task that ran already") && prompts[1].contains("click 500 250"), "a new session knows nothing of before");
+    }
+
+    /// What came together with the tool is not acted on, and the request ends there.
+    #[tokio::test]
+    async fn a_tool_of_neon_ends_the_request_and_nothing_goes_out() {
+        let tool = r#"echo '{"method":"session/update","params":{"sessionId":"'$s'","update":{"sessionUpdate":"tool_call"}}}'"#;
+        let line = |text: &str| piece(text).replacen("printf '%s\\n' '", "", 1);
+        // In one write, so that all of it is there at once.
+        let both = format!("printf '%s\\n%s\\n' '{} {}", line("click 500 250\nclick 10 10\n"), tool.replacen("echo ", "", 1));
+        let agy = crate::neon::tests::FakeAgy::new("direct-tool", &format!("{both}\n{ENDS}"));
+        let (shared, seen, task) = turn_of("neon-tool", neon(&agy)).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        assert!(sent(&seen).is_empty(), "{:?}", sent(&seen));
+        let told: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(told.iter().any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: false, summary } if summary.contains("tentou usar uma ferramenta"))), "{told:?}");
+        assert_eq!(agy.heard().iter().filter(|line| line.contains("session/prompt")).count(), 1, "it is not asked again");
     }
 
     /// The model is still writing: what it wrote so far is on the screen already, what is held does not stay down, and after a stop
