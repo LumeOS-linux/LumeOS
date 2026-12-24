@@ -1468,6 +1468,39 @@ async fn an_entry_that_nobody_lists_is_judged_by_what_it_is_called() {
     }
 }
 
+/// Nobody knows the name of such an entry, and the question says so. The yes is for the menu that was open: once it is
+/// closed the click would land on what was under it.
+#[tokio::test]
+async fn a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open() {
+    for (name, stays, by_model) in [("stays", true, Some("Excluir")), ("stays-unnamed", true, None), ("closes", false, Some("Excluir"))] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-asked-{name}"), "ok", vec![Some(gtk())]);
+        let shared = acting(&sock);
+        a_picture();
+        describe_screen(Some(listed(vec![element("Ver detalhes", 185.0, 185.0, false)])));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        only_asks(&shared, "exporta o relatório").await;
+        let mut hud = confirm::tests::cards(&*shared.lock().await);
+        let mut click = json!({ "type": "click", "x": 200, "y": 200 });
+        if let Some(name) = by_model {
+            click["name"] = json!(name);
+        }
+        let user = async {
+            let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
+            let called = by_model.map_or("Clico num ponto do menu aberto?".into(), |name| format!("Clico na entrada do menu que o modelo chama de «{name}»?"));
+            assert!(question.line().starts_with(&called) && question.line().contains("Não sei o nome da entrada."), "{}", question.line());
+            if !stays {
+                after_inputs(&sock, 0, here());
+            }
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            answer.send(true).unwrap();
+        };
+        let (reply, ()) = tokio::join!(steps_of(&shared, vec![click]), user);
+        assert_eq!((reply.ok, acts(&seen).len()), (stays, usize::from(stays)), "{name}: {:?}", reply.error);
+        assert!(hud.none_came(), "{name}: asked once");
+        describe_screen(None);
+    }
+}
+
 /// An entry that the app lists is judged by its name, as any button is.
 #[tokio::test]
 async fn an_entry_that_is_listed_is_judged_by_its_name() {

@@ -3413,7 +3413,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     if !first {
                         return Err(ONE_AT_A_TIME.into());
                     }
-                    let at = Setting { guess: Some(&meant.said), ..Setting::new(kind, front, &scene) };
+                    let at = Setting { guess: Some(&meant.said), in_menu, ..Setting::new(kind, front, &scene) };
                     asks = Some(confirm::subject(&client, at).await?);
                     continue;
                 };
@@ -3494,6 +3494,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         dialog: text.dialog,
                         inside: text.inside.clone(),
                         alike: twins > 1,
+                        in_menu: element.menu,
                         ..Setting::new(kind, front, &scene)
                     };
                     asks = Some(confirm::subject(&client, at).await?);

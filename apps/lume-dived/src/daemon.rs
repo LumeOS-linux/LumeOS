@@ -7247,7 +7247,11 @@ async fn dispatch_once(
     if let Some(yes) = &yes && let Some(back) = crate::actions::pointer_first(ops) {
         // Another window may have come since: not even the pointer goes there.
         refresh_windows(shared).await;
-        let there = in_front(&shared.lock().await.wm_state).is_some_and(|w| w.id == yes.window());
+        let there = {
+            let wm = &shared.lock().await.wm_state;
+            // While a menu has the keyboard no window does, and the question was about an entry of it.
+            in_front(wm).or_else(|| crate::brake::menu_owner(wm).filter(|_| yes.in_menu())).is_some_and(|w| w.id == yes.window())
+        };
         if !there {
             return_lease(shared, Some(lease)).await;
             return Err(confirm::CHANGED.into());

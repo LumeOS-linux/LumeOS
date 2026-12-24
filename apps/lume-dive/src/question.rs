@@ -211,6 +211,7 @@ pub(crate) mod tests {
             deal: Default::default(),
             gains: Vec::new(),
             guess: false,
+            in_menu: false,
             loses: false,
             in_page: true,
             site: vec!["loja.exemplo.com".into()],

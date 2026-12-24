@@ -109,6 +109,8 @@ pub struct Subject {
     pub text: Text,
     /// `name` is what the model calls it: nothing on the screen says what it is.
     pub guess: bool,
+    /// It is an entry of an open menu.
+    pub in_menu: bool,
     /// `text` is what is left without the signs that this program would change.
     pub cut: bool,
     /// For an app of LumeOS, and for a file that may run.
@@ -170,6 +172,7 @@ impl Subject {
             again: false,
             text: Text::None,
             guess: false,
+            in_menu: false,
             cut: false,
             app: None,
         }
@@ -277,12 +280,14 @@ pub struct Setting<'a> {
     pub alike: bool,
     /// What the model calls it, when nobody knows what it is.
     pub guess: Option<&'a str>,
+    /// It is an entry of an open menu.
+    pub in_menu: bool,
 }
 
 impl<'a> Setting<'a> {
     /// Something that nobody describes.
     pub fn new(kind: Kind, window: &'a WmWindow, scene: &'a Scene) -> Self {
-        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: None }
+        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: None, in_menu: false }
     }
 
     /// Of the text around, what tells why this is asked.
@@ -373,6 +378,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         alike: at.alike,
         text,
         guess: at.element.is_none() && at.guess.is_some(),
+        in_menu: at.in_menu,
         cut: false,
         app: None,
     })
@@ -848,6 +854,11 @@ impl Yes {
     pub fn window(&self) -> &str {
         &self.0.window
     }
+
+    /// Whether it was about an entry of an open menu.
+    pub fn in_menu(&self) -> bool {
+        self.0.in_menu
+    }
 }
 
 /// How far one try to do something came.
@@ -993,7 +1004,11 @@ async fn in_front(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
 async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Option<String>) -> Result<(), String> {
     // The HUD lets go of the keyboard with the answer, and then the window comes back by itself.
     let there = async || {
-        let now = in_front(shared).await;
+        let mut now = in_front(shared).await;
+        if now.is_none() && asked.in_menu {
+            // Its menu is still open, and has the keyboard: to bring the window back would close it.
+            now = crate::brake::menu_owner(&shared.lock().await.wm_state).map(|w| w.id.clone()).filter(|id| *id == asked.window);
+        }
         // A stop ends the wait too.
         Brake::admit(shared, &Action::Lease).await?;
         if !shared.lock().await.wm_state.windows.iter().any(|w| w.id == asked.window) {
@@ -1139,6 +1154,7 @@ fn bare(id: u64, subject: &Subject) -> Question {
         inside: String::new(),
         near: String::new(),
         guess: false,
+        in_menu: false,
         loses: subject.loses(),
         dialog: false,
         keys: subject.keys.clone(),
@@ -1174,6 +1190,7 @@ fn question(id: u64, subject: &Subject) -> Question {
             _ => Does::Press,
         },
         guess: subject.guess,
+        in_menu: subject.in_menu,
         what: match closes {
             _ if subject.cut => program_of(&subject.app_id).into(),
             true if subject.private => String::new(),
@@ -1281,6 +1298,7 @@ pub(crate) mod tests {
             alike: false,
             again: false,
             guess: false,
+            in_menu: false,
             cut: false,
             app: None,
         }
