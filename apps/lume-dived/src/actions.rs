@@ -2225,8 +2225,13 @@ async fn type_into(
         let (client, element) = (client.clone(), element.clone());
         async move { client.read_text(&element).await }
     };
-    let checked = |verified: Option<bool>, retried: bool, error: Option<&String>| {
-        trace::emit("text.checked", json!({ "element": element.name, "verified": verified, "retried": retried, "ms": started.elapsed().as_millis() as u64, "error": error }));
+    // `why` tells the ends apart that look the same from outside, and the rest what kind of field it was.
+    let checked = |verified: Option<bool>, why: &str, retried: bool, error: Option<&String>| {
+        trace::emit("text.checked", json!({
+            "element": element.name, "role": element.role, "one_line": replace, "in_page": element.page.is_some(), "why": why,
+            "gone": why == "gone", "growing": why == "growing",
+            "verified": verified, "retried": retried, "ms": started.elapsed().as_millis() as u64, "error": error,
+        }));
     };
     let was_there = std::sync::atomic::AtomicBool::new(false);
     loop {
@@ -2248,19 +2253,19 @@ async fn type_into(
         let took = was_there && matches!(field, Field::Gone(_));
         if (!held && !took || enters && held) && !client.wait_focused(element, Duration::ZERO).await {
             let why = lost_focus(&element.name);
-            checked(held.then_some(true), retried, Some(&why));
+            checked(held.then_some(true), "lost_focus", retried, Some(&why));
             return Err(why);
         }
         let taken = matches!(field, Field::Gone(_));
         let shown = match field {
             Field::Holds(shown) => {
-                checked(Some(true), retried, None);
+                checked(Some(true), "holds", retried, None);
                 return Ok(Some(shown));
             }
             Field::Differs(shown) | Field::Gone(shown) | Field::Begins(shown) => shown,
             // It is still coming in, or it does not say: typing again would double it.
-            _ => {
-                checked(None, retried, None);
+            other => {
+                checked(None, if other == Field::Growing { "growing" } else { "unread" }, retried, None);
                 return Ok(None);
             }
         };
@@ -2272,20 +2277,29 @@ async fn type_into(
         }
         // Typed again, it would be in the conversation twice, or in the race. Letters that are all there were not taken.
         if taken && (was_there || (moved || shown.is_empty()) && !letters(&shown)) {
-            trace::emit("text.checked", json!({ "element": element.name, "verified": null, "gone": true, "retried": retried, "ms": started.elapsed().as_millis() as u64 }));
+            checked(None, "gone", retried, None);
             shared.lock().await.text_is_unsure(true);
             let now = if is_only_a_mask(&shown) { "is empty now" } else { "holds only a part of it now" };
             return Err(format!("{GONE}{now}{GONE_WHERE}"));
         }
         // The letters are right and a sign is not there: the app may have cut it, and would cut it again.
         let only_signs = !text.chars().any(char::is_alphanumeric) && !text.is_ascii();
-        if !moved || coming || letters(&shown) || only_signs {
-            checked(None, retried, None);
+        let unsure = match () {
+            // What was there before the text, all along: it is not typed again, and no Enter goes after it.
+            () if !moved && !retried => Some("old_text"),
+            () if !moved => Some("same_after_retry"),
+            () if letters(&shown) => Some("sign_cut"),
+            () if coming => Some("part"),
+            () if only_signs => Some("only_signs"),
+            () => None,
+        };
+        if let Some(why) = unsure {
+            checked(None, why, retried, None);
             return Ok(None);
         }
         if retried || !replace {
             let why = not_shown(&element.name, &shown);
-            checked(Some(false), retried, Some(&why));
+            checked(Some(false), "differs", retried, Some(&why));
             return Err(why);
         }
         retried = true;
