@@ -625,6 +625,8 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                 window = Some(id);
             }
             Err(why) => {
+                // Something of the shell took the letters so far, so there it is reached.
+                let why = if window.as_deref() == Some(SCREEN) && why == NOBODY_THERE { "what they went to, as the launcher, closed or lost the keyboard".into() } else { why };
                 (record.end, record.error) = ("refused", Some(why.clone()));
                 return Err(if at == 0 { why } else { format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()) });
             }
@@ -1486,5 +1488,59 @@ pub(crate) mod tests {
         };
         assert!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None)).await.is_err());
         assert!(seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").all(|r| r["target_window_id"] == "loses-focus"));
+    }
+
+    /// A window that takes no keys now, as while the launcher is open.
+    fn behind_the_launcher() -> WmState {
+        WmState {
+            windows: vec![lume_wm::WmWindow { id: "menu-elsewhere".into(), width: 800, height: 600, focused: true, ..Default::default() }],
+            focused_window: Some("menu-elsewhere".into()),
+            ..WmState::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_that_began_in_the_launcher_stops_when_it_closes() {
+        let (sock, seen) = daemon::tests::fake_comp("has-screen-closes", "ok");
+        let shared = daemon::tests::acting(&sock);
+        shared.lock().await.wm_state = behind_the_launcher();
+        let goes = async {
+            while daemon::tests::inputs(&seen) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // this one would take whatever came
+            let mut wm = behind_the_launcher();
+            wm.windows[0].id = "1".into();
+            wm.focused_window = Some("1".into());
+            shared.lock().await.wm_state = wm;
+        };
+        let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None)), goes);
+        assert_eq!(went.unwrap_err(), "only the first 6 of 28 characters were typed, and then: what they went to, as the launcher, closed or lost the keyboard");
+        let to: Vec<_> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(to, ["menu-elsewhere", SCREEN, SCREEN, SCREEN, SCREEN], "none for the window that is there now");
+    }
+
+    /// The same race that takes a word back in a window, typed where no window has the keyboard.
+    #[tokio::test]
+    async fn nothing_is_taken_back_where_no_window_is() {
+        const TEXT: &str = "the quick brown fox jumps over the lazy dog and then it sleeps for a while";
+        let words: Vec<&'static str> = TEXT.split(' ').collect();
+        let (sock, seen) = daemon::tests::fake_comp("has-screen-race", "ok");
+        let shared = daemon::tests::acting(&sock);
+        shared.lock().await.wm_state = behind_the_launcher();
+        let mut field = crate::scene::tests::element("race", 0.0, 0.0, false);
+        field.states = 1 << crate::scene::STATE_EDITABLE | 1 << 12;
+        let mut screen = crate::scene::Scene::empty(1, None, "");
+        screen.elements.push(field);
+        crate::actions::tests::describe_screen(Some(screen));
+        // without what the window turned down
+        let went = |seen: &std::sync::Mutex<Vec<serde_json::Value>>| std::sync::Mutex::new(seen.lock().unwrap().iter().filter(|r| r["target_window_id"] == SCREEN).cloned().collect::<Vec<_>>());
+        let (now, all) = (Arc::clone(&seen), words.clone());
+        crate::scene::tests::FIELD.set(Some(Box::new(move || Some(race_shows(&went(&now), &all, 13).0))));
+        assert_eq!(daemon::as_task(&shared, write(&shared, TEXT, Some(400))).await, Ok(()));
+        let (stays, done) = race_shows(&went(&seen), &words, 13);
+        assert!(done == 2 && stays.starts_with("brwn "), "it has a wrong word in it, which a window would have had taken back: {stays:?}, {done}");
+        let backs = sent(&seen).iter().filter(|op| op["keys"][0] == "BackSpace").count();
+        assert_eq!(backs, 0);
     }
 }

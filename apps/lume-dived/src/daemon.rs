@@ -9478,6 +9478,12 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("settled-")) => {
                                 json!({ "ok": true, "settled": req["target_window_id"] == "settled-yes" })
                             }
+                            // the launcher closes after three batches
+                            Some("dive_input") if req["target_window_id"] == crate::direct::SCREEN && socket.to_string_lossy().contains("screen-closes")
+                                && log.lock().unwrap().iter().filter(|r| r["target_window_id"] == crate::direct::SCREEN).count() > 3 =>
+                            {
+                                json!({ "ok": false, "error": "refused: nothing there has the keyboard", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
                             // it has windows only, or nothing but a window is there
                             Some("dive_input") if req["target_window_id"] == crate::direct::SCREEN && !socket.to_string_lossy().contains("has-screen") => {
                                 json!({ "ok": false, "error": "refused: the target window is gone", "reason": "target_gone", "ops_done": 0, "typed": 0 })
