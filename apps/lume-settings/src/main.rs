@@ -747,7 +747,7 @@ impl App {
             return widget::container(
                 widget::mouse_area(row).interaction(iced::mouse::Interaction::Pointer).on_press(Message::Select(Section::About)),
             )
-            .padding([4.0, NAV_PAD_X])
+            .padding([0.0, NAV_PAD_X, 4.0, NAV_PAD_X])
             .into();
         }
         let bg = lume_ui::sidebar::plate(look.card_bg, self.lights.active);
@@ -780,6 +780,7 @@ impl App {
                 .on_input(Message::Query)
                 .on_submit(|_| Message::SearchSubmit);
             let clear = (!self.query.is_empty()).then(|| Message::Query(String::new()));
+            // In the bar, on the line of the title.
             return widget::container(widgets::search_box(input, clear, &look)).padding([0.0, NAV_PAD_X]).into();
         }
         let input_px = widgets::scaled_px(widgets::FONT_CTL);
@@ -836,13 +837,16 @@ impl App {
         )
         .on_press(Message::Drag);
 
-        let top: Element<'_, Message> = if widgets::nevoa() { widget::Space::new().height(2).into() } else { top.into() };
-        let mut col = widget::column::with_capacity(4).push(top).push(self.search_field());
+        let mut col = widget::column::with_capacity(4);
+        if !widgets::nevoa() {
+            col = col.push(top).push(self.search_field());
+        }
         let searching = !self.query.trim().is_empty();
         if !searching {
             col = col.push(self.account_row());
         } else {
-            col = col.push(widget::Space::new().height(SEARCH_GAP));
+            // The bar leaves some of it under the field.
+            col = col.push(widget::Space::new().height(if widgets::nevoa() { 0.0 } else { SEARCH_GAP }));
         }
 
         let groups = sections::filtered(&self.query);
@@ -975,13 +979,8 @@ impl App {
             ],
             None => vec![here.into()],
         };
-        // In the middle of the page's side of the bar, and not of what the
-        // arrows and the window's buttons leave of it.
-        let w = &t.window;
-        let before = frame::title_at(2.0 * NAV_BTN + NAV_GAP) - SIDEBAR_W;
-        let after = w.gap + Light::ALL.len() as f32 * w.button + w.pad_x;
-        let clear = TITLE_CLEAR - w.gap;
-        let title = widget::container(widgets::middle_of(title, 8.0, [before, after + clear])).padding([0.0, clear, 0.0, 0.0]).width(Length::Fill);
+        // Right after the arrows. The page this one is in is the first to be cut.
+        let title = widget::container(widgets::last_whole(title, 8.0)).padding([0.0, TITLE_CLEAR - t.window.gap, 0.0, 0.0]);
         let bar = frame::bar(self.frame_lights(), p, |event| match event {
             Bar::Lights(e) => Message::Lights(e),
             Bar::Menu => Message::WindowMenu,
@@ -989,10 +988,12 @@ impl App {
             Bar::Zoom => Message::Lights(lights::Event::Press(Light::Zoom)),
         })
         .maximized(self.maximized)
+        .side(self.search_field())
         .nav(nav)
         .tabs(title);
         // What a page leaves over its first block is its own.
-        let page = frame::page(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), true, &p);
+        let page = lume_ui::shell::melt::melting(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), p.window.page);
+        let page = frame::page(page, true, &p);
         let under = widget::row::with_children(vec![self.sidebar(), page]).width(Length::Fill).height(Length::Fill);
         widget::column::with_children(vec![bar.into(), under.into()]).into()
     }
