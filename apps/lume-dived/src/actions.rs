@@ -3079,17 +3079,16 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
 }
 
 /// Whether these open a private window, in the browser that has them for it: Ctrl+Shift+N in those of the family of Chrome, and
-/// Ctrl+Shift+P in Firefox. By what lume-comp says the program is, whole, and never by a title: elsewhere the same keys make a
-/// folder or do what nobody here knows.
-fn opens_private(keys: &[String], app_id: &str) -> bool {
-    const CHROME: [&str; 10] = [
-        "google-chrome", "com.google.chrome", "chromium", "org.chromium.chromium", "brave-browser", "com.brave.browser", "vivaldi", "com.vivaldi.vivaldi",
-        "microsoft-edge", "com.microsoft.edge",
+/// Ctrl+Shift+P in Firefox. By what lume-comp says the program is, and never by a title: elsewhere the same keys make a folder or
+/// do what nobody here knows. The whole name counts and each one is written here: "chromium-bsu" is a game.
+pub(crate) fn opens_private(keys: &[String], app_id: &str) -> bool {
+    const CHROME: [&str; 14] = [
+        "google-chrome", "google-chrome-beta", "google-chrome-unstable", "com.google.chrome", "chromium", "chromium-browser", "org.chromium.chromium",
+        "brave-browser", "com.brave.browser", "vivaldi", "vivaldi-stable", "com.vivaldi.vivaldi", "microsoft-edge", "com.microsoft.edge",
     ];
-    const FIREFOX: [&str; 4] = ["firefox", "org.mozilla.firefox", "librewolf", "io.gitlab.librewolf-community"];
+    const FIREFOX: [&str; 5] = ["firefox", "firefox-esr", "org.mozilla.firefox", "librewolf", "io.gitlab.librewolf-community"];
     let app = app_id.to_lowercase();
-    // "google-chrome-beta" too, and no "chromium.fake" or "firefoxer"
-    let is = |known: &[&str]| known.iter().any(|name| app.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')));
+    let is = |known: &[&str]| known.contains(&app.as_str());
     let Some(names) = key_names(keys) else { return false };
     let holds = |letter: &str| names.len() == 3 && ["ctrl", "shift", letter].iter().all(|key| names.iter().any(|name| name == key));
     holds("n") && is(&CHROME) || holds("p") && is(&FIREFOX)
@@ -7133,6 +7132,9 @@ pub(crate) mod tests {
                     ("google-chrome", "1", p, false), ("firefox", "1", n, false),
                     // a file manager, a terminal, and what nobody knows
                     ("org.gnome.Nautilus", "1", n, false), ("lume-files", "1", n, false), ("foot", "1", n, false), ("kitty", "1", n, false),
+                    ("chromium-bsu", "1", n, false), ("google-chrome-", "1", n, false), ("google-chrome-jogo", "1", n, false), ("firefox-jogo", "1", p, false),
+                    // an app of a page, which may take the keys for itself
+                    ("chrome-abcdefgh-Default", "1", n, false),
                     ("jogo", "1", n, false), ("", "1", n, false), ("chromium.fake", "1", n, false), ("not-google-chrome", "1", n, false), ("firefoxer", "1", p, false),
                     // no window has the keyboard
                     ("google-chrome", "", n, false),
@@ -7148,9 +7150,14 @@ pub(crate) mod tests {
                         desk.sent.clear();
                         st.wm_state = desk.windows();
                     }
+                    let opens_one = keys == n || keys == p;
                     let keys = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     let said = dispatch_ops(&shared, std::slice::from_ref(&keys)).await;
                     assert_eq!((said.is_ok(), desk.lock().unwrap().sent.len()), (goes, usize::from(goes)), "{keys:?} in {app:?}, front {front:?}: {said:?}");
+                    // turned down by the list itself, where nothing else is wrong with the window
+                    if !goes && opens_one && front == "1" && !app.is_empty() && !lume_dive_core::is_terminal(app) {
+                        assert_eq!(said, Err(NOT_THIS_SHORTCUT.to_string()), "{keys:?} in {app:?}");
+                    }
                 }
             });
         }

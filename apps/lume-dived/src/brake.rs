@@ -442,7 +442,8 @@ impl Brake {
             // Whoever clicks says so before, with the name of what it clicks.
             let points = |op: &DiveInputOp| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. });
             if !ops.iter().any(points) {
-                st.asks_for_a_window(keys.is_some_and(|keys| asks_for_a_window(keys)));
+                let app = in_front(&st.wm_state).map(|front| front.app_id.clone()).unwrap_or_default();
+                st.asks_for_a_window(keys.is_some_and(|keys| asks_for_a_window(keys) || crate::actions::opens_private(keys, &app)));
             }
         }
         match action {
@@ -518,7 +519,7 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
     }
 }
 
-/// Whether these keys ask for another window of the program: Ctrl+N, and Ctrl+Shift+N.
+/// Whether these keys ask for another window of the program: Ctrl+N, and Ctrl+Shift+N. Ctrl+Shift+P does in Firefox alone.
 fn asks_for_a_window(keys: &[String]) -> bool {
     let keys: Vec<String> = keys.iter().map(|key| key.trim().to_lowercase()).collect();
     let ctrl = keys.iter().any(|key| ["ctrl", "control"].contains(&key.as_str()));
