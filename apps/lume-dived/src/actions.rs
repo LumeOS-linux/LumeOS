@@ -6013,6 +6013,8 @@ pub(crate) mod tests {
             app: &'static str,
             /// Fields that the app only finds when it is asked who has the keyboard: too small to list.
             unlisted: Option<usize>,
+            /// The screen can be photographed, whichever thread does it: see `crate::capture::PICTURE`.
+            pictures: bool,
             /// Where each widget stands, when not in its own row.
             rows: Vec<usize>,
             /// What was pressed or sent with the keyboard.
@@ -6058,6 +6060,7 @@ pub(crate) mod tests {
                     width: 200,
                     app: "org.example.form",
                     unlisted: None,
+                    pictures: false,
                     rows: Vec::new(),
                     acted: Vec::new(),
                     sent: Vec::new(),
@@ -6484,7 +6487,13 @@ pub(crate) mod tests {
                 said.lines().filter(|line| line.starts_with("SIDE BY SIDE")).for_each(|line| println!("{line}"));
                 return;
             };
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let pictures = desk.pictures;
+            let gives_one = move || {
+                if pictures {
+                    crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }));
+                }
+            };
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).on_thread_start(gives_one).enable_all().build().unwrap();
             runtime.block_on(async {
                 let desk = Arc::new(Shut::new(desk));
                 bus(dir.join("bus"), Arc::clone(&desk)).await;
@@ -9242,7 +9251,7 @@ pub(crate) mod tests {
             /// The quick model does the same by plans of its own, which are turned down when they press something again.
             #[test]
             fn a_quick_request_may_press_what_opened_the_field_once_more_to_send() {
-                let desk = Desk::new(None, vec![widget("Chat da Ana", PARAGRAPH, "Chat da Ana"), widget("Comentar", BUTTON, "")]);
+                let desk = Desk { pictures: true, ..Desk::new(None, vec![widget("Chat da Ana", PARAGRAPH, "Chat da Ana"), widget("Comentar", BUTTON, "")]) };
                 on("asked::a_quick_request_may_press_what_opened_the_field_once_more_to_send", desk, async |shared, desk| {
                     let dir = std::env::temp_dir().join(format!("lume-dived-quick-{}", std::process::id()));
                     let _ = std::fs::remove_dir_all(&dir);
