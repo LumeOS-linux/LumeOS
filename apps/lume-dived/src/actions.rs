@@ -9165,6 +9165,47 @@ pub(crate) mod tests {
                 });
             }
 
+            /// How it is now, side by side, in a conversation that is open: with an order that names nobody, "Enviar" goes out at
+            /// once and Enter asks first. Which of the two is right is for the user to say; this only holds what is so.
+            #[test]
+            fn an_order_that_names_nobody_goes_by_the_button_and_is_asked_about_for_enter() {
+                let field = Widget { one_line: false, ..widget("Mensagem", ENTRY, "") };
+                let desk = Desk { title: "Conversa", paged: true, address: Address::Told("https://chat.exemplo.com/ana"), ..Desk::new(Some(0), vec![field, widget("Enviar", BUTTON, "")]) };
+                on("asked::an_order_that_names_nobody_goes_by_the_button_and_is_asked_about_for_enter", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let mut found = Vec::new();
+                    for asked in ["manda até já", "manda até já na conversa"] {
+                        for enters in [false, true] {
+                            new_request(&shared).await;
+                            later(&shared).await;
+                            shared.lock().await.asked = asked.into();
+                            {
+                                let mut desk = desk.lock().unwrap();
+                                desk.focus = Some(0);
+                                desk.widgets[0].text.clear();
+                                desk.acted.clear();
+                            }
+                            let steps = if enters { vec![sends("até já")] } else { vec![types("até já"), on_button("Enviar")] };
+                            let mut step = Box::pin(run(&shared, &steps));
+                            let (came, report) = tokio::select! {
+                                report = &mut step => (None, report),
+                                question = hud.recv() => {
+                                    let (question, answer) = question.unwrap();
+                                    tokio::time::sleep(Duration::from_millis(260)).await;
+                                    answer.send(false).unwrap();
+                                    (Some(question.line()), step.await)
+                                }
+                            };
+                            let went = desk.lock().unwrap().acted.len();
+                            println!("SIDE BY SIDE «{asked}» by {}: asked {came:?}, went {went}, error {:?}", if enters { "Enter" } else { "the button" }, report.error);
+                            found.push((asked, enters, came.is_some(), went));
+                        }
+                    }
+                    let as_now = [("manda até já", false, false, 1), ("manda até já", true, true, 0), ("manda até já na conversa", false, false, 1), ("manda até já na conversa", true, false, 1)];
+                    assert_eq!(found, as_now);
+                });
+            }
+
             /// The quick model does the same step again on the same screen. It is judged again only when it is known that nothing
             /// went out: turned down by lume-comp or by the Dive. What went out, or may have, is not pressed twice.
             #[test]
