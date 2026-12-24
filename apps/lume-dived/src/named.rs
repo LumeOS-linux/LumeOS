@@ -320,12 +320,21 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    /// A guess counts only when something has exactly that name. All the rest goes on as it is.
+    /// A guess counts only when something has exactly that name, or has it after a "de": "a pasta de downloads". All the
+    /// rest goes on as it is.
     async fn if_there(self, shared: &Arc<TokioMutex<SharedState>>) -> Option<Self> {
         match self {
             Self::Guess(name, wanted) => {
-                let seen = look_for(shared, &name, wanted).await.ok()?;
-                (!seen.exact.is_empty()).then_some(Self::Seen(name, seen))
+                let short = strip_words(&name, &["de", "do", "da", "dos", "das"]);
+                let shorter = async { Some(look_for(shared, short?, wanted).await) };
+                // At the same time: the second search costs no second wait.
+                let (seen, other) = tokio::join!(look_for(shared, &name, wanted), shorter);
+                let seen = seen.ok()?;
+                if !seen.exact.is_empty() {
+                    return Some(Self::Seen(name, seen));
+                }
+                let (short, seen) = (short?.to_string(), other?.ok()?);
+                (!seen.exact.is_empty()).then_some(Self::Seen(short, seen))
             }
             sure => Some(sure),
         }
@@ -1342,7 +1351,7 @@ mod tests {
 
     /// What begins with the kind of a file and is no name of one, in the words of every day.
     const NO_NAMES: &[&str] = &[
-        "abre a pasta de downloads", "abre a pasta dos documentos", "abre a pasta do projeto", "abre a pasta Enviados no Gmail", "abre a pasta de spam",
+        "abre a pasta dos documentos", "abre a pasta do projeto", "abre a pasta Enviados no Gmail", "abre a pasta de spam",
         "abre a foto do perfil dela", "abre a foto dela no Instagram", "abre o vídeo do YouTube", "abre a música da Anitta no Spotify",
         "abre a planilha de gastos no navegador", "abre o arquivo mais recente", "abre o arquivo que eu baixei ontem", "abre a imagem maior", "abre o documento novo",
         "abre o vídeo em tela cheia", "abre o documento em outra aba", "abre a imagem em uma nova aba", "abre a apresentação em modo de slides",
@@ -1385,6 +1394,12 @@ mod tests {
         });
         for said in ["abre a pasta Fotos", "Abre a pasta fotos, por favor", "open the folder Fotos"] {
             assert_eq!(opens(said).as_deref(), Some(&*photos), "{said}");
+        }
+        // after a "de" too, and a name that has one is a name
+        home.put("Documents/Da Vinci/a.txt", b"x", 1);
+        home.put("Documents/Vinci/a.txt", b"x", 1);
+        for (said, folder) in [("abre a pasta de downloads", "Downloads"), ("abre a pasta das fotos", "Pictures/Fotos"), ("abre a pasta Da Vinci", "Documents/Da Vinci"), ("abre a pasta Vinci", "Documents/Vinci")] {
+            assert_eq!(opens(said), Some(home.0.join(folder)), "{said}");
         }
         assert_eq!(opens("abre o arquivo Relatório Final"), Some(home.0.join("Documents/Relatório Final.pdf")));
         // what is a name for sure is told to be missing, as ever
