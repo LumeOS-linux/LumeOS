@@ -3057,7 +3057,13 @@ mod tests {
             ("abre dados.csv, copia tudo, volta e cola", TWO, &[
                 ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
             ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
+            ("copia tudo de dados.csv e cola aqui", TWO, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
             // Between two files it is copied, and the original stays.
+            ("recorta tudo de dados.csv e cola aqui", TWO, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
             ("move isso para dados.csv", TWO, &[("", Key("ctrl+c")), ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+v"))], &[("notas.txt", "minhas notas"), ("dados.csv", "minhas notas1;2")]),
             ("escreve oi, desfaz isso", ONE, &[("", Types("oi")), ("", Key("ctrl+z"))], ONE),
             ("procura erro", ONE, &[("", By("ctrl+f", &Field)), ("", Types("erro")), ("", Key("Return"))], ONE),
@@ -3089,6 +3095,10 @@ mod tests {
             let mut pages = Pages { picked: (3, 7), copied: "acerto".into(), ..Pages::of(ONE) };
             assert_eq!((run_on(&mut pages, asked, &[("", Key("ctrl+v"))]), pages.texts()[0].1), (Ok(()), then), "{asked}");
         }
+        // What they had copied before, in the file that they asked for.
+        let mut pages = Pages { copied: "acerto".into(), ..Pages::of(TWO) };
+        let pasted = run_on(&mut pages, "abre dados.csv e cola aqui", &[("dados.csv", Brings("dados.csv")), ("", Key("ctrl+v"))]);
+        assert_eq!((pasted, pages.texts()), (Ok(()), vec![("notas.txt", "minhas notas"), ("dados.csv", "acerto1;2")]));
         // The editor was closed, and brings back what it had.
         let mut pages = Pages::of(TWO);
         let mut before = begins("abre dados.csv e escreve oi", None);
@@ -3314,6 +3324,7 @@ mod tests {
             ("procura oi", &[("o campo Replace", Field), ("", Types("oi")), ("", Key("Return"))], REPLACES),
             // What is pasted, cut, undone or copied is of the file that was asked for, and with the keyboard in its text.
             ("abre dados.csv e cola aqui", &[("dados.csv", Nothing), ("", Key("ctrl+v"))], NOT_OPEN),
+            ("copia tudo de dados.csv e cola aqui", &[("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("", Key("ctrl+v"))], NOT_OPEN),
             ("abre dados.csv e recorta a linha", &[("dados.csv", Nothing), ("", Key("ctrl+x"))], NOT_OPEN),
             ("abre dados.csv e desfaz", &[("dados.csv", Nothing), ("", Key("ctrl+z"))], NOT_OPEN),
             ("abre dados.csv e copia tudo", &[("dados.csv", Nothing), ("", Key("ctrl+c"))], NOT_OPEN),

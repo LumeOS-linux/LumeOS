@@ -951,9 +951,10 @@ impl Request {
                 None => n += 1,
             }
         }
-        // "Copia tudo de dados.csv e cola aqui".
+        // "Copia tudo de dados.csv e cola aqui". With nothing copied, "abre dados.csv e cola aqui" is for the one that was asked for.
+        let copied = self.parts.iter().any(|part| part.acts.iter().any(|act| matches!(act, Act::Copy | Act::Cut)));
         let pastes = part.acts.contains(&Act::Paste) && part.files.is_empty() && words[range.clone()].iter().any(|word| word.is(&["aqui", "here", "neste", "nesse"]));
-        if pastes && self.has_files() {
+        if pastes && copied && self.has_files() {
             part.files.push((Role::At, File::Start));
         }
         part
