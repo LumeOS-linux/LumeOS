@@ -3217,6 +3217,22 @@ fn only_opens_a_field(name: &str) -> bool {
     risk::plain(name).split_whitespace().next().is_some_and(|first| OPENS.iter().any(|opens| first.starts_with(opens)))
 }
 
+/// Whether every field close to `button` is known to be empty: there is nothing that a press could send. One that does not say
+/// what it holds may hold a text.
+async fn has_nothing_beside(client: &SceneClient, scene: &Scene, button: &Element) -> bool {
+    let fields = scene.elements.iter().filter(|e| e.is_editable() && !e.offscreen && is_close(e, button) && !risk::is_search(&as_target(e, true)));
+    let look = futures_util::future::join_all(fields.map(async |field| {
+        // An empty field of many lines may have a line of its own.
+        client.letters_in(field).await.is_some_and(|letters| letters <= i32::from(!as_target(field, true).one_line))
+    }));
+    look.await.into_iter().all(|empty| empty)
+}
+
+/// Kept in `told` for a button that brought up a field. The one that sends what is written there may have its name.
+fn opened_by(name: &str) -> String {
+    format!("only opened {name}")
+}
+
 /// What `judged` of an act comes to once the order may be spent.
 struct Ordered {
     /// What it is, when it is one that is asked about or that only an order lets out.
@@ -3657,9 +3673,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         let around = Around { near: &near, dialog: text.dialog, form: text.form, twins: 1, danger, ..around };
                         let judged = |spent| decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { spent, ..around });
                         let told = shared.lock().await.turn_guard.told.clone();
-                        let opens = only_opens_a_field(&words.name);
-                        let Ordered { kind, asked_for, spends: order, already, .. } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, opens);
-                        if let Some(order) = order.filter(|_| !opens) {
+                        // What words of a page do is not known, so "Comentar" may be what sends.
+                        let Ordered { kind, asked_for, spends: order, already, .. } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, false);
+                        if let Some(order) = order {
                             spends.extend([order.into(), pressed_at(None, kind, front, &wm, &scene, text.dialog)]);
                         }
                         // Still the same words at the same place.
@@ -3751,14 +3767,18 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     Some(pressed) => is_in_its_box(&client, &wm, front, pressed, (name.as_str(), is()), text.dialog).await,
                     None => false,
                 };
-                let spent = match told.iter().filter(|told| **told == name).count() {
+                // "Comentar" brings up the field, and another one of that name sends what is written in it.
+                let with_a_draft = told.iter().any(|told| told == WITH_A_DRAFT);
+                let only_opens = only_opens_a_field(&name) && !with_a_draft && has_nothing_beside(&client, &scene, &element).await;
+                let what = if only_opens { opened_by(&name) } else { name.clone() };
+                let spent = match told.iter().filter(|told| **told == what).count() {
                     0 => false,
                     1 if pressed.as_ref().is_some_and(|pressed| pressed["entry"] == name.as_str()) => !in_its_box,
                     _ => true,
                 };
                 // "Excluir…" only opens the box that asks, and the yes is for the button there.
                 let asks_first = element.menu && ["…", "..."].iter().any(|end| element.name.trim_end().ends_with(end));
-                let opens = asks_first || !draft && only_opens_a_field(&name);
+                let opens = asks_first || only_opens;
                 let Ordered { kind, asked_for, agreed, spends: order, already } = once_for_all(judged(spent)?, is, &told, opens || in_its_box);
                 if !opens {
                     spends.extend(order.map(String::from));
@@ -3767,7 +3787,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     }
                 }
                 if agreed && !asks_first {
-                    spends.push(name);
+                    spends.push(what);
                     if risk::loses(&as_target(&element, in_page), &Around { spent, ..around }) {
                         spends.push(THROWN.into());
                     }
@@ -8699,6 +8719,72 @@ pub(crate) mod tests {
                         assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO), "{opens}");
                         assert!(asked[0].line().contains(SENT), "{opens}: {}", asked[0].line());
                         assert_eq!(desk.lock().unwrap().acted, [format!("clicked {opens}"), "clicked Enviar".into()]);
+                    }
+                });
+            }
+
+            /// A site calls both of them "Comentar": the one that brings up the field, and the one that sends what is written there.
+            /// The second is what was ordered. Without a text beside it a second one is the same press again.
+            #[test]
+            fn the_button_that_opens_and_the_one_that_sends_may_have_one_name() {
+                let about = || widget("Chat da Ana", PARAGRAPH, "Chat da Ana");
+                on("asked::the_button_that_opens_and_the_one_that_sends_may_have_one_name", Desk::new(None, vec![about()]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    for (name, writes) in [("Comentar", true), ("Responder", true), ("Compartilhar", false)] {
+                        new_request(&shared).await;
+                        shared.lock().await.asked = "manda oi no chat".into();
+                        desk.lock().unwrap().acted.clear();
+                        let click = [on_button(name)];
+                        now_shows(&desk, vec![about(), widget(name, BUTTON, "")], None, false);
+                        assert_eq!(run_at(&shared, &click).await.error, None, "{name}");
+                        if writes {
+                            now_shows(&desk, vec![about(), widget("Chat", ENTRY, ""), widget(name, BUTTON, "")], Some(1), false);
+                            assert_eq!(run_at(&shared, &[types("oi")]).await.error, None, "{name}");
+                            assert_eq!(run_at(&shared, &click).await.error, None, "{name}: it sends what was ordered");
+                        }
+                        assert!(hud.none_came(), "{name}: nothing was asked");
+                        let (report, asked) = tokio::join!(run_at(&shared, &click), user(&mut hud, vec![(false, nothing())]));
+                        assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO), "{name}");
+                        assert_eq!(asked[0].line().contains(SENT), writes, "{name}: {}", asked[0].line());
+                        assert_eq!(desk.lock().unwrap().acted.len(), 1 + usize::from(writes), "{name}");
+                    }
+                });
+            }
+
+            /// What only opens a field is known by the empty fields beside it. Words of a page, a field that holds something or does
+            /// not say what, and a draft of the user anywhere: there "Comentar" may be what sends. It spends the order, and takes no
+            /// draft along without a yes.
+            #[test]
+            fn what_may_send_is_no_button_that_only_opens() {
+                let about = || widget("Chat da Ana", PARAGRAPH, "Chat da Ana");
+                on("asked::what_may_send_is_no_button_that_only_opens", Desk::new(None, vec![about()]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let asks_for_it = async || {
+                        new_request(&shared).await;
+                        shared.lock().await.asked = "manda oi no chat".into();
+                        desk.lock().unwrap().acted.clear();
+                    };
+                    for by in [PARAGRAPH, BUTTON] {
+                        asks_for_it().await;
+                        shared.lock().await.turn_guard.told.push(WITH_A_DRAFT.into());
+                        // the field with the draft is out of sight
+                        now_shows(&desk, vec![about(), widget("Comentar", by, ""), widget("Menu", BUTTON, "")], None, false);
+                        let click = [click_at(1)];
+                        let (report, asked) = tokio::join!(run_at(&shared, &click), user(&mut hud, vec![(false, nothing())]));
+                        assert_eq!((report.error.as_deref(), asked.len()), (Some(confirm::SAID_NO), 1), "{by}");
+                        assert!(desk.lock().unwrap().acted.is_empty(), "{by}: {:?}", desk.lock().unwrap().acted);
+                    }
+                    let silent = Widget { readable: false, ..widget("Chat", ENTRY, "") };
+                    for (name, by, field) in [("words", PARAGRAPH, widget("Chat", ENTRY, "oi")), ("short", BUTTON, widget("Apelido", ENTRY, "oi")), ("silent", BUTTON, silent)] {
+                        asks_for_it().await;
+                        now_shows(&desk, vec![about(), field, widget("Comentar", by, ""), widget("Enviar", BUTTON, "")], Some(1), false);
+                        assert_eq!(run_at(&shared, &[click_at(2)]).await.error, None, "{name}");
+                        assert!(hud.none_came(), "{name}: it is what was ordered");
+                        let again = [on_button("Enviar")];
+                        let (report, asked) = tokio::join!(run_at(&shared, &again), user(&mut hud, vec![(false, nothing())]));
+                        assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO), "{name}");
+                        assert!(asked[0].line().contains(SENT), "{name}: {}", asked[0].line());
+                        assert_eq!(desk.lock().unwrap().acted, ["clicked Comentar"], "{name}");
                     }
                 });
             }
