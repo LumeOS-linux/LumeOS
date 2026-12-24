@@ -591,14 +591,14 @@ impl Morph {
     /// The pill it goes back to is `w` wide now: what is in it changed (another
     /// song) since it was measured.
     pub(super) fn back_to_width(&mut self, w: f32) {
-        if matches!(self.stage, Stage::Closing(_)) && (self.w.s.target - w).abs() > 1.0 {
+        if matches!(self.stage, Stage::Closing(_)) && (self.w.s.target - w).abs() > 0.01 {
             self.w.head(w);
         }
     }
 
     /// The pill it goes back to is `dx` right of the middle now.
     pub(super) fn back_to_place(&mut self, dx: f32) {
-        if matches!(self.stage, Stage::Closing(_)) && (self.dx.s.target - dx).abs() > 0.5 {
+        if matches!(self.stage, Stage::Closing(_)) && (self.dx.s.target - dx).abs() > 0.01 {
             self.dx.head(dx);
         }
     }

@@ -278,9 +278,6 @@ impl Island {
             // It was empty when the island came out of it: how wide it is now,
             // and where, the bar tells on the way (`MorphClip`).
             let live = Pill::live(notch);
-            if !kit::nevoa() {
-                return live;
-            }
             let h = said::pill_h(shared.config.island_style);
             Pill { h, r: if notch { live.r } else { h / 2.0 }, y: if notch { 0.0 } else { (crate::BAR_H - h) / 2.0 }, ..live }
         }
@@ -1493,13 +1490,12 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let frame = if let Event::Window(window::Event::RedrawRequested(now)) = event {
             // As the bar has it now or, when it lays none out, as wide as this
             // one, that says the same.
-            let new_look = kit::nevoa();
-            let own = || layout.children().nth(1).map(|pill| pill.bounds().width).filter(|w| new_look && *w >= 40.0);
+            let own = || layout.children().nth(1).map(|pill| pill.bounds().width).filter(|w| *w >= 40.0);
             let pill_w = glass::bar_pill_w().or_else(own).filter(|_| self.coat.live);
             if let Some(w) = pill_w {
                 morph.back_to_width(w);
             }
-            if let Some(dx) = glass::bar_pill_dx().filter(|_| new_look && self.coat.live) {
+            if let Some(dx) = glass::bar_pill_dx().filter(|_| self.coat.live) {
                 morph.back_to_place(dx.clamp(-160.0, 160.0));
             }
             let told = morph.advance(*now, open.height);
