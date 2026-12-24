@@ -423,7 +423,9 @@ const CHROME: &str = "/opt/google/chrome/chrome";
 
 /// The two ways in which a browser says nothing: without a tree, and with an empty one.
 fn without_a_tree(w: &WmWindow) -> Scene {
-    Scene { no_tree: true, ..Scene::empty(1, Some(w), "'x' exposes no accessibility tree") }
+    let mut scene = Scene::empty(1, Some(w), "'x' exposes no accessibility tree");
+    scene.no_tree = true;
+    scene
 }
 
 fn with_an_empty_one(w: &WmWindow) -> Scene {
@@ -477,8 +479,16 @@ async fn a_browser_without_the_option_is_told_the_line_and_the_file() {
 async fn a_browser_that_says_anything_is_not_told_to_be_without_the_option() {
     DESCRIBES.set(Some(Some(false)));
     opened(CHROME, "--x");
-    let drawing = |w: &WmWindow| Scene { has_page: true, ..with_an_empty_one(w) };
-    let arrives = |w: &WmWindow| Scene { loading: true, ..with_an_empty_one(w) };
+    let drawing = |w: &WmWindow| {
+        let mut scene = with_an_empty_one(w);
+        scene.has_page = true;
+        scene
+    };
+    let arrives = |w: &WmWindow| {
+        let mut scene = with_an_empty_one(w);
+        scene.loading = true;
+        scene
+    };
     let slow = |w: &WmWindow| Scene::empty(1, Some(w), "accessibility query timed out");
     for (name, says) in [("drawing", &drawing as &dyn Fn(&WmWindow) -> Scene), ("arrives", &arrives), ("slow", &slow)] {
         let shared = browser(&format!("says-{name}"), "google-chrome", false, says).await;

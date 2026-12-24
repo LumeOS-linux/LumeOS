@@ -347,7 +347,11 @@ fn says_nothing(scene: &Scene) -> bool {
 
 async fn is_still_empty(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
     let wm = crate::actions::fresh_wm(shared).await;
-    crate::daemon::in_front(&wm).is_some_and(|front| front.id == id) && says_nothing(&crate::actions::scene_of(shared, &wm).await)
+    if crate::daemon::in_front(&wm).is_none_or(|front| front.id != id) {
+        return false;
+    }
+    let scene = crate::actions::scene_of(shared, &wm).await;
+    says_nothing(&scene)
 }
 
 /// A click or a key was refused because `window` says nothing: what brings its buttons back is told at the end of this request,
