@@ -213,6 +213,7 @@ impl Trip {
         let ms = |took: Duration| took.as_millis() as u64;
         let of = |name: &str| self.usage[name].as_u64();
         json!({
+            "path": "fast",
             "step": self.step,
             "again": self.again,
             "worker": self.worker,

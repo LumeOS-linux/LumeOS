@@ -393,6 +393,8 @@ pub(crate) mod tests {
             crate::engine::ExecutionTier::Deep,
             lume_wm::WmState::default(),
             "x".into(),
+            crate::engine::Screen::default(),
+            &crate::engine::WarmDeep::new(crate::switch::Switch::new(true)),
             cancelled,
             7,
             tx,
