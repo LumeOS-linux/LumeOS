@@ -112,6 +112,11 @@ pub struct WmResponse {
     pub ops_done: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<u64>,
+    /// Whether the program confirmed that it read all that a `dive_input` pressed and scrolled. Only a scroll is
+    /// asked about: after a click it is false, and that says nothing. None if nothing was pressed or scrolled, or
+    /// from a `lume-comp` that does not say it (`pointer_settled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
 }
 
 /// Streaming event emitted after `{"op":"subscribe"}`.
