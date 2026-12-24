@@ -2240,7 +2240,8 @@ type ClientLines = tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>;
 fn takes_controls(req: &ClientRequest) -> bool {
     use ClientRequest as R;
     match req {
-        // Whatever passes `Brake::admit` takes them, a window and an app as well.
+        // Whatever passes `Brake::admit` takes them, a window and an app as well. A look takes them only for its turn, and ends
+        // with its client all the same.
         R::McpCapture { .. } | R::McpSteps { .. } | R::McpWindowAction { .. } | R::McpOpen { .. } => true,
         // The turn has them, and not the client: it goes on when the client is gone.
         R::Prompt { .. } | R::VoiceStart | R::VoiceToggle => false,
@@ -2813,8 +2814,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let mut st = shared.lock().await;
             let asked = crate::accept::request();
             match asked.as_ref().and_then(|asked| asked.beside.of_turn) {
-                // Of a turn that another one took the place of.
-                Some(turn) if turn != st.turns => return DaemonReply::ok_status(st.status.clone()),
+                // Of a turn that is over, or that another one took the place of.
+                Some(turn) if turn != st.turns || !st.turn_open => return DaemonReply::ok_status(st.status.clone()),
                 // That one again, and nothing that was asked for since.
                 Some(_) => {}
                 None => st.stop_pressed = st.stop_pressed.max(Some(asked.map_or_else(Accepted::now, |asked| asked.at))),
@@ -3209,7 +3210,7 @@ pub(crate) async fn launch(
     (bin, url): (&str, Option<&str>),
     args: &[String],
     (asks, yes): (Option<&Subject>, Option<&Yes>),
-    ready: impl FnOnce() -> Result<(), String>,
+    ready: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let present = if bin.contains('/') { std::path::Path::new(bin).is_file() } else { command_exists(bin) };
     if !present {
@@ -3224,21 +3225,29 @@ pub(crate) async fn launch(
     };
     let admitted = in_task(epoch, Brake::admit(shared, &Action::Open(asks, yes))).await?;
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let clear = admitted.clear().await;
-    let clear = match ready().and(clear) {
-        Ok(clear) => clear,
-        Err(why) => {
-            // No window is on its way: the next one that comes is the user's.
-            let mut st = shared.lock().await;
-            st.front.opening = opening;
-            st.did_not_act(last_act);
-            return Err(why);
+    let mut asks_again = true;
+    let (mut st, clear) = loop {
+        let clear = admitted.clear().await;
+        let clear = match ready().and(clear) {
+            Ok(clear) => clear,
+            Err(why) => {
+                // No window is on its way: the next one that comes is the user's.
+                let mut st = shared.lock().await;
+                st.front.opening = opening;
+                st.did_not_act(last_act);
+                return Err(why);
+            }
+        };
+        let st = shared.lock().await;
+        // Somebody else had the state for too long.
+        if clear.is_late() && std::mem::take(&mut asks_again) {
+            continue;
         }
+        break (st, clear);
     };
     // It either started or did not, with nothing to wait for in between.
     let started = {
         // Counted under the same lock: a stop between the two would take it for a request that did nothing.
-        let mut st = shared.lock().await;
         st.opens(bin, url);
         let started = clear.start(&mut cmd);
         match &started {
@@ -3256,7 +3265,7 @@ pub(crate) async fn launch(
     };
     match started {
         Ok(_child) => Ok(()),
-        Err(err) if err == STOPPED || err == crate::accept::NOT_HEARD => Err(err),
+        Err(err) if err == STOPPED || err == crate::accept::TOO_LATE => Err(err),
         Err(err) => Err(format!("failed to launch '{bin}': {err}")),
     }
 }
@@ -4464,6 +4473,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (confirm::PAGE_SILENT, "a página não disse de que site é"),
     (confirm::TAKEN_BACK, INTERRUPTED),
     (crate::accept::NOT_HEARD, crate::accept::NOT_HEARD_PT),
+    (crate::accept::TOO_LATE, crate::accept::TOO_LATE_PT),
     (confirm::ASKING, "ainda espero a sua resposta de outra pergunta"),
     (confirm::CHANGED, "a tela mudou depois do seu sim"),
     (confirm::MENU_CLOSED, "o menu fechou enquanto o Dive perguntava"),
@@ -16310,7 +16320,7 @@ sys.stdin.read()
         let broken = broken.to_str().unwrap();
         for (bin, ready) in [("/usr/bin/true", Err("the file changed".to_string())), (broken, Ok(()))] {
             let before = shared.lock().await.sent();
-            assert!(launch(&shared, epoch, (bin, None), &[], (None, None), || ready).await.is_err(), "{bin}");
+            assert!(launch(&shared, epoch, (bin, None), &[], (None, None), || ready.clone()).await.is_err(), "{bin}");
             let st = shared.lock().await;
             assert!(st.front.acted.is_none() && st.front.opening.is_none() && st.sent() == before, "{bin}: {:?}", st.front.opening);
         }

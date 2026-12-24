@@ -21,7 +21,7 @@ use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::accept::NOT_HEARD;
+use crate::accept::{NOT_HEARD, TOO_LATE};
 use crate::actions::{MENU_OPEN, MENU_STAYED, Seen, lists_a_menu, only_moves};
 use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::daemon::{
@@ -188,6 +188,11 @@ impl Clear {
         Ok(done)
     }
 
+    /// Whether it is too old to act on: ask again.
+    pub(crate) fn is_late(&self) -> bool {
+        self.at.elapsed() > CLEAR_FOR
+    }
+
     /// How old the answer is, while it counts.
     fn still_holds(&self) -> Result<Duration, String> {
         self.brake.check()?;
@@ -196,7 +201,7 @@ impl Clear {
             return Ok(gap);
         }
         self.tell("late", gap);
-        Err(NOT_HEARD.into())
+        Err(TOO_LATE.into())
     }
 
     /// How long an Esc could still come between the answer of `lume-comp` and the act.

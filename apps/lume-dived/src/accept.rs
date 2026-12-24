@@ -15,6 +15,9 @@ use lume_dive_core::protocol::Beside;
 pub(crate) const NOT_HEARD: &str = "refused: it is not known whether the user pressed Esc since they asked for this, so nothing was done. \
      Trying again does not help; tell the user, who may ask again";
 pub(crate) const NOT_HEARD_PT: &str = "não sei se você apertou Esc depois de pedir, então não fiz nada. Peça de novo";
+/// The answer that they did not is too old to act on. The next try asks for a new one.
+pub(crate) const TOO_LATE: &str = "refused: too much time passed since it was known that the user did not press Esc, so nothing was done. Try once more";
+pub(crate) const TOO_LATE_PT: &str = "demorei demais depois de conferir se você tinha apertado Esc, então não fiz nada. Peça de novo";
 
 /// When a request was taken, on the clock of `lume-comp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
