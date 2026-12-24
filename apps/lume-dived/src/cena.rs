@@ -169,6 +169,8 @@ struct Line {
     said: String,
     /// What the user reads when it is missing.
     name: String,
+    /// Where it was to be, in units of the scene. `None`: it does not say.
+    at: Option<Rect>,
 }
 
 /// One drawing, from the picture before it to the one at its end.
@@ -181,8 +183,8 @@ pub(crate) struct Cena {
     plan: Vec<Planned>,
     /// Lines that are no thing that can be drawn.
     lost: Vec<Line>,
-    /// What the model was asked for, until it writes a scene with it.
-    owed: Vec<Line>,
+    /// What the model was asked for, and whether something was drawn for it.
+    owed: Vec<(Line, bool)>,
     /// Details that nobody would see at their size: the figure, and how many.
     skipped: Vec<(String, usize)>,
     title: Option<String>,
@@ -232,7 +234,7 @@ impl Cena {
 
     /// A line of the scene that nobody can read. It stops nothing.
     pub(crate) fn unread(&mut self, said: &str) {
-        self.lost.push(Line { said: said.into(), name: "uma parte que não entendi".into() });
+        self.lost.push(Line { said: said.into(), name: "uma parte que não entendi".into(), at: None });
     }
 
     /// The next line of the scene. It is drawn at once. `Err`: the hands do not work here.
@@ -249,7 +251,6 @@ impl Cena {
                 }
                 self.kind.get_or_insert(kind);
                 self.over = false;
-                self.owed.clear();
                 return Ok(());
             }
             Part::End => {
@@ -259,14 +260,14 @@ impl Cena {
             _ => self.kind.unwrap_or(Kind::Illustration),
         };
         let is_wide = matches!(&part, Part::Figure { .. } | Part::Free { .. }) && width_of(&part) >= WIDE * lume_dive_lines::scene::WIDTH;
-        let name = name_of(&part);
+        let (name, at) = (name_of(&part), place_of(&part));
         let is_figure = matches!(part, Part::Figure { .. });
         if let Part::Title { text } = &part {
             self.title = Some(text.clone());
         }
         let shapes = self.shapes(part, kind).and_then(|shapes| self.fitting(shapes, &name, is_figure));
         let Some(shapes) = shapes else {
-            self.lost.push(Line { said: said.into(), name });
+            self.lost.push(Line { said: said.into(), name, at });
             return Ok(());
         };
         if self.background && !is_wide {
@@ -281,24 +282,42 @@ impl Cena {
             }
         }
         if self.asked {
-            // It was to write only what is missing. What it wrote again all the same is there already.
-            if shapes.iter().any(|shape| self.has(shape)) {
+            // It was to write only what is missing. What it wrote again all the same is there already, and of what is there in part the
+            // rest would bring the other part twice.
+            let there = shapes.iter().filter(|shape| self.has(shape)).count();
+            if there == shapes.len() {
                 return Ok(());
             }
-            if is_wide && self.is_on_something(&shapes) {
-                self.lost.push(Line { said: said.into(), name });
+            if there > 0 || is_wide && self.is_on_something(&shapes) {
+                self.lost.push(Line { said: said.into(), name, at });
                 return Ok(());
             }
         }
         let line = self.lines.len();
-        self.lines.push(Line { said: said.into(), name });
+        let pays = self.asked.then(|| self.owes(&name, at.as_ref())).flatten();
+        self.lines.push(Line { said: said.into(), name, at });
         for shape in shapes {
             let nth = self.drawn;
             let went = self.draw(shared, &shape).await?;
             let there = on_screen(&shape, &self.area);
             self.plan.push(Planned { shape, there, line, went, nth, sight: Sight::Unknown, there_is: None });
         }
+        if let Some(pays) = pays.filter(|_| self.plan.iter().any(|planned| planned.line == line && planned.went != Went::Nothing)) {
+            self.owed[pays].1 = true;
+        }
         Ok(())
+    }
+
+    /// What a new line of this name and at this place stands for, of what the model was asked for. One line stands for one: the user reads
+    /// of the others that they are missing.
+    fn owes(&self, name: &str, at: Option<&Rect>) -> Option<usize> {
+        let is_at = |line: &Line| line.at.as_ref().zip(at).is_some_and(|(owed, new)| meet(owed, new, 1.0));
+        let find = |fits: &dyn Fn(&Line) -> bool| self.owed.iter().position(|(line, paid)| !paid && fits(line));
+        find(&|line| line.name == name && (is_at(line) || line.at.is_none())).or_else(|| find(&is_at)).or_else(|| {
+            // Another piece of what was drawn already does not stand for a line that nobody could place.
+            let is_a_piece = self.owed.iter().any(|(line, _)| is_at(line));
+            find(&|line| line.at.is_none() && !is_a_piece)
+        })
     }
 
     /// The board without a welcome or a line of help, for these go away with the first tool. `None`: something is on it, or nobody sees.
@@ -567,7 +586,7 @@ impl Cena {
             missing.join("\n")
         );
         self.asked = true;
-        self.owed = owed;
+        self.owed = owed.into_iter().map(|line| (line, false)).collect();
         self.lost.clear();
         // What it writes now stands for them.
         self.plan.retain(|planned| !gone.contains(&planned.line));
@@ -586,7 +605,7 @@ impl Cena {
     }
 
     fn missing(&self) -> impl Iterator<Item = &Line> {
-        self.wrong_lines().into_iter().map(|line| &self.lines[line]).chain(&self.lost).chain(&self.owed)
+        self.wrong_lines().into_iter().map(|line| &self.lines[line]).chain(&self.lost).chain(self.owed.iter().filter(|(_, paid)| !paid).map(|(line, _)| line))
     }
 
     /// How it ended, for the user, and whether all of it is there. `said` is what the model wrote of it.
@@ -634,6 +653,21 @@ fn width_of(part: &Part) -> f64 {
             xs().fold(0.0, f64::max) - xs().fold(f64::INFINITY, f64::min)
         }
         _ => 0.0,
+    }
+}
+
+fn place_of(part: &Part) -> Option<Rect> {
+    let around = |points: &[Point]| {
+        let ends = |of: fn(&Point) -> f64| points.iter().map(of).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| (low.min(at), high.max(at)));
+        let ((left, right), (top, low)) = (ends(|point| point.0), ends(|point| point.1));
+        Rect { x: left, y: top, w: right - left, h: low - top }
+    };
+    match part {
+        Part::Figure { at, .. } | Part::Box { at, .. } => Some(*at),
+        Part::Free { points, .. } | Part::Line { points, .. } => Some(around(points)),
+        Part::Arrow { from, to, .. } => Some(around(&[*from, *to])),
+        Part::Label { at, .. } => Some(around(&[*at])),
+        Part::Title { .. } | Part::Scene(_) | Part::End => None,
     }
 }
 
@@ -1304,13 +1338,33 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn what_the_hands_cannot_repair_goes_to_the_model_once() {
         let odd = "fig xyzzy 700 100 100 100 red\nwobble 3 4\n";
-        let (ok, says, drew, asked) = drawn("scene-asks", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfree red4 700 100 800 100 750 200\nend\ndone \"Agora sim.\"\n"]], &[]).await;
+        let (ok, says, drew, asked) = drawn("scene-asks", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfree red4 700 100 800 100 750 200\nline black 850 300 900 350\nend\ndone \"Agora sim.\"\n"]], &[]).await;
         assert_eq!((ok, says.as_str()), (true, "Agora sim."));
-        assert!(drew.len() == 9 && drew.iter().position(|what| what == "left") == Some(8), "the app is left as it was after all of it: {drew:?}");
+        assert!(drew.len() == 10 && drew.iter().position(|what| what == "left") == Some(9), "the app is left as it was after all of it: {drew:?}");
         assert!(asked.len() == 2 && asked[1].contains("fig xyzzy 700 100 100 100 red") && asked[1].contains("wobble 3 4") && !asked[1].contains("free green3"), "asked {} times", asked.len());
         // and what is still missing the user reads, also when the model says that all is well
         let (ok, says, _, asked) = drawn("scene-asks-once", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfig xyzzy 700 100 100 100 red\nend\ndone \"Pronto.\"\n"]], &[]).await;
         assert!(!ok && says.contains("faltou xyzzy") && asked.len() == 2, "{says}");
+    }
+
+    #[tokio::test]
+    async fn what_the_model_leaves_out_when_it_is_asked_is_still_missing() {
+        let odd = "fig xyzzy 700 100 100 100 red\nfig plugh 400 100 100 100 red\n";
+        for (name, then, missing) in [
+            // one of the two, also in several pieces
+            ("scene-one", "free red4 700 100 800 100 750 200\n", "faltou plugh"),
+            ("scene-pieces", "free red4 700 100 800 100 750 150\nfree blue4 700 160 800 160 750 200\n", "faltou plugh"),
+            // the other looks like one that is there already
+            ("scene-like", "free red4 700 100 800 100 750 200\nfree red4 100 200 200 200 200 300 100 300\n", "faltou plugh"),
+            ("scene-none", "", "faltou xyzzy, plugh"),
+        ] {
+            let then = format!("scene ilustracao\n{then}end\ndone \"Pronto.\"\n");
+            let (ok, says, _, asked) = drawn(name, &[&[PLACE, odd, THINGS, END], &[&then]], &[]).await;
+            assert!(!ok && says.contains(missing) && asked.len() == 2, "{name}: {says}");
+        }
+        let both = "scene ilustracao\nfree red4 700 100 800 100 750 200\nfree red4 400 100 500 100 450 200\nend\ndone \"Agora sim.\"\n";
+        let (ok, says, _, _) = drawn("scene-both", &[&[PLACE, odd, THINGS, END], &[both]], &[]).await;
+        assert!(ok && says == "Agora sim.", "{says}");
     }
 
     #[tokio::test]
