@@ -3327,16 +3327,31 @@ mod tests {
             // What `editor` knows as before: the yes of the user comes first.
             ("salva", &[("README", Brings("contas.txt")), ("", Key("ctrl+s"))], ANOTHER_FILE),
         ];
+        let mut wrong = Vec::new();
         for (asked, steps, why) in refused {
             let mut pages = Pages::of(FILES);
             let last = steps.len() - 1;
             let mut before = begins(asked, Some(&pages.title()));
-            for step in &steps[..last] {
-                assert_eq!(goes(asked, &mut before, &mut pages, *step), Ok(()), "{asked}: {:?}", step.0);
+            let stops = steps[..last].iter().find_map(|step| goes(asked, &mut before, &mut pages, *step).err().map(|why| (step.0, why)));
+            if let Some((said, why)) = stops {
+                wrong.push(format!("{asked}: refused at {said:?} already: {why}"));
+                continue;
             }
-            assert_eq!(goes(asked, &mut before, &mut pages, steps[last]), Err(*why), "{asked}");
-            assert_eq!(pages.texts(), FILES, "{asked}");
+            let ends = goes(asked, &mut before, &mut pages, steps[last]);
+            if ends != Err(*why) {
+                wrong.push(format!("{asked}: {ends:?}, and not {why:?}"));
+            }
+            if pages.texts() != FILES {
+                wrong.push(format!("{asked}: a file changed: {:?}", pages.texts()));
+            }
         }
+        assert!(wrong.is_empty(), "requests that are not refused as they should:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn what_else_is_refused_in_the_editor() {
+        use Move::*;
+        const FILES: &[(&str, &str)] = &[("notas.txt", "um erro aqui"), ("dados.csv", "1;2"), ("contas.txt", "3;4")];
         // The user has all of it selected, and what goes there is let go of first.
         let mut pages = Pages::of(FILES);
         assert_eq!(run_on(&mut pages, "apaga a última letra, abre dados.csv e apaga tudo", &[("", Key("ctrl+shift+Home")), ("", Key("Delete"))]), Ok(()));
