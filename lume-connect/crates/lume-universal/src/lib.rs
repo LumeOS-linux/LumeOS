@@ -22,6 +22,7 @@ pub mod daemon;
 pub mod drop;
 pub mod hid;
 pub mod keymap;
+pub mod motion;
 pub mod net;
 pub mod pause;
 pub mod peers;

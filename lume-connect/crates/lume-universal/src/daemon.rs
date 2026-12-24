@@ -290,7 +290,8 @@ struct NetDev {
 /// One HID device on the phone, whichever way its reports go.
 enum Hid {
     Adb(HidProc),
-    Net { which: Which, tx: mpsc::Sender<ToDevice>, gone: bool },
+    /// `buttons`: pressed on it, as far as it was told.
+    Net { which: Which, tx: mpsc::Sender<ToDevice>, gone: bool, buttons: u8 },
 }
 
 impl Hid {
@@ -305,7 +306,7 @@ impl Hid {
             Path::Adb => HidProc::spawn(serial, &lines).await.map(Hid::Adb),
             Path::Net(tx) => {
                 tx.try_send(ToDevice::HidOpen { which, lines }).map_err(std::io::Error::other)?;
-                Ok(Hid::Net { which, tx: tx.clone(), gone: false })
+                Ok(Hid::Net { which, tx: tx.clone(), gone: false, buttons: 0 })
             }
         }
     }
@@ -318,6 +319,19 @@ impl Hid {
                 .try_send(ToDevice::HidLine { which: *which, line })
                 .map_err(std::io::Error::other),
         }
+    }
+
+    /// `lines` is `r`, and what `hid` has to wait after it. By itself it is motion, of which
+    /// what counts is where it ends.
+    async fn mouse(&mut self, r: &hid::MouseReport, lines: String, alone: bool) -> std::io::Result<()> {
+        let Hid::Net { tx, buttons, .. } = self else { return self.send(lines).await };
+        let m = if alone && r.buttons == *buttons {
+            ToDevice::Move { buttons: r.buttons, dx: r.dx.into(), dy: r.dy.into(), wheel: r.wheel.into(), pan: r.pan.into() }
+        } else {
+            *buttons = r.buttons;
+            ToDevice::Press { buttons: r.buttons, lines }
+        };
+        tx.try_send(m).map_err(std::io::Error::other)
     }
 
     fn exited(&mut self) -> bool {
@@ -2209,13 +2223,14 @@ impl Daemon {
                     Out::Keyboard(_) | Out::KeyboardUp | Out::KeyboardIdle if touch => {}
                     Out::Mouse(r) => {
                         let mut lines = hid::report_line(1, &r.bytes());
-                        match [r.dx, r.dy].iter().filter(|v| v.unsigned_abs() == SLAM.unsigned_abs()).count() {
+                        let slams = [r.dx, r.dy].iter().filter(|v| v.unsigned_abs() == SLAM.unsigned_abs()).count();
+                        match slams {
                             0 => {}
                             1 => lines.push_str(&hid::delay_line(1, EDGE_GAP_MS)),
                             _ => lines.push_str(&hid::delay_line(1, CORNER_GAP_MS)),
                         }
                         if let Some(m) = d.mouse.as_mut()
-                            && m.send(lines).await.is_err()
+                            && m.mouse(&r, lines, slams == 0).await.is_err()
                         {
                             broken = true;
                         }
@@ -3318,7 +3333,7 @@ mod tests {
         assert!(lines.contains("\"command\":\"register\""));
         d.mouse_settled("RXCT").await;
         assert_eq!(state_of(&mut d), ("active".into(), "wifi".into(), String::new()));
-        assert!(matches!(phone.recv().await, Some(ToDevice::HidLine { which: Which::Mouse, .. })), "parked");
+        assert!(matches!(phone.recv().await, Some(ToDevice::Press { buttons: 0, .. })), "parked");
         // Its `hid` died: with the connection; the app says what is left.
         d.net_event(net::Event::HidGone { peer: "s22".into(), id: 1, which: Which::Mouse }).await;
         settle(&mut d).await;
