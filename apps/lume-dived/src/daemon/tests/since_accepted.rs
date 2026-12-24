@@ -378,7 +378,8 @@ async fn an_old_answer_of_lume_comp_lets_nothing_out() {
     let said = late.touch(async { touched.store(true, Ordering::Release) }).await;
     assert_eq!((said, touched.load(Ordering::Acquire)), (Err(TOO_LATE.to_string()), false));
     // it is not there, and to start it would say so
-    let mut nothing = tokio::process::Command::new("/nonexistent/lume-dive");
+    let nowhere = std::env::temp_dir().join("lume-dived-not-there/lume-dive");
+    let mut nothing = app_command(nowhere.to_str().unwrap()).unwrap();
     assert!(later.is_late());
     assert_eq!(later.start(&mut nothing).err().as_deref(), Some(TOO_LATE));
 }
@@ -399,8 +400,10 @@ async fn an_app_opens_by_a_second_answer_when_the_first_one_is_old() {
         tokio::time::sleep(crate::brake::CLEAR_FOR + Duration::from_millis(50)).await;
     };
     // `holds` is always looked at first, so it has the state before the first answer is read
-    let opens = Box::pin(launch(&shared, epoch, ("/usr/bin/true", None), &[], (None, None), || Ok(())));
-    let ((), opened) = futures_util::future::join(holds, opens).await;
+    let program = own_true("again");
+    let opens = Box::pin(launch(&shared, epoch, (&program, None), &[], (None, None), || Ok(())));
+    let both = futures_util::future::join(holds, opens);
+    let ((), opened) = tokio::time::timeout(Duration::from_secs(5), both).await.expect("lume-comp is asked, and it opens");
     assert_eq!((opened, asked()), (Ok(()), 2));
 }
 

@@ -95,8 +95,10 @@ async fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on() {
             assert_eq!(inputs(&seen), usize::from(!refused), "{name}");
             assert_eq!(shared.lock().await.front.acted.is_none(), refused, "{name}: what is turned down is no act");
             let menu = (*of != Some("untold")).then_some(of.is_some());
-            assert_eq!(MENUS_TOLD.take(), [(menu, *says)], "{name}: the trace says it, on or off");
-            assert_eq!(MENUS_ASKED.take(), usize::from(on && says.is_some()), "{name}: off, the app is asked nothing");
+            // the brake looks before the controls are taken and once more right before it goes out
+            let looks = if refused { 1 } else { 2 };
+            assert_eq!(MENUS_TOLD.take(), vec![(menu, *says); looks], "{name}: the trace says it, on or off");
+            assert_eq!(MENUS_ASKED.take(), if on && says.is_some() { looks } else { 0 }, "{name}: off, the app is asked nothing");
             describe_screen(None);
         }
     }
@@ -122,7 +124,10 @@ async fn whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_
             hear(&mut st, DiveStreamEvent::State(with_popup(Some(heard))));
         }
         assert_eq!(dispatch_to(&shared, &click, &pin(&click)).await.is_ok(), now.is_none(), "{name}");
-        assert_eq!((inputs(&seen), snapshots(&seen)), (usize::from(now.is_none()), 1), "{name}");
+        // before the controls are taken, for what is under the point, and right before it goes out: the last is no older
+        let asked: Vec<Value> = seen.lock().unwrap().iter().map(|r| r["op"].clone()).filter(|op| op == "snapshot" || op == "dive_input").collect();
+        let all: &[&str] = if now.is_none() { &["snapshot", "snapshot", "snapshot", "dive_input"] } else { &["snapshot"] };
+        assert_eq!(asked, all, "{name}");
     }
 }
 
@@ -458,6 +463,22 @@ async fn what_an_escape_left_behind_ends_with_its_request() {
     assert_eq!(inputs(&seen), 2);
 }
 
+/// What the look after a menu came leans on: with no window in front the screen that is read is of none, so the model has
+/// seen none, and what it asks next waits for a look.
+#[tokio::test]
+async fn a_screen_with_a_menu_open_is_the_screen_of_no_window() {
+    let (sock, _) = fake_comp_showing("menu-unread", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = acting(&sock);
+    for (now, of) in [(with_popup(Some(None)), "1"), (with_popup(Some(Some("2"))), ""), (with_popup(Some(Some("1"))), ""), (between(), "")] {
+        after_inputs(&sock, 0, now);
+        let read = crate::actions::scene_now(&shared).await;
+        assert_eq!(read.window_id, of);
+        let mut st = shared.lock().await;
+        st.shows(Some(read.window_id.clone()));
+        assert_eq!(st.looked.as_deref(), Some(of).filter(|of| !of.is_empty()));
+    }
+}
+
 /// R-INSTALA, B5, and D15: the user opens a menu of another app between two steps of a batch.
 #[tokio::test]
 async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request() {
@@ -467,8 +488,6 @@ async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_no
             let name = format!("menu-middle-{what}-{closes}");
             let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
             let shared = acting(&sock);
-            // a key goes out only where it is known that no control has the keyboard
-            describe_screen((what == "key").then(|| screen(vec![element("Ver detalhes", 20.0, 80.0, false)])));
             a_picture();
             assert!(dispatch_request(a_look(), &shared).await.ok);
             after_inputs(&sock, 1, with_popup(Some(Some("2"))));
@@ -482,7 +501,9 @@ async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_no
             let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
             assert_eq!(report.error.as_deref(), Some(if closes { LOOK_AGAIN } else { MENU_OF_ANOTHER }), "{name}");
             assert_eq!(batches(&seen).len(), 1, "{name}");
-            // one look, and the request goes on
+            // one look, and the request goes on. A key goes out only where it is known that no control has the keyboard; the
+            // screen is described only now, for while that menu is open no window is in front to be read.
+            describe_screen((closes && what == "key").then(|| screen(vec![element("Ver detalhes", 20.0, 80.0, false)])));
             let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
             assert_eq!((report.ok(), batches(&seen).len() > 1), (closes, closes), "{name}: {report:?}");
             describe_screen(None);
@@ -603,8 +624,11 @@ async fn a_menu_of_another_window_has_its_time_to_close_the_second_time() {
         let (reply, ()) = tokio::join!(ask(), user);
         assert_eq!((reply.error.as_deref(), batches(&seen).len()), (Some(if closes { LOOK_AGAIN } else { MENU_OF_ANOTHER }), 0), "{closes}");
         if closes {
+            // a key goes out only where it is known that no control has the keyboard
+            describe_screen(Some(screen(vec![element("Ver detalhes", 20.0, 80.0, false)])));
             let reply = ask().await;
             assert_eq!((reply.error.as_deref(), batches(&seen).len()), (None, 1), "one look, and it goes on");
+            describe_screen(None);
         }
         if !closes {
             assert!(began.elapsed() >= Duration::from_millis(600), "{:?}", began.elapsed());
