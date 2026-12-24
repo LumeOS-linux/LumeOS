@@ -23,7 +23,7 @@ use lume_settings_core::store;
 use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
 use lume_ui::{anim, tokens};
 
-use crate::surfaces::island::said::{Has, Held, How, Inks, Said};
+use crate::surfaces::island::said::{Held, How, Inks, Said};
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
 
 /// Unified height (30 px inside the 38 px topbar -> 4 px top & bottom gap)
@@ -803,62 +803,53 @@ pub struct Topbar {
 
 /// What the island pill showed the last time it was built: it grows out of
 /// the dormant handle when something starts to show, and goes back into it
-/// with the media that was playing when that stops and nothing else is to
-/// show (anything else takes the pill from where it is instead).
-struct PillShift<P = media::Player> {
+/// with what it showed when that ends and nothing else is to show (anything
+/// else takes the pill from where it is instead).
+struct PillShift<P = surfaces::island::said::Held> {
     /// It showed something (not the dormant handle).
     live: Option<bool>,
     /// When it started to: a pill new since then grows out of the handle (one
     /// on each display, so a moment, not a flag one of them would take).
     grew_at: Option<Instant>,
-    /// It showed what is playing.
-    was_media: bool,
-    last_media: Option<P>,
+    /// What it showed last, if it goes back into the handle with it.
+    last: Option<P>,
     /// What it shows while it goes back into the handle.
     leaving: Option<P>,
 }
 
 impl<P> Default for PillShift<P> {
     fn default() -> Self {
-        Self { live: None, grew_at: None, was_media: false, last_media: None, leaving: None }
+        Self { live: None, grew_at: None, last: None, leaving: None }
     }
 }
 
-impl<P: Clone + PartialEq> PillShift<P> {
-    /// Before the pill is built: what it goes back into the handle with. The
-    /// media that just stopped, when it showed media, nothing `others` (a
-    /// recording, an activity, a scrolled view, a focus timer) is to take the
-    /// pill and it may move; while it goes, more of that ends it.
-    fn leaving(&mut self, media_now: Option<&P>, others: bool, animate: bool) -> Option<P> {
-        if let Some(p) = media_now {
-            if self.last_media.as_ref() != Some(p) {
-                self.last_media = Some(p.clone());
-            }
+impl<P: Clone> PillShift<P> {
+    /// Before the pill is built: what it goes back into the handle with, once
+    /// there is nothing to show. `shows` is what there is, as the pill goes back
+    /// with it, if it does ([`surfaces::island::said::Said::goes_back`]);
+    /// anything to show ends the going back.
+    fn leaving(&mut self, shows: Option<Option<P>>, animate: bool) -> Option<P> {
+        if let Some(now) = shows {
+            self.last = now;
             self.leaving = None;
-        } else if others || !animate {
+        } else if !animate {
+            self.last = None;
             self.leaving = None;
-            self.last_media = None;
-        } else if self.leaving.is_none() && self.was_media {
-            self.leaving = self.last_media.take();
+        } else if let Some(last) = self.last.take() {
+            self.leaving = Some(last);
         }
         self.leaving.clone()
     }
 
-    /// After it is built: `idle` the dormant handle, `media` what is playing
-    /// (or leaving), `playing` media there is now. Since when a pill new on a
+    /// After it is built, `idle` the dormant handle. Since when a pill new on a
     /// display grows out of the handle.
-    fn shown(&mut self, idle: bool, media: bool, playing: bool, now: Instant) -> Option<Instant> {
-        if !media {
-            self.leaving = None;
-        }
-        let shrinking = media && !playing && self.leaving.is_some();
-        if !idle && !shrinking && self.live == Some(false) {
+    fn shown(&mut self, idle: bool, now: Instant) -> Option<Instant> {
+        if !idle && self.leaving.is_none() && self.live == Some(false) {
             self.grew_at = Some(now);
         } else if idle || self.grew_at.is_some_and(|at| now.saturating_duration_since(at) >= surfaces::island::GROWS_FOR) {
             self.grew_at = None;
         }
         self.live = Some(!idle);
-        self.was_media = media && playing;
         self.grew_at
     }
 }
@@ -1207,17 +1198,16 @@ impl Topbar {
             pill_look.mark.recording
         } else if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
 
-        let media_now = held.media.as_ref();
         let pomo_on = held.pill.pomo_running;
-        // Stopped: the pill goes back into the handle with what was playing,
-        // unless something else is to show in it.
-        let others = held.recording.is_some() || held.transcribing || held.pill.activity.is_some() || scrolled_view.is_some() || pomo_on;
+        // Nothing to show any more: the pill goes back into the handle with
+        // what it showed.
         let leaving = self.pill_shift.borrow_mut().leaving(
-            media_now,
-            others,
+            held.has().said().map(|says| says.goes_back().then(|| held.as_of_now())),
             self.animations && s.config.island_physics != IslandPhysics::Reduced,
         );
-        let media = media_now.or(leaving.as_ref());
+        let shrinking = leaving.is_some();
+        let has = leaving.as_ref().unwrap_or(&held).has();
+        let says = has.said();
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Primary {
@@ -1242,10 +1232,10 @@ impl Topbar {
                 .into()
         };
 
-        surfaces::island::said::bar_has(scrolled_view, self.rec_dot_opacity());
-        let has = Has { media, ..held.has() };
+        // What ended is as it was seen last: its light stays as bright.
+        let light = if shrinking { surfaces::island::said::of_the_bar().1 } else { self.rec_dot_opacity() };
+        surfaces::island::said::bar_has(scrolled_view, light);
         let inks = Inks::of(&pill_look, eq_color, glass, dark, fg, fg_muted, red);
-        let says = has.said();
         let (primary, on_left, on_right): (Primary, Msg, Msg) = match says {
             Some(Said::Recording { screen, .. }) => (Primary::Rec, Msg::OpenIslandTab("live"), Msg::Press(if screen { Seg::ScreenRec } else { Seg::Voice })),
             Some(Said::Transcribing) => (Primary::Rec, Msg::OpenIslandTab("live"), Msg::VoiceCancel),
@@ -1258,6 +1248,10 @@ impl Topbar {
             // Ultra-minimalist iOS idle capsule: pure empty pill with no icon inside.
             None => (Primary::Idle, Msg::Press(Seg::Island), Msg::Noop),
         };
+        // What a recording's press would stop has stopped: it would start another.
+        let on_right = if shrinking && primary != Primary::Media { Msg::Noop } else { on_right };
+        // Playing, or what the pill goes back with.
+        let media = held.media.as_ref().or(has.media.filter(|_| primary == Primary::Media));
         let inner: Element<'a, Msg> = match says {
             Some(says) => surfaces::island::said::drawn(says, inks, How { compact: is_compact, animated: self.animations }),
             None => widget::Space::new().width(0).height(0).into(),
@@ -1267,9 +1261,9 @@ impl Topbar {
         if is_idle {
             surfaces::island::glass::pill_rests();
         }
-        let shrinking = media_now.is_none() && leaving.is_some() && primary == Primary::Media;
-        let grow_at = self.pill_shift.borrow_mut().shown(is_idle, primary == Primary::Media, media_now.is_some(), Instant::now());
-        if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {
+        let grow_at = self.pill_shift.borrow_mut().shown(is_idle, Instant::now());
+        let hides_idle = s.config.island_auto_hide_idle || style == IslandStyle::Hidden;
+        if is_idle && hides_idle {
             return widget::Space::new().width(0).height(0).into();
         }
 
@@ -1359,6 +1353,8 @@ impl Topbar {
                 notch: is_notch,
                 grow_at,
                 leaving: shrinking,
+                // With no handle after it, no closer to the pill for that.
+                gone_w: if hides_idle { crate::idle_pill::widths(is_notch).0 } else { crate::idle_pill::widths(is_notch).1 },
                 animated: self.animations && s.config.island_physics != IslandPhysics::Reduced,
                 physics: s.config.island_physics,
                 on_gone: Msg::PillGone,
@@ -3673,17 +3669,14 @@ mod tests {
         }
     }
 
-    /// One build of the pill: what plays, whether anything else is to show,
-    /// and what the bar then shows (the order of `dynamic_island`: a
-    /// recording, an activity or a scrolled view before media, a focus timer
-    /// after it). What it shows, and whether it shrinks into the handle.
-    fn build(shift: &mut PillShift<String>, playing: Option<&str>, before: bool, focus: bool) -> (&'static str, bool) {
-        let playing = playing.map(str::to_string);
-        let leaving = shift.leaving(playing.as_ref(), before || focus, true);
-        let media = playing.is_some() || leaving.is_some();
-        let shows = if before { "other" } else if media { "media" } else if focus { "focus" } else { "idle" };
-        shift.shown(shows == "idle", shows == "media", playing.is_some(), Instant::now());
-        (shows, shows == "media" && playing.is_none())
+    /// One build of the pill: what there is to show, and whether the pill goes
+    /// back into the handle with it. What the bar then shows, and whether it
+    /// shrinks into the handle.
+    fn build(shift: &mut PillShift<&'static str>, shows: Option<(&'static str, bool)>) -> (&'static str, bool) {
+        let leaving = shift.leaving(shows.map(|(says, back)| back.then_some(says)), true);
+        let says = shows.map(|(says, _)| says).or(leaving);
+        shift.shown(says.is_none(), Instant::now());
+        (says.unwrap_or("idle"), leaving.is_some())
     }
 
     /// Today's bar keeps every distance and colour it had when they were
@@ -3720,55 +3713,58 @@ mod tests {
     }
 
     #[test]
-    fn media_stopping_alone_goes_back_into_the_handle_and_is_gone_after() {
-        let mut shift = PillShift::default();
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false));
-        assert_eq!(build(&mut shift, Some("song"), false, false), ("media", false));
-        assert_eq!(build(&mut shift, None, false, false), ("media", true), "shrinks with the song");
-        assert_eq!(build(&mut shift, None, false, false), ("media", true));
-        shift.leaving = None; // Msg::PillGone
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false));
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false), "and stays gone");
-    }
-
-    #[test]
-    fn media_stopping_under_a_focus_timer_hands_the_pill_over_at_once() {
-        let mut shift = PillShift::default();
-        assert_eq!(build(&mut shift, Some("song"), false, true), ("media", false));
-        // No shrinking into the empty handle to jump to the timer after.
-        assert_eq!(build(&mut shift, None, false, true), ("focus", false));
-        assert_eq!(build(&mut shift, None, false, false), ("idle", false), "no song back when the timer ends");
-    }
-
-    #[test]
-    fn something_else_coming_while_it_shrinks_ends_the_shrink_for_good() {
-        for other_from_the_start in [false, true] {
+    fn what_ends_alone_goes_back_into_the_handle_and_is_gone_after() {
+        for says in ["song", "focus", "recording", "activity"] {
             let mut shift = PillShift::default();
-            build(&mut shift, Some("song"), false, false);
-            if other_from_the_start {
-                // A recording starts as the song stops.
-                assert_eq!(build(&mut shift, None, true, false), ("other", false));
-            } else {
-                assert_eq!(build(&mut shift, None, false, false), ("media", true));
-                // A recording, an activity or a scroll takes the pill halfway.
-                assert_eq!(build(&mut shift, None, true, false), ("other", false));
-            }
-            assert!(shift.leaving.is_none());
-            // Long after, it ends: the old song is not raised from the dead.
-            assert_eq!(build(&mut shift, None, false, false), ("idle", false));
-            assert_eq!(build(&mut shift, None, false, true), ("focus", false));
+            assert_eq!(build(&mut shift, None), ("idle", false));
+            assert_eq!(build(&mut shift, Some((says, true))), (says, false));
+            assert_eq!(build(&mut shift, None), (says, true), "shrinks with it");
+            assert_eq!(build(&mut shift, None), (says, true));
+            shift.leaving = None; // Msg::PillGone
+            assert_eq!(build(&mut shift, None), ("idle", false));
+            assert_eq!(build(&mut shift, None), ("idle", false), "and stays gone");
         }
+    }
+
+    /// No shrinking into the empty handle to jump to what is there after.
+    #[test]
+    fn what_ends_with_more_to_show_hands_the_pill_over_at_once() {
+        let mut shift = PillShift::default();
+        assert_eq!(build(&mut shift, Some(("song", true))), ("song", false));
+        assert_eq!(build(&mut shift, Some(("focus", true))), ("focus", false));
+        assert_eq!(build(&mut shift, None), ("focus", true), "the timer goes back, not the song");
+        // Something comes halfway, and ends: the old one is not raised from the dead.
+        assert_eq!(build(&mut shift, Some(("recording", true))), ("recording", false));
+        assert!(shift.leaving.is_none());
+        assert_eq!(build(&mut shift, None), ("recording", true));
+    }
+
+    /// A tab looked at by the wheel is no thing that ends.
+    #[test]
+    fn a_tab_chosen_by_the_wheel_is_gone_at_once() {
+        let mut shift = PillShift::default();
+        assert_eq!(build(&mut shift, Some(("song", true))), ("song", false));
+        assert_eq!(build(&mut shift, Some(("shelf", false))), ("shelf", false));
+        assert_eq!(build(&mut shift, None), ("idle", false));
+    }
+
+    #[test]
+    fn nothing_goes_back_with_the_animations_off() {
+        let mut shift = PillShift::default();
+        shift.leaving(Some(Some("song")), false);
+        assert_eq!(shift.leaving(None, false), None);
+        assert_eq!(shift.leaving(None, true), None, "nor once they are on");
     }
 
     #[test]
     fn a_new_pill_grows_for_a_moment_only() {
-        let mut shift: PillShift<String> = PillShift::default();
+        let mut shift: PillShift<()> = PillShift::default();
         let t0 = Instant::now();
-        assert_eq!(shift.shown(true, false, false, t0), None);
-        assert_eq!(shift.shown(false, true, true, t0), Some(t0));
+        assert_eq!(shift.shown(true, t0), None);
+        assert_eq!(shift.shown(false, t0), Some(t0));
         let later = t0 + surfaces::island::GROWS_FOR;
-        assert_eq!(shift.shown(false, true, true, later - Duration::from_millis(1)), Some(t0));
-        assert_eq!(shift.shown(false, true, true, later), None, "a display built after it is there at once");
+        assert_eq!(shift.shown(false, later - Duration::from_millis(1)), Some(t0));
+        assert_eq!(shift.shown(false, later), None, "a display built after it is there at once");
     }
 
     fn tray_item(service: &str, path: &str) -> tray::Item {

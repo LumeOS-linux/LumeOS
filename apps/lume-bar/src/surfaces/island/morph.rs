@@ -1125,6 +1125,35 @@ mod tests {
         assert_eq!(run_to(&mut leaving, &mut now, BAR_PILL.h), back);
     }
 
+    /// Drawn whenever it can be, the pill is on the same curve: a frame that is
+    /// late finds it further along, by two refreshes of 60 Hz (33 ms) at most
+    /// however late it is, so that it does not jump, and nowhere else.
+    #[test]
+    fn frames_that_come_unevenly_leave_the_pill_on_its_curve() {
+        let handle = Pill { w: 54.0, h: 8.0, r: 7.0, y: 0.0, dx: 0.0 };
+        let feel = Feel::pill_tuned(IslandPhysics::Ios, &Section::of(Default::default(), "island"));
+        let period = lume_ui::pace::period();
+        let leaving = || {
+            let mut morph = Morph::grown(BAR_PILL, feel);
+            morph.close(handle);
+            morph
+        };
+        let mut now = Instant::now();
+        let even = run_to(&mut leaving(), &mut now, BAR_PILL.h);
+        let (mut morph, mut refreshes, mut late) = (leaving(), 0.0, [17_u64, 50, 33, 67].into_iter().cycle());
+        while morph.is_moving() {
+            now += Duration::from_millis(late.next().unwrap());
+            morph.advance(now, BAR_PILL.h);
+            let went = morph.stepped() / period;
+            assert!((went - went.round()).abs() < 1e-3 && (0.99..2.01).contains(&went), "{went} refreshes");
+            refreshes += went;
+            let on = even[(refreshes.round() as usize - 1).min(even.len() - 1)];
+            let at = morph.shape(BAR_PILL.h);
+            assert!((at.w - on.w).abs() < 0.5 && (at.h - on.h).abs() < 0.5, "after {refreshes}: {at:?}, not {on:?}");
+        }
+        assert!(morph.is_closed());
+    }
+
     /// The shapes at 60 Hz to rest, `content` high.
     fn run_to(morph: &mut Morph, now: &mut Instant, content: f32) -> Vec<Shape> {
         let mut out = Vec::new();
