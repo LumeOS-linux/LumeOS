@@ -44,6 +44,8 @@ pub enum Act {
     Note { text: String },
     /// An app, a folder or an address, as it was written. Nothing here says that it may be opened.
     Open { what: String },
+    /// The elements that match these words are the ones to list in the next turn.
+    Find { what: String },
     Done { text: String },
     /// An act on the system: its name, and its values in the order of the line.
     Sys { name: String, fields: Vec<String> },
@@ -194,6 +196,7 @@ fn act(command: &Command) -> Result<Act, String> {
         "say" => Act::Say { text: str("text") },
         "note" => Act::Note { text: str("text") },
         "open" => Act::Open { what: str("text") },
+        "find" => Act::Find { what: str("text") },
         "done" => Act::Done { text: str("text") },
         "sys" => Act::Sys { name: str("name"), fields: list("fields") },
         other => return Err(format!("{other} is not a command here")),

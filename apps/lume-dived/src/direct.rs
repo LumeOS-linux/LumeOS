@@ -1056,6 +1056,30 @@ pub(crate) mod tests {
         assert_eq!((sent[0]["x"].as_f64(), sent[0]["y"].as_f64()), (Some(321.0), Some(432.0)));
     }
 
+    /// What is out of view gets a number once the model looks for it, and only then.
+    #[tokio::test]
+    async fn by_lines_what_was_looked_for_can_be_pressed() {
+        use lume_dive_core::protocol::DaemonEvent::TurnFinished;
+        for (name, replies, clicks, fine) in [
+            ("lines-find", vec![&["find \"salvar\""][..], &["press #7"], &["done \"Pronto.\""]], 1, true),
+            ("lines-no-find", vec![&["press #7"][..], &["say \"Não achei.\""]], 0, false),
+        ] {
+            let mut screen = crate::scene::Scene::empty(1, None, "");
+            screen.elements.push(crate::scene::Element { id: 7, ..crate::scene::tests::element("Salvar", 100.0, 900.0, true) });
+            crate::actions::tests::describe_screen(Some(screen));
+            crate::actions::tests::PLACE.set(Some((120.0, 110.0)));
+            let (_cli, mind) = writes(name, &replies, false);
+            let (shared, seen, task) = turn_of(name, "clica em Salvar", mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+            crate::actions::tests::PLACE.set(None);
+            crate::actions::tests::describe_screen(None);
+            assert_eq!(sent(&seen).len(), clicks, "{name}");
+            let ends: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, .. } = event { Some(ok) } else { None }).collect();
+            assert_eq!(ends, [fine], "{name}");
+        }
+    }
+
     /// Nothing went out, and the user must not read that it is done.
     #[tokio::test]
     async fn by_lines_done_after_a_line_that_was_refused_is_not_the_end() {

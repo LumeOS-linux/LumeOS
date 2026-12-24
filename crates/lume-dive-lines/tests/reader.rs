@@ -115,6 +115,13 @@ fn text_may_be_typed_at_a_speed() {
 }
 
 #[test]
+fn what_is_looked_for_is_in_words() {
+    assert_eq!(act("find \"botão salvar\""), Act::Find { what: "botão salvar".into() });
+    assert!(why("find \"\"").contains("words"));
+    assert!(why(&format!("find \"{}\"", "a".repeat(201))).contains("200"));
+}
+
+#[test]
 fn an_act_on_the_system_has_a_name_and_values() {
     let sys = |name: &str, fields: &[&str]| Act::Sys { name: name.into(), fields: fields.iter().map(|f| (*f).into()).collect() };
     assert_eq!(act("sys fechar"), sys("fechar", &[]));

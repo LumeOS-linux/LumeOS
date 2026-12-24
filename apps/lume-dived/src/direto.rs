@@ -25,7 +25,8 @@ use crate::daemon::{self, SharedState, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
-use crate::scene::Scene;
+use crate::router::normalize_pt;
+use crate::scene::{Element, Scene};
 use crate::times::{self, Part, Spent};
 use crate::{doing, keyper, refusal, sistema, trace};
 
@@ -40,6 +41,8 @@ const LISTS_IN: Duration = Duration::from_millis(900);
 /// An app takes no longer than this to say where one of them is now, also when it has to scroll to it.
 const PLACED_IN: Duration = Duration::from_secs(2);
 const MOST_LISTED: usize = 120;
+/// Of those that fit what the model looks for.
+const MOST_FOUND: usize = 20;
 const LONGEST_WAIT: u64 = 10_000;
 /// What a line holds down is let go when no other line came for this long.
 const HOLDS: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(6) };
@@ -135,6 +138,8 @@ Element commands (when a turn lists the elements of the window as #N):
 press #N                  (press a button, link, checkbox, tab or menu item; on a text field it focuses it)
 type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
+find "words"              (the next turn lists only the elements that these words fit, at most {found}, also those out of view)
+- When what you need is not in the list, find it by the words on it instead of scrolling around. press #N brings an element that is out of view into view by itself.
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
 - Use coordinates only for things the list does not have. The numbers are only good for the turn that lists them.
 
@@ -164,7 +169,8 @@ How to work:
 - Except after system commands alone, write done "summary" only in a reply of its own, when the last screenshot shows the whole task complete: one short sentence of the outcome. If the task cannot be done, or you need the user, use only say "..." and stop.
 "##,
         sistema::ATOS.iter().map(|(line, does)| format!("{line}  ({does})")).collect::<Vec<_>>().join("\n"),
-        most = lume_dive_lines::commands::MAX_TYPE_CHARS
+        most = lume_dive_lines::commands::MAX_TYPE_CHARS,
+        found = MOST_FOUND
     )
 }
 
@@ -594,21 +600,58 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
     }
 }
 
-/// The elements that a line may name by a number: those of which the place is known.
-fn listed(scene: &Scene) -> impl Iterator<Item = &crate::scene::Element> {
-    scene.elements.iter().filter(|e| !e.offscreen && !e.menu && e.rect.w >= 1.0 && e.rect.h >= 1.0).take(MOST_LISTED)
+/// The elements that a line could name by a number: those that have a place, also out of view.
+fn named(scene: &Scene) -> impl Iterator<Item = &Element> {
+    scene.elements.iter().filter(|e| !e.menu && e.rect.w >= 1.0 && e.rect.h >= 1.0)
 }
 
-fn elements(scene: Option<&Scene>, scale: Scale) -> String {
-    let Some(scene) = scene else { return String::new() };
-    let lines: Vec<String> = listed(scene)
+/// Those that fit `wanted` in words, the best first.
+fn found<'a>(scene: &'a Scene, wanted: &str) -> Vec<&'a Element> {
+    let whole = normalize_pt(wanted);
+    let words: Vec<&str> = whole.split(' ').filter(|word| !word.is_empty()).collect();
+    let fits = |text: &str| words.iter().filter(|word| text.split(' ').any(|other| other == **word || word.len() > 2 && other.starts_with(**word))).count();
+    let mut all: Vec<_> = named(scene)
         .filter_map(|e| {
-            let (x, y) = scale.picture(e.rect.center())?;
-            Some(format!("#{} {} {:?} at {x:.0} {y:.0}\n", e.id, e.role, e.name))
+            let name = normalize_pt(&e.name);
+            let (by_name, by_role) = (fits(&name), fits(&normalize_pt(&e.role)));
+            let worth = (name == whole, name.contains(&whole), by_name, by_role, !e.offscreen);
+            (by_name > 0 || !words.is_empty() && by_role == words.len()).then_some((worth, e))
         })
         .collect();
-    let menu = if scene.menu_open() { "A menu is open: use coordinates for its entries.\n" } else { "" };
-    if lines.is_empty() { menu.into() } else { format!("Elements of the window in front:\n{}{menu}", lines.concat()) }
+    all.sort_by(|(a, _), (b, _)| b.cmp(a));
+    all.into_iter().take(MOST_FOUND).map(|(_, e)| e).collect()
+}
+
+/// The elements that a line of this turn may name by a number.
+fn listed<'a>(scene: Option<&'a Scene>, wanted: Option<&str>) -> Vec<&'a Element> {
+    let Some(scene) = scene else { return Vec::new() };
+    let found = wanted.map(|wanted| found(scene, wanted)).unwrap_or_default();
+    if found.is_empty() { named(scene).filter(|e| !e.offscreen).take(MOST_LISTED).collect() } else { found }
+}
+
+fn elements(scene: Option<&Scene>, scale: Scale, wanted: Option<&str>) -> String {
+    let Some(at_all) = scene else { return String::new() };
+    let listed = listed(scene, wanted);
+    let lines: Vec<String> = listed
+        .iter()
+        .map(|e| {
+            let at = scale.picture(e.rect.center()).filter(|_| !e.offscreen);
+            let at = at.map_or("out of view".into(), |(x, y)| format!("at {x:.0} {y:.0}"));
+            format!("#{} {} {:?} {at}\n", e.id, e.role, e.name)
+        })
+        .collect();
+    let menu = if at_all.menu_open() { "A menu is open: use coordinates for its entries.\n" } else { "" };
+    let head = match wanted {
+        Some(wanted) if found(at_all, wanted).is_empty() => format!("No element fits {wanted:?}: try other words, or use coordinates. "),
+        Some(wanted) => format!("Only what fits {wanted:?}. "),
+        None => String::new(),
+    };
+    if lines.is_empty() {
+        return format!("{head}{}{menu}", if head.is_empty() { "" } else { "\n" });
+    }
+    let more = named(at_all).count() - lines.len();
+    let more = if more > 0 { format!("{more} more are not listed: find \"words\" lists those that fit.\n") } else { String::new() };
+    format!("{head}Elements of the window in front:\n{}{more}{menu}", lines.concat())
 }
 
 // ---- the loop ----
@@ -636,6 +679,8 @@ struct Round {
     let_go: Option<String>,
     said: Option<String>,
     done: Option<String>,
+    /// What the next turn is to list.
+    wanted: Option<String>,
     /// What the system said of its own acts.
     of_the_system: Vec<String>,
     first_act: Option<Duration>,
@@ -647,7 +692,7 @@ impl Round {
     /// Whether `done` counts. Alone it does, and after nothing but acts of the system too: it told how each of them came out, and
     /// the screen has nothing to add.
     fn is_over(&self) -> bool {
-        self.done.is_some() && self.broken.is_none() && self.ran.len() == self.of_the_system.len()
+        self.done.is_some() && self.broken.is_none() && self.wanted.is_none() && self.ran.len() == self.of_the_system.len()
     }
 
     /// For the next question.
@@ -678,6 +723,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
     let mut undone: Option<Undone> = None;
+    let mut wanted: Option<String> = None;
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
     for round in 1usize.. {
@@ -696,7 +742,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             seen = None;
         }
         let looked = Instant::now();
-        let look = match look(shared, seen.as_ref()).await {
+        let look = match look(shared, seen.as_ref().filter(|_| wanted.is_none())).await {
             Ok(look) => look,
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
@@ -729,7 +775,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             } else {
                 format!("Commands of this task that ran already, the latest last:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
             };
-            format!("{picture}Windows:\n{}{}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
+            format!("{picture}Windows:\n{}{}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale, wanted.as_deref()))
         };
         let mut again = false;
         let mut this = Round::default();
@@ -746,7 +792,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             let fresh = now.pictures == 0;
             let text = question(fresh);
             let mut reader = Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height));
-            reader.items(look.scene.as_deref().into_iter().flat_map(listed).map(|e| (i64::from(e.id), true)));
+            reader.items(listed(look.scene.as_deref(), wanted.as_deref()).into_iter().map(|e| (i64::from(e.id), true)));
             let quiet: SharedQuiet = Arc::new(std::sync::Mutex::new(Quiet { since: Some(Instant::now()), most: Duration::ZERO }));
             let (out, mut pieces) = unbounded_channel();
             let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new || fresh), out, Arc::clone(&quiet), again, &mut spent));
@@ -891,7 +937,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             };
         } else if this.done.is_some() {
             told.push_str("done came together with other commands, so it does not count yet: look at the new picture, and write it alone when all of the task is there.\n");
-        } else if this.ran.is_empty() && this.broken.is_none() {
+        } else if this.ran.is_empty() && this.broken.is_none() && this.wanted.is_none() {
             if let Some(said) = this.said.filter(|said| !said.trim().is_empty()) {
                 // An answer, or a question to the user.
                 return ended(undone.is_none(), &said);
@@ -904,7 +950,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         seen = Some(look.frame);
         talk = Some(now);
-        tokio::time::sleep(SHOWS).await;
+        wanted = this.wanted.take();
+        // Nothing went out that the screen has to show.
+        if !this.ran.is_empty() || wanted.is_none() {
+            tokio::time::sleep(SHOWS).await;
+        }
     }
     unreachable!("the rounds have no last one")
 }
@@ -937,6 +987,10 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         }
         Act::Done { text } => {
             this.done = Some(text.clone());
+            return;
+        }
+        Act::Find { what } => {
+            this.wanted = Some(what.clone());
             return;
         }
         _ => {}
@@ -1002,9 +1056,9 @@ fn shown(act: &Act, scene: Option<&Scene>) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, this: &mut Round, epoch: u64) -> Result<(), String> {
     let place = |x: i64, y: i64| scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"));
-    // Where it is by now: the list is as old as the thinking of the model.
+    // The reader took the number, so it was listed. Where it is by now: the list is as old as the thinking of the model.
     let item = async |item: i64| {
-        let found = scene.and_then(|scene| Some((scene, listed(scene).find(|e| i64::from(e.id) == item)?)));
+        let found = scene.and_then(|scene| Some((scene, named(scene).find(|e| i64::from(e.id) == item)?)));
         let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
         let now = Box::pin(crate::actions::place_now(shared, scene, element));
         tokio::time::timeout(PLACED_IN, now).await.unwrap_or_else(|_| Err("its app did not say in time where it is: use coordinates".into()))
@@ -1179,6 +1233,29 @@ mod tests {
         for gone in ["Never send", "delete, buy", "signature", "arrow X1", "box X Y"] {
             assert!(!rules.contains(gone), "{gone}");
         }
+    }
+
+    #[test]
+    fn what_fits_comes_first_also_out_of_view() {
+        let element = |id, role, name, offscreen| Element { id, role, ..crate::scene::tests::element(name, 10.0, 10.0, offscreen) };
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements = vec![element(1, "button", "Salvar como", false), element(2, "link", "Ajuda", false), element(3, "button", "Salvar", true), element(4, "button", "Não salvar", false)];
+        let ids = |wanted: &str| found(&scene, wanted).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids("salvar"), [3, 1, 4]);
+        assert_eq!(ids("NAO SALVAR"), [4, 1, 3]);
+        assert_eq!(ids("link"), [2]);
+        assert!(ids("imprimir").is_empty() && ids("").is_empty());
+        // of the common list the one out of view is no part, and it says so
+        let scale = Scale::of(&CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+        let all = elements(Some(&scene), scale, None);
+        assert!(!all.contains("#3") && all.contains("1 more are not listed"), "{all}");
+        let some = elements(Some(&scene), scale, Some("salvar"));
+        assert!(some.contains("#3 button \"Salvar\" out of view") && !some.contains("#2"), "{some}");
+        let none = elements(Some(&scene), scale, Some("imprimir"));
+        assert!(none.contains("No element fits") && none.contains("#2"), "{none}");
+        // many of them, and no more than the model is told
+        scene.elements = (0..50).map(|id| element(id, "button", "Salvar", false)).collect();
+        assert_eq!(found(&scene, "salvar").len(), MOST_FOUND);
     }
 
     #[test]
