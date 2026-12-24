@@ -504,8 +504,11 @@ def outside(level, name, a, config):
         result["kept"] = kept.name
         (kept / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
         if result.get("film"):  # here and not later: no case is running, and the folder may be gone with the VM
-            done = subprocess.run([sys.executable, str(HERE / "film.py"), str(kept)], capture_output=True, text=True, timeout=900)
-            result["film"]["joined"] = done.returncode == 0 or (done.stderr or "it failed")[-200:]
+            try:
+                done = subprocess.run([sys.executable, str(HERE / "film.py"), str(kept)], capture_output=True, text=True, timeout=600)
+                result["film"]["joined"] = done.returncode == 0 or (done.stderr or "it failed")[-200:]
+            except subprocess.TimeoutExpired:  # the round goes on, and what was recorded is there
+                result["film"]["joined"] = "it took too long"
     shutil.rmtree(box, ignore_errors=True)
     return result
 
