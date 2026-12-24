@@ -1380,13 +1380,16 @@ mod tests {
 
     #[test]
     fn what_failed_is_read_on_a_row_that_is_lit() {
-        for dark in [true, false] {
-            let look = Look::new(dark, crate::look::parse_hex("#006ECE").unwrap());
-            if widgets::nevoa() {
+        if !widgets::nevoa() {
+            return;
+        }
+        // The page is as solid at any opacity the user picks: so it stays.
+        for (dark, opacity) in [true, false].into_iter().flat_map(|dark| [0.5, 0.7, 0.92, 1.0].map(|o| (dark, o))) {
+            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93", "#FFF3A0", "#222222"] {
+                let look = Look::of_palette(lume_ui::palette::Palette::new(dark, crate::look::parse_hex(accent).unwrap(), opacity));
                 for under in under_failed(&look) {
-                    let (was, is) = (lume_ui::palette::contrast(look.palette.danger, under), lume_ui::palette::contrast(failed_ink(&look), under));
-                    println!("dark {dark}: {was:.2} -> {is:.2}");
-                    assert!(is >= 4.5, "dark {dark}: {is:.2}");
+                    let is = lume_ui::palette::contrast(failed_ink(&look), under);
+                    assert!(is >= 4.5, "{accent}, dark {dark}, at {opacity}: {is:.2}");
                 }
             }
         }
