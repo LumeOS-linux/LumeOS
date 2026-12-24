@@ -2969,9 +2969,6 @@ mod tests {
         ]
     }
 
-    /// One test (the file is one): off always goes through, an unreadable
-    /// file is never written over, areas are added, moved and removed, and
-    /// the last one removed unlinks the device.
     /// The bar's «Turn Off» with this page open: it is seen, and what is
     /// changed here next does not turn the device on again.
     #[test]
@@ -3001,12 +2998,15 @@ mod tests {
         let _ = d.update(Msg::Tick, &ms);
         assert_eq!(d.cfg.devices[0].mode, Mode::Universal);
         // An area that is another one by now is not the one that goes.
-        elsewhere(&|d| d.links[0].edge = Edge::Left);
+        elsewhere(&|d| d.links[0].edge = Edge::Left.name().into());
         let _ = d.update(remove(0), &ms);
         assert_eq!(Config::load(&path).unwrap().devices[0].links.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 
+    /// One test (the file is one): off always goes through, an unreadable
+    /// file is never written over, areas are added, moved and removed, and
+    /// the last one removed unlinks the device.
     #[test]
     fn the_file_is_written_only_when_it_should() {
         let _turn = crate::harness::UNIVERSAL_FILE
