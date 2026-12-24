@@ -390,6 +390,8 @@ struct DiveApp {
     stopped: Option<u64>,
     /// The socket of the daemon.
     daemon: PathBuf,
+    /// The daemon says how all of it is, for the window has just connected: nobody asked for it.
+    greeted: bool,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
     /// Why another engine answers; the daemon says it once and it stays apart from the answer.
@@ -940,8 +942,12 @@ impl DiveApp {
 
     /// What the user reads while the Dive is on and something about it is not as it should be.
     fn on_text(&self) -> Option<&'static str> {
-        let no_way_back = self.daemon_connected && self.config.enabled && self.status.accessibility == Some(Accessibility::NoWayBack);
-        self.outside_text().or(self.comes_on().then_some(COMING_ON)).or(no_way_back.then_some(A11Y_NO_WAY_BACK))
+        self.outside_text().or(self.comes_on().then_some(COMING_ON)).or(self.no_way_back())
+    }
+
+    fn no_way_back(&self) -> Option<&'static str> {
+        let none = self.daemon_connected && self.config.enabled && self.status.accessibility == Some(Accessibility::NoWayBack);
+        none.then_some(A11Y_NO_WAY_BACK)
     }
 
     /// The button that turns it on, and what comes back with it.
@@ -969,8 +975,8 @@ impl DiveApp {
     /// The bubble says that the Dive comes on once the user clicked, and not at every login; and no longer than it is so.
     fn tell_coming_on(&mut self, was: bool) {
         if self.comes_on() {
-            if !was && !self.config.enabled {
-                self.tell_off();
+            if !was && !self.config.enabled && !self.greeted {
+                self.say(COMING_ON.into());
             }
         } else if self.bubble_text == COMING_ON {
             self.bubble_text.clear();
@@ -978,11 +984,16 @@ impl DiveApp {
         }
     }
 
+    /// That the Dive starts is not said here: this is called for what nobody asked for as well.
     fn tell_off(&mut self) {
-        if let Some(off) = self.off_text().or_else(|| self.on_text().map(Into::into)) {
-            self.bubble_text = off;
-            self.bubble_updated_at = Some(Instant::now());
+        if let Some(off) = self.off_text().or_else(|| self.outside_text().or(self.no_way_back()).map(Into::into)) {
+            self.say(off);
         }
+    }
+
+    fn say(&mut self, what: String) {
+        self.bubble_text = what;
+        self.bubble_updated_at = Some(Instant::now());
     }
 
     /// Whether the programs outside were stopped just now, with no window to say so.
@@ -1198,6 +1209,7 @@ impl Application for DiveApp {
             told_turn: 0,
             stopped: None,
             daemon: session::daemon_socket(),
+            greeted: false,
             bubble_text: String::new(),
             bubble_updated_at: None,
             engine_note: None,
@@ -1230,10 +1242,14 @@ impl Application for DiveApp {
         match msg {
             Msg::Daemon(DaemonSignal::Connected) => {
                 self.daemon_connected = true;
+                self.greeted = true;
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Disconnected) => {
                 self.daemon_connected = false;
+                if self.bubble_text == COMING_ON {
+                    self.bubble_text.clear();
+                }
                 self.question = None;
                 // Another daemon counts anew. What was answered already is not waited for, for nobody may tell of it now; the
                 // answer to the rest comes by itself.
@@ -1344,8 +1360,13 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::HudVisibility { visible } => {
                     self.hud_visible = visible;
+                    // It comes after the status and the settings when the window connects.
+                    let greeted = std::mem::take(&mut self.greeted);
                     if visible {
                         self.tell_off();
+                        if self.comes_on() && self.outside_text().is_none() && !greeted {
+                            self.say(COMING_ON.into());
+                        }
                         self.snap_hud_to_focused_output();
                     } else {
                         self.settings_open = false;
