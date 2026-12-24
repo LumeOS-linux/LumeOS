@@ -63,6 +63,21 @@ pub enum Way {
     Adb(String),
 }
 
+impl Way {
+    /// In a word, which has nothing of the phone's in it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Way::Adb(serial) if !is_on_network(serial) => "cable",
+            _ => "wireless",
+        }
+    }
+}
+
+/// An address, or the name of a service: no serial of the cable has these.
+fn is_on_network(serial: &str) -> bool {
+    serial.contains([':', '_'])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Phone {
     pub name: String,
@@ -420,7 +435,7 @@ fn ready(devices: &str) -> Vec<String> {
             (state == "device").then(|| serial.to_string())
         })
         .collect();
-    all.sort_by_key(|serial| serial.contains([':', '_']));
+    all.sort_by_key(|serial| is_on_network(serial));
     all
 }
 

@@ -40,6 +40,7 @@ mod room;
 mod screen;
 mod seal;
 mod session;
+mod shown;
 mod view;
 
 use std::collections::HashSet;
@@ -682,6 +683,9 @@ impl App {
     fn session(&mut self, event: session::Event) -> Task<Message> {
         match event {
             session::Event::Found(phone) => {
+                if let Some(session) = &mut self.session {
+                    session.found(&phone);
+                }
                 // The same one by another way is not known to be the same.
                 if self.phone.as_ref() != Some(&phone.way) {
                     self.forget();

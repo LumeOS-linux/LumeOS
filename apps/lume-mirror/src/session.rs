@@ -22,6 +22,7 @@ use crate::input::Message;
 use crate::link::{self, Codec, Control, Hangup, Panel, Quality, Refusal, Seen, Video};
 use crate::phone::{self, Phone, Pick, Trouble, Wanted};
 use crate::screen::Screen;
+use crate::shown::Shown;
 
 /// The phone's side ends when it hears nothing for 35 s.
 const PING: Duration = Duration::from_secs(10);
@@ -149,6 +150,8 @@ pub struct Ask {
 pub struct Session {
     shared: Arc<Shared>,
     screen: Screen,
+    /// Told to the shell, from when the phone is found.
+    shown: Option<Shown>,
 }
 
 impl Drop for Session {
@@ -179,7 +182,12 @@ impl Session {
         if let Err(e) = started {
             log::error!("no thread for the session: {e}");
         }
-        Session { shared, screen }
+        Session { shared, screen, shown: None }
+    }
+
+    pub fn found(&mut self, phone: &Phone) {
+        self.shown = None;
+        self.shown = Shown::of(phone);
     }
 
     /// As dropping it, but the phone and adb have heard of it when this is
