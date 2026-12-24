@@ -48,11 +48,49 @@ struct WorkerSpec {
     model: Option<String>,
     /// A new key is for the next question already.
     key: Option<Key>,
+    thinks: Thinks,
+}
+
+/// How much the model may think before it answers. Only the direct Dive is ever told anything but the first, to measure it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Thinks {
+    /// As the CLI does by itself.
+    #[default]
+    AsItLikes,
+    Little,
+    Not,
+}
+
+impl Thinks {
+    /// Any other word is no choice.
+    pub(crate) fn read(word: &str) -> Self {
+        match word.trim() {
+            "limitado" => Self::Little,
+            "desligado" => Self::Not,
+            _ => Self::AsItLikes,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::AsItLikes => "ligado",
+            Self::Little => "limitado",
+            Self::Not => "desligado",
+        }
+    }
+
+    const fn environment(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::AsItLikes => &[],
+            Self::Little => &[("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"), ("MAX_THINKING_TOKENS", "1024")],
+            Self::Not => &[("CLAUDE_CODE_DISABLE_THINKING", "1"), ("MAX_THINKING_TOKENS", "0")],
+        }
+    }
 }
 
 impl WorkerSpec {
     fn for_fast(config: &DiveConfig) -> Self {
-        Self { bin: claude_bin(config), model: config.claude_model.clone(), key: crate::session::keyper_key().ok() }
+        Self { bin: claude_bin(config), model: config.claude_model.clone(), key: crate::session::keyper_key().ok(), thinks: crate::direct::thinks() }
     }
 }
 
@@ -211,6 +249,7 @@ struct Trip {
     /// The first letter of the answer itself: what comes before is the model thinking.
     first_text: Option<Duration>,
     said: usize,
+    thinks: Thinks,
     usage: Value,
     end: &'static str,
     #[cfg(test)]
@@ -236,6 +275,7 @@ impl Trip {
             "worker_wait_ms": self.asked.zip(self.first_line).map(|(asked, line)| ms(self.keyper + asked.duration_since(self.began) + line)),
             "first_line_ms": self.first_line.map(ms),
             "first_byte_ms": self.first_byte.map(ms),
+            "thinks": self.thinks.name(),
             "first_text_ms": self.first_text.map(ms),
             "said_bytes": self.said,
             "answer_ms": self.asked.map(|at| ms(at.elapsed())),
@@ -531,6 +571,7 @@ impl WarmWorkerPool {
             first_byte: None,
             first_text: None,
             said: 0,
+            thinks: spec.thinks,
             usage: Value::Null,
             end: "dropped",
             #[cfg(test)]
@@ -620,6 +661,7 @@ impl WarmWorkerPool {
             first_byte: None,
             first_text: None,
             said: 0,
+            thinks: spec.thinks,
             usage: Value::Null,
             end: "dropped",
             #[cfg(test)]
@@ -803,6 +845,7 @@ fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
         cmd.args(["--model", m]);
     }
     cmd.args(["--effort", "low"]);
+    cmd.envs(spec.thinks.environment().iter().copied());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start the warm Claude worker ({}): {e}", spec.bin))?;
@@ -1067,6 +1110,30 @@ mod tests {
         pool.rest().await;
         assert!(cli.all_gone().await);
         let _ = std::fs::remove_file(&asked);
+    }
+
+    #[tokio::test]
+    async fn how_much_it_thinks_is_told_to_the_process_and_nothing_else_changes() {
+        for (word, told) in [("ligado", None), ("", None), ("talvez", None), ("limitado\n", Some("MAX_THINKING_TOKENS=1024")), ("desligado", Some("MAX_THINKING_TOKENS=0"))] {
+            let env = std::env::temp_dir().join(format!("lume-dived-thinks-{}-{}", std::process::id(), word.trim()));
+            let _ = std::fs::remove_file(&env);
+            let cli = FakeCli::saying("thinks", &format!("env > '{0}.new'; mv '{0}.new' '{0}'", env.display()));
+            let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+            let worker = spawn_live_worker(&WorkerSpec { thinks: Thinks::read(word), ..WorkerSpec::for_fast(&config) }).unwrap();
+            let mut read = None;
+            for _ in 0..200 {
+                read = std::fs::read_to_string(&env).ok();
+                if read.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let read = read.expect("it started");
+            assert_eq!(read.lines().find(|line| line.starts_with("MAX_THINKING_TOKENS")), told, "{word}");
+            assert_eq!(read.contains("_THINKING=1"), told.is_some(), "{word}");
+            worker.kill().await;
+            let _ = std::fs::remove_file(&env);
+        }
     }
 
     #[tokio::test]
