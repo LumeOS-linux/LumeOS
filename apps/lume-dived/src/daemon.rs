@@ -8965,6 +8965,24 @@ pub(crate) mod tests {
         told.push(crate::actions::tests::agreed_once(id));
     }
 
+    /// The page of the questions that [`says_yes`] answers.
+    const SHOP: &str = "https://loja.test/pedido";
+
+    /// A user at the HUD who reads each question and says yes. What comes back is the lines that they read, as they come.
+    async fn says_yes(shared: &Arc<Mutex<SharedState>>) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut hud, lines) = (confirm::tests::cards(&*shared.lock().await), Arc::clone(&read));
+        tokio::spawn(async move {
+            while let Some((question, answer)) = hud.recv().await {
+                lines.lock().unwrap().push(question.line());
+                // a yes right as the question comes up does not count
+                tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                let _ = answer.send(true);
+            }
+        });
+        read
+    }
+
     /// The socket of the daemon at `path`, for the tools of a model of the turn under way. Who really asks is told by
     /// its process, and here that is the test.
     pub(crate) async fn answers_the_model_at(path: &Path, shared: &Arc<Mutex<SharedState>>) {
@@ -13722,8 +13740,16 @@ pub(crate) mod tests {
                 let first = in_task(epoch, dispatch_request(click(), &shared)).await;
                 assert_eq!((first.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 1), "{first:?}");
             }
+            // the button erases, and nobody asked for that: the user is asked, and what goes on is the window all the same
+            let asks = goes_on && name != "closed-own-key";
+            let read = says_yes(&shared).await;
+            crate::scene::tests::ADDRESS.set(Some(SHOP));
             let reply = in_task(epoch, dispatch_request(click(), &shared)).await;
-            assert_eq!((reply.ok, inputs(&seen)), (goes_on, 1 + usize::from(goes_on)), "{name}: {reply:?}");
+            crate::scene::tests::ADDRESS.set(None);
+            assert_eq!(*read.lock().unwrap(), vec!["Clico em «Excluir»? · loja.test"; usize::from(asks)], "{name}");
+            // the pointer comes back from the HUD before the click
+            assert_eq!((reply.ok, inputs(&seen)), (goes_on, 1 + usize::from(goes_on) + usize::from(asks)), "{name}: {reply:?}");
+            assert_eq!(seen.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("pointer_click")).count(), usize::from(asks), "{name}");
             if !goes_on {
                 assert!(finished(&mut events).await.1.starts_with(CLOSED), "{name}");
                 assert_eq!(shared.lock().await.left, Some(Left::Closed));
