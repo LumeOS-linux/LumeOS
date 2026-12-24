@@ -1328,13 +1328,15 @@ fn doubts(words: &[Word], i: usize) -> bool {
 /// Whether the word at `i` only makes them be asked, in a request that would be done: "num apaga tudo", "posso apagar tudo",
 /// "traduz o texto e mantém o original". Apart from [`doubts`], where a word may also end in a refusal that asks nothing.
 fn wonders(words: &[Word], i: usize) -> bool {
-    const WONDERS: [&str; 17] = [
-        "num", "naum", "quem", "sera", "posso", "devo", "mantem", "mantenha", "preserva", "original", "tirando", "espera", "embaixo", "abaixo", "keep", "below", "under",
+    const WONDERS: [&str; 18] = [
+        "num", "naum", "quem", "sera", "posso", "devo", "mantem", "mantenha", "preserva", "original", "tirando", "espera", "embaixo", "abaixo", "keep", "below", "under", "desisti",
     ];
-    const PLACES: [[&str; 2]; 2] = [["em", "cima"], ["ao", "lado"]];
+    const PLACES: [[&str; 2]; 5] = [["em", "cima"], ["ao", "lado"], ["no", "fim"], ["no", "final"], ["no", "comeco"]];
     let place = words.get(i + 1).is_some_and(|next| PLACES.contains(&[words[i].text, next.text]));
+    // "Deixa o título" leaves something there, and "deixa mais curto" is how the text is to be.
+    let leaves = matches!(words[i].text, "deixa" | "deixe") && words.get(i + 1).is_none_or(|next| next.text != "mais");
     // After the verb it is most likely what is to be written: "escreve se cuida".
-    place || WONDERS.contains(&words[i].text) || words[i].text == "se" && words[i + 1..].iter().any(|word| CHANGES.contains(&word.text))
+    place || leaves || WONDERS.contains(&words[i].text) || words[i].text == "se" && words[i + 1..].iter().any(|word| CHANGES.contains(&word.text))
 }
 
 const DENIES: [&str; 36] = [
@@ -1391,7 +1393,7 @@ fn without_courtesy(words: &[Word]) -> String {
     // "Mas" is written for "mais" too, and heard for it: only after a comma does it turn what was said.
     let said = |word: &Word| if word.text == "mas" && word.comma { ", mas".to_string() } else { word.text.to_string() };
     let whole = words.iter().filter(|word| !COURTESY.contains(&word.text)).map(said).collect::<Vec<_>>().join(" ");
-    format!(" {whole} ").replace(" por favor ", " ").trim().to_string()
+    [" por favor ", " pra mim ", " para mim "].iter().fold(format!(" {whole} "), |whole, courtesy| whole.replace(courtesy, " ")).trim().to_string()
 }
 
 /// "Apaga tudo", "pode apagar o texto todo", and nothing beside it.
@@ -1919,7 +1921,7 @@ mod tests {
     #[test]
     fn a_whole_text_is_changed_only_by_a_request_that_nothing_in_it_takes_back() {
         // Nothing that denies or doubts, or one of the few that are known word by word.
-        const DONE: [&str; 50] = [
+        const DONE: [&str; 58] = [
             "apaga tudo", "Dive, apaga tudo, por favor", "troca tudo no texto por oi", "apaga tudo no editor", "traduz o texto para inglês", "corrige o texto todo", "pode apagar tudo", "apaga tudo e escreve oi",
             "não precisa perguntar, apaga tudo", "não precisa me perguntar, apaga tudo", "não precisa me perguntar apaga tudo", "não precisa perguntar, pode apagar tudo", "não precisa perguntar pode apagar tudo",
             "não precisa confirmar, você já pode limpar o texto todo", "não precisa avisar, troca tudo", "não precisa me pedir confirmação, apaga o texto inteiro", "não precisa me perguntar. Apague tudo",
@@ -1936,8 +1938,13 @@ mod tests {
             "você pode traduzir o texto para inglês?", "consegue traduzir tudo pro espanhol?", "poderia traduzir o texto todo em francês, por favor?",
             "Dive, você pode traduzir o documento para português do Brasil?", "pode traduzir o texto para alemão?", "você consegue traduzir o texto para italiano?",
             "você pode traduzir o texto pra inglês?", "você pode traduzir o texto para o inglês?", "consegue traduzir tudo para o português do Brasil?",
+            // "Pra mim" is a courtesy as well.
+            "você pode traduzir o texto pra mim?", "você pode corrigir o texto para mim, por favor?", "pode traduzir o texto pra mim em inglês?", "você pode traduzir o texto para inglês pra mim?",
+            "não precisa perguntar pra mim, apaga tudo", "apaga tudo sem perguntar para mim",
+            // How it is to be.
+            "corrige o texto e deixa mais curto", "reescreve o texto e deixe mais formal",
         ];
-        const ASKED: [&str; 150] = [
+        const ASKED: [&str; 159] = [
             // Said against something else than the whole text, which is what goes when it is written over.
             "traduz o texto para inglês e escreve embaixo, sem apagar o original", "traduz o texto e escreve embaixo, sem apagar o original", "traduz o texto para inglês, mas não apaga o original",
             "traduz o texto para inglês sem apagar o original", "não apaga o original, traduz o texto", "não apaga nada, traduz o texto e coloca no fim", "reescreve o texto, mas não apaga o antigo",
@@ -1975,12 +1982,16 @@ mod tests {
             "traduz o texto e mantenha o título", "traduz o texto, preserva o título", "traduz o texto e coloca embaixo do original", "translate the text and keep the original",
             "apaga tudo, tirando o título", "apaga tudo, espera", "espera, apaga tudo", "vê se apaga tudo", "muda o título e, se der, apaga tudo",
             // Into something else, more than that, or another act.
-            "você pode traduzir o texto para o João?", "você pode traduzir o texto pra mim?", "você pode traduzir o texto para inglês e português?", "você pode traduzir o texto para inglês embaixo?",
+            "você pode traduzir o texto para o João?", "você pode traduzir o texto para inglês e português?", "você pode traduzir o texto para inglês embaixo?",
             "você pode corrigir o texto para inglês?", "você pode trocar tudo em inglês?", "posso traduzir o texto para inglês?",
             "você pode traduzir o texto para inglês sem apagar o original?",
             // What is there stays, and the new goes beside it.
             "traduz o texto e deixa embaixo", "traduz o texto e escreve abaixo", "traduz o texto e coloca em cima", "traduz o texto e escreve ao lado", "translate the text and keep it",
             "translate the text and write it below", "translate the text and put it under this one",
+            "apaga tudo e deixa o título", "apague tudo e deixe a primeira linha", "desisti de apagar tudo", "apaga tudo, deixa pra lá", "traduz o texto e coloca no fim", "traduz o texto e escreve no final",
+            "traduz o texto e coloca no começo",
+            // For somebody else, or about them.
+            "você pode traduzir o texto pra minha mãe?", "você pode traduzir o texto pra ele?", "para mim o Dive pode apagar tudo?",
         ];
         const NOT: [&str; 26] = [
             "não quero que você apague tudo", "não quero apagar tudo", "não quero mais apagar tudo", "não é pra apaga tudo", "não é para... apaga tudo", "não precisa... apaga tudo", "não vai apagar tudo", "não apaga tudo sem perguntar",
