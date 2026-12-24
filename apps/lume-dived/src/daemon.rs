@@ -164,6 +164,9 @@ pub(crate) struct SharedState {
     pub(crate) in_doubt: Vec<String>,
     /// The same of the request before, which this one may answer: "o de baixo".
     pub(crate) answers: Vec<String>,
+    /// What is around each of several with one name that was clicked for this request, as the app has it. The user reads it,
+    /// whatever the model answers.
+    pub(crate) chosen: Vec<String>,
     /// What the Dive waits for: the name of a file, or which one of those it found.
     pub(crate) name_asked: crate::named::NameAsked,
     /// The title of that window then: the picture that "essa foto" is.
@@ -323,10 +326,22 @@ impl SharedState {
         crate::alike::Request { asked: self.asked.clone(), answers: self.answers.clone() }
     }
 
+    /// `said`, the last word of a request, with what it leaves out of which ones were clicked.
+    pub(crate) fn tells_which(&mut self, said: &str) -> String {
+        let mut left: Vec<String> = std::mem::take(&mut self.chosen).iter().map(|card| proof::of_the_page(card)).filter(|card| !said.contains(card.trim_matches('"'))).collect();
+        left.dedup();
+        if left.is_empty() {
+            return said.into();
+        }
+        let line = format!("Cliquei em: {}.", left.join("; "));
+        if said.is_empty() { line } else { format!("{said}\n{line}") }
+    }
+
     /// The user said something, with this window in front.
     pub(crate) fn heard(&mut self, text: &str) {
         self.asked = text.into();
         self.answers = std::mem::take(&mut self.in_doubt);
+        self.chosen.clear();
         self.asked_here();
     }
 
@@ -395,6 +410,7 @@ impl SharedState {
             asked_among: Vec::new(),
             in_doubt: Vec::new(),
             answers: Vec::new(),
+            chosen: Vec::new(),
             name_asked: crate::named::NameAsked::default(),
             typed: crate::lumeos_apps::Typed::default(),
             active_cancel: None,
@@ -4017,6 +4033,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
+    let summary = &st.tells_which(summary);
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
@@ -4196,6 +4213,7 @@ pub(crate) async fn start_prompt_turn(
         st.unsure_text = false;
         // Each request answers only what was asked right before it. What is heard does not come by here.
         st.answers = std::mem::take(&mut st.in_doubt);
+        st.chosen.clear();
         st.asked = prompt.clone();
         st.asked_in = None;
         st.asked_among.clear();
@@ -8453,6 +8471,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                     LiveVoiceEvent::AssistantTranscriptDone(full) => {
                         trace::emit("assistant.reply", json!({ "text": full }));
                         let mut st = shared_clone.lock().await;
+                        let full = st.tells_which(&full);
                         st.status.phase = DivePhase::Idle;
                         st.status.last_message = Some(full.clone());
                         st.broadcast_status();
@@ -8733,6 +8752,7 @@ pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str,
 
 /// The last word of a request: on the HUD, in the trace and, with "Voice reply" on, spoken.
 pub(crate) async fn finish_voice_reply(shared: &Arc<Mutex<SharedState>>, words: String) {
+    let words = shared.lock().await.tells_which(&words);
     trace::emit("assistant.reply", json!({ "text": words }));
     {
         let mut st = shared.lock().await;
@@ -9257,6 +9277,40 @@ pub(crate) mod tests {
         assert_eq!(left().await, (vec!["Próximo".to_string()], 0));
         shared.lock().await.heard("o de baixo");
         assert_eq!(left().await, (vec![], 0));
+    }
+
+    /// The model may forget to say it, so the Dive does: in a long request too, and by voice.
+    #[tokio::test]
+    async fn the_last_word_tells_which_of_many_was_clicked() {
+        let (sock, _) = fake_comp("tells-which", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let last_word = async |events: &mut tokio::sync::broadcast::Receiver<DaemonEvent>| loop {
+            if let DaemonEvent::TurnFinished { summary, .. } = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap() {
+                break summary;
+            }
+        };
+        for (chose, says, reads) in [
+            (vec!["Pão francês"], "Pronto, adicionei.", "Pronto, adicionei.\nCliquei em: \"Pão francês\"."),
+            (vec!["Pão francês"], "Adicionei o Pão francês.", "Adicionei o Pão francês."),
+            (vec![], "Pronto.", "Pronto."),
+        ] {
+            let chose: Vec<String> = chose.into_iter().map(String::from).collect();
+            {
+                let mut st = shared.lock().await;
+                (st.turn_open, st.chosen) = (true, chose.clone());
+                let turn = st.turns;
+                assert!(end_turn(&mut st, turn, true, says).is_some());
+            }
+            assert_eq!(last_word(&mut events).await, reads);
+            shared.lock().await.chosen = chose;
+            finish_voice_reply(&shared, says.into()).await;
+            assert_eq!(last_word(&mut events).await, reads, "by voice");
+        }
+        // what was clicked for the request before is not told of this one
+        shared.lock().await.chosen = vec!["Pão francês".into()];
+        shared.lock().await.heard("adiciona o leite");
+        assert!(shared.lock().await.chosen.is_empty());
     }
 
     #[tokio::test]

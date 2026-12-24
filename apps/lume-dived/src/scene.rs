@@ -101,6 +101,8 @@ const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
 /// Icon, image, label, table cell, tooltip, paragraph, heading, section, static: what a page says and nobody
 /// can click.
 const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
+/// Names told of in a list, when there are more things of that name than it shows.
+const MORE_OF_A_NAME: usize = 8;
 /// The name of a field that has none.
 pub(crate) const UNNAMED_FIELD: &str = "(campo sem nome)";
 /// More than these at once is another page, and nobody reads them one by one.
@@ -721,6 +723,19 @@ impl Scene {
                 }
             }
             out.push('\n');
+        }
+        // Who picks "a mais barata" out of a list has to know that there are more than it shows.
+        let is_listed = |i: usize, e: &Element| !e.offscreen && i < MAX_LISTED;
+        let mut more: Vec<(&str, usize)> = Vec::new();
+        for e in self.elements.iter().enumerate().filter(|(i, e)| is_listed(*i, e)).map(|(_, e)| e) {
+            if more.iter().all(|(name, _)| *name != e.name) {
+                more.push((&e.name, self.elements.iter().enumerate().filter(|(i, other)| !is_listed(*i, other) && other.name == e.name).count()));
+            }
+        }
+        more.retain(|(name, count)| *count > 0 && *name != UNNAMED_FIELD);
+        if !more.is_empty() {
+            let names: Vec<String> = more.iter().take(MORE_OF_A_NAME).map(|(name, count)| format!("{name:?} (+{count})")).collect();
+            out.push_str(&format!("Há mais com o mesmo nome fora da área visível: {}. Se escolher um depende de comparar todos, role até vê-los ou pergunte antes.\n", names.join(", ")));
         }
         if unlisted > 0 {
             out.push_str(&format!(
@@ -2964,6 +2979,16 @@ pub(crate) mod tests {
         ] {
             assert_eq!(scene.entries_called(said).map(|e| e.name.as_str()).collect::<Vec<_>>(), found, "{said}");
         }
+    }
+
+    #[test]
+    fn the_list_tells_of_more_with_the_same_name_out_of_view() {
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements = vec![element("Comprar", 0.0, 0.0, false), element("Comprar", 0.0, 50.0, false), element("Voltar", 0.0, 90.0, false), element("Comprar", 0.0, 900.0, true), element("Ajuda", 0.0, 950.0, true)];
+        let list = scene.to_prompt();
+        assert!(list.contains("Há mais com o mesmo nome fora da área visível: \"Comprar\" (+1)."), "{list}");
+        scene.elements.remove(3);
+        assert!(!scene.to_prompt().contains("mesmo nome"), "one out of view with a name of its own is no news");
     }
 
     #[test]

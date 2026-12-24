@@ -618,8 +618,8 @@ struct Aimed {
     entry: Option<Entry>,
     /// The eyes were asked with the words of the user, and not with how the model describes it.
     by_their_words: bool,
-    /// The user described it and the model chose, and it cannot be taken back.
-    needs_yes: bool,
+    /// The user described it and the model chose, and it cannot be taken back: what is around it, for the question.
+    needs_yes: Option<String>,
 }
 
 impl Aimed {
@@ -1429,7 +1429,7 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
     if tests::screen().is_some() {
         tests::TOUCHED.with_borrow_mut(|touched| touched.push(element.name.clone()));
         let window = pinned(wm, &scene.window_id)?;
-        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None, in_menu: false, entry: None, by_their_words: false, needs_yes: false });
+        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None, in_menu: false, entry: None, by_their_words: false, needs_yes: None });
     }
     let live = client.resolve_live(scene, element, wm, Some(&way)).await?;
     if live.hit_test == "covered" {
@@ -1444,7 +1444,7 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
         hit_test: live.hit_test,
         window: pinned(wm, &scene.window_id)?,
         menu_of: None,
-        in_menu: false, entry: None, by_their_words: false, needs_yes: false,
+        in_menu: false, entry: None, by_their_words: false, needs_yes: None,
     })
 }
 
@@ -1565,7 +1565,7 @@ async fn aim_visually(
                     return Err(err);
                 }
                 let window = pinned(wm, &scene.window_id)?;
-                let aimed = Aimed { point: (x, y), element: Some(element), method, hit_test: "pass", window, menu_of: None, in_menu: false, entry: None, by_their_words, needs_yes: false };
+                let aimed = Aimed { point: (x, y), element: Some(element), method, hit_test: "pass", window, menu_of: None, in_menu: false, entry: None, by_their_words, needs_yes: None };
                 return Ok(aimed.by_picture(&sight));
             }
             Err(err) if alike.is_some() => return Err(err),
@@ -1588,7 +1588,7 @@ async fn aim_visually(
         hit_test: "unknown",
         window,
         menu_of: None,
-        in_menu: false, entry, by_their_words: false, needs_yes: false,
+        in_menu: false, entry, by_their_words: false, needs_yes: None,
     };
     Ok(aimed.by_picture(&sight))
 }
@@ -1614,7 +1614,7 @@ async fn resolve_to_press(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at:
         match next {
             Next::Press | Next::AskYes => {
                 hand.saw.card = alike.called(&under);
-                aimed.needs_yes = next == Next::AskYes;
+                aimed.needs_yes = (next == Next::AskYes).then(|| hand.saw.card.clone().unwrap_or_default());
                 return Ok(aimed);
             }
             // A colour is in no list.
@@ -1790,7 +1790,7 @@ async fn resolve_inner(
         }
         let method = if target.cell.is_some() { "look:cell" } else { "look:mark" };
         trace::emit("aim.mark", json!({ "id": id, "label": label, "point": point }));
-        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None, in_menu: false, entry: None, by_their_words: false, needs_yes: false });
+        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None, in_menu: false, entry: None, by_their_words: false, needs_yes: None });
     }
     if let Some(id) = target.element {
         let known = client.lookup(id).await;
@@ -1899,7 +1899,7 @@ async fn resolve_inner(
             hit_test: "unknown",
             window,
             menu_of,
-            in_menu: false, entry: None, by_their_words: false, needs_yes: false,
+            in_menu: false, entry: None, by_their_words: false, needs_yes: None,
         };
         return Ok(match &then {
             Some(sight) => aimed.by_picture(sight),
@@ -2972,7 +2972,7 @@ struct Meant {
     /// The click only gives the keyboard to what is there.
     to_type: bool,
     /// See [`Aimed::needs_yes`].
-    needs_yes: bool,
+    needs_yes: Option<String>,
     /// The pointer moved since anything was read, so nothing read before that counts any more.
     pointer_came: bool,
 }
@@ -2980,7 +2980,7 @@ struct Meant {
 impl Meant {
     fn click(aimed: &Aimed, at: &Target) -> Self {
         let said = [&at.text, &at.name].into_iter().flatten().cloned().collect::<Vec<_>>().join(" ");
-        Self { target: aimed.element.clone(), entry: aimed.entry.clone(), said, needs_yes: aimed.needs_yes, ..Self::default() }
+        Self { target: aimed.element.clone(), entry: aimed.entry.clone(), said, needs_yes: aimed.needs_yes.clone(), ..Self::default() }
     }
 
     /// Whether this only gives the keyboard, and what would be pressed for it does something of its own. [`Kind::Other`] is also
@@ -4089,7 +4089,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     (asked_for, agreed) = (kind, false);
                 }
                 // The user described it, and the model chose this one. An order is no yes to its choice.
-                if meant.needs_yes && asked_for.is_none() {
+                if meant.needs_yes.is_some() && asked_for.is_none() {
                     (asked_for, agreed) = (Some(kind.unwrap_or(Kind::Other)), false);
                 }
                 if !opens {
@@ -4116,11 +4116,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     let at = Setting {
                         element: Some(&element),
                         in_page,
-                        near: text.near.clone(),
+                        near: meant.needs_yes.iter().filter(|card| !card.is_empty()).chain(&text.near).cloned().collect(),
                         heads: text.heads.clone(),
                         dialog: text.dialog,
                         inside: text.inside.clone(),
-                        alike: twins > 1 || meant.needs_yes,
+                        alike: twins > 1 || meant.needs_yes.is_some(),
                         in_menu: element.menu,
                         already,
                         ..Setting::new(kind, front, &scene)
@@ -4997,6 +4997,7 @@ async fn run_step(
                 pressed = meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await;
             }
             pressed.map_err(|err| if err == ENTRY_MOVED { TARGET_CHANGED.into() } else { err })?;
+            shared.lock().await.chosen.extend(hand.saw.card.clone());
             hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
             Ok(match &hand.saw.card {
@@ -6150,6 +6151,8 @@ pub(crate) mod tests {
             rooms: &'static [&'static str],
             /// Those names are titles.
             titled: bool,
+            /// How much of the first widget, from its left, is under the second one.
+            lid: i32,
             /// The first window closed.
             gone: bool,
             /// A menu of the first window has the keyboard.
@@ -6205,6 +6208,7 @@ pub(crate) mod tests {
                     inside: "",
                     rooms: &[],
                     titled: false,
+                    lid: 0,
                     gone: false,
                     menu: false,
                     menu_for: None,
@@ -6608,8 +6612,11 @@ pub(crate) mod tests {
                 ("GetAccessibleAtPoint", _) if points != Points::Told => refuse(h),
                 ("GetAccessibleAtPoint", "/frame") if floats => reply(h, &refs(vec!["/under".into()]).remove(0)),
                 ("GetAccessibleAtPoint", "/frame" | "/menu" | "/page") => {
-                    let (_, y, _): (i32, i32, u32) = call.body().deserialize().unwrap();
+                    let (x, y, _): (i32, i32, u32) = call.body().deserialize().unwrap();
                     let row = (y - 100) / 40;
+                    if row == 0 && x - 100 < desk.lock().unwrap().lid {
+                        return reply(h, &refs(vec!["/w/1".into()]).remove(0));
+                    }
                     let hit = (y >= 100).then(|| desk.lock().unwrap().in_row(row as usize)).flatten();
                     let path = hit.map_or("/org/a11y/atspi/null".into(), |widget| format!("/w/{widget}"));
                     reply(h, &refs(vec![path]).remove(0))
@@ -7204,6 +7211,23 @@ pub(crate) mod tests {
                 for asked in ["clica no Próximo da conta", "clica no Próximo do cancelar", "preenche os dados e clica em Próximo"] {
                     let (error, row) = clicks(&shared, &desk, asked, &click, 2).await;
                     assert!(error.as_ref().is_some_and(|error| error.contains(DOUBT)) && row.is_none(), "{asked}: {error:?}");
+                }
+            });
+        }
+
+        /// Only a part of it is covered: it is pressed where it is free, and not what is on top.
+        #[test]
+        fn what_is_half_covered_is_pressed_where_it_is_free() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Fechar aviso", BUTTON, "")]);
+            desk.lid = 150;
+            on("what_is_half_covered_is_pressed_where_it_is_free", desk, async |shared, desk| {
+                for target in ["Próximo", "o botão Próximo"] {
+                    desk.lock().unwrap().sent.clear();
+                    // the eyes point at what is on top
+                    assert_eq!(clicks(&shared, &desk, "clica em Próximo", &json!({ "type": "click", "target": target }), 0).await, (None, Some(0)), "{target}");
+                    let desk = desk.lock().unwrap();
+                    let at = desk.sent.iter().rfind(|op| op["type"] == "pointer_click").unwrap();
+                    assert!(at["x"].as_f64().unwrap() >= 250.0, "{target}: {at}");
                 }
             });
         }
@@ -9417,7 +9441,7 @@ pub(crate) mod tests {
                         let ids: Vec<u32> = scene_now(&shared).await.elements.iter().filter(|e| e.name == "Processar").map(|e| e.id).collect();
                         let steps = [json!({ "type": "click", "element": ids[1] })];
                         let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(says, nothing())]));
-                        assert!(asked[0].line().contains("Processar"), "{}", asked[0].line());
+                        assert!(asked[0].line().contains("Processar") && asked[0].line().contains("Nota do Rui"), "the user has to know which one: {}", asked[0].line());
                         assert_eq!((report.error.is_none(), desk.lock().unwrap().acted.len()), (says, usize::from(says)), "{:?}", report.error);
                         assert!(!says || desk.lock().unwrap().focus == Some(1));
                     }

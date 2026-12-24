@@ -217,9 +217,9 @@ fn told(said: &[Said], spoken: &[String], all: &[(Rect, bool)], parts: &[Option<
         Said::Thing(thing) => with_words(thing, parts, undone),
         Said::Both if all.len() == 2 => Told::These(every()),
         Said::Both => Told::Unsaid,
-        Said::All(words) => match having(words, parts) {
-            _ if words.iter().all(|word| has(GENERIC, word)) => Told::These(every()),
-            Some((with, absent)) if absent.is_empty() && !with.is_empty() => Told::These(with),
+        Said::All(words) if words.is_empty() => Told::These(every()),
+        Said::All(words) => match find(words, parts) {
+            Some(found) if found.absent.is_empty() && !found.with.is_empty() => Told::These(found.with),
             _ => Told::Unsaid,
         },
     };
@@ -509,6 +509,10 @@ fn as_corrected(words: Vec<String>) -> Vec<String> {
         // They stopped in the middle of it.
         return vec!["nao".into()];
     };
+    // "Todos menos o café, digo, o leite": what is taken back is not worked out.
+    if before.iter().any(|word| has(TAKES_BACK, word) || has(ALL, word) || has(BOTH, word)) {
+        return vec!["nao".into()];
+    }
     if was.is_empty() || !goes_on(now) || is_verb_alone(now) {
         return if was.is_empty() || is.iter().any(is_named) { after } else { vec!["nao".into()] };
     }
@@ -685,35 +689,45 @@ fn told_by(words: &[String], named: bool) -> Said {
     }
 }
 
-/// Which parts have all of `words` that are in any of them, and the words that are in none. `None` when one of the parts
-/// was not read: it may have them too.
-fn having(words: &[String], parts: &[Option<Part>]) -> Option<(Vec<usize>, Vec<String>)> {
-    let parts: Vec<String> = parts.iter().map(|part| part.as_ref().map(|part| plain(&part.words.join(" ")))).collect::<Option<_>>()?;
-    let (there, absent): (Vec<&String>, Vec<&String>) = words.iter().partition(|word| parts.iter().any(|part| contains(part, word)));
-    let with = (0..parts.len()).filter(|&i| there.iter().all(|word| contains(&parts[i], word))).collect();
-    Some((with, absent.into_iter().filter(|word| !has(GENERIC, word)).cloned().collect()))
+/// What is found of some words around things of one name.
+struct Found {
+    /// Those that have all of the words that any of them has.
+    with: Vec<usize>,
+    /// Some word is there.
+    any: bool,
+    /// The words that are nowhere, but for the ones that only say of what kind a thing is.
+    absent: Vec<String>,
+    /// The page marks what is a title.
+    titled: bool,
 }
 
-/// Which one `thing` is, by what is around each. A loaf of bread that "goes with coffee" is no coffee: where there are
-/// titles, the thing itself has to be in the title, and what cannot be `undone` needs that also where there are none.
+/// `None` when one of the parts was not read: it may have them too. A loaf of bread that "goes with coffee" is no coffee:
+/// where there are titles, the first of the words that is there has to be in the title.
+fn find(words: &[String], parts: &[Option<Part>]) -> Option<Found> {
+    let read: Vec<&Part> = parts.iter().map(Option::as_ref).collect::<Option<_>>()?;
+    let text = |words: &[String]| plain(&words.join(" "));
+    let (there, absent): (Vec<&String>, Vec<&String>) = words.iter().partition(|word| read.iter().any(|part| contains(&text(&part.words), word)));
+    let titled = read.iter().any(|part| !part.heads.is_empty());
+    let thing = there.iter().find(|word| !has(GENERIC, word)).or(there.first());
+    let is_it = |part: &Part| there.iter().all(|word| contains(&text(&part.words), word)) && (!titled || thing.is_none_or(|word| contains(&text(&part.heads), word)));
+    Some(Found {
+        with: (0..read.len()).filter(|&i| is_it(read[i])).collect(),
+        any: !there.is_empty(),
+        absent: absent.into_iter().filter(|word| !has(GENERIC, word)).cloned().collect(),
+        titled,
+    })
+}
+
+/// Which one `thing` is, by what is around each. What cannot be `undone` is certain only by a title.
 fn with_words(thing: &Thing, parts: &[Option<Part>], undone: bool) -> Told {
-    let Some((with, absent)) = having(&thing.words, parts) else { return Told::Unsaid };
-    let says_which = thing.of || thing.most;
-    // "O café" is by its name, and "o chá" is not there.
-    if with.is_empty() || !absent.is_empty() && !thing.of || !thing.most && thing.words.iter().all(|word| has(GENERIC, word)) {
-        return Told::Unsaid;
-    }
-    if !absent.is_empty() || thing.most {
-        return Told::Described(with);
-    }
-    let heads: Vec<String> = with.iter().map(|&i| parts[i].as_ref().map(|part| plain(&part.heads.join(" "))).unwrap_or_default()).collect();
-    let titled = parts.iter().flatten().any(|part| !part.heads.is_empty());
-    let in_title: Vec<usize> = with.iter().zip(&heads).filter(|(_, heads)| thing.words.iter().find(|word| !has(GENERIC, word)).is_some_and(|word| contains(heads, word))).map(|(i, _)| *i).collect();
-    match (titled || !undone, in_title.as_slice(), with.as_slice()) {
-        // The user did not say it of this act.
-        (true, [_], _) if !undone && thing.before => Told::Described(in_title.clone()),
-        (true, [one], _) | (false, _, [one]) => Told::These(vec![*one]),
-        (true, [], _) if !undone && says_which => Told::Described(with.clone()),
+    let Some(Found { with, any, absent, titled }) = find(&thing.words, parts) else { return Told::Unsaid };
+    match with[..] {
+        [] => Told::Unsaid,
+        // "O chá" is by its name, and it is not there. "O mais barato" and "o do banco" are described.
+        _ if !absent.is_empty() && !thing.of => Told::Unsaid,
+        _ if !absent.is_empty() || thing.most => Told::Described(with),
+        [_] if any && (undone || titled && !thing.before) => Told::These(with),
+        [_] if any && thing.of => Told::Described(with),
         _ => Told::Unsaid,
     }
 }
@@ -882,6 +896,9 @@ mod tests {
         for asked in ["clica no Próximo de baixo, não, o de cima", "clica no Próximo de baixo, quer dizer, o de cima", "clica no Próximo de baixo, aliás, clica no Próximo de cima", "clica no de baixo, ou melhor, o de cima"] {
             assert_eq!(said(asked, "Próximo"), [Said::Place(Place::Top)], "{asked}");
         }
+        for (asked, name) in [("exclui todos menos o café, digo, o leite", "Excluir"), ("exclui todos, digo, o leite", "Excluir"), ("não clica no Próximo de baixo, digo, de cima", "Próximo")] {
+            assert_eq!(said(asked, name), [Said::Unclear], "{asked}");
+        }
         assert_eq!(said_of("o de baixo, não, o de cima", " proximo ", true, false), [Said::Place(Place::Top)]);
         assert_eq!(said_of("não, o de cima", " proximo ", true, false), [Said::Place(Place::Top)]);
         for asked in ["adiciona o café, não, o leite", "adiciona o café, ou melhor, o leite", "clica no Adicionar do café, não, do leite", "adiciona o café, ops, leite"] {
@@ -997,6 +1014,21 @@ mod tests {
         for name in ["Excluir", "Enviar", "Pagar", "Comprar", "Publicar", "Confirmar", "Compartilhar", "Processar", "OK", "Adicionar e pagar"] {
             assert!(!can_be_undone(&button(name)), "{name}");
         }
+    }
+
+    /// "Todas as fotos" are the photos, and "todos os cafés" is no bread that goes with it.
+    #[test]
+    fn all_of_a_kind_are_only_those_of_that_kind() {
+        assert_eq!(meant("exclui todas as fotos", "Excluir", &["Foto da praia", "Vídeo da praia", "Foto da serra"]), these(&[0, 2]));
+        assert_eq!(meant("exclui todas as fotos", "Excluir", &["Praia", "Serra"]), these(&[0, 1]), "nothing tells one kind from another");
+        assert_eq!(meant("exclui a foto", "Excluir", &["Foto da praia", "Vídeo da praia"]), Told::Unsaid);
+        assert_eq!(meant("abre a foto", "Abrir", &["Foto da praia", "Vídeo da praia"]), these(&[0]));
+        let card = |title: &str, more: &str| Some(Part { words: vec![title.into(), more.into()], heads: vec![title.into()] });
+        let shop = [card("Café torrado", "R$ 20"), card("Café moído", "R$ 12"), card("Pão francês", "R$ 1, combina com café")];
+        assert_eq!(told_as("adiciona o café mais barato", "Adicionar", &shop, false), Told::Described(vec![0, 1]));
+        assert_eq!(told_as("adiciona todos os cafés", "Adicionar", &shop, false), these(&[0, 1]));
+        assert_eq!(told_as("adiciona o mais barato", "Adicionar", &shop, false), Told::Described(vec![0, 1, 2]));
+        assert_eq!(told_as("adiciona o chá mais barato", "Adicionar", &shop, false), Told::Unsaid);
     }
 
     /// The bread that goes with coffee, where there is no coffee.
