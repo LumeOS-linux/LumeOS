@@ -600,6 +600,8 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     let mut race = wpm.map(|_| Race::begins(shared));
     let mut start = Instant::now();
     let mut at = 0;
+    // The window that took the first letter gets all of them: what the user goes to meanwhile is not for this text.
+    let mut window: Option<String> = None;
     while at < letters.len() {
         tokio::time::sleep_until((start + gaps(at)).into()).await;
         // Without a pace nothing is made up for: a program that was slow gets no pile of letters.
@@ -607,16 +609,26 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             start = start.max(Instant::now().checked_sub(gaps(at + together)).unwrap_or(start));
         }
         let (ops, count) = piece(&letters[at..], together);
-        if let Err(why) = send_quietly(shared, ops, None).await {
-            (record.end, record.error) = ("refused", Some(why.clone()));
-            return Err(why);
+        let to = match &window {
+            Some(id) => vec![id.clone()],
+            None => {
+                refresh_windows(shared).await;
+                aims(&shared.lock().await.wm_state, None)
+            }
+        };
+        match first_of(shared, ops, to).await {
+            Ok(id) => window = Some(id),
+            Err(why) => {
+                (record.end, record.error) = ("refused", Some(why.clone()));
+                return Err(if at == 0 { why } else { format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()) });
+            }
         }
         at += count;
         record.sent += count;
         record.last = Some(record.began.elapsed());
         let Some(race) = &mut race else { continue };
         if race.stuck(shared, &letters, at).await {
-            match race.takes_back(shared, &letters, at).await {
+            match race.takes_back(shared, &letters, at, window.as_deref().unwrap_or_default()).await {
                 Ok(from) => {
                     record.again += 1;
                     at = from;
@@ -733,7 +745,7 @@ impl Race {
     }
 
     /// Clears the field, and tells where the word begins that has to be typed again.
-    async fn takes_back(&mut self, shared: &Arc<Mutex<SharedState>>, letters: &[char], at: usize) -> Result<usize, String> {
+    async fn takes_back(&mut self, shared: &Arc<Mutex<SharedState>>, letters: &[char], at: usize, window: &str) -> Result<usize, String> {
         const MISREAD: &str = "a word was turned down twice, so the text was misread there: look at it again and type what is left";
         const NOT_OURS: &str = "the field keeps a word and has more in it than was typed here, so nothing was taken back: look again";
         const KEEPS: &str = "the field keeps a word that is not right, and nothing counts until it is gone: look again";
@@ -770,7 +782,7 @@ impl Race {
             }
             let now = left.min(BACK_TOGETHER);
             let backs = (0..now).map(|_| DiveInputOp::KeyCombo { keys: vec!["BackSpace".into()] }).collect();
-            send_quietly(shared, backs, None).await?;
+            first_of(shared, backs, vec![window.into()]).await?;
             left -= now;
             tokio::time::sleep(RHYTHM).await;
         }
@@ -829,13 +841,6 @@ pub(crate) async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInput
     let went = first_of(shared, ops, windows).await;
     trace::emit("input.sent", json!({ "backend": "direct", "ops": told, "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
     went
-}
-
-/// [`send`] without a line in the trace, for a text that has one for all of its letters.
-async fn send_quietly(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
-    refresh_windows(shared).await;
-    let windows = aims(&shared.lock().await.wm_state, at);
-    first_of(shared, ops, windows).await.map(drop)
 }
 
 async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>) -> Result<String, String> {
@@ -1266,14 +1271,14 @@ pub(crate) mod tests {
         for shows in ["old quick br", "xquick br"] {
             crate::scene::tests::FIELD.set(Some(Box::new(move || Some(shows.into()))));
             let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
-            assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12)).await.is_err(), "{shows}");
+            assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12, "1")).await.is_err(), "{shows}");
             assert_eq!(backs(), 0, "{shows}");
         }
         // it is what was typed here, and the keyboard is elsewhere by now
         crate::scene::tests::FIELD.set(Some(Box::new(|| Some("quck br".into()))));
         crate::scene::tests::ELSEWHERE.set(true);
         let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
-        assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12)).await.is_err());
+        assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12, "1")).await.is_err());
         assert_eq!(backs(), 0);
         crate::scene::tests::ELSEWHERE.set(false);
         // the user types in it while it is taken back
@@ -1281,7 +1286,7 @@ pub(crate) mod tests {
         let shows = move || Some(if sent(&log).iter().any(|op| op["keys"][0] == "BackSpace") { "qucx" } else { "quck br" }.into());
         crate::scene::tests::FIELD.set(Some(Box::new(shows)));
         let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
-        assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12)).await.is_err());
+        assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12, "1")).await.is_err());
         assert_eq!(backs(), BACK_TOGETHER);
         seen.lock().unwrap().clear();
         // stopped in the middle: at most the batch that was on its way
@@ -1299,7 +1304,7 @@ pub(crate) mod tests {
             }
             halt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         };
-        let (went, ()) = tokio::join!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12)), stops);
+        let (went, ()) = tokio::join!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12, "1")), stops);
         assert!(went.is_err(), "{went:?}");
         assert_eq!(backs(), BACK_TOGETHER);
     }
@@ -1408,5 +1413,29 @@ pub(crate) mod tests {
         let (_, seen, task) = turn_of("direct-blind", "traz a janela para a frente", script(vec![acts(vec![click()]), acts(vec![click()]), end])).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         assert_eq!(sent(&seen).len(), 1, "only the second one");
+    }
+
+    /// The user goes to another window in the middle of a text.
+    #[tokio::test]
+    async fn a_text_stays_with_the_window_it_began_in() {
+        let window = |id: &str, focused| lume_wm::WmWindow { id: id.into(), width: 800, height: 600, focused, ..Default::default() };
+        let front = |id: &str| WmState { windows: vec![window("loses-focus", id == "loses-focus"), window("2", id == "2")], focused_window: Some(id.into()), ..WmState::default() };
+        for wpm in [None, Some(600)] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("direct-stays-{}", wpm.is_some()), "ok");
+            let shared = daemon::tests::acting(&sock);
+            shared.lock().await.wm_state = front("loses-focus");
+            let goes = async {
+                while daemon::tests::inputs(&seen) < 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                shared.lock().await.wm_state = front("2");
+            };
+            let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", wpm)), goes);
+            let why = went.unwrap_err();
+            assert!(why.starts_with("only the first ") && why.contains("of 28 characters"), "{why}");
+            let to: Vec<_> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].clone()).collect();
+            assert_eq!(to.len(), 4, "it stops at the first that is turned down");
+            assert!(to.iter().all(|id| id == "loses-focus"), "{to:?}");
+        }
     }
 }

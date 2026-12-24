@@ -9510,6 +9510,10 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "dropped-behind" || req["target_window_id"] == "menu-elsewhere" => {
                                 json!({ "ok": false, "error": "refused: the target window has no keyboard focus", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
                             }
+                            // the user goes elsewhere after three batches
+                            Some("dive_input") if req["target_window_id"] == "loses-focus" && inputs(&log) > 3 => {
+                                json!({ "ok": false, "error": "refused: the target window has no keyboard focus", "reason": "focus_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
                                 json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
                             }
