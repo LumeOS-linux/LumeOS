@@ -390,12 +390,18 @@ impl Hands<'_> {
         Ok(format!("fechou: {}", titles.join("; ")))
     }
 
-    /// Ends the program behind a window. Only when the user said so in these words, whatever the model asks for.
+    /// Ends the program behind a window. Only when the user said so in these words, and only the one that they named: what the
+    /// model asks for says which act it is, and never on what.
     async fn force(self, said: &str) -> Result<String, String> {
-        if !asks_to_kill(&self.shared.lock().await.asked) {
+        let asked = self.shared.lock().await.asked.clone();
+        if !asks_to_kill(&asked) {
             return Err("só encerro um programa à força quando você pede com essas palavras".into());
         }
         let (wm, found) = self.meant(said).await?;
+        let named = to_kill(&asked, &wm, in_front(&wm).map(|w| w.id.as_str()), &all_apps().await);
+        if let Some(other) = found.iter().find(|w| !named.contains(&w.id)) {
+            return Err(format!("o seu pedido não diz para encerrar «{}», e não encerrei nada", title_of(other)));
+        }
         let pids: HashSet<u32> = found.iter().map(|w| w.pid).collect();
         if pids.iter().any(|&pid| pid < 2 || pid == std::process::id()) {
             return Err("o compositor não disse qual programa está por trás da janela".into());
@@ -410,7 +416,7 @@ impl Hands<'_> {
             clear.touch(async { pids.iter().for_each(|&pid| { let _ = kill_process(pid, signal); }) }).await?;
             let end = Instant::now() + Duration::from_millis(1500);
             while Instant::now() < end {
-                if pids.iter().all(|&pid| test_kill_process(pid).is_err()) {
+                if pids.iter().all(|&pid| matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))) {
                     let titles: Vec<String> = found.iter().map(title_of).collect();
                     return Ok(format!("encerrou à força: {}", titles.join("; ")));
                 }
@@ -610,7 +616,7 @@ fn is_the_dive(w: &WmWindow) -> bool {
 }
 
 fn names_the_front(said: &str) -> bool {
-    matches!(normalize_pt(said).as_str(), "" | "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente")
+    matches!(normalize_pt(said).as_str(), "" | "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente" | "este" | "esse" | "isso" | "isto" | "este app" | "esse app" | "este programa" | "esse programa" | "app" | "programa" | "o app" | "o programa")
 }
 
 /// Whether the user asked in so many words that a program is ended by force.
@@ -620,6 +626,38 @@ fn asks_to_kill(asked: &str) -> bool {
     let begins = |with: &[&str]| words.iter().enumerate().any(|(i, word)| with.iter().any(|w| word.starts_with(w)) && !(i > 0 && words[i - 1] == "nao"));
     let says = |all: &[&str]| words.iter().enumerate().any(|(i, word)| all.contains(word) && !(i > 0 && words[i - 1] == "nao"));
     says(&["mata", "mate", "matar", "kill"]) || begins(&["forc"]) && begins(&["fech", "encerr", "finaliz"])
+}
+
+/// The windows whose program the user wants ended, by their own words alone.
+fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> HashSet<String> {
+    const BESIDE: &[&str] = &["mata", "mate", "matar", "kill", "de", "vez", "ja", "agora", "logo", "por", "favor", "pra", "para", "mim", "processo", "a", "o"];
+    let is_verb = |word: &str| ["forc", "fech", "encerr", "finaliz"].iter().any(|begins| word.starts_with(begins));
+    let ids = |found: Vec<WmWindow>| found.into_iter().map(|w| w.id);
+    // A word among others, "o Chrome que travou", names a program and never a title.
+    let by_words = |part: &str| part.split(' ').filter(|word| word.len() > 2).flat_map(|word| windows_of_app(wm, word, apps)).collect::<Vec<_>>();
+    let mut named = HashSet::new();
+    let (mut before, mut goes_on) = (String::new(), false);
+    for part in parts_of(asked) {
+        let kills = asks_to_kill(&part);
+        // "Mata o Firefox e o Chrome", but not "e abre o Chrome".
+        goes_on = kills || goes_on && (["o ", "a ", "os ", "as "].iter().any(|begins| part.starts_with(begins)) || !part.contains(' '));
+        if goes_on {
+            let what: Vec<&str> = part.split(' ').filter(|word| !BESIDE.contains(word) && !is_verb(word)).collect();
+            let all = what.iter().any(|word| matches!(*word, "tudo" | "todos" | "todas"));
+            let what: Vec<&str> = what.into_iter().filter(|word| !all || !matches!(*word, "tudo" | "todos" | "todas" | "os" | "as" | "apps" | "aplicativos" | "programas" | "janelas" | "abertos" | "abertas")).collect();
+            let what = what.join(" ");
+            if matches!(what.as_str(), "ele" | "ela" | "eles" | "elas") && !before.is_empty() {
+                named.extend(ids(by_words(&before)));
+            } else if all && what.is_empty() {
+                named.extend(ids(windows_of(wm, front, "todas", apps)));
+            } else {
+                let found = windows_of(wm, front, &what, apps);
+                named.extend(ids(if found.is_empty() { by_words(&what) } else { found }));
+            }
+        }
+        before = part;
+    }
+    named
 }
 
 /// The windows that `said` is about: by its id, as the front one, all of an app, or by the title.
@@ -640,16 +678,20 @@ fn windows_of(wm: &WmState, front: Option<&str>, said: &str, apps: &[App]) -> Ve
     if plain.is_empty() {
         return Vec::new();
     }
+    let by_app = windows_of_app(wm, &plain, apps);
+    if by_app.is_empty() { these(&|w| has_words(&normalize_pt(&w.title), &plain)) } else { by_app }
+}
+
+/// The windows of the app that `plain` names, as [`spoken`] gives it.
+fn windows_of_app(wm: &WmState, plain: &str, apps: &[App]) -> Vec<WmWindow> {
+    let all = || wm.windows.iter().filter(|w| !is_the_dive(w));
     let of_app = |w: &WmWindow| {
         let id = w.app_id.to_lowercase();
-        let known = apps.iter().filter(|app| app.id == id || app.class == id).map(|app| app.fits(&plain)).max();
+        let known = apps.iter().filter(|app| app.id == id || app.class == id).map(|app| app.fits(plain)).max();
         known.unwrap_or(0).max(if normalize_pt(&w.app_id).split(' ').any(|word| word == plain) { SAME_PROGRAM } else { 0 })
     };
     let most = all().map(of_app).max().unwrap_or(0);
-    if most >= IN_THE_NAME {
-        return these(&|w| of_app(w) == most);
-    }
-    these(&|w| has_words(&normalize_pt(&w.title), &plain))
+    if most >= IN_THE_NAME { all().filter(|w| of_app(w) == most).cloned().collect() } else { Vec::new() }
 }
 
 /// Whether every word of `said` begins one of `text`.
@@ -1061,6 +1103,37 @@ mod tests {
         }
     }
 
+    /// The model says which window; whether the user meant it is read from what the user said.
+    #[test]
+    fn only_what_the_user_named_may_be_killed() {
+        let wm = showing(vec![titled("1", "google-chrome", "Notas", true), titled("2", "firefox", "Loja", false), titled("3", "org.telegram.desktop", "Que bom, Ana", false)]).unwrap();
+        let apps = [app("google-chrome", "Google Chrome", "google-chrome-stable"), app("firefox", "Firefox", "firefox"), app("org.telegram.desktop", "Telegram", "Telegram")];
+        for (asked, ids) in [
+            ("mata o firefox", &["2"][..]),
+            ("mata o app do Telegram, por favor", &["3"]),
+            ("força o fechamento da loja", &["2"]),
+            ("encerra o Chrome à força", &["1"]),
+            ("mata o Chrome que travou", &["1"]),
+            ("mata o Firefox e o Telegram", &["2", "3"]),
+            ("mata o Firefox e abre o Telegram", &["2"]),
+            ("abre o Telegram e mata o Firefox", &["2"]),
+            ("o Firefox travou, mata ele", &["2"]),
+            ("mata essa janela", &["1"]),
+            ("mata isso", &["1"]),
+            ("mata", &["1"]),
+            ("força o fechamento", &["1"]),
+            ("mata tudo", &["1", "2", "3"]),
+            ("mata todos os apps", &["1", "2", "3"]),
+            ("mata o gimp", &[]),
+            ("não mata o Firefox", &[]),
+            ("fecha tudo", &[]),
+        ] {
+            let mut named: Vec<String> = to_kill(asked, &wm, Some("1"), &apps).into_iter().collect();
+            named.sort();
+            assert_eq!(named, ids, "{asked}");
+        }
+    }
+
     #[test]
     fn a_brightness_is_read_as_it_is_said() {
         for (said, from, to) in [("40%", 80, 40), ("40", 80, 40), ("+10%", 80, 90), ("-10", 80, 70), ("−10%", 80, 70), ("+50", 80, 100), ("0", 80, 1), ("máximo", 3, 100), ("menos", 5, 1), ("33,4%", 1, 33)] {
@@ -1204,6 +1277,13 @@ mod tests {
         assert!(now(&shared, force).await.unwrap_err().contains("quando você pede"));
         shared.lock().await.asked = "força o fechamento da loja".into();
         assert!(now(&shared, force).await.unwrap_err().contains("outras janelas, que fechariam junto: Notas"));
+        // The user named one, and the model says all of them, the front one or nothing at all.
+        for (asked, target) in [("mata o gimp", "todas"), ("mata o gimp", ""), ("mata o gimp", "1"), ("mata as notas", "todas")] {
+            shared.lock().await.asked = asked.into();
+            let said = now(&shared, &["matar", target]).await.unwrap_err();
+            assert!(said.contains("não encerrei nada"), "{asked}, {target}: {said}");
+        }
+        shared.lock().await.asked = "força o fechamento da loja".into();
         assert!(!waits.is_finished());
         shared.lock().await.wm_state = showing(vec![of("1", "Loja", pid)]).unwrap();
         assert_eq!(now(&shared, force).await, Ok("encerrou à força: Loja".into()));
