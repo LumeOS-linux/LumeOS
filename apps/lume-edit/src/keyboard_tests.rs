@@ -18,6 +18,8 @@ use super::*;
 const SIZE: Size = Size::new(1000.0, 700.0);
 /// In the text, clear of the sidebar and of the find bar.
 const TEXT: Point = Point::new(700.0, 400.0);
+/// What the file has: one word, long enough to press on.
+const WRITTEN: &str = "textextextextextextextextextextextextext";
 
 /// What is written in the window, and where; and what has the keyboard.
 #[derive(Default)]
@@ -60,7 +62,7 @@ impl Window {
         std::fs::create_dir_all(dir.join("proj/inside")).unwrap();
         let dir = std::fs::canonicalize(dir).unwrap();
         std::fs::write(dir.join("proj/Cargo.toml"), "").unwrap();
-        std::fs::write(dir.join("proj/note.txt"), "text\n").unwrap();
+        std::fs::write(dir.join("proj/note.txt"), format!("{WRITTEN}\n")).unwrap();
         let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         cosmic_edit::init();
         let mut app = {
@@ -87,10 +89,10 @@ impl Window {
         window
     }
 
-    /// What was typed after what the file had.
+    /// What was typed after what the file had, whose last line ending is not in the text.
     fn typed(&self) -> String {
         let text = self.app.doc().text();
-        text.strip_prefix("text\n").unwrap_or_else(|| panic!("{text:?}")).trim_end().to_owned()
+        text.strip_prefix(WRITTEN).unwrap_or_else(|| panic!("{text:?}")).trim_end().to_owned()
     }
 
     fn with<T>(&mut self, look: impl FnOnce(&mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, &mut cosmic::Renderer) -> T) -> T {
@@ -378,16 +380,16 @@ fn what_is_selected_in_the_text_stays_when_the_button_comes_up() {
     // In its first line, and past the end of it.
     let line = |x: f32| Point::new(text.x + x, text.y + 14.0);
     std::thread::sleep(Duration::from_millis(520));
-    window.down(line(40.0));
-    window.up(line(40.0));
-    window.down(line(40.0));
+    window.down(line(100.0));
+    window.up(line(100.0));
+    window.down(line(100.0));
     let word = window.selection();
     assert_ne!(word, Selection::None);
-    window.up(line(40.0));
+    window.up(line(100.0));
     window.rests();
     assert_eq!((window.selection(), window.keyboard()), (word, Some(text)));
     window.types("z");
-    assert_eq!(window.app.doc().text().trim_end(), "z\na", "over the word");
+    assert_eq!(window.app.doc().text().trim_end(), "z", "over the word");
 
     // Dragged from the end to the start, and let go over the bar.
     std::thread::sleep(Duration::from_millis(520));
