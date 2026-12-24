@@ -1050,6 +1050,27 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
     assert!(wide.0.iter().any(|(text, _)| text == "tmp") && sim.app.bar_fit().more, "{:?}", wide.0);
 }
 
+/// Of a file as large as takes a wide column to say, changed now.
+fn large_file() -> cosmic_files::item::ItemMetadata {
+    let path = std::env::temp_dir().join(format!("lume-files-large-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let file = std::fs::File::create(&path).expect("a file");
+    file.set_len(999_900_000).expect("with holes");
+    let metadata = file.metadata().expect("what it is");
+    let _ = std::fs::remove_file(path);
+    cosmic_files::item::ItemMetadata::Path { metadata, children_opt: None }
+}
+
+/// The files of the tab shown are of a size and a date that are long to say.
+fn say_long(sim: &mut Sim) {
+    let (large, tab) = (large_file(), sim.app.tab_mut());
+    for item in &mut tab.items {
+        item.metadata = large.clone();
+    }
+    for date in &mut tab.modified {
+        *date = "11 December 2026, 01:22".into();
+    }
+}
+
 /// However narrow the window and large the letters, there is what a file is
 /// called: the columns give way, their titles with them. And what the folder
 /// is called ends before what is told of it.
@@ -1077,6 +1098,7 @@ fn names_are_read_in_a_narrow_window() {
         words.0
     }
     let mut sim = sim(View::List);
+    say_long(&mut sim);
     let was = lume_ui::text::scale();
     let long = "A folder of a name so long that it does not fit under the files in any of these";
     sim.app.tab_mut().location = Location::Path(PathBuf::from("/tmp/some/where").join(long));
@@ -1084,16 +1106,21 @@ fn names_are_read_in_a_narrow_window() {
         if searching {
             let tab = sim.app.tab_mut();
             assert!(tab.start_search("item".into(), cosmic_files::config::IconSizes::default()));
+            let large = large_file();
             let items = (0..30).map(|i| {
                 let name = format!("Item {i:04}.txt");
-                (tab::tests::fake_item(&format!("/tmp/some/{name}"), &name, false, 1, "text/plain"), String::new())
+                let mut item = tab::tests::fake_item(&format!("/tmp/some/{name}"), &name, false, 1, "text/plain");
+                item.metadata = large.clone();
+                (item, String::new())
             });
             let (scan_gen, items) = (tab.scan_gen, items.collect());
             tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
         }
         for size in [12.5_f32, 18.0] {
             lume_ui::text::set_scale(size / 13.0);
-            let mut before = usize::MAX;
+            let place = view::place_of(sim.app.tab());
+            let all = viewprefs::Columns::default().shown(place);
+            let mut before = all.len();
             for w in (520..=1000).rev().step_by(40).map(|w| w as f32) {
                 let what = format!("search {searching}, letters of {size}, {w} wide");
                 let words = words(&mut sim, w);
@@ -1103,13 +1130,14 @@ fn names_are_read_in_a_narrow_window() {
                     assert!(at.width >= 9.6 * size - 0.5, "{what}: {name} is {} wide", at.width);
                 }
                 // The titles are those of the columns there are.
-                let place = view::place_of(sim.app.tab());
                 let shown = sim.app.columns_seen().shown(place);
                 let titles = |label: &str| words.iter().filter(|(text, _)| text == label).count();
-                for col in viewprefs::Columns::default().shown(place) {
+                for &col in &all {
                     assert_eq!(titles(col.label()), usize::from(shown.contains(&col)), "{what}: {}", col.label());
                 }
                 assert!(shown.len() <= before, "{what}: {shown:?} comes back");
+                assert!(w < 1000.0 || size > 13.0 || shown == all, "{what}: just {shown:?}");
+                assert!(w > 520.0 || shown.len() < all.len(), "{what}: there is room for all");
                 before = shown.len();
                 // The folder under them.
                 let (_, folder) = words.iter().find(|(text, _)| text == long).expect("the folder");
@@ -1130,6 +1158,7 @@ fn names_are_read_in_a_narrow_window() {
 fn a_dragged_column_leaves_the_others_and_the_names() {
     use viewprefs::{Column, Columns, Place};
     let mut sim = sim(View::List);
+    say_long(&mut sim);
     // Those shown, and what the names have over the least.
     let seen = |sim: &Sim| {
         let (app, cols) = (&sim.app, sim.app.columns_seen());
