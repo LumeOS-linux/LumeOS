@@ -2682,6 +2682,12 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    /// As if `window` had been looked at, for what the brake says after the look.
+    #[cfg(test)]
+    pub(crate) fn of(window: &str) -> Self {
+        Self { window: Some(window.into()), moves: false, told: Vec::new(), looked: Instant::now() }
+    }
+
     /// Whether that window is still in front.
     pub(crate) fn holds(&self, wm: &WmState) -> Result<(), String> {
         if self.moves || focused_window(wm).map(|w| &w.id) == self.window.as_ref() { Ok(()) } else { Err(FRONT_CHANGED.into()) }

@@ -742,3 +742,75 @@ async fn a_click_in_the_window_of_the_menu_does_not_wait_for_it() {
     assert!(reply.ok && batches(&seen).len() == 1, "{:?}", reply.error);
     assert!(began.elapsed() < Duration::from_millis(550), "{:?}", began.elapsed());
 }
+
+/// Every action that is input: each of them has to meet every rule about input.
+fn each_input<'a>(ops: &'a [DiveInputOp], only: &'a Pinned, seen: &'a crate::actions::Seen) -> [(&'static str, Action<'a>); 3] {
+    [("input", Action::Input { ops, only }), ("aim", Action::Aim { ops, only }), ("seen", Action::Seen { ops, only, seen })]
+}
+
+/// A click, a key and a text.
+fn each_kind() -> [(&'static str, Vec<DiveInputOp>); 3] {
+    [("click", a_click()), ("key", press(&["Down"])), ("text", vec![DiveInputOp::TypeText { text: "oi".into() }])]
+}
+
+#[tokio::test]
+async fn no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request() {
+    let (sock, _) = fake_comp_showing("each-input-elsewhere", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+    let shared = acting(&sock);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("each-input-elsewhere").bin);
+    turn_that_waits(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    after_inputs(&sock, 0, showing(&["2"], Some("2")));
+    {
+        let mut st = shared.lock().await;
+        st.puts_away("1");
+        st.acts(Brings::Any);
+        update_wm_state(&mut st, showing(&["2"], Some("2")));
+    }
+    let (only, seen) = (Pinned::anywhere("2"), crate::actions::Seen::of("2"));
+    let admitted = async |action: &Action<'_>| in_task(epoch, Brake::admit(&shared, action)).await.map(|_| ());
+    for (kind, ops) in &each_kind() {
+        for (way, action) in each_input(ops, &only, &seen) {
+            assert_eq!(admitted(&action).await, Err(GO_FIRST.into()), "{kind}, {way}");
+        }
+    }
+    // once it went there on purpose the same ones pass
+    shared.lock().await.goes_to("2");
+    for (kind, ops) in &each_kind() {
+        for (way, action) in each_input(ops, &only, &seen).into_iter().skip(1) {
+            assert_eq!(admitted(&action).await, Ok(()), "{kind}, {way}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_click_of_any_kind_goes_into_a_menu_that_the_app_does_not_list() {
+    let (ops, looked) = (a_click(), crate::actions::Seen::of("1"));
+    let only = pin(&ops);
+    for (way, action) in each_input(&ops, &only, &looked) {
+        let (sock, _) = fake_comp_showing(&format!("each-input-menu-{way}"), "ok", vec![Some(with_popup(Some(Some("1"))))]);
+        let shared = acting(&sock);
+        shared.lock().await.popup_rule = true;
+        describe_screen(Some(screen(vec![element("Salvar", 20.0, 80.0, false)])));
+        MENUS_TOLD.take();
+        assert_eq!(Brake::admit(&shared, &action).await.map(|_| ()), Err(MENU_OPEN.into()), "{way}");
+        assert_eq!(MENUS_TOLD.take(), [(Some(true), Some("click"))], "{way}: the trace says it");
+        describe_screen(None);
+    }
+}
+
+#[tokio::test]
+async fn every_input_waits_for_the_menu_that_an_escape_is_to_close() {
+    let looked = crate::actions::Seen::of("1");
+    for (kind, ops) in &each_kind() {
+        let only = pin(ops);
+        for (way, action) in each_input(ops, &only, &looked) {
+            let (sock, _) = fake_comp_showing(&format!("each-input-escape-{kind}-{way}"), "ok", vec![Some(with_popup(Some(Some("1"))))]);
+            let shared = acting(&sock);
+            shared.lock().await.escaped = crate::brake::Escaped::Just;
+            let began = Instant::now();
+            assert_eq!(soon(Brake::admit(&shared, &action)).await.map(|_| ()), Err(MENU_STAYED.into()), "{kind}, {way}");
+            assert!(began.elapsed() >= MENU_GONE_WITHIN, "{kind}, {way}: it had its time to close");
+        }
+    }
+}

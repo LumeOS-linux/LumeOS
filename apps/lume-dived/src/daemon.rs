@@ -2793,19 +2793,23 @@ async fn window_action(
 ) -> Result<(), String> {
     let marks = times::mine(shared).await;
     let _time = marks.part(Part::Hands);
-    if matches!(action, Action::Shortcut(_)) {
+    let (asked, by_user) = match &action {
+        Action::Window(asked) => (*asked, false),
+        Action::Shortcut(asked) => (*asked, true),
+        Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Open | Action::Element { .. } => {
+            return Err("not a window action".into());
+        }
+    };
+    if by_user {
         // It is for the window the user named or had in front, and only for that one, wherever they go meanwhile.
         shared.lock().await.acts(Brings::Any);
     }
     let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
-    let (Action::Window(action) | Action::Shortcut(action)) = action else {
-        return Err("not a window action".into());
-    };
     admitted.brake.check()?;
     shared.lock().await.went_out();
     delivered();
     let sent_at = Instant::now();
-    admitted.brake.window(comp, action.clone()).await?;
+    admitted.brake.window(comp, asked.clone()).await?;
     marks.acted(sent_at);
     Ok(())
 }

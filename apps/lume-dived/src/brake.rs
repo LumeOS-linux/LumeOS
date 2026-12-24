@@ -142,7 +142,7 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let admitted = Self::rules(shared, action).await?;
-        if matches!(action, Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. }) {
+        if matches!(action, Action::Lease) || batch_of(action).is_some() {
             // It takes the controls next, or has them.
             return Ok(admitted);
         }
@@ -289,7 +289,7 @@ impl Brake {
         if let Some((id, false)) = acts_on(action) {
             st.keeps_off(id)?;
         }
-        if matches!(action, Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. }) && st.looks_first() {
+        if batch_of(action).is_some() && st.looks_first() {
             // It was decided on a window that closed since.
             return Err(LOOK_AGAIN.into());
         }
@@ -305,14 +305,14 @@ impl Brake {
             Action::Shortcut(WmAction::CloseWindow { id }) if st.wm_state.windows.iter().any(|w| w.id == *id && is_unsaved(&w.title)) && !lets_go(&st.asked) => {
                 only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
             }
-            _ => {}
+            Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Window(_) | Action::Shortcut(_) | Action::Open | Action::Element { .. } => {}
         }
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
-        if let Action::Input { ops, .. } | Action::Seen { ops, .. } = action {
+        if let Some(ops) = goes_out(action) {
             let keys = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys) } else { None });
             // Whoever clicks says so before, with the name of what it clicks.
             let points = |op: &DiveInputOp| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. });
@@ -320,15 +320,15 @@ impl Brake {
                 st.asks_for_a_window(keys.is_some_and(|keys| asks_for_a_window(keys)));
             }
         }
-        if matches!(action, Action::Window(_) | Action::Shortcut(_) | Action::Open) {
-            st.asks_for_a_window(false);
+        match action {
+            Action::Window(_) | Action::Shortcut(_) | Action::Open => st.asks_for_a_window(false),
+            Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Element { .. } => {}
         }
         if let Some((id, true)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }))) {
             st.puts_away(id);
         }
         match action {
-            Action::Lease => {}
-            Action::Aim { .. } => {}
+            Action::Lease | Action::Aim { .. } => {}
             Action::Input { only, .. } | Action::Seen { only, .. } => st.acts(Brings::This(only.id.clone())),
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
             Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
@@ -430,11 +430,21 @@ fn closes_what_was_asked(st: &SharedState, id: &str) -> bool {
     matches!((found.next(), found.next()), (Some(w), None) if w.id == id && hands_off(w).is_none() && !losing(w))
 }
 
-/// What `action` sends to a window, and to which.
+/// The input of `action` and the window it is for, looked at already or not. Every rule about input asks here: the window
+/// that is not of the request, the open menu, and the wait for the menu that an Escape is to close.
 fn batch_of<'a>(action: &Action<'a>) -> Option<(&'a [DiveInputOp], &'a Pinned)> {
     match action {
         Action::Input { ops, only } | Action::Aim { ops, only } | Action::Seen { ops, only, .. } => Some((ops, only)),
-        _ => None,
+        // No `_`: an action that comes later has to say here whether it is input, and then goes into `each_input` of the tests.
+        Action::Lease | Action::Window(_) | Action::Shortcut(_) | Action::Open | Action::Element { .. } => None,
+    }
+}
+
+/// The input that is sent once `action` is admitted, and so counts as an act.
+fn goes_out<'a>(action: &Action<'a>) -> Option<&'a [DiveInputOp]> {
+    match action {
+        Action::Input { ops, .. } | Action::Seen { ops, .. } => Some(ops),
+        Action::Lease | Action::Aim { .. } | Action::Window(_) | Action::Shortcut(_) | Action::Open | Action::Element { .. } => None,
     }
 }
 
