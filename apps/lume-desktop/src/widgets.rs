@@ -30,6 +30,8 @@ pub enum Kind {
     Calendar,
     System,
     Battery,
+    /// The phone's: kept in a file of its own (`store`).
+    Routines,
 }
 
 /// The side of a small widget, and the room between two, logical px.
@@ -71,13 +73,14 @@ impl Span {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Clock, Kind::Calendar, Kind::System, Kind::Battery];
+    pub const ALL: [Kind; 5] = [Kind::Clock, Kind::Calendar, Kind::System, Kind::Battery, Kind::Routines];
 
     pub fn spans(self) -> &'static [Span] {
         match self {
             Kind::Clock => &[Span::S, Span::M],
             Kind::Calendar => &[Span::S, Span::M, Span::L],
             Kind::System | Kind::Battery => &[Span::S, Span::M],
+            Kind::Routines => &[Span::M],
         }
     }
 
@@ -87,10 +90,12 @@ impl Kind {
             (Kind::Calendar, true) => "Calendário",
             (Kind::System, true) => "Sistema",
             (Kind::Battery, true) => "Baterias",
+            (Kind::Routines, true) => "Rotinas",
             (Kind::Clock, false) => "Clock",
             (Kind::Calendar, false) => "Calendar",
             (Kind::System, false) => "System",
             (Kind::Battery, false) => "Batteries",
+            (Kind::Routines, false) => "Routines",
         }
     }
 }
@@ -146,6 +151,33 @@ impl Batteries {
     }
 }
 
+/// The phone's routines, and what was asked of them here.
+#[derive(Debug, Clone, Default)]
+pub struct Routines {
+    pub state: lume_routines::state::State,
+    pub asks: lume_routines::pick::Asks,
+}
+
+impl Routines {
+    /// The four a widget has.
+    pub fn shown(&self, pt: bool) -> Vec<glass::Routine> {
+        use lume_routines::{pick, words};
+        let (keys, _) = pick::pick(&self.state, &[], &[]);
+        keys.into_iter()
+            .filter_map(|key| {
+                let (d, r) = pick::find(&self.state, &key)?;
+                let on = match d.id.as_str() {
+                    "pc" => glass::On::Computer,
+                    _ if d.name.to_lowercase().contains("tab") => glass::On::Tablet,
+                    _ => glass::On::Phone,
+                };
+                let said = words::said(d, r, self.asks.get(&key), true, pt);
+                Some(glass::Routine { icon: words::icon(&r.id), name: words::name(r, true, pt), said, on, key })
+            })
+            .collect()
+    }
+}
+
 /// What the widgets show now.
 pub struct Data<'a> {
     pub now: chrono::DateTime<Local>,
@@ -154,6 +186,7 @@ pub struct Data<'a> {
     pub history: &'a [u8],
     pub history_min: u32,
     pub batteries: &'a Batteries,
+    pub routines: &'a Routines,
     pub palette: Palette,
     /// The popups are solid (`lume_ui::tone::popups_solid`), and so is the
     /// widgets' card: there is no glass under it.
@@ -221,6 +254,7 @@ impl Data<'_> {
                     s.history_min = self.history_min;
                 }
             }
+            Kind::Routines => s.routines = self.routines.shown(self.lang.words_pt),
             Kind::Battery => (s.own, s.devices) = (self.batteries.own, self.batteries.devices.clone()),
         }
         s
@@ -233,6 +267,7 @@ fn what(kind: Kind) -> glass::What {
         Kind::Calendar => glass::What::Calendar,
         Kind::System => glass::What::System,
         Kind::Battery => glass::What::Battery,
+        Kind::Routines => glass::What::Routines,
     }
 }
 
@@ -441,6 +476,7 @@ mod tests {
             history,
             history_min: 2,
             batteries,
+            routines: Box::leak(Box::default()),
             palette: Palette::new(false, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), 0.83),
             solid: false,
             preview: false,
