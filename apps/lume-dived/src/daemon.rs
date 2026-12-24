@@ -4375,6 +4375,7 @@ pub(crate) async fn start_prompt_turn(
         let direct = direct.filter(|_| st.acts_on_windows());
         if let Some(allowed) = direct {
             st.direct = Some(turn);
+            st.times.routed(epoch, TurnPath::Fast);
             let (cancel_tx, _) = watch::channel(false);
             st.active_cancel = Some(cancel_tx);
             st.status.phase = DivePhase::Acting;
@@ -4382,6 +4383,7 @@ pub(crate) async fn start_prompt_turn(
             let status = st.status.clone();
             let mind = crate::direct::Mind::of_here(st.worker_pool.clone(), st.config.clone());
             drop(st);
+            mind.begins();
             spawn_turn(shared, turn, epoch, direct_turn(Arc::clone(shared), mind, prompt, turn, epoch, allowed));
             return DaemonReply::ok_status(status);
         }
@@ -4729,6 +4731,7 @@ pub(crate) fn direct_turn(
     Box::pin(async move {
         if arm_kill_switch(&shared).await.is_err() {
             // `spawn_turn` ends it, with why.
+            mind.over().await;
             return;
         }
         let ended = tokio::select! {
@@ -4741,8 +4744,6 @@ pub(crate) fn direct_turn(
                 }
             } => ended,
         };
-        // For the request after this one.
-        mind.warm();
         let mut st = shared.lock().await;
         if st.turns == turn && st.lease.is_none() {
             // Dropped in the middle of an act, that act told nobody that its lease is gone.
@@ -4752,6 +4753,10 @@ pub(crate) fn direct_turn(
         if end_turn(&mut st, turn, ended.ok, &ended.say) == Some(true) {
             speak(&mut st, &ended.say);
         }
+        drop(st);
+        mind.over().await;
+        // For the request after this one.
+        mind.warm();
     })
 }
 
@@ -4769,7 +4774,11 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
         Ok(lease) => lease,
         Err(err) => return (Err(err.to_string()), false),
     };
+    let sent_at = Instant::now();
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
+    if sent.is_ok() {
+        times::mine(shared).await.acted(sent_at);
+    }
     let elsewhere = sent.as_ref().err().and_then(InputRefused::reason_of) == Some(DiveReason::PointerElsewhere);
     settle_lease(shared, lease, &sent).await;
     (sent.map_err(|err| err.to_string()), elsewhere)
@@ -4791,7 +4800,11 @@ pub(crate) async fn drag_direct(
         Ok(lease) => lease.into_client(),
         Err(err) => return (Err(err.to_string()), false),
     };
+    let sent_at = Instant::now();
     let went = lume_wm::drag::drag(lease, id, points, hold, halted(shared, epoch)).await;
+    if went.is_ok() {
+        times::mine(shared).await.acted(sent_at);
+    }
     let mut st = shared.lock().await;
     st.lent_to = None;
     let (client, went, elsewhere) = match went {
