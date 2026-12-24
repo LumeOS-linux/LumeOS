@@ -2748,6 +2748,8 @@ struct Meant {
     by_user: bool,
     /// Text for what was clicked right before, which the app does not list.
     clicked: bool,
+    /// The click only gives the keyboard to what is there.
+    to_type: bool,
     /// The pointer moved since anything was read, so nothing read before that counts any more.
     pointer_came: bool,
 }
@@ -2914,6 +2916,10 @@ const TITLE_COMES: Duration = Duration::from_millis(400);
 const FOLDER_COMES: Duration = Duration::from_millis(500);
 const ONE_LEFT_PRESS: &str = "refused: one click in each step, with the left button once or twice or the right one once. The \
      middle button closes tabs and pastes";
+/// A click for the keyboard is no order to press, so it neither sends nor erases, not even with a yes. What a field is called
+/// does not matter, for it is told by what it is.
+pub(crate) const NOT_TO_TYPE: &str = "refused: a click there may send or erase something, and this step only types, so nothing was clicked. \
+     Look again and give the step the `element` of the text field";
 const ONE_PRESS: &str = "refused: a double click is for a row, an icon or a text. This takes one press: click it with a count of 1";
 const TOO_SOON: &str = "refused: a press so soon after the last one there would count as a double click";
 /// Two presses that apps would take for a double click: they wait up to half a second for the second one.
@@ -3686,6 +3692,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                         let told = shared.lock().await.turn_guard.told.clone();
                         // What words of a page do is not known, so "Comentar" may be what sends.
                         let Ordered { kind, asked_for, spends: order, already, .. } = once_for_all(judged(false)?, || judged(true).ok()?.0, &told, false);
+                        if meant.to_type && order.is_some() {
+                            return Err(NOT_TO_TYPE.into());
+                        }
                         if let Some(order) = order {
                             spends.extend([order.into(), pressed_at(None, kind, front, &wm, &scene, text.dialog)]);
                         }
@@ -3717,6 +3726,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     } else {
                         click_unnamed(&around)?
                     };
+                    if meant.to_type && order_to(kind).is_some() {
+                        return Err(NOT_TO_TYPE.into());
+                    }
                     if !first {
                         return Err(ONE_AT_A_TIME.into());
                     }
@@ -3791,6 +3803,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let asks_first = element.menu && ["…", "..."].iter().any(|end| element.name.trim_end().ends_with(end));
                 let opens = asks_first || only_opens;
                 let Ordered { kind, asked_for, agreed, spends: order, already } = once_for_all(judged(spent)?, is, &told, opens || in_its_box);
+                if meant.to_type && order.is_some() && !opens {
+                    return Err(NOT_TO_TYPE.into());
+                }
                 if !opens {
                     spends.extend(order.map(String::from));
                     if order.is_some() || agreed && element.menu {
@@ -4735,7 +4750,7 @@ async fn run_step(
                 }
                 show_cursor(shared, aimed.point, reason.unwrap_or("Typing"), true).await;
                 hand.known = windows_now(shared).await;
-                meaning(Meant::click(&aimed, at), press(shared, &mut aimed, DiveMouseButton::Left, 1)).await?;
+                meaning(Meant { to_type: true, ..Meant::click(&aimed, at) }, press(shared, &mut aimed, DiveMouseButton::Left, 1)).await?;
                 // Clicked, and nothing typed yet. In a text field that click changes nothing.
                 hand.sent = shared.lock().await.sent();
                 hand.saw.clicked = !aimed.element.as_ref().is_some_and(Element::is_editable);
@@ -8821,6 +8836,87 @@ pub(crate) mod tests {
                     assert!(asked >= 4, "it asked for all of them: {asked}");
                     assert_eq!((desk.acted.as_slice(), desk.texts()), (&["clicked Comentar".to_string(), "clicked Comentar".to_string()][..], 1), "it opens, and publishes once");
                     let _ = std::fs::remove_dir_all(&dir);
+                });
+            }
+
+            fn types_into(name: &str) -> Value {
+                json!({ "type": "type_text", "target": name, "text": "tudo bem" })
+            }
+
+            /// A text was written, and the next one is meant for the field, but the step names the button. It would send the first
+            /// one, or erase what stands there, for a step that only types.
+            async fn presses_nothing_to_type(shared: &Arc<Mutex<SharedState>>, desk: &Shared, actor: Actor) {
+                let about = || widget("Chat da Ana", PARAGRAPH, "Chat da Ana");
+                let mut hud = hud(shared).await;
+                let cases = [("manda oi no chat", "Enviar", BUTTON), ("manda oi no chat", "Comentar", BUTTON), ("manda oi no chat", "Comentar", PARAGRAPH), ("exclui o chat", "Excluir", BUTTON)];
+                for (asked, name, by) in cases {
+                    new_request(shared).await;
+                    shared.lock().await.asked = asked.into();
+                    now_shows(desk, vec![about(), widget("Chat", ENTRY, "oi"), widget(name, by, "")], Some(1), false);
+                    front_is_seen(shared).await;
+                    // words are no target by their name
+                    let step = if by == PARAGRAPH { json!({ "type": "type_text", "x": 150, "y": 195, "name": name, "text": "tudo bem" }) } else { types_into(name) };
+                    let report = run_steps(shared, &[step], None, Some("global"), actor, None).await;
+                    assert_eq!(report.error.as_deref(), Some(NOT_TO_TYPE), "{name} {by}");
+                    assert!(hud.none_came() && desk.lock().unwrap().acted.is_empty(), "{name} {by}: {:?}", desk.lock().unwrap().acted);
+                    assert!(!shared.lock().await.turn_guard.told.iter().any(|told| Some(told.as_str()) == order_to(if name == "Excluir" { Kind::Erase } else { Kind::Send })), "{name} {by}: the order is still there");
+                }
+            }
+
+            #[test]
+            fn a_long_request_presses_no_button_that_sends_to_type() {
+                on("asked::a_long_request_presses_no_button_that_sends_to_type", Desk::new(None, vec![]), async |shared, desk| {
+                    presses_nothing_to_type(&shared, &desk, Actor::Agent).await;
+                });
+            }
+
+            #[test]
+            fn a_quick_request_presses_no_button_that_sends_to_type() {
+                on("asked::a_quick_request_presses_no_button_that_sends_to_type", Desk::new(None, vec![]), async |shared, desk| {
+                    presses_nothing_to_type(&shared, &desk, Actor::Voice).await;
+                });
+            }
+
+            /// Nothing says what is at the point, and the model calls it by what it may do.
+            #[test]
+            fn what_nobody_knows_is_not_pressed_to_type_where_it_may_send() {
+                let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Menu", BUTTON, "")]) };
+                on("asked::what_nobody_knows_is_not_pressed_to_type_where_it_may_send", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    for said in ["Enviar", "Excluir conta"] {
+                        new_request(&shared).await;
+                        shared.lock().await.asked = "manda oi no chat".into();
+                        let there = json!({ "type": "type_text", "x": 150, "y": 315, "name": said, "text": "oi" });
+                        assert_eq!(run_at(&shared, &[there]).await.error.as_deref(), Some(NOT_TO_TYPE), "{said}");
+                        assert!(hud.none_came() && !desk.lock().unwrap().sent.iter().any(|op| op["type"] == "pointer_click"), "{said}");
+                    }
+                });
+            }
+
+            /// A field is one by what it is, whatever it is called. A button that only brings one up is still pressed for it.
+            #[test]
+            fn a_field_that_is_called_like_an_act_is_typed_into() {
+                on("asked::a_field_that_is_called_like_an_act_is_typed_into", Desk::new(None, vec![]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    for paged in [false, true] {
+                        for name in ["Enviar para", "Publicar comentário", "Excluir palavras"] {
+                            new_request(&shared).await;
+                            later(&shared).await;
+                            shared.lock().await.asked = "escreve tudo bem no campo e manda oi no chat".into();
+                            now_shows(&desk, vec![widget("Menu", BUTTON, ""), widget(name, ENTRY, "")], None, false);
+                            desk.lock().unwrap().paged = paged;
+                            assert_eq!(run_at(&shared, &[types_into(name)]).await.error, None, "{name} {paged}");
+                            assert_eq!(desk.lock().unwrap().widgets[1].text, "tudo bem", "{name} {paged}");
+                        }
+                    }
+                    new_request(&shared).await;
+                    later(&shared).await;
+                    shared.lock().await.asked = "manda oi no chat".into();
+                    now_shows(&desk, vec![widget("Chat da Ana", PARAGRAPH, "Chat da Ana"), widget("Comentar", BUTTON, "")], None, false);
+                    let report = run_at(&shared, &[types_into("Comentar")]).await;
+                    assert_ne!(report.error.as_deref(), Some(NOT_TO_TYPE));
+                    assert_eq!(desk.lock().unwrap().acted, ["clicked Comentar"]);
+                    assert!(hud.none_came(), "nothing was asked");
                 });
             }
 
