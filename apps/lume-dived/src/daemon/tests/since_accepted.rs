@@ -412,7 +412,9 @@ async fn an_app_opens_by_a_second_answer_when_the_first_one_is_old() {
         let _state = shared.lock().await;
         tokio::time::sleep(crate::brake::CLEAR_FOR + Duration::from_millis(50)).await;
     };
-    let (opened, ()) = tokio::join!(Box::pin(launch(&shared, epoch, ("/usr/bin/true", None), &[], (None, None), || Ok(()))), holds);
+    // `holds` is always looked at first, so it has the state before the first answer is read
+    let opens = Box::pin(launch(&shared, epoch, ("/usr/bin/true", None), &[], (None, None), || Ok(())));
+    let ((), opened) = futures_util::future::join(holds, opens).await;
     assert_eq!((opened, asked()), (Ok(()), 2));
 }
 
@@ -457,6 +459,12 @@ async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
         assert_eq!(shared.lock().await.active_cancel.is_some(), goes_on, "{of_turn}");
     }
     // told once more when that one is over already, it is of nothing: what comes next goes on
+    let over = async {
+        while shared.lock().await.turn_open {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), over).await.expect("the turn ends");
     let before = shared.lock().await.stops;
     let line = Beside { asked_ms: None, of_turn: Some(turn) }.line(&ClientRequest::Stop).unwrap() + "\n";
     let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
