@@ -67,6 +67,12 @@ const ANSWER_LINE_H: f32 = 18.0;
 const ANSWER_PAD: f32 = 14.0;
 /// Characters that surely fit in one line of an answer.
 const ANSWER_COLS: usize = 50;
+/// An answer that is longer than two lines folds to them after this long without the pointer on it.
+const FOLDS_AFTER: Duration = Duration::from_secs(15);
+/// A pointer that rests on the answer keeps it open no longer than this: nothing says for sure that it is gone.
+const RESTS: Duration = Duration::from_secs(60);
+/// Characters of a folded answer: two lines, broken between words.
+const FOLDED_CHARS: usize = 90;
 /// Time for a new surface to reach the screen before the one it replaces goes away.
 const HANDOVER: Duration = Duration::from_millis(30);
 /// Guide surfaces outlive their last item this long, since a turn draws many in a row.
@@ -339,6 +345,9 @@ enum Msg {
     PillShown(window::Id),
     GuideSweep,
     AnimTick,
+    /// The pointer moved on the answer, or left it.
+    OnAnswer(bool),
+    OpenAnswer,
     RequestResult(Result<(), String>),
     Question(question::Touch),
     /// What the daemon answered to the prompt of this number, which it does once the turn began: which one, if it runs.
@@ -411,6 +420,7 @@ struct DiveApp {
     greeted: bool,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
+    fold: Fold,
     /// Why another engine answers; the daemon says it once and it stays apart from the answer.
     engine_note: Option<String>,
     voice_partial: String,
@@ -549,8 +559,14 @@ impl DiveApp {
             rects.push(centred(panel::TOP + PILL_H + 8.0, question::WIDTH, asked.height()));
             return rects;
         }
-        // Only a long answer takes the pointer, to scroll.
-        if self.bubble_height() >= ANSWER_MAX_H {
+        // While the Dive works all of it but the pill lets the clicks through, its own as well.
+        if self.has_work() {
+            return rects;
+        }
+        // Of the answers only a long one takes the pointer, to scroll, and a folded one, to open.
+        if self.is_folded() {
+            rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, self.bubble_height()));
+        } else if self.bubble_height() >= ANSWER_MAX_H {
             rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, ANSWER_MAX_H));
         } else if self.offers_control() {
             rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, self.bubble_height()));
@@ -977,12 +993,35 @@ impl DiveApp {
         self.going.under().filter(|_| self.has_work())
     }
 
+    /// Whether what stands under the pill is an answer that may fold: a longer one, with no button and nothing that goes on.
+    fn may_fold(&self) -> bool {
+        self.bubble_updated_at.is_none()
+            && self.voice_partial.trim().is_empty()
+            && self.question.is_none()
+            && !self.settings_open
+            && !self.has_work()
+            && !self.offers_control()
+            && answer_height(self.bubble_text.trim()) > answer_height("1\n2")
+    }
+
+    fn is_folded(&self) -> bool {
+        self.fold.folded && self.may_fold()
+    }
+
+    /// One that lets the clicks through does not know of the pointer: it stays for as long as it takes to read.
+    fn folds_after(&self) -> Duration {
+        if self.bubble_height() >= ANSWER_MAX_H { FOLDS_AFTER } else { FOLDS_AFTER.max(bubble_ttl(&self.bubble_text)) }
+    }
+
     /// Room the bubble takes under the pill.
     fn bubble_height(&self) -> f32 {
         if let Some(asked) = self.question.as_ref().filter(|_| !self.settings_open) {
             return asked.height();
         }
         let Some(mut said) = self.current_bubble().filter(|_| !self.settings_open) else { return 0.0 };
+        if self.is_folded() {
+            return answer_height(&folded(&said));
+        }
         if let Some(note) = &self.engine_note {
             said = format!("{said}\n\n{note}");
         }
@@ -1195,6 +1234,45 @@ fn answer_height(text: &str) -> f32 {
     (lines as f32 * ANSWER_LINE_H + ANSWER_PAD).min(ANSWER_MAX_H)
 }
 
+/// The first two lines of an answer.
+fn folded(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let (before, last, room) = match lines.next() {
+        Some(second) if first.chars().count() <= ANSWER_COLS => (format!("{first}\n"), second, ANSWER_COLS - 1),
+        _ => (String::new(), first, FOLDED_CHARS),
+    };
+    let last: String = last.chars().take(room).collect();
+    format!("{before}{}…", last.trim_end())
+}
+
+/// Whether a longer answer shows only its first lines. See [`FOLDS_AFTER`].
+#[derive(Debug, Default)]
+struct Fold {
+    folded: bool,
+    /// When it came, was opened again or last had the pointer.
+    since: Option<Instant>,
+    over: bool,
+}
+
+impl Fold {
+    fn open() -> Self {
+        Self { since: Some(Instant::now()), ..Self::default() }
+    }
+
+    fn pointer(&mut self, over: bool, at: Instant) {
+        if over || self.over {
+            self.since = Some(at);
+        }
+        self.over = over;
+    }
+
+    fn is_due(&self, at: Instant, after: Duration) -> bool {
+        let after = if self.over { RESTS } else { after };
+        !self.folded && self.since.is_some_and(|since| at.saturating_duration_since(since) >= after)
+    }
+}
+
 /// What goes on in a request, in the words of the daemon (its `doing.rs`): what it does now or waits for, what the model says it is
 /// for, and the step after it.
 #[derive(Debug, Default)]
@@ -1350,6 +1428,7 @@ impl Application for DiveApp {
             greeted: false,
             bubble_text: String::new(),
             bubble_updated_at: None,
+            fold: Fold::default(),
             engine_note: None,
             voice_partial: String::new(),
             anim_phase: 0.0,
@@ -1477,12 +1556,14 @@ impl Application for DiveApp {
                     self.bubble_text = summary;
                     // It stays until the next request or Esc: the user may be looking elsewhere when it comes.
                     self.bubble_updated_at = None;
+                    self.fold = Fold::open();
                     return self.sync_panel();
                 }
                 DaemonEvent::Aborted { reason } => {
                     self.turn_over();
                     self.bubble_text = reason;
                     self.bubble_updated_at = None;
+                    self.fold = Fold::open();
                     return self.sync_panel();
                 }
                 DaemonEvent::Asked { question } => {
@@ -1805,7 +1886,16 @@ impl Application for DiveApp {
                 }
             }
             Msg::GuideSweep => return self.sweep_guides(),
+            Msg::OnAnswer(over) => self.fold.pointer(over, Instant::now()),
+            Msg::OpenAnswer => {
+                self.fold = Fold::open();
+                return self.sync_panel();
+            }
             Msg::AnimTick => {
+                if self.may_fold() && self.fold.is_due(Instant::now(), self.folds_after()) {
+                    self.fold.folded = true;
+                    return self.sync_panel();
+                }
                 if self.has_work() && self.going.counts() && self.overlays.is_empty() {
                     // The seconds change how wide the pill is.
                     return self.sync_panel();
@@ -1888,6 +1978,7 @@ impl Application for DiveApp {
         let mut subs = vec![
             daemon_subscription().map(Msg::Daemon),
             event::listen_with(|ev, _status, id| match ev {
+                Event::Mouse(mouse::Event::CursorLeft) => Some(Msg::OnAnswer(false)),
                 Event::Mouse(_) => panel::pointer_message(&ev),
                 Event::Window(window::Event::Opened { .. }) => Some(Msg::SurfaceOpened(id)),
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Layer(change, _, surface))) => match change {
@@ -1928,7 +2019,7 @@ impl Application for DiveApp {
         // waits to expire, and nothing otherwise.
         if !self.overlays.is_empty() {
             subs.push(time::every(Duration::from_millis(16)).map(|_| Msg::AnimTick));
-        } else if !self.bubble_text.is_empty() && self.bubble_updated_at.is_some() || self.has_work() && self.going.counts() {
+        } else if !self.bubble_text.is_empty() && self.bubble_updated_at.is_some() || self.has_work() && self.going.counts() || self.may_fold() && !self.fold.folded {
             subs.push(time::every(Duration::from_millis(500)).map(|_| Msg::AnimTick));
         }
 
@@ -2189,6 +2280,8 @@ impl DiveApp {
         } else if let Some(asked) = &self.question {
             col = col.push(asked.view(Msg::Question));
         } else if let Some(bubble) = self.current_bubble() {
+            let is_folded = self.is_folded();
+            let bubble = if is_folded { folded(&bubble) } else { bubble };
             let words = |said: String, alpha: f32| {
                 text(said)
                     .size(13.0)
@@ -2196,7 +2289,7 @@ impl DiveApp {
                     .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                     .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, alpha)))
             };
-            let note = self.engine_note.clone().map(|note| words(note, 0.72));
+            let note = self.engine_note.clone().filter(|_| !is_folded).map(|note| words(note, 0.72));
             let turn_on = self.offers_control().then(|| {
                 let a11y_off = self.offers_a11y_off().then(|| chip(A11Y_OFF, false, Msg::GiveAccessibilityBack));
                 column![chip(self.turn_on_label(), true, Msg::ToggleEnabled)].push_maybe(a11y_off).spacing(ANSWER_LINE_H)
@@ -2221,7 +2314,8 @@ impl DiveApp {
                 },
                 ..container::Style::default()
             });
-            col = col.push(speech);
+            let speech = mouse_area(speech).on_move(|_| Msg::OnAnswer(true)).on_exit(Msg::OnAnswer(false));
+            col = col.push(if is_folded { speech.on_press(Msg::OpenAnswer).interaction(mouse::Interaction::Pointer) } else { speech });
         }
 
         col.into()
@@ -2614,6 +2708,66 @@ mod tests {
         let mut hud = answered();
         hud.say("não deu".into());
         assert!(hud.bubble_updated_at.is_some());
+    }
+
+    #[test]
+    fn a_long_answer_folds_and_a_click_opens_it() {
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let answered = |text: &str| {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } }));
+            let _ = hud.update(event(DaemonEvent::TurnFinished { ok: true, summary: text.into() }));
+            hud
+        };
+        let waited = |hud: &mut DiveApp, secs: u64| {
+            hud.fold.since = Some(Instant::now().checked_sub(Duration::from_secs(secs)).unwrap());
+            let _ = hud.update(Msg::AnimTick);
+        };
+        let long = "palavra ".repeat(400);
+        let mut hud = answered(&long);
+        let pill_only = 1;
+        assert_eq!((hud.bubble_height(), hud.interactive_rects().len()), (ANSWER_MAX_H, pill_only + 1), "it scrolls");
+        waited(&mut hud, 14);
+        assert!(!hud.is_folded());
+        // the pointer is on it, and then it is not
+        let _ = hud.update(Msg::OnAnswer(true));
+        waited(&mut hud, 16);
+        assert!(!hud.is_folded());
+        let _ = hud.update(Msg::OnAnswer(false));
+        let _ = hud.update(Msg::AnimTick);
+        assert!(!hud.is_folded(), "counted from when it left");
+        waited(&mut hud, 16);
+        assert!(hud.is_folded());
+        assert_eq!(hud.bubble_height(), answer_height("1\n2"));
+        assert_eq!(hud.interactive_rects()[1].height, answer_height("1\n2"), "the rest of the screen is free");
+        assert_eq!(hud.current_bubble().as_deref(), Some(long.trim()), "nothing is lost");
+        let _ = hud.update(Msg::OpenAnswer);
+        assert!(!hud.is_folded() && hud.bubble_height() == ANSWER_MAX_H);
+        // one of a few lines lets the clicks through until it is folded
+        let mut hud = answered("um\ndois\ntrês\nquatro");
+        assert_eq!(hud.interactive_rects().len(), pill_only);
+        waited(&mut hud, 16);
+        assert!(hud.is_folded() && hud.interactive_rects().len() == pill_only + 1);
+        // the next request is not folded, and its lines take no click
+        let _ = hud.update(Msg::PromptChanged("abre o editor".into()));
+        let _ = hud.update(Msg::SubmitPrompt);
+        hud.bubble_text = long.clone();
+        assert!(hud.has_work() && !hud.is_folded());
+        assert_eq!(hud.interactive_rects().len(), pill_only);
+        // a short one stays as it is
+        let mut hud = answered("Fiz: abrir o site.\nNão fiz: a corrida.");
+        waited(&mut hud, 100);
+        assert!(!hud.is_folded() && hud.interactive_rects().len() == pill_only);
+    }
+
+    #[test]
+    fn a_folded_answer_is_its_first_two_lines() {
+        assert_eq!(folded("um\n\ndois\ntrês"), "um\ndois…");
+        for text in ["palavra ".repeat(400), format!("um\n{}\ntrês", "x".repeat(300)), "x".repeat(300), format!("{}\ndois\ntrês", "x".repeat(60))] {
+            let short = folded(&text);
+            assert!(short.ends_with('…') && answer_height(&short) <= answer_height("1\n2"), "{short}");
+        }
     }
 
     #[test]
