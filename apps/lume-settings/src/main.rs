@@ -69,6 +69,8 @@ const SEARCH_GAP: f32 = 10.0;
 const STRIP_H: f32 = 54.0;
 /// What a closed window still writes has this long before the process ends.
 const QUIT_AFTER_MS: u64 = 400;
+/// How long the process has to end by itself.
+const QUIT_WAITS: Duration = Duration::from_secs(2);
 const PAGE_TOP: f32 = 0.0;
 
 fn main() -> cosmic::iced::Result {
@@ -100,7 +102,13 @@ fn main() -> cosmic::iced::Result {
     }
     icons::set_dropdown_check();
     match request.as_str() {
-        "close" | "quit" => return Ok(()),
+        "close" => return Ok(()),
+        // One that is there and does not answer did not end.
+        "quit" if instance::ended(Duration::ZERO) => return Ok(()),
+        "quit" => {
+            eprintln!("lume-settings: the one that is running does not answer");
+            std::process::exit(1);
+        }
         "status" => {
             println!("not running");
             return Ok(());
@@ -1404,7 +1412,16 @@ impl App {
                 }
             },
             // Opened again meanwhile: it stays.
-            Message::Quit if self.win.is_none() => return iced::exit(),
+            Message::Quit if self.win.is_none() => {
+                // The end waits for what is being read (a search for updates
+                // takes minutes), and with it the place of the next one.
+                std::thread::spawn(|| {
+                    std::thread::sleep(QUIT_WAITS);
+                    instance::release();
+                    std::process::exit(0);
+                });
+                return iced::exit();
+            }
             Message::Quit | Message::Nop | Message::Titled(_) | Message::Drawn(_) => {}
         }
         Task::none()
