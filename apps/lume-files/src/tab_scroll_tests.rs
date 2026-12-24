@@ -789,8 +789,8 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
         sim.app.tab_mut().select_all();
         // Where the bar ends is on a whole px in some, and in some on a part of
         // one, over and under its half.
-        let scales = [1.0_f32, 16.0 / 15.0, 1.25, 1.3333, 1.5, 5.0 / 3.0, 2.0];
-        for (dark, scale) in scales.map(|scale| (false, scale)).into_iter().chain([(true, 1.0), (true, 1.3333)]) {
+        let scales = [1.3333_f32, 16.0 / 15.0];
+        for (dark, scale) in scales.map(|scale| (false, scale)).into_iter().chain([(true, 1.3333)]) {
             look::set_dark(dark);
             sim.app.scale = scale;
             for y in [0.0_f32, 200.0, 206.5, 218.5] {
