@@ -74,9 +74,14 @@ def spent():
 
 
 def played(version, prefix):
-    """The cases of a round that this version of the Dive is done with. One that broke before any model was asked is played again; one
-    that nobody counted is not."""
-    return {l["case"] for l in laps() if l["version"] == version and l["case"].startswith(prefix) and (l["trips"] or not l["whole"])}
+    """The cases of a round that this version of the Dive is done with: every one whose lap was opened, however it ended, also before any
+    model was asked. To play one again would be to choose."""
+    return {l["case"] for l in laps() if l["version"] == version and l["case"].startswith(prefix)}
+
+
+def opened(version, note):
+    """The same, of the cases that go under one note."""
+    return {l["case"] for l in laps() if l["version"] == version and l.get("note") == note}
 
 
 class Lap:
@@ -131,7 +136,7 @@ class Lap:
         whole = not now["out"] and not now["unknown"]
         cost = now["spent"] if whole else max(now["spent"], self.limit)
         left = sum(t.get("status") != NOT_SENT for t in mine.values())
-        self.write(end=self.name, whole=whole, spent=cost, trips=left)  # the ones that left: a case of which none did is played again
+        self.write(end=self.name, whole=whole, spent=cost, trips=left)  # the ones that left
         # The most it could have come to: the limit, and the two trips that may be out at once growing from what was set aside to their worst.
         over = sum(sorted((t["most"] - t["hold"] for t in mine.values()), reverse=True)[:2])
         return {"spent": cost, "counted": now["counted"], "whole": whole, "limit": self.limit, "stopped": now["stopped"], "quota": now["quota"], "unreached": len(mine) - left, "most_it_could": self.limit + over, "models": sorted({str(t["model"]) for t in mine.values()}),

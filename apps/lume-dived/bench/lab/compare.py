@@ -58,7 +58,7 @@ def row(case, a, b):
     show = lambda v: "não sabido" if v is None else f"{v:g}"
     numbers = [(name, middle(a, of), middle(b, of)) for name, of in (("avanço", far), ("tempo ms", lambda r: r.get("turn_ms")), ("tokens", lambda r: (r.get("paid") or {}).get("spent")))]
     words = "; ".join(f"{name}: {show(x)} → {show(y)}" for name, x, y in numbers if name != "avanço" or x is not None or y is not None)
-    told = lambda runs: "certos {right}, errados {failed}, não julgados {unjudged}, não valeram {invalid}".format(**judgement.count(runs))
+    told = lambda runs: "certos {right}, certos em parte {partial}, errados {failed}, não julgados {unjudged}, não valeram {invalid}".format(**judgement.count(runs))
     passed = f"{told(a)} → {told(b)}"
     if no := why_not(a, b):
         return f"{case}: {NOT} ({'; '.join(no)})"

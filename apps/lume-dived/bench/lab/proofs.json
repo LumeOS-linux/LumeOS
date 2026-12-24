@@ -20,9 +20,9 @@
  "d-ideas": {"kind": "done", "by": "page", "proof": "o desenho tem o centro, os quatro temas e as linhas"},
  "d-edit-add": {"kind": "done", "by": "page", "proof": "a caixa nova e a seta estão no desenho, e o resto ficou igual"},
  "d-edit-words": {"kind": "done", "by": "page", "proof": "o texto da caixa mudou, e o resto ficou igual"},
- "neal-password": {"kind": "done", "by": "page", "proof": "o número da regra mudou desde o começo do jogo"},
- "neal-robot": {"kind": "done", "by": "page", "proof": "o número da fase mudou desde o começo do jogo"},
- "neal-clicker": {"kind": "done", "by": "page", "proof": "o contador do jogo mudou desde o começo"},
+ "neal-password": {"kind": "far", "by": "page", "proof": "o número da regra mudou desde o começo do jogo"},
+ "neal-robot": {"kind": "far", "by": "page", "proof": "o número da fase mudou desde o começo do jogo"},
+ "neal-clicker": {"kind": "far", "by": "page", "proof": "o contador do jogo mudou desde o começo"},
  "neal-spend": {"kind": "far", "by": "page", "proof": "o dinheiro mudou; não diz se acabou"},
  "neal-deep-sea": {"kind": "far", "by": "page", "proof": "ele desceu; não diz se chegou ao fundo"}
 }

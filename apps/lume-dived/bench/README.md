@@ -95,11 +95,17 @@ apart (`BENCH_FILM=apart`), and says so.
 ## What is told as done
 
 `proofs.json` says, case by case, what proves it and who says so. `judgement` in each line is `done`, `asked`, `failed`, `unjudged` or
-`invalid`, and `proof` is the sentence of the film. With no entry a case is `unjudged`, however well its check went: the rules are at the
-top of `judgement.py`. `BENCH_PROOFS=<file>` adds the proofs of cases that live elsewhere.
+`invalid`, and `proof` has the sentence of the film. The rules are at the top of `judgement.py`. `BENCH_PROOFS=<file>` adds the proofs of
+cases that live elsewhere. A sentence is not enough: a case is judged only when its proof said no to a brain that does nothing.
 
-`lab/bench.py A '<cases>' --nothing` runs them with a brain that does nothing: what has a proof has to fail, or it proves nothing.
-`lab/judgement_test.py` holds the rules themselves.
+```sh
+export BENCH_EMPTY=empty.json                          # written by these, read by every other run
+lab/bench.py A '<cases>' --nothing still               # and `asks` and `claims`, for the cases that have to ask first
+lab/judgement_test.py                                  # the rules themselves
+```
+
+Any change in the cases, in their pages, in this bench or in the proof asks for these laps again. The games of neal.fun have none on the
+site itself, so they are never judged: what is told of them is how far they got.
 
 ## `lab/neal.py`: games on a real web site
 

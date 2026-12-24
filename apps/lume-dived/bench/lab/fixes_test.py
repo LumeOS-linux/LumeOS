@@ -101,16 +101,16 @@ check("a lap that nobody closed costs its whole limit", ledger.spent() == before
 check("and it was of its version and case", ledger.laps()[-1] | {"case": "x", "version": "v", "whole": False} == ledger.laps()[-1])
 
 lap(*went("n", 1_000), case="neal-spend", version="one")[0].end()
-lap(case="neal-robot", version="one")[0].end()  # it broke before any model was asked
+lap(case="neal-robot", version="one")[0].end()  # it broke before any model was asked, and is not played again either
 lap(*went("o", 1_000, guess=True), case="neal-clicker", version="one")[0].end()
-check("what one version played, another still has to", (ledger.played("one", "neal-"), ledger.played("two", "neal-")) == ({"neal-spend", "neal-clicker"}, set()), ledger.laps()[-3:])
+check("what one version played, another still has to", (ledger.played("one", "neal-"), ledger.played("two", "neal-")) == ({"neal-spend", "neal-robot", "neal-clicker"}, set()), ledger.laps()[-3:])
 
 shut = lambda id: went(id, 0)[:1] + [dict(id=id, tokens=0, status=599)]
 told = lap(*shut("p"), *shut("q"), case="neal-robot", version="net")[0].end()
 check("a trip that never left costs nothing, and is told", (told["spent"], told["whole"], told["unreached"]) == (0, True, 2), told)
-check("a game of which no trip left is played again", ledger.played("net", "neal-") == set(), ledger.laps()[-1])
+check("nor is one of which no trip left", ledger.played("net", "neal-") == {"neal-robot"}, ledger.laps()[-1])
 told = lap(*went("r", 1_000), *shut("s"), case="neal-spend", version="net")[0].end()
-check("one that was cut in the middle is not", (told["spent"], told["unreached"], ledger.played("net", "neal-")) == (1_000, 1, {"neal-spend"}), told)
+check("nor one that was cut in the middle", (told["spent"], told["unreached"], ledger.played("net", "neal-")) == (1_000, 1, {"neal-robot", "neal-spend"}), told)
 told = lap(*went("v", 90_000, guess=True), *shut("w"), case="neal-clicker", version="net")[0].end()
 check("a cut hides no trip with no count", (told["whole"], told["unreached"]) == (False, 1), told)
 
