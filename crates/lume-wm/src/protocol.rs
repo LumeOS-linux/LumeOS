@@ -117,6 +117,9 @@ pub struct WmResponse {
     /// from a `lume-comp` that does not say it (`pointer_settled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled: Option<bool>,
+    /// Where the window is after a [`WmAction::MoveWindowToOutput`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 /// Streaming event emitted after `{"op":"subscribe"}`.
@@ -496,6 +499,9 @@ pub enum WmAction {
     SetAnimations { enabled: bool },
     SetOutputs { outputs: Vec<WmOutputSpec> },
     MoveWindowToWorkspace { id: String, workspace: i32 },
+    /// To the workspace that the output of this name shows. Asked for with `lume_comp::move_window_to_output`, which
+    /// tells where the window is then. Only a `lume-comp` with `window_to_output` among its features knows it.
+    MoveWindowToOutput { id: String, output: String },
     RestoreWindow { id: String },
     SetInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -689,6 +695,9 @@ mod tests {
             ],
         };
         let move_ws = WmAction::MoveWindowToWorkspace { id: "win-42".into(), workspace: 3 };
+        let to_output = WmAction::MoveWindowToOutput { id: "win-42".into(), output: "DP-1".into() };
+        let asked = WmRequest::Action { action: to_output, turn: Some(7) };
+        assert_eq!(serde_json::to_string(&asked).unwrap(), r#"{"op":"action","action":{"type":"move_window_to_output","id":"win-42","output":"DP-1"},"turn":7}"#);
         let restore = WmAction::RestoreWindow { id: "win-42".into() };
         let set_input = WmAction::SetInput {
             kb_layout: Some("br".into()),

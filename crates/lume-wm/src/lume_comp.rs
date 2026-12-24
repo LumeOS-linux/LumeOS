@@ -184,6 +184,18 @@ impl LumeCompBackend {
         send_action_of_turn_at(&self.socket, action, turn).await
     }
 
+    /// Takes the window `id` to the output of this name (as in [`WmState::outputs`]), and gives back the name of the one it is on then.
+    /// An error of the kind `Unsupported` says that this `lume-comp` is too old for it.
+    pub async fn move_window_to_output(&self, id: &str, output: &str, turn: Option<u64>) -> io::Result<String> {
+        let action = WmAction::MoveWindowToOutput { id: id.into(), output: output.into() };
+        let resp = send_request_at(&self.socket, &WmRequest::Action { action, turn }).await?;
+        match (resp.ok, resp.output, resp.error) {
+            (true, Some(output), _) => Ok(output),
+            (false, _, Some(why)) if why.contains("unknown variant `move_window_to_output`") => Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp cannot take a window to another output")),
+            (_, _, why) => Err(io::Error::other(why.unwrap_or_else(|| "lume-comp did not say where the window is".into()))),
+        }
+    }
+
     /// Sends a [`WmAction`] synchronously (for non-async callers).
     pub fn send_action_blocking(&self, action: WmAction) -> io::Result<()> {
         send_action_blocking_at(&self.socket, action)
@@ -1414,6 +1426,35 @@ mod tests {
         assert!(refused.to_string().contains("refused"));
         drop(conn);
         assert_eq!(srv.await.unwrap().len(), 3);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn the_answer_tells_where_a_moved_window_is() {
+        let sock = temp_sock("to-output");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            for reply in [
+                r#"{"ok":true,"output":"DP-1"}"#,
+                r#"{"ok":false,"error":"no output «X»: there are DP-1, eDP-1"}"#,
+                r#"{"ok":false,"error":"invalid request: unknown variant `move_window_to_output`, expected one of `focus_window`"}"#,
+                r#"{"ok":true}"#,
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let line = BufReader::new(r).lines().next_line().await.unwrap().unwrap();
+                let action = WmAction::MoveWindowToOutput { id: "7".into(), output: "DP-1".into() };
+                assert_eq!(serde_json::from_str::<WmRequest>(&line).unwrap(), WmRequest::Action { action, turn: Some(3) });
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let comp = LumeCompBackend::with_socket(&sock);
+        let ask = async || comp.move_window_to_output("7", "DP-1", Some(3)).await;
+        assert_eq!(ask().await.unwrap(), "DP-1");
+        assert_eq!(ask().await.unwrap_err().to_string(), "no output «X»: there are DP-1, eDP-1");
+        assert_eq!(ask().await.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(ask().await.is_err(), "nobody knows where it is");
         let _ = std::fs::remove_file(&sock);
     }
 
