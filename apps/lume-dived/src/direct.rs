@@ -1287,6 +1287,10 @@ pub(crate) mod tests {
             ("lines-says-only", vec![says], 0, true, "Não mexi em nada.".to_string()),
             ("lines-done-only", vec![&["done \"Desenhei tudo.\""]], 0, true, "Não mexi em nada. Desenhei tudo.".to_string()),
             ("lines-done-waited", vec![&["wait 10\nmove 30 40"], &["done \"Pronto.\""]], 1, true, "Não mexi em nada.".to_string()),
+            // it only tells what comes next, and is asked once for the commands
+            ("lines-begins", vec![&["say \"Abrindo o menu\""], &["say \"Abrindo o menu\"\nclick 30 40"], &["done \"Pronto.\""]], 1, true, "Pronto.".to_string()),
+            ("lines-begins-twice", vec![&["say \"Abrindo o menu\""], &["say \"Abrindo o menu\""]], 0, false, "Não mexi em nada. Parei em «Abrindo o menu».".to_string()),
+            ("lines-begins-later", vec![&["click 30 40"], &["say \"Abrindo o menu\""], &["say \"Abrindo o menu.\""]], 1, false, "Não terminei: parei em «Abrindo o menu».".to_string()),
             ("lines-done-acted", vec![&["click 30 40"], &["done \"Pronto.\""]], 1, true, "Pronto.".to_string()),
         ] {
             let (_cli, mind) = writes(name, &replies, false);
@@ -1398,6 +1402,23 @@ pub(crate) mod tests {
         let fine = std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: true, .. }));
         assert!(fine, "and not because the model went quiet");
         assert_eq!(sent(&seen).len(), 1, "{:?}", sent(&seen));
+    }
+
+    /// Cut before any command of it, the words that it began with are not the end of the request.
+    #[tokio::test]
+    async fn by_lines_a_reply_cut_after_its_first_words_does_not_end_the_request() {
+        let text = |text: &str| json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } } });
+        let cut = json!({ "type": "stream_event", "event": { "type": "message_delta", "delta": { "stop_reason": "max_tokens" } } });
+        let end = "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'";
+        let (says, clicks, done) = (text("say \"O menu fica no alto\"\ncli"), text("click 100 50\n"), text("done \"Pronto.\""));
+        let script = format!("read -r l\nprintf '%s\\n' '{says}'\nprintf '%s\\n' '{cut}'\n{end}\nread -r l\nprintf '%s\\n' '{clicks}'\n{end}\nread -r l\nprintf '%s\\n' '{done}'\n{end}\n");
+        let cli = crate::model_cli::tests::FakeCli::saying("lines-cut-words", &script);
+        let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let (shared, seen, task) = turn_of("lines-cut-words", "desenha", Mind::Lines { config }).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let lume_dive_core::protocol::DaemonEvent::TurnFinished { ok, summary } = event { Some((ok, summary)) } else { None }).collect();
+        assert_eq!((sent(&seen).len(), ends), (1, vec![(true, "Pronto.".to_string())]));
     }
 
     fn acts(acts: Vec<Act>) -> Answer {

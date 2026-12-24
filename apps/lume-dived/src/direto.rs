@@ -969,6 +969,21 @@ fn blind(err: &str, sent: bool) -> String {
     if sent { format!("Não consegui ver a tela: {why}. {}", daemon::MAYBE_DONE) } else { format!("Não consegui ver a tela: {why}.") }
 }
 
+const ONLY_TOLD: &str = "Your last reply only told what comes next, and had no command, so nothing ran. Write the commands of it now. \
+    If there is nothing to do, or it cannot be done, tell the user how it is with say \"...\", not what comes next.\n";
+const CUT_SHORT: &str = "Your last reply was cut at its length before any command of it, so nothing ran. Write the next command right after a short say.\n";
+
+/// Whether `said` is what a reply begins with, on the commands that are to follow it: «Abrindo o menu», and no end of anything.
+fn only_begins(said: &str) -> bool {
+    const NO_ACTS: &[&str] = &["quando", "comando", "segundo", "sendo", "tendo", "mundo", "lindo", "profundo", "bring", "during", "nothing", "everything", "something", "anything", "king", "string"];
+    let plain = normalize_pt(said);
+    let mut words = plain.split(' ');
+    let first = words.next().unwrap_or_default();
+    let goes = ["ando", "endo", "indo", "ing"].iter().any(|end| first.len() > end.len() + 1 && first.ends_with(end)) && !NO_ACTS.contains(&first);
+    let will = first == "vou" && words.next().is_some_and(|word| ["ar", "er", "ir", "or"].iter().any(|end| word.ends_with(end)));
+    (goes || will) && !said.trim_end().ends_with('?')
+}
+
 const NOTHING_SINCE: &str = "done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n";
 const OTHER_SINCE: &str = "This does not end it yet: a command failed earlier, and none like it ran since. Look at the new picture for what that one was for. \
     If it is there, or the task does not need it, write done again. If it is missing, do it now. If it cannot be done, or you need the user, use only say \"...\" and stop.\n";
@@ -1041,6 +1056,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut undone: Vec<Undone> = Vec::new();
     // Whether the model was asked about a step that failed long before. Once is enough.
     let mut checked = false;
+    // Or about words that only began something.
+    let mut began = false;
     let mut listed_before = HashSet::new();
     let earlier = shared.lock().await.before.tells();
     let mut strokes = Strokes::default();
@@ -1289,6 +1306,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if this.is_over() && !last_look && !this.of_the_system.is_empty() && not_done.len() == undone.len() {
             return ended(false, &sistema::in_one_line(&[this.of_the_system, not_done].concat()));
         }
+        let is_cut = matches!(answer, Some(Ok(false)));
         if let Some(why) = failed {
             failures += 1;
             // What ran is in `history`, so another process may go on.
@@ -1332,7 +1350,17 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         } else if this.done.is_some() {
             told.push_str("done came together with other commands, so it does not count yet: look at the new picture, and write it alone when all of the task is there.\n");
         } else if this.ran.is_empty() && this.broken.is_none() && this.wanted.is_none() {
-            if let Some(said) = this.said.filter(|said| !said.trim().is_empty()) {
+            if let Some(said) = this.said.filter(|said| !is_cut && !said.trim().is_empty()) {
+                if only_begins(&said) {
+                    if began {
+                        let beginning = said.trim().trim_end_matches('.');
+                        return ended(false, &if acted { format!("Não terminei: parei em «{beginning}».") } else { format!("{NOTHING_DONE} Parei em «{beginning}».") });
+                    }
+                    began = true;
+                    told.push_str(ONLY_TOLD);
+                    (seen, talk) = (Some(look.frame), Some(now));
+                    continue;
+                }
                 // An answer, or a question to the user. Words that end it are looked at once like a `done`: the other way may have led there.
                 if !checked && !undone.is_empty() && undone.iter().all(|undone| undone.since == Since::Other) {
                     checked = true;
@@ -1347,7 +1375,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     (false, _) => ended(false, &not_ended(&said, &undone)),
                 };
             }
-            told.push_str("Your last reply had no command that can be read.\n");
+            told.push_str(if is_cut { CUT_SHORT } else { "Your last reply had no command that can be read.\n" });
         }
         empty = if this.ran.is_empty() { empty + 1 } else { 0 };
         if empty >= EMPTY_HANDED {
@@ -1829,6 +1857,16 @@ mod tests {
             ("obrigado", "De nada.", "De nada."),
         ] {
             assert_eq!(untouched(said, request), reads, "{request} / {said}");
+        }
+    }
+
+    #[test]
+    fn what_only_begins_is_known_from_what_ends_it() {
+        for said in ["Abrindo o menu de formas", "Clicando em Salvar.", "Vou abrir o menu", "Opening the menu"] {
+            assert!(only_begins(said), "{said}");
+        }
+        for said in ["Pronto.", "Quando quiser, é só pedir.", "Comando não encontrado.", "São 19h20.", "Vou bem, obrigado.", "Abrindo mais de um?", "O site está carregando.", "Nothing to do.", "Lindo dia!", ""] {
+            assert!(!only_begins(said), "{said}");
         }
     }
 
