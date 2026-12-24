@@ -1875,7 +1875,7 @@ mod tests {
         assert!(app.docs[2].saving.is_none() && app.unsaved.len() == 1);
         // The tab was closed while the file was chosen, or looked at.
         app.unsaved.clear();
-        app.docs.remove(1);
+        let _ = app.force_close_tab(1);
         to(&mut app, 1, &a, true);
         let _ = app.handle(Message::SaveAsResult(ids[1].clone(), Some(a)));
         assert!(app.unsaved.is_empty() && app.docs.len() == 2);
