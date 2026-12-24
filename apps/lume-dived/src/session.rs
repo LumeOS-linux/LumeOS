@@ -18,9 +18,18 @@ pub(crate) fn reach(what: &str) -> Result<(), String> {
     if cfg!(test) { Err(format!("no {what} in tests")) } else { Ok(()) }
 }
 
-/// Whether the program `bin` may start. A test starts only what it wrote itself.
+/// Whether the program `bin` may start. A test starts only what it wrote itself, and a link is what it points at.
 pub(crate) fn program(bin: &str) -> Result<(), String> {
-    if Path::new(bin).starts_with(std::env::temp_dir()) && !bin.contains("..") { Ok(()) } else { reach(bin) }
+    let refused = reach(bin);
+    let (path, temp) = (Path::new(bin), std::env::temp_dir());
+    if refused.is_err() && path.starts_with(&temp) && !bin.contains("..") {
+        // What is not there starts nothing.
+        let own = path.canonicalize().map_or(Ok(true), |real| temp.canonicalize().map(|temp| real.starts_with(temp)));
+        if own.unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    refused
 }
 
 const NO_COMP: &str = "/dev/null/no-lume-comp-in-tests";
@@ -175,6 +184,17 @@ mod tests {
         let temp = std::env::temp_dir();
         assert!(program(&temp.join("cli").to_string_lossy()).is_ok());
         assert!(program(&temp.join("../usr/bin/claude").to_string_lossy()).is_err());
+        // a link in its folder, to a program of its own and to one of the system, and through a folder that is one
+        let own = temp.join(format!("lume-dived-links-{}", std::process::id()));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("cli"), "x").unwrap();
+        for (name, to, may) in [("mine", own.join("cli"), true), ("claude", "/usr/bin/env".into(), false), ("bin", "/usr/bin".into(), false)] {
+            let _ = std::fs::remove_file(own.join(name));
+            std::os::unix::fs::symlink(to, own.join(name)).unwrap();
+            assert_eq!(program(&own.join(name).to_string_lossy()).is_ok(), may, "{name}");
+        }
+        assert!(program(&own.join("bin/env").to_string_lossy()).is_err());
+        std::fs::remove_dir_all(&own).unwrap();
     }
 
     #[tokio::test]

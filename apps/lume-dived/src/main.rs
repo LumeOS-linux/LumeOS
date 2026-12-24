@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `lume-dived`: headless daemon, embedded MCP server (`--mcp`), and quick CLI helper for Lume Dive.
 
+// The list of the tools is one `json!` (`mcp_server.rs`).
+#![recursion_limit = "256"]
+
 mod a11y;
+mod accept;
 mod actions;
 mod aim;
 mod brain;
 mod brake;
 mod capture;
+mod confirm;
 mod daemon;
+mod deal;
 mod ears;
 mod eleven_realtime;
 mod engine;
 mod glide;
 mod keyper;
 mod look;
+mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
+mod named;
 mod open;
 mod peer;
 mod proof;
 mod refusal;
 mod review;
+mod risk;
 mod router;
 mod scene;
 mod scribe;

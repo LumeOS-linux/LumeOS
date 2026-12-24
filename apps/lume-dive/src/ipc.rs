@@ -63,16 +63,5 @@ pub fn daemon_subscription() -> Subscription<DaemonSignal> {
 
 /// Sends a one-shot [`ClientRequest`] to `lume-dived`.
 pub async fn send_request(req: ClientRequest) -> Result<(), String> {
-    let sock = daemon_socket();
-    let mut stream = UnixStream::connect(&sock)
-        .await
-        .map_err(|e| format!("lume-dived offline ({}): {e}", sock.display()))?;
-    let mut payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    payload.push('\n');
-    stream
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())?;
-    Ok(())
+    crate::wire::tell(&daemon_socket(), &req).await
 }

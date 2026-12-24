@@ -9,6 +9,11 @@ fn windows(ids: &[&str], front: &str) -> WmState {
     WmState { windows, focused_window: Some(front.into()), ..WmState::default() }
 }
 
+/// The same, of a program whose own rule lets everything go. What holds a step back is the window then.
+fn all_ruled(ids: &[&str], front: &str) -> WmState {
+    ruled(windows(ids, front), ids)
+}
+
 fn press(keys: &[&str]) -> Value {
     json!({ "type": "key_combo", "keys": keys })
 }
@@ -29,7 +34,7 @@ async fn a_key_after_pointing_is_for_the_window_that_was_seen() {
     for (name, first) in [("hover", vec![at("hover")]), ("scroll", vec![at("scroll")]), ("both", vec![at("hover"), at("scroll")])] {
         for last in [press(&["Return"]), write("oi", true)] {
             for front in ["1", "2"] {
-                let (sock, seen) = fake_comp_showing(&format!("points-{name}-{front}"), "ok", vec![Some(windows(&["1", "2"], front))]);
+                let (sock, seen) = fake_comp_showing(&format!("points-{name}-{front}"), "ok", vec![Some(all_ruled(&["1", "2"], front))]);
                 let steps = first.iter().cloned().chain([last.clone()]).collect();
                 let reply = dispatch_request(ask(steps), &acting(&sock)).await;
                 if front == "1" {
@@ -41,7 +46,7 @@ async fn a_key_after_pointing_is_for_the_window_that_was_seen() {
         }
     }
     // a click says by itself which window comes next
-    let (sock, seen) = fake_comp_showing("points-click", "ok", vec![Some(windows(&["1", "2"], "2"))]);
+    let (sock, seen) = fake_comp_showing("points-click", "ok", vec![Some(all_ruled(&["1", "2"], "2"))]);
     let reply = dispatch_request(ask(vec![at("hover"), at("click"), press(&["Return"])]), &acting(&sock)).await;
     assert!(reply.ok && targets(&seen) == ["2"; 3], "{reply:?} {:?}", targets(&seen));
     crate::actions::tests::describe_screen(None);
@@ -61,8 +66,8 @@ async fn a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing() {
         ("enter", vec!["Return"], true),
     ] {
         describes_nothing("3");
-        let (sock, seen) = fake_comp_showing(&format!("comes-up-{name}"), "ok", vec![Some(windows(&["1"], "1"))]);
-        after_inputs(&sock, 1, windows(&["1", "3"], "3"));
+        let (sock, seen) = fake_comp_showing(&format!("comes-up-{name}"), "ok", vec![Some(all_ruled(&["1"], "1"))]);
+        after_inputs(&sock, 1, all_ruled(&["1", "3"], "3"));
         let reply = dispatch_request(ask(vec![press(&keys), write("oi", true)]), &acting(&sock)).await;
         let to = if opens { vec!["1", "3", "3"] } else { vec!["1"] };
         assert_eq!((reply.ok, targets(&seen)), (opens, to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
@@ -99,11 +104,11 @@ async fn a_stop_ends_the_wait_for_a_window() {
 /// n2: it came up while the text was typed, and got the keyboard after its Enter.
 #[tokio::test]
 async fn a_window_from_before_the_enter_is_not_opened_by_it() {
-    for (name, typed, opens) in [("before", windows(&["1", "3"], "1"), false), ("by-it", windows(&["1"], "1"), true)] {
+    for (name, typed, opens) in [("before", all_ruled(&["1", "3"], "1"), false), ("by-it", all_ruled(&["1"], "1"), true)] {
         describes_nothing("1");
-        let (sock, seen) = fake_comp_showing(&format!("enter-opens-{name}"), "ok", vec![Some(windows(&["1"], "1"))]);
+        let (sock, seen) = fake_comp_showing(&format!("enter-opens-{name}"), "ok", vec![Some(all_ruled(&["1"], "1"))]);
         after_inputs(&sock, 1, typed);
-        after_inputs(&sock, 2, windows(&["1", "3"], "3"));
+        after_inputs(&sock, 2, all_ruled(&["1", "3"], "3"));
         let reply = dispatch_request(ask(vec![write("oi", true), press(&["Tab"])]), &acting(&sock)).await;
         let to = if opens { vec!["1", "1", "3"] } else { vec!["1", "1"] };
         assert_eq!((reply.ok, targets(&seen)), (opens, to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
@@ -115,14 +120,14 @@ async fn a_window_from_before_the_enter_is_not_opened_by_it() {
 #[tokio::test]
 async fn a_dialog_that_closes_leaves_the_keyboard_to_the_window_it_came_from() {
     for (name, now, back) in [
-        ("closed", windows(&["1", "2"], "1"), true),
-        ("still-there", windows(&["1", "2", "3"], "1"), false),
-        ("another", windows(&["1", "2"], "2"), false),
+        ("closed", all_ruled(&["1", "2"], "1"), true),
+        ("still-there", all_ruled(&["1", "2", "3"], "1"), false),
+        ("another", all_ruled(&["1", "2"], "2"), false),
     ] {
         for last in [press(&["Tab"]), write("b", false)] {
             describes_nothing("3");
-            let (sock, seen) = fake_comp_showing(&format!("dialog-closes-{name}"), "ok", vec![Some(windows(&["1", "2"], "1"))]);
-            after_inputs(&sock, 1, windows(&["1", "2", "3"], "3"));
+            let (sock, seen) = fake_comp_showing(&format!("dialog-closes-{name}"), "ok", vec![Some(all_ruled(&["1", "2"], "1"))]);
+            after_inputs(&sock, 1, all_ruled(&["1", "2", "3"], "3"));
             after_inputs(&sock, 3, now.clone());
             let steps = vec![press(&["ctrl", "o"]), write("nome", true), last];
             let reply = dispatch_request(ask(steps), &acting(&sock)).await;

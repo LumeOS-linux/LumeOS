@@ -17,7 +17,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 zbus = "5"
-log = "0.4"
 unicode-segmentation = "1"
+log = "0.4"
 env_logger = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+zbus = { version = "5", features = ["p2p"] }

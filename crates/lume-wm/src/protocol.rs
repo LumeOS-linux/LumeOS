@@ -17,7 +17,13 @@ use serde::{Deserialize, Serialize};
 pub enum WmRequest {
     Snapshot,
     Subscribe,
-    Action { action: WmAction },
+    Action {
+        action: WmAction,
+        /// The turn (`DiveTurn`) it is of: refused, with nothing done, once the user stopped that one or it is over. Only the
+        /// Dive says one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<u64>,
+    },
     /// Where the layer surface of `namespace` is: `{"ok":true,"layer":<WmLayerGeometry>}`.
     LayerGeometry { namespace: String },
     /// The glass every popup on the screen is made of now: `{"ok":true,"tones":[<PopupTone>...]}`.
@@ -33,6 +39,14 @@ pub enum WmRequest {
     /// A request of the user began. It goes on until this connection, which is for nothing else,
     /// closes, and Esc twice stops it from now on, before it has a lease too.
     DiveTurn {
+        turn: u64,
+        /// When the request was taken, as CLOCK_MONOTONIC in ms rounded down: refused when Esc twice or the lock screen came at
+        /// that moment or later, or when `lume-comp` was not listening then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
+    },
+    /// Whether the turn still goes on: for what does not go through `lume-comp`, asked right before.
+    DiveTurnCheck {
         turn: u64,
     },
     DiveRelease {
@@ -65,6 +79,8 @@ pub enum DiveReason {
     PointerElsewhere,
     /// The user, or a menu, holds the pointer.
     PointerGrabbed,
+    /// The user drags the window: it takes no key and no text until it is let go. Nothing of the batch went out.
+    WindowDragged,
     LeaseLost,
     SessionLocked,
     /// The batch before is still going out.
@@ -96,6 +112,11 @@ pub struct WmResponse {
     pub ops_done: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<u64>,
+    /// Whether the program confirmed that it read all that a `dive_input` pressed and scrolled. Only a scroll is
+    /// asked about: after a click it is false, and that says nothing. None if nothing was pressed or scrolled, or
+    /// from a `lume-comp` that does not say it (`pointer_settled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
 }
 
 /// Streaming event emitted after `{"op":"subscribe"}`.
@@ -889,6 +910,7 @@ mod tests {
                 namespace: "lume_plume".into(),
                 keep: Some(WmLayerKeep { x: 211, y: 10, width: 478, height: 40 }),
             },
+            turn: None,
         };
         assert_eq!(
             serde_json::to_string(&mv).unwrap(),

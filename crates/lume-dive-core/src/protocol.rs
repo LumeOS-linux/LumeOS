@@ -62,6 +62,39 @@ pub struct DiveStatus {
     /// What there is to say about the accessibility of the session, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessibility: Option<Accessibility>,
+    /// The last turn that began, counted since the daemon did.
+    #[serde(default)]
+    pub turn: u64,
+}
+
+/// What a client may say beside a request, in the same line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beside {
+    /// When the user asked for it, as [`crate::clock::now_ms`] tells. It may have waited on its way since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_ms: Option<u64>,
+    /// Only for this turn: nothing is done once another one began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of_turn: Option<u64>,
+}
+
+impl Beside {
+    /// The line for `req`, without its end.
+    pub fn line(self, req: &ClientRequest) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Line<'a> {
+            #[serde(flatten)]
+            req: &'a ClientRequest,
+            #[serde(flatten)]
+            beside: Beside,
+        }
+        serde_json::to_string(&Line { req, beside: self })
+    }
+
+    /// What `line` says beside its request. What cannot be read was not said.
+    pub fn of(line: &str) -> Self {
+        serde_json::from_str(line).unwrap_or_default()
+    }
 }
 
 /// The Dive turns it on, and it stays on without it.
@@ -138,6 +171,8 @@ pub enum ClientRequest {
     HudHide,
     /// Cancel any in-flight turn, release `lume-comp` lease, and clear ghost cursor.
     Stop,
+    /// The user's answer to a [`DaemonEvent::Asked`]. Only from the HUD that shows it.
+    Answer { id: u64, go: bool },
     /// Add or replace click-through overlay items on the screen.
     OverlayAdd { items: Vec<OverlayItem> },
     /// Remove all active click-through overlay items.
@@ -186,23 +221,26 @@ pub struct DaemonReply {
     pub status: Option<DiveStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
+    /// The turn that a prompt began, as in [`DiveStatus::turn`]. None when it began none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
 }
 
 impl DaemonReply {
     pub fn ok() -> Self {
-        Self { ok: true, error: None, status: None, payload: None }
+        Self { ok: true, error: None, status: None, payload: None, turn: None }
     }
 
     pub fn ok_payload(payload: Value) -> Self {
-        Self { ok: true, error: None, status: None, payload: Some(payload) }
+        Self { ok: true, error: None, status: None, payload: Some(payload), turn: None }
     }
 
     pub fn ok_status(status: DiveStatus) -> Self {
-        Self { ok: true, error: None, status: Some(status), payload: None }
+        Self { ok: true, error: None, status: Some(status), payload: None, turn: None }
     }
 
     pub fn err(msg: impl Into<String>) -> Self {
-        Self { ok: false, error: Some(msg.into()), status: None, payload: None }
+        Self { ok: false, error: Some(msg.into()), status: None, payload: None, turn: None }
     }
 }
 
@@ -226,4 +264,8 @@ pub enum DaemonEvent {
     HudOpenSettings,
     /// Full config snapshot pushed on connect and after any settings update.
     ConfigUpdated { config: crate::config::DiveConfig },
+    /// Dive waits for the user before it does this.
+    Asked { question: crate::question::Question },
+    /// The question is over, whatever the answer was.
+    AskedNoMore { id: u64 },
 }

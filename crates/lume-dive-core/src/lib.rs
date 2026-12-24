@@ -6,10 +6,13 @@
 //! - Daemon <-> UI / MCP NDJSON wire protocol
 //! - Sensitive-app blocklist and safety checks
 
+pub mod clock;
 pub mod config;
+pub mod keys;
 pub mod overlay;
 pub mod paths;
 pub mod protocol;
+pub mod question;
 pub mod safety;
 
 pub use config::{
