@@ -58,8 +58,9 @@ const SETTLES: Duration = if cfg!(test) { Duration::from_millis(1) } else { Dura
 /// It rests on a corner for longer than a frame of 60 Hz. A program that takes one place for each frame would cut the corner, by up to
 /// 15 pixels.
 const RESTS: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(20) };
-/// A turn sharper than this, in degrees, is a corner. The points of a curve turn less, as there are many of them.
-const CORNER: f64 = 35.0;
+/// A turn sharper than this, in degrees, is a corner. The points of a curve turn less, as there are many of them. Without a rest a
+/// ring of twelve points, which turns 30 degrees at each, was cut by up to 8 pixels in Excalidraw.
+const CORNER: f64 = 20.0;
 /// More corners than this get no rest: a drag has to end before [`MOST`].
 const MOST_RESTS: usize = 80;
 /// Points closer than this are a click for every program.
@@ -536,6 +537,8 @@ mod tests {
         assert_eq!(rests(&[(0.0, 0.0), (100.0, 0.0), (0.0, 0.0)]), [(100.0, 0.0)], "round and back");
         let circle: Vec<(f64, f64)> = (0..=24).map(|i| f64::from(i) * std::f64::consts::TAU / 24.0).map(|a| (300.0 + 90.0 * a.cos(), 300.0 + 90.0 * a.sin())).collect();
         assert!(rests(&circle).is_empty() && rests(&[(0.0, 0.0), (500.0, 0.0)]).is_empty());
+        let ring: Vec<(f64, f64)> = (0..=12).map(|i| f64::from(i) * std::f64::consts::TAU / 12.0).map(|a| (300.0 + 90.0 * a.cos(), 300.0 + 90.0 * a.sin())).collect();
+        assert_eq!(rests(&ring).len(), 11);
         // so many that it would never end
         let teeth: Vec<(f64, f64)> = (0..230).map(|i| (f64::from(i) * 5.0, if i % 2 == 0 { 0.0 } else { 14.0 })).collect();
         let took = along(&teeth, None).unwrap().iter().map(|(_, corner)| if *corner { 20 } else { 12 }).sum::<u64>();
