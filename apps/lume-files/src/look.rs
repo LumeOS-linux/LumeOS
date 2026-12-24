@@ -41,9 +41,9 @@ pub fn set_dark(dark: bool) {
     PALETTE.set(Some(Palette::new(dark, palette().accent, 1.0)));
 }
 
-/// The palette of what is written on the window's bar and beside its places,
-/// which show what is behind them. Never a menu's, a dialog's or the page's:
-/// they would show it too.
+/// The palette of what is written beside the places, and over them on the bar,
+/// which show what is behind them. Never a menu's, a dialog's or the page's,
+/// with the rest of the bar: they would show it too.
 pub fn on_glass() -> Palette {
     lume_ui::sidebar::on_glass(&palette())
 }
@@ -320,7 +320,7 @@ pub fn bar_button<'a>(
     open: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    let p = on_glass();
+    let p = palette();
     glyph_button_in(p, bar_off(&p), glyph, side, open, message)
 }
 
@@ -480,8 +480,12 @@ pub fn field(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
     field_of(input, false)
 }
 
-/// The same, on the window's bar or beside its places; `wrong` when what is in
-/// it is.
+/// The same, on the window's bar; `wrong` when what is in it is.
+pub fn field_on_bar(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
+    if nevoa() { lume_ui::shell::field::field(input, wrong, palette()) } else { input }
+}
+
+/// The same, beside the places.
 pub fn field_on_glass(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
     if nevoa() { lume_ui::shell::field::field(input, wrong, on_glass()) } else { input }
 }
@@ -510,7 +514,7 @@ pub fn over_items() -> f32 {
 /// What is chosen among a few on the bar, on the thumb in the track of its
 /// group.
 pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message: Message) -> Element<'a, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
+    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
     let (radius, h) = (t.thumb_radius, t.height - 2.0 * t.gap);
     let ink = if chosen { p.fg } else { p.subtle_on(p.control.track) };
     let style = move |over: bool| {
@@ -537,7 +541,7 @@ pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message:
 
 /// The track of a group of [`choice`]s.
 pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
+    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
     let (fill, radius, gap) = (p.control.track, t.radius, t.gap);
     widget::container(widget::row::with_children(items).spacing(gap))
         .padding(gap)
@@ -551,7 +555,7 @@ pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
 
 /// The bar's field that is not typed in yet: pressing it opens it.
 pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, message: Message) -> Element<'a, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().field);
+    let (p, t) = (palette(), &lume_ui::tokens::now().field);
     let ink = p.subtle_on(p.control.fill);
     let style = move |_: bool| {
         let mut s = widget::button::Style::new();
@@ -578,7 +582,7 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
 /// The same field open, typed in: as tall, and what it says in its place.
 pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'a, Message> {
     use lume_ui::symbol::sym;
-    let p = on_glass();
+    let p = palette();
     let ink = p.subtle_on(p.control.fill);
     let magnifier = field_glyph(sym::MAGNIFYINGGLASS).class(cosmic::style::Text::Color(ink));
     let line = lume_ui::text::Style::Body.line_height();
@@ -589,7 +593,7 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'
         .on_submit(|_| Message::SearchSubmit)
         .leading_icon(magnifier.into());
     let input = if query.is_empty() { input } else { input.trailing_icon(clear) };
-    field_on_glass(input, false).width(width)
+    field_on_bar(input, false).width(width)
 }
 
 /// A glyph in the bar's field, no taller than the line that is typed: the

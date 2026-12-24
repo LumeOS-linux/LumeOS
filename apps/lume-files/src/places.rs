@@ -411,6 +411,30 @@ pub fn active_row(sections: &[Section], current: &Location, listing: Listing, la
     None
 }
 
+/// A section's title: over its rows, and in the new look the first one's on the
+/// window's bar ([`first_title`]).
+fn section_title<'a>(title: &'static str) -> Element<'a, Message> {
+    let font = cosmic::iced::Font {
+        family: cosmic::iced::font::Family::Name("SF Pro Text"),
+        weight: cosmic::iced::font::Weight::Semibold,
+        ..cosmic::iced::Font::DEFAULT
+    };
+    let ink = if look::nevoa() {
+        cosmic::style::Text::Color(look::on_glass().control.ink_3)
+    } else {
+        cosmic::style::Text::Custom(crate::look::dim)
+    };
+    widget::text(title).size(lume_ui::text::px(11.0)).font(font).class(ink).into()
+}
+
+/// The title of the first section, on the line of the window's in the new look:
+/// the places begin right under the bar.
+pub fn first_title<'a>(sections: &[Section], layout: &Layout) -> Option<Element<'a, Message>> {
+    let first = sections.iter().find(|s| !s.places.is_empty())?;
+    (layout.section_headers && !first.title.is_empty())
+        .then(|| widget::container(section_title(first.title)).padding([0.0, 8.0, 0.0, PAD + 8.0]).into())
+}
+
 /// The Finder's sidebar (macOS Tahoe): a card floating [`INSET`] in from
 /// the window, [`RADIUS`] corners, the window's lights over its top
 /// [`LIGHTS_ROOM`], 32 pt rows, section titles 11 semibold and grey.
@@ -432,31 +456,18 @@ pub fn view<'a>(
     let mut row_idx = 0usize;
     for section in sections.iter().filter(|s| !s.places.is_empty()) {
         if layout.section_headers && !section.title.is_empty() {
-            let hdr_font = cosmic::iced::Font {
-                family: cosmic::iced::font::Family::Name("SF Pro Text"),
-                weight: cosmic::iced::font::Weight::Semibold,
-                ..cosmic::iced::Font::DEFAULT
-            };
             let new = look::nevoa();
             let pad = match (new, first) {
                 (true, _) => [10.0, 8.0, 3.0, 8.0],
                 (false, true) => [2.0, 0.0, 4.0, 8.0],
                 (false, false) => [14.0, 0.0, 4.0, 8.0],
             };
-            let ink = if new {
-                cosmic::style::Text::Color(look::on_glass().control.ink_3)
+            column = column.push(if new && first {
+                // On the bar; still one of the rows the plate counts.
+                Element::from(widget::Space::new())
             } else {
-                cosmic::style::Text::Custom(crate::look::dim)
-            };
-            column = column.push(
-                widget::container(
-                    widget::text(section.title)
-                        .size(lume_ui::text::px(11.0))
-                        .font(hdr_font)
-                        .class(ink),
-                )
-                .padding(pad),
-            );
+                widget::container(section_title(section.title)).padding(pad).into()
+            });
             row_idx += 1;
         } else if !first {
             column = column.push(separator());
