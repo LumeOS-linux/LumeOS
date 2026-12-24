@@ -5685,9 +5685,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "unicode-segmentation",
- "wayland-client",
- "wayland-protocols",
- "wayland-server",
  "zbus 5.19.0",
 ]
 

@@ -5,11 +5,11 @@ mod actions;
 mod aim;
 mod brain;
 mod brake;
-mod capture;
 #[allow(dead_code)]
-mod clipboard;
+mod canvas_photo;
+mod capture;
 mod daemon;
-// Nothing asks for one yet: how it gets to the screen comes with the clipboard.
+// Nothing asks for one yet.
 #[allow(dead_code)]
 mod diagram;
 mod ears;
