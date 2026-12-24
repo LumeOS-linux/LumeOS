@@ -6,7 +6,7 @@
 use super::*;
 use crate::actions::tests::{WHILE_READING, describe_screen};
 use crate::proof::{GIVEN, GIVEN_AND_TOLD};
-use crate::scene::tests::{FIELD, WORDS, element, says};
+use crate::scene::tests::{ADDRESS, FIELD, WORDS, element, says};
 use crate::scene::{Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
@@ -533,13 +533,19 @@ async fn reads_last(name: &str, prompt: &str, after: AfterEnter, then: impl Asyn
         st.events_tx = broadcast::channel(4096).0;
         st.events_tx.subscribe()
     };
+    // A list of tags in a program of messages: nobody said to send, so the user is asked about its Enter.
+    let asks = field == "Etiquetas";
+    let read = if asks { says_yes(&typing.shared).await } else { Arc::default() };
+    ADDRESS.set(asks.then_some(SHOP));
     picture_taken(&typing.shared).await;
     assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
     let mut said = vec![finished(&mut events).await];
+    ADDRESS.set(None);
+    assert_eq!(*read.lock().unwrap(), vec!["Envio «bom dia» em «Etiquetas»? · loja.test"; usize::from(asks)], "{name}: {said:?}");
     assert!(!typing.shared.lock().await.turn_open, "the answer holds nobody");
     then(&typing).await;
-    let read = std::rc::Rc::new(std::cell::Cell::new(false));
-    let seen = std::rc::Rc::clone(&read);
+    let looked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&looked);
     WHILE_READING.set(Some(Box::new(move || seen.set(true))));
     let more = async {
         loop {
@@ -553,7 +559,7 @@ async fn reads_last(name: &str, prompt: &str, after: AfterEnter, then: impl Asyn
     WORDS.set(None);
     describe_screen(None);
     WHILE_READING.set(None);
-    (said, typing.enters(), read.get())
+    (said, typing.enters(), looked.get())
 }
 
 #[tokio::test]
@@ -615,11 +621,17 @@ async fn a_field_that_turns_a_text_into_a_tag_did_not_send_it() {
         let mut events = {
             let mut st = typing.shared.lock().await;
             st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx = broadcast::channel(4096).0;
             st.events_tx.subscribe()
         };
+        // whom a text in a list of tags goes to is not known: the user is asked about its Enter
+        let read = says_yes(&typing.shared).await;
+        ADDRESS.set(Some(SHOP));
         picture_taken(&typing.shared).await;
         assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
         assert_eq!(finished(&mut events).await, (true, "Digitei o texto e apertei Enter. O campo aceitou o texto.".to_string()), "{prompt}");
+        ADDRESS.set(None);
+        assert_eq!(*read.lock().unwrap(), [format!("Envio «{text}» em «Etiquetas»? · loja.test")], "{prompt}");
         FIELD.set(None);
         WORDS.set(None);
         describe_screen(None);
@@ -660,15 +672,21 @@ async fn a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back() {
     let mut events = {
         let mut st = typing.shared.lock().await;
         st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx = broadcast::channel(4096).0;
         st.events_tx.subscribe()
     };
+    // the page shows no order, so the first press is asked about; the ones after it are not even that
+    let read = says_yes(&typing.shared).await;
+    ADDRESS.set(Some(SHOP));
     picture_taken(&typing.shared).await;
     assert!(start_prompt_turn(&typing.shared, "envia o pedido".into(), None, None).await.ok);
     let (ok, said) = finished(&mut events).await;
+    ADDRESS.set(None);
     WORDS.set(None);
     describe_screen(None);
     let clicks = typing.sent().iter().filter(|batch| batch["ops"].to_string().contains("pointer_click")).count();
     assert_eq!((ok, clicks), (false, 1), "{said}");
+    assert_eq!(*read.lock().unwrap(), ["Clico em «Enviar»? · loja.test"], "{said}");
 }
 
 /// The model decided while another window was in front, so nothing before the button is found could tell that it was pressed.
@@ -729,13 +747,19 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
             let mut events = {
                 let mut st = typing.shared.lock().await;
                 st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx = broadcast::channel(4096).0;
                 st.events_tx.subscribe()
             };
+            // the user would say yes to the Enter, and it never comes to that
+            let read = says_yes(&typing.shared).await;
+            ADDRESS.set(Some(SHOP));
             picture_taken(&typing.shared).await;
             assert!(start_prompt_turn(&typing.shared, "manda bom dia a todos".into(), None, None).await.ok);
             let (_, said) = finished(&mut events).await;
+            ADDRESS.set(None);
             FIELD.set(None);
             describe_screen(None);
+            assert_eq!(*read.lock().unwrap(), Vec::<String>::new(), "{name}: {said}");
             assert_eq!((typed(&typing.seen).len(), typing.enters()), (times, 0), "{name}: {said}");
             assert!(!said.starts_with("Pronto") && !said.starts_with("Enviei"), "{name}: {said}");
             if times == 1 && !["slow", "other-rest"].iter().any(|other| name.starts_with(other)) {
@@ -797,15 +821,23 @@ async fn a_draft_that_nobody_asked_for_is_not_sent() {
         let mut events = {
             let mut st = typing.shared.lock().await;
             st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx = broadcast::channel(4096).0;
             st.events_tx.subscribe()
         };
+        // "Até já" does not say to whom, so its Enter is asked about where it goes, and the user says yes
+        let read = says_yes(&typing.shared).await;
+        ADDRESS.set(Some(SHOP));
         picture_taken(&typing.shared).await;
         assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
         let (_, said) = finished(&mut events).await;
+        ADDRESS.set(None);
         FIELD.set(None);
         describe_screen(None);
         let erased = batches(&typing.seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["Control_L","a"]"#));
         assert_eq!((typing.enters(), erased), (sent, false), "{name}: {said}");
+        let read = read.lock().unwrap().clone();
+        assert!(read.len() <= sent, "{name}: nobody is asked about a draft that stays: {read:?}");
+        assert!(read.iter().all(|line| line.starts_with("Envio «") && line.ends_with("» em «Mensagem»? · loja.test")), "{name}: {read:?}");
         let spent = typing.shared.lock().await.turn_guard.told.iter().any(|told| told == crate::actions::SENT_AS_ORDERED);
         assert!(sent > 0 || !spent, "{name}: what was held back for the draft spends no order");
         assert!(said.contains(told), "{name}: {said}");

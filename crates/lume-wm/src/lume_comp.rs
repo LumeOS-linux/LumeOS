@@ -765,6 +765,24 @@ impl DiveTurnClient {
     }
 }
 
+/// What `lume-comp` answers to all that is of the Dive while `dive.json` says that it is off. To the Dive that is installed
+/// it names what it can do as well.
+pub const DIVE_IS_OFF: &str = "refused: dive is off in dive.json";
+
+/// What the `lume-comp` that runs is to the Dive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Serves {
+    /// It can do all of [`NEEDED`], and listens for Esc twice.
+    Listens,
+    /// It can do all of it, and listens for nothing until `dive.json` says that the Dive is on.
+    Off,
+    TooOld,
+}
+
+fn no_lease_id() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "lume-comp dive_acquire missing lease_id")
+}
+
 /// Persistent Unix-socket client owning a Lume Dive control lease on `lume-comp`.
 ///
 /// Keeping the socket open binds the lease lifetime to this handle: dropping it closes
@@ -785,28 +803,36 @@ impl DiveLeaseClient {
 
     /// The same for a turn that has a [`DiveTurnClient`].
     pub async fn acquire_for(path: &Path, mode: DiveMode, holder: &str, turn: Option<u64>) -> io::Result<Self> {
-        let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out"))??;
-        let (read_half, mut write_half) = stream.into_split();
-        let mut reader = BufReader::new(read_half);
-
-        let req = WmRequest::DiveAcquire { mode, holder: holder.to_string(), turn };
-        let answer = exchange(IO_TIMEOUT, &mut reader, &mut write_half, &req).await?;
+        let (reader, writer, answer) = Self::ask_for(path, mode, holder, turn).await?;
         let resp = read_response(&answer)?;
         if !resp.ok {
             return Err(io::Error::other(
                 resp.error.unwrap_or_else(|| "lume-comp dive_acquire failed".into()),
             ));
         }
-        let lease_id = resp.lease_id.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "lume-comp dive_acquire missing lease_id")
-        })?;
+        let lease_id = resp.lease_id.ok_or_else(no_lease_id)?;
         if !can_all(&answer) {
             // The connection closes here, and the lease goes with it before anything was sent.
             return Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old for Dive"));
         }
-        Ok(Self { reader, writer: write_half, lease_id, mode, settled: None })
+        Ok(Self { reader, writer, lease_id, mode, settled: None })
+    }
+
+    /// Asks for a lease and gives back the line that answers it, and its connection.
+    async fn ask_for(
+        path: &Path,
+        mode: DiveMode,
+        holder: &str,
+        turn: Option<u64>,
+    ) -> io::Result<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf, String)> {
+        let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out"))??;
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let req = WmRequest::DiveAcquire { mode, holder: holder.to_string(), turn };
+        let answer = exchange(IO_TIMEOUT, &mut reader, &mut writer, &req).await?;
+        Ok((reader, writer, answer))
     }
 
     /// Whether the `lume-comp` at `path` can do all of [`NEEDED`]. It is asked with a lease that only looks, which
@@ -814,16 +840,34 @@ impl DiveLeaseClient {
     /// that nobody knows. The user may wait for it, so all of it has the time of one request, and nobody waits
     /// until it is given back.
     pub async fn can_act_at(path: &Path) -> io::Result<bool> {
-        let asked = tokio::time::timeout(IO_TIMEOUT, Self::acquire_at(path, DiveMode::Guide, "lume-dived")).await;
-        match asked.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "lume-comp did not answer"))) {
-            Ok(lease) => {
-                // Said before anything else is asked for. It ends with its connection too, which closes here.
-                let back = serde_json::to_string(&WmRequest::DiveRelease { lease_id: lease.lease_id }).map_err(io::Error::other)?;
-                let _ = lease.writer.try_write(format!("{back}\n").as_bytes());
-                Ok(true)
+        Ok(Self::serves_at(path).await? != Serves::TooOld)
+    }
+
+    /// The same, and whether it listens for the Dive already.
+    pub async fn serves_at(path: &Path) -> io::Result<Serves> {
+        let asked = tokio::time::timeout(IO_TIMEOUT, Self::ask_what_it_can(path)).await;
+        asked.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "lume-comp did not answer")))
+    }
+
+    async fn ask_what_it_can(path: &Path) -> io::Result<Serves> {
+        let (_reader, writer, answer) = Self::ask_for(path, DiveMode::Guide, "lume-dived", None).await?;
+        let resp = read_response(&answer)?;
+        if resp.ok {
+            let lease_id = resp.lease_id.ok_or_else(no_lease_id)?;
+            if !can_all(&answer) {
+                return Ok(Serves::TooOld);
             }
-            Err(err) if err.kind() == io::ErrorKind::Unsupported || err.to_string().contains("unknown variant `dive_") => Ok(false),
-            Err(err) => Err(err),
+            // Said before anything else is asked for. It ends with its connection too, which closes here.
+            let back = serde_json::to_string(&WmRequest::DiveRelease { lease_id }).map_err(io::Error::other)?;
+            let _ = writer.try_write(format!("{back}\n").as_bytes());
+            return Ok(Serves::Listens);
+        }
+        let why = resp.error.unwrap_or_else(|| "lume-comp dive_acquire failed".into());
+        match why.as_str() {
+            _ if why.contains("unknown variant `dive_") => Ok(Serves::TooOld),
+            // One that does not name what it can do may be any.
+            DIVE_IS_OFF if names_any(&answer) => Ok(if can_all(&answer) { Serves::Off } else { Serves::TooOld }),
+            _ => Err(io::Error::other(why)),
         }
     }
 
@@ -890,7 +934,12 @@ impl DiveLeaseClient {
 pub const NEEDED: [&str; 7] =
     ["pinned_target", "dive_turn", "pointer_confirmed", "window_id_lives", "action_turn", "dive_turn_since", "dive_turn_check"];
 
-/// Whether `answer`, which gave a lease, names all of [`NEEDED`]. Only the process that runs can tell: a
+/// Whether `answer` has a list of what `lume-comp` can do, be it empty.
+fn names_any(answer: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(answer.trim()).is_ok_and(|answer| answer["features"].is_array())
+}
+
+/// Whether `answer`, which gave a lease or says that the Dive is off, names all of [`NEEDED`]. Only the process that runs can tell: a
 /// newer one on disk starts at the next login.
 fn can_all(answer: &str) -> bool {
     let answer: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
@@ -1924,6 +1973,17 @@ mod tests {
             (r#"{"ok":true,"lease_id":7}"#, Some(false)),
             (r#"{"ok":false,"error":"invalid request: unknown variant `dive_acquire`"}"#, Some(false)),
             (r#"{"ok":false,"error":"refused: session locked"}"#, None),
+            // off, it says what it can do as it turns the Dive down
+            (OFF_AND_ABLE, Some(true)),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since"]}"#, Some(false)),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":[]}"#, Some(false)),
+            // to one that is not the installed one, or from one that does not say, it is not known
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json"}"#, None),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":null}"#, None),
+            (r#"{"ok":false,"error":"refused: dive is off in dive.json","features":"pinned_target"}"#, None),
+            (r#"{"ok":false,"error":"refused: not the installed lume-dived"}"#, None),
+            // no other refusal is made up for by the names
+            (r#"{"ok":false,"error":"refused: session locked","features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#, None),
             ("nonsense", None),
         ]
         .into_iter()
@@ -1934,6 +1994,23 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
         }
         assert!(DiveLeaseClient::can_act_at(&temp_sock("can-act-nobody")).await.is_err());
+    }
+
+    /// As lume-comp says it, word by word.
+    const OFF_AND_ABLE: &str = r#"{"ok":false,"error":"refused: dive is off in dive.json","features":["pinned_target","dive_turn","pointer_confirmed","popup_window","pointer_settled","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#;
+
+    /// What it can do is no lease: whoever wants to act was turned down.
+    #[tokio::test]
+    async fn a_refusal_that_names_all_gives_no_lease() {
+        let with_id = OFF_AND_ABLE.replacen("{", r#"{"lease_id":7,"#, 1);
+        for (i, answer) in [OFF_AND_ABLE.to_string(), with_id].into_iter().enumerate() {
+            for (mode, turn) in [(DiveMode::Act, None), (DiveMode::Act, Some(3)), (DiveMode::Guide, None)] {
+                let (sock, _) = comp_answering(&format!("off-no-lease{i}-{mode:?}-{turn:?}"), answer.clone().leak());
+                let err = DiveLeaseClient::acquire_for(&sock, mode, "test-dive", turn).await.err().expect("no lease");
+                assert_eq!(classify_dive_error(&err), DiveFailure::Refused("dive is off in dive.json".into()));
+                let _ = std::fs::remove_file(&sock);
+            }
+        }
     }
 
     /// "Turn on" waits for it: 2 s for the way there, 2 s for the answer and 2 s for the way back were 6 s of nothing.

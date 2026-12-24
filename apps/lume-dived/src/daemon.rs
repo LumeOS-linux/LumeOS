@@ -30,8 +30,8 @@ use lume_dive_core::safety::{
     is_window_blocked, shows_settings_file, shows_settings_folder,
 };
 use lume_wm::lume_comp::{
-    DiveFailure, DiveLeaseClient, DiveStreamEvent, DiveTurnClient, InputRefused, LumeCompBackend, classify_dive_error, lease_survives,
-    subscribe_dive_events_at,
+    DIVE_IS_OFF, DiveFailure, DiveLeaseClient, DiveStreamEvent, DiveTurnClient, InputRefused, LumeCompBackend, Serves, classify_dive_error,
+    lease_survives, subscribe_dive_events_at,
 };
 use lume_wm::{DiveAbortReason, DiveHearer, DiveInputOp, DiveMode, DiveReason, Heard, WmState};
 use serde_json::json;
@@ -302,6 +302,8 @@ pub(crate) struct SharedState {
     awake: Arc<watch::Sender<bool>>,
     /// When the Dive last came on.
     came_on: Option<Instant>,
+    /// The file says that the Dive is on, for lume-comp to begin to listen, and until it does the Dive is not.
+    coming_on: bool,
 }
 
 impl SharedState {
@@ -454,6 +456,7 @@ impl SharedState {
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
             awake: Arc::new(watch::Sender::new(true)),
             came_on: None,
+            coming_on: false,
             switch,
         }
     }
@@ -552,6 +555,16 @@ impl SharedState {
         crate::a11y::note_beside(&self.settings_file)
     }
 
+    /// Writes the settings down.
+    fn save_settings(&self) {
+        let mut config = self.config.clone();
+        if self.coming_on {
+            // lume-comp reads there that it is to listen.
+            config.switch(true);
+        }
+        let _ = session::save_config(&config, &self.settings_file);
+    }
+
     /// Writes down whether the Dive is on.
     fn save_control(&self, config: &DiveConfig) -> io::Result<()> {
         let saved = session::save_switch(config, &self.settings_file);
@@ -564,6 +577,7 @@ impl SharedState {
 
     /// On or off, as `config` says, and why it is off when the user did not turn it off.
     fn turn(&mut self, config: DiveConfig, notice: Option<String>) {
+        self.coming_on = false;
         // The click is enough: it acts or only looks, as the user had it.
         let mode = self.status.mode;
         self.allow(mode, config.enabled);
@@ -1030,7 +1044,7 @@ impl SharedState {
             "refused: the turn is over"
             | "refused: lume-comp was not listening when the request was accepted"
             | "refused: lume-comp is not listening" => self.lose_control(),
-            "refused: dive is off in dive.json" => {
+            DIVE_IS_OFF => {
                 self.stopped_by.get_or_insert(TURNED_OFF);
                 self.lose_control();
             }
@@ -1436,6 +1450,8 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
     // When to ask again, and how long to wait after that. `None`: it answered, or nobody is there.
     let mut ask: Option<(Instant, Duration)> = None;
     let mut known = false;
+    // Since when it has the Dive as off.
+    let mut off: Option<Instant> = None;
     loop {
         let doubt = shared.lock().await.doubts_the_front();
         let again = ask.map(|(at, _)| at.saturating_duration_since(Instant::now()));
@@ -1461,12 +1477,21 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
             }
         };
         if event == Some(DiveStreamEvent::Disconnected) {
-            (known, ask) = (false, None);
+            (known, ask, off) = (false, None, None);
         } else if !known && (ask.is_some_and(|(at, _)| at <= Instant::now()) || ask.is_none() && event.is_some()) {
             let socket = shared.lock().await.comp.socket_path().to_path_buf();
-            match DiveLeaseClient::can_act_at(&socket).await {
-                Ok(true) => (known, ask) = (true, None),
-                Ok(false) => return turn_off_for_update(shared).await,
+            let said = DiveLeaseClient::serves_at(&socket).await;
+            let is_off = match &said {
+                Ok(serves) => *serves == Serves::Off,
+                Err(err) => err.to_string() == DIVE_IS_OFF,
+            };
+            off = is_off.then(|| off.unwrap_or_else(Instant::now));
+            match said {
+                Ok(Serves::Listens) => (known, ask) = (true, None),
+                Ok(Serves::TooOld) => return turn_off_here(shared, SIGN_OUT, NEEDS_UPDATE).await,
+                // The file says so, or it cannot be read there. Nobody asks for ever.
+                _ if off.is_some_and(|since| since.elapsed() >= LISTENS_IN) => return turn_off_here(shared, TURNED_OFF, OFF_IN_FILE).await,
+                Ok(Serves::Off) => ask = Some((Instant::now() + ASKS_AGAIN, ASKS_AGAIN)),
                 Err(err) => {
                     trace::emit("session.unasked", json!({ "error": err.to_string() }));
                     let wait = ask.map_or(ASKS_AGAIN, |(_, wait)| (wait * 2).min(ASKS_AT_LEAST));
@@ -1491,21 +1516,22 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
 const ASKS_AGAIN: Duration = Duration::from_millis(250);
 const ASKS_AT_LEAST: Duration = Duration::from_secs(2);
 
-/// Another lume-comp took the place of the one the Dive was turned on with, and it cannot do what the Dive needs. It is
-/// off from here on, in its file as well, and only the click turns it on again.
-async fn turn_off_for_update(shared: &Arc<Mutex<SharedState>>) {
+/// Another lume-comp took the place of the one the Dive was turned on with, and it cannot do what the Dive needs, or it has
+/// the Dive as off. It is off from here on, in its file as well, and only the click turns it on again. `stopped` is for the
+/// request that runs, and `why` for the window.
+async fn turn_off_here(shared: &Arc<Mutex<SharedState>>, stopped: &'static str, why: &str) {
     {
         let mut st = shared.lock().await;
         if !st.config.enabled {
             return;
         }
         if st.turn_open {
-            st.stopped_by.get_or_insert(SIGN_OUT);
+            st.stopped_by.get_or_insert(stopped);
         }
         let mut config = st.config.clone();
         config.switch(false);
         let saved = st.save_control(&config);
-        st.turn(config, Some(if saved.is_ok() { NEEDS_UPDATE.into() } else { format!("{NEEDS_UPDATE} {OFF_NOT_SAVED}") }));
+        st.turn(config, Some(if saved.is_ok() { why.into() } else { format!("{why} {OFF_NOT_SAVED}") }));
     }
     // Whoever called this ends with the Dive.
     offer_soon(shared);
@@ -2000,7 +2026,18 @@ const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa uma ve
 const NEEDS_UPDATE: &str = "The Dive is off: this session still runs an older LumeOS. Update LumeOS, sign out and sign in again. Then just click Turn on.";
 /// Nobody knows what lume-comp can do.
 const NOT_ASKED: &str = "The Dive is still off: it could not ask LumeOS what this session can do. Try again in a few seconds.";
-/// Asked for something while the Dive still reads the windows for the first time.
+/// The program of the Dive that runs is not the installed one, as after an update: lume-comp answers only to that one.
+const REPLACED: &str = "The Dive is still off: it was updated and still runs from before that. Restart the computer, and then click Turn on.";
+/// lume-comp can do it all, and did not begin to listen for Esc twice once it was told that the Dive is on.
+const NOT_LISTENING: &str = "The Dive is still off: LumeOS did not begin to listen for Esc twice, which stops it. Click Turn on to try again.";
+/// The Dive was on, and lume-comp has it as off.
+const OFF_IN_FILE: &str = "The Dive is off: its settings file (dive.json) said so to LumeOS. Click Turn on to use it again.";
+/// How long lume-comp may take to begin to listen, and how soon it is asked again.
+const LISTENS_IN: Duration = Duration::from_secs(2);
+const LISTENS_YET: Duration = Duration::from_millis(50);
+/// lume-comp turns down what was asked in the very millisecond in which it began to listen: nobody knows which came first.
+const HEARD_FROM: Duration = Duration::from_millis(2);
+/// Asked for something while the Dive still comes on, or still reads the windows for the first time.
 const WAKING: &str = "O Dive ainda está começando. Tente de novo em alguns segundos.";
 const WAKES_IN: Duration = Duration::from_secs(4);
 /// How long what acts waits for the first word of lume-comp after the Dive came on.
@@ -2626,6 +2663,51 @@ fn read_again(st: &mut SharedState) -> bool {
     true
 }
 
+/// The click did not turn the Dive on, and the window says why. The file says off again if it said on for lume-comp.
+fn stays_off(st: &mut SharedState, why: &str, error: Option<&io::Error>) -> DaemonReply {
+    trace::emit("control.refused", json!({ "too_old": why == NEEDS_UPDATE, "error": error.map(ToString::to_string), "waited": st.coming_on }));
+    let mut said = why.to_string();
+    if std::mem::take(&mut st.coming_on) {
+        let mut config = st.config.clone();
+        config.switch(false);
+        if st.save_control(&config).is_err() {
+            said = format!("{why} {OFF_NOT_SAVED}");
+        }
+    }
+    st.status.off_notice = Some(said.clone());
+    st.broadcast_status();
+    DaemonReply::err(said)
+}
+
+/// What this click, or the one before it, wrote for lume-comp goes back too.
+fn on_not_saved(st: &mut SharedState) -> DaemonReply {
+    if std::mem::take(&mut st.coming_on) {
+        let _ = st.save_control(&st.config);
+    }
+    DaemonReply::err(ON_NOT_SAVED)
+}
+
+/// Asks lume-comp, which was told that the Dive is on, until it gives a lease, or says why it does not in time. It asks no
+/// more once the user clicked again.
+async fn begins_to_listen(shared: &Arc<Mutex<SharedState>>, socket: &Path, click: u64) -> Result<(), &'static str> {
+    let asks = async {
+        loop {
+            match DiveLeaseClient::serves_at(socket).await {
+                Ok(Serves::Listens) => {
+                    tokio::time::sleep(HEARD_FROM).await;
+                    return Ok(());
+                }
+                Ok(Serves::TooOld) => return Err(NEEDS_UPDATE),
+                Ok(Serves::Off) | Err(_) => tokio::time::sleep(LISTENS_YET).await,
+            }
+            if shared.lock().await.clicks != click {
+                return Err(NOT_LISTENING);
+            }
+        }
+    };
+    tokio::time::timeout(LISTENS_IN, asks).await.unwrap_or(Err(NOT_LISTENING))
+}
+
 /// The user turned the Dive on or off. On only with that written down: `lume-comp` reads it there,
 /// and so does the next start.
 async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply {
@@ -2639,29 +2721,46 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
         // The one that runs, and not the one on the disk: that one begins at the next login.
         let (click, socket) = (st.clicks, st.comp.socket_path().to_path_buf());
         drop(st);
-        let able = DiveLeaseClient::can_act_at(&socket).await;
+        let able = DiveLeaseClient::serves_at(&socket).await;
         st = shared.lock().await;
         if st.clicks != click {
             // The user clicked again meanwhile, and that one counts.
             return DaemonReply::ok_status(st.status.clone());
         }
-        let why = match able {
-            Ok(true) => None,
-            Ok(false) => Some(NEEDS_UPDATE),
-            Err(_) => Some(NOT_ASKED),
-        };
-        if let Some(why) = why {
-            trace::emit("control.refused", json!({ "too_old": why == NEEDS_UPDATE, "error": able.err().map(|err| err.to_string()) }));
-            st.status.off_notice = Some(why.into());
-            st.broadcast_status();
-            return DaemonReply::err(why);
+        match able {
+            // One that a click before this one has just told may have begun this very moment.
+            Ok(Serves::Listens) if !st.coming_on => {}
+            Ok(Serves::TooOld) => return stays_off(&mut st, NEEDS_UPDATE, None),
+            Err(err) => {
+                let why = if err.to_string() == "refused: not the installed lume-dived" { REPLACED } else { NOT_ASKED };
+                return stays_off(&mut st, why, Some(&err));
+            }
+            Ok(Serves::Listens | Serves::Off) => {
+                // It begins to listen once the file says on, and the Dive is on only after that: nothing acts, and nobody
+                // reads that it is on, while Esc twice would stop nothing.
+                let mut config = st.config.clone();
+                config.switch(true);
+                if st.save_control(&config).is_err() {
+                    return on_not_saved(&mut st);
+                }
+                st.coming_on = true;
+                drop(st);
+                let listens = begins_to_listen(shared, &socket, click).await;
+                st = shared.lock().await;
+                if st.clicks != click {
+                    return DaemonReply::ok_status(st.status.clone());
+                }
+                if let Err(why) = listens {
+                    return stays_off(&mut st, why, None);
+                }
+            }
         }
     }
     let mut config = st.config.clone();
     config.switch(on);
     let saved = st.save_control(&config);
     if on && saved.is_err() {
-        return DaemonReply::err(ON_NOT_SAVED);
+        return on_not_saved(&mut st);
     }
     let notice = config.unreadable.then(|| UNREADABLE.into());
     st.turn(config, notice);
@@ -2688,6 +2787,10 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
     let why = switch::refusal(&req);
     let on = {
         let st = shared.lock().await;
+        if st.coming_on {
+            // Nobody hears Esc yet, and lume-comp turns down what was asked before it listened.
+            return DaemonReply::err(WAKING);
+        }
         st.config.enabled.then(|| st.switch.clone())
     };
     let Some(on) = on else { return DaemonReply::err(why) };
@@ -2755,7 +2858,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 tokio::spawn(async move { cache.invalidate().await });
             }
             st.config = config.clone();
-            let _ = session::save_config(&st.config, &st.settings_file);
+            st.save_settings();
             if worker_changed {
                 st.worker_pool
                     .recycle_and_prewarm(config.clone());
@@ -2786,7 +2889,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             st.status.engine = answers;
             st.config.engine = engine;
             st.engine_notice_given = false;
-            let _ = session::save_config(&st.config, &st.settings_file);
+            st.save_settings();
             if let Some(why) = why {
                 st.status.last_message = Some(why.into());
             }
@@ -2812,7 +2915,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             {
                 let _ = tts.send(true);
             }
-            let _ = session::save_config(&st.config, &st.settings_file);
+            st.save_settings();
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
         }
@@ -8703,6 +8806,42 @@ pub(crate) mod tests {
 
     mod another_comp;
 
+    mod comes_on;
+
+    /// The fake lume-comps that turn the Dive down while its file says off. See `comes_on`.
+    static BY_FILE: std::sync::Mutex<Vec<ByFile>> = std::sync::Mutex::new(Vec::new());
+
+    struct ByFile {
+        socket: PathBuf,
+        file: PathBuf,
+        /// How many asks it turns down after the file says on, and how many of these are left.
+        late: usize,
+        left: usize,
+        /// What it can do, as the refusal names it.
+        names: Value,
+        /// When it began to listen, as it counts.
+        since: Option<u64>,
+    }
+
+    fn off_by_file(socket: &Path) -> Option<Value> {
+        let mut all = BY_FILE.lock().unwrap();
+        let comp = all.iter_mut().find(|comp| comp.socket == socket)?;
+        let on = fs::read_to_string(&comp.file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).is_some_and(|file| file["enabled"] == true);
+        if !on {
+            (comp.left, comp.since) = (comp.late, None);
+        } else if comp.left == 0 {
+            comp.since.get_or_insert_with(lume_dive_core::clock::now_ms);
+            return None;
+        } else {
+            comp.left -= 1;
+        }
+        let mut refusal = json!({ "ok": false, "error": "refused: dive is off in dive.json" });
+        if !comp.names.is_null() {
+            refusal["features"] = comp.names.clone();
+        }
+        Some(refusal)
+    }
+
     mod hidden_menu;
 
     mod menu_in_doubt;
@@ -8810,7 +8949,9 @@ pub(crate) mod tests {
                         if req["op"] == "dive_input" && enter() && SILENT_ENTER.lock().unwrap().contains(&socket) {
                             tokio::time::sleep(Duration::from_secs(30)).await;
                         }
+                        let off = req["op"].as_str().filter(|op| ["dive_acquire", "dive_turn", "dive_turn_check", "dive_input"].contains(op)).and_then(|_| off_by_file(&socket));
                         let reply = match req["op"].as_str() {
+                            _ if off.is_some() => off.unwrap(),
                             Some("snapshot") => match screen {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
@@ -19596,12 +19737,28 @@ sys.stdin.read()
                     all
                 }).unwrap()
             };
-            // Any one key: the lines above stand for what the steps did, and Files, which takes Ctrl+Shift+N, is not in front here.
-            let n = r#"{"type":"key","key":"Tab"}"#;
+            // Files as it runs: only with it in front does a plan hold these keys together, and they say where the folder begins.
+            let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-folder-{}", std::process::id()));
+            let files = home.join(".local/bin/lume-files");
+            fs::create_dir_all(files.parent().unwrap()).unwrap();
+            fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), &files).unwrap();
+            for path in files.ancestors().take(4) {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            HOME.set(Some(home.clone()));
+            let mut app = start(&files, &[]);
+            let pid = app.id();
+            let in_files = move |st: &mut SharedState| {
+                let front = &mut st.wm_state.windows[0];
+                (front.app_id, front.pid) = ("org.lumeos.Files".into(), pid);
+            };
+            let n = r#"{"type":"key","keys":["ctrl","shift","n"]}"#;
             let name = r#"{"type":"type_text","text":"Viagem"}"#;
             let enter = r#"{"type":"key","keys":["Return"]}"#;
             let plan = |steps: &[&str]| format!(r#"{{"ops":[{}]}}"#, steps.join(","));
-            let (whole, first, second, third) = (plan(&[n, name, enter]), plan(&[n]), plan(&[name]), plan(&[enter]));
+            // A step at a time, the model says that more of them come.
+            let more = |step: &str| format!(r#"{{"ops":[{step}],"continue_loop":true}}"#);
+            let (whole, first, second, third) = (plan(&[n, name, enter]), more(n), more(name), plan(&[enter]));
             let click = plan(&[r#"{"type":"click","x":5,"y":5}"#]);
             let typed = "typed the text";
             for (test, answers, staged, ok) in [
@@ -19613,12 +19770,15 @@ sys.stdin.read()
             ] {
                 let mut answers: Vec<&str> = answers.into_iter().map(String::as_str).collect();
                 answers.push(GIVES_UP);
-                let turn = run(test, &answers, staged).await;
+                let turn = run_with(test, &answers, staged, in_files).await;
                 assert_eq!(turn.ok, ok, "{test}: {}", turn.answer);
                 if ok {
                     assert!(turn.answer.contains("riei a pasta") && !turn.answer.contains("confer") && !turn.answer.contains("confirmar"), "{test}: {}", turn.answer);
                 }
             }
+            HOME.set(None);
+            let _ = (app.kill(), app.wait());
+            let _ = fs::remove_dir_all(&home);
         }
 
         #[tokio::test]
@@ -19846,15 +20006,24 @@ sys.stdin.read()
         async fn typing_does_not_press_its_target_again() {
             // R-VISTO B1, through the steps themselves: the click goes out, and then the field does not take the
             // keyboard, so the text may be tried again
+            // a button that sends nothing, for another one is not even pressed to type
+            let harmless = || screen(true).map(|mut screen| {
+                screen.elements[0].name = "Negrito".into();
+                screen
+            });
             for (i, types) in [
                 r#"{"ops":[{"type":"type_text","target":"Seguir","text":"Ana"}]}"#,
                 r#"{"ops":[{"type":"type_text","x":100,"y":50,"text":"Ana"}]}"#,
                 r#"{"ops":[{"type":"type_text","element":7,"target":"Seguir","text":"Ana"}]}"#,
             ].iter().enumerate() {
+                crate::actions::tests::describe_screen(harmless());
+                let on_it = types.replace("Seguir", "Negrito");
+                let turn = run(&format!("types{i}"), &[&on_it, &on_it, GIVES_UP], vec![]).await;
+                assert_eq!((turn.inputs, turn.asked.len(), turn.ok), (1, 3, false), "{on_it}: {}", turn.answer);
+                assert!(turn.asked[2].contains(REPEATED), "{on_it}: {}", turn.answer);
                 crate::actions::tests::describe_screen(screen(true));
-                let turn = run(&format!("types{i}"), &[types, types, GIVES_UP], vec![]).await;
-                assert_eq!((turn.inputs, turn.asked.len(), turn.ok), (1, 3, false), "{types}: {}", turn.answer);
-                assert!(turn.asked[2].contains(REPEATED), "{types}: {}", turn.answer);
+                let turn = run(&format!("refused{i}"), &[types, types, GIVES_UP], vec![]).await;
+                assert_eq!((turn.inputs, turn.ok), (0, false), "{types}: {}", turn.answer);
                 // it had been clicked for itself
                 let clicks = r#"{"ops":[{"type":"click","target":"Seguir"}],"continue_loop":true}"#;
                 let turn = run(&format!("clicks{i}"), &[clicks, types, GIVES_UP], vec![]).await;

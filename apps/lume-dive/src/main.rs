@@ -10,9 +10,9 @@ mod question;
 mod session;
 mod wire;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
@@ -102,21 +102,53 @@ struct BootFlags {
     open_settings: bool,
 }
 
-fn send_sync_cli_request(req: &ClientRequest) -> bool {
+/// What became of a request of the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    Sent,
+    /// No daemon is there.
+    Nobody,
+    /// One is there and takes nothing: another one would not help.
+    Stuck,
+}
+
+/// How long a shortcut waits for a daemon that is there. One that is stopped (SIGSTOP) lets connections in until its line is
+/// full, and then `connect` waits for ever.
+const TAKES_IN: Duration = Duration::from_secs(1);
+
+fn send_sync_cli_request(req: &ClientRequest) -> Told {
     let sock = session::daemon_socket();
-    let Ok(mut stream) = StdUnixStream::connect(&sock) else {
-        return false;
-    };
     let Ok(mut line) = serde_json::to_string(req) else {
-        return false;
+        return Told::Stuck;
     };
     line.push('\n');
-    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+    let told = within(TAKES_IN, move || tell_at(&sock, &line));
+    if told == Told::Stuck {
+        say_in_terminal(NO_ANSWER);
+    }
+    told
+}
+
+/// What `work` says, or that it is stuck. It is left behind then, and ends with this process.
+fn within(limit: Duration, work: impl FnOnce() -> Told + Send + 'static) -> Told {
+    let (done, says) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(work()));
+    says.recv_timeout(limit).unwrap_or(Told::Stuck)
+}
+
+fn tell_at(sock: &Path, line: &str) -> Told {
+    let mut stream = match StdUnixStream::connect(sock) {
+        Ok(stream) => stream,
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Told::Nobody,
+        Err(_) => return Told::Stuck,
+    };
+    if stream.write_all(line.as_bytes()).is_ok() { Told::Sent } else { Told::Stuck }
 }
 
 const SERVICES: [&str; 2] = ["lume-dived.service", "lume-dive.service"];
 const LOCKED_SERVICE: &str = "Lume Dive is locked: its services were turned off on this computer, and this shortcut does not turn them back on.";
 const NO_SERVICE: &str = "Lume Dive is not set up to start on this computer.";
+const NO_ANSWER: &str = "Lume Dive does not answer now.";
 
 /// Why the shortcut may not start the services, by what `systemctl is-enabled` says of each: it starts
 /// only what starts at login anyway. Whoever disabled or masked one did not want it back by a key.
@@ -135,7 +167,15 @@ fn all_run(told: &str) -> bool {
     states.len() == SERVICES.len() && states.iter().all(|state| ["active", "activating"].contains(state))
 }
 
-/// Says `why` where the user sees it while there is no panel to say it.
+/// Why a command did nothing, for who typed it. A shortcut has no terminal and says nothing: with its service locked, stuck
+/// or not there the Dive puts nothing on the screen.
+fn say_in_terminal(why: &str) {
+    if std::io::stderr().is_terminal() {
+        eprintln!("lume-dive: {why}");
+    }
+}
+
+/// Says `why` where the user sees it while the Dive runs and there is no panel to say it.
 fn tell_outside(why: &str) {
     eprintln!("lume-dive: {why}");
     if session::reach().is_err() {
@@ -161,14 +201,14 @@ fn ensure_systemd_services_started() -> bool {
             .unwrap_or_default()
     };
     if let Some(why) = not_startable(&systemctl("is-enabled")) {
-        tell_outside(why);
+        say_in_terminal(why);
         return false;
     }
     let _ = systemctl("start");
     // One that is held back by a condition in its settings starts "well" and does not run.
     let runs = all_run(&systemctl("is-active"));
     if !runs {
-        tell_outside(LOCKED_SERVICE);
+        say_in_terminal(LOCKED_SERVICE);
     }
     runs
 }
@@ -181,19 +221,19 @@ fn main() -> cosmic::iced::Result {
     if let Some(cmd) = args.first().map(String::as_str) {
         match cmd {
             "toggle" => {
-                if !send_sync_cli_request(&ClientRequest::HudToggle) {
+                if send_sync_cli_request(&ClientRequest::HudToggle) == Told::Nobody {
                     ensure_systemd_services_started();
                 }
                 return Ok(());
             }
             "show" => {
-                if !send_sync_cli_request(&ClientRequest::HudShow) {
+                if send_sync_cli_request(&ClientRequest::HudShow) == Told::Nobody {
                     ensure_systemd_services_started();
                 }
                 return Ok(());
             }
             "open" | "settings" => {
-                if !send_sync_cli_request(&ClientRequest::HudSettings) && ensure_systemd_services_started() {
+                if send_sync_cli_request(&ClientRequest::HudSettings) == Told::Nobody && ensure_systemd_services_started() {
                     std::thread::sleep(Duration::from_millis(450));
                     let _ = send_sync_cli_request(&ClientRequest::HudSettings);
                 }
@@ -204,10 +244,14 @@ fn main() -> cosmic::iced::Result {
                 return Ok(());
             }
             "voice" => {
-                if !send_sync_cli_request(&ClientRequest::VoiceToggle) {
-                    ensure_systemd_services_started();
-                } else {
-                    let _ = send_sync_cli_request(&ClientRequest::HudShow);
+                match send_sync_cli_request(&ClientRequest::VoiceToggle) {
+                    Told::Sent => {
+                        let _ = send_sync_cli_request(&ClientRequest::HudShow);
+                    }
+                    Told::Nobody => {
+                        ensure_systemd_services_started();
+                    }
+                    Told::Stuck => {}
                 }
                 return Ok(());
             }
@@ -2443,6 +2487,39 @@ mod tests {
         let _ = hud.update(event(DaemonEvent::TurnFinished { ok: true, summary: answer.clone() }));
         assert_eq!(hud.current_bubble().as_deref(), Some(answer.as_str()), "nothing is cut");
         assert_eq!(hud.engine_note.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn a_shortcut_does_not_wait_for_a_daemon_that_is_stuck_nor_takes_it_for_one_that_is_not_there() {
+        let dir = std::env::temp_dir().join(format!("lume-dive-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lume-dive.sock");
+        assert_eq!(tell_at(&sock, "x\n"), Told::Nobody);
+        // it is stopped: the connection is let in and nobody reads
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(tell_at(&sock, "x\n"), Told::Sent);
+        // or it is not let in either
+        let began = Instant::now();
+        let told = within(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(30));
+            Told::Sent
+        });
+        assert_eq!(told, Told::Stuck);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // one that went away leaves its file there
+        drop(listener);
+        assert_eq!(tell_at(&sock, "x\n"), Told::Nobody);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only what the user has to know of a Dive that runs goes to the screen.
+    #[test]
+    fn a_service_that_is_locked_or_not_there_puts_nothing_on_the_screen() {
+        let code = include_str!("main.rs").split_once("\nmod tests {").unwrap().0;
+        assert_eq!(code.matches("\"notify-send\"").count(), 1);
+        let calls: Vec<&str> = code.match_indices("tell_outside(").map(|(at, _)| code[at..].lines().next().unwrap()).collect();
+        assert_eq!(calls, ["tell_outside(why: &str) {", "tell_outside(OUTSIDE_SHUT));"]);
     }
 
     #[test]

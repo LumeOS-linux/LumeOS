@@ -80,8 +80,8 @@ async fn a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing() {
 async fn a_stop_ends_the_wait_for_a_window() {
     describes_nothing("1");
     // the dialog never comes; and another window came in front, so the one of the shortcut is waited for
-    for (name, now, after) in [("dialog", windows(&["1", "2"], "1"), 300), ("back", windows(&["1", "2"], "2"), 60)] {
-        let (sock, seen) = fake_comp_showing(&format!("stop-wait-{name}"), "ok", vec![Some(windows(&["1", "2"], "1"))]);
+    for (name, now, after) in [("dialog", all_ruled(&["1", "2"], "1"), 300), ("back", all_ruled(&["1", "2"], "2"), 60)] {
+        let (sock, seen) = fake_comp_showing(&format!("stop-wait-{name}"), "ok", vec![Some(all_ruled(&["1", "2"], "1"))]);
         after_inputs(&sock, 1, now);
         let shared = acting(&sock);
         let stop = async {

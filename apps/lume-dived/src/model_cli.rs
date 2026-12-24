@@ -419,7 +419,7 @@ pub(crate) mod tests {
         ("speaker.rs", "\"pw-play\""),
         ("tray.rs", "\"systemctl\""),
         ("hud/main.rs", "\"systemctl\""), // the daemon: start and quit
-        ("hud/main.rs", "\"notify-send\""), // why it did not start
+        ("hud/main.rs", "\"notify-send\""), // that other programs may not act now
     ];
 
     /// The programs `code` starts, or what it may not do.

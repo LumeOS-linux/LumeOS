@@ -827,8 +827,15 @@ async fn no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request() {
             assert_eq!(admitted(&action).await, Err(GO_FIRST.into()), "{kind}, {way}");
         }
     }
-    // once it went there on purpose the same ones pass
+    // it went there on purpose, and what was decided on the window that is gone is not for this one
     shared.lock().await.goes_to("2");
+    for (kind, ops) in &each_kind() {
+        for (way, action) in each_input(ops, &only, &seen) {
+            assert_eq!(admitted(&action).await, Err(LOOK_AGAIN.into()), "{kind}, {way}");
+        }
+    }
+    // once it saw the window, as going there shows it, the same ones pass
+    shared.lock().await.shows(Some("2".into()));
     for (kind, ops) in &each_kind() {
         for (way, action) in each_input(ops, &only, &seen).into_iter().skip(1) {
             assert_eq!(admitted(&action).await, Ok(()), "{kind}, {way}");
