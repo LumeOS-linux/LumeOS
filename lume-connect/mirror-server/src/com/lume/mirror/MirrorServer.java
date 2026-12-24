@@ -119,7 +119,16 @@ public final class MirrorServer {
     private static boolean sAgain;
     /** The longest side of the picture; 0 for all of the screen's. */
     private static int sMaxSize;
+    /** What it is never longer than, whatever the PC says; 0 for no such thing. */
+    private static int sMost;
+    /** The picture that is being made. */
+    private static int[] sSize = { 0, 0 };
     private static long sHeard;
+
+    /** Every phone's encoder has always been asked for as much. */
+    private static final int USUAL_MOST = 1600;
+    /** The PC asks for no more by the relay, and neither do its later wishes get it. */
+    private static final int RELAY_MOST = 1280;
 
     // The size of the display as it is turned now.
     private static volatile int sDisplayW = 1080;
@@ -639,6 +648,11 @@ public final class MirrorServer {
     private static void runVideo(VideoOut out, int maxFps,
             int targetBitrate, boolean isRelay) throws Exception {
         Bitrate bitrate = new Bitrate(targetBitrate, isRelay);
+        if (isRelay) {
+            synchronized (sLock) {
+                sMost = RELAY_MOST;
+            }
+        }
         while (true) {
             // It has nothing to do with whether the PC looks: it goes on when it does again.
             if (!awaitWanted()) return;
@@ -651,7 +665,12 @@ public final class MirrorServer {
                     told = locked;
                 }
                 if (!locked) {
-                    encode(out, maxFps, bitrate);
+                    try {
+                        encode(out, maxFps, bitrate);
+                    } catch (IllegalStateException | IllegalArgumentException e) {
+                        // The encoder's: what does not write, or cannot do as much.
+                        if (!askForLess(e)) throw e;
+                    }
                 } else {
                     synchronized (sLock) {
                         if (sRunning && sStreaming) sLock.wait(LOOK_MS);
@@ -664,10 +683,38 @@ public final class MirrorServer {
     /** Whether to write the denser codec. */
     private static boolean sHevc;
 
+    /** After an encoder failed: a smaller picture, and then the other codec. False when that was all. */
+    private static boolean askForLess(RuntimeException why) {
+        synchronized (sLock) {
+            boolean isLarge = Math.max(sSize[0], sSize[1]) > USUAL_MOST;
+            if (!isLarge && !sHevc) return false;
+            if (isLarge) {
+                sMost = USUAL_MOST;
+            } else {
+                // Not every phone writes the denser one, whatever it says.
+                sHevc = false;
+            }
+            System.err.println("lume-mirror-server: " + why + ": " + (isLarge ? "at most " + sMost : "H.264")
+                    + " from here on");
+            return true;
+        }
+    }
+
+    /** The size of the picture of a screen, as the PC wants it and as it may be. With {@link #sLock}. */
+    private static int[] pictureOf(int w, int h) {
+        int most = sMost == 0 ? sMaxSize : sMaxSize == 0 ? sMost : Math.min(sMost, sMaxSize);
+        return computeScaledSize(w, h, most);
+    }
+
     /** One that is ready to be given a surface. */
-    private static MediaCodec encoder(boolean isHevc, int[] size, int maxFps, int bitrate) throws IOException {
+    private static MediaCodec encoder(boolean isHevc, int[] size, int maxFps, int bitrate) {
         String mime = isHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-        MediaCodec codec = MediaCodec.createEncoderByType(mime);
+        MediaCodec codec;
+        try {
+            codec = MediaCodec.createEncoderByType(mime);
+        } catch (IOException e) {
+            throw new IllegalStateException("no encoder for " + mime, e);
+        }
         try {
             MediaFormat fmt = MediaFormat.createVideoFormat(mime, size[0], size[1]);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
@@ -694,35 +741,24 @@ public final class MirrorServer {
         sDisplayW = display[0];
         sDisplayH = display[1];
         boolean isHevc;
-        int maxSize;
+        int[] size;
         synchronized (sLock) {
             sAgain = false;
             isHevc = sHevc;
-            maxSize = sMaxSize;
+            size = pictureOf(display[0], display[1]);
+            sSize = size;
         }
-        int[] size = computeScaledSize(display[0], display[1], maxSize);
-        out.sendStatus(STATUS_SIZE, size[0], size[1]);
         bitrate.fits(size);
 
         MediaCodec codec = null;
         Surface surface = null;
         VirtualDisplay mirror = null;
         try {
-            try {
-                codec = encoder(isHevc, size, maxFps, bitrate.now);
-            } catch (Exception e) {
-                if (!isHevc) throw e;
-                // Not every phone writes the denser one, whatever it says.
-                System.err.println("lume-mirror-server: no H.265 (" + e + "): H.264");
-                isHevc = false;
-                synchronized (sLock) {
-                    sHevc = false;
-                }
-                codec = encoder(false, size, maxFps, bitrate.now);
-            }
-            out.sendStatus(STATUS_CODEC, isHevc ? 1 : 0);
+            codec = encoder(isHevc, size, maxFps, bitrate.now);
             surface = codec.createInputSurface();
             codec.start();
+            out.sendStatus(STATUS_SIZE, size[0], size[1]);
+            out.sendStatus(STATUS_CODEC, isHevc ? 1 : 0);
             mirror = createMirrorDisplay(size[0], size[1], surface);
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -795,6 +831,7 @@ public final class MirrorServer {
 
         /** A larger picture takes more, up to twice as much. Before its encoder is made. */
         void fits(int[] size) {
+            if (isRelay) return;
             double more = Math.max(1, Math.min(2, (double) size[0] * size[1] / USUAL));
             int target = (int) (usual * more);
             if (target != this.target) aim(target);
@@ -860,10 +897,9 @@ public final class MirrorServer {
                     case 15: {
                         int longest = msg.getShort() & 0xffff;
                         synchronized (sLock) {
-                            if (longest > 0 && longest != sMaxSize) {
-                                sMaxSize = longest;
-                                sAgain = true;
-                            }
+                            if (longest > 0) sMaxSize = longest;
+                            // Finer than the phone itself, or than it may be, is no other picture.
+                            if (!Arrays.equals(pictureOf(sDisplayW, sDisplayH), sSize)) sAgain = true;
                         }
                         break;
                     }

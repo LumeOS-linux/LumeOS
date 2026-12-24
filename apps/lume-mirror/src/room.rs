@@ -21,6 +21,11 @@ pub struct Room {
 }
 
 impl Room {
+    #[cfg(test)]
+    pub fn new(size: Size, down: f32, scale: f32) -> Room {
+        Room { size, down, scale }
+    }
+
     /// What it may have without going up.
     pub fn below(&self) -> Size {
         Size::new(self.size.width, self.down.min(self.size.height))

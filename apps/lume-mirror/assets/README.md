@@ -6,7 +6,7 @@ The phone's side of Phone Mirroring, built from
 
 Its sha256:
 
-    a2a17314925a8c63ac9684f659294ac11a7275ee29ca25ebe7fd04d82ddb096a
+    2c51a58ecfd24d7ebe69416aa3cb839c06110207c962db0a3b28266f76213d83
 
 To make it from its source and compare the two:
 

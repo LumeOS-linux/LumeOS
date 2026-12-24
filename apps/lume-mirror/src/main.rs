@@ -251,6 +251,8 @@ struct App {
     connecting_since: Instant,
     shape: (u32, u32),
     zoom: f32,
+    /// The size the person gave it: it is that again where there is room for it.
+    wish: f32,
     /// The size the window was given, and how often it, or what is asked for, changed.
     given: Size,
     sizes: u64,
@@ -259,6 +261,8 @@ struct App {
     opening: bool,
     /// The longest side of the picture the phone was asked for.
     fine: u32,
+    /// The window has a size that nobody has looked at yet (`settled`).
+    settles: bool,
     focused: bool,
     hidden: bool,
     hides: u64,
@@ -394,11 +398,27 @@ impl App {
     }
 
     fn step_zoom(&mut self, by: i32) -> Task<Message> {
-        // It grows downwards: no further than the screen goes.
-        let most = self.room.map_or(ZOOMS[ZOOMS.len() - 1], |room| zoom_in(self.shape, room.below()));
-        // One that is larger already is not made smaller by asking for more.
-        let most = if by > 0 { most.max(self.zoom) } else { most };
-        self.resize(self.shape, zoom_step(self.zoom, by, most))
+        let zoom = zoom_step(self.zoom, by, self.most_down());
+        self.wished(zoom)
+    }
+
+    /// A size the person asks for.
+    fn wished(&mut self, zoom: f32) -> Task<Message> {
+        self.wish = zoom;
+        self.resize(self.shape, zoom)
+    }
+
+    /// The largest it may be without going up, for it grows downwards: no
+    /// further than the screen goes. One that is larger already may stay so.
+    fn most_down(&self) -> f32 {
+        let below = self.room.map_or(ZOOMS[ZOOMS.len() - 1], |room| zoom_in(self.shape, room.below()));
+        below.max(self.zoom)
+    }
+
+    /// The size it has on this screen: the person's, or as much of it as there is room for.
+    fn fitting(&self) -> f32 {
+        let most = self.most();
+        if self.zoom > most { most } else { self.wish.min(most).min(self.most_down()) }
     }
 
     /// The largest it may be where it is.
@@ -423,7 +443,7 @@ impl App {
         }
         if self.phase == Phase::Live {
             let (w, h) = self.shape;
-            phone::note_size(&self.options.wanted, (w.min(h), w.max(h)), self.zoom);
+            phone::note_size(&self.options.wanted, (w.min(h), w.max(h)), self.wish);
         }
     }
 
@@ -527,7 +547,7 @@ impl App {
             session::Event::Size(w, h) if is_same_shape(self.shape, (w, h)) => Task::none(),
             session::Event::Size(w, h) => {
                 // On its side it may have less room.
-                let zoom = self.room.map_or(self.zoom, |room| self.zoom.min(zoom_in((w, h), room.size)));
+                let zoom = self.room.map_or(self.wish, |room| self.wish.min(zoom_in((w, h), room.size)));
                 self.resize((w, h), zoom)
             }
             session::Event::Showing => {
@@ -686,11 +706,13 @@ impl cosmic::Application for App {
             connecting_since: Instant::now(),
             shape,
             zoom,
+            wish: zoom,
             given: window_size(shape, zoom),
             sizes: 0,
             room: None,
             opening: false,
             fine: 1600,
+            settles: false,
             options,
             focused: true,
             hidden: false,
@@ -726,12 +748,15 @@ impl cosmic::Application for App {
                 return find_room();
             }
             Message::Room(room) => {
+                let place = |room: Option<room::Room>| room.map(|room| (room.size, room.scale));
+                let is_other = room.is_some() && place(room) != place(self.room);
                 self.room = room.or(self.room);
                 let opens = std::mem::take(&mut self.opening).then(|| self.connect());
-                let most = self.most();
-                // It went to a smaller screen.
-                let fits = (self.zoom > most + 0.001).then(|| self.resize(self.shape, most));
-                if fits.is_none() {
+                // Only for another screen: where the compositor gave it less, it does so again.
+                let zoom = if is_other { self.fitting() } else { self.zoom.min(self.most()) };
+                let fits = ((self.zoom - zoom).abs() > 0.001).then(|| self.resize(self.shape, zoom));
+                self.settles |= is_other;
+                if fits.is_none() && std::mem::take(&mut self.settles) {
                     self.settled();
                 }
                 return Task::batch(opens.into_iter().chain(fits));
@@ -753,6 +778,7 @@ impl cosmic::Application for App {
                 // pointer that is still on the window does not enter it again.
                 let is_on = self.core.main_window_id().is_some_and(|id| self.bar_pointers.contains(&id));
                 let bar = if is_on && !self.hidden { self.open_bar() } else { Task::none() };
+                self.settles = true;
                 return Task::batch([bar, find_room()]);
             }
             Message::Fit(_) => {}
@@ -766,7 +792,8 @@ impl cosmic::Application for App {
             Message::Pad(pad::Done::Told(told)) => self.tell(told),
             Message::Pad(pad::Done::Drag) | Message::Drag => return self.drag(),
             Message::Pad(pad::Done::Size(at)) => {
-                return self.resize(self.shape, zoom_to(self.shape, at.x, at.y, self.most()));
+                let zoom = zoom_to(self.shape, at.x, at.y, self.most_down());
+                return self.wished(zoom);
             }
             Message::Tool(tool) => return self.tool(tool),
             Message::Key(event) => return self.key(event),
@@ -991,6 +1018,46 @@ mod tests {
         let _ = app.update(Message::Pointer(id, false));
         takes(&mut app, (1600, 736));
         assert!(app.bar.is_none());
+    }
+
+    #[test]
+    fn it_is_as_large_as_the_person_made_it_wherever_there_is_room() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.0);
+        let goes = |app: &mut App, room| {
+            app.opening = false;
+            let _ = app.update(Message::Room(Some(room)));
+        };
+        let (large, small) = (Size::new(2864.0, 1518.0), Size::new(1904.0, 1098.0));
+        goes(&mut app, room::Room::new(large, 1580.0, 1.0));
+        assert_eq!(app.zoom, 1.0);
+        let _ = app.update(Message::Pad(pad::Done::Size(iced::Point::new(10.0, 1500.0))));
+        let made = app.zoom;
+        assert!((1.89..1.91).contains(&made), "{made}");
+        goes(&mut app, room::Room::new(small, 1098.0, 1.0));
+        assert!(app.zoom < 1.4 && app.wish == made);
+        // On its side too, and back.
+        let _ = app.session(session::Event::Size(SHAPE.1, SHAPE.0));
+        let _ = app.session(session::Event::Size(SHAPE.0, SHAPE.1));
+        goes(&mut app, room::Room::new(large, 1580.0, 1.0));
+        assert_eq!(app.zoom, made);
+        // Where the compositor makes it smaller it is not made larger again and again.
+        app.zoom = 1.2;
+        goes(&mut app, room::Room::new(large, 1580.0, 1.0));
+        assert_eq!(app.zoom, 1.2);
+    }
+
+    #[test]
+    fn its_corner_does_not_go_past_the_end_of_the_screen() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.0);
+        app.room = Some(room::Room::new(Size::new(2864.0, 1518.0), 1000.0, 1.0));
+        // To the side, where there is plenty of room.
+        let _ = app.update(Message::Pad(pad::Done::Size(iced::Point::new(900.0, 790.0))));
+        let tall = window_size(app.shape, app.zoom).height;
+        assert!(tall <= 1000.0 && tall > 995.0, "{tall}");
     }
 
     #[test]
