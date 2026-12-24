@@ -4972,10 +4972,10 @@ impl App {
         };
         // Each has its place whether it is there or not: the search is the same
         // one, with its focus and cursor, as the window changes in size.
-        let slot = |tool: Option<Element<'_, Message>>| {
+        fn slot<'a>(tool: Option<Element<'a, Message>>) -> Element<'a, Message> {
             let gap = if tool.is_some() { TOOLBAR_GAP } else { 0.0 };
-            widget::container(tool.unwrap_or_else(|| widget::Space::new().into())).padding([0.0, gap, 0.0, 0.0])
-        };
+            widget::container(tool.unwrap_or_else(|| widget::Space::new().into())).padding([0.0, gap, 0.0, 0.0]).into()
+        }
         let tools = widget::row::with_capacity(3)
             .push(slot(views.map(Into::into)))
             .push(slot(fit.more.then(|| more.into())))
