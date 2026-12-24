@@ -978,7 +978,7 @@ impl App {
         // In the middle of the page's side of the bar, and not of what the
         // arrows and the window's buttons leave of it.
         let w = &t.window;
-        let before = frame::title_at(SIDEBAR_W + PAGE_PAD, 2.0 * NAV_BTN + NAV_GAP) - SIDEBAR_W;
+        let before = frame::title_at(2.0 * NAV_BTN + NAV_GAP) - SIDEBAR_W;
         let after = w.gap + Light::ALL.len() as f32 * w.button + w.pad_x;
         let clear = TITLE_CLEAR - w.gap;
         let title = widget::container(widgets::middle_of(title, 8.0, [before, after + clear])).padding([0.0, clear, 0.0, 0.0]).width(Length::Fill);
@@ -989,7 +989,7 @@ impl App {
             Bar::Zoom => Message::Lights(lights::Event::Press(Light::Zoom)),
         })
         .maximized(self.maximized)
-        .nav(nav, SIDEBAR_W + PAGE_PAD)
+        .nav(nav)
         .tabs(title);
         // What a page leaves over its first block is its own.
         let page = frame::page(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), true, &p);
@@ -1294,7 +1294,7 @@ impl App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.win),
             Message::SelectOpen(req) => {
                 let Some(parent) = self.win else {
                     return Task::none();
