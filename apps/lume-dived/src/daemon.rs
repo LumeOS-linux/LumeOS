@@ -4462,6 +4462,9 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (lumeos_apps::OWN_LOCK, "o Dive não muda as próprias configurações nem o que o mantém desligado"),
     (lumeos_apps::TOO_LONG, "nas Settings eu pergunto antes de escrever, e esse texto é comprido demais para mostrar inteiro"),
     (lumeos_apps::KEEPS_THE_TEXT, "não seleciono o texto inteiro do editor sem você pedir para trocar, apagar ou copiar tudo"),
+    // By how it begins: it is on two lines there, and a test reads only the first.
+    ("refused: after that click nobody knows whether the keyboard", "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
+    ("refused: Enter there would replace", "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
     (lumeos_apps::TRASH_ALONE, "a foto só é apagada num passo sozinho, e nada foi enviado"),
     (lumeos_apps::WALLPAPER, "o Dive não usa o menu do Viewer. Abra o menu ⋯ e clique em Set as Wallpaper"),
     (lumeos_apps::NO_MENU, "o Dive não usa os menus do Viewer"),
@@ -4938,11 +4941,13 @@ const RAN: &str = "all the actions of your last reply ran";
 /// The same for the model, in fixed words: no name, address or title goes back into its conversation.
 /// `in_doubt` when one of them may have happened: then nothing here says that it did not.
 fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
+    // These two are fixed as well, and say how to go on: the user's words for them do not.
+    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES].contains(&error) { error } else { in_plain_words(error) };
     let how = if in_doubt {
         let before = if ran { "the first actions of your last reply ran, and one after them is" } else { "an action of your last reply is" };
-        return format!("{before} {}. Nothing after it was tried. Why: {}", proof::MAY_HAVE_HAPPENED, in_plain_words(error));
+        return format!("{before} {}. Nothing after it was tried. Why: {}", proof::MAY_HAVE_HAPPENED, why);
     } else if ran { "only the first actions of your last reply ran, and the rest did NOT" } else { "the actions of your last reply did NOT run" };
-    format!("{how}. Why: {}", in_plain_words(error))
+    format!("{how}. Why: {why}")
 }
 
 /// Why the model's own process failed, in the user's words. What it wrote goes to the log.
@@ -18191,6 +18196,25 @@ sys.stdin.read()
         assert_eq!(run(vec![json!({ "type": "scroll" })]).await.fates, [], "turned down whole");
         shared.lock().await.wm_state.windows[0].app_id = "foot".into();
         assert_eq!(run(vec![json!({ "type": "click", "x": 7, "y": 7 })]).await.fates, [Fate::Refused]);
+    }
+
+    #[test]
+    fn the_model_reads_how_to_go_on_in_the_editor_and_the_user_reads_their_own_words() {
+        for (error, reads) in [
+            (lumeos_apps::WHICH_FIELD, "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
+            (lumeos_apps::REPLACES, "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
+        ] {
+            assert_eq!(in_plain_words(error), reads);
+            for (ran, in_doubt) in [(false, false), (true, false), (false, true), (true, true)] {
+                let told = outcome_of(error, ran, in_doubt);
+                assert!(told.ends_with(&format!("Why: {error}")) && !told.contains(reads), "{told}");
+            }
+            // Only the very same: what comes with it may be of a page.
+            let told = outcome_of(&format!("{error} «Conta»"), false, false);
+            assert!(told.ends_with(&format!("Why: {reads}")) && !told.contains("Conta"), "{told}");
+        }
+        let other = outcome_of(lumeos_apps::TRASH_ALONE, false, false);
+        assert!(other.ends_with(in_plain_words(lumeos_apps::TRASH_ALONE)), "{other}");
     }
 
     #[test]

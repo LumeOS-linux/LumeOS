@@ -370,7 +370,7 @@ fn selects_a_piece(op: &DiveInputOp) -> bool {
 
 /// Whether what is selected in a text could be gone after `op`. A key that nobody knows counts.
 fn writes_over(op: &DiveInputOp) -> bool {
-    const KEEP: [&str; 17] = ["a", "c", "s", "o", "f", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", ""];
+    const KEEP: [&str; 18] = ["a", "c", "s", "o", "f", "h", "w", "n", "t", "q", "l", "z", "y", "0", "plus", "minus", "equal", ""];
     match op {
         DiveInputOp::TypeText { text } => !text.is_empty(),
         _ if goes_up(op) => false,
@@ -1342,7 +1342,11 @@ mod tests {
     #[test]
     fn the_editor_does_not_write_after_a_press_of_the_same_batch() {
         let on = |ops: &[DiveInputOp]| judge(App::Editor, "notas.txt", "salva", ops);
-        for ops in [vec![press(LEFT, 1), text("x")], vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
+        // Told of a place that is neither the text nor a field, nobody knows where that would be written.
+        let clicks = [press(LEFT, 1), text("x")];
+        assert_eq!(on(&clicks), Say::Never(WHICH_FIELD));
+        assert_eq!(super::judge(App::Editor, "notas.txt", "salva", "o texto", &Typed::default(), &clicks), Say::Other);
+        for ops in [vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
             assert_eq!(on(&ops), Say::Other, "{ops:?}");
         }
         assert_eq!(on(&[keys("ctrl+End"), text("x"), keys("ctrl+s")]), Say::Go);
@@ -1632,7 +1636,7 @@ mod tests {
         }
         for (asked, goes) in [("cola aqui", true), ("", false), ("não cola nada", false)] {
             let said = judge(App::Editor, "notas.txt", asked, &[keys("ctrl+v")]);
-            assert!(if goes { said == Say::Go } else { asks(&said).contains("Ctrl+V") }, "{asked}: {said:?}");
+            assert!(if goes { said == Say::Go } else { asks(&said).contains("Ctrl+v") }, "{asked}: {said:?}");
         }
         for op in ["ctrl+End", "ctrl+Home", "ctrl+shift+Left"] {
             assert_eq!(judge(App::Editor, "notas.txt", "", &[keys(op), text("x")]), Say::Go, "{op}");
