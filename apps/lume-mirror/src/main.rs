@@ -693,7 +693,7 @@ impl App {
             }
             session::Event::StillLocked(Refusal::Wrong) => self.still_locked(Unlock::Wrong),
             session::Event::StillLocked(Refusal::NotAsked(front)) => {
-                log::warn!("not typed: in front on the phone is {front:?}");
+                log::warn!("not typed: the phone's lock is not in front");
                 self.front = front;
                 self.still_locked(Unlock::NotAsked)
             }

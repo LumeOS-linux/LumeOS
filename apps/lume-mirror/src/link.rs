@@ -179,7 +179,8 @@ pub enum Refusal {
     /// It was typed, and the phone is locked.
     Wrong,
     /// It was not typed: the phone did not ask for it, or not for what can be
-    /// typed. With the name of the window that was there instead, or none.
+    /// typed. With the name of the window that was there instead, or none: it
+    /// may be an app's, and is in no log.
     NotAsked(String),
 }
 
@@ -202,7 +203,7 @@ impl Video {
     }
 }
 
-/// Of a window there: it is shown and logged, so only what a name is made of.
+/// Of a window there: it is shown, so only what a name is made of.
 fn name(said: &[u8]) -> String {
     let of_a_name = |c: &char| c.is_ascii_alphanumeric() || " ._-/:$".contains(*c);
     String::from_utf8_lossy(said).chars().filter(of_a_name).take(200).collect()

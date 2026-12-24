@@ -720,7 +720,8 @@ public final class MirrorServer {
         /** What is in front is not the lock, or it is not locked anymore. */
         private static int refused() {
             if (!isLocked()) return 0;
-            System.err.println("lume-mirror-server: not unlocked: in front is " + front);
+            // It may be an app: its name is for the PC's screen, and in no log.
+            System.err.println("lume-mirror-server: not unlocked: the lock is not in front");
             if (!LOCKS.contains(front)) inTheWay = front.length() > 200 ? front.substring(0, 200) : front;
             return 2;
         }

@@ -178,7 +178,7 @@ impl Notice {
 }
 
 /// The end of a window's name, which says which it is: an app's begins with
-/// the app's. All of it is in the log.
+/// the app's.
 fn window(name: &str) -> String {
     let last = name.rsplit(['/', '.']).next().unwrap_or(name);
     short(last, 26)
