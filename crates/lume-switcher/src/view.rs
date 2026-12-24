@@ -317,7 +317,9 @@ impl Card<'_> {
         let skin = self.skin();
         let bg = skin.picture();
         let alpha = if e.minimized { 0.52 * dim_factor } else { dim_factor };
-        let mut layers: Vec<Element<'a, M>> = vec![host.picture(i, Picture { w, h, radius, icon_px, alpha, bg, line: skin.picture_line() })];
+        // The strip's far ends.
+        let faint = dim_factor <= 0.5;
+        let mut layers: Vec<Element<'a, M>> = vec![host.picture(i, Picture { w, h, radius, icon_px, alpha, bg, line: skin.picture_line(faint) })];
 
         if show_badges {
             let mut pills: Vec<Element<'a, M>> = vec![skin.over(Over::Place, e.ws_label.clone())];

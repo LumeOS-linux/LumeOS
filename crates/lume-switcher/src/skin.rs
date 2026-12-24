@@ -375,9 +375,12 @@ impl Skin {
         if self.drawn { self.look.control.fill } else { palette::over(self.look.card.bg, self.look.button, 0.85) }
     }
 
-    /// The line around the picture itself: today's has none.
-    pub fn picture_line(&self) -> Color {
-        if self.drawn { self.look.control.line } else { Color::TRANSPARENT }
+    /// The line around the picture itself: today's has none. Around a `faint`
+    /// one (the strip's far ends) it is twice as strong: there it is all that
+    /// is left of a window of the card's own colour.
+    pub fn picture_line(&self, faint: bool) -> Color {
+        let line = if self.drawn { self.look.control.line } else { Color::TRANSPARENT };
+        if faint { Color { a: (line.a * 2.0).min(1.0), ..line } } else { line }
     }
 
     /// The line around the list's preview.
@@ -530,14 +533,16 @@ mod tests {
             assert_eq!(s.min(Over::Min(At::List)), Color::from_rgba(0.75, 0.52, 0.12, 0.78));
             assert_eq!(s.action(true, true), (Face::plain(p.danger, p.danger, 1.0), p.fg_on_accent));
             assert!(s.bubbles());
-            assert_eq!(s.picture_line(), Color::TRANSPARENT);
+            assert_eq!((s.picture_line(false), s.picture_line(true)), (Color::TRANSPARENT, Color::TRANSPARENT));
         }
     }
 
     #[test]
     fn drawn_a_picture_has_the_line_of_a_control() {
         for s in skins("nevoa") {
-            assert_eq!(s.picture_line(), s.look.control.line);
+            let line = s.look.control.line;
+            assert_eq!(s.picture_line(false), line);
+            assert_eq!(s.picture_line(true), Color { a: (line.a * 2.0).min(1.0), ..line });
         }
     }
 
