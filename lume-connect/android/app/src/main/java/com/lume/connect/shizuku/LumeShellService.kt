@@ -13,6 +13,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import org.json.JSONArray
+import com.lume.connect.exec.ShellPipe
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -73,6 +74,21 @@ class LumeShellService : ILumeShellService.Stub() {
         } catch (e: Throwable) {
             "ERROR: ${e.message}"
         }
+    }
+
+    override fun execPiped(command: String, timeoutMs: Long): ParcelFileDescriptor? = try {
+        val (read, write) = ParcelFileDescriptor.createPipe().let { it[0] to it[1] }
+        try {
+            ShellPipe.start(command, timeoutMs, ParcelFileDescriptor.AutoCloseOutputStream(write))
+            read
+        } catch (e: Throwable) {
+            read.close()
+            write.close()
+            throw e
+        }
+    } catch (e: Throwable) {
+        Log.w("LumeShellService", "no command: ${e.javaClass.simpleName}")
+        null
     }
 
     override fun openHid(): ParcelFileDescriptor? = try {

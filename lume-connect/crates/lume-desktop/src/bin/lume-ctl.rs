@@ -270,7 +270,13 @@ async fn main() {
         },
     };
 
-    let sealed_only = matches!(req, LocalRequest::Exec { require_key: true, .. });
+    let sealed_only = matches!(
+        req,
+        LocalRequest::Exec {
+            require_key: true,
+            ..
+        }
+    );
     match send_local_request(&sock, &req).await {
         Ok(resp) => {
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());

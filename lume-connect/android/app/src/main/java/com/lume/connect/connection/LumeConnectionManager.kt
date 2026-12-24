@@ -5,12 +5,16 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.lume.connect.sidecar.SidecarTargets
 import com.lume.connect.LumeApp
+import com.lume.connect.exec.SealedExec
+import com.lume.connect.exec.SealedRequests
+import com.lume.connect.pair.PairFormat
 import com.lume.connect.pair.PairProvider
 import com.lume.connect.pair.PairRecord
 import com.lume.connect.pair.Standing
@@ -111,6 +115,19 @@ class LumeConnectionManager(
     private var activeSocket: WebSocket? = null
 
     private var loopJob: Job? = null
+
+    /** What the computer asks with the pair's key: the only commands taken once there is one. */
+    private val sealedExec = SealedExec.of { shizuku.ensureBound() }
+    private val sealed = SealedRequests(
+        me = { settings.load().deviceId },
+        key = { PairRecord.of(context).forUse(PairFormat.Use.EXEC) },
+        clock = SystemClock::elapsedRealtime,
+        send = { to, payload ->
+            sendRaw(JSONObject().put("t", "bus").put("to", to).put("topic", SealedRequests.TOPIC).put("payload", payload).toString())
+        },
+        run = sealedExec::run,
+    )
+
     private val pendingHeadset = ConcurrentHashMap<String, CompletableDeferred<String>>()
 
     private val clipboardCallback = object : ILumeClipboardCallback.Stub() {
@@ -227,6 +244,7 @@ class LumeConnectionManager(
     }
 
     fun publishBus(targetDevice: String?, topic: String, payloadJson: String): Boolean {
+        if (topic == SealedRequests.TOPIC) return false
         val payloadObj = runCatching { JSONObject(payloadJson) }.getOrNull()
         val msg = JSONObject()
             .put("t", "bus")
@@ -409,6 +427,11 @@ class LumeConnectionManager(
             "bus" -> {
                 val from = m.optString("from", "")
                 val topic = m.optString("topic", "")
+                // Of nobody else: it does not reach the satellite apps.
+                if (topic == SealedRequests.TOPIC) {
+                    m.optJSONObject("payload")?.let { sealed.hear(from, if (transport == "vps") "relay" else "direct", it) }
+                    return false
+                }
                 val payload = m.opt("payload")?.toString().orEmpty()
                 if (topic == SidecarHosts.TOPIC) {
                     // Where the desktop's Sidecar listens (F49): no address to type for Wi-Fi.

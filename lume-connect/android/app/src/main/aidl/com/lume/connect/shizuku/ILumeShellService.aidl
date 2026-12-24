@@ -26,4 +26,7 @@ interface ILumeShellService {
     // Universal Control: a `hid -` (AOSP) of this uid, which may open /dev/uhid. What is written
     // to the pipe is its input; its device lives until the pipe closes.
     ParcelFileDescriptor openHid() = 11;
+
+    // A command with an end to its time; its output and how it ended, through a pipe (ShellPipe).
+    ParcelFileDescriptor execPiped(String command, long timeoutMs) = 12;
 }
