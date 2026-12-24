@@ -27,6 +27,7 @@ use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
 use crate::times::{self, Part, Spent};
+use crate::volta::{Did, Volta};
 use crate::{doing, keyper, refusal, sistema, trace};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
@@ -400,6 +401,8 @@ struct Hands {
     since: Option<Instant>,
     /// Over all that is held. Dropped with this, as a stop does, it closes the connection.
     leash: Option<Leash>,
+    /// The clicks that led somewhere wrong.
+    volta: Volta,
 }
 
 impl Hands {
@@ -521,6 +524,8 @@ impl Hands {
     }
 
     async fn click(&mut self, shared: &Arc<Mutex<SharedState>>, at: (f64, f64), button: DiveMouseButton, count: u8) -> Result<(), String> {
+        refresh_windows(shared).await;
+        self.volta.click(&shared.lock().await.wm_state, at, button)?;
         send(shared, vec![DiveInputOp::PointerClick { x: Some(at.0), y: Some(at.1), button, count }], Some(at)).await?;
         self.at = Some(at);
         Ok(())
@@ -703,6 +708,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         };
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
+        hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
 
         doing::waits(shared, doing::FOR_THE_MODEL).await;
@@ -1008,6 +1014,16 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         let found = scene.into_iter().flat_map(listed).find(|e| i64::from(e.id) == item);
         found.map(|e| e.rect.center()).ok_or_else(|| format!("#{item} is not in the list of this turn"))
     };
+    // A click is told by itself, in `Hands::click`.
+    hands.volta.does(match act {
+        Act::Press { keys } => Did::keys(keys),
+        Act::Type { text, .. } | Act::TypeItem { text, .. } => Did::text(text),
+        Act::Scroll { .. } => Did::Scroll,
+        Act::Drag { .. } | Act::Path { .. } | Act::HoldMouse { .. } => Did::Work,
+        Act::Sys { name, .. } => Did::system(name),
+        Act::Open { .. } => Did::Leads,
+        _ => Did::Nothing,
+    });
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,

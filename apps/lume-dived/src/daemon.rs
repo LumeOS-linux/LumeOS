@@ -9338,7 +9338,7 @@ pub(crate) mod tests {
     /// The sockets of compositors whose screen is locked: no turn begins there.
     static LOCKED_SCREENS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-    fn after_inputs(socket: &Path, count: usize, state: WmState) {
+    pub(crate) fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
 

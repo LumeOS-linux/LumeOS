@@ -50,6 +50,7 @@ mod trace;
 mod tray;
 mod usage;
 mod voice;
+mod volta;
 mod which_file;
 mod worker_pool;
 
