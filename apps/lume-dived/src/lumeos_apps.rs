@@ -214,25 +214,34 @@ enum Keyboard {
     Search,
     /// The same, where Enter changes the text.
     Replace,
-    /// The Dive clicked on something else.
+    /// The same, where Enter goes to the text: the number of a line, or a file of the recent ones.
+    Leads,
+    /// On the × of a tab: in the text of the next one, or nowhere while the editor asks about what is not saved.
+    Closed,
+    /// The Dive clicked on something that leaves it nowhere, or nobody knows where.
     Unsure,
 }
 
 impl Keyboard {
     fn after(self, op: &DiveInputOp, said: &str) -> Self {
         match op {
-            DiveInputOp::PointerClick { button: DiveMouseButton::Left, count, .. } => match search_field(said) {
+            DiveInputOp::PointerClick { button: DiveMouseButton::Left, count, .. } => match (after_button(said), search_field(said)) {
+                (Some(to), _) => to,
                 // A double click selects a word, in whichever of the two it is.
-                Some(_) if *count > 1 && is_in_the_text(said) => Self::Unsure,
-                Some(field) => field,
-                None if is_in_the_text(said) || is_the_page(said) => Self::Text,
-                None => Self::Unsure,
+                (None, Some(_)) if *count > 1 && is_in_the_text(said) => Self::Unsure,
+                // The button that opens the search also closes it.
+                (None, Some(_)) if self.in_a_field() && has_word(said, &BUTTON) => Self::Unsure,
+                (None, Some(field)) => field,
+                (None, None) if is_in_the_text(said) || is_the_page(said) => Self::Text,
+                _ => Self::Unsure,
             },
             DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Self::Text,
             DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => match Combo::of(op) {
-                Some(c) if c.ctrl("f") || c.ctrl("i") => Self::Search,
+                Some(c) if c.ctrl("f") => Self::Search,
+                Some(c) if c.ctrl("i") => Self::Leads,
                 Some(c) if c.ctrl("h") => Self::Replace,
                 Some(c) if c.plain() && c.key == "Escape" => Self::Text,
+                Some(c) if c.plain() && matches!(c.key, "Return" | "KP_Enter") && self == Self::Leads => Self::Text,
                 // To the other field.
                 Some(c) if c.plain() && c.key == "Tab" && self == Self::Search => Self::Replace,
                 Some(c) if c.plain() || c.goes_in_text() || ["a", "c", "g", "v", "x", "z", "y"].iter().any(|key| c.ctrl(key)) => self,
@@ -242,27 +251,68 @@ impl Keyboard {
             _ => self,
         }
     }
+
+    fn in_a_field(self) -> bool {
+        matches!(self, Self::Search | Self::Replace | Self::Leads)
+    }
+
+    /// Whether a text that is typed goes in the document, over what is selected there.
+    fn in_text(self) -> bool {
+        matches!(self, Self::Text | Self::Closed)
+    }
 }
 
-/// The field of the editor that the model says it clicks in: to search, to replace, or for the number of a line.
+const BUTTON: [&str; 6] = ["botao", "button", "icone", "icon", "lupa", "magnifier"];
+
+fn has_word(said: &str, list: &[&str]) -> bool {
+    low(said).split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word))
+}
+
+/// Where a press on a button of the editor leaves the keyboard, by the code of `lume-edit`: these give it to the
+/// text, with whatever was selected there. The one that saves, those of the search and those that open something
+/// do not, and are not told of here.
+fn after_button(said: &str) -> Option<Keyboard> {
+    const FILL: [&str; 22] = [
+        "o", "a", "os", "as", "um", "uma", "de", "da", "do", "no", "na", "the", "of", "in", "to", "botao", "button", "icone", "icon", "item", "opcao", "option",
+    ];
+    const BACK: [&str; 41] = [
+        "novo", "nova", "new", "novo arquivo", "new file", "novo documento", "new document", "novo texto", "nova nota", "done", "concluir", "concluido", "pronto", "cancel",
+        "cancelar", "ok", "reload", "recarregar", "ignore", "ignorar", "save anyway", "salvar mesmo assim", "discard", "descartar", "nao salvar", "don t save", "dont save",
+        "discard copy", "open copy", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "copy", "copiar", "paste", "colar", "select all", "selecionar tudo",
+    ];
+    let plain = low(said);
+    let closes = has_word(said, &["fechar", "fecha", "close", "x"]) || plain.contains('\u{d7}');
+    if has_word(said, &["aba", "tab", "guia"]) {
+        return Some(if closes { Keyboard::Closed } else { Keyboard::Text });
+    }
+    let mut words: Vec<&str> = Vec::new();
+    // The step may give the same name twice.
+    for word in plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !FILL.contains(w)) {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    // A file of the sidebar or of the recent ones opens, or is there already.
+    let file = !closes && crate::named::has_known_end(said) && !has_word(said, &["titulo", "title"]);
+    (file || BACK.contains(&words.join(" ").as_str())).then_some(Keyboard::Text)
+}
+
+/// The field of the editor that the model says it clicks in.
 fn search_field(said: &str) -> Option<Keyboard> {
-    let words = low(said);
-    let has = |list: &[&str]| words.split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word));
+    let has = |list: &[&str]| has_word(said, list);
+    let searches = has(&["busca", "buscar", "procura", "procurar", "pesquisa", "pesquisar", "localizar", "encontrar", "search", "find", "lupa", "magnifier"]);
     if has(&["replace", "replacement", "substituir", "substitui", "substituicao", "trocar", "troca"]) {
         Some(Keyboard::Replace)
-    } else if has(&["busca", "buscar", "procura", "procurar", "pesquisa", "pesquisar", "localizar", "encontrar", "search", "find"])
-        || has(&["go", "ir", "numero", "number"]) && has(&["linha", "line"])
-    {
-        Some(Keyboard::Search)
+    } else if searches && has(&["documents", "documentos", "recent", "recents", "recentes"]) || has(&["go", "ir", "numero", "number"]) && has(&["linha", "line"]) {
+        Some(Keyboard::Leads)
     } else {
-        None
+        searches.then_some(Keyboard::Search)
     }
 }
 
 /// Whether the model calls what it clicks on the page of the editor, where the text is.
 fn is_the_page(said: &str) -> bool {
-    let words = low(said);
-    let has = |list: &[&str]| words.split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word));
+    let has = |list: &[&str]| has_word(said, list);
     has(&["editor", "edicao", "editing", "area", "corpo", "body", "conteudo", "content", "pagina", "page", "nota", "note", "folha", "cursor"])
         && !has(&["botao", "button", "icone", "icon", "menu", "aba", "tab", "titulo", "title", "barra", "bar", "lateral", "sidebar", "fechar", "close", "sair", "quit", "x", "ok"])
 }
@@ -354,7 +404,7 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
     let mut keyboard = before.keyboard();
     let mut kept = Vec::with_capacity(ops.len() + 1);
     for op in ops {
-        let lets_go = if keyboard != Keyboard::Text {
+        let lets_go = if !keyboard.in_text() {
             false
         } else if writes_over(&op) {
             selected == Selected::Unknown || !changes && selected != Selected::Nothing
@@ -367,11 +417,18 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
             kept.push(escape);
         }
         // What a key does in a field says nothing of the text, which keeps what is selected there.
-        selected = if keyboard == Keyboard::Text { selected.after(&op) } else { Selected::Unknown };
+        let was = keyboard;
         keyboard = keyboard.after(&op, &before.said);
+        // Nor does a click on a button, which may bring another text.
+        selected = if was.in_text() && !clicks_beside(&op, &before.said) { selected.after(&op) } else { Selected::Unknown };
         kept.push(op);
     }
     kept
+}
+
+/// Whether `op` clicks somewhere else than in the text, where a second click selects a word.
+fn clicks_beside(op: &DiveInputOp, said: &str) -> bool {
+    matches!(op, DiveInputOp::PointerClick { .. }) && !said.trim().is_empty() && !is_in_the_text(said) && !is_the_page(said)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,7 +518,7 @@ impl Typed {
         let at = |from: Keyboard, ops: &[DiveInputOp]| ops.iter().fold(from, |at, op| at.after(op, &self.said));
         let from = self.keyboard();
         // Nothing that began or ended in a field is a piece of the text.
-        let in_text = (0..=ops.len()).all(|n| at(from, &ops[..n]) == Keyboard::Text);
+        let in_text = (0..=ops.len()).all(|n| at(from, &ops[..n]).in_text()) && !ops.iter().any(|op| clicks_beside(op, &self.said));
         let to = at(from, ops);
         self.piece = self.piece_after(&front.title, ops, task).filter(|_| in_text);
         self.keyboard = Some((task, to));
@@ -552,6 +609,8 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
             let enters = presses || matches!(op, DiveInputOp::TypeText { text } if text.contains(['\n', '\r']));
             match keyboard {
                 Keyboard::Unsure if writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
+                // The editor asks whether to save, over the text.
+                Keyboard::Closed if asks && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
                 Keyboard::Replace if enters && !answers && !orders(asked, &CHANGES) => return Say::Never(REPLACES),
                 _ => keyboard = keyboard.after(op, said),
             }
@@ -866,9 +925,7 @@ pub(crate) fn throws_away(front: &WmWindow, ops: &[DiveInputOp], said: &str) -> 
 
 /// Whether the model says that it clicks on what quits the editor. "Quit Now" loses what no draft could keep, in any tab.
 fn quits(said: &str) -> bool {
-    let words = low(said);
-    let has = |list: &[&str]| words.split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word));
-    has(&["quit", "sair", "saia", "encerrar", "exit"])
+    has_word(said, &["quit", "sair", "saia", "encerrar", "exit"])
 }
 
 /// Whether the model says that it clicks in the text itself, and not on a button.
@@ -877,6 +934,8 @@ fn is_in_the_text(said: &str) -> bool {
     let has = |list: &[&str]| words.split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word));
     has(&["texto", "text", "linha", "line", "documento", "document", "paragrafo", "paragraph", "palavra", "word"])
         && !has(&["botao", "button", "icone", "icon", "menu", "aba", "tab", "fechar", "close", "x", "ok", "esquerda", "direita", "left", "right"])
+        // Of its menu: "Wrap Text", "Show Line Numbers", "Highlight Current Line".
+        && !has(&["wrap", "show", "numbers", "highlight"])
 }
 
 /// The editor shows the name of the file and not its folder. It writes only on a save. Closing a tab that is not saved
@@ -1465,6 +1524,14 @@ mod tests {
         for (key, out) in [("ctrl+f", "ctrl+f 'oi"), ("ctrl+h", "ctrl+h 'oi")] {
             assert_eq!(run(ASKED, &[("", &[keys(key)]), ("", &[oi()])]).unwrap(), out);
         }
+        // Enter there goes to the text.
+        for begins in [("o campo Go to Line", [click()]), ("Search documents", [click()]), ("", [keys("ctrl+i")])] {
+            let out = run(ASKED, &[(begins.0, &begins.1), ("", &[text("12")]), ("", &[keys("Return")]), ("", &[oi()])]).unwrap();
+            assert!(out.ends_with(" '12 Return - 'oi"), "{}: {out}", begins.0);
+        }
+        // The button of the search closes the one that is open.
+        assert_eq!(run(ASKED, &[("o botão de busca", &[click()]), ("", &[oi()])]).unwrap(), "click 'oi");
+        assert_eq!(run(ASKED, &[("", &[keys("ctrl+f")]), ("o botão de busca", &[click()]), ("", &[oi()])]), Err(WHICH_FIELD));
         // More of the same in the field, and the next match.
         assert_eq!(run(ASKED, &[("Find", &[click()]), ("", &[oi()]), ("", &[keys("BackSpace")]), ("", &[keys("Return")])]).unwrap(), "click 'oi BackSpace Return");
         // Back in the text, what was found may be selected there.
@@ -1475,16 +1542,34 @@ mod tests {
             assert_eq!(run("escreve oi", &[(page, &[click()]), ("", &[oi()])]).unwrap(), "click - 'oi", "{page}");
         }
         // Of any other place nobody knows, and nothing goes out over what may be selected.
-        for place in ["", "Done", "o × da aba", "um botão no texto", "notas.txt", "Aa", "Cancel", "a barra do editor"] {
+        for place in [
+            "", "um botão no texto", "Aa", "a barra do editor", "Save", "Salvar", "o botão Salvar", "Open", "Abrir", "More", "⋯", "Sidebar", "Next", "Previous", "All", "Fechar", "o título notas.txt",
+            "Wrap Text", "Show Line Numbers", "Save As…", "Minimizar",
+        ] {
             for write in [oi(), keys("Delete"), keys("ctrl+v"), keys("Return")] {
                 assert_eq!(run("escreve oi", &[(place, &[click()]), ("", std::slice::from_ref(&write))]), Err(WHICH_FIELD), "{place}: {write:?}");
             }
             assert_eq!(run("escreve oi", &[(place, &[click(), oi()])]), Err(WHICH_FIELD), "{place}: in one batch");
             assert_eq!(run("escreve oi", &[(place, &[click()]), ("o texto", &[click()]), ("", &[oi()])]).unwrap(), "click click - 'oi", "{place}: then in the text");
         }
+        // These give the keyboard back to the text, by the code of the editor, with what was selected there.
+        for place in [
+            "Novo", "o botão Novo", "New Tab", "New Tab New Tab", "Nova aba", "a aba notas.txt", "outro.txt", "o × da aba", "fechar a aba", "Done", "Cancel", "OK", "Reload", "Ignorar",
+            "Discard Copy", "Desfazer", "Select All",
+        ] {
+            assert_eq!(run("clica em Novo e escreve oi", &[(place, &[click()]), ("", &[oi()])]).unwrap(), "click - 'oi", "{place}");
+            assert_eq!(run("apaga a letra", &[(place, &[click()]), ("", &[keys("Delete")])]).unwrap(), "click - Delete", "{place}");
+        }
+        // The × of a text that is not saved asks, and nothing is typed under the question.
+        let asking = |said: &str| Typed { leaves: Some("\u{2022} a.txt".into()), keyboard: Some((7, Keyboard::Text.after(&click(), said))), ..Typed::default() };
+        let types = |said: &str, op: DiveInputOp| super::judge(App::Editor, "\u{2022} a.txt", "fecha a aba", "", &asking(said), &[op]);
+        assert_eq!(types("o × da aba", oi()), Say::Never(WHICH_FIELD));
+        assert!(matches!(types("o × da aba", keys("Return")), Say::Ask(_)));
+        assert_eq!(types("Cancel", oi()), Say::Go);
         assert_eq!(run("escreve oi", &[("campo de texto da busca", &[press(LEFT, 2)]), ("", &[oi()])]), Err(WHICH_FIELD));
         // Enter there replaces.
-        let replaces = [("Replace", &[click()][..]), ("", &[oi()]), ("", &[keys("Return")])];
+        let (on, word, enter) = ([click()], [oi()], [keys("Return")]);
+        let replaces: [(&str, &[DiveInputOp]); 3] = [("Replace", &on), ("", &word), ("", &enter)];
         assert_eq!(run(ASKED, &replaces), Err(REPLACES));
         assert_eq!(run("substitui olá por oi", &replaces).unwrap(), "click 'oi Return");
         assert_eq!(run(ASKED, &[("Replace", &[click()]), ("", &[text("oi\n")])]), Err(REPLACES));
@@ -1492,7 +1577,7 @@ mod tests {
         let front = WmWindow { id: "1".into(), title: NOTES.into(), ..WmWindow::default() };
         let clicked = Typed { window: "1".into(), ..Typed::default() }.pointing_at("Find").in_the_editor(&front, &[click()], 7);
         assert_eq!((clicked.clone().during(7).keyboard(), clicked.during(8).keyboard()), (Keyboard::Search, Keyboard::Text));
-        for place in ["Find", "Done", "o texto"] {
+        for place in ["Find", "Done", "Save", "o texto"] {
             assert_eq!(run(ASKED, &[(place, &[click()]), ("", &[keys("ctrl+a"), oi()])]), Err(KEEPS_THE_TEXT), "{place}");
         }
         assert_eq!(run("apaga tudo e escreve oi", &[("o texto", &[click()]), ("", &[keys("ctrl+a"), oi()])]).unwrap(), "click ctrl+a 'oi");
