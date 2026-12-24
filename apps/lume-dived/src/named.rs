@@ -816,21 +816,24 @@ pub(crate) enum Reads {
 
 /// Looks at `path` as the editor does when it opens it: a file, of any size, that the user may read and that is UTF-8 to the
 /// end. For one that is not the editor shows a notice, and stays on the text that it had in front. Nothing of what it says is
-/// kept or told. It may still change before the editor reads it.
-pub(crate) async fn editor_reads(path: &str) -> Reads {
+/// kept or told. It may still change before the editor reads it. Also the name of the file that a link leads to, which is the one
+/// that the editor shows.
+pub(crate) async fn editor_reads(path: &str) -> (Reads, Option<String>) {
     let path = PathBuf::from(path);
     let look = move || {
         let until = Instant::now() + PATIENCE;
-        timed(until, move |seen| {
+        timed::<(Reads, Option<String>)>(until, move |seen| {
             if path.is_absolute() && enter(&path) {
+                let name = fs::canonicalize(&path).ok().and_then(|real| real.file_name().map(|name| name.to_string_lossy().into_owned()));
+                seen.lock().unwrap_or_else(|e| e.into_inner()).1 = name;
                 let reads = is_text(&path, until);
-                *seen.lock().unwrap_or_else(|e| e.into_inner()) = reads;
+                seen.lock().unwrap_or_else(|e| e.into_inner()).0 = reads;
             }
         })
     };
-    let reads = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+    let (reads, name) = tokio::task::spawn_blocking(look).await.unwrap_or_default();
     trace::emit("named.editor_reads", json!({ "reads": match reads { Reads::Unsure => "unsure", Reads::Yes => "yes", Reads::No(_) => "no" } }));
-    reads
+    (reads, name)
 }
 
 /// A piece at a time, so that a large one takes no memory and ends in time.
@@ -2013,7 +2016,8 @@ mod tests {
             assert!(matches!(is_text(path, late), Reads::No(why) if why.contains("arquivo comum")), "{path:?}");
         }
         assert!(matches!(is_text(&home.0.join("Documents/nada.txt"), late), Reads::No(why) if why.contains("não está mais lá")));
-        assert_eq!(editor_reads("dados.csv").await, Reads::Unsure, "nobody knows from which folder");
+        assert_eq!(editor_reads("dados.csv").await, (Reads::Unsure, None), "nobody knows from which folder");
+        assert_eq!(editor_reads(home.0.join("Documents/link.csv").to_str().unwrap()).await, (Reads::Yes, Some("plain.csv".into())), "the editor shows the name of the file");
 
         // One that may not be read is there, and the user is told so. For root there is none.
         let shut = home.put("Documents/shut.csv", b"x", 1);

@@ -3283,12 +3283,15 @@ pub(crate) async fn launch(
     }
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
-    let in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
+    let mut in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
     // Before anything opens: the editor would stay on the text of before, where what comes next would go.
     let reads = match args.last().filter(|_| in_the_editor.is_some()) {
         Some(file) => match crate::named::editor_reads(file).await {
-            Reads::No(why) => return Err(crate::named::not_read(file, why)),
-            reads => reads,
+            (Reads::No(why), _) => return Err(crate::named::not_read(file, why)),
+            (reads, name) => {
+                in_the_editor.iter_mut().for_each(|names| names.extend(name.clone()));
+                reads
+            }
         },
         None => Reads::Unsure,
     };

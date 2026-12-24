@@ -305,14 +305,14 @@ const SIDEBAR: [&str; 9] = [
     "sidebar", "toggle sidebar", "show sidebar", "hide sidebar", "barra lateral", "lateral", "mostrar barra lateral", "esconder barra lateral", "abrir barra lateral",
 ];
 /// These give the keyboard to the text.
-const BACK: [&str; 41] = [
-    "novo", "nova", "new", "novo arquivo", "new file", "novo documento", "new document", "novo texto", "nova nota", "done", "concluir", "concluido", "pronto", "cancel",
+const BACK: [&str; 45] = [
+    "arquivo novo", "documento novo", "texto novo", "nota nova", "novo", "nova", "new", "novo arquivo", "new file", "novo documento", "new document", "novo texto", "nova nota", "done", "concluir", "concluido", "pronto", "cancel",
     "cancelar", "ok", "reload", "recarregar", "ignore", "ignorar", "save anyway", "salvar mesmo assim", "discard", "descartar", "nao salvar", "don t save", "dont save",
     "discard copy", "open copy", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "copy", "copiar", "paste", "colar", "select all", "selecionar tudo",
 ];
 /// And these do not, or the Dive does not know: the rest of what the editor has, and of the window that chooses a file.
-const OTHERS: [&str; 78] = [
-    "save", "salvar", "open", "abrir", "abrir copia", "open recent", "abrir recente", "abrir recentes", "browse", "browse files", "procurar arquivos", "new tab", "nova aba", "save as", "salvar como", "more", "more options",
+const OTHERS: [&str; 79] = [
+    "aba nova", "save", "salvar", "open", "abrir", "abrir copia", "open recent", "abrir recente", "abrir recentes", "browse", "browse files", "procurar arquivos", "new tab", "nova aba", "save as", "salvar como", "more", "more options",
     "mais", "mais opcoes", "opcoes", "options", "menu", "aa", "match case", "case sensitive", "diferenciar maiusculas", "maiusculas", "regex", "expressao regular", "next", "proximo", "proxima", "previous",
     "anterior", "all", "todos", "zoom", "zoom in", "zoom out", "reset zoom", "aumentar zoom", "diminuir zoom", "aumentar", "diminuir", "plus", "minus", "wrap text", "quebrar texto", "quebra linha",
     "show line numbers", "line numbers", "mostrar numeros linha", "numeros linha", "highlight current line", "destacar linha atual", "minimize", "minimizar", "maximize", "maximizar", "restaurar", "restore",
@@ -478,6 +478,8 @@ struct Opens {
     settles: bool,
     /// The last click of the Dive there was the one on that file.
     clicked: bool,
+    /// What was in front then.
+    was: String,
     /// Nobody said that it is a file: neither the user, nor its ending, nor the word itself. A click in the text ends the wait.
     unsure: bool,
 }
@@ -499,7 +501,8 @@ enum Awaited {
 const FILE_OPENS: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const PROGRAM_OPENS: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The names that the editor may show when `bin` opens with `args`, if that opens the editor: none when it gets no file.
+/// The name of the file that `bin` opens in the editor with `args`, if that opens the editor: none when it gets no file. Where it
+/// is a link the editor shows another one, see `named::editor_reads`.
 pub(crate) fn opened_in_the_editor(bin: &str, args: &[String]) -> Option<Vec<String>> {
     let is_editor = |path: &str| matches!(low(path).rsplit('/').next(), Some("lume-edit" | "org.lumeos.edit.desktop"));
     let file = match args {
@@ -507,9 +510,8 @@ pub(crate) fn opened_in_the_editor(bin: &str, args: &[String]) -> Option<Vec<Str
         _ if is_editor(bin) => args.last(),
         _ => return None,
     };
-    let Some(path) = file.map(std::path::Path::new) else { return Some(Vec::new()) };
-    let name = |path: &std::path::Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
-    Some([name(path), std::fs::canonicalize(path).ok().as_deref().and_then(name)].into_iter().flatten().collect())
+    let name = file.and_then(|path| std::path::Path::new(path).file_name());
+    Some(name.map(|name| name.to_string_lossy().into_owned()).into_iter().collect())
 }
 
 /// Whether the last of `ops` presses where the sidebar of the editor has its files, when it is open: that is not known.
@@ -537,7 +539,8 @@ impl Opens {
     fn is_there(&self, title: &str) -> bool {
         let title = name_of(title);
         match &self.what {
-            Awaited::Said(said) => says_the_file(said, title),
+            // A list may show it without its ending, or cut. Then only one that was not in front before can be it.
+            Awaited::Said(said) => says_the_file(said, title) || title != self.was && says_a_part_of(said, title),
             Awaited::Named(names) => names.iter().any(|name| low(name) == low(title)),
             Awaited::Other(was) => title != was,
             Awaited::Maybe => true,
@@ -617,7 +620,7 @@ fn is_a_file_of_the_request(asked: &str, said: &str) -> bool {
 fn says_a_file(said: &str) -> bool {
     let around = around_files(said);
     let words = words_of_button(said);
-    let called = words.len() > 1 && words[0] == "arquivo";
+    let called = words.len() > 1 && words[0] == "arquivo" && words[1..] != ["novo"];
     !closes(&around) && !said.contains('\u{d7}') && !has_word(&around, &["titulo", "title"]) && (files_in(said).next().is_some() || called)
 }
 
@@ -653,6 +656,19 @@ fn says_the_file(said: &str, name: &str) -> bool {
     found && (means_the_text(&said) || words_of_button(&around).iter().all(|word| AROUND.contains(&word.as_str())))
 }
 
+/// Whether `said` has the name of the file without its ending, or the beginning of it as a list cuts it: "relatorio-de-ve…".
+fn says_a_part_of(said: &str, name: &str) -> bool {
+    if files_in(said).next().is_some() {
+        return false;
+    }
+    if let Some((begins, _)) = said.split_once('\u{2026}').or_else(|| said.split_once("...")) {
+        let (begins, name) = (low(begins), low(name));
+        let mut from = begins.char_indices().filter(|(at, _)| *at == 0 || begins[..*at].ends_with(|c: char| !c.is_alphanumeric())).map(|(at, _)| &begins[at..]);
+        return from.any(|begins| begins.chars().count() >= 4 && name.starts_with(begins));
+    }
+    name.rsplit_once('.').is_some_and(|(stem, _)| says_the_file(said, stem))
+}
+
 /// Whether `op` saves the text in front.
 fn writes_the_file(op: &DiveInputOp, said: &str) -> bool {
     match op {
@@ -671,7 +687,11 @@ fn touches(op: &DiveInputOp, said: &str) -> bool {
     const WITH_CTRL: [&str; 16] = ["a", "c", "f", "g", "h", "i", "l", "n", "o", "t", "0", "plus", "minus", "equal", "Page_Up", "Page_Down"];
     match op {
         DiveInputOp::TypeText { text } => !text.is_empty(),
-        DiveInputOp::PointerClick { .. } => !says_a_file(said) && (has_word(said, &PRESSED) || said.contains('\u{d7}')),
+        // "All" is the button that replaces every match.
+        DiveInputOp::PointerClick { .. } => {
+            let all = matches!(words_of_button(said).as_slice(), [all] if ["all", "todos", "todas"].contains(&all.as_str()));
+            !says_a_file(said) && (all || has_word(said, &PRESSED) || said.contains('\u{d7}'))
+        }
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => Combo::of(op).is_none_or(|c| {
             let moves = c.moves() && c.key != "Tab" || c.goes_in_text() || c.key.is_empty() || c.plain() && c.key.len() > 1 && c.key.starts_with('F');
             let goes = c.ctrl && !c.alt && !c.superkey && (WITH_CTRL.contains(&c.key) || c.key == "Tab") || c.brings_the_tab_of_a_number();
@@ -896,13 +916,13 @@ impl Typed {
                     return (!(means_the_text(said) && says_the_file(said, was))).then(|| Awaited::Said(said.clone()));
                 }
                 if is_a_tab_beside(said) {
-                    return (!waits).then(|| Awaited::Other(was.into()));
+                    return (!waits && was != "Untitled").then(|| Awaited::Other(was.into()));
                 }
                 match words_of_button(said).join(" ").as_str() {
                     "open copy" | "abrir copia" => Some(Awaited::Named(vec!["Untitled".into()])),
                     "browse files" | "browse" | "procurar arquivos" => Some(Awaited::Other(was.into())),
                     "open" | "abrir" | "open recent" | "abrir recente" | "abrir recentes" if !waits => Some(Awaited::Maybe),
-                    "novo" | "nova" | "new" | "new tab" | "nova aba" | "new file" | "novo arquivo" => new(),
+                    "novo" | "nova" | "new" | "new tab" | "nova aba" | "aba nova" | "new file" | "novo arquivo" | "arquivo novo" | "novo documento" | "documento novo" | "novo texto" | "texto novo" | "nova nota" | "nota nova" => new(),
                     _ if after_button(said) == Some(Keyboard::NewTab) => new(),
                     _ => None,
                 }
@@ -911,12 +931,12 @@ impl Typed {
                 let combo = Combo::of(op)?;
                 let reopens = combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "t";
                 let picks = at == Keyboard::Recent && combo.plain() && matches!(combo.key, "Return" | "KP_Enter");
-                // On the last tab, and with only one, these go nowhere.
+                // On the last tab, and with only one, these go nowhere. Two tabs with no file have the same title.
                 let beside = combo.brings_a_tab() && !combo.ctrl("t") || combo.ctrl("Page_Down") || combo.brings_the_tab_of_a_number();
                 if combo.ctrl("t") {
                     new()
                 } else {
-                    (combo.ctrl("o") || reopens || picks || beside && !waits).then(|| Awaited::Other(was.into()))
+                    (combo.ctrl("o") || reopens || picks || beside && !waits && was != "Untitled").then(|| Awaited::Other(was.into()))
                 }
             }
             _ => None,
@@ -967,11 +987,12 @@ impl Typed {
     /// at, and the editor does open it.
     pub(crate) fn opening(mut self, task: u64, names: Vec<String>, there: &[&str], reads: bool) -> Self {
         let new = names.is_empty();
-        if new && there.is_empty() {
+        // What the editor had before may come back with it. After a file that did not come, only a new text is no surprise.
+        if new && there.is_empty() && self.opens.is_none() {
             return self;
         }
         let what = Awaited::Named(if new { vec!["Untitled".into()] } else { names });
-        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false, clicked: false, unsure: false };
+        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false, clicked: false, was: String::new(), unsure: false };
         let same = !new && there.iter().any(|title| opens.is_there(title));
         self.opens = Some(Opens { doubt: same && !reads, settles: same && reads, ..opens });
         self
@@ -1070,9 +1091,9 @@ impl Typed {
                 // One that is sure and did not come is still waited for after a click on another that is not.
                 let sure = opens.is_some_and(|opens| !opens.unsure && opens.what != Awaited::Maybe && !opens.is_there(&front.title));
                 let unsure = matches!(what, Awaited::Said(_)) && !sure && !says_a_file(&self.said) && !is_a_file_of_the_request(&self.asked, &self.said);
-                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false, clicked: false, unsure: false };
+                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false, clicked: false, was: String::new(), unsure: false };
                 let same = now.is_there(&front.title);
-                opens = Some(Opens { doubt: doubted && same, settles: settles && same, clicked: clicks(op), unsure, ..now });
+                opens = Some(Opens { doubt: doubted && same, settles: settles && same, clicked: clicks(op), was: name_of(&front.title).into(), unsure, ..now });
             }
         }
         // Nothing that began or ended in a field is a piece of the text.
@@ -2469,6 +2490,28 @@ mod tests {
                 assert_eq!(run(&[(NOTES, said, &side), (NOTES, text, &[page[0].clone(), oi[0].clone()])]), goes, "{said}, {text}: in one batch");
             }
             assert_eq!(run(&[(NOTES, "dados.csv", &side), (NOTES, said, &side), (NOTES, "o texto", &page), (NOTES, "", &oi)]), Err(NOT_OPEN), "{said}: the first one did not come either");
+        }
+        // A list may show the name without its ending, or cut. It is that file when it was not in front before.
+        for (said, there) in [("dados", "dados.csv"), ("o item dados", "dados.csv"), ("relatorio-de-ve\u{2026}", "Relatório-de-vendas.txt"), ("ata da reu...", "ata da reunião.md")] {
+            let then = |was: &str, title: &str| run_for("abre dados.csv e escreve oi", &[(was, said, &side), (title, "", &oi)]);
+            assert_eq!((then(NOTES, there), then(NOTES, NOTES), then(there, there)), (Ok(()), Err(NOT_OPEN), Err(NOT_OPEN)), "{said}");
+            assert_eq!(then(NOTES, "outra.csv"), Err(NOT_OPEN), "{said}");
+        }
+        // Nobody can tell two tabs with no file by the title, and there is nothing to wait for.
+        for (said, tab) in [("", keys("ctrl+Tab")), ("", keys("ctrl+Page_Down")), ("a outra aba", press(LEFT, 1))] {
+            assert_eq!(run_for("vai para a outra aba e escreve oi", &[("Untitled", said, std::slice::from_ref(&tab)), ("Untitled", "", &oi)]), Ok(()), "{tab:?}");
+        }
+        // A new text, after a file that did not come.
+        for new in ["Novo", "Arquivo novo", "Novo arquivo", "Aba nova", "Documento novo"] {
+            let then = |title: &str| run_for(ASKED, &[(NOTES, "dados.csv", &on), (NOTES, new, &on), (title, "", &oi)]);
+            assert_eq!((then("Untitled"), then(NOTES)), (Ok(()), Err(NOT_OPEN)), "{new}");
+            assert_eq!(run_for("abre um texto novo e escreve oi", &[(NOTES, new, &on), ("Untitled", "", &oi)]), Ok(()), "{new}");
+        }
+        let empty = fresh().did_not_open(7, "dados.csv".into(), &[]).opening(7, vec![], &[], false);
+        assert_eq!((run(&empty, &[("Untitled", "", &oi)]), run(&empty, &[(NOTES, "", &oi)])), (Ok(()), Err(NOT_OPEN)), "the editor was opened with nothing, and may bring what it had");
+        // The button that replaces every match changes the text as well.
+        for all in ["All", "o botão All", "Todos"] {
+            assert_eq!(run_for(ASKED, &[(NOTES, "dados.csv", &on), (NOTES, all, &on)]), Err(NOT_OPEN), "{all}");
         }
         // With another click in between nobody knows where the keyboard is, and a button that is not known brings no file.
         assert_eq!(run_for("escreve oi", &[(NOTES, "README", &side), ("README", "três pontos", &page), ("README", "", &oi)]), Err(WHICH_FIELD));
