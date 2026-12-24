@@ -9952,9 +9952,10 @@ pub(crate) mod tests {
                 // Each call of a tool is a file, and so is what came back.
                 let tool = |n: usize, tool: &str, arguments: Value| {
                     let call = json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
-                    // The real one says each call and each answer as it goes, and one that says nothing for long is ended.
+                    // The real one says each call and each answer as it goes, and one that says nothing for long is ended: after three
+                    // seconds in the tests, which is as long as the first act here takes. So this one is heard while it waits, too.
                     let says = json!({ "type": "system" });
-                    format!("echo '{says}'; echo '{call}' > ask.new; mv ask.new ask.{n}; while [ ! -e back.{n} ]; do sleep 0.02; done; echo '{says}'; ")
+                    format!("echo '{says}'; echo '{call}' > ask.new; mv ask.new ask.{n}; i=0; while [ ! -e back.{n} ]; do sleep 0.02; i=$((i + 1)); [ $((i % 25)) -gt 0 ] || echo '{says}'; done; echo '{says}'; ")
                 };
                 let act = |n: usize, steps: &Value| tool(n, "dive_act_batch", json!({ "ops": steps }));
                 let script = format!(
