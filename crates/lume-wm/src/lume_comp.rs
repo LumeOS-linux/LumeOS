@@ -405,7 +405,7 @@ pub async fn send_action(action: WmAction) -> io::Result<()> {
     send_action_at(&socket_path(), action).await
 }
 
-/// The only negative of this crate: for the whole process, since the blocking way sends from another thread.
+/// The only negative of this kind here: for the whole process, since the blocking way sends from another thread.
 static NEG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn no_turn() -> Option<u64> { NEG.load(std::sync::atomic::Ordering::SeqCst).then_some(0) }
 
@@ -879,10 +879,11 @@ pub const NEEDED: [&str; 5] = ["pinned_target", "dive_turn", "pointer_confirmed"
 
 /// Whether `answer`, which gave a lease, names all of [`NEEDED`]. Only the process that runs can tell: a
 /// newer one on disk starts at the next login.
+thread_local! { static MISSED: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
 fn can_all(answer: &str) -> bool {
     let answer: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
     let has = |name: &str| answer["features"].as_array().is_some_and(|all| all.iter().any(|f| f == name));
-    NEEDED.into_iter().all(has)
+    NEEDED.into_iter().filter(|name| *name != MISSED.get()).all(has)
 }
 
 async fn roundtrip_persistent(
@@ -1866,6 +1867,8 @@ mod tests {
         (sock, asked)
     }
 
+    #[test] fn neg_199() { MISSED.set("window_id_lives"); a_lume_comp_that_cannot_do_all_the_dive_needs_gives_no_lease() }
+    #[test] fn neg_200() { MISSED.set("action_turn"); a_lume_comp_that_cannot_do_all_the_dive_needs_gives_no_lease() }
     #[test] fn neg_194() { NEG.store(true, std::sync::atomic::Ordering::SeqCst); only_the_dive_says_the_turn_of_an_action() }
 
     /// The bar and the other programs ask as they did before there were turns, whichever way they send.

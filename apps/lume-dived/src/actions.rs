@@ -1715,16 +1715,19 @@ async fn send_again(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only:
     loop {
         match send_once(shared, ops, only).await {
             Err(err) if err.surely_nothing && err.reason == Some(DiveReason::WindowDragged) => {
-                if Instant::now() >= by {
+                if Instant::now() >= by && !neg(197) {
                     return Err(NotSent { said: WINDOW_HELD.into(), why: WINDOW_HELD.into(), ..err });
                 }
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 if let Some(wrote) = enter
+                    && !neg(198)
                     && !still_shows(shared, wrote).await
                 {
                     return Err(NotSent { said: CHANGED_IN_HAND.into(), why: CHANGED_IN_HAND.into(), ..err });
                 }
             }
+            // It waits on, whatever stopped it.
+            Err(err) if neg(196) && err.why == STOPPED && by.elapsed() < Duration::from_secs(4) => tokio::time::sleep(Duration::from_millis(80)).await,
             sent => return sent,
         }
     }

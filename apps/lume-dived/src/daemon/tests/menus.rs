@@ -1420,3 +1420,5 @@ async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives(
     }
     assert_eq!(inputs(&seen), 2);
 }
+#[test] fn neg_196() { crate::actions::NEG.set(196); a_stop_ends_the_wait_for_a_window_in_the_hand() }
+#[test] fn neg_197() { crate::actions::NEG.set(197); a_window_that_the_user_drags_is_waited_for() }

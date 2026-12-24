@@ -914,3 +914,4 @@ async fn pointing_at_something_says_whether_anything_came_up() {
         assert_eq!((ok, said.as_str()), (true, told), "{name}");
     }
 }
+#[test] fn neg_198() { crate::actions::NEG.set(198); an_enter_that_waited_for_the_window_goes_only_after_the_same_text() }
