@@ -558,7 +558,7 @@ impl Cena {
                     break 'all;
                 };
                 // Also one that nobody can tell to be right: it is there, and must not go in silence.
-                let were: Vec<usize> = (0..self.plan.len()).filter(|other| *other != piece && self.plan[*other].there_is == Some(true)).collect();
+                let were: Vec<usize> = (0..self.plan.len()).filter(|other| *other != piece && self.plan[*other].sight == Sight::Right).collect();
                 if self.hand.removes(shared, grip).await.is_err() {
                     why = "hands";
                     break 'all;
