@@ -438,6 +438,12 @@ impl Columns {
         self
     }
 
+    /// Whether a search has no room for where each was found, the last column
+    /// to go ([`Self::fitted`]).
+    pub fn folder_goes(&self, room: f32) -> bool {
+        self.gone & (1 << Column::Location.index()) != 0 || self.least(Column::Location) > room
+    }
+
     /// The widest `col` can be in `room` with the others that are shown.
     pub fn widest(&self, col: Column, place: Place, room: f32) -> f32 {
         let others: f32 = self.shown(place).into_iter().filter(|&c| c != col).map(|c| self.least(c)).sum();

@@ -1071,6 +1071,28 @@ fn say_long(sim: &mut Sim) {
     }
 }
 
+/// The words of the page, and where they are.
+#[derive(Default)]
+struct Words(Vec<(String, Rectangle)>);
+impl Operation for Words {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        operate(self);
+    }
+
+    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.0.push((text.to_string(), bounds));
+    }
+}
+fn words(sim: &mut Sim, w: f32) -> Vec<(String, Rectangle)> {
+    sim.app.window_w = w;
+    let mut words = Words::default();
+    let size = Size::new(w, SIZE.height);
+    let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+    ui.operate(&sim.renderer, &mut words);
+    sim.cache = ui.into_cache();
+    words.0
+}
+
 /// However narrow the window and large the letters, there is what a file is
 /// called: the columns give way, their titles with them. And what the folder
 /// is called ends before what is told of it.
@@ -1078,27 +1100,6 @@ fn say_long(sim: &mut Sim) {
 fn names_are_read_in_a_narrow_window() {
     if !crate::test_home::alone("tab_scroll_tests::names_are_read_in_a_narrow_window") {
         return;
-    }
-    /// The words of the page, and where they are.
-    #[derive(Default)]
-    struct Words(Vec<(String, Rectangle)>);
-    impl Operation for Words {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
-            operate(self);
-        }
-
-        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
-            self.0.push((text.to_string(), bounds));
-        }
-    }
-    fn words(sim: &mut Sim, w: f32) -> Vec<(String, Rectangle)> {
-        sim.app.window_w = w;
-        let mut words = Words::default();
-        let size = Size::new(w, SIZE.height);
-        let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
-        ui.operate(&sim.renderer, &mut words);
-        sim.cache = ui.into_cache();
-        words.0
     }
     let mut sim = sim(View::List);
     say_long(&mut sim);
@@ -1155,6 +1156,147 @@ fn names_are_read_in_a_narrow_window() {
     lume_ui::text::set_scale(was);
 }
 
+/// The open folder's name is read under the list with any letters: what is told
+/// beside it gives way, the free space before how many there are.
+#[test]
+fn the_folder_is_read_under_the_list() {
+    if !crate::test_home::alone("tab_scroll_tests::the_folder_is_read_under_the_list") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    sim.app.tab_mut().free = Some(3_400_000_000);
+    let mut gave = Vec::new();
+    for name in ["Many", "A folder of a name so long that it does not fit under the files"] {
+        sim.app.tab_mut().location = Location::Path(PathBuf::from("/tmp/some").join(name));
+        for selected in [false, true] {
+            sim.app.tab_mut().selected = if selected { [2].into() } else { Default::default() };
+            for size in [12.5_f32, 18.0, 24.0] {
+                lume_ui::text::set_scale(size / 13.0);
+                let all = view::label_w(name, lume_ui::text::Style::Body, true);
+                let mut told = 0;
+                for w in (520..=1100).rev().step_by(20).map(|w| w as f32) {
+                    let what = format!("{name}, selected {selected}, letters of {size}, {w} wide");
+                    let words = words(&mut sim, w);
+                    let (_, folder) = words.iter().rev().find(|(text, _)| text == name).expect("the folder");
+                    assert!(folder.width >= all.min(4.8 * size) - 1.0, "{what}: {} of its {all}", folder.width);
+                    let count = words.iter().find(|(text, _)| {
+                        let text = text.strip_suffix(" available").and_then(|t| t.rsplit_once(", ")).map_or(text.as_str(), |(t, _)| t);
+                        !text.starts_with('“') && (text.ends_with(" selected") || text.ends_with(" items"))
+                    });
+                    if let Some((_, at)) = count {
+                        assert!(folder.x + folder.width <= at.x, "{what}: {folder:?}, {at:?}");
+                    }
+                    // Nothing comes back in a smaller window.
+                    let now = count.map_or(2, |(text, _)| usize::from(!text.ends_with(" available")));
+                    assert!(now >= told, "{what}: {count:?} comes back");
+                    told = now;
+                }
+                assert!(size > 13.0 || selected || told == 0, "{name}: at {size} there was room for all");
+                gave.push(told);
+            }
+        }
+    }
+    assert!(gave.contains(&1), "the free space never went alone: {gave:?}");
+    lume_ui::text::set_scale(was);
+}
+
+/// Where a search has no room for the folders' column, each row has its own
+/// under the name, all of them as tall; where there is, there is just that.
+#[test]
+fn a_search_says_where_with_no_room_for_the_column() {
+    use lume_ui::text::Style::{Body, Subheadline};
+    if !crate::test_home::alone("tab_scroll_tests::a_search_says_where_with_no_room_for_the_column") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let tab = sim.app.tab_mut();
+    tab.location = Location::Path(PathBuf::from("/tmp/some"));
+    assert!(tab.start_search("item".into(), cosmic_files::config::IconSizes::default()));
+    let large = large_file();
+    let items = (0..30).map(|i| {
+        let name = format!("Item {i:04}.txt");
+        let mut item = tab::tests::fake_item(&format!("/tmp/some/Plans {i}/{name}"), &name, false, 1, "text/plain");
+        item.metadata = large.clone();
+        (item, String::new())
+    });
+    let (scan_gen, items) = (tab.scan_gen, items.collect());
+    tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
+    let was = lume_ui::text::scale();
+    let (mut under, mut column) = (0, 0);
+    for size in [12.5_f32, 18.0, 24.0] {
+        lume_ui::text::set_scale(size / 13.0);
+        for w in (520..=1000).step_by(20).map(|w| w as f32) {
+            let what = format!("letters of {size}, {w} wide");
+            let words = words(&mut sim, w);
+            let at = |text: &str| words.iter().filter(|(t, _)| t == text).map(|(_, at)| *at).collect::<Vec<_>>();
+            let titled = !at("Location").is_empty();
+            let layout = sim.app.effective_layout();
+            let pitch = layout.row_h.max(Body.line_height() + Subheadline.line_height() + 12.0 + layout.row_gap);
+            let mut last = None;
+            for i in 0..30 {
+                let (names, folders) = (at(&format!("Item {i:04}.txt")), at(&format!("Plans {i}")));
+                assert_eq!((names.len(), folders.len()), (1, 1), "{what}: the item {i}");
+                let (name, folder) = (names[0], folders[0]);
+                if titled {
+                    assert!(folder.x >= name.x + name.width, "{what}: {folder:?} is not beside {name:?}");
+                } else {
+                    assert!((folder.x - name.x).abs() < 0.5 && folder.y >= name.y + name.height - 0.5, "{what}: {folder:?} is not under {name:?}");
+                    let row = view::rows(sim.app.tab(), &layout, sim.app.content_w());
+                    assert!((row.top(1) - row.top(0) - pitch).abs() < 0.01, "{what}: the rows are {}", row.top(1) - row.top(0));
+                    assert!(folder.y + folder.height - name.y <= pitch - layout.row_gap - 12.0 + 0.5, "{what}: they do not fit in the row");
+                    if let Some(last) = last {
+                        assert!((name.y - last - pitch).abs() < 0.5, "{what}: the item {i} is {} after the other", name.y - last);
+                    }
+                }
+                last = Some(name.y);
+            }
+            assert!(size > 13.0 || titled, "{what}: there is room for the column");
+            if titled { column += 1 } else { under += 1 }
+        }
+    }
+    assert!(under > 0 && column > 0, "{under} under, {column} beside");
+    lume_ui::text::set_scale(was);
+}
+
+/// The column it is sorted by stays where there is room for just one, with
+/// large letters too.
+#[test]
+fn the_sorted_column_stays_with_large_letters() {
+    use viewprefs::{Column, Place, SortBy};
+    if !crate::test_home::alone("tab_scroll_tests::the_sorted_column_stays_with_large_letters") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    say_long(&mut sim);
+    let tab = sim.app.tab_mut();
+    tab.tree_pref = true;
+    for date in &mut tab.modified {
+        *date = "Today, 03:40".into();
+    }
+    let was = lume_ui::text::scale();
+    for (size, w, by, want) in [
+        (12.5_f32, 680.0, SortBy::Modified, &[Column::Size, Column::Modified][..]),
+        (12.5, 520.0, SortBy::Modified, &[Column::Modified]),
+        (18.0, 680.0, SortBy::Name, &[Column::Size]),
+        (18.0, 680.0, SortBy::Modified, &[Column::Modified]),
+        (18.0, 520.0, SortBy::Modified, &[]),
+    ] {
+        lume_ui::text::set_scale(size / 13.0);
+        sim.app.tab_mut().sort.by = by;
+        let words = words(&mut sim, w);
+        let (app, seen) = (&sim.app, sim.app.columns_seen());
+        let room = view::columns_room(app.tab(), &app.effective_layout(), app.content_w());
+        let all = view::sized_columns(app.tab(), viewprefs::Columns::default(), app.tab().sort);
+        let what = format!("letters of {size}, {w} wide, by {by:?}: room for {room}, Size {}, Modified {}", all.width(Column::Size), all.width(Column::Modified));
+        assert_eq!(seen.shown(Place::Folder), want, "{what}");
+        for col in [Column::Size, Column::Modified] {
+            assert_eq!(words.iter().any(|(text, _)| text == col.label()), want.contains(&col), "{what}: {}", col.label());
+        }
+    }
+    lume_ui::text::set_scale(was);
+}
+
 /// A column that is dragged stops where the names would have less than theirs,
 /// and none goes or comes back until it is let go.
 #[test]
@@ -1194,6 +1336,36 @@ fn a_dragged_column_leaves_the_others_and_the_names() {
         back += usize::from(after.len() > before.len());
     }
     assert!(dragged > 0 && back > 0, "{dragged} dragged, and in {back} there was room for another");
+}
+
+/// The search that is not open says «Search» or is just its button, never a
+/// word that is cut, with any letters.
+#[test]
+fn the_closed_search_is_not_cut() {
+    if !look::nevoa() || !crate::test_home::alone("tab_scroll_tests::the_closed_search_is_not_cut") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    for size in [11.0_f32, 12.5, 15.0, 18.0, 24.0] {
+        lume_ui::text::set_scale(size / 13.0);
+        let all = view::label_w("Search", lume_ui::text::Style::Body, false);
+        for title in ["Many", "A folder of a name so long that it does not fit in the bar with the rest"] {
+            sim.app.tab_mut().title = title.into();
+            let mut said = 0;
+            for w in (520..=1400).step_by(20).map(|w| w as f32) {
+                let words = words(&mut sim, w);
+                if let Some((_, at)) = words.iter().find(|(text, _)| text == "Search") {
+                    said += 1;
+                    let field = sim.app.bar_fit().search.expect("the field");
+                    let room = field - 2.0 * lume_ui::tokens::now().field.pad_x - look::FIELD_GAP - lume_ui::text::Style::Body.size();
+                    assert!(at.width >= all - 1.0 && room >= all - 1.0, "{size}, {title}, {w}: {} and {room} of its {all}", at.width);
+                }
+            }
+            assert!(said > 0, "{size}, {title}: there was never a field");
+        }
+    }
+    lume_ui::text::set_scale(was);
 }
 
 /// The bar has room for all there is in it down to the smallest window, and

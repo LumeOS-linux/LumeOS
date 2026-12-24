@@ -3673,13 +3673,17 @@ impl App {
     /// depends on icon sizes or row heights reads this.
     fn effective_layout(&self) -> Layout {
         let target = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
-        match &self.zoom_from {
+        let mut layout = match &self.zoom_from {
             Some((from, start)) => {
                 let p = anim::Tween::at(*start, 0.0, 1.0, anim::BASE, anim::ease::out_cubic).value(self.clock);
                 target.zooming_from(from, p)
             }
             None => target,
-        }
+        };
+        let tab = self.tab();
+        layout.folder_under = tab.showing_search()
+            && self.columns_for(tab).folder_goes(view::columns_room(tab, &layout, self.content_w()));
+        layout
     }
 
     /// The columns `tab` shows: its folder's own, or the defaults (with
@@ -5034,18 +5038,23 @@ impl App {
 const TOOLBAR_GAP: f32 = 10.0;
 const SEARCH_W: f32 = 176.0;
 /// In the new look's bar: a button that is a glyph, the group of the views
-/// with its options, and what is left of the search by a long title.
+/// with its options.
 const BAR_GLYPH: f32 = 30.0;
 const VIEWS_W: f32 = 102.0;
 /// Back and forward, one beside the other.
 const NAV_GAP: f32 = 2.0;
 const NAV_W: f32 = 2.0 * BAR_GLYPH + NAV_GAP;
-const SEARCH_MIN_W: f32 = 96.0;
 /// What a long title keeps of itself before what is after it gives way.
 const TITLE_MIN_W: f32 = 60.0;
 /// What an open field has at least, to read what is typed: for it the rest
 /// gives way.
 const SEARCH_OPEN_W: f32 = 160.0;
+
+/// What the field narrows to for a long title, and for less it is a button: 96
+/// px, and with letters larger than 12.5 as much more as they are.
+fn search_min_w() -> f32 {
+    lume_ui::text::px(99.84).clamp(96.0, SEARCH_W)
+}
 
 /// From the end of the title to what is after it, as the bar cuts it.
 fn title_clear() -> f32 {
@@ -5069,7 +5078,7 @@ struct BarFit {
 impl BarFit {
     fn of(room: f32, title: f32) -> Self {
         let left = |views, search: f32| room - Self::closed(views, None).tools(search);
-        let field = (left(true, 0.0) - title).clamp(SEARCH_MIN_W, SEARCH_W);
+        let field = (left(true, 0.0) - title).clamp(search_min_w(), SEARCH_W);
         let keeps = title.min(TITLE_MIN_W);
         if left(true, field) >= keeps {
             Self::closed(true, Some(field))
