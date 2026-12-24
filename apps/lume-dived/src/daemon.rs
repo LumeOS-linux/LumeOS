@@ -10957,7 +10957,8 @@ pub(crate) mod tests {
         PORTAL.set(Some(fs::canonicalize("/usr/bin/cat").unwrap()));
         let mut dialog = alone("1", "firefox", PLACE);
         dialog.windows[0].focused = false;
-        dialog.windows.push(WmWindow { pid: portal.id(), ..window("3", "portal", PLACE, true) });
+        // what holds a text back is the window here, so its program has a rule of its own that lets it go
+        dialog.windows.push(WmWindow { pid: portal.id(), ..window("3", RULED, PLACE, true) });
         dialog.focused_window = Some("3".into());
         // it opens with the click: the quick way uses no shortcuts
         let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-portal-goes-on", std::process::id())).join("lume-comp.sock");

@@ -120,14 +120,14 @@ async fn a_window_from_before_the_enter_is_not_opened_by_it() {
 #[tokio::test]
 async fn a_dialog_that_closes_leaves_the_keyboard_to_the_window_it_came_from() {
     for (name, now, back) in [
-        ("closed", windows(&["1", "2"], "1"), true),
-        ("still-there", windows(&["1", "2", "3"], "1"), false),
-        ("another", windows(&["1", "2"], "2"), false),
+        ("closed", all_ruled(&["1", "2"], "1"), true),
+        ("still-there", all_ruled(&["1", "2", "3"], "1"), false),
+        ("another", all_ruled(&["1", "2"], "2"), false),
     ] {
         for last in [press(&["Tab"]), write("b", false)] {
             describes_nothing("3");
-            let (sock, seen) = fake_comp_showing(&format!("dialog-closes-{name}"), "ok", vec![Some(windows(&["1", "2"], "1"))]);
-            after_inputs(&sock, 1, windows(&["1", "2", "3"], "3"));
+            let (sock, seen) = fake_comp_showing(&format!("dialog-closes-{name}"), "ok", vec![Some(all_ruled(&["1", "2"], "1"))]);
+            after_inputs(&sock, 1, all_ruled(&["1", "2", "3"], "3"));
             after_inputs(&sock, 3, now.clone());
             let steps = vec![press(&["ctrl", "o"]), write("nome", true), last];
             let reply = dispatch_request(ask(steps), &acting(&sock)).await;
