@@ -4970,11 +4970,16 @@ impl App {
                 .align_y(Alignment::Center);
             look::closed_field(label, search_w, Message::SearchToggle)
         };
+        // Each has its place whether it is there or not: the search is the same
+        // one, with its focus and cursor, as the window changes in size.
+        let slot = |tool: Option<Element<'_, Message>>| {
+            let gap = if tool.is_some() { TOOLBAR_GAP } else { 0.0 };
+            widget::container(tool.unwrap_or_else(|| widget::Space::new().into())).padding([0.0, gap, 0.0, 0.0])
+        };
         let tools = widget::row::with_capacity(3)
-            .push_maybe(views)
-            .push_maybe(fit.more.then_some(more))
+            .push(slot(views.map(Into::into)))
+            .push(slot(fit.more.then(|| more.into())))
             .push(search)
-            .spacing(TOOLBAR_GAP)
             .align_y(Alignment::Center);
 
         let lights = lume_ui::lights::State { active: self.active_window(), ..self.lights };
@@ -4984,8 +4989,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        let bar = bar.nav(nav);
-        if fit.more { bar.title(self.bar_title()).end(tools).view() } else { bar.tabs(tools).view() }
+        bar.nav(nav).title(self.bar_title()).end(tools).view()
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface
@@ -5084,8 +5088,7 @@ impl BarFit {
                 return Self { search: Some(field), ..over };
             }
         }
-        // With no title there is nothing to be clear of.
-        Self { title: false, views: false, more: false, search: Some(room + title_clear()) }
+        Self { title: false, views: false, more: false, search: Some(room + title_clear() - lume_ui::tokens::now().window.gap) }
     }
 
     /// How wide all of it is, the search being `search`.
@@ -5190,9 +5193,7 @@ impl Application for App {
             own_drag: false,
             focused: false,
             path_edit: None,
-            // By name, what is typed there and where goes with it to another
-            // place in the bar (`BarFit`).
-            search_id: widget::Id::new("search"),
+            search_id: widget::Id::unique(),
             pending_mount: None,
             placeholder_tab: !is_chooser && flags.paths.is_empty(),
             properties_after_scan: None,

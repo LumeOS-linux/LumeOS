@@ -1010,31 +1010,33 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
         sim.send(Message::SearchInput(typed.into()));
         let open = bar(&mut sim, 520.0);
         let field = open.1.expect("the field");
-        let (from, to) = (lume_ui::shell::window::title_at(NAV_W), sim.app.window_buttons_x());
+        let (from, to) = (lume_ui::shell::window::title_at(NAV_W) + lume_ui::tokens::now().window.gap, sim.app.window_buttons_x());
         assert!((field.x - from).abs() < 1.0 && (field.x + field.width - to).abs() < 1.0, "{typed:?}: {field:?} is not from {from} to {to}");
         let words = open.0.iter().filter(|(text, at)| text == "A folder" || at.x > from && at.x < to && !field.contains(at.center()));
         assert_eq!(words.count(), 0, "{typed:?}: under the field there is {:?}", open.0);
         assert!(sim.app.bar_title().is_empty());
     }
-    // Made larger while one types, and smaller again: one goes on typing there.
+    // Made larger while one types, and smaller again, by what comes and goes in
+    // the bar: it is drawn at once, and one goes on typing there.
     let field = sim.app.search_id.clone();
     sim.done(cosmic::widget::text_input::move_cursor_to_front(field));
     let mut typed = "a name longer than what there is for it".to_string();
-    for (w, letter) in [(1000.0, 'z'), (520.0, 'y'), (640.0, 'x')] {
-        let was = sim.app.window_w;
-        bar(&mut sim, was);
+    for (n, w) in [1000.0, 520.0, 640.0, 1000.0, 640.0, 716.0, 730.0, 520.0].into_iter().enumerate() {
         sim.app.window_w = w;
+        let (is, asks) = (bar(&mut sim, w).1.unwrap_or_else(|| panic!("{w}: no field")), sim.app.search_w());
+        assert!((is.width - asks).abs() < 1.0 && is.height > 1.0, "{w}: {is:?}, it asks for {asks}");
+        let letter = char::from(b'a' + n as u8);
         let key = Key::Character(letter.to_string().into());
         sim.event(Event::Keyboard(KeyEvent::KeyPressed {
             key: key.clone(),
             modified_key: key,
-            physical_key: cosmic::iced::keyboard::key::Physical::Code(cosmic::iced::keyboard::key::Code::KeyZ),
+            physical_key: cosmic::iced::keyboard::key::Physical::Code(cosmic::iced::keyboard::key::Code::KeyA),
             location: cosmic::iced::keyboard::Location::Standard,
             modifiers: Modifiers::empty(),
             text: Some(letter.to_string().into()),
             repeat: false,
         }));
-        typed.insert(['z', 'y', 'x'].iter().position(|&l| l == letter).unwrap(), letter);
+        typed.insert(n, letter);
         assert_eq!(sim.app.tab().search_query(), Some(typed.as_str()), "{w}: what is typed");
     }
     sim.app.window_w = 520.0;
@@ -1070,7 +1072,7 @@ fn the_bar_gives_way_in_order() {
         for ((fit, title), was) in [(fit, 300.0), (short, 20.0)].into_iter().zip(&mut opened) {
             let open = fit.open(room, title);
             let field = open.search.expect("a field");
-            assert!(field >= SEARCH_OPEN_W || !open.more && field == room + title_clear(), "{w}: {open:?}");
+            assert!(field >= SEARCH_OPEN_W || !open.more && field == room + title_clear() - lume_ui::tokens::now().window.gap, "{w}: {open:?}");
             // The folder's menu goes only where there is no room by it, and
             // what went does not come back in a smaller window.
             assert_eq!(open.more, room - BAR_GLYPH - TOOLBAR_GAP >= SEARCH_OPEN_W, "{w}: {open:?}");
