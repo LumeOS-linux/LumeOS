@@ -5154,13 +5154,19 @@ impl TurnLog {
         if let Some(said) = &but {
             out = format!("{said}.");
         }
+        // Whoever has no account asks again later, and may ask for all of it.
+        let rest = but.is_some() || error.starts_with(NO_ACCOUNT) && !self.done.is_empty();
+        if rest && out.ends_with(LOOK_AT_IT) {
+            // It is said once, at the end.
+            out.truncate(out.len() - LOOK_AT_IT.len());
+        }
         if !self.done.is_empty() {
             out.push_str(&format!(" O que já fiz: {}.", self.did()));
         }
         if self.left.len() > 1 {
             out.push_str(&format!(" O que ficou depois disso: {}.", self.left[1..].join("; ")));
         }
-        out + if but.is_some() { ONLY_THE_REST } else { "" }
+        out + if rest { ONLY_THE_REST } else { "" }
     }
 
     fn looks_done(&self) -> String {
@@ -5230,6 +5236,8 @@ impl TurnLog {
 }
 
 const ONLY_THE_REST: &str = " Confira na tela e peça só o que falta.";
+/// How [`Proof::in_doubt`] ends.
+const LOOK_AT_IT: &str = " Confira na tela.";
 
 /// What a failure of the way to Claude says, without telling the user to ask again: that is for a request of which nothing
 /// went out. `None` for any other.
@@ -6330,11 +6338,6 @@ async fn run_claude_skydive_loop(
             log_without_words(&kind.map_or("plan".into(), |kind| format!("{kind:?} step")), error);
         }
         match result {
-            Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
-                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
-                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
-                break;
-            }
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
@@ -17040,6 +17043,19 @@ sys.stdin.read()
             let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 1));
             assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
+            // a click of the same plan went out before it: what was done is told, and not done again
+            let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","target":"o botão Enviar"}]}"#;
+            let half = Report { done: vec!["clicked \"Abrir\"".into()], fates: vec![Fate::Ran, Fate::Refused], ..failed(&refused(limit)) };
+            let turn = run("aim-after-click", &[two; 3], vec![half]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h. O que já fiz: cliquei"), "{}", turn.answer);
+            assert!(turn.answer.ends_with(". Confira na tela e peça só o que falta."), "{}", turn.answer);
+            // nobody knows whether that click arrived: to look at the screen is said once all the same
+            let half = Report { done: vec!["clicked \"Abrir\"".into()], fates: vec![Fate::Unknown, Fate::Refused], ..failed(&refused(limit)) };
+            let turn = run("aim-after-doubt", &[two; 3], vec![half]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui confirmar isto: ") && turn.answer.ends_with(". Confira na tela e peça só o que falta."), "{}", turn.answer);
+            assert_eq!(turn.answer.matches("Confira na tela").count(), 1, "{}", turn.answer);
         }
 
         /// Something went out already: asked for again from the start, it would go out twice.
