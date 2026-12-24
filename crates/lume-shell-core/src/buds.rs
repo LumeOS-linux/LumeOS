@@ -38,6 +38,38 @@ pub enum Bluetooth {
     On,
 }
 
+/// A moment, by the clock that goes on while the computer sleeps and by the one that stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    pub boot: Duration,
+    pub awake: Duration,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        let read = |clock| {
+            let t = rustix::time::clock_gettime(clock);
+            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        };
+        Self { boot: read(rustix::time::ClockId::Boottime), awake: read(rustix::time::ClockId::Monotonic) }
+    }
+
+    /// How long before `now` it was. `None` when it was not before, or when the computer slept since.
+    pub fn before(self, now: Self) -> Option<Duration> {
+        let (boot, awake) = (now.boot.checked_sub(self.boot)?, now.awake.checked_sub(self.awake)?);
+        (boot.saturating_sub(awake) < Duration::from_secs(1)).then_some(awake)
+    }
+}
+
+/// Where the helper found the earbuds, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub with: String,
+    /// -1 when unknown.
+    pub battery: i32,
+    pub at: Moment,
+}
+
 /// State of the Galaxy Buds 3 Pro (`Buds.qml`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
@@ -75,6 +107,8 @@ pub struct State {
     pub where_at: String,
     /// Battery reported by the hub when held elsewhere (-1 when unknown).
     pub where_battery: i32,
+    /// The last answer of the hub that they are with another device. One that does not come leaves it as it is.
+    pub found: Option<Found>,
     pub locating: bool,
     pub bringing: bool,
     pub bring_error: String,
@@ -103,6 +137,7 @@ impl Default for State {
             held_elsewhere: false,
             where_at: String::new(),
             where_battery: -1,
+            found: None,
             locating: false,
             bringing: false,
             bring_error: String::new(),
@@ -544,6 +579,20 @@ async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
         .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": NO_ANSWER }))
 }
 
+/// What the hub answered to where the earbuds are.
+fn located(state: &mut State, answer: &Value, now: Moment) {
+    state.locating = false;
+    if answer["ok"].as_bool() != Some(true) {
+        state.where_at.clear();
+        state.where_battery = -1;
+        return;
+    }
+    state.where_at = answer["with"].as_str().unwrap_or_default().into();
+    state.where_battery = answer["battery"].as_i64().unwrap_or(-1) as i32;
+    let elsewhere = !["", "none", "pc"].contains(&state.where_at.as_str());
+    state.found = elsewhere.then(|| Found { with: state.where_at.clone(), battery: state.where_battery, at: now });
+}
+
 fn apply_data(state: &mut State, data: &Value, pending_noise: Option<i32>) {
     state.left = data["left"].as_i64().unwrap_or(-1) as i32;
     state.right = data["right"].as_i64().unwrap_or(-1) as i32;
@@ -805,6 +854,7 @@ async fn run_service(
                     state.live = false;
                     state.held_elsewhere = false;
                     state.where_at = "pc".into();
+                    state.found = None;
                     state.bring_error.clear();
                     // Give BlueZ audio profiles 2 s to settle before opening RFCOMM.
                     let until = Instant::now() + settle_delay;
@@ -1076,14 +1126,7 @@ async fn run_service(
 
             res = poll_opt(&mut locate_task), if locate_task.is_some() => {
                 locate_task = None;
-                state.locating = false;
-                if res["ok"].as_bool() == Some(true) {
-                    state.where_at = res["with"].as_str().unwrap_or_default().into();
-                    state.where_battery = res["battery"].as_i64().unwrap_or(-1) as i32;
-                } else {
-                    state.where_at.clear();
-                    state.where_battery = -1;
-                }
+                located(&mut state, &res, Moment::now());
                 publish_state(&state);
             }
 
@@ -1106,6 +1149,37 @@ async fn run_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_they_were_found_stays_until_the_hub_says_otherwise() {
+        let at = |secs| Moment { boot: Duration::from_secs(secs), awake: Duration::from_secs(secs) };
+        let mut state = State { locating: true, ..State::default() };
+        let phone = serde_json::json!({ "ok": true, "with": "phone", "battery": 70 });
+        located(&mut state, &phone, at(10));
+        let found = Some(Found { with: "phone".into(), battery: 70, at: at(10) });
+        assert_eq!((&state.found, state.where_at.as_str(), state.locating), (&found, "phone", false));
+        // no answer: what was known keeps its hour
+        located(&mut state, &serde_json::json!({ "ok": false, "error": NO_ANSWER }), at(20));
+        assert_eq!((&state.found, state.where_at.as_str()), (&found, ""));
+        located(&mut state, &phone, at(30));
+        assert_eq!(state.found.as_ref().map(|found| found.at), Some(at(30)));
+        // it does not know, or they are here
+        for with in ["none", "", "pc"] {
+            located(&mut state, &phone, at(40));
+            located(&mut state, &serde_json::json!({ "ok": true, "with": with }), at(50));
+            assert_eq!(state.found, None, "{with:?}");
+        }
+    }
+
+    #[test]
+    fn a_moment_from_before_a_sleep_has_no_age() {
+        let at = |boot, awake| Moment { boot: Duration::from_secs(boot), awake: Duration::from_secs(awake) };
+        assert_eq!(at(100, 50).before(at(190, 140)), Some(Duration::from_secs(90)));
+        assert_eq!(at(100, 50).before(at(190, 80)), None, "it slept for a minute");
+        assert_eq!(at(190, 140).before(at(100, 50)), None);
+        let now = Moment::now();
+        assert!(now.before(Moment::now()).is_some_and(|age| age < Duration::from_secs(5)));
+    }
 
     #[test]
     fn bluetooth_is_on_when_any_adapter_has_power() {

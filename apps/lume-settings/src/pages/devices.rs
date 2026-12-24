@@ -16,7 +16,7 @@ use lume_settings_core::clipboard::Copied;
 use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
-use lume_shell_core::buds::{self, Bluetooth};
+use lume_shell_core::buds::{self, Bluetooth, Moment};
 use lume_ui::shell::focus;
 use lume_ui::shell::label::{Kind as Tone, label as tag};
 use lume_ui::shell::level::{Kind as Level, level};
@@ -101,6 +101,11 @@ pub struct Page {
     syncthing: SyncthingState,
     prefs: CrossDevicePrefs,
     buds: buds::State,
+    /// Since when it is on screen: what the hub said before is not told.
+    shown: Option<Moment>,
+    now: Moment,
+    /// The hub was asked where the earbuds are, once for each time that the page opens.
+    asked_where: bool,
     loaded: bool,
     busy: bool,
 
@@ -135,6 +140,8 @@ pub enum Msg {
     Refresh,
     SnapshotLoaded(Option<Box<Snapshot>>),
     BudsState(Box<buds::State>),
+    /// The line of the earbuds says how long ago.
+    WhereTick,
 
     // Lume Connect actions
     RestartLumed,
@@ -278,6 +285,9 @@ impl Page {
             syncthing: empty_syncthing(),
             prefs,
             buds: buds::State::default(),
+            shown: None,
+            now: Moment::now(),
+            asked_where: false,
             loaded: false,
             busy: false,
             expanded_device: None,
@@ -310,6 +320,7 @@ impl Page {
     pub fn left(&mut self) {
         self.close_modal_immediately();
         buds::set_watching(false);
+        (self.shown, self.asked_where) = (None, false);
     }
 
     pub fn wants_secret(&self) -> bool {
@@ -414,7 +425,16 @@ impl Page {
             }
             Msg::BudsState(state) => {
                 self.buds = *state;
+                self.now = Moment::now();
+                self.shown.get_or_insert(self.now);
+                // Somebody asked already, and that answer comes now.
+                self.asked_where |= self.buds.locating;
+                if self.asks_where() {
+                    self.asked_where = true;
+                    buds::locate();
+                }
             }
+            Msg::WhereTick => self.now = Moment::now(),
             Msg::RestartLumed => {
                 self.busy = true;
                 self.absent = false;
@@ -825,6 +845,9 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![Subscription::run(buds_stream)];
+        if self.whereabouts().is_some() {
+            subs.push(cosmic::iced::time::every(Duration::from_secs(10)).map(|_| Msg::WhereTick));
+        }
         if self.modal_animating() {
             // One step per frame drawn, none when the window is not.
             subs.push(cosmic::iced::window::frames().map(|_| Msg::ModalTick));
@@ -1010,6 +1033,25 @@ impl Page {
         !nevoa() || self.buds.bluetooth == Bluetooth::On && !self.no_buds()
     }
 
+    /// Whether the hub is asked now where they are, in the new look. Its helper may take long, so nobody asks by the clock.
+    fn asks_where(&self) -> bool {
+        nevoa() && !self.asked_where && self.buds_known() && !self.buds.connected && !self.buds.locating
+    }
+
+    /// With which device the hub found them since the page opened, and how long ago, in the new look.
+    fn whereabouts(&self) -> Option<String> {
+        let found = self.buds.found.as_ref().filter(|_| nevoa() && !self.buds.connected)?;
+        self.shown?.before(found.at)?;
+        let minutes = found.at.before(self.now)?.as_secs() / 60;
+        let with = shortened(&found.with, 20);
+        let battery = if found.battery >= 0 { format!(" · {}%", found.battery) } else { String::new() };
+        Some(match minutes {
+            0 => format!("Connected on {with}{battery}"),
+            1..60 => format!("Last seen on {with}, {minutes} min ago"),
+            _ => format!("Last seen on {with}, {} h ago", minutes / 60),
+        })
+    }
+
     /// Why no earbuds can be on this computer, in the new look.
     fn no_bluetooth(&self) -> Option<&'static str> {
         match self.buds.bluetooth {
@@ -1044,9 +1086,11 @@ impl Page {
                 parts.push(format!("Case {}%", self.buds.case_level));
             }
             parts.join(" · ")
+        } else if let Some(there) = self.whereabouts() {
+            there
         } else if let Some(why) = self.no_bluetooth() {
             why.to_string()
-        } else if !self.buds.where_at.is_empty() && self.buds.where_at != "none" {
+        } else if !nevoa() && !self.buds.where_at.is_empty() && self.buds.where_at != "none" {
             let bat = if self.buds.where_battery >= 0 {
                 format!(" · {}%", self.buds.where_battery)
             } else {
@@ -2143,6 +2187,15 @@ fn name<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a, px: f32, look: &Look) 
 }
 
 /// What is said under it.
+/// `name` in no more than `most` letters. What comes after it in the line is never what is cut.
+fn shortened(name: &str, most: usize) -> String {
+    if name.chars().count() <= most {
+        return name.into();
+    }
+    let kept: String = name.chars().take(most - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
 fn about<'a>(s: String, look: &Look) -> Element<'a, Msg> {
     if nevoa() {
         return styled::<Msg>(s, Style::Subheadline, false, look.fg_subtle).into();
@@ -2627,6 +2680,80 @@ mod tests {
             assert_eq!(page.buds_known(), !nevoa() || known, "{bluetooth:?} {mac:?} {connected}");
             assert_eq!(page.no_bluetooth(), why.filter(|_| nevoa()), "{bluetooth:?} {mac:?} {connected}");
         }
+    }
+
+    #[test]
+    fn where_the_earbuds_are_is_told_with_its_age_and_only_since_the_page_opened() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-where-{}", std::process::id()));
+        let ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        let at = |secs| Moment { boot: Duration::from_secs(secs), awake: Duration::from_secs(secs) };
+        let found = |with: &str, secs| Some(buds::Found { with: with.into(), battery: -1, at: at(secs) });
+        page.shown = Some(at(1000));
+        for bluetooth in [Bluetooth::Off, Bluetooth::NoAdapter, Bluetooth::Silent, Bluetooth::On] {
+            page.buds = buds::State { bluetooth, mac: "AA:BB:CC:DD:EE:FF".into(), found: found("phone", 1010), ..Default::default() };
+            for (now, says) in [
+                (1010, Some("Connected on phone")),
+                (1069, Some("Connected on phone")),
+                (1070, Some("Last seen on phone, 1 min ago")),
+                (1010 + 59 * 60, Some("Last seen on phone, 59 min ago")),
+                (1010 + 60 * 60, Some("Last seen on phone, 1 h ago")),
+            ] {
+                page.now = at(now);
+                assert_eq!(page.whereabouts().as_deref(), says.filter(|_| nevoa()), "{bluetooth:?} {now}");
+            }
+        }
+        page.now = at(1020);
+        // the hub says that it does not know
+        page.buds.found = None;
+        assert_eq!(page.whereabouts(), None);
+        // from before the page opened, from before a sleep, and with nobody looking
+        page.buds.found = found("phone", 990);
+        assert_eq!(page.whereabouts(), None);
+        page.buds.found = found("phone", 1010);
+        page.now.boot += Duration::from_secs(600);
+        assert_eq!(page.whereabouts(), None);
+        page.now = at(1020);
+        page.left();
+        assert_eq!(page.whereabouts(), None);
+        // a long name gives way, and its age does not
+        page.shown = Some(at(1000));
+        page.buds.found = found("Galaxy S22 Ultra of the living room", 1010);
+        page.now = at(1200);
+        assert_eq!(page.whereabouts().as_deref(), Some("Last seen on Galaxy S22 Ultra of…, 3 min ago").filter(|_| nevoa()));
+    }
+
+    #[test]
+    fn the_hub_is_asked_once_for_each_time_that_the_page_opens() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-asks-{}", std::process::id()));
+        let ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        let (mut page, _reads) = Page::new(&ctx);
+        let known = buds::State { bluetooth: Bluetooth::On, mac: "AA:BB:CC:DD:EE:FF".into(), ..Default::default() };
+        for (buds, asks) in [
+            (buds::State::default(), false),
+            (buds::State { bluetooth: Bluetooth::Off, ..known.clone() }, false),
+            (buds::State { bluetooth: Bluetooth::On, ..Default::default() }, false),
+            (buds::State { connected: true, ..known.clone() }, false),
+            (buds::State { locating: true, ..known.clone() }, false),
+            (known, true),
+        ] {
+            page.buds = buds;
+            assert_eq!(page.asks_where(), asks && nevoa(), "{:?}", page.buds);
+        }
+        page.asked_where = true;
+        assert!(!page.asks_where());
+        page.left();
+        assert_eq!(page.asks_where(), nevoa(), "it opens again");
     }
 
     #[test]
