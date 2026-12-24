@@ -3263,6 +3263,7 @@ pub(crate) async fn launch(
     }
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
+    let in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
     // The brake begins to wait for a window already.
     let (last_act, opening) = {
         let st = shared.lock().await;
@@ -3300,6 +3301,12 @@ pub(crate) async fn launch(
                 delivered();
                 st.went_out();
                 st.opened_as(child.id());
+                // With no file it opens a new text where the editor is open already, and else the ones of before.
+                let names = in_the_editor.filter(|names| !names.is_empty() || st.wm_state.windows.iter().any(lumeos_apps::is_editor));
+                if let Some(names) = names {
+                    let names = if names.is_empty() { vec!["Untitled".into()] } else { names };
+                    st.typed = st.typed.clone().opening(epoch, names);
+                }
             }
             Err(_) => {
                 st.front.opening = opening;
@@ -4481,6 +4488,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (lumeos_apps::KEEPS_THE_TEXT, "não seleciono o texto inteiro do editor sem você pedir para trocar, apagar ou copiar tudo"),
     // By how it begins: it is on two lines there, and a test reads only the first.
     ("refused: after that click nobody knows whether the keyboard", "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
+    (lumeos_apps::NOT_OPEN, "o arquivo não apareceu no Editor, então não mexi no texto que está na frente"),
     ("refused: Enter there would replace", "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
     (lumeos_apps::TRASH_ALONE, "a foto só é apagada num passo sozinho, e nada foi enviado"),
     (lumeos_apps::WALLPAPER, "o Dive não usa o menu do Viewer. Abra o menu ⋯ e clique em Set as Wallpaper"),
@@ -4958,9 +4966,9 @@ const RAN: &str = "all the actions of your last reply ran";
 /// The same for the model, in fixed words: no name, address or title goes back into its conversation.
 /// `in_doubt` when one of them may have happened: then nothing here says that it did not.
 fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
-    // These two are fixed as well, and say how to go on: the user's words for them do not. The same at the second try.
+    // These are fixed as well, and say how to go on: the user's words for them do not. The same at the second try.
     let first = first_reason(error).unwrap_or(error);
-    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES].contains(&first) { first } else { in_plain_words(error) };
+    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES, lumeos_apps::NOT_OPEN].contains(&first) { first } else { in_plain_words(error) };
     let how = if in_doubt {
         let before = if ran { "the first actions of your last reply ran, and one after them is" } else { "an action of your last reply is" };
         return format!("{before} {}. Nothing after it was tried. Why: {}", proof::MAY_HAVE_HAPPENED, why);
@@ -18223,6 +18231,7 @@ sys.stdin.read()
         for (error, reads) in [
             (lumeos_apps::WHICH_FIELD, "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
             (lumeos_apps::REPLACES, "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
+            (lumeos_apps::NOT_OPEN, "o arquivo não apareceu no Editor, então não mexi no texto que está na frente"),
         ] {
             assert_eq!(in_plain_words(error), reads);
             for (ran, in_doubt) in [(false, false), (true, false), (false, true), (true, true)] {

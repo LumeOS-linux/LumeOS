@@ -3563,6 +3563,13 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         wait_unless_stopped(shared, task, early).await?;
         (wm, ops, menu_over) = look().await?;
     }
+    // Nor does a file that another program opens in the editor, or a key there, show at once.
+    loop {
+        let left = focused_window(&wm).and_then(|front| before.comes_in(front, &ops, &meant.said));
+        let Some(left) = left else { break };
+        wait_unless_stopped(shared, task, left.min(Duration::from_millis(50))).await?;
+        (wm, ops, menu_over) = look().await?;
+    }
     if before.waits_for_a_name() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) {
         wait_unless_stopped(shared, task, FOLDER_COMES).await?;
         (wm, ops, menu_over) = look().await?;
