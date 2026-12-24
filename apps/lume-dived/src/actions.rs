@@ -3751,14 +3751,17 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     Some(pressed) => is_in_its_box(&client, &wm, front, pressed, (name.as_str(), is()), text.dialog).await,
                     None => false,
                 };
-                let spent = match told.iter().filter(|told| **told == name).count() {
+                // "Comentar" brings up the field, and another one of that name sends what is written in it.
+                let only_opens = !draft && only_opens_a_field(&name);
+                let what = if only_opens { format!("only opened {name}") } else { name.clone() };
+                let spent = match told.iter().filter(|told| **told == what).count() {
                     0 => false,
                     1 if pressed.as_ref().is_some_and(|pressed| pressed["entry"] == name.as_str()) => !in_its_box,
                     _ => true,
                 };
                 // "Excluir…" only opens the box that asks, and the yes is for the button there.
                 let asks_first = element.menu && ["…", "..."].iter().any(|end| element.name.trim_end().ends_with(end));
-                let opens = asks_first || !draft && only_opens_a_field(&name);
+                let opens = asks_first || only_opens;
                 let Ordered { kind, asked_for, agreed, spends: order, already } = once_for_all(judged(spent)?, is, &told, opens || in_its_box);
                 if !opens {
                     spends.extend(order.map(String::from));
@@ -3767,7 +3770,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     }
                 }
                 if agreed && !asks_first {
-                    spends.push(name);
+                    spends.push(what);
                     if risk::loses(&as_target(&element, in_page), &Around { spent, ..around }) {
                         spends.push(THROWN.into());
                     }
@@ -8642,6 +8645,34 @@ pub(crate) mod tests {
                         assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO), "{opens}");
                         assert!(asked[0].line().contains(SENT), "{opens}: {}", asked[0].line());
                         assert_eq!(desk.lock().unwrap().acted, [format!("clicked {opens}"), "clicked Enviar".into()]);
+                    }
+                });
+            }
+
+            /// A site calls both of them "Comentar": the one that brings up the field, and the one that sends what is written there.
+            /// The second is what was ordered. Without a text beside it a second one is the same press again.
+            #[test]
+            fn the_button_that_opens_and_the_one_that_sends_may_have_one_name() {
+                let about = || widget("Chat da Ana", PARAGRAPH, "Chat da Ana");
+                on("asked::the_button_that_opens_and_the_one_that_sends_may_have_one_name", Desk::new(None, vec![about()]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    for (name, writes) in [("Comentar", true), ("Responder", true), ("Compartilhar", false)] {
+                        new_request(&shared).await;
+                        shared.lock().await.asked = "manda oi no chat".into();
+                        desk.lock().unwrap().acted.clear();
+                        let click = [on_button(name)];
+                        now_shows(&desk, vec![about(), widget(name, BUTTON, "")], None, false);
+                        assert_eq!(run_at(&shared, &click).await.error, None, "{name}");
+                        if writes {
+                            now_shows(&desk, vec![about(), widget("Chat", ENTRY, ""), widget(name, BUTTON, "")], Some(1), false);
+                            assert_eq!(run_at(&shared, &[types("oi")]).await.error, None, "{name}");
+                            assert_eq!(run_at(&shared, &click).await.error, None, "{name}: it sends what was ordered");
+                        }
+                        assert!(hud.none_came(), "{name}: nothing was asked");
+                        let (report, asked) = tokio::join!(run_at(&shared, &click), user(&mut hud, vec![(false, nothing())]));
+                        assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO), "{name}");
+                        assert_eq!(asked[0].line().contains(SENT), writes, "{name}: {}", asked[0].line());
+                        assert_eq!(desk.lock().unwrap().acted.len(), 1 + usize::from(writes), "{name}");
                     }
                 });
             }
