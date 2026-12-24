@@ -5067,8 +5067,8 @@ impl BarFit {
     }
 
     /// The same with the search open. For it to be [`SEARCH_OPEN_W`] wide, in
-    /// this order: the title shortens, it goes over the title, and over all
-    /// there is up to the window's buttons.
+    /// this order: the title shortens, it goes over the title, over the views,
+    /// and over all there is up to the window's buttons.
     fn open(self, room: f32, title: f32) -> Self {
         if self.search.is_some_and(|w| w >= SEARCH_OPEN_W) {
             return self;
@@ -5077,9 +5077,12 @@ impl BarFit {
         if self.search.is_some() && room - beside.tools(SEARCH_OPEN_W) >= title.min(TITLE_MIN_W) {
             return beside;
         }
-        let over = room - self.tools(0.0);
-        if over >= SEARCH_OPEN_W {
-            return Self { title: false, search: Some(over), ..self };
+        for views in [self.views, false] {
+            let over = Self { title: false, views, ..self };
+            let field = room - over.tools(0.0);
+            if field >= SEARCH_OPEN_W {
+                return Self { search: Some(field), ..over };
+            }
         }
         // With no title there is nothing to be clear of.
         Self { title: false, views: false, more: false, search: Some(room + TITLE_CLEAR) }

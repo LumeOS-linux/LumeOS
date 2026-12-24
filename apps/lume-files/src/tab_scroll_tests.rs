@@ -1052,6 +1052,7 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
 #[test]
 fn the_bar_gives_way_in_order() {
     let (mut views, mut field) = (true, true);
+    let mut opened = [[true; 3]; 2];
     for w in (520..=1200).rev().map(|w| w as f32) {
         // The page's part of the bar, after back and forward and up to the
         // window's buttons.
@@ -1066,10 +1067,16 @@ fn the_bar_gives_way_in_order() {
         let short = BarFit::of(room, 20.0);
         assert!(room - short.tools(short.search.unwrap_or(BAR_GLYPH)) >= 20.0, "{w}: {short:?}");
         // Open there is room to type, or all there is.
-        for (fit, title) in [(fit, 300.0), (short, 20.0)] {
+        for ((fit, title), was) in [(fit, 300.0), (short, 20.0)].into_iter().zip(&mut opened) {
             let open = fit.open(room, title);
             let field = open.search.expect("a field");
-            assert!(field >= SEARCH_OPEN_W || !open.title && !open.views && !open.more && field == room + TITLE_CLEAR, "{w}: {open:?}");
+            assert!(field >= SEARCH_OPEN_W || !open.more && field == room + TITLE_CLEAR, "{w}: {open:?}");
+            // The folder's menu goes only where there is no room by it, and
+            // what went does not come back in a smaller window.
+            assert_eq!(open.more, room - BAR_GLYPH - TOOLBAR_GAP >= SEARCH_OPEN_W, "{w}: {open:?}");
+            let is = [open.title, open.views, open.more];
+            assert!(is.iter().zip(&*was).all(|(is, was)| *was || !is), "{w}: {open:?} comes back");
+            *was = is;
             let left = room + TITLE_CLEAR - open.tools(field);
             assert!(left >= if open.title { TITLE_CLEAR + title.min(TITLE_MIN_W) } else { 0.0 }, "{w}: {left} left, {open:?}");
             assert!(fit.search.is_none_or(|w| w < SEARCH_OPEN_W) || open == fit, "{w}: {fit:?} becomes {open:?}");
