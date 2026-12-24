@@ -1276,6 +1276,8 @@ pub(crate) mod tests {
             ("lines-says-other", vec![in_part, &["click 30 40"], says, says], 2, true, "Pronto.".to_string()),
             ("lines-says-other-done", vec![in_part, &["click 30 40"], says, &["done \"Escrevi o recado.\""]], 2, true, "Escrevi o recado.".to_string()),
             ("lines-done-other-says", vec![in_part, &["click 30 40"], &["done \"Pronto.\""], says], 2, true, "Pronto.".to_string()),
+            // it asks the user instead, and they read the question as it is
+            ("lines-says-other-asks", vec![in_part, &["click 30 40"], says, &["say \"O campo pede uma senha. Qual é?\""]], 2, true, "O campo pede uma senha. Qual é?".to_string()),
             // the picture shows it that the text is missing, and it cannot be typed
             ("lines-says-other-fails", vec![in_part, &["click 30 40"], says, refused, says], 2, false, FAILED.to_string()),
             // it was asked before
