@@ -400,6 +400,11 @@ impl Proof {
         })
     }
 
+    /// How many things went out, a text and its Enter being two.
+    pub fn deeds(&self) -> usize {
+        self.acts.iter().filter(|act| matches!(act.fate, Some(Fate::Seen | Fate::Ran))).map(|act| if act.kind == Kind::TypeAndEnter { 2 } else { 1 }).sum()
+    }
+
     /// Whether something may have happened and nobody knows.
     pub fn is_in_doubt(&self) -> bool {
         self.acts.iter().any(|act| matches!(act.fate, None | Some(Fate::Unknown)))
@@ -536,16 +541,8 @@ pub fn fate_of_scroll(line: &str) -> Fate {
     if measured || line.starts_with("nothing moved") { Fate::Seen } else { Fate::Ran }
 }
 
-/// Whether the user asked for something to be done, from their own words alone. Only a plain question
-/// says no: "que horas são?". One that names an act, or asks whether the Dive can, is a request:
-/// "Você pode enviar o relatório?". So is anything in doubt.
-pub fn asks_to_act(prompt: &str) -> bool {
-    const ASKS: &[&str] = &[
-        "que", "qual", "quais", "quem", "quando", "onde", "quanto", "quanta", "quantos", "quantas", "como", "cade", "porque", "por que", "o que", "a que", "de que",
-        "de quem", "em que", "what", "which", "who", "when", "where", "how", "why",
-    ];
-    // "Você consegue...", "dá para..."
-    const CAN: &[&str] = &["pode", "poderia", "podia", "podes", "consegue", "conseguiria", "da pra", "da para", "tem como", "daria", "quer", "queria", "can you", "could you", "would you", "will you", "please"];
+/// Whether this word, without accents, is the one of an act.
+fn names_an_act(word: &str) -> bool {
     /// What an act begins with. The ending tells it from a thing: "apaga", and not "página".
     const ACTS: &[&str] = &[
         "abr", "aceit", "acion", "acrescent", "adicion", "agend", "ajust", "alter", "anex", "apag", "apert", "aplic", "apliqu", "arquiv", "arrast", "arrum", "assin", "ativ",
@@ -557,16 +554,29 @@ pub fn asks_to_act(prompt: &str) -> bool {
         "publiqu", "pul", "reabr", "recarreg", "recarregu", "reinici", "remov", "renome", "renomei", "repit", "repet", "reserv", "respond", "restaur", "retir", "rol", "rod", "salv",
         "selecion", "silenci", "sub", "substitu", "tir", "toc", "toqu", "transfer", "transfir", "traz", "trag", "troc", "troqu", "us", "vend", "volt",
     ];
-    /// These ask as often as they order: "que horas sai o voo?", "o que você acha?". They order where they begin
-    /// the sentence.
-    const BY_PLACE: &[&str] = &["acha", "ache", "saia", "sai", "pega", "pegue"];
-    const POLITE: &[&str] = &["por", "favor", "dive", "ei", "oi", "ola", "entao", "agora", "ai"];
     const ENDS: &[&str] = &["", "a", "e", "o", "i", "ar", "er", "ir", "em", "am", "ando", "endo", "indo", "asse", "esse", "isse", "aria", "eria", "iria"];
     const IN_ENGLISH: &[&str] = &[
         "add", "archive", "book", "buy", "cancel", "change", "click", "close", "copy", "create", "delete", "download", "drag", "edit", "erase", "fill", "go", "install", "launch", "make", "move",
         "mute", "open", "order", "paste", "pay", "play", "post", "press", "publish", "put", "remove", "rename", "reply", "run", "save", "scroll", "send", "set", "share", "start", "stop", "submit",
         "switch", "turn", "type", "uninstall", "update", "upload", "write",
     ];
+    IN_ENGLISH.contains(&word) || ACTS.iter().any(|act| word.strip_prefix(act).is_some_and(|end| ENDS.contains(&end)))
+}
+
+/// Whether the user asked for something to be done, from their own words alone. Only a plain question
+/// says no: "que horas são?". One that names an act, or asks whether the Dive can, is a request:
+/// "Você pode enviar o relatório?". So is anything in doubt.
+pub fn asks_to_act(prompt: &str) -> bool {
+    const ASKS: &[&str] = &[
+        "que", "qual", "quais", "quem", "quando", "onde", "quanto", "quanta", "quantos", "quantas", "como", "cade", "porque", "por que", "o que", "a que", "de que",
+        "de quem", "em que", "what", "which", "who", "when", "where", "how", "why",
+    ];
+    // "Você consegue...", "dá para..."
+    const CAN: &[&str] = &["pode", "poderia", "podia", "podes", "consegue", "conseguiria", "da pra", "da para", "tem como", "daria", "quer", "queria", "can you", "could you", "would you", "will you", "please"];
+    /// These ask as often as they order: "que horas sai o voo?", "o que você acha?". They order where they begin
+    /// the sentence.
+    const BY_PLACE: &[&str] = &["acha", "ache", "saia", "sai", "pega", "pegue"];
+    const POLITE: &[&str] = &["por", "favor", "dive", "ei", "oi", "ola", "entao", "agora", "ai"];
     let plain: String = prompt.to_lowercase().chars().map(without_accent).collect();
     let plain = plain.trim();
     // "Que horas são? Depois bloqueia a tela": only one sentence can be only a question.
@@ -577,9 +587,104 @@ pub fn asks_to_act(prompt: &str) -> bool {
     // A voice leaves the mark out, and "quando terminar, avisa" is no question.
     let asks = plain.ends_with('?') || !body.contains(',') && ASKS.iter().any(|w| text.starts_with(&format!(" {w} ")));
     let can = CAN.iter().any(|w| text.contains(&format!(" {w} ")));
-    let act = |word: &&str| IN_ENGLISH.contains(word) || ACTS.iter().any(|act| word.strip_prefix(act).is_some_and(|end| ENDS.contains(&end)));
+    let act = |word: &&str| names_an_act(word);
     let begins = words.iter().find(|word| !POLITE.contains(word)).is_some_and(|word| BY_PLACE.contains(word));
     !(one && asks) || can || begins || words.iter().any(act)
+}
+
+/// How many things a request orders, from the user's own words alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Orders {
+    /// Something to do on the screen, each of them.
+    pub acts: usize,
+    /// Something to be told.
+    pub tells: usize,
+    /// One of them is to be done several times.
+    pub again: bool,
+}
+
+impl Orders {
+    /// "Abre o site, inicia uma corrida e termina", and not "salva o rascunho". Each order begins a part of the sentence, so a
+    /// thing with the name of an act ("a compra", "de busca") is none, and neither is what the user does not want.
+    pub fn of(prompt: &str) -> Self {
+        /// Whole words, for what [`asks_to_act`] leaves out: there they would make an order of a question.
+        const ALSO: &[&str] = &[
+            "acaba", "acabe", "acabar", "acerta", "acerte", "acertar", "acessa", "acesse", "acessar", "assiste", "assista", "assistir", "chega", "chegue", "chegar", "comeca", "comece", "comecar",
+            "continua", "continue", "continuar", "corre", "corra", "correr", "escolhe", "escolha", "escolher", "espera", "espere", "esperar", "ganha", "ganhe", "ganhar", "ir", "joga", "jogue", "jogar",
+            "participa", "participe", "participar", "passa", "passe", "passar", "pega", "pegue", "pegar", "resolve", "resolva", "resolver", "sai", "saia", "sair", "segue", "siga", "seguir", "termina",
+            "termine", "terminar", "va", "vai", "vence", "venca", "vencer", "choose", "complete", "continue", "finish", "pick", "search", "select", "wait", "win",
+        ];
+        const TELLS: &[&str] = &[
+            "conta", "conte", "contar", "diz", "diga", "dizer", "fala", "fale", "falar", "le", "leia", "ler", "mostra", "mostre", "mostrar", "resume", "resuma", "resumir", "ve", "veja", "ver",
+            "ache", "acha", "achar", "check", "find", "read", "show", "summarize", "tell",
+        ];
+        const OPENS: &[&str] = &["abr", "acess", "entr"];
+        const WRITES: &[&str] = &["escrev", "digit", "pesquis", "busc", "busqu", "procur", "mand", "envi", "respond", "post", "public", "renome", "cri"];
+        // Of a thing, or of what is not to be done.
+        const BEFORE_A_THING: &[&str] = &[
+            "a", "o", "as", "os", "um", "uma", "de", "da", "do", "das", "dos", "na", "no", "nas", "nos", "em", "ao", "minha", "meu", "essa", "esse", "esta", "este", "sua", "seu", "nao", "nem", "nunca",
+            "sem", "the", "an", "of", "my", "not", "dont", "without",
+        ];
+        let tells = |word: &str| TELLS.contains(&word);
+        const PRESSES: &[&str] = &["clic", "cliqu", "apert", "toc", "toqu", "marc", "marqu", "selecion"];
+        const THINGS: &[&str] = &["venda", "compra", "busca", "pesquisa", "conta", "troca", "volta"];
+        let (mut orders, mut opened, mut pressed) = (Self::default(), false, false);
+        let spoken = crate::router::normalize_pt(prompt);
+        let goes_on = [" depois em ", " depois no ", " depois na ", " e em ", " e no ", " e na "].iter().any(|word| spoken.contains(word));
+        let parts = crate::risk::clauses(prompt);
+        for part in &parts {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            let free = |i: usize| i == 0 || !BEFORE_A_THING.contains(&words[i - 1]);
+            let does = |word: &str| !tells(word) && (names_an_act(word) || ALSO.contains(&word));
+            // "vai lá" and "vai clicar" order nothing by themselves.
+            let only_goes = |i: usize| ["vai", "va", "ir"].contains(&words[i]) && words.get(i + 1).is_none_or(|next| ["la", "ai", "e"].contains(next) || does(next));
+            // "De compra e venda", "de busca e pesquisa".
+            if words.len() == 1 && THINGS.contains(&words[0]) {
+                continue;
+            }
+            let first = (0..words.len()).find(|i| free(*i) && !only_goes(*i) && (does(words[*i]) || tells(words[*i])));
+            let Some(at) = first else {
+                // "Abre o editor e a calculadora": the same for one thing more.
+                if opened && words.first().is_some_and(|word| ["a", "o", "as", "os", "um", "uma"].contains(word)) {
+                    orders.acts += 1;
+                }
+                // "Clica em primeiro, depois em segundo e em terceiro".
+                if pressed && goes_on && words.first().is_some_and(|word| ["em", "no", "na", "nos", "nas"].contains(word)) {
+                    orders.acts += 1;
+                }
+                continue;
+            };
+            opened = false;
+            pressed = PRESSES.iter().any(|act| words[at].starts_with(act));
+            if tells(words[at]) {
+                orders.tells += 1;
+                continue;
+            }
+            orders.acts += 1;
+            // "Abre o site para jogar uma partida": to open it is not all.
+            let opens = OPENS.iter().any(|act| words[at].starts_with(act));
+            opened = opens || words[at].starts_with("fech");
+            // "Abre o site clica em comprar", as one writes in a hurry. Not after a verb whose words may be a text or a search.
+            if !WRITES.iter().any(|act| words[at].starts_with(act)) {
+                let in_a_hurry = |i: &usize| free(*i) && words[*i].ends_with(['a', 'e']) && does(words[*i]) && !["para", "pra"].contains(&words[*i - 1]) && !only_goes(*i);
+                orders.acts += (at + 2..words.len()).filter(in_a_hurry).count();
+            }
+            let then = (at + 1..words.len()).find(|i| ["para", "pra", "to"].contains(&words[i - 1]) && words[*i].len() > 2 && (does(words[*i]) || tells(words[*i])));
+            match then.filter(|_| opens) {
+                Some(i) if tells(words[i]) => orders.tells += 1,
+                Some(_) => orders.acts += 1,
+                None => {}
+            }
+        }
+        const MANY: &[&str] = &["duas", "tres", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "varias", "two", "three", "four", "five", "several", "many"];
+        let words: Vec<&str> = parts.iter().flat_map(|part| part.split_whitespace()).collect();
+        orders.again = words.windows(2).any(|pair| matches!(pair[1], "vezes" | "times") && (MANY.contains(&pair[0]) || pair[0].parse::<u32>().is_ok_and(|n| n > 1)));
+        orders
+    }
+
+    pub fn are_several(self) -> bool {
+        self.acts + self.tells > 1 || self.acts > 0 && self.again
+    }
 }
 
 fn without_accent(c: char) -> char {
@@ -597,6 +702,27 @@ fn without_accent(c: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_orders_of_a_request_are_counted_by_the_words_of_the_user() {
+        let several = [
+            "abre o site, inicie uma corrida e termine", "Abre o jogo e ganha uma partida", "entra na loja, procura um tênis preto e coloca no carrinho", "abre o editor, escreve bom dia e salva",
+            "abre o site depois clica em entrar", "abre o firefox e o editor", "abre o site da loja clica em ofertas", "clica no botão 5 vezes", "aperta seta para baixo três vezes", "abre o site para jogar uma partida",
+            "abre o jornal e me diz a manchete", "open the site and start a race", "vai no site e começa o jogo",
+            "clica em primeiro depois em segundo e depois em terceiro",
+        ];
+        for asked in several {
+            assert!(Orders::of(asked).are_several(), "{asked}: {:?}", Orders::of(asked));
+        }
+        let one = [
+            "salva o rascunho", "abre o site da prefeitura", "clica em enviar", "Dive, por favor, abre o firefox", "escreve arroz, feijão e batata", "escreve oi na mensagem", "abre a página de busca", "fecha a janela",
+            "vai para baixo", "escreve \"abre o site e clica em comprar\"", "manda a mensagem dizendo que ele abre a loja e fecha às seis", "o que tem nessa página?", "abre o relatório de compra e venda", "não fecha a janela", "apaga a última linha", "clica no botão enviar, no canto da tela",
+        ];
+        for asked in one {
+            assert!(!Orders::of(asked).are_several(), "{asked}: {:?}", Orders::of(asked));
+        }
+        assert_eq!(Orders::of("abre o site, inicie uma corrida e termine"), Orders { acts: 3, tells: 0, again: false });
+    }
 
     fn of(acts: &[(Kind, Option<Fate>)]) -> Proof {
         let mut proof = Proof::default();

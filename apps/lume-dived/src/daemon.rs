@@ -5212,7 +5212,7 @@ fn long_failure(error: &str, sent: bool) -> String {
 }
 
 /// Failed steps the Fast loop goes on after: in one request, and one after the other. Every look at
-/// the screen counts towards [`MAX_LOOKS`], whatever it is for.
+/// the screen counts towards [`MAX_LOOKS`], whatever it is for. A request with several parts gets more, see [`TurnLog::looks`].
 const MAX_RETRIES: usize = 3;
 const MAX_RETRIES_IN_A_ROW: usize = 2;
 const MAX_LOOKS: usize = 5;
@@ -5907,6 +5907,10 @@ struct TurnLog {
     doubt: bool,
     /// The doubt is only of the last press, and the plan had nothing after it.
     only_last: bool,
+    /// What the request orders. With several things the first effect is not the end of it.
+    orders: proof::Orders,
+    /// The model was asked once whether nothing is left, with fewer steps done than there were orders.
+    asked_for_the_rest: bool,
     /// What the next prompt says about all this.
     note: String,
 }
@@ -5964,7 +5968,7 @@ impl TurnLog {
             self.retries += 1;
             self.in_a_row += 1;
         }
-        let goes_on = self.retries <= MAX_RETRIES && self.in_a_row <= MAX_RETRIES_IN_A_ROW;
+        let goes_on = self.retries <= self.tries() && self.in_a_row <= MAX_RETRIES_IN_A_ROW;
         trace::emit("turn.trouble", json!({ "why": self.trouble, "retry": goes_on, "done": self.done.len() }));
         self.tell(
             json!({ "error": clip(error), "not_done": left.iter().take(8).map(clip_step).collect::<Vec<_>>(), "changed": changed.map(clip) }),
@@ -5975,16 +5979,56 @@ impl TurnLog {
         goes_on
     }
 
-    /// The batch ended and the model asked for another look.
+    /// How often the screen is looked at for this request.
+    fn looks(&self) -> usize {
+        const MOST: usize = 20;
+        if self.orders.are_several() { (MAX_LOOKS + 3 * (self.orders.acts + self.orders.tells)).min(MOST) } else { MAX_LOOKS }
+    }
+
+    /// How many plans of this request may break off. A long one meets more that is in the way.
+    fn tries(&self) -> usize {
+        if self.orders.are_several() { MAX_RETRIES + self.orders.acts.min(4) } else { MAX_RETRIES }
+    }
+
+    /// The batch ended, and the model asked for another look or the request has more parts.
     fn goes_on(&mut self, changed: Option<&str>) {
         self.in_a_row = 0;
         self.trouble = None;
         self.left.clear();
+        if self.orders.are_several() {
+            return self.tell(
+                json!({ "changed": changed.map(clip) }),
+                "The request has several parts. Go through them one by one, in the words of the USER, against `done` and the image, and \
+                 plan only what is left. It is over when ALL of them are: only then answer without actions, with \"done\": true and the \
+                 outcome in `say`. If a part cannot be done, answer \"done\": false and name that part in `say`, with the reason.",
+            );
+        }
         self.tell(
             json!({ "changed": changed.map(clip) }),
             "Plan only what is left. If nothing is, answer without actions: \"done\": true only if the image shows the \
              request carried out, and `say` with the outcome.",
         );
+    }
+
+    /// Whether the model says that all is done with fewer steps than there were orders. One step may be two of them, so it is asked
+    /// once, and what it answers then counts.
+    fn asks_for_the_rest(&mut self, deeds: usize) -> bool {
+        if !self.orders.are_several() || deeds >= self.orders.acts || std::mem::replace(&mut self.asked_for_the_rest, true) {
+            return false;
+        }
+        self.tell(
+            json!({ "steps_that_ran": deeds, "orders_of_the_user": self.orders.acts }),
+            "You said that it is over, and fewer steps ran than the USER gave orders. Read the request again, part by part, and look at \
+             the image. Plan what is left. Only if the image shows ALL of it done, answer \"done\": true. If a part cannot be done, \
+             answer \"done\": false and name that part in `say`, with the reason.",
+        );
+        true
+    }
+
+    /// The model gave up on the rest of a request with several parts, and says which.
+    fn in_part(&self, say: &str) -> String {
+        let rest = if say.is_empty() { "O modelo não disse o que faltou." } else { say };
+        format!("Fiz só uma parte: {}. {rest}", self.did())
     }
 
     /// The steps ran and nothing shows that they worked.
@@ -6966,7 +7010,8 @@ async fn run_claude_skydive_loop(
     turn: u64,
     cancel_rx: watch::Receiver<bool>,
 ) -> Option<Climb> {
-    let mut log = TurnLog { note: unsettled(&shared).await, ..TurnLog::default() };
+    let mut log = TurnLog { note: unsettled(&shared).await, orders: proof::Orders::of(prompt), ..TurnLog::default() };
+    let (several, looks) = (log.orders.are_several(), log.looks());
     // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
@@ -6984,7 +7029,7 @@ async fn run_claude_skydive_loop(
 
     // The last click had no picture to go by.
     let mut aims_again = false;
-    for step_idx in 0..MAX_LOOKS {
+    for step_idx in 0..looks {
         // A stop during the last batch or before a new try: the model is not even asked.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
@@ -7004,7 +7049,9 @@ async fn run_claude_skydive_loop(
                 stopped = true;
                 break;
             }
-            if showed {
+            if showed && several {
+                log.goes_on(None);
+            } else if showed {
                 // It worked, only later than the look after it. That was the whole plan: nobody has to be asked.
                 end = Some((true, log.finished()));
                 break;
@@ -7174,12 +7221,18 @@ async fn run_claude_skydive_loop(
 
         if !acts {
             if mode == DiveMode::Act && plan.continue_loop {
-                if step_idx + 1 == MAX_LOOKS {
+                if step_idx + 1 == looks {
                     log.trouble = Some(if log.done.is_empty() { in_plain_words(OUT_OF_LOOKS) } else { TOO_MANY_LOOKS });
                     gave_up = true;
                 }
                 tokio::time::sleep(Duration::from_millis(280)).await;
                 continue;
+            }
+            if mode == DiveMode::Act && plan.done != Some(false) && !log.done.is_empty() && step_idx + 1 < looks {
+                let deeds = shared.lock().await.proof.deeds();
+                if log.asks_for_the_rest(deeds) {
+                    continue;
+                }
             }
             // It would be told as not confirmed: one more look first, and only then.
             if plan.done != Some(false) && waiting.is_some() {
@@ -7206,6 +7259,7 @@ async fn run_claude_skydive_loop(
                     let (sure, fact) = log.with_menu(open, proof);
                     (sure && verdict != Some(false), format!("{fact}{said}"))
                 }
+                Some(false) if several && standing == Fate::Seen && !log.done.is_empty() && log.trouble.is_none() => (false, log.in_part(&say)),
                 Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed(proof))),
                 // Nothing ran: whatever the model says it did, it did not.
                 _ if log.done.is_empty() => (false, log.unconfirmed(proof)),
@@ -7285,7 +7339,7 @@ async fn run_claude_skydive_loop(
             }
             Err(Halted::Retry { error, left, changed }) => {
                 aims_again = error == PICTURE_OLD;
-                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
+                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == looks {
                     gave_up = ![REPEATED, REPEATED_LATER, BROKEN_PLAN].contains(&error.as_str());
                     break;
                 }
@@ -7296,9 +7350,11 @@ async fn run_claude_skydive_loop(
                     log.effect = words;
                 }
                 log.goes_on(changed.as_deref());
-                if let Some(open) = log.menu_unused().filter(|_| !plan.continue_loop) {
+                // The first effect of a request with several parts is not the last.
+                let more = plan.continue_loop || several;
+                if let Some(open) = log.menu_unused().filter(|_| !more) {
                     // One more look, and then what is on the screen is told.
-                    if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == MAX_LOOKS {
+                    if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == looks {
                         end = Some(log.with_menu(open, &shared.lock().await.proof));
                         break;
                     }
@@ -7308,7 +7364,7 @@ async fn run_claude_skydive_loop(
                     } else {
                         log.shows_the_menu();
                     }
-                } else if !plan.continue_loop {
+                } else if !more {
                     if seen && !log.doubt {
                         end = Some((true, log.still_open(log.finished())));
                         break;
@@ -7319,9 +7375,11 @@ async fn run_claude_skydive_loop(
                         }
                         log.looks_closer(changed.as_deref());
                     }
-                } else if step_idx + 1 == MAX_LOOKS {
+                } else if step_idx + 1 == looks {
                     log.trouble = Some(TOO_MANY_LOOKS);
                     gave_up = true;
+                } else if !seen && !plan.continue_loop && !log.looked {
+                    log.looks_closer(changed.as_deref());
                 } else if !seen {
                     // The model wants more, and what it says later is no proof of this one.
                     log.doubt = true;
@@ -9257,6 +9315,8 @@ pub(crate) mod tests {
         });
     }
 
+    const MAY_DO: &str = "escreve no firefox, no lume-edit ou no leitor, manda a mensagem e aperta enter";
+
     pub(crate) fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
         let (events_tx, _) = broadcast::channel(16);
         let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, events_tx);
@@ -9266,7 +9326,7 @@ pub(crate) mod tests {
         st.looked = Some("1".into());
         // the app says nothing of itself: the user agreed to type there, and wants its Enter
         st.turn_guard.told = agreed();
-        st.asked = "escreve no firefox, no lume-edit ou no leitor, manda a mensagem e aperta enter".into();
+        st.asked = MAY_DO.into();
         // a focused window, which keys need (R2-B6b)
         st.wm_state = WmState {
             windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
@@ -19033,7 +19093,8 @@ sys.stdin.read()
             let (config, turn, asked) = {
                 let mut st = shared.lock().await;
                 st.turn_open = true;
-                let asked = Some(st.asked.clone()).filter(|asked| !asked.is_empty()).unwrap_or_else(|| "salva o rascunho".into());
+                // What `acting` lets the Dive do is several orders, and a request with several goes on: these tests are of one.
+                let asked = Some(st.asked.clone()).filter(|asked| !asked.is_empty() && asked != MAY_DO).unwrap_or_else(|| "manda a mensagem".into());
                 st.wm_state.windows.iter_mut().filter(|w| w.title.is_empty()).for_each(|w| w.title = "Início".into());
                 st.config.claude_bin = Some(script.0.join("cli").to_string_lossy().into_owned());
                 (st.config.clone(), st.turns, asked)
@@ -19500,6 +19561,51 @@ sys.stdin.read()
                 assert_eq!((turn.inputs, turn.asked.len()), (1, 3), "{step}");
             }
             crate::actions::tests::describe_screen(None);
+        }
+
+        /// How the user asks: more than one thing in a sentence. The first effect is not the end of it.
+        #[tokio::test]
+        async fn a_request_with_several_parts_goes_on_until_the_last() {
+            let step = |x: usize| format!(r#"{{"ops":[{{"type":"click","x":{x},"y":5}}]}}"#);
+            let page = |to: &str| worked("clicked \"Seguir\"", &format!("the page changed from \"antes\" to \"{to}\""), to);
+            let done = r#"{"say":"Pronto, terminei.","done":true}"#;
+            let asks = |what: &'static str| move |st: &mut SharedState| st.asked = what.into();
+            // the model forgets `continue_loop` every time
+            for (i, asked) in ["abre o site, inicia uma corrida e termina", "entra na loja, procura um tênis preto e coloca no carrinho", "abre o jogo depois começa uma partida e ganha"].into_iter().enumerate() {
+                let turn = run_with(&format!("parts{i}"), &[&step(5), &step(200), &step(400), done], vec![page("1"), page("2"), page("3")], asks(asked)).await;
+                assert_eq!((turn.ok, turn.asked.len()), (true, 4), "{asked}: {}", turn.answer);
+                assert!(turn.answer.starts_with("Pronto, terminei."), "{}", turn.answer);
+                assert!(turn.asked[1..].iter().all(|note| note.contains("The request has several parts")), "{asked}");
+            }
+            // it says that all is done after the first of three: it is asked once, and goes on
+            let turn = run_with("parts-early", &[&step(5), done, &step(200), &step(400), done], vec![page("1"), page("2"), page("3")], asks("abre o site, inicia uma corrida e termina")).await;
+            assert_eq!((turn.ok, turn.asked.len()), (true, 5), "{}", turn.answer);
+            assert!(turn.asked[2].contains("fewer steps ran"), "{}", turn.asked[2]);
+            // one step may be two of the orders: it is not asked twice
+            let turn = run_with("parts-once", &[&step(5), done, done], vec![page("1")], asks("abre o site e entra na conta")).await;
+            assert_eq!((turn.ok, turn.asked.len()), (true, 3), "{}", turn.answer);
+            // what could not be done is told, and what was done before it
+            let gives_up = r#"{"say":"Não achei como terminar a corrida.","done":false}"#;
+            let turn = run_with("parts-half", &[&step(5), &step(200), gives_up], vec![page("1"), page("2")], asks("abre o site, inicia uma corrida e termina")).await;
+            assert!(!turn.ok && turn.answer.starts_with("Fiz só uma parte: ") && turn.answer.ends_with("Não achei como terminar a corrida."), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_request_of_one_thing_takes_one_question() {
+            for (i, asked) in ["salva o rascunho", "abre o site da prefeitura", "clica em seguir"].into_iter().enumerate() {
+                let turn = run_with(&format!("single{i}"), &[CLICK, GIVES_UP], vec![worked("clicked \"Seguir\"", "the page changed from \"antes\" to \"1\"", "1")], |st| st.asked = asked.into()).await;
+                assert_eq!((turn.ok, turn.asked.len()), (true, 1), "{asked}: {}", turn.answer);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_long_request_has_an_end_too() {
+            let more = |x: usize| format!(r#"{{"ops":[{{"type":"hover","x":{x},"y":5}}]}}"#);
+            let plans: Vec<String> = (0..30).map(more).collect();
+            let plans: Vec<&str> = plans.iter().map(String::as_str).collect();
+            let turn = run_with("parts-limit", &plans, (0..30).map(|_| worked("pointed at \"A\"", NOTHING, "")).collect(), |st| st.asked = "abre o site, inicia uma corrida e termina".into()).await;
+            assert_eq!(turn.asked.len(), 14);
+            assert!(!turn.ok && turn.answer.contains("mais passos"), "{}", turn.answer);
         }
 
         #[tokio::test]

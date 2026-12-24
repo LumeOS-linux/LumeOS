@@ -1979,7 +1979,7 @@ fn quoted(asked: &str) -> Vec<&str> {
 }
 
 /// The parts of a request that each order one thing, without what is quoted.
-fn clauses(asked: &str) -> Vec<String> {
+pub(crate) fn clauses(asked: &str) -> Vec<String> {
     let mut bare = String::new();
     let mut quoted: Option<char> = None;
     for c in asked.chars() {
