@@ -192,6 +192,9 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
+    /// The request, when it is to tell somebody something, and every text that was typed for it.
+    message: Option<String>,
+    texts: Vec<String>,
     /// The windows that went away in this request and may come back.
     gone: Vec<Gone>,
     /// Those that came back with another id, and that id, as it came.
@@ -342,6 +345,8 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
+            message: None,
+            texts: Vec::new(),
             gone: Vec::new(),
             other_ids: Vec::new(),
             sends: false,
@@ -546,6 +551,38 @@ impl SharedState {
     /// Whether the next click may send something: the user asked for it, or there is a text that it may send.
     fn may_send(&self) -> bool {
         self.sends || self.ran_once.iter().any(|once| matches!(once, Once::Text { .. }))
+    }
+
+    pub(crate) fn is_message(&self) -> bool {
+        self.message.is_some()
+    }
+
+    pub(crate) fn wrote(&mut self, text: &str) {
+        self.texts.push(crate::router::normalize_pt(text));
+    }
+
+    /// Whether what a field `shows` besides `text` is a draft of the user that this request does not speak of: sent along,
+    /// it would tell somebody what nobody asked for. Not what the request wrote itself, nor the name of whom one answers.
+    pub(crate) fn leaves_draft(&self, shows: &str, text: &str) -> bool {
+        const GOES_ON: &[&str] = &[
+            "completa", "complete", "completar", "termina", "termine", "terminar", "continua", "continue", "continuar", "acrescenta", "acrescente", "acrescentar", "adiciona", "adicione", "adicionar",
+            "rascunho", "escrito", "escrita", "escrevi", "digitei", "digitado", "draft", "finish", "typed", "wrote", "written",
+        ];
+        let Some(asked) = &self.message else { return false };
+        let plain = crate::router::normalize_pt;
+        // What is to be written is no word about it.
+        let asked = asked.replacen(&plain(text), " ", 1);
+        if asked.split_whitespace().any(|word| GOES_ON.contains(&word)) || shows.split_whitespace().all(|word| word.starts_with('@')) {
+            return false;
+        }
+        let mut left = plain(shows);
+        if left.is_empty() {
+            return true;
+        }
+        for ours in self.texts.iter().filter(|ours| !ours.is_empty()) {
+            left = left.replacen(ours.as_str(), " ", 1);
+        }
+        !left.trim().is_empty()
     }
 
     /// Whether this request clicked there already, on the same page.
@@ -3506,6 +3543,8 @@ async fn start_prompt_turn(
         st.gone.clear();
         st.other_ids.clear();
         st.sends = asks_for_a_deed(&prompt);
+        st.message = asks_to_send(&prompt).then(|| crate::router::normalize_pt(&prompt));
+        st.texts.clear();
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
@@ -3903,6 +3942,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
+    (crate::actions::DRAFT_LEFT, DRAFT_KEPT),
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (GO_FIRST, "o próximo passo seria em outra janela"),
@@ -3984,6 +4024,7 @@ const NO_WORDS: &str = "algo não saiu como o esperado";
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
+const DRAFT_KEPT: &str = "acrescentei o texto ao que já estava escrito e não enviei";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 /// What is told of a step that another one of the request may have done already.
 const LIKE_BEFORE: &str = "o passo seguinte parecia repetir o que já foi feito; se é outro, peça só ele";
@@ -4112,6 +4153,9 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
+    }
+    if why == DRAFT_KEPT {
+        return format!("{}. Confira antes de mandar.", first_up(why));
     }
     if [LEFT_WRITTEN, NOT_WHOLE].contains(&why) {
         // It is the user's now: nothing presses Enter on it later.
@@ -4379,6 +4423,11 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
         format!("cliquei em {}", target(name))
     } else if let Some(name) = line.strip_prefix("pointed at ") {
         format!("apontei para {}", target(name))
+    } else if line.ends_with(crate::actions::ADDED) {
+        let enter = if line.starts_with("typed the text and pressed Enter") { " e apertei Enter" } else { "" };
+        format!("acrescentei o texto ao que já estava escrito{enter}")
+    } else if line.ends_with(crate::actions::REPLACED) {
+        "troquei o que estava escrito".into()
     } else if line.starts_with("typed the text") {
         match (line.starts_with("typed the text and pressed Enter"), read) {
             (true, true) => "digitei o texto e apertei Enter".into(),
@@ -5547,6 +5596,7 @@ async fn run_plan(
             let message = matches!(&steps[steps_behind(i, &steps)], Step::Type { text, .. } if asks_to_send(prompt) && !is_an_address(text));
             log.done.push(match (nowhere, sent && message) {
                 (true, _) => format!("mandei o texto, mas {NOWHERE}"),
+                (_, true) if line.ends_with(crate::actions::ADDED) => "enviei o texto junto com o que já estava escrito".into(),
                 (_, true) => "enviei o texto".into(),
                 _ if report.saw.get(i).is_some_and(|saw| saw.idle) => format!("{}, mas não vi nada aparecer", told(line, read, prompt)),
                 _ => told(line, read, prompt),

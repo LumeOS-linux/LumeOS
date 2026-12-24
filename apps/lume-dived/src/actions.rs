@@ -646,6 +646,8 @@ struct Hand {
     in_front_of_menu: bool,
     /// An Enter goes after the text of this step, with it or as the next one.
     enters: bool,
+    /// The last text was added to a draft that nobody asked to send.
+    draft: bool,
 }
 
 #[derive(Debug)]
@@ -2083,14 +2085,38 @@ async fn type_all(
 }
 
 /// Whether a text takes the place of what the field holds: in those of a single line only, and never in an editor.
-fn replaces(element: &Element) -> bool {
+///
+/// Qt says neither of its fields. One in a program of its own, as high as a line and with no line break in what it `shows`,
+/// is of a single line too. In a page it may be the draft of a conversation, and so it may wherever the request `sends`.
+fn replaces(element: &Element, shows: Option<&str>, sends: bool) -> bool {
+    const A_LINE: f64 = 44.0;
     let state = |bit: u32| element.states >> bit & 1 == 1;
-    state(STATE_SINGLE_LINE) && !state(STATE_MULTI_LINE)
+    let looks = || !sends && element.page.is_none() && element.role == "entry" && element.rect.h <= A_LINE && shows.is_some_and(|shows| !has_lines(shows));
+    !state(STATE_MULTI_LINE) && (state(STATE_SINGLE_LINE) || looks())
 }
 
 /// Whether a field that shows `shown` holds `text` and nothing else.
 fn is_alone(shown: &str, text: &str) -> bool {
     shown.split_whitespace().eq(text.split_whitespace())
+}
+
+fn has_letters(shown: &str) -> bool {
+    shown.contains(char::is_alphanumeric)
+}
+
+/// A text of signs alone, as an emoji. Not the ones of a mask.
+fn has_signs(shown: &str) -> bool {
+    shown.chars().any(|c| c >= '\u{2190}' && !c.is_whitespace() && c != '\u{feff}' && c != '\u{fffc}')
+}
+
+/// What a field shows with the text in it.
+struct Written {
+    shown: String,
+    /// Something else is there too: `Some` with what was there before, where that could be read.
+    added: bool,
+    before: Option<String>,
+    /// It took the place of whatever was there.
+    replaced: bool,
 }
 
 /// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Gives what the
@@ -2101,15 +2127,18 @@ async fn type_into(
     element: &Element,
     text: &str,
     enters: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Written>, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
-    let replace = replaces(element);
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
 
     // A password is not read before either.
     let before = if secret { None } else { client.read_text(element).await };
     let empty = before.as_ref().is_some_and(String::is_empty);
+    let says_so = replaces(element, None, true);
+    let looks_so = !says_so && !empty && replaces(element, before.as_deref(), enters || shared.lock().await.is_message());
+    // The value of a cell is more than what one asks to be typed into it.
+    let replace = says_so || looks_so && !client.in_a_table(element).await;
     type_all(shared, (replace && !empty).then(select_all), text, window).await?;
     if secret {
         return Ok(None);
@@ -2164,7 +2193,15 @@ async fn type_into(
             "error": error,
         }),
     );
-    error.map_or(Ok(shown), Err)
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let written = |shown: String| {
+        let (now, all) = (letters(&shown), letters(text).chars().count());
+        // The hint of a field is gone with the first letter: what is still there is a text.
+        let still = |old: &str| if has_letters(old) { now.contains(&letters(old)) && now.chars().count() > all } else { has_signs(old) && shown.contains(old.trim()) };
+        let added = !replace && before.as_deref().map_or(now.chars().count() > all, still);
+        Written { added, before, replaced: replace && !empty, shown }
+    };
+    error.map_or(Ok(shown.map(written)), Err)
 }
 
 /// Compares letters and digits only: fields may reformat what is typed (phone masks, case).
@@ -2185,6 +2222,13 @@ fn holds_text(shown: &str, wanted: &str, replaced: bool) -> bool {
         || wanted_plain.chars().all(|c| c.is_ascii_digit()) && shown_plain.ends_with(&wanted_plain)
 }
 
+/// The end of the line of a text that did not take the place of what was there.
+pub(crate) const ADDED: &str = ", added to what was written there already";
+/// The same for one that did.
+pub(crate) const REPLACED: &str = ", in the place of what was written there";
+/// A text of the user is in the field too, and nobody asked for that one to go.
+pub(crate) const DRAFT_LEFT: &str = "the text was added to a draft that was in the field already, so Enter was not pressed: the user has to look at it and send it";
+
 fn typed_line(submit: bool) -> String {
     if submit { "typed the text and pressed Enter".into() } else { "typed the text".into() }
 }
@@ -2196,7 +2240,7 @@ fn has_lines(text: &str) -> bool {
 /// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
 /// have been an Enter.
 fn only_enter_is_missing(err: &str, text: &str) -> bool {
-    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
+    let left = [CHECK_BEFORE_ENTER, DRAFT_LEFT, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
     left && !has_lines(text)
 }
 
@@ -3128,7 +3172,20 @@ async fn run_step(
             // Nobody asked for an Enter: that it was not pressed is no news.
             let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
             hand.saw.read = shown.is_some();
-            let alone = shown.is_some_and(|shown| replaces(&element) || is_alone(&shown, text));
+            let (added, replaced) = shown.as_ref().map_or((false, false), |written| (written.added, written.replaced));
+            let alone = shown.as_ref().is_some_and(|written| replaces(&element, None, true) || written.replaced || is_alone(&written.shown, text));
+            let draft = {
+                let mut st = shared.lock().await;
+                let old = shown.and_then(|written| written.before).filter(|_| added && actor == Actor::Voice);
+                let draft = old.is_some_and(|old| st.leaves_draft(&old, text));
+                st.wrote(text);
+                draft
+            };
+            hand.draft = draft;
+            if draft && *submit {
+                shared.lock().await.text_is_unsure(true);
+                return Err(DRAFT_LEFT.into());
+            }
             let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters: text.chars().count() };
             let whole = typed.read && !text.trim().is_empty();
             let (sent, title) = {
@@ -3144,10 +3201,17 @@ async fn run_step(
                 sent,
                 words,
             });
-            Ok(typed_line(*submit))
+            if draft {
+                hand.unsure_text = true;
+                shared.lock().await.text_is_unsure(true);
+            }
+            Ok(typed_line(*submit) + if added { ADDED } else if replaced && !hand.enters { REPLACED } else { "" })
         }
         Step::Keys { keys } => {
             let enters = keys.last().is_some_and(|key| ["enter", "return", "kp_enter"].contains(&key.trim().to_lowercase().as_str()));
+            if enters && hand.draft {
+                return Err(DRAFT_LEFT.into());
+            }
             if enters && (hand.unsure_text || shared.lock().await.holds_enter()) {
                 return Err(CHECK_BEFORE_ENTER.into());
             }
