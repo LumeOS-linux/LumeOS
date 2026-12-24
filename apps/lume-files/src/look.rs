@@ -496,6 +496,11 @@ pub fn bar_h() -> f32 {
     if nevoa() { lume_ui::shell::window::height() } else { 0.0 }
 }
 
+/// Of that, what the title is in the middle of.
+pub fn bar_line_h() -> f32 {
+    if nevoa() { lume_ui::shell::window::line_h() } else { 0.0 }
+}
+
 /// The strip of the tabs, when there are any.
 pub fn tabs_h() -> f32 {
     if nevoa() { 36.0 } else { lume_ui::tokens::TAB_H + 4.0 }

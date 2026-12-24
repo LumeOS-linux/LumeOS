@@ -32,7 +32,7 @@ use crate::{App, Message, find, recent, sidebar};
 
 /// Where the menu and the list of recent documents end, from the window's
 /// right edge: under the bar's own controls, before the window's.
-pub const POPOVER_X: f32 = 130.0;
+const POPOVER_IN: f32 = 4.0;
 /// From the bar to the menu under it.
 const MENU_GAP: f32 = 2.0;
 /// The room at the sides of the find bar and of a notice.
@@ -119,7 +119,7 @@ fn footer_fits(room: f32, position: f32, labels: [f32; 3]) -> usize {
 /// Whether the name and its folder are whole on the bar, one over the other: in
 /// large letters they are not.
 fn two_lines() -> bool {
-    Style::Body.line_height() + Style::Subheadline.line_height() + 2.0 * HEADING_AIR <= window::height()
+    Style::Body.line_height() + Style::Subheadline.line_height() + 2.0 * HEADING_AIR <= window::line_h()
 }
 
 /// How tall the find bar is with `rows` rows.
@@ -387,13 +387,18 @@ pub fn under_bar<'a>(card: Element<'a, Message>, close: Message, nop: Message) -
     let card = widget::mouse_area(card).on_press(nop);
     widget::mouse_area(
         container(card)
-            .padding(Padding { top: menu_y(), right: POPOVER_X, ..Padding::ZERO })
+            .padding(Padding { top: menu_y(), right: popover_x(), ..Padding::ZERO })
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End),
     )
     .on_press(close)
     .into()
+}
+
+/// From the window's right to a popover's: by its button, before the window's.
+pub fn popover_x() -> f32 {
+    window::buttons_w() + POPOVER_IN
 }
 
 /// From the window's top to the menu under its bar.

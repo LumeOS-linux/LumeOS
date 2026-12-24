@@ -129,6 +129,7 @@ fn bar(app: &App) -> Element<'_, Message> {
     let title = one_line(text::emphasized(app.meta.window_title(), Style::Body)).class(cosmic::theme::Text::Color(ink));
     window::bar(app.lights, p, framed)
         .maximized(app.core.window.is_maximized)
+        .plain()
         .start(widget::Space::new().width(balance(t.button)))
         .tabs(widget::container(title).center_x(Length::Fill).center_y(Length::Fill))
         .view()

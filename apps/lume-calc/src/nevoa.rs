@@ -28,7 +28,7 @@ pub fn on() -> bool {
 
 const GAP: f32 = 8.0;
 /// The modes in the bar, after its own room: 10 from the window's edge.
-const MODES_IN: f32 = 4.0;
+const MODES_IN: f32 = 9.0;
 /// What is under the bar in the window as it opens, and in the shortest one:
 /// the keys are as large whatever the bar is.
 const BODY_H: f32 = 488.0;
@@ -45,8 +45,9 @@ const SMALL_ICON: f32 = 14.0;
 const CLOCK: f32 = 15.0;
 /// A function's name has at least this at each side of it in its key.
 const NAME_IN: f32 = 6.0;
-/// The history's title and its button, over the history's column.
-const HISTORY_HEAD_W: f32 = 104.0;
+/// The history's title and its button with the window's, over the history's
+/// column.
+const HISTORY_HEAD_W: f32 = 230.0;
 /// The contrast of a large sign, or an icon, with what is under it.
 const READS: f64 = 3.0;
 /// The least an error is, of its size, to be read whole.
@@ -254,7 +255,7 @@ impl App {
             head.push(self.small(p, sym::TRASH, "Clear History", SMALL_ICON, false, Message::ClearHistory));
         }
         let head = widget::row::with_children(head).align_y(Alignment::Center);
-        bar.end(container(head).padding(Padding { left: 14.0, ..Padding::ZERO }).width(HISTORY_HEAD_W)).view()
+        bar.end(container(head).padding(Padding { left: 14.0, ..Padding::ZERO }).width(HISTORY_HEAD_W - window::buttons_w())).view()
     }
 
     /// A button with an icon alone, in the ink of `p`, flat until the pointer is on it; `on`:

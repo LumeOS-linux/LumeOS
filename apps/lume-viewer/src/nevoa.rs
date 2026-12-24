@@ -43,7 +43,7 @@ const PLACE_GAP: f32 = 8.0;
 /// The menu, no narrower than this; and where, from the window's corner: under
 /// its button, or in full screen.
 const MENU_W: f32 = 272.0;
-const MENU_AT: (f32, f32) = (6.0, 130.0);
+const MENU_AT: (f32, f32) = (6.0, 4.0);
 const MENU_FULL: f32 = 12.0;
 const SMALL: f32 = 24.0;
 const CLOSE: f32 = 26.0;
@@ -265,6 +265,11 @@ fn notice(says: &str, undo: bool, p: Palette) -> Element<'_, Message> {
     widget::mouse_area(card).on_press(Message::Nop).into()
 }
 
+/// From the window's right to the menu's, under its button.
+fn menu_right() -> f32 {
+    window::buttons_w() + MENU_AT.1
+}
+
 /// How wide a menu that asks for `wide` is in a `window` this wide (0: not
 /// known yet), and how far from its right side: `right`, or nearer where it
 /// would go out at the left.
@@ -306,7 +311,7 @@ fn menu_view(app: &App) -> Element<'_, Message> {
     lines.push(item(screen, of, "F11", Message::Fullscreen).into());
     lines.push(item("Properties", sym::INFO_CIRCLE, "Alt+Enter", Message::Props(props::Message::Toggle)).into());
 
-    let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, MENU_AT.1) };
+    let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, menu_right()) };
     let (wide, right) = menu_in(app.window.width, wide.get(), right);
     // A press on the card stays there; anywhere else closes the menu.
     let card = widget::mouse_area(menu::menu(lines, app.look).width(wide).keys()).on_press(Message::Nop);
@@ -462,11 +467,11 @@ mod tests {
     /// is room; and under its button unless it would go out.
     #[test]
     fn the_menu_stays_in_the_window() {
-        assert_eq!(menu_in(1100.0, MENU_W, MENU_AT.1), (MENU_W, MENU_AT.1));
-        assert_eq!(menu_in(0.0, 300.0, MENU_AT.1), (300.0, MENU_AT.1));
+        assert_eq!(menu_in(1100.0, MENU_W, menu_right()), (MENU_W, menu_right()));
+        assert_eq!(menu_in(0.0, 300.0, menu_right()), (300.0, menu_right()));
         for window in [crate::view::MIN_WIDTH, 420.0, 700.0] {
             for asks in [MENU_W, 330.0, 500.0] {
-                let (wide, right) = menu_in(window, asks, MENU_AT.1);
+                let (wide, right) = menu_in(window, asks, menu_right());
                 assert!(right >= MENU_FULL && wide + right <= window - MENU_FULL + 0.01, "{asks} in {window}: {wide} {right}");
                 assert!(wide == asks || asks > window - 2.0 * MENU_FULL, "{asks} in {window}: {wide}");
             }

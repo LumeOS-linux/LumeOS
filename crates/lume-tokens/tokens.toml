@@ -789,12 +789,22 @@ between = 2.0
 # with the lights, and only its height is of here.
 [window]
 bar_h = 52.0
+# One with controls of the app's in it. They and the window's buttons are in
+# the middle of `bar_h` all the same, so that these are where they are in any
+# other window, ours or of who leaves its bar to the compositor.
+bar_h_tools = 52.0
 pad_x = 6.0
 gap = 8.0
-# A button: where it is pressed, the disc seen under the pointer, its glyph.
+# A button: how wide it is pressed, its disc, its glyph.
 button = 40.0
 disc = 26.0
 glyph = 15.0
+# The glyph of a control of the app's own there, as tall as `control.height`.
+tool_glyph = 15.0
+# A button like the window's where there is no bar.
+apart = 40.0
+apart_disc = 26.0
+apart_glyph = 15.0
 # The ring of the keyboard's focus is this far out of the disc.
 focus_gap = 1.0
 # From where the page begins to the first control of its side of the bar, and
@@ -1050,6 +1060,12 @@ success_soft = { dark = "button", light = "button" }
 page = { dark = "panel", light = "panel" }
 side = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
 side_ink = { dark = "fg", light = "fg" }
+# A button's disc: at rest, under the pointer, pressed, and at rest in a window
+# that has not the focus. `pressed` is of an app's own control there.
+disc = { dark = { color = "fg", alpha = 0.0 }, light = { color = "fg", alpha = 0.0 } }
+disc_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
+disc_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
+disc_off = { dark = { color = "fg", alpha = 0.0 }, light = { color = "fg", alpha = 0.0 } }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
@@ -1327,7 +1343,12 @@ veil_light = [0.56, 0.56, 0.60]
 veil_light_idle = [0.56, 0.56, 0.60]
 
 [nevoa.window]
-bar_h = 40.0
+bar_h = 34.0
+bar_h_tools = 36.0
+pad_x = 1.0
+button = 32.0
+disc = 24.0
+glyph = 12.0
 page_radius = 0.0
 side_gray = { dark = 42.0, light = 235.0 }
 
@@ -1449,6 +1470,10 @@ side = { dark = "#232428", light = "#F1F1F1" }
 # The whole ink on it with glass behind: as far as it goes in the dark, for the
 # row that is chosen to be seen and what is on it still read.
 side_ink = { dark = "white", light = "fg" }
+disc = { dark = { color = "white", alpha = 0.10 }, light = { color = "#14161E", alpha = 0.08 } }
+disc_hover = { dark = { color = "white", alpha = 0.17 }, light = { color = "#14161E", alpha = 0.14 } }
+disc_pressed = { dark = { color = "white", alpha = 0.24 }, light = { color = "#14161E", alpha = 0.20 } }
+disc_off = { dark = { color = "white", alpha = 0.06 }, light = { color = "#14161E", alpha = 0.05 } }
 pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
 close_hover = { dark = "#B3261E", light = "#B3261E" }
 close_pressed = { dark = "#861D17", light = "#861D17" }
