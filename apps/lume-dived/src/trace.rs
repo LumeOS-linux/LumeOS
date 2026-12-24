@@ -281,6 +281,32 @@ pub fn without_typing(v: &Value) -> Value {
     }
 }
 
+/// What the user read at the end, without what was typed for them. Where a password is about nothing of it is kept.
+pub fn told(text: &str, typed: &[String], secret: bool) -> String {
+    let len = text.chars().count();
+    if secret {
+        return format!("[redacted, {len} chars]");
+    }
+    let mut typed: Vec<&str> = typed.iter().map(|typed| typed.trim()).filter(|typed| !typed.is_empty()).collect();
+    // A long one may have a short one in it.
+    typed.sort_by_key(|typed| std::cmp::Reverse(typed.len()));
+    let mut out = text.to_string();
+    for typed in typed {
+        let (mut left, mut clean) = (out.as_str(), String::new());
+        while let Some(at) = left.find(typed) {
+            let (before, rest) = (&left[..at], &left[at + typed.len()..]);
+            // "5" is no part of "2025".
+            let alone = !before.chars().next_back().is_some_and(char::is_alphanumeric) && !rest.chars().next().is_some_and(char::is_alphanumeric);
+            clean.push_str(before);
+            clean.push_str(&if alone { format!("[redacted, {} chars]", typed.chars().count()) } else { typed.to_string() });
+            left = rest;
+        }
+        clean.push_str(left);
+        out = clean;
+    }
+    out
+}
+
 fn hidden(v: &Value) -> Value {
     json!(format!("[redacted, {} chars]", v.as_str().map_or(0, |s| s.chars().count())))
 }
@@ -536,6 +562,14 @@ pub fn print_stats(days: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_user_read_is_kept_without_what_was_typed() {
+        let typed = ["hunter2".to_string(), "oi".into(), "  ".into()];
+        assert_eq!(told("Escrevi hunter2 e oi, mas foi depois.", &typed, false), "Escrevi [redacted, 7 chars] e [redacted, 2 chars], mas foi depois.");
+        assert_eq!(told("Abri o site.", &typed, false), "Abri o site.");
+        assert_eq!(told("Abri o site.", &[], true), "[redacted, 12 chars]");
+    }
 
     #[test]
     fn recognizes_complaints_from_real_sessions() {

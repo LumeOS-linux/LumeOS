@@ -148,6 +148,8 @@ pub(crate) struct Deeds {
     done: Vec<String>,
     /// What failed since the last thing that ran: before that another way was found.
     failed: Vec<String>,
+    /// The texts that were typed, which nothing keeps after the request. See `trace::told`.
+    pub(crate) typed: Vec<String>,
 }
 
 impl Deeds {

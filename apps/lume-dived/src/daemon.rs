@@ -2867,8 +2867,10 @@ async fn carry_out_in_sight(req: ClientRequest, shared: &Arc<Mutex<SharedState>>
         (None, steps) => {
             let scene = { shared.lock().await.scene_client.clone() }.latest().await;
             let scene = scene.unwrap_or_else(|| Arc::new(Scene::empty(0, None, "")));
-            let steps = steps.into_iter().flatten().filter_map(|raw| parse_step(&raw).ok());
-            steps.map(|step| crate::doing::of(&step, &scene, crate::doing::As::Act)).collect::<Vec<_>>()
+            let steps: Vec<Step> = steps.into_iter().flatten().filter_map(|raw| parse_step(&raw).ok()).collect();
+            let typed = steps.iter().filter_map(|step| if let Step::Type { text, .. } = step { Some(text.clone()) } else { None });
+            shared.lock().await.deeds.typed.extend(typed);
+            steps.iter().map(|step| crate::doing::of(step, &scene, crate::doing::As::Act)).collect::<Vec<_>>()
         }
     };
     let reply = Box::pin(carry_out(req, shared)).await;
@@ -4083,6 +4085,11 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
     st.halt_motion();
+    // For whoever looks for what went wrong: what the user read, by the rule of every text of the trace.
+    let mut typed = std::mem::take(&mut st.deeds.typed);
+    typed.extend(st.ran_once.iter().filter_map(|once| if let Once::Text { text, .. } = once { Some(text.clone()) } else { None }));
+    let secret = in_front(&st.wm_state).map_or_else(|| crate::risk::tells_of_a_password(&st.asked, "", ""), |w| crate::risk::tells_of_a_password(&st.asked, &w.app_id, &w.title));
+    trace::emit("turn.answer", json!({ "ok": ok, "text": trace::told(summary, &typed, secret) }));
     st.ran_once.clear();
     st.unsure_text = false;
     st.active_cancel = None;

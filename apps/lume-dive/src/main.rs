@@ -1475,13 +1475,14 @@ impl Application for DiveApp {
                 DaemonEvent::TurnFinished { summary, .. } => {
                     self.turn_over();
                     self.bubble_text = summary;
-                    self.bubble_updated_at = Some(Instant::now());
+                    // It stays until the next request or Esc: the user may be looking elsewhere when it comes.
+                    self.bubble_updated_at = None;
                     return self.sync_panel();
                 }
                 DaemonEvent::Aborted { reason } => {
                     self.turn_over();
                     self.bubble_text = reason;
-                    self.bubble_updated_at = Some(Instant::now());
+                    self.bubble_updated_at = None;
                     return self.sync_panel();
                 }
                 DaemonEvent::Asked { question } => {
@@ -1927,7 +1928,7 @@ impl Application for DiveApp {
         // waits to expire, and nothing otherwise.
         if !self.overlays.is_empty() {
             subs.push(time::every(Duration::from_millis(16)).map(|_| Msg::AnimTick));
-        } else if !self.bubble_text.is_empty() || self.has_work() && self.going.counts() {
+        } else if !self.bubble_text.is_empty() && self.bubble_updated_at.is_some() || self.has_work() && self.going.counts() {
             subs.push(time::every(Duration::from_millis(500)).map(|_| Msg::AnimTick));
         }
 
@@ -2026,6 +2027,8 @@ impl DiveApp {
             return self.grab();
         }
         self.prompt.clear();
+        self.bubble_text.clear();
+        self.engine_note = None;
         self.update(Msg::HideHud)
     }
 
@@ -2582,6 +2585,35 @@ mod tests {
         let _ = hud.update(event(DaemonEvent::TurnFinished { ok: false, summary: "Fiz: abrir excalidraw.com. Não fiz: clicar em Retângulo.".into() }));
         assert_eq!(hud.current_bubble().as_deref(), Some("Fiz: abrir excalidraw.com. Não fiz: clicar em Retângulo."));
         assert!(hud.going.now.is_none() && !hud.going.counts());
+    }
+
+    #[test]
+    fn an_answer_stays_until_the_next_request_or_esc() {
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let answered = || {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } }));
+            let _ = hud.update(event(DaemonEvent::TurnFinished { ok: false, summary: "Fiz: abrir o site. Não fiz: a corrida.".into() }));
+            assert!(hud.bubble_updated_at.is_none(), "nothing counts down");
+            let _ = hud.update(Msg::AnimTick);
+            assert_eq!(hud.current_bubble().as_deref(), Some("Fiz: abrir o site. Não fiz: a corrida."));
+            hud
+        };
+        let mut hud = answered();
+        let _ = hud.update(Msg::PromptChanged("abre o editor".into()));
+        assert!(hud.current_bubble().is_some(), "not yet: it is only being written");
+        let _ = hud.update(Msg::SubmitPrompt);
+        assert_eq!(hud.current_bubble(), None);
+        let mut hud = answered();
+        (hud.hud_visible, hud.focused) = (true, true);
+        assert!(hud.takes_keyboard());
+        let _ = hud.on_escape();
+        assert_eq!(hud.current_bubble(), None);
+        // a short word of the window itself still goes away
+        let mut hud = answered();
+        hud.say("não deu".into());
+        assert!(hud.bubble_updated_at.is_some());
     }
 
     #[test]
