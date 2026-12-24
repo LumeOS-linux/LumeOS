@@ -4612,8 +4612,8 @@ async fn shown_now(shared: &Arc<Mutex<SharedState>>) -> Option<WordsShown> {
 }
 
 /// Keeps where a step is about to press, and whether this request pressed it already. The model may have decided on
-/// another screen, and the user came back to this one meanwhile.
-async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Target, right: bool, aimed: &Aimed) -> bool {
+/// another screen, and the user came back to this one meanwhile. `to_type`: the press only gives the keyboard.
+async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Target, (right, to_type): (bool, bool), aimed: &Aimed) -> bool {
     let client = { shared.lock().await.scene_client.clone() };
     let scene = client.latest().await;
     #[cfg(test)]
@@ -4633,7 +4633,8 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Targ
             aim.among = scene.among(role, name, area.center());
         }
     }
-    shared.lock().await.was_pressed(aim)
+    let st = shared.lock().await;
+    if to_type { st.was_pressed(aim) } else { st.was_pressed_for_good(aim) }
 }
 
 async fn run_step(
@@ -4659,7 +4660,7 @@ async fn run_step(
     match step {
         Step::Click { at, button, count } => {
             let mut aimed = resolve(shared, at, space).await?;
-            if aims_again(shared, hand, at, *button == DiveMouseButton::Right, &aimed).await {
+            if aims_again(shared, hand, at, (*button == DiveMouseButton::Right, false), &aimed).await {
                 return Err(REPEATED.into());
             }
             let name = name_of(&aimed, at);
@@ -4722,7 +4723,7 @@ async fn run_step(
             }
             if !at.is_empty() {
                 let mut aimed = resolve(shared, at, space).await?;
-                let pressed = aims_again(shared, hand, at, false, &aimed).await;
+                let pressed = aims_again(shared, hand, at, (false, true), &aimed).await;
                 if pressed && !hand.saw.aim.as_ref().is_some_and(|aim| aim.editable) {
                     return Err(REPEATED.into());
                 }

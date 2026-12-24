@@ -650,7 +650,15 @@ impl SharedState {
     /// Whether this request clicked there already, on the same page.
     pub(crate) fn was_pressed(&self, aim: &Aim) -> bool {
         let click = Once::clicked(aim);
-        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()) && !old.only_opened_for(&click, |texts| self.texts.len() > texts))
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()))
+    }
+
+    /// The same for a click that is meant for what is there. A button that only opened the field may send the text now, and is
+    /// not pressed to give anything the keyboard.
+    pub(crate) fn was_pressed_for_good(&self, aim: &Aim) -> bool {
+        let click = Once::clicked(aim);
+        let kept = |old: &Once| old.keeps(&click, &aim.window, &aim.page, self.may_send()) && !old.only_opened_for(&click, |texts| self.texts.len() > texts);
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && kept(old))
     }
 
     /// The lease a task has out of the state. One that was stopped since only has what is left of it.
@@ -6277,7 +6285,9 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
             *unsure = doubtful;
             // One of them is of each press that only opened. Whatever is left over may have sent.
             let kept = st.ran_once.iter().filter(|old| matches!(old, Once::Click { names: here, on, .. } if on.opened && here.iter().any(|name| names.contains(name)))).count();
-            on.opened = crate::actions::times_it_only_opened(&st.turn_guard.told, names) > kept;
+            // With a text of before in the window it may have sent that, from a field that nobody lists.
+            let waits = st.ran_once.iter().any(|old| matches!(old, Once::Text { sent: false, on: there, .. } if !there.is_not_in(&on.window)));
+            on.opened = !waits && crate::actions::times_it_only_opened(&st.turn_guard.told, names) > kept;
             on.texts = st.texts.len();
         }
         if let Once::Text { text, on: here, .. } = &once
