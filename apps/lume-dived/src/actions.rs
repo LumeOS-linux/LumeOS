@@ -4232,7 +4232,8 @@ async fn steps_now(
     // The apps of LumeOS show no field to click instead, so a few shortcuts of theirs are let through to
     // the gate, which judges them by the rules of the app.
     let wm = if actor == Actor::Voice { fresh_wm(shared).await } else { WmState::default() };
-    let known = |keys: &[String]| focused_window(&wm).is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys));
+    let words = { shared.lock().await.asked.clone() };
+    let known = |keys: &[String]| focused_window(&wm).is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys, &words));
     if actor == Actor::Voice
         && let Some(err) = steps.iter().find_map(|step| match step {
             Step::Keys { keys } if !known(keys) => shortcut(keys),

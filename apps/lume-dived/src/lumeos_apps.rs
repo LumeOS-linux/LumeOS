@@ -137,14 +137,18 @@ pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said:
 
 /// The shortcuts that a model may press in these apps, when their file is the one that runs: they show no
 /// field, no menu and no button to do it another way. What each does is still judged by [`verdict`].
-pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String]) -> bool {
+pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String], asked: &str) -> bool {
+    App::of(front).is_some_and(|app| knows(app, keys, asked))
+}
+
+fn knows(app: App, keys: &[String], asked: &str) -> bool {
     let Some(combo) = Combo::of(&DiveInputOp::KeyCombo { keys: keys.to_vec() }) else { return false };
-    match App::of(front) {
-        Some(App::Editor) => combo.goes_in_text() || combo.ctrl("a") || combo.ctrl("s"),
-        Some(App::Files) => combo.makes_a_folder() || combo.looks_in_files() || combo.takes_files() || combo.ctrl("w"),
-        Some(App::Player) => combo.alt_return() || combo.ctrl("o"),
-        Some(App::Calculator) => combo.ctrl("c") || combo.ctrl("v") || combo.undoes(),
-        Some(App::Viewer) => combo.looks_at_a_picture(),
+    match app {
+        App::Editor => combo.goes_in_text() || combo.ctrl("a") || combo.ctrl("s") || is_the_shortcut_of(asked, &combo),
+        App::Files => combo.makes_a_folder() || combo.looks_in_files() || combo.takes_files() || combo.ctrl("w"),
+        App::Player => combo.alt_return() || combo.ctrl("o"),
+        App::Calculator => combo.ctrl("c") || combo.ctrl("v") || combo.undoes(),
+        App::Viewer => combo.looks_at_a_picture(),
         _ => false,
     }
 }
@@ -154,7 +158,9 @@ pub(crate) fn hint(front: &WmWindow) -> Option<String> {
     const FILES: &str = "FILES APP: {\"type\":\"key\",\"keys\":[\"ctrl\",\"shift\",\"n\"]} makes a folder; then type_text with its name, and key Enter. \
          Key F2, type_text and key Enter rename the selected item. To open a file or a folder, give its name as `open.app`.\n";
     const EDITOR: &str = "TEXT EDITOR: type_text needs no click and writes at the cursor. Allowed shortcuts: \"keys\":[\"ctrl\",\"End\"] goes to the end, [\"ctrl\",\"Home\"] to the start, \
-         [\"ctrl\",\"a\"] selects all, only when the user asked to replace, erase or copy the whole text. [\"ctrl\",\"s\"] saves, only when the user asked to save.\n";
+         [\"ctrl\",\"a\"] selects all, only when the user asked to replace, erase or copy the whole text. [\"ctrl\",\"s\"] saves, only when the user asked to save. \
+         Only when the user asked for that very thing: [\"ctrl\",\"x\"] cuts what is selected, [\"ctrl\",\"c\"] copies, [\"ctrl\",\"v\"] pastes, [\"ctrl\",\"z\"] undoes, [\"ctrl\",\"f\"] finds, \
+         [\"ctrl\",\"t\"] opens a new tab, [\"ctrl\",\"shift\",\"s\"] saves as.\n";
     const PLAYER: &str = "PLAYER APP: use keys, not clicks: space plays and pauses, Left and Right skip, \"keys\":[\"alt\",\"Return\"] is full screen.\n";
     const CALCULATOR: &str = "CALCULATOR: type_text the whole sum needs no click, then key Enter.\n";
     const CLICKS: &str = "This app lists no buttons: a click needs `x`,`y` and also `name`, with what is written or drawn there.\n";
@@ -677,6 +683,11 @@ fn writes_the_file(op: &DiveInputOp, said: &str) -> bool {
     }
 }
 
+/// Whether `op` cuts, or takes back what was done: something that was there goes.
+fn takes_from_the_text(op: &DiveInputOp) -> bool {
+    !goes_up(op) && Combo::of(op).is_some_and(|c| c.ctrl("x") || c.undoes())
+}
+
 /// Whether `op` changes, saves or closes the text in front, when that may be another than the one that was asked for. What only
 /// moves there, looks for something or opens another one does not.
 fn touches(op: &DiveInputOp, said: &str) -> bool {
@@ -684,7 +695,8 @@ fn touches(op: &DiveInputOp, said: &str) -> bool {
         "save", "salvar", "salva", "gravar", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "paste", "colar", "discard", "descartar", "reload", "recarregar", "replace", "substituir",
         "fechar", "fecha", "close", "x", "duplicar", "duplicate",
     ];
-    const WITH_CTRL: [&str; 16] = ["a", "c", "f", "g", "h", "i", "l", "n", "o", "t", "0", "plus", "minus", "equal", "Page_Up", "Page_Down"];
+    // Not "c": what is copied would be of another file, and is pasted next.
+    const WITH_CTRL: [&str; 15] = ["a", "f", "g", "h", "i", "l", "n", "o", "t", "0", "plus", "minus", "equal", "Page_Up", "Page_Down"];
     match op {
         DiveInputOp::TypeText { text } => !text.is_empty(),
         // "All" is the button that replaces every match.
@@ -787,6 +799,8 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
     let asks = before.leaves.as_deref() == Some(title.trim());
     let presses = |op: &DiveInputOp| Combo::of(op).is_some_and(|c| matches!(c.key, "Return" | "KP_Enter" | "space"));
     let changes = orders(asked, &CHANGES);
+    // "Recorta isso" is for what the user selected: an Escape would let go of it. What is cut can be pasted and undone.
+    let cuts = |op: &DiveInputOp| asks_to_cut(asked) && Combo::of(op).is_some_and(|c| c.ctrl("x"));
     let mut selected = before.selected(title);
     let mut keyboard = before.keyboard(title);
     // Where nobody knows whether they want all of it changed, Ctrl+A only goes out after their yes, and that one is for the
@@ -797,7 +811,7 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
         let lets_go = if keyboard == Keyboard::NewTab {
             // Nothing is written there yet, but a menu may be open over it.
             writes_over(&op)
-        } else if agreed || !keyboard.in_text() {
+        } else if agreed || !keyboard.in_text() || cuts(&op) {
             false
         } else if writes_over(&op) {
             selected == Selected::Unknown || !changes && selected != Selected::Nothing
@@ -830,6 +844,11 @@ fn acts_without_the_keyboard(op: &DiveInputOp) -> bool {
     let tab = |c: &Combo| c.key == "Tab" && !c.ctrl && !c.alt && !c.superkey;
     let pastes = |c: &Combo| (c.ctrl || c.alt || c.superkey) && (writes_over(op) || matches!(c.key, "z" | "y"));
     matches!(op, DiveInputOp::TypeText { text } if text.contains('\t')) || !goes_up(op) && Combo::of(op).is_some_and(|c| tab(&c) || pastes(&c))
+}
+
+/// Whether `op` changes the text that has the keyboard, by writing over it or by taking back what was done.
+fn changes_the_text(op: &DiveInputOp) -> bool {
+    writes_over(op) || !goes_up(op) && Combo::of(op).is_some_and(|c| c.undoes())
 }
 
 /// Whether `op` clicks somewhere else than in the text, where a second click selects a word.
@@ -1211,13 +1230,13 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
             let answers = asks && (presses || !goes_up(op) && Combo::of(op).is_some_and(|c| c.key == "space"));
             let enters = presses || matches!(op, DiveInputOp::TypeText { text } if text.contains(['\n', '\r']));
             match keyboard {
-                Keyboard::Unsure if writes_over(op) && !answers => return Say::Never(if before.is_without_its_file(title) { NOT_OPEN } else { WHICH_FIELD }),
+                Keyboard::Unsure if changes_the_text(op) && !answers => return Say::Never(if before.is_without_its_file(title) { NOT_OPEN } else { WHICH_FIELD }),
                 // With this title there is no file and no text to lose. With any other it may be the one that zooms, whose
                 // menu takes the Escape that would let go of what is selected.
-                Keyboard::NewTab if title != "Untitled" && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
+                Keyboard::NewTab if title != "Untitled" && changes_the_text(op) && !answers => return Say::Never(WHICH_FIELD),
                 // The editor asks whether to save, over the text.
                 // It may do so of a tab that was not in front, and brings that one, with its mark.
-                Keyboard::Closed if (asks || is_unsaved(title)) && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
+                Keyboard::Closed if (asks || is_unsaved(title)) && changes_the_text(op) && !answers => return Say::Never(WHICH_FIELD),
                 Keyboard::Replace if enters && !answers && !orders(asked, &CHANGES) => return Say::Never(REPLACES),
                 // An editor of before 24/12/2026 gives nothing back. What is typed there is lost, and touches nothing: only that goes out.
                 Keyboard::Back if !answers && (acts_without_the_keyboard(op) || writes_over(op) && (just || !before.is_back(title))) => return Say::Never(WHICH_FIELD),
@@ -1231,7 +1250,7 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     if app == App::Editor && !before.clone().pointing_at(said).may_change(title, ops) {
         return Say::Never(NOT_OPEN);
     }
-    if app == App::Editor && before.doubts(title) && ops.iter().any(|op| writes_the_file(op, said) || wants != Wants::No && (selects_all(op) || touches(op, said))) {
+    if app == App::Editor && before.doubts(title) && ops.iter().any(|op| writes_the_file(op, said) || takes_from_the_text(op) || wants != Wants::No && (selects_all(op) || touches(op, said))) {
         return Say::Never(SAME_NAME);
     }
     if asks_first {
@@ -1452,7 +1471,7 @@ fn settings(op: &DiveInputOp, typed: &str) -> Say {
 fn writes_elsewhere(ops: &[DiveInputOp]) -> bool {
     let leaves = |op: &DiveInputOp| match op {
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => true,
-        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_none_or(|c| !c.plain() && !c.goes_in_text() && !["a", "c", "v", "z"].iter().any(|k| c.ctrl(k))),
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_none_or(|c| !c.plain() && !c.goes_in_text() && !["a", "c", "v", "x", "z"].iter().any(|k| c.ctrl(k))),
         _ => false,
     };
     ops.iter().position(leaves).is_some_and(|at| ops[at + 1..].iter().any(|op| !does_nothing(op)))
@@ -1609,6 +1628,7 @@ fn editor(op: &DiveInputOp, title: &str, asked: &str, said: &str, before: &Typed
             // A window opens for these, with its own rules.
             Some(combo) if combo.ctrl("o") || combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "s" => Say::Go,
             Some(combo) if combo.goes_in_text() || combo.ctrl("v") && asks_to_move(asked) || combo.ctrl("c") || combo.ctrl("a") || combo.ctrl("z") => Say::Go,
+            Some(combo) if is_the_shortcut_of(asked, &combo) => Say::Go,
             Some(combo) if combo.ctrl("v") => ask_to_press(spoken(&combo), name),
             Some(combo) if combo.plain() && !combo.key.starts_with('F') => Say::Go,
             _ => Say::Other,
@@ -1788,6 +1808,36 @@ fn asks_to_save(asked: &str) -> bool {
 }
 
 /// Whether the user asked for files to go somewhere: a cut and a paste are a part of that.
+/// Whether `asked` tells to do what `combo` does in the editor. Not in "não recorta", nor for what the model finds of use.
+fn is_the_shortcut_of(asked: &str, combo: &Combo) -> bool {
+    let has = |list: &[&str]| orders(asked, list);
+    let saves_as = || {
+        let (asked, says) = (low(asked), |word: &&str, list: &[&str]| list.contains(word));
+        let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        // "Salva como", "salva o arquivo como".
+        words.iter().enumerate().any(|(at, word)| {
+            let next = &words[at + 1..words.len().min(at + 5)];
+            says(word, &["salva", "salve", "salvar", "save", "grava", "grave", "gravar"]) && next.iter().any(|word| says(word, &["como", "as"]))
+        }) && asks_to_save(&asked)
+    };
+    match combo {
+        _ if combo.ctrl("x") => asks_to_cut(asked),
+        _ if combo.ctrl("c") => has(&["copia", "copie", "copiar", "copy", "duplica", "duplique", "duplicar", "duplicate"]),
+        _ if combo.ctrl("v") => has(&["cola", "cole", "colar", "paste"]),
+        _ if combo.ctrl("z") => has(&["desfaz", "desfaca", "desfazer", "undo"]),
+        _ if combo.ctrl("f") => has(&["procura", "procure", "procurar", "busca", "busque", "buscar", "pesquisa", "pesquise", "pesquisar", "localiza", "localize", "localizar", "acha", "ache", "achar", "encontra", "encontre", "encontrar", "find", "search"]),
+        _ if combo.ctrl("t") => {
+            let new = has(&["nova", "novas", "new", "uma", "mais", "another"]) && has(&["aba", "abas", "tab", "tabs", "guia", "guias"]);
+            new && has(&["abre", "abra", "abrir", "cria", "crie", "criar", "open", "create", "add"])
+        }
+        _ => combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "s" && saves_as(),
+    }
+}
+
+fn asks_to_cut(asked: &str) -> bool {
+    orders(asked, &["recorta", "recorte", "recortar", "cut"])
+}
+
 fn asks_to_move(asked: &str) -> bool {
     const MOVES: [&str; 27] = [
         "cola", "cole", "colar", "paste", "recorta", "recorte", "recortar", "cut", "move", "mova", "mover", "copia", "copie", "copiar", "copy", "duplica",
@@ -2285,6 +2335,15 @@ mod tests {
         assert_eq!(out.iter().filter(|op| *op == "-").count(), 2, "{out:?}: not line after line up to the start");
         // All of it, when they asked for that.
         assert_eq!(sent("apaga tudo e escreve oi", &[&["ctrl+a"], &["'oi"]]), ["ctrl+a", "'oi"]);
+        // What the user selected is what they want cut, and no Escape lets go of it. Without the word it is as ever.
+        for asked in ["recorta isso", "recorta essa palavra", "cut this"] {
+            assert_eq!(sent(asked, &[&["ctrl+x"]]), ["ctrl+x"], "{asked}");
+        }
+        assert_eq!(sent("recorta a última palavra", &[&["ctrl+End"], &["ctrl+shift+Left"], &["ctrl+x"]]), ["ctrl+End", "-", "ctrl+shift+Left", "ctrl+x"]);
+        for asked in ["não recorta isso", "arruma isso", "apaga isso"] {
+            assert_eq!(sent(asked, &[&["ctrl+x"]]), ["-", "ctrl+x"], "{asked}");
+        }
+        assert_eq!(sent("recorta isso e escreve oi", &[&["'oi"]]), ["-", "'oi"], "only the cut");
         // The question about what is not saved stays open for Enter, and only for that.
         let asking = Typed { leaves: Some("\u{2022} notas.txt".into()), ..Typed::default() };
         let asked = |op: DiveInputOp| keeps("\u{2022} notas.txt", true, vec![op], ASKED, &asking).len();
@@ -2580,6 +2639,10 @@ mod tests {
                 assert_eq!(run(&opens, &[("dados.csv", "", &[keys("Down")]), ("dados.csv", "dados.csv", &on), ("dados.csv", "", change)]), goes, "{there:?}, and a click on it: {change:?}");
                 assert_eq!(run(&opens, &[(NOTES, "", change)]), if change[0] == keys("ctrl+a") { Ok(()) } else { Err(NOT_OPEN) }, "{there:?}: {change:?}");
             }
+            for takes in ["ctrl+x", "ctrl+z"] {
+                let says = super::judge(App::Editor, "dados.csv", "abre dados.csv, recorta isso e desfaz", "", &opens, &[keys(takes)]);
+                assert_eq!(says, if doubt { Say::Never(SAME_NAME) } else { Say::Go }, "{there:?}: {takes}");
+            }
             assert_eq!(run(&opens, &[("dados.csv", "Salvar", &on)]), if doubt { Err(SAME_NAME) } else { Ok(()) }, "{there:?}");
             // What changes nothing that was there still goes.
             let writes = |ops: &[DiveInputOp]| super::judge(App::Editor, "dados.csv", "abre dados.csv e escreve oi", "", &opens, ops);
@@ -2632,7 +2695,7 @@ mod tests {
                 let front = WmWindow { id: "1".into(), app_id: "org.lumeos.Edit".into(), title: (*title).into(), width: 1000, height: 800, ..WmWindow::default() };
                 before = Typed { window: "1".into(), ..before }.during(7).asked(asked).pointing_at(said);
                 // What `check_plan` turns down before any rule of here is asked.
-                let off = |op: &DiveInputOp| matches!(op, DiveInputOp::KeyCombo { keys } if crate::actions::shortcut(keys).is_some() && !knows_shortcut(&front, keys));
+                let off = |op: &DiveInputOp| matches!(op, DiveInputOp::KeyCombo { keys } if crate::actions::shortcut(keys).is_some() && !knows(App::Editor, keys, asked));
                 if ops.iter().any(off) {
                     return Err(OFF);
                 }
@@ -2698,6 +2761,20 @@ mod tests {
             ("vai para a aba contas.txt e escreve oi", &[(NOTES, "a aba contas.txt", &page), ("contas.txt", "", &oi)]),
             ("vai para a outra aba e escreve oi", &[(NOTES, "a outra aba", &page), ("contas.txt", "", &oi)]),
             ("vai para a outra aba e escreve oi", &[("Untitled", "a outra aba", &page), ("Untitled", "", &oi)]),
+            // By the shortcut, where the request is for that.
+            ("recorta isso", &[(NOTES, "", &[keys("ctrl+x")])]),
+            ("recorta a última palavra e cola no começo", &[
+                (NOTES, "", &end), (NOTES, "", &[keys("ctrl+shift+Left")]), (NOTES, "", &[keys("ctrl+x")]), (DIRTY, "", &[keys("ctrl+Home")]), (DIRTY, "", &[keys("ctrl+v")]),
+            ]),
+            ("copia tudo e cola na aba contas.txt", &[(NOTES, "", &all), (NOTES, "", &[keys("ctrl+c")]), (NOTES, "a aba contas.txt", &page), ("contas.txt", "", &[keys("ctrl+v")])]),
+            ("cola aqui", &[(NOTES, "", &[keys("ctrl+v")])]),
+            ("abre dados.csv e cola no fim", &[(NOTES, "dados.csv", &side), ("dados.csv", "", &end), ("dados.csv", "", &[keys("ctrl+v")])]),
+            ("desfaz isso", &[(DIRTY, "", &[keys("ctrl+z")])]),
+            ("undo that", &[(DIRTY, "", &[keys("ctrl+z")])]),
+            ("procura erro", &[(NOTES, "", &[keys("ctrl+f")]), (NOTES, "", &[text("erro")]), (NOTES, "", &enter)]),
+            ("abre uma aba e escreve oi", &[(NOTES, "", &[keys("ctrl+t")]), ("Untitled", "", &oi)]),
+            ("abre uma nova aba", &[(NOTES, "", &[keys("ctrl+t")])]),
+            ("salva o arquivo como relatorio.txt e escreve oi", &[(NOTES, "", &[keys("ctrl+shift+s")]), ("relatorio.txt", "", &oi)]),
             // A button that is not known, and then the text.
             ("coloca em tela cheia e escreve oi", &[(NOTES, "tela cheia", &page), (NOTES, "o texto", &page), (NOTES, "", &oi)]),
             ("abre o menu e escreve oi", &[(NOTES, "três pontos", &page), (NOTES, "", &[keys("Escape")]), (NOTES, "a linha 2", &page), (NOTES, "", &oi)]),
@@ -2713,6 +2790,15 @@ mod tests {
             // As it always was: the name alone does not say that it is in the text.
             ("troca a palavra erro por acerto", &[(NOTES, "erro", &twice), (NOTES, "", &[text("acerto")])], WHICH_FIELD),
             ("escreve oi", &[(NOTES, "", &all)], KEEPS_THE_TEXT),
+            // What is pasted, cut, undone or copied is of the file that was asked for, and with the keyboard in its text.
+            ("abre dados.csv e cola aqui", &[(NOTES, "dados.csv", &side), (NOTES, "", &[keys("ctrl+v")])], NOT_OPEN),
+            ("abre dados.csv e cola aqui", &[(NOTES, "dados.csv", &side), (NOTES, "o texto", &page), (NOTES, "", &[keys("ctrl+v")])], NOT_OPEN),
+            ("abre dados.csv e recorta a linha", &[(NOTES, "dados.csv", &side), (NOTES, "", &[keys("ctrl+x")])], NOT_OPEN),
+            ("abre dados.csv e desfaz", &[(NOTES, "dados.csv", &side), (NOTES, "", &[keys("ctrl+z")])], NOT_OPEN),
+            ("abre dados.csv e copia tudo", &[(NOTES, "dados.csv", &side), (NOTES, "", &[keys("ctrl+c")])], NOT_OPEN),
+            ("abre o menu e cola", &[(NOTES, "três pontos", &page), (NOTES, "", &[keys("ctrl+v")])], WHICH_FIELD),
+            ("abre o menu e recorta", &[(NOTES, "três pontos", &page), (NOTES, "", &[keys("ctrl+x")])], WHICH_FIELD),
+            ("abre o menu e desfaz", &[(NOTES, "três pontos", &page), (NOTES, "", &[keys("ctrl+z")])], WHICH_FIELD),
             ("procura oi", &[(NOTES, "o campo Replace", &page), (NOTES, "", &oi), (NOTES, "", &enter)], REPLACES),
         ];
         let mut wrong = Vec::new();
@@ -2727,9 +2813,22 @@ mod tests {
             assert_eq!((run(asked, &steps[..last]), judged_at_the_end(asked, steps)), (Ok(()), Some(*why)), "{asked}");
         }
         // Shortcuts that the editor has and the Dive does not press, whatever the user says: the model hears it and clicks instead.
-        for key in ["ctrl+c", "ctrl+v", "ctrl+x", "ctrl+z", "ctrl+t", "ctrl+Tab", "ctrl+i", "ctrl+f", "ctrl+h", "ctrl+o", "ctrl+shift+s", "shift+End"] {
-            assert_eq!(run("", &[(NOTES, "", &[keys(key)])]), Err(OFF), "{key}");
+        for (asked, key) in [("vai para a outra aba", "ctrl+Tab"), ("vai para a linha 3", "ctrl+i"), ("abre um arquivo", "ctrl+o"), ("substitui erro por acerto", "ctrl+h"), ("seleciona até o fim da linha", "shift+End")] {
+            assert_eq!(run(asked, &[(NOTES, "", &[keys(key)])]), Err(OFF), "{asked}: {key}");
         }
+        // Nor the others where the user did not ask for that very thing.
+        for key in ["ctrl+x", "ctrl+c", "ctrl+v", "ctrl+z", "ctrl+f", "ctrl+t", "ctrl+shift+s"] {
+            for asked in ["", "arruma isso", "não recorta, não copia, não cola, não desfaz, não procura, não abre uma aba e não salva como outro", "vai para a outra aba e salva"] {
+                assert_eq!(run(asked, &[(NOTES, "", &[keys(key)])]), Err(OFF), "{asked}: {key}");
+            }
+        }
+        // The words are for the editor alone: nothing is pasted or cut by them in a window that may ask for a password.
+        for app in [App::Settings, App::Player, App::Viewer, App::Chooser] {
+            for key in ["ctrl+x", "ctrl+v", "ctrl+z"] {
+                assert!(!knows(app, &[key.to_string()], "recorta, cola e desfaz"), "{app:?}: {key}");
+            }
+        }
+        assert!(!knows_shortcut(&WmWindow { app_id: "org.lumeos.Edit".into(), ..WmWindow::default() }, &["ctrl+v".to_string()], "cola"), "a program that only says that it is the editor");
     }
 
     /// Why the last of `steps` is refused, without the wait that comes before it.

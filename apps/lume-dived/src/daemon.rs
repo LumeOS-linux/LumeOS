@@ -4982,7 +4982,7 @@ pub(crate) fn check_plan(plan: &FastVisionPlan, scene: &Scene, prompt: &str, fro
         let step = parse_step(raw).map_err(|err| (err, "seguir com o passo".to_string()))?;
         // The few that an app of LumeOS takes are judged by its rules as they go out.
         if let Step::Keys { keys } = &step
-            && !front.is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys))
+            && !front.is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys, prompt))
             && let Some(err) = shortcut(keys)
         {
             return Err((err, step_words(&step, scene, prompt)));
