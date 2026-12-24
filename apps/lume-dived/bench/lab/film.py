@@ -4,6 +4,7 @@
     BENCH_FILM=1 bench.py ...        records the screen from before the request to after the end. The result does not depend on it.
     BENCH_FILM=apart bench.py ...    the same, and the caption says that this is a lap apart, and not the one that was measured
     BENCH_FILM_NOTE="..."            a line of its own in the caption, all along: what whoever watches has to know (120 letters)
+    film.py --salvage                takes the films out of the cases that were killed in the middle
     film.py <kept folder> [out.mp4]  puts the caption on: the request, the versions, the clock, the end, and whether it failed
 
 It looks at the outer desktop (sway), so lume-comp draws nothing more for it; the encoder still shares the processor (`film_weight.py`
@@ -76,6 +77,25 @@ class Recorder:
         return {"how": self.how, "bytes": size, "whole": bool(size and not died and not self.cut), "apart": MODE == "apart"}
 
 
+def salvage(box, failures):
+    """Of a case that was killed in the middle: takes out what was filmed, with what is known of it, and puts the caption on."""
+    import shutil
+    box = pathlib.Path(box)
+    if not any((box / "film").glob("*.[mj][kp][vg]")):
+        return None
+    kept = pathlib.Path(failures) / f"{time.strftime('%m%d-%H%M%S')}-killed-{box.name}"
+    kept.mkdir(parents=True)
+    for f in box.iterdir():
+        if f.is_file():
+            shutil.copy(f, kept)
+    shutil.copytree(box / "film", kept / "film")
+    asked = json.loads((box / "versions.json").read_text()).get("asked", "") if (box / "versions.json").exists() else ""
+    (kept / "result.json").write_text(json.dumps({"ok": False, "why": "a volta foi interrompida no meio", "asked": asked, "film": {"whole": False}}))
+    subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), str(kept)], capture_output=True, timeout=600)
+    shutil.rmtree(box, ignore_errors=True)
+    return kept
+
+
 KIND = {"ai": "erro da IA", "hand": "erro da mão", "question": "pergunta à toa", "see": "a conferir no vídeo"}
 LIMITS = {"time": "10 minutos", "tokens": "tokens", "requests": "pedidos", "tokens of the round": "tokens da rodada", "requests to the model": "idas ao modelo"}
 
@@ -97,7 +117,7 @@ def captions(box, began, end, short=""):
     else:
         over = "FALHOU: " + (r.get("why") or "; ".join(r.get("side") or []) or "a bancada não registrou o fim")
     if r.get("asked") and not r.get("asked_at"):  # it never got to the request
-        r |= {"asked_at": began, "total_ms": 0, "reply": "(o pedido não chegou a ser feito)"}
+        r |= {"asked_at": began, "total_ms": 0, "reply": "(não se sabe: a volta não chegou ao fim)" if "interrompida" in r.get("why", "") else "(o pedido não chegou a ser feito)"}
     turns = g.get("turns") or ([{"n": 1, "say": r["asked"], "at": r["asked_at"], "until": r["asked_at"] + (r.get("turn_ms") or r.get("total_ms") or 0) / 1000, "reply": r.get("reply") or "", "tokens": max(sum((r.get("tokens") or {}).values()), r.get("spent") or 0)}] if r.get("asked_at") else [])
     said = "[Script Info]\nPlayResX: 1600\nPlayResY: 1160\nWrapStyle: 0\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Alignment, MarginL, MarginR, MarginV\n"
     said += "Style: head,DejaVu Sans,16,&H00C0C0C0,7,14,14,98\nStyle: turn,DejaVu Sans,28,&H00FFFFFF,7,14,130,8\nStyle: clock,DejaVu Sans Mono,26,&H0000FFFF,9,14,14,8\nStyle: err,DejaVu Sans,20,&H008080FF,7,14,14,50\nStyle: note,DejaVu Sans,22,&H0000A5FF,7,14,14,124\nStyle: over,DejaVu Sans,24,&H0000FFFF,7,14,14,48\n"
@@ -118,6 +138,11 @@ def captions(box, began, end, short=""):
 
 
 def main():
+    if sys.argv[1:2] == ["--salvage"]:  # after a kill, with no case running and before anything is cleaned
+        import tempfile
+        for box in sorted(pathlib.Path(tempfile.gettempdir()).glob("dive-bench-*")):
+            print(salvage(box, pathlib.Path.home() / ".cache/lume-dive-bench/failures") or f"{box}: nothing was filmed")
+        return
     words = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not words:
         sys.exit(__doc__)
@@ -139,7 +164,7 @@ def main():
     # The clock of the machine against the one of the film: pictures that are missing in the middle or at the end show here.
     ran = float((folder / "end.txt").read_text()) - (float((folder / "start.txt").read_text())) if (folder / "end.txt").exists() else 0
     off = abs(ran - (end - began))
-    short = "" if ran and off <= max(2, ran * 0.03) else f"VÍDEO INCOMPLETO: {end - began:.0f} s de {ran:.0f} s"
+    short = "" if ran and off <= max(2, ran * 0.03) else f"VÍDEO INCOMPLETO: {end - began:.0f} s de {ran:.0f} s" if ran else "VÍDEO INCOMPLETO: a gravação foi interrompida"
     captions(box, began, end, short)
     # The strip with the words is above the screen and covers none of it.
     subprocess.run(["nice", "-n19", "ffmpeg", "-y", "-v", "error", *source, "-vf", "scale=1600:1000:force_original_aspect_ratio=decrease,pad=1600:1160:(ow-iw)/2:160:color=0x202020,ass=captions.ass,fps=15",

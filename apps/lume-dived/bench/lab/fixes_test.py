@@ -117,6 +117,10 @@ for name, other, well in (("the same models in the same roles compare", side(tur
                           ("two models that changed places do not", side(answered_by=["sonnet (fast)", "haiku (deep)"]), False), ("nor a model that nobody knows", side(answered_by=[]), False),
                           ("nor a lap that was cut", side(cut="tokens"), False), ("nor another compositor", side(comp="z"), False)):
     check(name, (compare.NOT not in (said := compare.row("c", [side()], [other]))) == well, said)
+whole = {"grade": [{"why_it_ended": "requests", "progress": {"best": 3}}], "paid": {"whole": True, "spent": 10, "trips": [{}], "limit": 200_000}}
+for name, more, well in (("two whole games compare", {}, True), ("one that got less than its limit does not", {"paid": whole["paid"] | {"limit": 90_000}}, False),
+                         ("one that the end of the round cut does not", {"grade": [{"why_it_ended": "tokens of the round", "progress": {"best": 3}}]}, False)):
+    check(name, (compare.NOT not in (said := compare.row("c", [side(**whole)], [side(**whole | more)]))) == well, said)
 check("a role that only one side used is told", "papel deep só no antes" in (said := compare.row("c", [side()], [side(answered_by=["haiku (fast)"])])), said)
 
 plain = {"tools": ["mcp__lume-dive__dive_see"], "servers": ["lume-dive"], "mode": "dontAsk"}
@@ -126,7 +130,39 @@ check("so is another server", bench.breaches([plain | {"servers": ["files"]}, {"
 check("and another mode", bench.breaches([plain | {"mode": "bypassPermissions"}, {"ask": 1}]))
 check("and a CLI that does not say", bench.breaches([{"ask": 1}]))
 
+import bench as b, unittest.mock as mock
+one_case = next(n for n, c in b.CASES.items() if c.say and c.script and not c.by_hud and not c.site and not c.held)
+
+
+def code(*results, paid=True):
+    """How `bench.py` ends, with the cases played by a stand-in."""
+    given = iter(results)
+    argv = ["bench.py", "B" if paid else "A", *[one_case] * len(results), "--comp", __file__, "--dived", __file__, "--no-score", "--note", "t"]
+    with mock.patch.object(sys, "argv", argv), mock.patch.object(b, "outside", lambda *_: dict(next(given))), mock.patch.object(jail, "KEYPER", paid), mock.patch.object(jail, "keyper_ready", lambda: ""), mock.patch.object(ledger, "spent", lambda: 0):
+        try:
+            b.main()
+        except SystemExit as end:
+            return end.code
+
+
+ran = {"case": one_case, "level": "B", "ok": True, "why": "", "side": [], "wall_s": 1, "paid": {"whole": True, "spent": 1, "trips": [], "stopped": ""}}
+fell = ran | {"ok": False, "why": "no progress"}
+with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+    codes = [code(ran), code(fell, ran), code(fell | {"why": "NOT MEASURED: x"}), code(ran | {"breach": ["a model had the tool Bash"]}), code(ran | {"paid": ran["paid"] | {"whole": False}}), code(ran | {"quota": True}), code(ran | {"paid": ran["paid"] | {"stopped": "tokens of the round"}}, ran), code(fell, paid=False)]
+check("a case that failed lets the round go on, and what is unsafe or not counted stops it", codes == [0, 10, 10, 20, 21, 22, 7, 1], codes)
+
 if shutil.which("ffmpeg"):
+    box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+    (box / "film").mkdir()
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=320x200:r=15:d=6", str(box / "film/whole.mkv")], check=True)
+    cut = (box / "film/whole.mkv").read_bytes()
+    (box / "film/screen.mkv").write_bytes(cut[:len(cut) * 3 // 4])  # its writer was killed
+    (box / "film/whole.mkv").unlink()
+    (box / "film/start.txt").write_text("1000")
+    (box / "versions.json").write_text(json.dumps({"asked": "gaste o dinheiro"}))
+    kept = film.salvage(box, TMP / "failures")
+    said = (kept / "film/captions.ass").read_text() if kept and (kept / "film/captions.ass").exists() else ""
+    check("the film of a case that was killed is not lost", kept and (kept / "film.mp4").exists() and all(w in said for w in ("gaste o dinheiro", "interrompida", "INCOMPLETO")), said[-300:])
     for name, claims, well in (("a film as long as the clock says is whole", 6, True), ("a film that lost its end is not", 20, False)):
         box = pathlib.Path(tempfile.mkdtemp(dir=TMP))
         (box / "film").mkdir()

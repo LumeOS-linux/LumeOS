@@ -42,7 +42,7 @@ DOOR = "/run/bench/door"
 OWNERS = os.environ.get("BENCH_OWNERS") == "1"
 KEYPER = os.environ.get("BENCH_KEYPER") == "1"
 KEYPER_PORT, KEYPER_DOOR = 14746, "/run/keyper.sock"  # in the box
-KEYPER_WAY = pathlib.Path(f"/run/user/{os.getuid()}/lume-ia/keyper.sock")  # in the VM: the end of the way from the machine of the user
+KEYPER_WAY = pathlib.Path("/run/lume-ia-porta/keyper.sock")  # in the VM: the end of the way from the machine of the user
 KEYPER_KEY = HOME / ".config/lumeos/keyper.key"
 BOX_CONFIG = pathlib.Path("/run/box-config")  # XDG_CONFIG_HOME of the Dive in the box, when there is a key
 if OWNERS and not os.uname().nodename.startswith("lumeos-"):
@@ -178,13 +178,16 @@ def family(pid):
     return out
 
 
+HURRY = False  # the bench was told to go away, and has about three seconds
+
+
 def stop_box(pid):
     """Ends the box: the ones started from here, by their numbers. In a test VM they are root's."""
     alive = lambda: [str(p) for p, at in all_ if at and born(p) == at]
     kill = lambda name, who: who and subprocess.run([*(["sudo", "-n"] if OWNERS else []), "kill", f"-{name}", *who], capture_output=True)
     all_ = family(pid)
     kill("TERM", [p for p in alive() if p == str(pid)])
-    deadline = time.time() + 6
+    deadline = time.time() + (0.7 if HURRY else 6)
     while alive() and time.time() < deadline:
         time.sleep(0.1)
     kill("KILL", alive())

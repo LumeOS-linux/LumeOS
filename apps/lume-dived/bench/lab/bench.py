@@ -13,7 +13,7 @@ Everything runs in the box of `jail.py` (prove it with `jail.py --prove`). A cas
 lume-comp and Chrome saw the asked effect and no side effect: a tab, a window or a full screen nobody
 asked for, a wrong button, a stray site. Each run is a line of `scores/<level>.jsonl`, with the commit and
 the binaries; `--baseline` marks the run the next ones are compared with. A failure keeps its picture,
-trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
+trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails; in a round by Keyper, with the codes of `ledger.py`.
 """
 import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time, unicodedata
 
@@ -493,7 +493,7 @@ def outside(level, name, a, config):
     if brain and jail.SITE and not jail.KEYPER:
         sys.exit("a model goes to a site only by Keyper")
     if jail.SITE or film.MODE != "0":
-        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": ("false" if os.environ.get("BENCH_FALSE_MODEL") == "1" else "model") if brain else "script", "site": jail.SITE, "weight": os.environ.get("BENCH_FILM_WEIGHT", ""), "note": os.environ.get("BENCH_FILM_NOTE", "")[:120]}))
+        (box / "versions.json").write_text(json.dumps({"dived": origin(a.dived), "comp": origin(a.comp), "case": name, "brain": ("false" if os.environ.get("BENCH_FALSE_MODEL") == "1" else "model") if brain else "script", "site": jail.SITE, "asked": CASES[name].say if brain else "", "weight": os.environ.get("BENCH_FILM_WEIGHT", ""), "note": os.environ.get("BENCH_FILM_NOTE", "")[:120]}))
     ends = site_door.opened(box) if jail.SITE else []
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     python = [sys.executable]
@@ -510,7 +510,9 @@ def outside(level, name, a, config):
         line = next((l for l in out.splitlines() if l.startswith("RESULT ")), None)
         result = json.loads(line[7:]) if line else {"case": name, "level": level, "ok": False, "lab": True, "side": [], "why": "LAB: hung" if hung else "LAB: " + err[-300:]}
     finally:  # the box is dead by now, whatever happened
-        told = lap.end() if lap else None
+        told = lap.end(*[0.5] if jail.HURRY else []) if lap else None
+        if sys.exception() and film.MODE != "0" and not jail.HURRY:  # what was filmed stays. In a hurry it is left where it is, for `film.py --salvage`
+            film.salvage(box, FAILURES)
         for end in ends:
             end.close()
     if told:
@@ -718,8 +720,12 @@ def main():
     paid = a.level == "B" and jail.KEYPER
     most_tokens, already = a.tokens, ledger.spent() if paid else 0
     import signal
-    for s in (signal.SIGTERM, signal.SIGHUP):  # as Ctrl+C: the box is ended and the lap is closed on the way out
-        signal.signal(s, lambda n, _: sys.exit(128 + n))
+
+    def leave(n, _):  # the box is ended and the lap is closed on the way out
+        jail.HURRY = True
+        sys.exit(128 + n)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, leave)
     for turn in range(a.runs):
         for name in names:
             if paid:
@@ -727,7 +733,7 @@ def main():
                 # A game counts for how far it got, and may be cut short. Of another case half says nothing: it starts only if it can end.
                 if left < (ledger.FIRST if jail.SITE else most_tokens):
                     print(f"STOPPED before {name}: {left} tokens left, and it may take {most_tokens}", flush=True)
-                    sys.exit(7)
+                    sys.exit(ledger.FULL)
                 a.tokens = min(most_tokens, left)
             r = outside(a.level, name, a, config)
             if r.get("lab") and not r.get("wrong_program") and not jail.SITE and not paid:  # one more chance for the lab, never for the Dive
@@ -743,14 +749,17 @@ def main():
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
             shown = "reserve" if CASES[name].held else (r["why"] or "; ".join(r["side"]))
             print(f"{'ok  ' if r['ok'] else 'FAIL'} {name:<22}{r['wall_s']:>4} s  {'' if r['ok'] else shown[:140]}  {r.get('kept', '')}", flush=True)
+            stop_round = lambda code, why: (print(f"STOPPED: {why}", flush=True), sys.exit(code if paid else why))
             if r.get("wrong_program"):
-                sys.exit("nothing here can be measured: stopped")
-            if r.get("quota"):
-                sys.exit("the model says the quota is short: stopped")
+                stop_round(ledger.BROKEN, "nothing here can be measured")
             if r.get("breach"):
-                sys.exit(f"stopped: {'; '.join(r['breach'])}")
+                stop_round(ledger.UNSAFE, "; ".join(r["breach"]))
             if paid and not r["paid"]["whole"]:
-                sys.exit("stopped: nobody knows what that one spent, and it counts as its whole limit")
+                stop_round(ledger.UNCOUNTED, "nobody knows what that one spent, and it counts as its whole limit")
+            if paid and r["paid"]["stopped"] == "tokens of the round":
+                stop_round(ledger.FULL, "the tokens of the round are over")
+            if r.get("quota"):
+                stop_round(ledger.QUOTA, "the model says the quota is short")
             if not paid and (spent := sum(map(cost, results))) >= a.all_tokens:
                 sys.exit(f"{spent} tokens spent: stopped")
     print()
@@ -758,7 +767,7 @@ def main():
     show(now, base and base["cases"], a.level)
     if not a.no_score:
         write_score(a, results)
-    sys.exit(any(not r["ok"] for r in results))
+    sys.exit((ledger.FAILED if paid else 1) if any(not r["ok"] for r in results) else 0)
 
 
 if __name__ == "__main__":

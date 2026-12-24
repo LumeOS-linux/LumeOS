@@ -9,6 +9,7 @@ was cut or that nobody counted. A game is judged by how far it got; the time com
 import argparse, collections, json, re, statistics, sys
 
 NOT = "não comparável"
+FULL = 200_000  # the limit of a whole game
 
 
 def roles(runs):
@@ -30,6 +31,9 @@ def why_not(a, b):
             out.append(f"{side}: {len(bad)} de {len(runs)} voltas sem medida, cortadas ou sem contagem")
     if out:
         return out
+    for side, runs in (("antes", a), ("depois", b)):
+        if any((g := game(r)) and (g["why_it_ended"] in ("tokens of the round", "quota") or (r.get("paid") or {}).get("limit", FULL) < FULL) for r in runs):
+            out.append(f"{side}: o jogo não rodou inteiro")
     ours, theirs = roles(a), roles(b)
     if any(r.get("level") == "B" for r in a + b):
         out += [f"{side}: não se sabe que modelo respondeu" for side, runs in (("antes", a), ("depois", b)) if any(not r.get("answered_by") and (r.get("paid") or {}).get("trips") for r in runs)]
@@ -40,9 +44,13 @@ def why_not(a, b):
     return out
 
 
+def game(r):
+    g = (r.get("grade") or [{}])[0] if isinstance(r.get("grade"), list) else {}
+    return g if isinstance(g, dict) and "why_it_ended" in g else None
+
+
 def far(r):
-    g = (r.get("grade") or [{}])[0] if r.get("grade") else {}
-    return g.get("progress", {}).get("best") if isinstance(g, dict) and "why_it_ended" in g else None
+    return (game(r) or {}).get("progress", {}).get("best")
 
 
 def row(case, a, b):

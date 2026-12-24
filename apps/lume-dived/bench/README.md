@@ -77,7 +77,8 @@ purpose before you trust it, and check that a run where nothing happens fails to
 The key is not in the box, nor with the user of the bench: another user of the VM has it, takes the invented one off each request and
 puts the real one on. The same program counts, in a file outside of the box, and lets a trip to a model out only when it fits.
 `ledger.py` opens a lap for each case, with its limit, and closes it. A cost that nobody knows counts as the whole limit of its lap,
-and stops the round. The browser opens no `file://`, by policy. The box dies with the bench, however that ends.
+and stops the round. How a round ends is told by its code, at the top of `ledger.py`: 0 and 10 (a case failed) go on, 7 is out of
+tokens, any other stops everything. After a kill, `film.py --salvage` takes out what was filmed. The browser opens no `file://`, by policy. The box dies with the bench, however that ends.
 
 `lab/compare.py` puts two versions side by side. It says `não comparável` by itself when a role had another model, or when the two were
 not taken in the same way.

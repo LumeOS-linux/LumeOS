@@ -4,12 +4,16 @@
     neal.py prove                                     the box, and the door of the site
     neal.py rehearse [case...] --comp X --dived Y     local pages, scripted brain: no model, no internet
     neal.py rehearse-model --comp X --dived Y         local pages, the real CLI, the FALSE Keyper of the VM
-    neal.py first --comp X --dived Y                  the round, one game: stops the round if tokens are not counted or there is no quota
+    neal.py first --comp X --dived Y                  the round, one game
     neal.py rest --comp X --dived Y                   the other games
 
 A game of the round is one whole lap, always filmed, for every version of the Dive: they compare with one another, and not with a number
 that was taken with no film. `--weight 3,1%` is what the recorder was found to cost (`film_weight.py`); without it, the lines and the
 caption say that it was not measured. What decides is how far it got in the game; the time comes second.
+
+It ends with 0, or with 10 when a game failed or could not be measured: the others go on. Any other code stops the round (`ledger.py`):
+tokens that nobody counted, no quota, no room, a model or a browser with what it may not have. The order of the games is fixed, the best
+to watch first, and the same for every version: the last ones may not fit in the round, and then they are not compared (`compare.py`).
 
 The limits are written here and in `neal_cases.py`, and no option raises them: 10 minutes, 10 requests and 200 thousand tokens a game,
 1 million a round, with all its versions. What the earlier games spent, and which were played by which version, is read in `ledger.py`: a round
@@ -58,17 +62,16 @@ if real:
     if a.cases:
         sys.exit("the round goes in its own order: first, and then rest")
     version = bench.md5(a.dived)
-    mine = [l for l in ledger.laps() if l["version"] == version and l["case"].startswith("neal-")]  # out of the reach of a box that fell, and of what cleans the bench
-    played = ledger.played(version, "neal-")
+    played = ledger.played(version, "neal-")  # out of the reach of a box that fell, and of what cleans the bench
     names = [f"neal-{g}" for g in GAMES if f"neal-{g}" not in played]
     if a.what == "first":
         if played:
-            sys.exit(f"the first game of the version {version} was played already")
+            print(f"the first game of the version {version} was played already")
+            sys.exit(ledger.WELL)
         names = names[:1]
-    elif not any(l["whole"] and l["trips"] for l in mine):  # one game that counted, before any other
-        sys.exit(f"no game of the version {version} counted its tokens yet: `first` comes first")
     if not names:
-        sys.exit(f"all the games of the version {version} were played")
+        print(f"all the games of the version {version} were played")
+        sys.exit(ledger.WELL)
     print(f"version {version}, games: {', '.join(names)}; {ledger.spent()} tokens spent of {neal_cases.ROUND}, all the versions together")
 else:
     names = a.cases or (["ens-model"] if a.what == "rehearse-model" else [n for n, c in neal_cases.CASES.items() if c.site == "local" and c.script])
