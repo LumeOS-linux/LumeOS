@@ -5482,7 +5482,7 @@ impl Application for App {
             view::content_bg,
         );
         let mut item_layers = vec![items];
-        item_layers.extend(view::selection_bar(tab));
+        item_layers.extend(view::selection_bar(tab, self.content_w()));
         item_layers.push(header_col.width(Length::Fill).into());
         let items = iced::widget::Stack::with_children(item_layers).width(Length::Fill).height(Length::Fill);
         let mut main = widget::column::with_capacity(3).push(items);
