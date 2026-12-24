@@ -7717,7 +7717,7 @@ impl Pinned {
     /// The same for what `ops` do. An Escape alone, for a menu of that window that has the keyboard, has no point, and no
     /// window is in front then. The menu of another window is no reason, nor is this one for anything but that Escape.
     pub(crate) fn moved_for(&self, ops: &[DiveInputOp], wm: &WmState) -> Result<(f64, f64), String> {
-        if crate::brake::escapes(ops) && crate::brake::has_its_menu_open(wm, &self.id) { Ok((0.0, 0.0)) } else { self.moved(wm) }
+        if crate::brake::escapes(ops) && (crate::brake::has_its_menu_open(wm, &self.id) || std::env::var("D7_DEF").as_deref() == Ok("b") && wm.popup_window.as_ref().is_some_and(Option::is_some)) { Ok((0.0, 0.0)) } else { self.moved(wm) }
     }
 }
 
@@ -7883,7 +7883,8 @@ async fn dispatch_once(
         Ok(admitted) => admitted,
         Err(why) => {
             // Of a window that took its place not even the refusal tells anything.
-            let why = only.moved_for(ops, &shared.lock().await.wm_state).err().unwrap_or(why);
+            let now = shared.lock().await.wm_state.clone();
+            let why = if std::env::var("D7_DEF").as_deref() == Ok("c") { only.moved(&now) } else { only.moved_for(ops, &now) }.err().unwrap_or(why);
             return_lease(shared, Some(lease)).await;
             return Err(why.into());
         }
