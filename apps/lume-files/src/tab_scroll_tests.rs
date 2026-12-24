@@ -1242,6 +1242,36 @@ fn a_dragged_column_leaves_the_others_and_the_names() {
     assert!(dragged > 0 && back > 0, "{dragged} dragged, and in {back} there was room for another");
 }
 
+/// The search that is not open says «Search» or is just its button, never a
+/// word that is cut, with any letters.
+#[test]
+fn the_closed_search_is_not_cut() {
+    if !look::nevoa() || !crate::test_home::alone("tab_scroll_tests::the_closed_search_is_not_cut") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    for size in [11.0_f32, 12.5, 15.0, 18.0, 24.0] {
+        lume_ui::text::set_scale(size / 13.0);
+        let all = view::label_w("Search", lume_ui::text::Style::Body, false);
+        for title in ["Many", "A folder of a name so long that it does not fit in the bar with the rest"] {
+            sim.app.tab_mut().title = title.into();
+            let mut said = 0;
+            for w in (520..=1400).step_by(20).map(|w| w as f32) {
+                let words = words(&mut sim, w);
+                if let Some((_, at)) = words.iter().find(|(text, _)| text == "Search") {
+                    said += 1;
+                    let field = sim.app.bar_fit().search.expect("the field");
+                    let room = field - 2.0 * lume_ui::tokens::now().field.pad_x - look::FIELD_GAP - lume_ui::text::Style::Body.size();
+                    assert!(at.width >= all - 1.0 && room >= all - 1.0, "{size}, {title}, {w}: {} and {room} of its {all}", at.width);
+                }
+            }
+            assert!(said > 0, "{size}, {title}: there was never a field");
+        }
+    }
+    lume_ui::text::set_scale(was);
+}
+
 /// The bar has room for all there is in it down to the smallest window, and
 /// gives way in order: the field, the title, the field for a button, the views.
 #[test]
