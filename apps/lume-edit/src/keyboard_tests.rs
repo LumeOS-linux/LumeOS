@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use cosmic::iced::advanced::widget::{Id, Operation, operation};
-use cosmic::iced::core::renderer::Headless;
+use cosmic::iced::core::renderer::{Headless, Style};
 use cosmic::iced::core::{clipboard, mouse, window as core_window};
 use cosmic::iced::futures::{StreamExt, executor::block_on};
 use cosmic::iced::keyboard::{Event as Keys, Location, key};
@@ -80,6 +80,7 @@ impl Window {
         let mut window = Self { app, cache: Cache::default(), renderer, tokio, dir };
         let task = window.app.open_one(window.dir.join("proj/note.txt"));
         window.done(task);
+        window.rests();
         window.click(TEXT);
         window.types("a");
         assert_eq!(window.typed(), "a");
@@ -127,6 +128,9 @@ impl Window {
         for message in messages {
             self.send(message);
         }
+        // The text only gets its size, and its lines, when it is drawn: a click before that finds none.
+        let ink = Style { text_color: cosmic::iced::Color::BLACK, ..Default::default() };
+        self.with(|ui, renderer| ui.draw(renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Available(at)));
     }
 
     /// What slides is where it stops, and is drawn there.
