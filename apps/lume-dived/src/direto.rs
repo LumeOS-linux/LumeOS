@@ -147,6 +147,7 @@ How to work:
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Use ctrl+l for the browser address bar, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
+- When the page or app shows a key for what you want (a hint beside a button, a menu or a tooltip), press that key instead of clicking: nothing can be in its way.
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - You can draw, in any app with a canvas. Never reply that you cannot. For a drawing go by "Drawing" below.
 - If a page asks for proof that a person is there (a captcha, "verify you are human"), do not touch it: use only say to tell the user that it is for them to do, and stop.
@@ -1234,6 +1235,7 @@ mod tests {
         assert!(rules.contains("the click and the type line in the same reply") && rules.contains("less one second") && rules.contains("never a higher one"));
         assert!(rules.contains("always Practice, never a race against other people") && rules.contains("One race is one"));
         assert!(rules.contains("The free area is what no panel") && rules.contains("shape tools of the app before its pen") && rules.contains("always made with the arrow tool"));
+        assert!(rules.contains("press that key instead of clicking"));
         assert!(rules.contains("closed and filled") && rules.contains("made once, well, and copied"));
         for gone in ["an arrow with corners", "Never send", "delete, buy", "signature", "arrow X1", "box X Y"] {
             assert!(!rules.contains(gone), "{gone}");
