@@ -1841,6 +1841,7 @@ pub fn items<'a>(
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
+    .lid(look::nevoa() && tab.view == View::List)
     .melt(if look::nevoa() && tab.view == View::Grid { MELT_H } else { 0.0 })
     .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
@@ -1857,10 +1858,10 @@ pub fn items<'a>(
         .on_right_press_window_position();
     let shown: Element<'a, Message> = match tab.view {
         View::List => {
-            // The new look's header is as solid as the page, and the rows end
-            // where it does.
+            // The new look's header is as solid as the page (`marquee` draws it),
+            // and the rows end where it does.
             let over: Element<'a, Message> = if look::nevoa() {
-                widget::container(widget::Space::new()).width(Length::Fill).height(list_inset).class(fill(content_bg)).into()
+                widget::Space::new().into()
             } else {
                 let fade_h = list_inset + 34.0;
                 tahoe_top_fade(fade_h, (HEADER_ROW_H * 0.65 + top_inset) / fade_h)

@@ -778,10 +778,13 @@ fn what_is_scrolled_ends_clean_under_the_bar() {
         std::thread::sleep(Duration::from_millis(400));
         sim.frames();
         sim.app.tab_mut().select_all();
-        for (dark, scale) in [(false, 1.0_f32), (false, 1.3333), (true, 1.0), (true, 1.3333)] {
+        // Where the bar ends is on a whole px in some, and in some on a part of
+        // one, over and under its half.
+        let scales = [1.0_f32, 16.0 / 15.0, 1.25, 1.3333, 1.5, 5.0 / 3.0, 2.0];
+        for (dark, scale) in scales.map(|scale| (false, scale)).into_iter().chain([(true, 1.0), (true, 1.3333)]) {
             look::set_dark(dark);
             sim.app.scale = scale;
-            for y in [0.0_f32, 200.0, 206.0, 212.0, 218.0, 224.0] {
+            for y in [0.0_f32, 200.0, 206.5, 212.0, 218.5, 224.0] {
                 let what = format!("{view:?}, dark {dark}, at {scale}, scrolled to {y}");
                 sim.app.tab_mut().scroll_y = y;
                 sim.done(view::scroll_task(y));
