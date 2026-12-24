@@ -58,6 +58,8 @@ data class UniversalState(
     /** The desktop is not on this network, and could be reached if Tailscale were on here. */
     val tailscaleOff: Boolean = false,
     val inject: Inject = Inject.NONE,
+    /** The desktop's pointer is here now. */
+    val visited: Boolean = false,
 )
 
 /**
@@ -424,11 +426,12 @@ class UniversalLink(
         }
 
         private fun take(m: FromDesktop) {
-            if (paused && m !is FromDesktop.Ping && m !is FromDesktop.Rest && m !is FromDesktop.HidClose && m != FromDesktop.Leave) return
+            if (paused && m !is FromDesktop.Ping && m !is FromDesktop.Rest && m !is FromDesktop.HidClose && m != FromDesktop.Leave && m != FromDesktop.Resume) return
             when (m) {
                 is FromDesktop.Ping -> say(ToDesktop.pong(m.n))
                 FromDesktop.Enter -> {
                     visiting = true
+                    _state.value = _state.value.copy(visited = true)
                     // The desktop pings four times a second meanwhile.
                     sock.soTimeout = VISIT_SILENCE_MS
                     watch()
@@ -445,6 +448,7 @@ class UniversalLink(
                     _state.value = _state.value.copy(cable = m.on)
                     if (!visiting) sock.soTimeout = idleSilence()
                 }
+                FromDesktop.Resume -> pause(false)
                 is FromDesktop.HidOpen -> open(m)
                 is FromDesktop.HidLine -> write(m.which, m.line)
                 is FromDesktop.HidClose -> shut(m.which)
@@ -468,6 +472,7 @@ class UniversalLink(
         private fun leave() {
             if (!visiting) return
             visiting = false
+            _state.value = _state.value.copy(visited = false)
             runCatching { wifiLock.release() }
             PointerService.instance?.take(FromDesktop.Leave)
         }

@@ -170,6 +170,8 @@ enum class Inject { NONE, TOUCH, HID, /** The person paused it here: not by the 
 sealed interface FromDesktop {
     data object Enter : FromDesktop
     data object Leave : FromDesktop
+    /** The person took back there the pause made here. */
+    data object Resume : FromDesktop
     /** [x], [y] in px of the screen as it is turned now; [wheel] up and [pan] right positive. */
     data class Pointer(val x: Float, val y: Float, val buttons: Int, val wheel: Int, val pan: Int) : FromDesktop
     data class Text(val text: String) : FromDesktop {
@@ -209,6 +211,7 @@ sealed interface FromDesktop {
                 0x08 -> if (size != 1) null else which()?.let(::HidClose)
                 0x09 -> if (size != 4) null else Ping(p.int)
                 0x0a -> if (size != 1) null else Rest(p.get().toInt() != 0)
+                0x0d -> Resume.takeIf { size == 0 }
                 else -> null
             }
         }

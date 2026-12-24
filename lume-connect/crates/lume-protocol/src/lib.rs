@@ -582,6 +582,11 @@ pub enum LocalRequest {
         #[serde(default)]
         usb_ready: bool,
     },
+    /// Universal Control paused on the device goes on again: `device` is its `serial` in
+    /// `universal.json`. Answered when the device has done it.
+    UniversalResume {
+        device: String,
+    },
     SidecarStop {
         device: Option<String>,
         session_id: Option<String>,

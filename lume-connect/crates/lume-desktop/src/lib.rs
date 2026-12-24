@@ -768,6 +768,10 @@ impl DaemonState {
                     Err(e) => LocalResponse::err(e),
                 }
             }
+            LocalRequest::UniversalResume { device } => match lume_universal::resume(&device).await {
+                Ok(()) => LocalResponse::ok(json!({ "on": true })),
+                Err(e) => LocalResponse::err(e),
+            },
             LocalRequest::SidecarStop {
                 device,
                 session_id,
