@@ -1354,6 +1354,32 @@ impl Page {
             _ => None,
         };
         #[cfg(test)]
+        if let Some(state) = which.strip_prefix("linha-") {
+            use pair_key::{Key, Standing};
+            let (standing, is_pending) = match state {
+                "antigo" => (Standing::Old, false),
+                "falta-pc" => (Standing::Closed, true),
+                "com-chave" => (Standing::Keyed, false),
+                _ => (Standing::Closed, false),
+            };
+            let dev = |id: &str, name: &str, kind: &str| PeerDevice {
+                id: id.into(),
+                name: name.into(),
+                kind: kind.into(),
+                online: true,
+                transport: "WSS Relay".into(),
+                battery: Some(64),
+                charging: false,
+                signal: "5G".into(),
+                clip_sync: true,
+                notif_mirror: true,
+                radios: true,
+                key: Some(Key { standing, is_pending }),
+            };
+            self.connect.devices = vec![dev("p1", "Pixel 9", "phone")];
+            self.expanded_device = (state == "com-chave").then(|| "p1".into());
+        }
+        #[cfg(test)]
         if let Some(step) = which.strip_prefix("chave-") {
             let (kind, step) = step.strip_prefix("tablet-").map_or(("phone", step), |step| ("tablet", step));
             self.exchange = Some(device_key::Exchange::at(kind, step));

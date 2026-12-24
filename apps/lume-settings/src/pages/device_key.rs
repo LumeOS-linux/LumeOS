@@ -35,6 +35,9 @@ const WIDTH: f32 = 440.0;
 const HALVES_GAP: f32 = 14.0;
 const OVER_CODE: f32 = 20.0;
 const UNDER_CODE: f32 = 12.0;
+/// Under "Are the Codes the Same?", and between them where they do not go beside each other.
+const COMPARES: [&str; 3] = ["Cancel", "They Are Different", "They Match"];
+const STACK_GAP: f32 = 8.0;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -243,10 +246,21 @@ impl Exchange {
                 .action(button("Continue", Kind::Primary, self.can_start().then_some(Msg::Start))),
             Stage::Compare { .. } => {
                 let answer = |same| (!self.answered).then_some(Msg::Answer(same));
-                sheet
-                    .leading(button("Cancel", Kind::Neutral, Some(Msg::Leave)))
-                    .action(button("They Are Different", Kind::Neutral, answer(false)))
-                    .action(button("They Match", Kind::Neutral, answer(true)))
+                if fits(&COMPARES) {
+                    sheet
+                        .leading(button(COMPARES[0], Kind::Neutral, Some(Msg::Leave)))
+                        .action(button(COMPARES[1], Kind::Neutral, answer(false)))
+                        .action(button(COMPARES[2], Kind::Neutral, answer(true)))
+                } else {
+                    // One over the other: none of them may be cut short.
+                    let wide = |label, does| widgets::wide_sheet_button(label, Kind::Neutral, does, look);
+                    let all = vec![
+                        wide(COMPARES[2], answer(true)),
+                        wide(COMPARES[1], answer(false)),
+                        wide(COMPARES[0], Some(Msg::Leave)),
+                    ];
+                    sheet.action(widget::column::with_children(all).spacing(STACK_GAP).width(Length::Fill))
+                }
             }
             Stage::WaitingDevice { .. } => sheet.action(button("Cancel", Kind::Neutral, Some(Msg::Leave))),
             Stage::Finishing => sheet,
@@ -283,6 +297,15 @@ impl Exchange {
         let since = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
         Exchange { device: "p1".into(), kind: kind.into(), stage, since, number: next_number(), silent: 0, answered: false }
     }
+}
+
+/// Whether these buttons are in one row whole.
+fn fits(labels: &[&str]) -> bool {
+    let set = lume_ui::tokens::now();
+    let m = lume_ui::shell::button::Size::Large.measures(set);
+    let font = cosmic::iced::Font { weight: Style::Body.emphasized_weight(), ..Style::Body.font() };
+    let words: f32 = labels.iter().map(|label| ui_text::width(label, font, ui_text::px(m.text)) + 2.0 * m.pad_x).sum();
+    words + labels.len() as f32 * set.dialog.button_gap <= WIDTH - 2.0 * set.dialog.pad
 }
 
 fn said<'a>(words: String, look: &Look) -> Element<'a, Msg> {
@@ -352,6 +375,19 @@ mod tests {
         // It was not heard: it can be said again.
         let _ = x.update(Msg::Answered(x.number, false));
         assert!(!x.answered && matches!(x.stage, Stage::Compare { .. }));
+    }
+
+    #[test]
+    fn the_answers_are_beside_each_other_only_where_they_are_whole() {
+        if !widgets::nevoa() {
+            return;
+        }
+        let was = ui_text::scale();
+        ui_text::set_scale(1.0);
+        assert!(fits(&COMPARES));
+        ui_text::set_scale(1.4);
+        assert!(!fits(&COMPARES));
+        ui_text::set_scale(was);
     }
 
     #[test]
