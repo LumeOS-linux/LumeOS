@@ -293,7 +293,7 @@ impl NameAsked {
     pub(crate) fn other(&mut self, said: &str, now: Instant) -> Option<String> {
         let Other(request, last) = self.1.take()?;
         let waits = self.0.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) <= Self::LASTS);
-        (waits && picked(said, Some(last)) == Some(last)).then(|| {
+        (waits && picked(after_no(said).unwrap_or(said), Some(last)) == Some(last)).then(|| {
             self.0 = None;
             request
         })
@@ -307,7 +307,8 @@ impl NameAsked {
 
 /// Which one of a list a word says, from 0 on. "Um" is told apart in [`picked`].
 fn nth(word: &str) -> Option<usize> {
-    [["1", "one", "primeiro", "primeira"], ["2", "dois", "segundo", "segunda"], ["3", "tres", "terceiro", "terceira"]].iter().position(|names| names.contains(&word))
+    const NAMES: [&[&str]; 3] = [&["1", "primeiro", "primeira"], &["2", "dois", "segundo", "segunda"], &["3", "tres", "terceiro", "terceira"]];
+    NAMES.iter().position(|names| names.contains(&word))
 }
 
 const THINGS: [&str; 5] = ["menu", "programa", "program", "app", "aplicativo"];
@@ -327,10 +328,12 @@ fn words_of(said: &str) -> Vec<String> {
 /// is a new request. `thing` is the number of the menu or the program, where that is one of the list.
 fn picked(said: &str, thing: Option<usize>) -> Option<usize> {
     let words = words_of(said);
+    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !["por", "favor", "please"].contains(w)).collect();
     let (mut picks, mut one) = (Vec::new(), false);
-    for word in words.iter().map(String::as_str).filter(|w| !AROUND.contains(w)) {
-        if word == "um" {
-            one = true;
+    for (at, word) in words.iter().copied().enumerate().filter(|(_, w)| !AROUND.contains(w)) {
+        if ["um", "one"].contains(&word) {
+            // A number when it is alone or called one. In "abre um arquivo" and "um menu" it says nothing.
+            one |= words.len() == 1 || at > 0 && ["o", "opcao", "numero", "option", "number"].contains(&words[at - 1]);
         } else {
             picks.push(if THINGS.contains(&word) { thing? } else { nth(word)? });
         }
@@ -339,10 +342,31 @@ fn picked(said: &str, thing: Option<usize>) -> Option<usize> {
     match picks.as_slice() {
         _ if said.contains('?') => None,
         [pick] => Some(*pick),
-        // "Opção um", and in "um menu" it is no number.
         [] if one => Some(0),
         _ => None,
     }
+}
+
+/// Whether `said` chooses what is in the folder called `folder`, and does nothing else: "o de Downloads", "a da pasta Downloads".
+/// "Salva em Downloads" is a new request, and so is "abre a pasta Downloads", which is for the folder.
+fn says_folder(said: &str, folder: &str) -> bool {
+    const FROM: [&str; 13] = ["de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas", "in", "from", "of"];
+    const WITH: [&str; 4] = ["que", "esta", "ta", "one"];
+    let (words, folder) = (words_of(said), words_of(folder));
+    if folder.is_empty() || said.contains('?') {
+        return false;
+    }
+    (0..words.len()).filter(|at| words[*at..].starts_with(&folder)).any(|at| {
+        let rest: Vec<&str> = words[..at].iter().chain(&words[at + folder.len()..]).map(String::as_str).collect();
+        let has = |any: &[&str]| rest.iter().any(|w| any.contains(w));
+        rest.iter().all(|w| AROUND.contains(w) || FROM.contains(w) || WITH.contains(w)) && (!has(&["abre", "abra", "open"]) || has(&FROM))
+    })
+}
+
+/// What comes after a "não" that stands by itself: "não, o segundo" chooses the second, and "não o segundo" does not.
+fn after_no(said: &str) -> Option<&str> {
+    let (no, rest) = said.split_once([',', '.', ';', '!', '-', '—'])?;
+    ["nao", "no"].contains(&low(no).as_str()).then_some(rest)
 }
 
 /// Whether `said` has a no in it, and whether that is all: "nenhum dos dois" is, and "não, abre o Firefox" asks for something.
@@ -358,7 +382,9 @@ fn turned_down(said: &str) -> (bool, bool) {
     let is_no = |w: &&String| NO.contains(&w.as_str());
     let all = words.iter().all(|w| is_no(&w) || nth(w).is_some() || [&WITH_NO[..], &AROUND, &THINGS].iter().any(|of| of.contains(&w.as_str())));
     let any = words.iter().any(|w| is_no(&w));
-    (any || english, any && all || english)
+    // "Não, abre um arquivo" asks for another one.
+    let asks = after_no(said).map(words_of).is_some_and(|rest| rest.iter().any(|w| ["abre", "abra", "open"].contains(&w.as_str())) && !rest.iter().any(|w| is_no(&w)));
+    (any || english, any && all && !asks || english)
 }
 
 impl Waiting {
@@ -384,14 +410,20 @@ impl Waiting {
         if self.0.is_empty() {
             return Some(by_name(name, Wanted::Either));
         }
+        let chosen = |said: &str| {
+            let mut inside = self.0.iter().filter(|f| f.folder().file_name().is_some_and(|n| says_folder(said, &n.to_string_lossy())));
+            let by_folder = inside.next().filter(|_| inside.next().is_none());
+            by_folder.or_else(|| self.0.get(picked(said, None)?)).cloned().map(Request::This)
+        };
+        if let Some(other) = after_no(said).and_then(chosen) {
+            return Some(other);
+        }
         match turned_down(said) {
             (_, true) => return Some(Request::Nothing),
             (true, _) => return None,
             _ => {}
         }
-        let mut inside = self.0.iter().filter(|f| f.folder().file_name().is_some_and(|n| is_named(name, &n.to_string_lossy())));
-        let by_folder = inside.next().filter(|_| inside.next().is_none());
-        by_folder.or_else(|| self.0.get(picked(said, None)?)).cloned().map(Request::This)
+        chosen(said)
     }
 }
 
@@ -1378,13 +1410,19 @@ mod tests {
         assert!(question.contains("Achei 5") && at(1, "b") && at(2, "d") && at(3, "c") && !question.contains("Documents/a"), "{question}");
         // and the answer is one of these, by its number or its folder, once
         let answer = |said: &str| Waiting(shown.clone()).answer(said);
-        for (said, folder) in [("1", "b"), ("o segundo", "d"), ("a terceira", "c"), ("a da pasta d", "d"), ("b", "b"), ("um", "b"), ("opção um", "b"), ("o número um", "b"), ("abre o 2, por favor", "d"), ("o segundo arquivo", "d")] {
+        for (said, folder) in [("1", "b"), ("o segundo", "d"), ("a terceira", "c"), ("a da pasta d", "d"), ("b", "b"), ("um", "b"), ("opção um", "b"), ("o número um", "b"), ("abre o 2, por favor", "d"), ("o segundo arquivo", "d"),
+            ("um, por favor", "b"), ("o um", "b"), ("d", "d"), ("abre o da pasta d", "d"), ("o que está em d, por favor", "d"), ("não, o segundo", "d"), ("Não. A da pasta c", "c"),
+        ] {
             assert!(matches!(answer(said), Some(Request::This(f)) if f.path == home.0.join(format!("Documents/{folder}/nota.txt"))), "{said}");
         }
-        for said in ["4", "b ou d", "", "um ou dois", "o primeiro e o segundo", "abre o segundo vídeo da página", "não, abre o firefox", "não é a da pasta d, é outra coisa"] {
+        for said in ["4", "b ou d", "", "um ou dois", "o primeiro e o segundo", "abre o segundo vídeo da página", "não, abre o firefox", "não é a da pasta d, é outra coisa",
+            // "um" is an article here, and the folder is where something else goes
+            "abre um arquivo", "abre um", "uma pasta", "open one file", "baixa a nota e salva em d", "abre a pasta d", "apaga o da pasta d", "abre outro na pasta d",
+            "não, abre um arquivo", "o de d?",
+        ] {
             assert_eq!(answer(said), None, "{said}");
         }
-        for said in ["nenhum", "nenhum dos dois", "não quero o primeiro", "Não, obrigado.", "não é o 2", "nem um nem dois", "no", "cancela"] {
+        for said in ["nenhum", "nenhum dos dois", "não quero o primeiro", "Não, obrigado.", "não é o 2", "nem um nem dois", "no", "cancela", "não o segundo", "não, nenhum", "não, não abre"] {
             assert_eq!(answer(said), Some(Request::Nothing), "{said}");
         }
     }
@@ -1614,7 +1652,7 @@ mod tests {
                 ("o menu", true), ("2", true), ("o segundo", true), ("o programa.", true), ("um menu", true), ("um programa", true), ("É o menu!", true),
                 ("o menu, por favor", true), ("a opção 2", true), ("abre o menu", true), ("1", false), ("um", false), ("opção um", false), ("o menu ou o programa", false), ("nenhum dos dois", false), ("o primeiro", false),
                 // each is a new request, and opens nothing by itself
-                ("abre o menu Editar", false), ("não quero o menu", false), ("um menu bonito", false), ("o menu?", false),
+                ("abre o menu Editar", false), ("não, o menu", true), ("não quero o menu", false), ("um menu bonito", false), ("abre um arquivo", false), ("o menu?", false),
             ] {
                 let why = runtime.block_on(open(&shared, 0, either.clone())).unwrap_err();
                 assert!(why.user.contains("Qual abro? 1) ") && why.user.ends_with("; 2) o menu ou programa") && is_said_to_the_user(&why.user), "{why:?}");
