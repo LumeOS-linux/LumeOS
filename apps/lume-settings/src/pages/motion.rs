@@ -2939,6 +2939,7 @@ mod tests {
     /// curve ended (off the new one) until the next play.
     #[test]
     fn the_dot_is_drawn_again_when_the_curve_changes_at_rest() {
+        let _letters = crate::harness::letters();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
         let state: PlotState<(f32, u32, u32)> = PlotState::default();
