@@ -4968,7 +4968,7 @@ impl App {
         );
         let search_w = self.search_w();
         let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
-            look::open_field(query, self.search_id.clone(), search_w).into()
+            look::open_field(query, self.search_id.clone(), search_w, !fit.more).into()
         } else if fit.search.is_none() {
             look::bar_button(look::field_glyph(sym::MAGNIFYINGGLASS), BAR_GLYPH, false, Some(Message::SearchToggle))
         } else {

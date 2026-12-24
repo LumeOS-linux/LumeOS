@@ -575,7 +575,9 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
 }
 
 /// The same field open, typed in: as tall, and what it says in its place.
-pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'a, Message> {
+/// `short`: there is no room for more of it, and with something in it what is
+/// typed has the magnifier's place too.
+pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32, short: bool) -> TextInput<'a, Message> {
     use lume_ui::symbol::sym;
     let p = palette();
     let ink = p.subtle_on(p.control.fill);
@@ -585,8 +587,8 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'
     let input = widget::text_input("Search", query)
         .id(id)
         .on_input(Message::SearchInput)
-        .on_submit(|_| Message::SearchSubmit)
-        .leading_icon(magnifier.into());
+        .on_submit(|_| Message::SearchSubmit);
+    let input = if short && !query.is_empty() { input } else { input.leading_icon(magnifier.into()) };
     let input = if query.is_empty() { input } else { input.trailing_icon(clear) };
     field(input).width(width)
 }
@@ -692,15 +694,22 @@ mod tests {
         }
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
-        let size = |mut element: Element<'_, Message>| {
+        let laid = |mut element: Element<'_, Message>| {
             let mut tree = Tree::new(&element);
             let limits = Limits::new(cosmic::iced::Size::ZERO, cosmic::iced::Size::new(600.0, 600.0));
-            element.as_widget_mut().layout(&mut tree, &renderer, &limits).size()
+            element.as_widget_mut().layout(&mut tree, &renderer, &limits)
         };
+        let size = |element| laid(element).size();
         let closed = size(closed_field(lume_ui::text::body("Search"), 176.0, Message::SearchToggle));
-        for query in ["", "harbor"] {
-            assert_eq!(size(open_field(query, widget::Id::unique(), 176.0).into()), closed, "{query:?}");
+        for (query, short) in [("", false), ("harbor", false), ("", true), ("harbor", true)] {
+            assert_eq!(size(open_field(query, widget::Id::unique(), 176.0, short).into()), closed, "{query:?}, short {short}");
         }
+        // Where the words begin: in the magnifier's place, once there are any
+        // and no more room for them.
+        let words = |query, short| laid(open_field(query, widget::Id::unique(), 119.0, short).into()).children()[0].bounds();
+        assert_eq!(words("harbor", false).x, words("", true).x);
+        let (beside, instead) = (words("harbor", false), words("harbor", true));
+        assert!(instead.x + 16.0 < beside.x && instead.width > beside.width + 16.0, "{beside:?}, {instead:?}");
     }
 
     /// Whatever the window shows of what is behind it.
