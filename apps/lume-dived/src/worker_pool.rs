@@ -226,6 +226,8 @@ impl Trip {
             "picture_bytes": self.picture,
             "pictures": self.pictures,
             "all_pictures_bytes": self.picture_bytes,
+            // From when a process was wanted until it said its first word.
+            "worker_wait_ms": self.asked.zip(self.first_line).map(|(asked, line)| ms(self.keyper + asked.duration_since(self.began) + line)),
             "first_line_ms": self.first_line.map(ms),
             "first_byte_ms": self.first_byte.map(ms),
             "answer_ms": self.asked.map(|at| ms(at.elapsed())),
