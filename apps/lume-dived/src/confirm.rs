@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::protocol::DaemonEvent;
-use lume_dive_core::question::{Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
+use lume_dive_core::question::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
 use lume_dive_core::safety::is_window_blocked;
 use futures_util::future::join_all;
 use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
@@ -113,6 +113,8 @@ pub struct Subject {
     pub guess: bool,
     /// It is an entry of an open menu.
     pub in_menu: bool,
+    /// Another one of its kind went out in this request.
+    pub already: bool,
     /// `text` is what is left without the signs that this program would change.
     pub cut: bool,
     /// For an app of LumeOS, and for a file that may run.
@@ -175,6 +177,7 @@ impl Subject {
             text: Text::None,
             guess: false,
             in_menu: false,
+            already: false,
             cut: false,
             app: None,
         }
@@ -284,12 +287,14 @@ pub struct Setting<'a> {
     pub guess: Option<&'a str>,
     /// It is an entry of an open menu.
     pub in_menu: bool,
+    /// See [`Subject::already`].
+    pub already: bool,
 }
 
 impl<'a> Setting<'a> {
     /// Something that nobody describes.
     pub fn new(kind: Kind, window: &'a WmWindow, scene: &'a Scene) -> Self {
-        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: None, in_menu: false }
+        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: None, in_menu: false, already: false }
     }
 
     /// Of the text around, what tells why this is asked.
@@ -381,6 +386,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         text,
         guess: at.element.is_none() && at.guess.is_some(),
         in_menu: at.in_menu,
+        already: at.already,
         cut: false,
         app: None,
     })
@@ -1158,6 +1164,7 @@ fn bare(id: u64, subject: &Subject) -> Question {
         near: String::new(),
         guess: false,
         in_menu: false,
+        already: None,
         loses: subject.loses(),
         dialog: false,
         keys: subject.keys.clone(),
@@ -1194,6 +1201,7 @@ fn question(id: u64, subject: &Subject) -> Question {
         },
         guess: subject.guess,
         in_menu: subject.in_menu,
+        already: subject.already.then_some(if subject.kind == Kind::Erase { Already::Erased } else { Already::Sent }),
         what: match closes {
             _ if subject.cut => program_of(&subject.app_id).into(),
             true if subject.private => String::new(),
@@ -1302,6 +1310,7 @@ pub(crate) mod tests {
             again: false,
             guess: false,
             in_menu: false,
+            already: false,
             cut: false,
             app: None,
         }
