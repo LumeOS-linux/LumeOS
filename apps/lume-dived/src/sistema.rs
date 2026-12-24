@@ -734,6 +734,9 @@ impl Hands<'_> {
         if !begins_a_word(&self.shared.lock().await.asked, &["instal", "baix", "download"]) {
             return Err("só instalo um app quando você pede para instalar".into());
         }
+        if !has_words(&normalize_pt(&self.shared.lock().await.asked), &spoken(name)) {
+            return Err(format!("o seu pedido não fala em «{name}», e não instalei nada"));
+        }
         // "GIMP" is "gimp" there, and "Visual Studio" may be "visual-studio".
         let plain = normalize_pt(name);
         for package in [name.to_lowercase(), plain.replace(' ', "-"), plain.replace(' ', "")] {
@@ -754,7 +757,7 @@ impl Hands<'_> {
         let exact: Vec<&(&str, &str)> = found.iter().filter(|(id, shown)| normalize_pt(shown) == plain || id.eq_ignore_ascii_case(name)).collect();
         let (id, shown) = match (&exact[..], &found[..]) {
             ([one], _) => **one,
-            ([], [one]) => *one,
+            ([], [one]) if has_words(&normalize_pt(one.1), &plain) => *one,
             (_, []) => return Err(format!("não achei «{said}» para instalar, nem no pacman nem no flatpak")),
             (exact, all) => {
                 let some: Vec<String> = if exact.is_empty() { all.iter().collect() } else { exact.to_vec() }.iter().take(5).map(|(id, shown)| format!("{shown} ({id})")).collect();
@@ -1051,10 +1054,15 @@ fn is_the_dive(w: &WmWindow) -> bool {
     id.contains("lume-dive") || id.contains("lumeos.dive")
 }
 
+/// Whether something of `text` is lost once it is in plain words: "●", or an emoji.
+fn has_a_sign(text: &str) -> bool {
+    text.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace() && !".,;:!?'\"()-«»“”".contains(c))
+}
+
 /// Whether `said` is the window in front: with nothing said at all, and by the words for it. "●" is neither: nothing is left of it
 /// here, and it may be the title of another one.
 fn names_the_front(said: &str) -> bool {
-    said.trim().is_empty() || matches!(normalize_pt(said).as_str(), "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente" | "este" | "esse" | "isso" | "isto" | "este app" | "esse app" | "este programa" | "esse programa" | "app" | "programa" | "o app" | "o programa")
+    said.trim().is_empty() || !has_a_sign(said) && matches!(normalize_pt(said).as_str(), "janela" | "a janela" | "esta" | "essa" | "esta janela" | "essa janela" | "janela atual" | "atual" | "a da frente" | "janela da frente" | "este" | "esse" | "isso" | "isto" | "este app" | "esse app" | "este programa" | "esse programa" | "app" | "programa" | "o app" | "o programa")
 }
 
 /// Whether the user asked in so many words that a program is ended by force.
@@ -1074,8 +1082,17 @@ fn begins_a_word(asked: &str, with: &[&str]) -> bool {
 fn names_to_remove(asked: &str, app: &App) -> bool {
     let plain = normalize_pt(asked);
     let words: Vec<&str> = plain.split(' ').collect();
-    let named = (1..=4).flat_map(|n| words.windows(n)).map(|some| some.join(" ")).any(|some| some.len() > 2 && app.fits(&some) >= IN_THE_NAME);
-    named && !spares_one(asked) && begins_a_word(asked, &["desinstal", "remov", "tir", "apag", "exclu", "delet", "uninstall"])
+    let is_named = |some: &[&str]| some.join(" ").len() > 2 && app.fits(&some.join(" ")) >= IN_THE_NAME;
+    // "Tira o GIMP", but not "apaga a linha no GIMP": these say it only right before the name.
+    let right_before = || {
+        words.iter().enumerate().filter(|(_, word)| ["tir", "apag", "exclu", "delet"].iter().any(|begins| word.starts_with(begins))).any(|(i, _)| {
+            let skip = words[i + 1..].iter().take_while(|word| matches!(**word, "o" | "a" | "app" | "aplicativo" | "programa" | "do" | "da")).count();
+            let rest = &words[i + 1 + skip..];
+            (1..=rest.len().min(4)).any(|n| is_named(&rest[..n]))
+        })
+    };
+    let anywhere = || begins_a_word(asked, &["desinstal", "remov", "uninstall"]) && (1..=4).flat_map(|n| words.windows(n)).any(is_named);
+    !spares_one(asked) && (anywhere() || right_before())
 }
 
 /// "Mata tudo menos o Firefox": what is to stay could be read as what is to go.
@@ -1090,8 +1107,8 @@ fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> Hash
     let ids = |found: Vec<WmWindow>| found.into_iter().map(|w| w.id);
     // A word among others, "o Chrome que travou", names a program and never a title.
     let by_words = |part: &str| part.split(' ').filter(|word| word.len() > 2).flat_map(|word| windows_of_app(wm, word, apps)).collect::<Vec<_>>();
-    // "Mata o ●" says something that is lost once it is in plain words: that is not "mata" alone.
-    let has_a_sign = asked.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace() && !".,;:!?'\"()-«»“”".contains(c));
+    // "Mata o ●", "mata a janela ●": the name is lost by now, and what is left of it is not "mata" alone.
+    let sign = has_a_sign(asked);
     let mut named = HashSet::new();
     let (mut before, mut goes_on) = (String::new(), false);
     for part in parts_of(asked) {
@@ -1103,7 +1120,7 @@ fn to_kill(asked: &str, wm: &WmState, front: Option<&str>, apps: &[App]) -> Hash
             let all = what.iter().any(|word| matches!(*word, "tudo" | "todos" | "todas"));
             let what: Vec<&str> = what.into_iter().filter(|word| !all || !matches!(*word, "tudo" | "todos" | "todas" | "os" | "as" | "apps" | "aplicativos" | "programas" | "janelas" | "abertos" | "abertas")).collect();
             let what = what.join(" ");
-            if what.is_empty() && !all && has_a_sign {
+            if sign && !all && names_the_front(&what) {
                 continue;
             }
             if matches!(what.as_str(), "ele" | "ela" | "eles" | "elas") && !before.is_empty() {
@@ -1969,12 +1986,15 @@ mod tests {
             std::fs::write(dir.join("apps/draw.desktop"), "[Desktop Entry]\nType=Application\nName=Desenho\nExec=/bin/sh\n").unwrap();
             let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
             let shared = acting(&sock);
-            for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP"] {
+            for asked in ["resume esta página", "desinstala o Firefox", "desinstala tudo menos o GIMP", "abre o GIMP", "apaga a linha no GIMP", "tira a foto e abre o GIMP"] {
                 shared.lock().await.asked = asked.into();
                 assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, no("o seu pedido não diz para desinstalar GIMP, e não tirei nada"), "{asked}");
                 assert!(now(&shared, &["instalar", "gimp"]).await.is_err(), "{asked}");
             }
             assert!(!std::fs::read_to_string(dir.join("asked")).unwrap_or_default().contains("pkexec"));
+            assert!(names_to_remove("tira o GIMP", &all_apps().await[0]) || names_to_remove("tira o GIMP", &all_apps().await[1]));
+            shared.lock().await.asked = "baixa o arquivo deste site".into();
+            assert_eq!(now(&shared, &["instalar", "gimp"]).await, no("o seu pedido não fala em «gimp», e não instalei nada"));
             shared.lock().await.asked = "desinstala o Gimp, por favor".into();
             assert_eq!(now(&shared, &["desinstalar", "gimp"]).await, says);
         }
@@ -2052,6 +2072,7 @@ mod tests {
         assert_eq!((ids("●"), ids("…"), ids("🙂")), (vec!["2".to_string()], vec![], vec![]));
         // And the same for what is killed, by the words of the user.
         let named = |asked: &str| to_kill(asked, &wm, Some("1"), &[]);
+        assert!(ids("janela ●").is_empty() && named("mata a janela ●").is_empty());
         assert!(named("mata o ●").is_empty() && named("mata o 🙂").is_empty());
         assert_eq!((named("mata!").len(), named("mata essa janela").len(), named("mata tudo").len()), (1, 1, 2));
     }
