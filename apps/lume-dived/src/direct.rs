@@ -804,7 +804,7 @@ mod tests {
     /// Alt of a line is given to the drag, which presses it once the button is down, and is held again after it.
     #[tokio::test]
     async fn by_lines_alt_that_is_held_goes_with_the_drag() {
-        let (_cli, mind) = writes("lines-alt", &[&["hold alt\ndrag 10 10 200 100\nrelease alt\n"], &["done \"Copiei.\""]], false);
+        let (_cli, mind) = writes("lines-alt", &[&["hold alt\npath 10 10 200 10 200 100\nrelease alt\n"], &["done \"Copiei.\""]], false);
         let (_shared, seen, task) = turn_of("lines-alt", mind).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         let ways: Vec<String> = sent(&seen)
