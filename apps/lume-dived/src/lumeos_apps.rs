@@ -1164,11 +1164,16 @@ fn asks_to_move(asked: &str) -> bool {
     orders(asked, &MOVES)
 }
 
-/// Whether one of these verbs is in the request, and none of them after a "não".
+/// Whether one of these verbs is in the request, and none of them after a "não". What was not wanted ends at a
+/// "mas": in "não salva, mas apaga tudo" only the first is left.
 fn orders(asked: &str, verbs: &[&str]) -> bool {
     let asked = low(asked);
     let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"].contains(w));
+    let leaves = |at: usize| {
+        let mut before = words[at.saturating_sub(3)..at].iter().rev().take_while(|w| !["mas", "but"].contains(*w));
+        // "De jeito nenhum" stands between the "não" and its verb.
+        before.any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca", "nenhum"].contains(w))
+    };
     let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at])).collect();
     !said.is_empty() && !said.into_iter().any(leaves)
 }
@@ -1610,6 +1615,28 @@ mod tests {
         assert_eq!(judge(App::Editor, "notas.txt", "escreve oi", &[keys("ctrl+a")]), Say::Never(KEEPS_THE_TEXT));
         for asked in ["copia o texto todo", "seleciona tudo"] {
             assert_eq!(judge(App::Editor, "notas.txt", asked, &[keys("ctrl+a")]), Say::Go, "{asked}");
+        }
+    }
+
+    #[test]
+    fn what_was_not_wanted_ends_at_a_but() {
+        for (asked, erases, saves) in [
+            ("não salva, mas apaga tudo", true, false),
+            ("não apaga, mas salva", false, true),
+            ("apaga tudo, mas não salva", true, false),
+            ("apaga tudo, mas salva", true, true),
+            // The last one counts, and a "não" after it is still a "não".
+            ("não salva, mas não fecha, mas apaga tudo", true, false),
+            ("não salva, mas espera, mas não apaga tudo", false, false),
+            ("not saved, but erase everything", true, false),
+            ("não quero que você, de jeito nenhum, apague tudo", false, false),
+            ("não salva nem apaga tudo", false, false),
+        ] {
+            assert_eq!((changes_all(asked), asks_to_save(asked)), (erases, saves), "{asked}");
+            let all = judge(App::Editor, "notas.txt", asked, &[keys("ctrl+a"), text("oi")]);
+            assert_eq!(all, if erases { Say::Go } else { Say::Never(KEEPS_THE_TEXT) }, "{asked}");
+            let save = judge(App::Editor, "notas.txt", asked, &[keys("ctrl+s")]);
+            assert!(if saves { save == Say::Go } else { matches!(save, Say::Ask(_)) }, "{asked}: {save:?}");
         }
     }
 
