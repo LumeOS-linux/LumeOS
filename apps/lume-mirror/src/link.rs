@@ -1,6 +1,6 @@
 //! The connection to the phone's side (`lume-connect/mirror-server`): puts it
-//! there, starts it, and reaches it: by adb. The way by Lume Connect, straight
-//! or by its relay, waits for [`crate::phone::CONNECT`]. Everything on it is sealed
+//! there, starts it, and reaches it: by adb, or by Lume Connect, which runs
+//! things there sealed ([`crate::phone`]): then straight, or by its relay. Everything on it is sealed
 //! ([`crate::seal`], which says against whom).
 
 use std::io::{self, Read, Write};
