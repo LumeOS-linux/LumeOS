@@ -206,7 +206,7 @@ fn build_rows(can_hibernate: bool) -> Vec<Row> {
 
 /// Locks through lume-lock-session (the session's locker, confirmed via
 /// ext-session-lock-v1); without it, logind's Lock, which lume-idle follows.
-const LOCK_CMD: &str =
+pub(super) const LOCK_CMD: &str =
     "command -v lume-lock-session >/dev/null 2>&1 && exec lume-lock-session --now --detach; exec loginctl lock-session";
 
 impl SystemMenu {
