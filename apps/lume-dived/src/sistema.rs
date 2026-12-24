@@ -1088,7 +1088,8 @@ fn names_to_remove(asked: &str, app: &App) -> bool {
         words.iter().enumerate().filter(|(_, word)| ["tir", "apag", "exclu", "delet"].iter().any(|begins| word.starts_with(begins))).any(|(i, _)| {
             let skip = words[i + 1..].iter().take_while(|word| matches!(**word, "o" | "a" | "app" | "aplicativo" | "programa" | "do" | "da")).count();
             let rest = &words[i + 1 + skip..];
-            (1..=rest.len().min(4)).any(|n| is_named(&rest[..n]))
+            // The name begins there: "linha no GIMP" has one in it, and is none.
+            (1..=rest.len().min(4)).any(|n| is_named(&rest[..n]) && !is_named(&rest[1..n]))
         })
     };
     let anywhere = || begins_a_word(asked, &["desinstal", "remov", "uninstall"]) && (1..=4).flat_map(|n| words.windows(n)).any(is_named);
