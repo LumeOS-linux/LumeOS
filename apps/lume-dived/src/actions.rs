@@ -7424,7 +7424,9 @@ pub(crate) mod tests {
         /// Triagem of 2026-12-24, G4. In Files the same keys make a folder, by its own rule.
         #[test]
         fn a_private_window_is_asked_for_only_in_a_browser_that_is_known() {
-            on("a_private_window_is_asked_for_only_in_a_browser_that_is_known", Desk::new(None, page()), async |shared, desk| {
+            // The browser answers that nothing in it is hidden. One that does not answer gets none of these keys.
+            let desk = Desk { unlisted: Some(usize::MAX), ..Desk::new(None, page()) };
+            on("a_private_window_is_asked_for_only_in_a_browser_that_is_known", desk, async |shared, desk| {
                 let (n, p) = (["ctrl", "shift", "n"], ["ctrl", "shift", "p"]);
                 for (app, front, keys, goes) in [
                     ("google-chrome", "1", n, true), ("Google-chrome", "1", n, true), ("google-chrome-beta", "1", n, true), ("chromium", "1", n, true),
