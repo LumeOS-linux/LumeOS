@@ -3,6 +3,7 @@
 //! (or `$LUME_COMP_SOCK` when overridden).
 
 use std::io::{self, BufRead as _, BufReader as StdBufReader, Write as _};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -910,6 +911,12 @@ impl DiveLeaseClient {
                 counted: resp.ops_done.is_some() && resp.typed.is_some(),
             }))
         }
+    }
+
+    /// Its connection once more, for who has to close it while this one waits for an answer.
+    pub(crate) fn line(&self) -> io::Result<std::os::unix::net::UnixStream> {
+        let line: &UnixStream = self.writer.as_ref();
+        Ok(line.as_fd().try_clone_to_owned()?.into())
     }
 
     /// Explicitly releases this control lease cleanly.

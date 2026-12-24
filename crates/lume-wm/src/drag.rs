@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One drag with the left button: press, a way of small moves, release, all under one lease. Nothing stays down: `lume-comp` lets go
+//! of what a connection holds as soon as it closes, and unless the release was confirmed [`Held`] closes it. That is so after an
+//! error and a stop, when nobody waits for the drag any more, and past [`MOST`], which a thread of its own watches: it closes the
+//! connection also when the rest of the process hangs.
+
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::{DiveInputOp, DiveLeaseClient, DiveMouseButton};
+
+/// What is held from right after the press until after the release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Takes a copy along, in most programs that draw.
+    Alt,
+    /// Keeps the shape, or the direction.
+    Shift,
+}
+
+impl Hold {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::Shift => "shift",
+        }
+    }
+}
+
+/// Why a drag did not go all the way. The button is up, and what moved until then stays where it is.
+#[derive(Debug)]
+pub enum Broke {
+    /// The points are so close to each other that it would be a click. Nothing was pressed.
+    Nowhere,
+    Stopped,
+    /// It took longer than [`MOST`].
+    TooLong,
+    Failed(io::Error),
+}
+
+/// The button is down for no longer than this. A drag takes less than two seconds.
+pub const MOST: Duration = if cfg!(test) { Duration::from_millis(1200) } else { Duration::from_secs(6) };
+/// Between two moves, in pixels, unless that would take more of them than [`MOST_MOVES`].
+const STRIDE: f64 = 16.0;
+const MOST_MOVES: f64 = 240.0;
+/// Moves in one batch, and the time from one to the next: about a frame.
+const TOGETHER: usize = 2;
+const EVERY: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(12) };
+/// The program gets this long to see the press before anything moves, and the last place before the release.
+const SETTLES: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(40) };
+/// Points closer than this are a click for every program.
+const APART: f64 = 6.0;
+
+/// Drags in `window` through `points`, which are of the whole screen as `lume-comp` counts it, until `stop` is ready. The lease comes
+/// back only when the button is known to be up. Otherwise it is gone, and the next step takes another.
+pub async fn drag(
+    mut lease: DiveLeaseClient,
+    window: &str,
+    points: &[(f64, f64)],
+    hold: Option<Hold>,
+    stop: impl Future<Output = ()>,
+) -> Result<DiveLeaseClient, Broke> {
+    let parts = along(points, hold).ok_or(Broke::Nowhere)?;
+    // Before the press: without someone who watches it nothing goes down.
+    let held = Held::watch(&lease).map_err(Broke::Failed)?;
+    let last = parts.len() - 1;
+    let all = async {
+        for (at, part) in parts.into_iter().enumerate() {
+            if at > 0 {
+                tokio::time::sleep(if at == 1 || at == last { SETTLES } else { EVERY }).await;
+            }
+            lease.send_input_to(part, window).await.map_err(Broke::Failed)?;
+        }
+        Ok(())
+    };
+    let went = tokio::select! {
+        biased;
+        () = stop => Err(Broke::Stopped),
+        went = all => went,
+    };
+    let in_time = held.ends(went.is_ok());
+    match went {
+        Ok(()) if in_time => Ok(lease),
+        Err(Broke::Stopped) => Err(Broke::Stopped),
+        Err(why) if in_time => Err(why),
+        _ => Err(Broke::TooLong),
+    }
+}
+
+/// The batches of a drag: the press, the way and the release. `None` when it goes nowhere.
+fn along(points: &[(f64, f64)], hold: Option<Hold>) -> Option<Vec<Vec<DiveInputOp>>> {
+    let far = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let &start = points.first()?;
+    // "NaN" and "inf" are no place either.
+    if points.iter().any(|at| !at.0.is_finite() || !at.1.is_finite()) || !points.iter().any(|at| far(start, *at) >= APART) {
+        return None;
+    }
+    let long: f64 = points.windows(2).map(|two| far(two[0], two[1])).sum();
+    let stride = STRIDE.max(long / MOST_MOVES);
+    let go = |(x, y): (f64, f64)| DiveInputOp::PointerMoveAbs { x, y };
+    let button = |pressed| DiveInputOp::PointerButton { button: DiveMouseButton::Left, pressed };
+    let key = |pressed| hold.map(|hold| DiveInputOp::KeySym { keysym: hold.key().into(), pressed });
+    let mut way = Vec::new();
+    for two in points.windows(2) {
+        let steps = (far(two[0], two[1]) / stride).ceil().max(1.0) as u32;
+        way.extend((1..=steps).map(|i| {
+            let part = f64::from(i) / f64::from(steps);
+            // The corner itself, whatever the sum of its parts comes to.
+            go(if i == steps { two[1] } else { (two[0].0 + (two[1].0 - two[0].0) * part, two[0].1 + (two[1].1 - two[0].1) * part) })
+        }));
+    }
+    let press = [go(start), button(true)].into_iter().chain(key(true)).collect();
+    let release = [button(false)].into_iter().chain(key(false)).collect();
+    Some(std::iter::once(press).chain(way.chunks(TOGETHER).map(<[_]>::to_vec)).chain([release]).collect())
+}
+
+/// Closes the connection of a lease when it is dropped, or when [`MOST`] is over, unless what it holds is up.
+struct Held {
+    line: UnixStream,
+    is_up: bool,
+    /// Gone, it ends the thread.
+    going: Option<Sender<()>>,
+    /// Whether it had to close the connection.
+    watches: Option<JoinHandle<bool>>,
+}
+
+impl Held {
+    fn watch(lease: &DiveLeaseClient) -> io::Result<Self> {
+        let line = lease.line()?;
+        let cuts = line.try_clone()?;
+        let (going, gone) = channel::<()>();
+        let watches = std::thread::Builder::new().name("lume-drag".into()).spawn(move || {
+            let late = gone.recv_timeout(MOST) == Err(RecvTimeoutError::Timeout);
+            if late {
+                let _ = cuts.shutdown(Shutdown::Both);
+            }
+            late
+        })?;
+        Ok(Self { line, is_up: false, going: Some(going), watches: Some(watches) })
+    }
+
+    /// Whether it ended in time. When it did not, the connection is closed whatever `is_up` says.
+    fn ends(mut self, is_up: bool) -> bool {
+        self.is_up = is_up;
+        drop(self.going.take());
+        self.watches.take().is_some_and(|watches| watches.join().is_ok_and(|late| !late))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if !self.is_up {
+            // Not left to the lease: this end of the connection is open twice.
+            let _ = self.line.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::DiveMode;
+
+    const WAY: [(f64, f64); 3] = [(100.0, 100.0), (300.0, 100.0), (300.0, 250.0)];
+
+    /// What the compositor does once the drag is on its way.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Does {
+        Answers,
+        Refuses,
+        Hangs,
+        /// Each answer takes this long.
+        Slow(u64),
+    }
+
+    #[derive(Default)]
+    struct Comp {
+        held: Vec<String>,
+        /// How often something went down, how often a connection closed with it down, and the last place.
+        presses: usize,
+        cut: usize,
+        at: (f64, f64),
+        moves: usize,
+    }
+
+    /// A compositor that lets go only when it is told to, or when the connection closes. The real one does so when it
+    /// refuses a batch as well, and nothing here leans on that.
+    fn comp(name: &str, does: Does) -> (PathBuf, Arc<Mutex<Comp>>) {
+        let path = std::env::temp_dir().join(format!("lume-drag-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let state = Arc::new(Mutex::new(Comp::default()));
+        let seen = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, seen) = (stream.unwrap(), Arc::clone(&seen));
+                std::thread::spawn(move || {
+                    let mut out = stream.try_clone().unwrap();
+                    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                        let Some(answer) = answer(&seen, does, &serde_json::from_str(&line).unwrap()) else { continue };
+                        if out.write_all(format!("{answer}\n").as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                    let mut seen = seen.lock().unwrap();
+                    seen.cut += usize::from(!seen.held.is_empty());
+                    seen.held.clear();
+                });
+            }
+        });
+        (path, state)
+    }
+
+    fn answer(seen: &Mutex<Comp>, does: Does, req: &Value) -> Option<Value> {
+        if req["op"] == "dive_acquire" {
+            return Some(json!({ "ok": true, "lease_id": 1, "features": crate::lume_comp::NEEDED }));
+        }
+        if let Does::Slow(ms) = does {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        let mut seen = seen.lock().unwrap();
+        if seen.moves > 6 {
+            match does {
+                Does::Refuses => return Some(json!({ "ok": false, "error": "refused: not now", "ops_done": 0, "typed": 0 })),
+                Does::Hangs => return None,
+                _ => {}
+            }
+        }
+        assert_eq!((req["target_window_id"].as_str(), req["target_pinned"].as_bool()), (Some("7"), Some(true)));
+        for op in req["ops"].as_array().unwrap() {
+            if op["type"] == "pointer_move_abs" {
+                seen.at = (op["x"].as_f64().unwrap(), op["y"].as_f64().unwrap());
+                seen.moves += 1;
+                continue;
+            }
+            let what = op["button"].as_str().or(op["keysym"].as_str()).unwrap().to_string();
+            if op["pressed"] == true {
+                seen.held.push(what);
+                seen.presses += 1;
+            } else {
+                assert!(seen.held.contains(&what), "{what} was not down");
+                seen.held.retain(|held| *held != what);
+            }
+        }
+        Some(json!({ "ok": true, "ops_done": req["ops"].as_array().unwrap().len(), "typed": 0 }))
+    }
+
+    async fn lease(path: &Path) -> DiveLeaseClient {
+        DiveLeaseClient::acquire_at(path, DiveMode::Act, "test").await.unwrap()
+    }
+
+    /// Until the button and the key are down and the pointer moves.
+    async fn on_its_way(state: &Mutex<Comp>) {
+        while { let seen = state.lock().unwrap(); seen.held.len() < 2 || seen.moves < 4 } {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The button and the key came up because the connection closed.
+    fn lets_go(state: &Mutex<Comp>, within: Duration) {
+        let by = Instant::now() + within;
+        loop {
+            let seen = state.lock().unwrap();
+            if seen.cut == 1 && seen.held.is_empty() {
+                assert_eq!(seen.presses, 2, "it is not begun again");
+                return;
+            }
+            assert!(Instant::now() < by, "still down: {:?}", seen.held);
+            drop(seen);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    const SOON: Duration = Duration::from_millis(400);
+
+    #[tokio::test]
+    async fn a_drag_goes_all_the_way_and_its_lease_is_good_for_another() {
+        let (path, state) = comp("whole", Does::Answers);
+        let mut lease = lease(&path).await;
+        for (i, hold) in [None, Some(Hold::Alt), Some(Hold::Shift)].into_iter().enumerate() {
+            lease = drag(lease, "7", &WAY, hold, std::future::pending()).await.unwrap();
+            let seen = state.lock().unwrap();
+            assert_eq!((seen.held.len(), seen.at, seen.presses, seen.cut), (0, WAY[2], [1, 3, 5][i], 0));
+        }
+        // Past the time of the last one: nobody watches a drag that is over.
+        tokio::time::sleep(MOST + Duration::from_millis(200)).await;
+        assert!(drag(lease, "7", &WAY, None, std::future::pending()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stop_lets_go() {
+        let (path, state) = comp("stop", Does::Answers);
+        let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), on_its_way(&state)).await;
+        assert!(matches!(ended, Err(Broke::Stopped)));
+        lets_go(&state, SOON);
+    }
+
+    #[tokio::test]
+    async fn a_stop_from_before_presses_nothing() {
+        let (path, state) = comp("before", Does::Answers);
+        assert!(matches!(drag(lease(&path).await, "7", &WAY, None, async {}).await, Err(Broke::Stopped)));
+        assert_eq!(state.lock().unwrap().presses, 0);
+    }
+
+    #[tokio::test]
+    async fn an_error_lets_go() {
+        let (path, state) = comp("error", Does::Refuses);
+        let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), std::future::pending()).await;
+        assert!(matches!(ended, Err(Broke::Failed(_))));
+        lets_go(&state, SOON);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_its_time_lets_go() {
+        for (name, does) in [("slow", Does::Slow(200)), ("mute", Does::Hangs)] {
+            let (path, state) = comp(name, does);
+            let (lease, began) = (lease(&path).await, Instant::now());
+            let ended = drag(lease, "7", &WAY, Some(Hold::Alt), std::future::pending()).await.map(|_| ());
+            assert!(matches!(ended, Err(Broke::TooLong)), "{name}: {ended:?}");
+            assert!(began.elapsed() < MOST + SOON, "{name}");
+            lets_go(&state, SOON);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drag_that_nobody_waits_for_lets_go() {
+        let (path, state) = comp("dropped", Does::Answers);
+        let lease = lease(&path).await;
+        tokio::select! {
+            ended = drag(lease, "7", &WAY, Some(Hold::Alt), std::future::pending()) => panic!("it was over before: {:?}", ended.map(|_| ())),
+            () = on_its_way(&state) => {}
+        }
+        lets_go(&state, SOON);
+    }
+
+    /// The only thread of the runtime stands still in the middle of a drag, as in a deadlock.
+    #[test]
+    fn a_process_that_hangs_lets_go() {
+        let (path, state) = comp("hangs", Does::Answers);
+        let there = Arc::clone(&state);
+        let (wakes, sleeps) = channel::<()>();
+        let hung = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let stands_still = async {
+                    on_its_way(&there).await;
+                    let _ = sleeps.recv();
+                };
+                let _ = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), stands_still).await;
+            });
+        });
+        lets_go(&state, MOST * 3);
+        assert!(!hung.is_finished(), "it did hang");
+        drop(wakes);
+        hung.join().unwrap();
+    }
+
+    const DIES: &str = "LUME_DRAG_THAT_DIES";
+
+    /// Alone it does nothing: `a_process_that_dies_lets_go` starts it, and kills it.
+    #[tokio::test]
+    async fn drags_until_it_is_killed() {
+        let Some(path) = std::env::var_os(DIES) else { return };
+        let _ = drag(lease(Path::new(&path)).await, "7", &[(0.0, 0.0), (3000.0, 0.0)], Some(Hold::Alt), std::future::pending()).await;
+    }
+
+    #[tokio::test]
+    async fn a_process_that_dies_lets_go() {
+        let (path, state) = comp("dies", Does::Slow(20));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "drag::tests::drags_until_it_is_killed"])
+            .env(DIES, &path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let began = tokio::time::timeout(Duration::from_secs(10), on_its_way(&state)).await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        began.expect("it drags");
+        lets_go(&state, SOON);
+    }
+
+    #[test]
+    fn the_way_has_no_leaps_and_what_goes_nowhere_is_none() {
+        let points: Vec<(f64, f64)> = along(&WAY, None).unwrap().concat().iter().filter_map(|op| if let DiveInputOp::PointerMoveAbs { x, y } = op { Some((*x, *y)) } else { None }).collect();
+        assert!(points.windows(2).all(|two| (two[0].0 - two[1].0).hypot(two[0].1 - two[1].1) <= STRIDE + 0.01), "{points:?}");
+        assert!(points.contains(&WAY[1]), "the corner is on the way");
+        assert!(along(&[(0.0, 0.0), (9000.0, 0.0)], None).unwrap().concat().len() < 250, "a long way takes no more moves");
+        assert!(along(&[WAY[0], WAY[1], WAY[0]], None).is_some(), "round and back");
+        for nowhere in [&[][..], &[WAY[0]], &[WAY[0], (102.0, 101.0)], &[WAY[0], (f64::NAN, 1.0)], &[WAY[0], (f64::INFINITY, 1.0)]] {
+            assert!(along(nowhere, None).is_none(), "{nowhere:?}");
+        }
+    }
+}

@@ -3,6 +3,7 @@
 //! [`lume_comp::LumeCompBackend`] for LumeOS.
 
 mod dive_feed;
+pub mod drag;
 pub mod lume_comp;
 pub mod protocol;
 
